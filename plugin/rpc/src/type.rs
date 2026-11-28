@@ -12,3 +12,7 @@ pub type SharedRpcInterceptor = Arc<dyn RpcInterceptor>;
 /// Pre-validated JSON-RPC call ready for async execution or immediate short-circuit reply.
 pub(crate) type PreparedRpcCall =
     Result<(RpcHandler, Option<Value>, Option<RpcId>), Option<Box<RpcResponse>>>;
+
+/// Pre-validated borrowed JSON-RPC call ready for async execution or boxed immediate compact reply.
+pub(crate) type PreparedBorrowedCall =
+    Result<(RpcHandler, Option<Value>, Option<RpcId>), Option<Box<CompactRpcResponse>>>;

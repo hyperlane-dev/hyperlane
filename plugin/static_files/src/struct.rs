@@ -31,16 +31,25 @@ pub struct StaticFilesConfig {
 /// Immutable cached static file payload stored inside [`StaticFilesRuntime`].
 #[derive(Clone, Debug)]
 pub(crate) struct CachedFile {
-    /// File contents bytes.
-    pub(crate) bytes: Vec<u8>,
+    /// Shared zero-copy file contents bytes.
+    pub(crate) bytes: Arc<[u8]>,
     /// Precomputed strong `ETag`.
     pub(crate) etag: String,
     /// Resolved MIME `Content-Type`.
     pub(crate) content_type: &'static str,
     /// Optional precompressed `Content-Encoding` (`"br"` or `"gzip"`).
     pub(crate) content_encoding: Option<&'static str>,
-    /// Source file modification timestamp in milliseconds for cache freshness validation.
-    pub(crate) modified_ms: u64,
+}
+
+/// Cached asset entry holding the uncompressed representation plus optional `.br` and `.gz` sidecars.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedRouteEntry {
+    /// Uncompressed file representation.
+    pub(crate) raw: Arc<CachedFile>,
+    /// Optional Brotli precompressed sidecar representation.
+    pub(crate) br: Option<Arc<CachedFile>>,
+    /// Optional Gzip precompressed sidecar representation.
+    pub(crate) gz: Option<Arc<CachedFile>>,
 }
 
 /// Shared interior state of [`StaticFilesRuntime`].

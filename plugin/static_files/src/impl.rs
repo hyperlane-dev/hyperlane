@@ -171,25 +171,113 @@ impl StaticFilesRuntime {
         }
     }
 
-    /// Resolves a verified canonical file path inside `canonical_root`, applying directory index and sidecar selection.
+    /// Selects the best representation from a cached route entry for `enc_mask`.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Relative URL path under mount prefix.
-    /// - `Option<&str>` - Optional `Accept-Encoding` header value.
+    /// - `&CachedRouteEntry` - Cached asset variants.
+    /// - `u8` - Client `Accept-Encoding` sidecar bitmask.
     ///
     /// # Returns
     ///
-    /// - `Option<(PathBuf, &'static str, Option<&'static str>)>` - `(disk_path, content_type, content_encoding)`.
-    async fn resolve_target_file(
+    /// - `Arc<CachedFile>` - Selected representation (`br` > `gzip` > `raw`).
+    #[inline]
+    fn select_cached_variant(entry: &CachedRouteEntry, enc_mask: u8) -> Arc<CachedFile> {
+        if (enc_mask & ENCODING_MASK_BR) != 0
+            && let Some(br_file) = &entry.br
+        {
+            return Arc::clone(br_file);
+        }
+        if (enc_mask & ENCODING_MASK_GZIP) != 0
+            && let Some(gz_file) = &entry.gz
+        {
+            return Arc::clone(gz_file);
+        }
+        Arc::clone(&entry.raw)
+    }
+
+    /// Reads one verified canonical file from disk into an immutable [`CachedFile`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Canonical file path verified inside `canonical_root`.
+    /// - `&'static str` - Resolved MIME content type.
+    /// - `Option<&'static str>` - Optional sidecar `Content-Encoding`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<CachedFile>>` - Loaded file payload, or `None` on I/O failure.
+    async fn read_disk_file(
+        disk_path: &Path,
+        content_type: &'static str,
+        content_encoding: Option<&'static str>,
+    ) -> Option<Arc<CachedFile>> {
+        let meta: Metadata = fs::metadata(disk_path).await.ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let modified_ms: u64 = metadata_modified_ms(&meta);
+        let raw_bytes: Vec<u8> = fs::read(disk_path).await.ok()?;
+        let etag: String = compute_file_etag(raw_bytes.len() as u64, modified_ms);
+        Some(Arc::new(CachedFile {
+            bytes: Arc::from(raw_bytes),
+            etag,
+            content_type,
+            content_encoding,
+        }))
+    }
+
+    /// Probes an optional `.br` or `.gz` sidecar next to `canonical_base`, verifying containment within `canonical_root`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Canonical uncompressed file path.
+    /// - `&str` - Sidecar extension (`".br"` or `".gz"`).
+    /// - `&'static str` - Resolved base MIME content type.
+    /// - `&'static str` - Corresponding `Content-Encoding` token.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<CachedFile>>` - Loaded sidecar representation if present and safe.
+    async fn load_sidecar(
         &self,
-        relative_url: &str,
-        accept_encoding: Option<&str>,
-    ) -> Option<(PathBuf, &'static str, Option<&'static str>)> {
+        canonical_base: &Path,
+        ext: &str,
+        mime: &'static str,
+        encoding: &'static str,
+    ) -> Option<Arc<CachedFile>> {
+        let Self { inner } = self;
+        let mut sidecar_os: OsString = canonical_base.as_os_str().to_os_string();
+        sidecar_os.push(ext);
+        let sidecar_path: PathBuf = PathBuf::from(sidecar_os);
+        let canon_sidecar: PathBuf = fs::canonicalize(&sidecar_path).await.ok()?;
+        if !canon_sidecar.starts_with(&inner.canonical_root) {
+            return None;
+        }
+        Self::read_disk_file(&canon_sidecar, mime, Some(encoding)).await
+    }
+
+    /// Resolves and loads a static asset on cache miss, populating the 64-shard hot cache when within budget.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Validated normalized relative URL path.
+    /// - `usize` - Precomputed shard index for `cache_key`.
+    /// - `u8` - Client `Accept-Encoding` sidecar bitmask.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<CachedFile>>` - Resolved file representation, or `None` when not found/disallowed.
+    async fn resolve_and_cache_miss(
+        &self,
+        cache_key: &str,
+        shard_idx: usize,
+        enc_mask: u8,
+    ) -> Option<Arc<CachedFile>> {
         let Self { inner } = self;
         let candidate: PathBuf = resolve_safe_path(
             &inner.canonical_root,
-            relative_url,
+            cache_key,
             inner.config.get_allow_dotfiles(),
         )?;
         let resolved_base: PathBuf = match fs::metadata(&candidate).await {
@@ -205,98 +293,74 @@ impl StaticFilesRuntime {
             return None;
         }
         let mime: &'static str = mime_for_path(&canonical_base);
-        if inner.config.get_serve_precompressed()
-            && let Some(ae) = accept_encoding
-        {
-            if accepts_encoding(ae, ENCODING_BR) {
-                let mut br_os: OsString = canonical_base.as_os_str().to_os_string();
-                br_os.push(SIDECAR_BR_EXT);
-                let br_path: PathBuf = PathBuf::from(br_os);
-                if let Ok(canon_br) = fs::canonicalize(&br_path).await
-                    && canon_br.starts_with(&inner.canonical_root)
-                    && fs::metadata(&canon_br)
-                        .await
-                        .is_ok_and(|m: Metadata| m.is_file())
-                {
-                    return Some((canon_br, mime, Some(ENCODING_BR)));
-                }
-            }
-            if accepts_encoding(ae, ENCODING_GZIP) {
-                let mut gz_os: OsString = canonical_base.as_os_str().to_os_string();
-                gz_os.push(SIDECAR_GZ_EXT);
-                let gz_path: PathBuf = PathBuf::from(gz_os);
-                if let Ok(canon_gz) = fs::canonicalize(&gz_path).await
-                    && canon_gz.starts_with(&inner.canonical_root)
-                    && fs::metadata(&canon_gz)
-                        .await
-                        .is_ok_and(|m: Metadata| m.is_file())
-                {
-                    return Some((canon_gz, mime, Some(ENCODING_GZIP)));
-                }
-            }
-        }
-        Some((canonical_base, mime, None))
-    }
-
-    /// Loads `disk_path` from the 64-shard hot-file cache (revalidating mtime+size) or disk.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Path` - Canonical target file path.
-    /// - `&'static str` - Resolved MIME content type.
-    /// - `Option<&'static str>` - Optional sidecar `Content-Encoding`.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<Arc<CachedFile>>` - Loaded file entry, or `None` on I/O failure.
-    async fn load_file(
-        &self,
-        disk_path: &Path,
-        content_type: &'static str,
-        content_encoding: Option<&'static str>,
-    ) -> Option<Arc<CachedFile>> {
-        let Self { inner } = self;
-        let meta: Metadata = fs::metadata(disk_path).await.ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let file_len: u64 = meta.len();
-        let modified_ms: u64 = metadata_modified_ms(&meta);
-        let shard_idx: usize = static_cache_shard_index(disk_path);
         let max_cache: usize = inner.config.get_max_cache_bytes();
         let max_file_cache: usize = inner.config.get_max_file_cache_bytes();
-        if max_cache > 0
-            && (file_len as usize) <= max_file_cache
-            && let Ok(guard) = inner.cache_shards[shard_idx].read()
-            && let Some(cached) = guard.get(disk_path)
-            && cached.modified_ms == modified_ms
-            && cached.bytes.len() as u64 == file_len
-        {
-            return Some(Arc::clone(cached));
-        }
-        let bytes: Vec<u8> = fs::read(disk_path).await.ok()?;
-        let etag: String = compute_file_etag(bytes.len() as u64, modified_ms);
-        let file: Arc<CachedFile> = Arc::new(CachedFile {
-            bytes,
-            etag,
-            content_type,
-            content_encoding,
-            modified_ms,
-        });
-        if max_cache > 0 && file.bytes.len() <= max_file_cache {
-            let size: usize = file.bytes.len();
-            if inner.cached_bytes.load(Ordering::Relaxed) + size <= max_cache
-                && let Ok(mut guard) = inner.cache_shards[shard_idx].write()
+        let serve_precompressed: bool = inner.config.get_serve_precompressed();
+        if max_cache == 0 {
+            if serve_precompressed
+                && (enc_mask & ENCODING_MASK_BR) != 0
+                && let Some(br_file) = self
+                    .load_sidecar(&canonical_base, SIDECAR_BR_EXT, mime, ENCODING_BR)
+                    .await
             {
-                if let Some(prev) = guard.insert(disk_path.to_path_buf(), Arc::clone(&file)) {
-                    inner
-                        .cached_bytes
-                        .fetch_sub(prev.bytes.len(), Ordering::Relaxed);
-                }
-                inner.cached_bytes.fetch_add(size, Ordering::Relaxed);
+                return Some(br_file);
             }
+            if serve_precompressed
+                && (enc_mask & ENCODING_MASK_GZIP) != 0
+                && let Some(gz_file) = self
+                    .load_sidecar(&canonical_base, SIDECAR_GZ_EXT, mime, ENCODING_GZIP)
+                    .await
+            {
+                return Some(gz_file);
+            }
+            return Self::read_disk_file(&canonical_base, mime, None).await;
         }
-        Some(file)
+        let raw_file: Arc<CachedFile> = Self::read_disk_file(&canonical_base, mime, None).await?;
+        let br_file: Option<Arc<CachedFile>> = if serve_precompressed {
+            self.load_sidecar(&canonical_base, SIDECAR_BR_EXT, mime, ENCODING_BR)
+                .await
+        } else {
+            None
+        };
+        let gz_file: Option<Arc<CachedFile>> = if serve_precompressed {
+            self.load_sidecar(&canonical_base, SIDECAR_GZ_EXT, mime, ENCODING_GZIP)
+                .await
+        } else {
+            None
+        };
+        let entry: Arc<CachedRouteEntry> = Arc::new(CachedRouteEntry {
+            raw: raw_file,
+            br: br_file,
+            gz: gz_file,
+        });
+        let entry_bytes: usize = entry.raw.bytes.len()
+            + entry
+                .br
+                .as_ref()
+                .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
+            + entry
+                .gz
+                .as_ref()
+                .map_or(0, |f: &Arc<CachedFile>| f.bytes.len());
+        if entry.raw.bytes.len() <= max_file_cache
+            && inner.cached_bytes.load(Ordering::Relaxed) + entry_bytes <= max_cache
+            && let Ok(mut guard) = inner.cache_shards[shard_idx].write()
+        {
+            if let Some(prev) = guard.insert(cache_key.to_owned(), Arc::clone(&entry)) {
+                let prev_bytes: usize = prev.raw.bytes.len()
+                    + prev
+                        .br
+                        .as_ref()
+                        .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
+                    + prev
+                        .gz
+                        .as_ref()
+                        .map_or(0, |f: &Arc<CachedFile>| f.bytes.len());
+                inner.cached_bytes.fetch_sub(prev_bytes, Ordering::Relaxed);
+            }
+            inner.cached_bytes.fetch_add(entry_bytes, Ordering::Relaxed);
+        }
+        Some(Self::select_cached_variant(&entry, enc_mask))
     }
 
     /// Attempts to serve a static asset for `ctx`, populating status, headers, and body.
@@ -309,29 +373,66 @@ impl StaticFilesRuntime {
     ///
     /// - `bool` - `true` when a static file (or `304`/`206`/`416`) was served; `false` otherwise.
     pub async fn serve_context(&self, ctx: &mut Context) -> bool {
+        let Self { inner } = self;
         let is_get: bool = ctx.get_request().get_method().is_get();
         let is_head: bool = ctx.get_request().get_method().is_head();
         if !is_get && !is_head {
             return false;
         }
-        let req_path: String = ctx.get_request().get_path().clone();
-        let Some(relative_url) = self.strip_mount(&req_path) else {
-            return false;
+        let file: Arc<CachedFile> = {
+            let request: &Request = ctx.get_request();
+            let Some(relative_url) = self.strip_mount(request.get_path()) else {
+                return false;
+            };
+            let Some(safe_rel) =
+                validate_and_decode_relative(relative_url, inner.config.get_allow_dotfiles())
+            else {
+                return false;
+            };
+            let cache_key: &str = safe_rel.as_ref();
+            let enc_mask: u8 = if inner.config.get_serve_precompressed() {
+                get_request_header_back_ref(request, ACCEPT_ENCODING)
+                    .map_or(0, accept_encoding_mask)
+            } else {
+                0
+            };
+            let shard_idx: usize = static_cache_shard_index(cache_key);
+            let cached_hit: Option<Arc<CachedFile>> = if inner.config.get_max_cache_bytes() > 0 {
+                inner.cache_shards[shard_idx].read().ok().and_then(
+                    |guard: RwLockReadGuard<
+                        '_,
+                        HashMapXxHash3_64<String, Arc<CachedRouteEntry>>,
+                    >| {
+                        guard.get(cache_key).map(|entry: &Arc<CachedRouteEntry>| {
+                            Self::select_cached_variant(entry, enc_mask)
+                        })
+                    },
+                )
+            } else {
+                None
+            };
+            if let Some(hit) = cached_hit {
+                hit
+            } else {
+                let Some(loaded) = self
+                    .resolve_and_cache_miss(cache_key, shard_idx, enc_mask)
+                    .await
+                else {
+                    return false;
+                };
+                loaded
+            }
         };
-        let accept_encoding: Option<String> =
-            ctx.get_request().try_get_header_back(ACCEPT_ENCODING);
-        let Some((disk_path, mime, encoding)) = self
-            .resolve_target_file(relative_url, accept_encoding.as_deref())
-            .await
-        else {
-            return false;
+        let is_not_modified: bool = get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH)
+            .is_some_and(|inm: &str| if_none_match_matches(inm, &file.etag));
+        let total: usize = file.bytes.len();
+        let range_eval: Option<Option<(usize, usize)>> = if is_not_modified {
+            None
+        } else {
+            get_request_header_back_ref(ctx.get_request(), RANGE)
+                .map(|range_val: &str| parse_byte_range(range_val, total))
         };
-        let Some(file) = self.load_file(&disk_path, mime, encoding).await else {
-            return false;
-        };
-        let if_none_match: Option<String> = ctx.get_request().try_get_header_back(IF_NONE_MATCH);
-        let range_header: Option<String> = ctx.get_request().try_get_header_back(RANGE);
-        let cache_control: &str = self.get_config().get_cache_control();
+        let cache_control: &str = inner.config.get_cache_control();
         let response: &mut Response = ctx.get_mut_response();
         response
             .set_header(CONTENT_TYPE, file.content_type)
@@ -345,43 +446,41 @@ impl StaticFilesRuntime {
                 .set_header(CONTENT_ENCODING, enc)
                 .set_header(VARY, VARY_ACCEPT_ENCODING);
         }
-        if let Some(inm) = if_none_match
-            && if_none_match_matches(&inm, &file.etag)
-        {
+        if is_not_modified {
             response
                 .set_status_code(HttpStatus::NotModified.code())
-                .set_body(Vec::new());
+                .set_body(EMPTY_STR);
             return true;
         }
-        let total: usize = file.bytes.len();
-        if let Some(range_val) = range_header {
-            match parse_byte_range(&range_val, total) {
+        if let Some(parsed_range) = range_eval {
+            let mut cr_buf: [u8; CONTENT_RANGE_STACK_CAP] = [0u8; CONTENT_RANGE_STACK_CAP];
+            match parsed_range {
                 Some((start, end)) => {
-                    let content_range: String = format!("bytes {start}-{end}/{total}");
+                    let cr_str: &str = format_content_range_stack(start, end, total, &mut cr_buf);
                     response
                         .set_status_code(HttpStatus::PartialContent.code())
-                        .set_header(CONTENT_RANGE, content_range);
+                        .set_header(CONTENT_RANGE, cr_str);
                     if is_head {
-                        response.set_body(Vec::new());
+                        response.set_body(EMPTY_STR);
                     } else {
                         response.set_body(&file.bytes[start..=end]);
                     }
                 }
                 None => {
-                    let content_range: String = format!("bytes */{total}");
+                    let cr_str: &str = format_unsatisfiable_range_stack(total, &mut cr_buf);
                     response
                         .set_status_code(HttpStatus::RangeNotSatisfiable.code())
-                        .set_header(CONTENT_RANGE, content_range)
-                        .set_body(Vec::new());
+                        .set_header(CONTENT_RANGE, cr_str)
+                        .set_body(EMPTY_STR);
                 }
             }
             return true;
         }
         response.set_status_code(HttpStatus::Ok.code());
         if is_head {
-            response.set_body(Vec::new());
+            response.set_body(EMPTY_STR);
         } else {
-            response.set_body(file.bytes.clone());
+            response.set_body(file.bytes.as_ref());
         }
         true
     }

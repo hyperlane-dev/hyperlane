@@ -21,11 +21,14 @@ pub(crate) use {r#const::*, r#static::*};
 
 use std::{
     convert::Infallible,
+    fmt::{self, Write},
+    mem::take,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{
         NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
         NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
+    str::from_utf8,
     sync::OnceLock,
 };
 

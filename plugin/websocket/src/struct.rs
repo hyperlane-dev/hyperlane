@@ -1,5 +1,13 @@
 use super::*;
 
+/// Stack-backed `fmt::Write` cursor for zero-allocation broadcast key formatting.
+pub(crate) struct StackKeyWriter<'a> {
+    /// Destination stack byte buffer.
+    pub(crate) buf: &'a mut [u8],
+    /// Current number of written UTF-8 bytes.
+    pub(crate) len: usize,
+}
+
 /// Represents a WebSocket instance.
 ///
 /// This struct manages broadcast capabilities and holds the internal broadcast map

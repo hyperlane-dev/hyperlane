@@ -214,6 +214,47 @@ impl Default for RpcRouter {
     }
 }
 
+/// Inherent constructors for [`CompactRpcResponse`].
+impl CompactRpcResponse {
+    /// Builds a compact success envelope borrowing the static JSON-RPC version string.
+    ///
+    /// # Arguments
+    ///
+    /// - `RpcId` - Correlation identifier.
+    /// - `Value` - Result payload.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Success response envelope.
+    #[inline]
+    pub(crate) fn success(id: RpcId, result: Value) -> Self {
+        Self {
+            result: Some(result),
+            error: None,
+            id,
+        }
+    }
+
+    /// Builds a compact error envelope serialized directly with static framing.
+    ///
+    /// # Arguments
+    ///
+    /// - `RpcId` - Correlation identifier.
+    /// - `RpcError` - Structured error object.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Error response envelope.
+    #[inline]
+    pub(crate) fn failure(id: RpcId, error: RpcError) -> Self {
+        Self {
+            result: None,
+            error: Some(error),
+            id,
+        }
+    }
+}
+
 /// Inherent implementation of [`RpcRouter`].
 impl RpcRouter {
     /// Creates an empty [`RpcRouter`].
@@ -309,27 +350,83 @@ impl RpcRouter {
                 ))));
             }
         };
-        if req.get_jsonrpc() != JSONRPC_VERSION || req.get_method().is_empty() {
-            let id: RpcId = req.try_get_id().unwrap_or(RpcId::Null);
+        let RpcRequest {
+            jsonrpc,
+            method,
+            params,
+            id,
+        }: RpcRequest = req;
+        if jsonrpc != JSONRPC_VERSION || method.is_empty() {
             return Err(Some(Box::new(RpcResponse::failure(
-                id,
+                id.unwrap_or(RpcId::Null),
                 RpcError::invalid_request(),
             ))));
         }
-        let params: Option<Value> = req.try_get_params();
         for interceptor in interceptors {
-            if let Err(err) = interceptor.before_call(req.get_method(), &params) {
-                return Err(req
-                    .try_get_id()
-                    .map(|id: RpcId| Box::new(RpcResponse::failure(id, err))));
+            if let Err(err) = interceptor.before_call(&method, &params) {
+                return Err(id.map(|corr: RpcId| Box::new(RpcResponse::failure(corr, err))));
             }
         }
-        let Some(handler) = methods.get(req.get_method()) else {
-            return Err(req.try_get_id().map(|id: RpcId| {
-                Box::new(RpcResponse::failure(id, RpcError::method_not_found()))
+        let Some(handler) = methods.get(method.as_str()) else {
+            return Err(id.map(|corr: RpcId| {
+                Box::new(RpcResponse::failure(corr, RpcError::method_not_found()))
             }));
         };
-        Ok((Arc::clone(handler), params, req.try_get_id()))
+        Ok((Arc::clone(handler), params, id))
+    }
+
+    /// Resolves one zero-copy [`BorrowedRpcRequest`] into an immediate compact reply or an async handler call.
+    ///
+    /// # Arguments
+    ///
+    /// - `BorrowedRpcRequest<'_>` - Deserialized request envelope borrowing method/version slices.
+    ///
+    /// # Returns
+    ///
+    /// - `PreparedBorrowedCall` - Ready call or short-circuit reply.
+    #[inline]
+    fn prepare_borrowed_call(&self, req: BorrowedRpcRequest<'_>) -> PreparedBorrowedCall {
+        let Self {
+            methods,
+            interceptors,
+        } = self;
+        let BorrowedRpcRequest {
+            jsonrpc,
+            method,
+            params,
+            id,
+        }: BorrowedRpcRequest<'_> = req;
+        let Some(BorrowedStr(method_name)) = method else {
+            return Err(Some(Box::new(CompactRpcResponse::failure(
+                id.unwrap_or(RpcId::Null),
+                RpcError::invalid_request(),
+            ))));
+        };
+        let version_ok: bool = matches!(
+            jsonrpc,
+            Some(BorrowedStr(ref ver)) if ver.as_ref() == JSONRPC_VERSION
+        );
+        if !version_ok || method_name.is_empty() {
+            return Err(Some(Box::new(CompactRpcResponse::failure(
+                id.unwrap_or(RpcId::Null),
+                RpcError::invalid_request(),
+            ))));
+        }
+        let method_str: &str = method_name.as_ref();
+        for interceptor in interceptors {
+            if let Err(err) = interceptor.before_call(method_str, &params) {
+                return Err(id.map(|corr: RpcId| Box::new(CompactRpcResponse::failure(corr, err))));
+            }
+        }
+        let Some(handler) = methods.get(method_str) else {
+            return Err(id.map(|corr: RpcId| {
+                Box::new(CompactRpcResponse::failure(
+                    corr,
+                    RpcError::method_not_found(),
+                ))
+            }));
+        };
+        Ok((Arc::clone(handler), params, id))
     }
 
     /// Dispatches one parsed JSON value representing a single JSON-RPC 2.0 call or notification.
@@ -366,63 +463,109 @@ impl RpcRouter {
     ///
     /// - `Option<Vec<u8>>` - Serialized JSON response bytes, or `None` when every call was a notification.
     pub async fn dispatch_bytes(&self, raw: &[u8], config: &RpcConfig) -> Option<Vec<u8>> {
-        let parsed: Value = match from_slice(raw) {
-            Ok(val) => val,
-            Err(_) => {
-                let err_resp: RpcResponse =
-                    RpcResponse::failure(RpcId::Null, RpcError::parse_error());
-                return Some(encode_rpc_response(&err_resp));
-            }
+        let Some(first_byte) = first_non_ws_byte(raw) else {
+            return Some(PREBUILT_PARSE_ERROR.to_vec());
         };
-        match parsed {
-            Value::Array(items) => {
-                if items.is_empty() {
-                    let err_resp: RpcResponse =
-                        RpcResponse::failure(RpcId::Null, RpcError::invalid_request());
-                    return Some(encode_rpc_response(&err_resp));
+        if first_byte == b'{' {
+            let req: BorrowedRpcRequest<'_> = match from_slice(raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    if err.is_syntax() || err.is_eof() {
+                        return Some(PREBUILT_PARSE_ERROR.to_vec());
+                    }
+                    if from_slice::<IgnoredAny>(raw).is_ok() {
+                        return Some(PREBUILT_INVALID_REQUEST.to_vec());
+                    }
+                    return Some(PREBUILT_PARSE_ERROR.to_vec());
                 }
-                if items.len() > config.get_max_batch_size() {
-                    let err_resp: RpcResponse = RpcResponse::failure(
-                        RpcId::Null,
-                        RpcError::custom(RPC_INVALID_REQUEST, MSG_BATCH_TOO_LARGE, None),
-                    );
-                    return Some(encode_rpc_response(&err_resp));
+            };
+            return match self.prepare_borrowed_call(req) {
+                Ok((handler, params, id_opt)) => {
+                    let outcome: Result<Value, RpcError> = handler(params).await;
+                    let id: RpcId = id_opt?;
+                    let compact: CompactRpcResponse = match outcome {
+                        Ok(value) => CompactRpcResponse::success(id, value),
+                        Err(err) => CompactRpcResponse::failure(id, err),
+                    };
+                    Some(encode_compact_response(&compact))
                 }
-                let mut tasks: Vec<JoinHandle<Option<RpcResponse>>> =
-                    Vec::with_capacity(items.len());
-                for item in items {
-                    let prepared: PreparedRpcCall = self.prepare_call(item);
-                    let handle: JoinHandle<Option<RpcResponse>> = spawn(async move {
-                        match prepared {
-                            Ok((handler, params, id_opt)) => {
-                                let outcome: Result<Value, RpcError> = handler(params).await;
-                                let id: RpcId = id_opt?;
-                                match outcome {
-                                    Ok(value) => Some(RpcResponse::success(id, value)),
-                                    Err(err) => Some(RpcResponse::failure(id, err)),
-                                }
-                            }
-                            Err(immediate) => immediate.map(|resp: Box<RpcResponse>| *resp),
+                Err(immediate) => {
+                    immediate.map(|resp: Box<CompactRpcResponse>| encode_compact_response(&resp))
+                }
+            };
+        }
+        if first_byte == b'[' {
+            let items: Vec<BorrowedBatchItem<'_>> = match from_slice(raw) {
+                Ok(parsed) => parsed,
+                Err(_) => return Some(PREBUILT_PARSE_ERROR.to_vec()),
+            };
+            if items.is_empty() {
+                return Some(PREBUILT_INVALID_REQUEST.to_vec());
+            }
+            if items.len() > config.get_max_batch_size() {
+                return Some(PREBUILT_BATCH_TOO_LARGE.to_vec());
+            }
+            let mut slots: Vec<Option<BatchDispatchSlot>> = Vec::with_capacity(items.len());
+            let mut pending_count: usize = 0;
+            for item in items {
+                match item {
+                    BorrowedBatchItem::Request(req) => match self.prepare_borrowed_call(req) {
+                        Ok((handler, params, id)) => {
+                            pending_count += 1;
+                            slots.push(Some(BatchDispatchSlot::Pending {
+                                future: handler(params),
+                                id,
+                            }));
                         }
-                    });
-                    tasks.push(handle);
-                }
-                let mut responses: Vec<RpcResponse> = Vec::with_capacity(tasks.len());
-                for task in tasks {
-                    if let Ok(Some(resp)) = task.await {
-                        responses.push(resp);
+                        Err(immediate) => {
+                            slots.push(immediate.map(|resp: Box<CompactRpcResponse>| {
+                                BatchDispatchSlot::Ready(*resp)
+                            }));
+                        }
+                    },
+                    BorrowedBatchItem::Invalid(_) => {
+                        slots.push(Some(BatchDispatchSlot::Ready(CompactRpcResponse::failure(
+                            RpcId::Null,
+                            RpcError::invalid_request(),
+                        ))));
                     }
                 }
-                if responses.is_empty() {
-                    None
-                } else {
-                    Some(to_vec(&responses).unwrap_or_default())
-                }
             }
-            single => self
-                .dispatch_value(single)
-                .await
-                .map(|resp: RpcResponse| encode_rpc_response(&resp)),
+            if pending_count > 0 {
+                let mut remaining: usize = pending_count;
+                poll_fn(|cx: &mut task::Context<'_>| {
+                    for slot_opt in slots.iter_mut() {
+                        if let Some(BatchDispatchSlot::Pending { future, .. }) = slot_opt
+                            && let Poll::Ready(outcome) = future.as_mut().poll(cx)
+                        {
+                            let ready_slot: Option<BatchDispatchSlot> = match slot_opt.take() {
+                                Some(BatchDispatchSlot::Pending { id: Some(corr), .. }) => {
+                                    let compact: CompactRpcResponse = match outcome {
+                                        Ok(value) => CompactRpcResponse::success(corr, value),
+                                        Err(err) => CompactRpcResponse::failure(corr, err),
+                                    };
+                                    Some(BatchDispatchSlot::Ready(compact))
+                                }
+                                _ => None,
+                            };
+                            *slot_opt = ready_slot;
+                            remaining -= 1;
+                        }
+                    }
+                    if remaining == 0 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            return encode_ready_batch_slots(&slots);
+        }
+        if from_slice::<IgnoredAny>(raw).is_ok() {
+            Some(PREBUILT_INVALID_REQUEST.to_vec())
+        } else {
+            Some(PREBUILT_PARSE_ERROR.to_vec())
         }
     }
 }
@@ -527,13 +670,14 @@ impl ServerHook for RpcHook {
             Some(payload) => {
                 ctx.get_mut_response()
                     .set_status_code(HttpStatus::Ok.code())
-                    .set_header(CONTENT_TYPE, APPLICATION_JSON)
-                    .set_body(payload);
+                    .set_header(CONTENT_TYPE, APPLICATION_JSON);
+                *ctx.get_mut_response().get_mut_body() = payload;
             }
             None => {
                 ctx.get_mut_response()
                     .set_status_code(HttpStatus::NoContent.code())
-                    .set_body(Vec::new());
+                    .get_mut_body()
+                    .clear();
             }
         }
         let wire: ResponseData = ctx.get_mut_response().build();

@@ -46,6 +46,12 @@ pub(crate) const SSE_COMMENT_PREFIX: &str = ": ";
 /// Default heartbeat comment payload.
 pub(crate) const SSE_HEARTBEAT_COMMENT: &str = "keep-alive";
 
+/// Pre-encoded static SSE keep-alive heartbeat wire frame.
+pub(crate) const SSE_HEARTBEAT_FRAME: &[u8] = b": keep-alive\n\n";
+
+/// Maximum decimal digit length of an unsigned 64-bit integer.
+pub(crate) const U64_DECIMAL_BUF_LEN: usize = 20;
+
 /// Error display text when an [`SseHub`] reaches its topic limit.
 pub(crate) const ERR_TOPIC_LIMIT: &str = "SSE topic limit reached";
 

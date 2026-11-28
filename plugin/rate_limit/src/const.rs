@@ -30,3 +30,18 @@ pub(crate) const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// Fallback key used when no peer address or forwarding header is available.
 pub(crate) const FALLBACK_CLIENT_KEY: &str = "anonymous";
+
+/// Maximum decimal digits needed to format any `u64` on the stack.
+pub(crate) const U64_STACK_BUF_LEN: usize = 20;
+
+/// Stack buffer capacity in bytes for formatting any IPv4 or IPv6 address without heap allocation.
+pub(crate) const IP_STACK_BUF_LEN: usize = 64;
+
+/// Maximum header name length lowercased on the stack before falling back to heap allocation.
+pub(crate) const STACK_HEADER_NAME_LEN: usize = 64;
+
+/// Separator character joining request path and client IP in composite rate-limit keys.
+pub(crate) const KEY_PATH_IP_SEPARATOR: char = '|';
+
+/// Comma delimiter separating addresses in `X-Forwarded-For` headers.
+pub(crate) const XFF_COMMA_DELIMITER: char = ',';

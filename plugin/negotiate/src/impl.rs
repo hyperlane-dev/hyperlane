@@ -117,12 +117,17 @@ impl CompressMiddleware {
     /// # Returns
     ///
     /// - `Option<Compress>` - The coding, or `None` when the client accepts none.
+    #[inline]
     fn negotiated_coding(request: &Request) -> Option<Compress> {
+        let headers: &RequestHeaders = request.get_headers();
+        if let Some(values) = headers.get(ACCEPT_ENCODING) {
+            return parse_accept_encoding_values(values);
+        }
         let mut total_values: usize = 0;
         let mut total_len: usize = 0;
         let mut single: Option<&str> = None;
-        for (key, values) in request.get_headers() {
-            if !key.eq_ignore_ascii_case(ACCEPT_ENCODING) {
+        for (key, values) in headers {
+            if key.len() != ACCEPT_ENCODING.len() || !key.eq_ignore_ascii_case(ACCEPT_ENCODING) {
                 continue;
             }
             for value in values {
@@ -137,12 +142,12 @@ impl CompressMiddleware {
             return None;
         }
         if total_values == 1 {
-            return single.and_then(Compress::from_accept_encoding);
+            return single.and_then(parse_accept_encoding_fast);
         }
         let mut joined: String = String::with_capacity(total_len + total_values);
         let mut first: bool = true;
-        for (key, values) in request.get_headers() {
-            if !key.eq_ignore_ascii_case(ACCEPT_ENCODING) {
+        for (key, values) in headers {
+            if key.len() != ACCEPT_ENCODING.len() || !key.eq_ignore_ascii_case(ACCEPT_ENCODING) {
                 continue;
             }
             for value in values {
@@ -153,7 +158,7 @@ impl CompressMiddleware {
                 first = false;
             }
         }
-        Compress::from_accept_encoding(joined)
+        parse_accept_encoding_fast(&joined)
     }
 }
 
@@ -190,20 +195,26 @@ impl ServerHook for CompressMiddleware {
     ///
     /// - `Status` - Whether the pipeline continues.
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(coding) = Self::negotiated_coding(ctx.get_request()) else {
-            return Status::Continue;
-        };
-        let response: &mut Response = ctx.get_mut_response();
-        if has_response_header_ci(response, CONTENT_ENCODING)
-            || has_no_transform(response)
+        let response: &Response = ctx.get_response();
+        if has_no_body(response.get_status_code())
             || response.get_body().len() < Self::config().get_min_length()
-            || has_no_body(response.get_status_code())
-            || is_event_stream(response)
         {
             return Status::Continue;
         }
+        let Some(coding) = Self::negotiated_coding(ctx.get_request()) else {
+            return Status::Continue;
+        };
+        let state: u8 = inspect_response_for_compress(ctx.get_response());
+        if state == COMPRESS_STATE_SKIP {
+            return Status::Continue;
+        }
+        let response: &mut Response = ctx.get_mut_response();
         response.set_header(CONTENT_ENCODING, coding.as_str());
-        vary_accept_encoding(response);
+        if state == COMPRESS_STATE_ADD_VARY {
+            response.add_header(VARY, VARY_ACCEPT_ENCODING);
+        } else if state == COMPRESS_STATE_SET_VARY {
+            response.set_header(VARY, VARY_ACCEPT_ENCODING);
+        }
         Status::Continue
     }
 }
@@ -339,11 +350,17 @@ impl ConditionalMiddleware {
     /// # Returns
     ///
     /// - `Option<&str>` - Existing `ETag` header value if declared.
+    #[inline]
     fn existing_etag(response: &Response) -> Option<&str> {
-        response
-            .get_headers()
+        let headers: &ResponseHeaders = response.get_headers();
+        if let Some(values) = headers.get(ETAG) {
+            return values.back().map(String::as_str);
+        }
+        headers
             .iter()
-            .find(|(key, _): &(&String, &ResponseHeadersValue)| key.eq_ignore_ascii_case(ETAG))
+            .find(|(key, _): &(&String, &ResponseHeadersValue)| {
+                key.len() == ETAG.len() && key.eq_ignore_ascii_case(ETAG)
+            })
             .and_then(|(_, values): (&String, &ResponseHeadersValue)| {
                 values.back().map(String::as_str)
             })
@@ -394,9 +411,12 @@ impl ServerHook for ConditionalMiddleware {
         let matched: bool = if let Some(existing) = Self::existing_etag(ctx.get_response()) {
             ctx.get_request().matches_if_none_match(existing)
         } else {
-            let computed: EntityTag = EntityTag::strong(ctx.get_response().get_body());
-            let is_match: bool = ctx.get_request().matches_if_none_match(computed.as_str());
-            ctx.get_mut_response().set_header(ETAG, computed.as_str());
+            let mut hasher: XxHash3_64 = XxHash3_64::default();
+            hasher.write(ctx.get_response().get_body());
+            let buf: [u8; 18] = EntityTag::format_strong_bytes(hasher.finish());
+            let etag_str: &str = from_utf8(&buf).unwrap_or_default();
+            let is_match: bool = ctx.get_request().matches_if_none_match(etag_str);
+            ctx.get_mut_response().set_header(ETAG, etag_str);
             is_match
         };
         if matched {

@@ -36,8 +36,8 @@ pub(crate) struct SessionState {
     pub(crate) id: String,
     /// Previous session identifier deleted from the store after [`SessionHandle::regenerate_id`].
     pub(crate) previous_id: Option<String>,
-    /// Key-value session attributes.
-    pub(crate) values: HashMap<String, String>,
+    /// Shared copy-on-write key-value session attributes.
+    pub(crate) values: Arc<HashMap<String, String>>,
     /// `true` when loaded from an existing persisted session.
     pub(crate) existed: bool,
     /// `true` when modified during this request (drives zero-write read optimization).
@@ -46,18 +46,36 @@ pub(crate) struct SessionState {
     pub(crate) destroyed: bool,
 }
 
+/// Precomputed SHA-256 ipad and opad midstates for zero-allocation session cookie HMAC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HmacSha256Key {
+    /// SHA-256 state after compressing the 64-byte `key ^ 0x36` inner pad block.
+    pub(crate) ipad_state: [u32; 8],
+    /// SHA-256 state after compressing the 64-byte `key ^ 0x5c` outer pad block.
+    pub(crate) opad_state: [u32; 8],
+}
+
+/// Shared per-request session handle interior combining a lock-free dirty flag and mutex-protected state.
+#[derive(Debug)]
+pub(crate) struct SessionHandleInner {
+    /// Lock-free dirty flag enabling zero-lock zero-clone read-only response persistence checks.
+    pub(crate) dirty: AtomicBool,
+    /// Protected per-request session state.
+    pub(crate) state: Mutex<SessionState>,
+}
+
 /// Thread-safe handle stored in Hyperlane [`Context`] allowing handlers to read and mutate the active session.
 #[derive(Clone, Debug)]
 pub struct SessionHandle {
-    /// Protected per-request session state.
-    pub(crate) state: Arc<Mutex<SessionState>>,
+    /// Shared per-request handle state.
+    pub(crate) inner: Arc<SessionHandleInner>,
 }
 
 /// Internal record stored inside each shard of [`InMemorySessionStore`].
 #[derive(Clone)]
 pub(crate) struct StoredSession {
-    /// Persisted key-value map.
-    pub(crate) values: HashMap<String, String>,
+    /// Shared immutable snapshot of persisted key-value pairs for zero-clone reads.
+    pub(crate) values: Arc<HashMap<String, String>>,
     /// Expiration Unix timestamp in seconds.
     pub(crate) expires_at_secs: u64,
 }
@@ -79,6 +97,21 @@ pub struct InMemorySessionStore {
     pub(crate) inner: Arc<InMemorySessionStoreInner>,
 }
 
+/// Precompiled cookie template and HMAC key states derived once from [`SessionConfig`].
+#[derive(Clone, Debug)]
+pub(crate) struct SessionCompiled {
+    /// Precomputed HMAC-SHA256 midstates when signing is enabled.
+    pub(crate) hmac_key: Option<HmacSha256Key>,
+    /// Preformatted `"<cookie_name>="` prefix.
+    pub(crate) cookie_prefix: String,
+    /// Preformatted `"; Max-Age=...; Path=...; ..."` suffix matching `CookieBuilder::build`.
+    pub(crate) cookie_suffix: String,
+    /// Preformatted expiration `Set-Cookie` header string for cleared sessions.
+    pub(crate) clear_cookie: String,
+    /// Whether `CookieBuilder::try_build` accepted the configured name and attributes.
+    pub(crate) valid_cookie_config: bool,
+}
+
 /// Process-wide [`SessionPlugin`] singleton storing [`SessionConfig`] and a pluggable [`SessionStore`].
 #[derive(Clone)]
 pub struct SessionPlugin {
@@ -86,6 +119,10 @@ pub struct SessionPlugin {
     pub(crate) config: SessionConfig,
     /// Backing session store.
     pub(crate) store: SharedSessionStore,
+    /// Precompiled HMAC key and `Set-Cookie` templates.
+    pub(crate) compiled: Arc<SessionCompiled>,
+    /// Optional direct handle to the built-in [`InMemorySessionStore`] bypassing boxed async futures.
+    pub(crate) fast_store: Option<InMemorySessionStore>,
 }
 
 /// Opt-in request middleware loading the incoming session cookie into [`SessionHandle`].

@@ -1,115 +1,684 @@
 use super::*;
 
+/// Implements `fmt::Write` for [`StackKeyWriter`].
+impl Write for StackKeyWriter<'_> {
+    /// Copies `s` into the underlying stack byte buffer when capacity permits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - UTF-8 chunk to append.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - `Ok(())` on success or `Err(fmt::Error)` on overflow.
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Self { buf, len } = self;
+        let bytes: &[u8] = s.as_bytes();
+        let next: usize = *len + bytes.len();
+        if next > buf.len() {
+            return Err(fmt::Error);
+        }
+        buf[*len..next].copy_from_slice(bytes);
+        *len = next;
+        Ok(())
+    }
+}
+
 /// Allows `String` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for String {}
+impl BroadcastTypeTrait for String {
+    /// Returns the underlying string slice without formatting or allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Always `Some(self.as_str())`.
+    #[inline(always)]
+    fn as_broadcast_str(&self) -> Option<&str> {
+        Some(self.as_str())
+    }
+
+    /// Writes the string slice directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        f.write_str(self)
+    }
+}
 
 /// Allows string slices to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &str {}
+impl BroadcastTypeTrait for &str {
+    /// Returns this string slice directly without formatting or allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Always `Some(self)`.
+    #[inline(always)]
+    fn as_broadcast_str(&self) -> Option<&str> {
+        Some(self)
+    }
+
+    /// Writes the string slice directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        f.write_str(self)
+    }
+}
 
 /// Allows `char` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for char {}
+impl BroadcastTypeTrait for char {
+    /// Writes this `char` directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        f.write_char(*self)
+    }
+}
 
 /// Allows `bool` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for bool {}
+impl BroadcastTypeTrait for bool {
+    /// Writes this `bool` directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `i8` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for i8 {}
+impl BroadcastTypeTrait for i8 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `i16` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for i16 {}
+impl BroadcastTypeTrait for i16 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `i32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for i32 {}
+impl BroadcastTypeTrait for i32 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `i64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for i64 {}
+impl BroadcastTypeTrait for i64 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `i128` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for i128 {}
+impl BroadcastTypeTrait for i128 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `isize` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for isize {}
+impl BroadcastTypeTrait for isize {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `u8` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for u8 {}
+impl BroadcastTypeTrait for u8 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `u16` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for u16 {}
+impl BroadcastTypeTrait for u16 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `u32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for u32 {}
+impl BroadcastTypeTrait for u32 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `u64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for u64 {}
+impl BroadcastTypeTrait for u64 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `u128` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for u128 {}
+impl BroadcastTypeTrait for u128 {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `usize` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for usize {}
+impl BroadcastTypeTrait for usize {
+    /// Writes this integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `f32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for f32 {}
+impl BroadcastTypeTrait for f32 {
+    /// Writes this float directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `f64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for f64 {}
+impl BroadcastTypeTrait for f64 {
+    /// Writes this float directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `IpAddr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for IpAddr {}
+impl BroadcastTypeTrait for IpAddr {
+    /// Writes this IP address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `Ipv4Addr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for Ipv4Addr {}
+impl BroadcastTypeTrait for Ipv4Addr {
+    /// Writes this IPv4 address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `Ipv6Addr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for Ipv6Addr {}
+impl BroadcastTypeTrait for Ipv6Addr {
+    /// Writes this IPv6 address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `SocketAddr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for SocketAddr {}
+impl BroadcastTypeTrait for SocketAddr {
+    /// Writes this socket address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroU8` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroU8 {}
+impl BroadcastTypeTrait for NonZeroU8 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroU16` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroU16 {}
+impl BroadcastTypeTrait for NonZeroU16 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroU32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroU32 {}
+impl BroadcastTypeTrait for NonZeroU32 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroU64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroU64 {}
+impl BroadcastTypeTrait for NonZeroU64 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroU128` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroU128 {}
+impl BroadcastTypeTrait for NonZeroU128 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroUsize` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroUsize {}
+impl BroadcastTypeTrait for NonZeroUsize {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroI8` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroI8 {}
+impl BroadcastTypeTrait for NonZeroI8 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroI16` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroI16 {}
+impl BroadcastTypeTrait for NonZeroI16 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroI32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroI32 {}
+impl BroadcastTypeTrait for NonZeroI32 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroI64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroI64 {}
+impl BroadcastTypeTrait for NonZeroI64 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroI128` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroI128 {}
+impl BroadcastTypeTrait for NonZeroI128 {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `NonZeroIsize` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for NonZeroIsize {}
+impl BroadcastTypeTrait for NonZeroIsize {
+    /// Writes this non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
 
 /// Allows `Infallible` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for Infallible {}
 
 /// Allows references to `String` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &String {}
+impl BroadcastTypeTrait for &String {
+    /// Returns the referenced string slice directly without formatting or allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Always `Some(self.as_str())`.
+    #[inline(always)]
+    fn as_broadcast_str(&self) -> Option<&str> {
+        Some(self.as_str())
+    }
+
+    /// Writes the referenced string directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        f.write_str(self)
+    }
+}
 
 /// Allows double references to string slices to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &&str {}
+impl BroadcastTypeTrait for &&str {
+    /// Returns the referenced string slice directly without formatting or allocation.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Always `Some(self)`.
+    #[inline(always)]
+    fn as_broadcast_str(&self) -> Option<&str> {
+        Some(self)
+    }
+
+    /// Writes the referenced string slice directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        f.write_str(self)
+    }
+}
 
 /// Allows references to `char` to be used as broadcast identifiers.
 impl BroadcastTypeTrait for &char {}
@@ -276,6 +845,136 @@ impl<B> BroadcastType<B>
 where
     B: BroadcastTypeTrait,
 {
+    /// Slow-path formatter handling non-string identifiers or keys exceeding [`STACK_KEY_BUF_LEN`].
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Closure receiving the formatted room key.
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Value returned by `op`.
+    #[cold]
+    #[inline(never)]
+    fn with_key_slow<R, F>(&self, op: F) -> R
+    where
+        F: FnOnce(&str) -> R,
+    {
+        match self {
+            BroadcastType::PointToPoint(key1, key2) => {
+                let (first_key, second_key): (&B, &B) = if key1 <= key2 {
+                    (key1, key2)
+                } else {
+                    (key2, key1)
+                };
+                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+                let mut writer: StackKeyWriter<'_> = StackKeyWriter {
+                    buf: &mut stack,
+                    len: 0,
+                };
+                let fits: bool = writer.write_str(POINT_TO_POINT_PREFIX).is_ok()
+                    && first_key.write_broadcast_key(&mut writer).is_ok()
+                    && writer.write_char('-').is_ok()
+                    && second_key.write_broadcast_key(&mut writer).is_ok();
+                if fits {
+                    let written: usize = writer.len;
+                    if let Ok(key) = from_utf8(&stack[..written]) {
+                        return op(key);
+                    }
+                }
+                let mut key: String = String::with_capacity(STACK_KEY_BUF_LEN * 2);
+                key.push_str(POINT_TO_POINT_PREFIX);
+                let _: fmt::Result = first_key.write_broadcast_key(&mut key);
+                key.push('-');
+                let _: fmt::Result = second_key.write_broadcast_key(&mut key);
+                op(&key)
+            }
+            BroadcastType::PointToGroup(group_key) => {
+                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+                let mut writer: StackKeyWriter<'_> = StackKeyWriter {
+                    buf: &mut stack,
+                    len: 0,
+                };
+                let fits: bool = writer.write_str(POINT_TO_GROUP_PREFIX).is_ok()
+                    && group_key.write_broadcast_key(&mut writer).is_ok();
+                if fits {
+                    let written: usize = writer.len;
+                    if let Ok(key) = from_utf8(&stack[..written]) {
+                        return op(key);
+                    }
+                }
+                let mut key: String = String::with_capacity(STACK_KEY_BUF_LEN * 2);
+                key.push_str(POINT_TO_GROUP_PREFIX);
+                let _: fmt::Result = group_key.write_broadcast_key(&mut key);
+                op(&key)
+            }
+            BroadcastType::Unknown => op(EMPTY_STR),
+        }
+    }
+
+    /// Formats this broadcast type's key into a stack buffer when it fits and passes the `&str` to `op`.
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Closure receiving the borrowed formatted room key.
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Value returned by `op`.
+    #[inline(always)]
+    pub(crate) fn with_key<R, F>(&self, op: F) -> R
+    where
+        F: FnOnce(&str) -> R,
+    {
+        match self {
+            BroadcastType::PointToGroup(group_key) => {
+                if let Some(group_str) = group_key.as_broadcast_str() {
+                    let prefix: &[u8] = POINT_TO_GROUP_PREFIX.as_bytes();
+                    let group_bytes: &[u8] = group_str.as_bytes();
+                    let total: usize = prefix.len() + group_bytes.len();
+                    if total <= STACK_KEY_BUF_LEN {
+                        let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+                        stack[..prefix.len()].copy_from_slice(prefix);
+                        stack[prefix.len()..total].copy_from_slice(group_bytes);
+                        if let Ok(key) = from_utf8(&stack[..total]) {
+                            return op(key);
+                        }
+                    }
+                }
+                self.with_key_slow(op)
+            }
+            BroadcastType::PointToPoint(key1, key2) => {
+                let (first_key, second_key): (&B, &B) = if key1 <= key2 {
+                    (key1, key2)
+                } else {
+                    (key2, key1)
+                };
+                if let (Some(first_str), Some(second_str)) =
+                    (first_key.as_broadcast_str(), second_key.as_broadcast_str())
+                {
+                    let prefix: &[u8] = POINT_TO_POINT_PREFIX.as_bytes();
+                    let a: &[u8] = first_str.as_bytes();
+                    let b: &[u8] = second_str.as_bytes();
+                    let total: usize = prefix.len() + a.len() + 1 + b.len();
+                    if total <= STACK_KEY_BUF_LEN {
+                        let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+                        let p1: usize = prefix.len();
+                        let p2: usize = p1 + a.len();
+                        stack[..p1].copy_from_slice(prefix);
+                        stack[p1..p2].copy_from_slice(a);
+                        stack[p2] = b'-';
+                        stack[p2 + 1..total].copy_from_slice(b);
+                        if let Ok(key) = from_utf8(&stack[..total]) {
+                            return op(key);
+                        }
+                    }
+                }
+                self.with_key_slow(op)
+            }
+            BroadcastType::Unknown => op(EMPTY_STR),
+        }
+    }
+
     /// Generates a unique key string for a given broadcast type.
     ///
     /// For point-to-point types, the keys are sorted to ensure consistent key generation
@@ -290,33 +989,36 @@ where
     /// - `String` - The unique key string for the broadcast type.
     #[inline(always)]
     pub fn get_key(broadcast_type: BroadcastType<B>) -> String {
-        match broadcast_type {
+        match &broadcast_type {
+            BroadcastType::PointToGroup(group_key) => {
+                if let Some(group_str) = group_key.as_broadcast_str() {
+                    let mut key: String =
+                        String::with_capacity(POINT_TO_GROUP_PREFIX.len() + group_str.len());
+                    key.push_str(POINT_TO_GROUP_PREFIX);
+                    key.push_str(group_str);
+                    return key;
+                }
+                broadcast_type.with_key_slow(|key: &str| key.to_owned())
+            }
             BroadcastType::PointToPoint(key1, key2) => {
-                let (first_key, second_key): (B, B) = if key1 <= key2 {
+                let (first_key, second_key): (&B, &B) = if key1 <= key2 {
                     (key1, key2)
                 } else {
                     (key2, key1)
                 };
-                let first_str: String = first_key.to_string();
-                let second_str: String = second_key.to_string();
-                let mut key: String = String::with_capacity(
-                    POINT_TO_POINT_KEY.len() + first_str.len() + second_str.len() + 2,
-                );
-                key.push_str(POINT_TO_POINT_KEY);
-                key.push('-');
-                key.push_str(&first_str);
-                key.push('-');
-                key.push_str(&second_str);
-                key
-            }
-            BroadcastType::PointToGroup(group_key) => {
-                let group_str: String = group_key.to_string();
-                let mut key: String =
-                    String::with_capacity(POINT_TO_GROUP_KEY.len() + group_str.len() + 1);
-                key.push_str(POINT_TO_GROUP_KEY);
-                key.push('-');
-                key.push_str(&group_str);
-                key
+                if let (Some(first_str), Some(second_str)) =
+                    (first_key.as_broadcast_str(), second_key.as_broadcast_str())
+                {
+                    let mut key: String = String::with_capacity(
+                        POINT_TO_POINT_PREFIX.len() + first_str.len() + second_str.len() + 1,
+                    );
+                    key.push_str(POINT_TO_POINT_PREFIX);
+                    key.push_str(first_str);
+                    key.push('-');
+                    key.push_str(second_str);
+                    return key;
+                }
+                broadcast_type.with_key_slow(|key: &str| key.to_owned())
             }
             BroadcastType::Unknown => String::new(),
         }
@@ -788,86 +1490,6 @@ impl WebSocket {
         Self::default()
     }
 
-    /// Subscribes to a broadcast type or inserts a new one if it doesn't exist.
-    ///
-    /// # Type Parameters
-    ///
-    /// - `BroadcastTypeTrait`: The type implementing `BroadcastTypeTrait`.
-    ///
-    /// # Arguments
-    ///
-    /// - `BroadcastType<B>` - The broadcast type to subscribe to.
-    /// - `Capacity` - The capacity for the broadcast sender if a new one is inserted.
-    ///
-    /// # Returns
-    ///
-    /// - `BroadcastMapReceiver<Vec<u8>>` - A broadcast map receiver for the specified broadcast type.
-    #[inline(always)]
-    fn subscribe_unwrap_or_insert<B>(
-        &self,
-        broadcast_type: BroadcastType<B>,
-        capacity: Capacity,
-    ) -> BroadcastMapReceiver<Vec<u8>>
-    where
-        B: BroadcastTypeTrait,
-    {
-        let key: String = BroadcastType::get_key(broadcast_type);
-        self.get_broadcast_map().subscribe_or_insert(&key, capacity)
-    }
-
-    /// Subscribes to a point-to-point broadcast.
-    ///
-    /// # Type Parameters
-    ///
-    /// - `BroadcastTypeTrait`: The type implementing `BroadcastTypeTrait`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&B` - The first identifier for the point-to-point communication.
-    /// - `&B` - The second identifier for the point-to-point communication.
-    /// - `Capacity` - The capacity for the broadcast sender.
-    ///
-    /// # Returns
-    ///
-    /// - `BroadcastMapReceiver<Vec<u8>>` - A broadcast map receiver for the point-to-point broadcast.
-    #[inline(always)]
-    fn point_to_point<B>(
-        &self,
-        key1: &B,
-        key2: &B,
-        capacity: Capacity,
-    ) -> BroadcastMapReceiver<Vec<u8>>
-    where
-        B: BroadcastTypeTrait,
-    {
-        self.subscribe_unwrap_or_insert(
-            BroadcastType::PointToPoint(key1.clone(), key2.clone()),
-            capacity,
-        )
-    }
-
-    /// Subscribes to a point-to-group broadcast.
-    ///
-    /// # Type Parameters
-    ///
-    /// - `BroadcastTypeTrait`: The type implementing `BroadcastTypeTrait`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&B` - The identifier for the group.
-    /// - `Capacity` - The capacity for the broadcast sender.
-    ///
-    /// # Returns
-    ///
-    /// - `BroadcastMapReceiver<Vec<u8>>` - A broadcast map receiver for the point-to-group broadcast.
-    #[inline(always)]
-    fn point_to_group<B>(&self, key: &B, capacity: Capacity) -> BroadcastMapReceiver<Vec<u8>>
-    where
-        B: BroadcastTypeTrait,
-    {
-        self.subscribe_unwrap_or_insert(BroadcastType::PointToGroup(key.clone()), capacity)
-    }
-
     /// Retrieves the current receiver count for a given broadcast type.
     ///
     /// # Type Parameters
@@ -886,8 +1508,8 @@ impl WebSocket {
     where
         B: BroadcastTypeTrait,
     {
-        let key: String = BroadcastType::get_key(broadcast_type);
-        self.get_broadcast_map().receiver_count(&key).unwrap_or(0)
+        broadcast_type
+            .with_key(|key: &str| self.get_broadcast_map().receiver_count(key).unwrap_or(0))
     }
 
     /// Calculates the receiver count before a connection is established.
@@ -966,8 +1588,7 @@ impl WebSocket {
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
     {
-        let key: String = BroadcastType::get_key(broadcast_type);
-        self.get_broadcast_map().try_send(&key, data.into())
+        broadcast_type.with_key(|key: &str| self.get_broadcast_map().try_send(key, data.into()))
     }
 
     /// Sends data to all active receivers for a given broadcast type.
@@ -1028,15 +1649,13 @@ impl WebSocket {
             sended_hook,
             closed_hook,
         }: WebSocketConfig<'_, B> = websocket_config;
-        let mut receiver: Receiver<Vec<u8>> = match &broadcast_type {
-            BroadcastType::PointToPoint(key1, key2) => self.point_to_point(key1, key2, capacity),
-            BroadcastType::PointToGroup(key) => self.point_to_group(key, capacity),
-            BroadcastType::Unknown => {
-                stream.set_closed(true);
-                return;
-            }
-        };
+        if matches!(broadcast_type, BroadcastType::Unknown) {
+            stream.set_closed(true);
+            return;
+        }
         let key: String = BroadcastType::get_key(broadcast_type);
+        let mut receiver: Receiver<Vec<u8>> =
+            self.get_broadcast_map().subscribe_or_insert(&key, capacity);
         let mut closed_called: bool = false;
         if connected_hook(stream, ctx).await.is_continue() {
             loop {
@@ -1052,10 +1671,10 @@ impl WebSocket {
                             }
                         } else {
                             closed_called = true;
-                            ctx.get_mut_response().set_body(Vec::new());
+                            ctx.get_mut_response().get_mut_body().clear();
                             closed_hook(stream, ctx).await;
-                            let body: ResponseBody = ctx.get_response().get_body().clone();
-                            if !body.is_empty() {
+                            if !ctx.get_response().get_body().is_empty() {
+                                let body: ResponseBody = ctx.get_response().get_body().clone();
                                 let _: Result<Option<ReceiverCount>, SendError<Vec<u8>>> =
                                     self.get_broadcast_map().try_send(&key, body);
                                 let _: Status = sended_hook(stream, ctx).await;
@@ -1079,10 +1698,10 @@ impl WebSocket {
             }
         }
         if !closed_called {
-            ctx.get_mut_response().set_body(Vec::new());
+            ctx.get_mut_response().get_mut_body().clear();
             closed_hook(stream, ctx).await;
-            let body: ResponseBody = ctx.get_response().get_body().clone();
-            if !body.is_empty() {
+            if !ctx.get_response().get_body().is_empty() {
+                let body: ResponseBody = take(ctx.get_mut_response().get_mut_body());
                 let _: Result<Option<ReceiverCount>, SendError<Vec<u8>>> =
                     self.get_broadcast_map().try_send(&key, body);
             }
