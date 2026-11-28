@@ -324,7 +324,13 @@ where
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this: &mut Self = self.get_mut();
-        if let Poll::Ready(Err(error)) = this.poll_flush_out(context) {
+        let has_pending_out: bool = {
+            let Self {
+                out_pos, out_len, ..
+            } = this;
+            *out_pos < *out_len
+        };
+        if has_pending_out && let Poll::Ready(Err(error)) = this.poll_flush_out(context) {
             return Poll::Ready(Err(error));
         }
         {
@@ -465,6 +471,14 @@ where
                 this.discard_incoming(discard);
                 match action {
                     Ok(1) => {
+                        let Self {
+                            in_len,
+                            needs_process,
+                            ..
+                        } = this;
+                        if *in_len == 0 {
+                            *needs_process = false;
+                        }
                         if buffer.filled().len() > initial_filled {
                             return Poll::Ready(Ok(()));
                         }

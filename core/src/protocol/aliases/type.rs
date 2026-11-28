@@ -4,7 +4,7 @@ use super::*;
 pub(crate) type ProtocolHeaders = HeaderMap;
 
 /// The HTTP/2 connection half shared by every request stream of one connection.
-pub(crate) type ConnectionH2<T> = h2::server::Connection<T, Bytes>;
+pub(crate) type ConnectionH2<T> = h2::server::Connection<T, H2BodyBuf>;
 
 /// The failure one HTTP/2 stream operation reports.
 pub(crate) type H2Error = h2::Error;
@@ -13,10 +13,10 @@ pub(crate) type H2Error = h2::Error;
 pub(crate) type H2RecvStream = h2::RecvStream;
 
 /// The stream half carrying the body of one HTTP/2 response.
-pub(crate) type H2SendStream = h2::SendStream<Bytes>;
+pub(crate) type H2SendStream = h2::SendStream<H2BodyBuf>;
 
 /// The response head sender for an incoming HTTP/2 request.
-pub(crate) type H2SendResponse = SendResponse<Bytes>;
+pub(crate) type H2SendResponse = SendResponse<H2BodyBuf>;
 
 /// The HTTP/2 server handshake builder.
 pub(crate) type H2ServerBuilder = Builder;

@@ -1,26 +1,12 @@
 use super::*;
 
-/// The decoded head and body of one protocol request.
-///
-/// HTTP/2 and HTTP/3 both deliver a request as a protocol head plus a body that
-/// has already been collected under the connection's limits, and both are turned
-/// into the same framework request here. The parts travel as one value because
-/// they only mean anything together: a method without the URI it was sent to, or
-/// a body without the `content-length` header that declared it, describes no
-/// request at all.
-///
-/// The head parts are taken by value because the request is built once and never
-/// read again by the protocol path. This owns the head parts and the collected
-/// body; the conversion borrows the URI and the headers out of those owned
-/// parts.
+/// Extracted HTTP/2 framing metadata produced while populating a framework [`Request`] in one pass.
 #[derive(Debug)]
-pub(crate) struct ProtocolRequestHead {
-    /// The real protocol version to stamp on the request.
-    pub(crate) version: HttpVersion,
-    /// The request method decoded by the protocol library.
-    pub(crate) method: ProtocolMethod,
-    /// The decoded request head, carrying the URI and the headers.
-    pub(crate) parts: Parts,
-    /// The already collected request body.
-    pub(crate) body: Vec<u8>,
+pub(crate) struct H2PreparedRequest {
+    /// Validated `content-length` header value when declared by the peer.
+    pub(crate) declared_content_length: Option<usize>,
+    /// Whether the request carries an unparameterized `expect: 100-continue` token.
+    pub(crate) expect_continue: bool,
+    /// Deferred non-framing head validation error checked after body framing completes.
+    pub(crate) deferred_error: Option<RequestError>,
 }

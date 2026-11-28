@@ -32,22 +32,28 @@ pub(crate) fn route_quic_datagram(packet: &[u8], shard_count: usize) -> usize {
     usize::from(first_cid_byte) % shard_count
 }
 
-/// Polls one batch of incoming datagrams from the exclusively bound OS UDP socket.
+/// Polls one batch of incoming datagrams from the exclusively bound OS UDP socket,
+/// checking the pinned shutdown future only when the socket has no datagrams ready.
 ///
 /// # Arguments
 ///
 /// - `&Arc<dyn AsyncUdpSocket>` - The real OS UDP socket.
 /// - `&mut [Vec<u8>]` - Preallocated receive storage buffers.
 /// - `&mut [RecvMeta]` - Output metadata slice.
+/// - `Pin<&mut F>` - Pinned shutdown watch future polled lazily on `Poll::Pending`.
 ///
 /// # Returns
 ///
-/// - `io::Result<usize>` - Number of received buffer entries.
-async fn recv_udp_batch(
+/// - `Option<io::Result<usize>>` - Received datagram count, or `None` when shutdown triggered.
+async fn recv_udp_batch_or_shutdown<F>(
     real_socket: &Arc<dyn AsyncUdpSocket>,
     buffers: &mut [Vec<u8>],
     metas: &mut [RecvMeta],
-) -> io::Result<usize> {
+    mut shutdown_fut: Pin<&mut F>,
+) -> Option<io::Result<usize>>
+where
+    F: Future,
+{
     poll_fn(|cx: &mut task::Context<'_>| {
         let mut slices: [MaybeUninit<IoSliceMut<'_>>; BATCH_SIZE] =
             [const { MaybeUninit::uninit() }; BATCH_SIZE];
@@ -60,7 +66,15 @@ async fn recv_udp_batch(
         let slice_refs: &mut [IoSliceMut<'_>] = unsafe {
             slice::from_raw_parts_mut(slices.as_mut_ptr().cast::<IoSliceMut<'_>>(), count)
         };
-        real_socket.poll_recv(cx, slice_refs, &mut metas[..count])
+        match real_socket.poll_recv(cx, slice_refs, &mut metas[..count]) {
+            Poll::Ready(result) => Poll::Ready(Some(result)),
+            Poll::Pending => {
+                if shutdown_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            }
+        }
     })
     .await
 }
@@ -84,21 +98,70 @@ async fn run_quic_shard_dispatcher(
     let shard_count: usize = queues.len();
     let mut wakers_to_wake: [Option<Waker>; 64] = [const { None }; 64];
     let mut local_pool: Vec<Vec<u8>> = Vec::with_capacity(QUIC_SHARD_POOL_CAP);
+    let max_local_pool: usize = QUIC_SHARD_POOL_CAP.saturating_mul(2);
     let mut staged: Vec<Vec<ShardDatagram>> = (0..shard_count)
         .map(|_: usize| Vec::with_capacity(BATCH_SIZE))
         .collect();
+    let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_rx.changed());
     loop {
-        let batch_res: Option<io::Result<usize>> = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => None,
-            received = recv_udp_batch(&real_socket, &mut buffers, &mut metas) => Some(received),
-        };
-        let Some(received) = batch_res else {
+        let Some(received) = recv_udp_batch_or_shutdown(
+            &real_socket,
+            &mut buffers,
+            &mut metas,
+            shutdown_fut.as_mut(),
+        )
+        .await
+        else {
             break;
         };
         let Ok(count) = received else {
             continue;
         };
+        if count == 1 {
+            let meta: RecvMeta = metas[0];
+            let total_len: usize = meta.len.min(buffers[0].len());
+            if total_len == 0 {
+                continue;
+            }
+            let stride: usize = meta.stride.max(1);
+            if stride >= total_len {
+                let slice: &[u8] = &buffers[0][..total_len];
+                let shard_idx: usize = route_quic_datagram(slice, shard_count);
+                let mut seg_meta: RecvMeta = meta;
+                seg_meta.len = total_len;
+                seg_meta.stride = total_len;
+                let mut payload: Vec<u8> = local_pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(total_len.max(QUIC_DATAGRAM_INIT_CAP)));
+                payload.clear();
+                payload.extend_from_slice(slice);
+                let waker: Option<Waker> = if let Ok(mut q) = queues[shard_idx].lock() {
+                    if q.queue.len() < QUIC_SHARD_QUEUE_CAP {
+                        q.queue.push_back(ShardDatagram {
+                            data: payload,
+                            meta: seg_meta,
+                        });
+                    } else if local_pool.len() < max_local_pool
+                        && payload.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4
+                    {
+                        payload.clear();
+                        local_pool.push(payload);
+                    }
+                    if local_pool.len() < max_local_pool && !q.pool.is_empty() {
+                        let pull: usize = (max_local_pool - local_pool.len()).min(q.pool.len());
+                        let split: usize = q.pool.len() - pull;
+                        local_pool.extend(q.pool.drain(split..));
+                    }
+                    q.waker.take()
+                } else {
+                    None
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                continue;
+            }
+        }
         let mut touched_mask: u64 = 0;
         for idx in 0..count {
             let meta: RecvMeta = metas[idx];
@@ -132,7 +195,6 @@ async fn run_quic_shard_dispatcher(
         }
         let mut wake_mask: u64 = 0;
         let mut iter_mask: u64 = touched_mask;
-        let max_local_pool: usize = QUIC_SHARD_POOL_CAP.saturating_mul(2);
         while iter_mask != 0 {
             let shard_idx: usize = iter_mask.trailing_zeros() as usize;
             iter_mask &= iter_mask - 1;
@@ -197,10 +259,11 @@ async fn run_quic_shard_dispatcher(
 /// - `Arc<TransportConfig>` - Shared transport configuration for every QUIC endpoint shard.
 fn build_quic_transport_config() -> Arc<TransportConfig> {
     let mut transport: TransportConfig = TransportConfig::default();
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(512));
-    transport.stream_receive_window(VarInt::from_u32(256 * 1024));
-    transport.receive_window(VarInt::from_u32(2 * 1024 * 1024));
-    transport.send_window(2 * 1024 * 1024);
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(1024));
+    transport.stream_receive_window(VarInt::from_u32(512 * 1024));
+    transport.receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    transport.send_window(4 * 1024 * 1024);
+    transport.send_fairness(false);
     transport.datagram_receive_buffer_size(None);
     Arc::new(transport)
 }
@@ -270,7 +333,7 @@ pub(crate) fn create_quic_endpoint_set(
         .try_clone()
         .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
     let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
-    let tx_socket: Arc<dyn AsyncUdpSocket> = runtime
+    let real_socket: Arc<dyn AsyncUdpSocket> = runtime
         .wrap_udp_socket(std_udp)
         .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
     let mut queues: Vec<Arc<Mutex<ShardQueueState>>> = Vec::with_capacity(shard_count);
@@ -283,9 +346,8 @@ pub(crate) fn create_quic_endpoint_set(
             closed: false,
         }));
         let shard_socket: Arc<ShardUdpSocket> = Arc::new(ShardUdpSocket {
-            real_socket: Arc::clone(&tx_socket),
+            real_socket: Arc::clone(&real_socket),
             queue: Arc::clone(&queue),
-            recycle: Mutex::new(Vec::with_capacity(BATCH_SIZE)),
         });
         let mut endpoint_config: EndpointConfig = EndpointConfig::default();
         let shard_id: u8 = shard_idx as u8;
@@ -315,16 +377,14 @@ pub(crate) fn create_quic_endpoint_set(
     let dispatcher: ThreadJoinHandle<()> = ThreadBuilder::new()
         .name(QUIC_DISPATCHER_THREAD_NAME.to_owned())
         .spawn(move || {
-            let Ok(rx_runtime) = RuntimeBuilder::new_current_thread().enable_io().build() else {
-                return;
-            };
-            rx_runtime.block_on(async move {
-                let rx_quinn_rt: TokioRuntime = TokioRuntime;
-                let Ok(rx_socket) = rx_quinn_rt.wrap_udp_socket(rx_udp) else {
-                    return;
-                };
-                run_quic_shard_dispatcher(rx_socket, queues, stop_rx).await;
-            });
+            if let Ok(rx_runtime) = RuntimeBuilder::new_current_thread().enable_io().build() {
+                rx_runtime.block_on(async move {
+                    let rx_rt: Arc<dyn Runtime> = Arc::new(TokioRuntime);
+                    if let Ok(rx_socket) = rx_rt.wrap_udp_socket(rx_udp) {
+                        run_quic_shard_dispatcher(rx_socket, queues, stop_rx).await;
+                    }
+                });
+            }
         })
         .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
     Ok(QuicEndpointSet {

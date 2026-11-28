@@ -101,17 +101,67 @@ pub(crate) fn continue_response() -> ProtocolResponse<()> {
 ///
 /// - `Option<usize>` - The byte offset where the body starts, when a complete
 pub fn find_head_end(buffer: &[u8]) -> Option<usize> {
-    let mut index: usize = 0;
-    while index < buffer.len() {
-        let rest: &[u8] = &buffer[index..];
-        let line_len: usize = find_line_end(rest)?;
-        let is_blank: bool = rest[..line_len]
-            .iter()
-            .all(|byte: &u8| *byte == CR_U8 || *byte == LF_U8);
+    let len: usize = buffer.len();
+    let mut line_start: usize = 0;
+    while line_start < len {
+        let offset: usize = find_lf_offset(&buffer[line_start..])?;
+        let lf_index: usize = line_start + offset;
+        let is_blank: bool = offset == 0
+            || (offset == 1 && buffer[line_start] == CR_U8)
+            || (buffer[line_start] == CR_U8
+                && buffer[line_start..lf_index]
+                    .iter()
+                    .all(|byte: &u8| *byte == CR_U8));
         if is_blank {
-            return Some(index + line_len);
+            return Some(lf_index + 1);
         }
-        index += line_len;
+        line_start = lf_index + 1;
+    }
+    None
+}
+
+/// Finds the offset of the next `\n` byte using 8-byte SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The byte slice to search.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Index of the first `\n` byte, if present.
+#[inline(always)]
+fn find_lf_offset(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut index: usize = 0;
+    while index + 8 <= len {
+        let word: u64 = u64::from_ne_bytes([
+            bytes[index],
+            bytes[index + 1],
+            bytes[index + 2],
+            bytes[index + 3],
+            bytes[index + 4],
+            bytes[index + 5],
+            bytes[index + 6],
+            bytes[index + 7],
+        ]);
+        let xored: u64 = word ^ PROTOCOL_SWAR_LF_MASK;
+        let has_match: u64 =
+            xored.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored & PROTOCOL_SWAR_HI_BITS;
+        if has_match != 0 {
+            let bit_index: usize = if cfg!(target_endian = "little") {
+                has_match.trailing_zeros() as usize
+            } else {
+                has_match.leading_zeros() as usize
+            };
+            return Some(index + (bit_index >> 3));
+        }
+        index += 8;
+    }
+    while index < len {
+        if bytes[index] == LF_U8 {
+            return Some(index);
+        }
+        index += 1;
     }
     None
 }
@@ -125,11 +175,9 @@ pub fn find_head_end(buffer: &[u8]) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<usize>` - The line length including its terminator, or `None` when
+#[cfg(test)]
 pub fn find_line_end(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .iter()
-        .position(|byte: &u8| *byte == LF_U8)
-        .map(|index: usize| index + 1)
+    find_lf_offset(bytes).map(|index: usize| index + 1)
 }
 
 /// Attempts to parse the default `Response::build()` 200 OK head layout in one slice check.
@@ -163,6 +211,7 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
     let mut response: ProtocolResponse<()> = ProtocolResponse::new(());
     *response.status_mut() = StatusCode::OK;
     let headers: &mut ProtocolHeaders = response.headers_mut();
+    headers.reserve(2);
     let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
         HeaderValue::from_static(static_len)
     } else {

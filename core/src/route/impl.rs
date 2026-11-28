@@ -423,7 +423,8 @@ impl RoutePattern {
         }
         let is_tail_regex: bool = matches!(route_segments.last(), Some(RouteSegment::Regex(_, _)));
         if !is_tail_regex {
-            let mut captured: [(&str, &str); 16] = [("", ""); 16];
+            let mut captured: [MaybeUninit<(&str, &str)>; 16] =
+                [const { MaybeUninit::uninit() }; 16];
             let mut captured_len: usize = 0;
             let mut overflow: Option<Vec<(&str, &str)>> = None;
             let mut seg_idx: usize = 0;
@@ -442,7 +443,7 @@ impl RoutePattern {
                     }
                     RouteSegment::Dynamic(param_name) => {
                         if captured_len < captured.len() {
-                            captured[captured_len] = (param_name.as_str(), part);
+                            captured[captured_len].write((param_name.as_str(), part));
                             captured_len += 1;
                         } else {
                             overflow
@@ -455,7 +456,7 @@ impl RoutePattern {
                             return false;
                         }
                         if captured_len < captured.len() {
-                            captured[captured_len] = (param_name.as_str(), part);
+                            captured[captured_len].write((param_name.as_str(), part));
                             captured_len += 1;
                         } else {
                             overflow
@@ -469,7 +470,14 @@ impl RoutePattern {
             if seg_idx != route_segments_len {
                 return false;
             }
-            for &(param_name, part) in &captured[..captured_len] {
+            if !params.is_empty() {
+                for pair in params.drain() {
+                    return_route_param_entry(pair);
+                }
+            }
+            for slot in &captured[..captured_len] {
+                // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
                 let (mut key, mut val): (String, String) = take_route_param_entry();
                 key.push_str(param_name);
                 val.push_str(part);
@@ -650,7 +658,14 @@ impl RouteMatcher {
         if path.is_empty() {
             return 0;
         }
-        path.matches(DEFAULT_HTTP_PATH).count() + 1
+        let sep: u8 = DEFAULT_HTTP_PATH_BYTES[0];
+        let mut count: usize = 1;
+        for &byte in path.as_bytes() {
+            if byte == sep {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Adds a new route and its hook to the matcher.
@@ -722,16 +737,14 @@ impl RouteMatcher {
         let path_segment_count: usize = Self::count_path_segments(path);
         if let Some(routes) = self.get_dynamic_route().get(&path_segment_count) {
             for (pattern, hook) in routes {
-                if let Some(params) = pattern.try_match_path(path) {
-                    ctx.set_route_params(params);
+                if pattern.try_match_path_into(path, ctx.get_mut_route_params()) {
                     return Some(hook);
                 }
             }
         }
         if let Some(routes) = self.get_regex_route().get(&path_segment_count) {
             for (pattern, hook) in routes {
-                if let Some(params) = pattern.try_match_path(path) {
-                    ctx.set_route_params(params);
+                if pattern.try_match_path_into(path, ctx.get_mut_route_params()) {
                     return Some(hook);
                 }
             }
@@ -742,9 +755,8 @@ impl RouteMatcher {
             }
             for (pattern, hook) in routes {
                 if pattern.has_tail_regex()
-                    && let Some(params) = pattern.try_match_path(path)
+                    && pattern.try_match_path_into(path, ctx.get_mut_route_params())
                 {
-                    ctx.set_route_params(params);
                     return Some(hook);
                 }
             }

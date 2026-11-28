@@ -19,19 +19,36 @@ pub(crate) fn take_pooled_context() -> Context {
 /// - `Context` - The context to recycle.
 pub(crate) fn return_pooled_context(mut ctx: Context) {
     {
-        let headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
-        if !headers.is_empty() {
+        let req: &mut Request = ctx.get_mut_request();
+        let has_headers: bool = !req.get_headers().is_empty();
+        let has_querys: bool = !req.get_querys().is_empty();
+        if has_headers || has_querys {
             PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
                 let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-                for (key, values) in headers.drain() {
-                    if pool.len() < MAX_POOLED_PROTOCOL_HEADERS
-                        && key.capacity() <= MAX_POOLED_STRING_CAPACITY
-                        && values.capacity() <= B_4
-                        && values
-                            .iter()
-                            .all(|value: &String| value.capacity() <= MAX_POOLED_STRING_CAPACITY)
-                    {
-                        pool.push((key, values));
+                if has_headers {
+                    for (key, values) in req.get_mut_headers().drain() {
+                        if pool.len() < MAX_POOLED_PROTOCOL_HEADERS
+                            && key.capacity() <= MAX_POOLED_STRING_CAPACITY
+                            && values.capacity() <= B_4
+                            && values.iter().all(|value: &String| {
+                                value.capacity() <= MAX_POOLED_STRING_CAPACITY
+                            })
+                        {
+                            pool.push((key, values));
+                        }
+                    }
+                }
+                if has_querys {
+                    for (key, values) in req.get_mut_querys().drain() {
+                        if pool.len() < MAX_POOLED_PROTOCOL_HEADERS
+                            && key.capacity() <= MAX_POOLED_STRING_CAPACITY
+                            && values.capacity() <= B_4
+                            && values.iter().all(|value: &String| {
+                                value.capacity() <= MAX_POOLED_STRING_CAPACITY
+                            })
+                        {
+                            pool.push((key, values));
+                        }
                     }
                 }
             });
@@ -75,16 +92,6 @@ pub(crate) fn return_pooled_context(mut ctx: Context) {
             pool.push(ctx);
         }
     });
-}
-
-/// Takes a recycled protocol header entry from the worker-local pool.
-///
-/// # Returns
-///
-/// - `Option<(String, VecDeque<String>)>` - A recycled header name and value list.
-pub(crate) fn take_protocol_header_entry() -> Option<(String, VecDeque<String>)> {
-    PROTOCOL_HEADER_POOL
-        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().pop())
 }
 
 /// Takes a recycled target string buffer from the worker-local pool.

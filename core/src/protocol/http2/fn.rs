@@ -33,20 +33,22 @@ pub(crate) async fn serve_h2_connection<T>(
     let mut shutdown_sent: bool = false;
     let mut accepting: bool = true;
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
+        let mut shutdown_checked: bool = false;
         loop {
-            let mut progressed: bool = false;
-            if !shutdown_sent && shutdown_fut.as_mut().poll(cx).is_ready() {
-                shutdown_sent = true;
-                connection.graceful_shutdown();
-                progressed = true;
+            if !shutdown_sent && !shutdown_checked {
+                shutdown_checked = true;
+                if shutdown_fut.as_mut().poll(cx).is_ready() {
+                    shutdown_sent = true;
+                    connection.graceful_shutdown();
+                }
             }
             if let Some(fut) = inline_req.as_mut().as_pin_mut()
                 && Future::poll(fut, cx).is_ready()
             {
                 inline_req.set(None);
-                progressed = true;
             }
             let mut accepted_batch: usize = 0;
+            let mut just_closed_accept: bool = false;
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
                     Poll::Ready(Some(Ok((request, send_response)))) => {
@@ -77,11 +79,10 @@ pub(crate) async fn serve_h2_connection<T>(
                             );
                         }
                         accepted_batch += 1;
-                        progressed = true;
                     }
                     Poll::Ready(None) => {
                         accepting = false;
-                        progressed = true;
+                        just_closed_accept = true;
                         break;
                     }
                     Poll::Ready(Some(Err(_))) => return Poll::Ready(()),
@@ -94,7 +95,6 @@ pub(crate) async fn serve_h2_connection<T>(
                     match queue.poll_next_unpin(cx) {
                         Poll::Ready(Some(_)) => {
                             completed_batch += 1;
-                            progressed = true;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
                     }
@@ -106,11 +106,14 @@ pub(crate) async fn serve_h2_connection<T>(
             if !accepting && inline_req.is_none() && queue_empty {
                 return Poll::Ready(());
             }
-            if !progressed {
-                return Poll::Pending;
-            }
             if accepted_batch == 64 || completed_batch == 64 {
                 cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let need_loop: bool = completed_batch > 0
+                || (accepted_batch > 0 && inline_req.is_some())
+                || just_closed_accept;
+            if !need_loop {
                 return Poll::Pending;
             }
         }
@@ -140,32 +143,44 @@ pub(crate) async fn h2_request_task(
     let request_config: RequestConfig = shared.request_config;
     let (mut parts, mut recv_stream): (Parts, H2RecvStream) = request.into_parts();
     let mut ctx: Context = take_pooled_context();
-    if has_forbidden_h2_request_header(&parts.headers) {
-        h2_fail_request(
-            server,
-            request_config,
-            peers,
-            send_response,
-            &mut ctx,
-            HttpVersion::Http2,
-            RequestError::HttpRead(HttpStatus::BadRequest),
-        )
-        .await;
-        return_pooled_context(ctx);
-        return;
-    }
-    let mut body: Vec<u8> = mem::take(ctx.get_mut_request().get_mut_body());
-    body.clear();
+    let mut target: String = take_target_buffer();
+    let has_body_stream: bool = !recv_stream.is_end_stream();
+    let prepared: H2PreparedRequest = match prepare_h2_request(
+        &request_config,
+        &mut parts,
+        has_body_stream,
+        ctx.get_mut_request(),
+        &mut target,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return_target_buffer(target);
+            h2_fail_request(
+                server,
+                request_config,
+                peers,
+                send_response,
+                &mut ctx,
+                HttpVersion::Http2,
+                error,
+            )
+            .await;
+            return_pooled_context(ctx);
+            return;
+        }
+    };
+    ctx.get_mut_request().get_mut_body().clear();
     if let Err(error) = collect_h2_body(
         &mut send_response,
         &mut recv_stream,
         &request_config,
-        &parts.headers,
-        &mut body,
+        prepared.declared_content_length,
+        prepared.expect_continue,
+        ctx.get_mut_request().get_mut_body(),
     )
     .await
     {
-        *ctx.get_mut_request().get_mut_body() = body;
+        return_target_buffer(target);
         h2_fail_request(
             server,
             request_config,
@@ -179,20 +194,7 @@ pub(crate) async fn h2_request_task(
         return_pooled_context(ctx);
         return;
     }
-    let mut target: String = take_target_buffer();
-    let method: ProtocolMethod = mem::take(&mut parts.method);
-    let built: Result<(), RequestError> = fill_protocol_request(
-        &request_config,
-        ProtocolRequestHead {
-            version: HttpVersion::Http2,
-            method,
-            parts,
-            body,
-        },
-        ctx.get_mut_request(),
-        &mut target,
-    );
-    if let Err(error) = built {
+    if let Some(error) = prepared.deferred_error {
         return_target_buffer(target);
         h2_fail_request(
             server,
@@ -259,7 +261,8 @@ pub(crate) async fn h2_fail_request(
 /// - `&mut H2SendResponse` - The response sender for an optional interim response.
 /// - `&mut H2RecvStream` - The receive half of the request stream.
 /// - `&RequestConfig` - The parsing limits to enforce.
-/// - `&ProtocolHeaders` - The protocol request headers carrying the declared length.
+/// - `Option<usize>` - Validated `content-length` header value when declared.
+/// - `bool` - Whether the peer requested a `100 Continue` interim response.
 /// - `&mut Vec<u8>` - The buffer to collect the body into.
 ///
 /// # Returns
@@ -269,23 +272,23 @@ async fn collect_h2_body(
     send_response: &mut H2SendResponse,
     recv_stream: &mut H2RecvStream,
     request_config: &RequestConfig,
-    headers: &ProtocolHeaders,
+    declared: Option<usize>,
+    expect_continue: bool,
     body: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
-    let max_body_size: usize = request_config.get_max_body_size();
-    let declared: Option<usize> = declared_content_length(headers, max_body_size)?;
     if recv_stream.is_end_stream() {
         return match declared {
             None | Some(0) => Ok(()),
             Some(_) => Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned())),
         };
     }
+    let max_body_size: usize = request_config.get_max_body_size();
     if let Some(expected) = declared
         && expected > 0
     {
         body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
     }
-    if declared != Some(0) && headers.contains_key(EXPECT) && has_continue_expectation(headers) {
+    if expect_continue {
         send_response
             .send_informational(continue_response())
             .map_err(|error: H2Error| RequestError::Request(error.to_string()))?;

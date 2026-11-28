@@ -13,3 +13,6 @@ pub(crate) const FAST_DEFAULT_HEADERS_SUFFIX: &[u8] =
 
 /// Pre-encoded content-length field prefix after a custom status line.
 pub(crate) const FAST_CL_PREFIX: &[u8] = b"\r\ncontent-length:";
+
+/// Static default `Content-Type` header value avoiding runtime `OnceLock` overhead.
+pub(crate) const DEFAULT_CONTENT_TYPE_VALUE: &str = "text/html; charset=utf-8";

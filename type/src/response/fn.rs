@@ -2,21 +2,12 @@ use super::*;
 
 /// The content type a response announces when the application chose none.
 ///
-/// It is built once and then shared, so a response that does not choose a
-/// content type does not build the value again for every request.
-///
 /// # Returns
 ///
 /// - `&'static str` - The default content type.
+#[inline(always)]
 pub(crate) fn default_content_type() -> &'static str {
-    DEFAULT_CONTENT_TYPE.get_or_init(|| {
-        let mut content_type: String =
-            String::with_capacity(TEXT_HTML.len() + SEMICOLON_SPACE.len() + CHARSET_UTF_8.len());
-        content_type.push_str(TEXT_HTML);
-        content_type.push_str(SEMICOLON_SPACE);
-        content_type.push_str(CHARSET_UTF_8);
-        content_type
-    })
+    DEFAULT_CONTENT_TYPE_VALUE
 }
 
 /// Renders a body length into the digits of a caller-owned buffer.
@@ -33,16 +24,18 @@ pub(crate) fn default_content_type() -> &'static str {
 /// # Returns
 ///
 /// - `&str` - The rendered digits.
+#[inline(always)]
 pub(crate) fn render_length(length: usize, buffer: &mut [u8]) -> &str {
     let mut cursor: usize = buffer.len();
     let mut remaining: usize = length;
     loop {
         cursor -= 1;
-        buffer[cursor] = u8::try_from(B_48 + remaining % B_10).unwrap_or_default();
+        buffer[cursor] = (B_48 + remaining % B_10) as u8;
         remaining /= B_10;
         if remaining == 0 {
             break;
         }
     }
-    from_utf8(&buffer[cursor..]).unwrap_or_default()
+    // SAFETY: Every byte written into `buffer[cursor..]` is an ASCII digit (`b'0'..=b'9'`).
+    unsafe { from_utf8_unchecked(&buffer[cursor..]) }
 }

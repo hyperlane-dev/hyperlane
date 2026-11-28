@@ -227,7 +227,14 @@ impl CompiledPipeline {
         let segment_count: usize = if trimmed.is_empty() {
             0
         } else {
-            trimmed.split(DEFAULT_HTTP_PATH).count()
+            let sep: u8 = DEFAULT_HTTP_PATH_BYTES[0];
+            let mut count: usize = 1;
+            for &byte in trimmed.as_bytes() {
+                if byte == sep {
+                    count += 1;
+                }
+            }
+            count
         };
         if let Some(routes) = dynamic_routes.get(&segment_count) {
             for (pattern, hook) in routes.iter() {
@@ -273,6 +280,9 @@ impl CompiledPipeline {
             return false;
         }
         let headers: &ResponseHeaders = ctx.get_response().get_headers();
+        if headers.is_empty() {
+            return true;
+        }
         if let Some(values) = headers.get(CONNECTION) {
             for header_value in values {
                 if header_value == KEEP_ALIVE {
@@ -334,7 +344,28 @@ impl CompiledPipeline {
                 ctx.set_request_target(target);
             }
             None => {
-                if let Some(target) = stream.get_line_buffer().split_ascii_whitespace().nth(1) {
+                let line: &str = stream.get_line_buffer();
+                let bytes: &[u8] = line.as_bytes();
+                let parsed_target: Option<&str> = if !bytes.is_empty() && bytes[0] > b' ' {
+                    match bytes.iter().position(|byte: &u8| *byte == b' ') {
+                        Some(first_space) => {
+                            let start: usize = first_space + 1;
+                            if start < bytes.len() && bytes[start] > b' ' {
+                                let rest: &[u8] = &bytes[start..];
+                                match rest.iter().position(|byte: &u8| *byte <= b' ') {
+                                    Some(rel_end) => Some(&line[start..start + rel_end]),
+                                    None => Some(&line[start..]),
+                                }
+                            } else {
+                                line.split_ascii_whitespace().nth(1)
+                            }
+                        }
+                        None => line.split_ascii_whitespace().nth(1),
+                    }
+                } else {
+                    line.split_ascii_whitespace().nth(1)
+                };
+                if let Some(target) = parsed_target {
                     ctx.set_request_target(target);
                 } else {
                     let _: Option<String> = ctx.take_original_target();

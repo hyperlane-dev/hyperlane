@@ -872,9 +872,12 @@ impl Response {
     /// - `ResponseData` - The encoded HTTP response.
     fn build_wire<const INCLUDE_BODY: bool>(&mut self) -> ResponseData {
         let status_code: ResponseStatusCode = self.get_status_code();
-        if self.get_reason_phrase().is_empty()
-            || self.get_reason_phrase().as_str() == OK
-            || !Self::is_valid_header_value(self.get_reason_phrase())
+        let is_default_ok: bool =
+            status_code == HttpStatus::Ok.code() && self.get_reason_phrase().as_str() == OK;
+        if !is_default_ok
+            && (self.get_reason_phrase().is_empty()
+                || self.get_reason_phrase().as_str() == OK
+                || !Self::is_valid_header_value(self.get_reason_phrase()))
         {
             // The phrase is written into the existing buffer rather than
             // replaced, so a response that announces the same status over and
@@ -893,28 +896,20 @@ impl Response {
             && status_code != HttpStatus::ResetContent.code()
             && status_code != HttpStatus::NotModified.code()
         {
-            let raw_version: &str = self.get_version().as_str();
-            let version_str: &str = if Self::is_valid_http_version(raw_version) {
-                raw_version
-            } else {
-                HTTP_VERSION_1_1
-            };
             let content_type: &str = default_content_type();
             let body_len: usize = self.get_body().len();
             let mut digits: [u8; B_20] = [0; B_20];
             let rendered_len: &str = render_length(body_len, &mut digits);
-            let phrase_str: &str = self.get_reason_phrase().as_str();
-            let fast_prefix: Option<&[u8]> =
-                if status_code == HttpStatus::Ok.code() && phrase_str == OK {
-                    match version_str {
-                        HTTP_VERSION_1_1 => Some(FAST_HTTP11_200_CL_PREFIX),
-                        HTTP_VERSION_2 => Some(FAST_HTTP2_200_CL_PREFIX),
-                        HTTP_VERSION_3 => Some(FAST_HTTP3_200_CL_PREFIX),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+            let fast_prefix: Option<&[u8]> = if is_default_ok {
+                match self.get_version() {
+                    HttpVersion::Http1_1 => Some(FAST_HTTP11_200_CL_PREFIX),
+                    HttpVersion::Http2 => Some(FAST_HTTP2_200_CL_PREFIX),
+                    HttpVersion::Http3 => Some(FAST_HTTP3_200_CL_PREFIX),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mut response_bytes: Vec<u8> = if let Some(prefix) = fast_prefix {
                 let total_size: usize = prefix.len()
                     + rendered_len.len()
@@ -926,6 +921,15 @@ impl Response {
                 out.extend_from_slice(FAST_DEFAULT_HEADERS_SUFFIX);
                 out
             } else {
+                let raw_version: &str = self.get_version().as_str();
+                let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
+                    || Self::is_valid_http_version(raw_version)
+                {
+                    raw_version
+                } else {
+                    HTTP_VERSION_1_1
+                };
+                let phrase_str: &str = self.get_reason_phrase().as_str();
                 let mut code_digits: [u8; B_20] = [0; B_20];
                 let rendered_code: &str = render_length(status_code, &mut code_digits);
                 let total_size: usize = version_str.len()

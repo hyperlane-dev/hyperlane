@@ -1,86 +1,289 @@
 use super::*;
 
-/// Populates an existing framework request and target buffer from a protocol
-/// request head and body without redundant allocations or copies.
+/// Validates and populates a framework request from HTTP/2 parts in a single header pass.
+///
+/// Enforces RFC 9113 §8.2.2 forbidden connection headers, parses `content-length`
+/// and `expect: 100-continue`, checks authority/host equivalence, enforces header
+/// and target limits, and populates pooled headers, query parameters, path,
+/// method, version, and host without redundant `HeaderMap` scans.
 ///
 /// # Arguments
 ///
 /// - `&RequestConfig` - The parsing limits to enforce.
-/// - `ProtocolRequestHead` - The decoded head and the collected body.
-/// - `&mut Request` - The recycled request to populate in place.
+/// - `&mut Parts` - The decoded HTTP/2 request head parts.
+/// - `bool` - Whether the request stream still carries body frames (`!is_end_stream`).
+/// - `&mut Request` - The recycled framework request to populate in place.
 /// - `&mut String` - The recycled buffer receiving the original wire target.
 ///
 /// # Returns
 ///
-/// - `Result<(), RequestError>` - `Ok(())` on success, or the first limit violation.
-pub(crate) fn fill_protocol_request(
+/// - `Result<H2PreparedRequest, RequestError>` - Extracted framing metadata or immediate head error.
+pub(crate) fn prepare_h2_request(
     config: &RequestConfig,
-    head: ProtocolRequestHead,
+    parts: &mut Parts,
+    has_body_stream: bool,
     request: &mut Request,
     target: &mut String,
-) -> Result<(), RequestError> {
-    let ProtocolRequestHead {
-        version,
-        method,
-        parts,
-        body,
-    } = head;
-    let uri: &Uri = &parts.uri;
-    write_request_target(uri.path(), uri.query(), target);
-    let max_path_size: usize = config.get_max_path_size();
-    if target.len() > max_path_size && max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
-        return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
-    }
+) -> Result<H2PreparedRequest, RequestError> {
     let max_body_size: usize = config.get_max_body_size();
-    if body.len() > max_body_size && max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE {
-        return Err(RequestError::ContentLengthTooLarge(
-            HttpStatus::PayloadTooLarge,
-        ));
+    let max_header_count: usize = config.get_max_header_count();
+    let max_header_key_size: usize = config.get_max_header_key_size();
+    let max_header_value_size: usize = config.get_max_header_value_size();
+    let mut declared_content_length: Option<usize> = None;
+    let mut cl_error: Option<RequestError> = None;
+    let mut expect_continue: bool = false;
+    let mut host_count: usize = 0;
+    let mut host_val: Option<&str> = None;
+    let mut host_invalid: bool = false;
+    let mut colon_authority_val: Option<&str> = None;
+    let mut colon_authority_invalid: bool = false;
+    let mut header_count: usize = 0;
+    let mut header_error: Option<RequestError> = None;
+    let target_headers: &mut RequestHeaders = request.get_mut_headers();
+    let forbidden_res: Result<(), RequestError> =
+        PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+            let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+            for (name, value) in parts.headers.iter() {
+                let key: &str = name.as_str();
+                if key.starts_with(PSEUDO_HEADER_PREFIX) {
+                    if key == COLON_AUTHORITY
+                        && colon_authority_val.is_none()
+                        && !colon_authority_invalid
+                    {
+                        match value.to_str() {
+                            Ok(val) => colon_authority_val = Some(val),
+                            Err(_) => colon_authority_invalid = true,
+                        }
+                    }
+                    continue;
+                }
+                if is_forbidden_h2_header(key, value.as_bytes()) {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                if key == CONTENT_LENGTH {
+                    if declared_content_length.is_some() {
+                        if cl_error.is_none() {
+                            cl_error =
+                                Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                        }
+                    } else if cl_error.is_none() {
+                        match value.to_str() {
+                            Ok(val_str) => match parse_ascii_length(val_str) {
+                                Ok(parsed) => {
+                                    if parsed > max_body_size
+                                        && max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                                    {
+                                        cl_error = Some(RequestError::ContentLengthTooLarge(
+                                            HttpStatus::PayloadTooLarge,
+                                        ));
+                                    } else {
+                                        declared_content_length = Some(parsed);
+                                    }
+                                }
+                                Err(err) => cl_error = Some(err),
+                            },
+                            Err(_) => {
+                                cl_error = Some(RequestError::InvalidContentLength(
+                                    HttpStatus::BadRequest,
+                                ));
+                            }
+                        }
+                    }
+                } else if key == HOST {
+                    host_count += 1;
+                    if host_count == 1 {
+                        match value.to_str() {
+                            Ok(val_str) => host_val = Some(val_str),
+                            Err(_) => host_invalid = true,
+                        }
+                    }
+                } else if has_body_stream
+                    && !expect_continue
+                    && key == EXPECT
+                    && contains_continue_member(value.as_bytes())
+                {
+                    expect_continue = true;
+                }
+                let Ok(val_str) = value.to_str() else {
+                    if header_error.is_none() {
+                        header_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                    }
+                    continue;
+                };
+                header_count += 1;
+                if header_count > max_header_count
+                    && max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
+                {
+                    if header_error.is_none() {
+                        header_error = Some(RequestError::TooManyHeaders(
+                            HttpStatus::RequestHeaderFieldsTooLarge,
+                        ));
+                    }
+                    continue;
+                }
+                if key.len() > max_header_key_size
+                    && max_header_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
+                {
+                    if header_error.is_none() {
+                        header_error = Some(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
+                    }
+                    continue;
+                }
+                if val_str.len() > max_header_value_size
+                    && max_header_value_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
+                {
+                    if header_error.is_none() {
+                        header_error =
+                            Some(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
+                    }
+                    continue;
+                }
+                insert_pooled_map_entry(target_headers, &mut pool_guard, key, val_str);
+            }
+            Ok(())
+        });
+    forbidden_res?;
+    if let Some(error) = cl_error {
+        return Err(error);
     }
-    check_request_authority(&parts.headers, uri)?;
-    request.get_mut_querys().clear();
-    let query_index: Option<usize> = target.find(QUESTION_MARK);
-    let hash_index: Option<usize> = target.find(HASH);
-    fill_request_querys(
-        split_target_query(target, query_index, hash_index),
-        request.get_mut_querys(),
-    );
-    let req_path: &mut String = request.get_mut_path();
-    req_path.clear();
-    req_path.push_str(split_target_path(target, query_index, hash_index));
-    request.set_method(protocol_method(method));
-    request.set_version(version);
-    fill_request_headers(&parts.headers, config, request)?;
-    write_request_host(&parts.headers, uri, request.get_mut_host());
-    if !body.is_empty() {
-        *request.get_mut_body() = body;
+    let uri: &Uri = &parts.uri;
+    let raw_path: &str = uri.path();
+    let raw_query: Option<&str> = uri.query();
+    write_request_target(raw_path, raw_query, target);
+    let max_path_size: usize = config.get_max_path_size();
+    let mut deferred_error: Option<RequestError> =
+        if target.len() > max_path_size && max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
+            Some(RequestError::PathTooLong(HttpStatus::URITooLong))
+        } else {
+            None
+        };
+    let authority: Option<&str> = uri
+        .authority()
+        .map(|authority: &Authority| authority.as_str());
+    let effective_host: Option<&str> = if host_count > 0 {
+        host_val
     } else {
-        request.get_mut_body().clear();
+        colon_authority_val
+    };
+    if deferred_error.is_none() {
+        let authority_bad: bool = match authority {
+            Some(val) => !is_valid_authority_value(val),
+            None => false,
+        };
+        let effective_host_bad: bool = match effective_host {
+            Some(val) => !is_valid_authority_value(val),
+            None => false,
+        };
+        let authority_mismatch: bool = match (authority, effective_host) {
+            (Some(auth), Some(host)) => !same_authority(auth, host, uri.scheme_str()),
+            _ => false,
+        };
+        let host_bad: bool = host_count > 1
+            || host_invalid
+            || (host_count == 0 && colon_authority_invalid)
+            || authority_bad
+            || effective_host_bad
+            || authority_mismatch;
+        if host_bad {
+            deferred_error = Some(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
+        } else {
+            deferred_error = header_error;
+        }
     }
-    Ok(())
+    if deferred_error.is_none() {
+        request.get_mut_querys().clear();
+        let (clean_path, clean_query): (&str, &str) = match raw_path.find(HASH) {
+            Some(hash_index) => (&raw_path[..hash_index], EMPTY_STR),
+            None => match raw_query {
+                Some(query) => match query.find(HASH) {
+                    Some(hash_index) => (raw_path, &query[..hash_index]),
+                    None => (raw_path, query),
+                },
+                None => (raw_path, EMPTY_STR),
+            },
+        };
+        if !clean_query.is_empty() {
+            fill_request_querys(clean_query, request.get_mut_querys());
+        }
+        let req_path: &mut String = request.get_mut_path();
+        req_path.clear();
+        req_path.push_str(clean_path);
+        request.set_method(protocol_method(mem::take(&mut parts.method)));
+        request.set_version(HttpVersion::Http2);
+        let host_out: &mut String = request.get_mut_host();
+        host_out.clear();
+        if let Some(auth) = authority {
+            host_out.push_str(auth);
+        } else if let Some(host) = effective_host {
+            host_out.push_str(host);
+        }
+    }
+    Ok(H2PreparedRequest {
+        declared_content_length,
+        expect_continue: expect_continue && declared_content_length != Some(0),
+        deferred_error,
+    })
 }
 
-/// Writes the resolved request authority into a caller-owned buffer.
+/// Inserts a key/value entry into a pooled request header or query map using an active pool borrow.
 ///
 /// # Arguments
 ///
-/// - `&ProtocolHeaders` - The protocol request headers.
-/// - `&Uri` - The request URI.
-/// - `&mut String` - The destination buffer.
-pub(crate) fn write_request_host(headers: &ProtocolHeaders, uri: &Uri, out: &mut String) {
-    out.clear();
-    if let Some(authority) = uri.authority() {
-        out.push_str(authority.as_str());
+/// - `&mut RequestHeaders` - Destination map (headers or query parameters).
+/// - `&mut Vec<(String, VecDeque<String>)>` - Borrowed worker-local entry pool.
+/// - `&str` - Key string to store.
+/// - `&str` - Value string to append.
+#[inline(always)]
+pub(crate) fn insert_pooled_map_entry(
+    map: &mut RequestHeaders,
+    pool: &mut Vec<(String, VecDeque<String>)>,
+    key: &str,
+    value: &str,
+) {
+    if let Some(existing) = map.get_mut(key) {
+        existing.push_back(value.to_owned());
         return;
     }
-    for name in [HOST, COLON_AUTHORITY] {
-        if let Some(value) = headers.get(name)
-            && let Ok(value) = value.to_str()
-        {
-            out.push_str(value);
-            return;
-        }
+    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
+        .pop()
+        .unwrap_or_else(|| (String::new(), VecDeque::new()));
+    pooled_key.clear();
+    pooled_key.push_str(key);
+    while pooled_values.len() > 1 {
+        pooled_values.pop_back();
     }
+    if let Some(slot) = pooled_values.front_mut() {
+        slot.clear();
+        slot.push_str(value);
+    } else {
+        pooled_values.push_back(value.to_owned());
+    }
+    map.insert(pooled_key, pooled_values);
+}
+
+/// Inserts a valueless key entry into a pooled request query map using an active pool borrow.
+///
+/// # Arguments
+///
+/// - `&mut RequestQuerys` - Destination query map.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Borrowed worker-local entry pool.
+/// - `&str` - Key string to store with an empty value list.
+#[inline(always)]
+pub(crate) fn insert_pooled_empty_query_entry(
+    map: &mut RequestQuerys,
+    pool: &mut Vec<(String, VecDeque<String>)>,
+    key: &str,
+) {
+    if map.contains_key(key) {
+        return;
+    }
+    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
+        .pop()
+        .unwrap_or_else(|| (String::new(), VecDeque::new()));
+    pooled_key.clear();
+    pooled_key.push_str(key);
+    pooled_values.clear();
+    map.insert(pooled_key, pooled_values);
 }
 
 /// Writes the wire request target into a caller-owned buffer.
@@ -114,16 +317,12 @@ pub(crate) fn write_request_target(path: &str, query: Option<&str>, target: &mut
 /// # Returns
 ///
 /// - `bool` - `true` when the value is syntactically valid and contains no userinfo or control bytes.
-fn is_valid_authority_value(value: &str) -> bool {
+pub(crate) fn is_valid_authority_value(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
     for byte in value.bytes() {
-        let forbidden: bool = match byte {
-            b'@' | b'/' | b'\\' | b'?' | b'#' | b',' | b';' => true,
-            _ => byte <= 0x20 || byte >= 0x7f,
-        };
-        if forbidden {
+        if byte <= 0x20 || byte >= 0x7f || FORBIDDEN_AUTHORITY_BYTES.contains(&byte) {
             return false;
         }
     }
@@ -178,23 +377,6 @@ fn is_forbidden_h2_header(name: &str, value: &[u8]) -> bool {
     }
 }
 
-/// Reports whether an HTTP/2 request carries any forbidden connection-specific header.
-///
-/// # Arguments
-///
-/// - `&ProtocolHeaders` - Incoming HTTP/2 request headers.
-///
-/// # Returns
-///
-/// - `bool` - `true` when any header violates RFC 9113 §8.2.2.
-pub(crate) fn has_forbidden_h2_request_header(headers: &ProtocolHeaders) -> bool {
-    headers
-        .iter()
-        .any(|(name, value): (&HeaderName, &HeaderValue)| {
-            is_forbidden_h2_header(name.as_str(), value.as_bytes())
-        })
-}
-
 /// Checks that the request authority and the host header name the same host.
 ///
 /// HTTP/2 and HTTP/3 carry the authority in a pseudo header, and a client may
@@ -217,6 +399,7 @@ pub(crate) fn has_forbidden_h2_request_header(headers: &ProtocolHeaders) -> bool
 ///
 /// - `Result<(), RequestError>` - `Ok(())` when the authority is unambiguous, or
 ///   `RequestError::InvalidUrlHost` when it is not.
+#[cfg(test)]
 pub fn check_request_authority(headers: &ProtocolHeaders, uri: &Uri) -> Result<(), RequestError> {
     let host_count: usize = headers.get_all(HOST).iter().count();
     if host_count > 1 {
@@ -360,53 +543,6 @@ pub fn split_authority_port(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Extracts the query string from a protocol request target.
-///
-/// # Arguments
-///
-/// - `&str` - The request target.
-/// - `Option<usize>` - The index of the `?` separator, if present.
-///
-/// # Returns
-///
-/// - `&str` - The query portion, or an empty string when the target carries none.
-pub fn split_target_query(
-    target: &str,
-    query_index: Option<usize>,
-    hash_index: Option<usize>,
-) -> &str {
-    match (query_index, hash_index) {
-        (Some(query_index), Some(hash_index)) if hash_index < query_index => EMPTY_STR,
-        (Some(query_index), Some(hash_index)) => &target[query_index + 1..hash_index],
-        (Some(query_index), None) => &target[query_index + 1..],
-        (None, _) => EMPTY_STR,
-    }
-}
-
-/// Extracts the path portion from a protocol request target.
-///
-/// # Arguments
-///
-/// - `&str` - The request target.
-/// - `Option<usize>` - The index of the `?` separator, if present.
-/// - `Option<usize>` - The index of the `#` separator, if present.
-///
-/// # Returns
-///
-/// - `&str` - The path portion without query or fragment.
-pub fn split_target_path(
-    target: &str,
-    query_index: Option<usize>,
-    hash_index: Option<usize>,
-) -> &str {
-    match (query_index, hash_index) {
-        (Some(query_index), Some(hash_index)) => &target[..query_index.min(hash_index)],
-        (Some(query_index), None) => &target[..query_index],
-        (None, Some(hash_index)) => &target[..hash_index],
-        (None, None) => target,
-    }
-}
-
 /// Parses a query string into the request's query map.
 ///
 /// A key that repeats keeps every value, because a single valued map would
@@ -420,29 +556,24 @@ pub fn fill_request_querys(query: &str, querys: &mut RequestQuerys) {
     if query.is_empty() {
         return;
     }
-    let mut param_count: usize = 0;
-    for pair in query.split(AND) {
-        if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
-            break;
-        }
-        if let Some((key, value)) = pair.split_once(EQUAL) {
-            if !key.is_empty() {
-                param_count += 1;
-                if let Some(existing) = querys.get_mut(key) {
-                    existing.push_back(value.to_owned());
-                } else {
-                    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
-                    values.push_back(value.to_owned());
-                    querys.insert(key.to_owned(), values);
+    PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+        let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+        let mut param_count: usize = 0;
+        for pair in query.split(AND) {
+            if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
+                break;
+            }
+            if let Some((key, value)) = pair.split_once(EQUAL) {
+                if !key.is_empty() {
+                    param_count += 1;
+                    insert_pooled_map_entry(querys, &mut pool_guard, key, value);
                 }
-            }
-        } else if !pair.is_empty() {
-            param_count += 1;
-            if !querys.contains_key(pair) {
-                querys.insert(pair.to_owned(), VecDeque::new());
+            } else if !pair.is_empty() {
+                param_count += 1;
+                insert_pooled_empty_query_entry(querys, &mut pool_guard, pair);
             }
         }
-    }
+    });
 }
 
 /// Decodes a protocol method into the framework method enum.
@@ -485,82 +616,6 @@ pub fn protocol_method(method: ProtocolMethod) -> RequestMethod {
     Method::Unknown(method.as_str().to_owned())
 }
 
-/// Copies protocol headers into the request, enforcing the head limits.
-///
-/// # Arguments
-///
-/// - `&ProtocolHeaders` - The protocol request headers.
-/// - `&RequestConfig` - The parsing limits to enforce.
-/// - `&mut Request` - The request to fill.
-///
-/// # Returns
-///
-/// - `Result<(), RequestError>` - `Ok(())` when every header was accepted, or
-pub fn fill_request_headers(
-    headers: &ProtocolHeaders,
-    config: &RequestConfig,
-    request: &mut Request,
-) -> Result<(), RequestError> {
-    let max_header_count: usize = config.get_max_header_count();
-    let max_header_key_size: usize = config.get_max_header_key_size();
-    let max_header_value_size: usize = config.get_max_header_value_size();
-    let target_headers: &mut RequestHeaders = request.get_mut_headers();
-    let mut header_count: usize = 0;
-    PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
-        let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-        for (name, value) in headers.iter() {
-            let key: &str = name.as_str();
-            if key.starts_with(PSEUDO_HEADER_PREFIX) {
-                continue;
-            }
-            if is_forbidden_h2_header(key, value.as_bytes()) {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            let Ok(value) = value.to_str() else {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            };
-            header_count += 1;
-            if header_count > max_header_count
-                && max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
-            {
-                return Err(RequestError::TooManyHeaders(
-                    HttpStatus::RequestHeaderFieldsTooLarge,
-                ));
-            }
-            if key.len() > max_header_key_size
-                && max_header_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
-            {
-                return Err(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
-            }
-            if value.len() > max_header_value_size
-                && max_header_value_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
-            {
-                return Err(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
-            }
-            if let Some(existing) = target_headers.get_mut(key) {
-                existing.push_back(value.to_owned());
-                continue;
-            }
-            let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool_guard
-                .pop()
-                .unwrap_or_else(|| (String::new(), VecDeque::new()));
-            pooled_key.clear();
-            pooled_key.push_str(key);
-            while pooled_values.len() > 1 {
-                pooled_values.pop_back();
-            }
-            if let Some(slot) = pooled_values.front_mut() {
-                slot.clear();
-                slot.push_str(value);
-            } else {
-                pooled_values.push_back(value.to_owned());
-            }
-            target_headers.insert(pooled_key, pooled_values);
-        }
-        Ok(())
-    })
-}
-
 /// Reports whether a header is hop by hop for the HTTP/2 and HTTP/3 framing.
 ///
 /// # Arguments
@@ -582,62 +637,6 @@ pub fn is_hop_by_hop(name: &str) -> bool {
             | TRANSFER_ENCODING
             | UPGRADE
     )
-}
-
-/// Reads the body length a protocol request declares.
-///
-/// A request is not required to declare a length, so an absent header is
-/// reported as none and the collected body is accepted on its own terms. A
-/// declared length larger than the configured cap is refused before the body is
-/// read, and an unparseable length is refused rather than treated as zero, so a
-/// request that claims a body it does not send cannot reach a handler.
-///
-/// # Arguments
-///
-/// - `&ProtocolHeaders` - The protocol request headers.
-/// - `usize` - The maximum number of body bytes to accept.
-///
-/// # Returns
-///
-/// - `Result<Option<usize>, RequestError>` - The declared length when one is
-pub fn declared_content_length(
-    headers: &ProtocolHeaders,
-    max_body_size: usize,
-) -> Result<Option<usize>, RequestError> {
-    let mut declared: Option<usize> = None;
-    for value in headers.get_all(CONTENT_LENGTH).iter() {
-        if declared.is_some() {
-            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-        }
-        let Ok(value) = value.to_str() else {
-            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-        };
-        let parsed: usize = parse_ascii_length(value)?;
-        if parsed > max_body_size && max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE {
-            return Err(RequestError::ContentLengthTooLarge(
-                HttpStatus::PayloadTooLarge,
-            ));
-        }
-        declared = Some(parsed);
-    }
-    Ok(declared)
-}
-
-/// Reports whether any Expect field requests a 100 Continue response.
-///
-/// # Arguments
-///
-/// - `&ProtocolHeaders` - The request headers.
-///
-/// # Returns
-///
-/// - `bool` - Whether an unparameterized continue expectation is present.
-#[cold]
-pub(crate) fn has_continue_expectation(headers: &ProtocolHeaders) -> bool {
-    headers
-        .get_all(EXPECT)
-        .iter()
-        .any(|value: &HeaderValue| contains_continue_member(value.as_bytes()))
 }
 
 /// Matches a bare list member without splitting quoted extension values.

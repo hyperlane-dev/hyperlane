@@ -708,13 +708,19 @@ impl Request {
         config: &RequestConfig,
         line_buffer: &mut String,
     ) -> Result<Option<(RequestFraming, usize)>, RequestError> {
-        let Some(first_lf) = buffer.iter().position(|byte: &u8| *byte == BR_U8) else {
+        let Some(first_lf) = r#fn::find_byte_swar(buffer, BR_U8) else {
             return Ok(None);
         };
         let first_line_end: usize = first_lf + 1;
-        let first_line: &str = match from_utf8(&buffer[..first_line_end]) {
-            Ok(text) => text,
-            Err(_) => return Err(RequestError::ReadConnection(HttpStatus::BadRequest)),
+        let first_line_bytes: &[u8] = &buffer[..first_line_end];
+        let first_line: &str = if first_line_bytes.is_ascii() {
+            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+            unsafe { from_utf8_unchecked(first_line_bytes) }
+        } else {
+            match from_utf8(first_line_bytes) {
+                Ok(text) => text,
+                Err(_) => return Err(RequestError::ReadConnection(HttpStatus::BadRequest)),
+            }
         };
         line_buffer.clear();
         line_buffer.push_str(first_line);
@@ -757,7 +763,7 @@ impl Request {
                 let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
                 loop {
                     let rest: &[u8] = &buffer[pos..];
-                    let Some(rel_lf) = rest.iter().position(|byte: &u8| *byte == BR_U8) else {
+                    let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
                         incomplete_head = true;
                         return Ok(());
                     };
@@ -777,34 +783,34 @@ impl Request {
                     }
                     header_count += 1;
                     Self::check_http_header_count(header_count, max_header_count)?;
-                    let Some(colon_pos) = raw_line.iter().position(|byte: &u8| *byte == COLON_U8)
-                    else {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    };
-                    let key_bytes: &[u8] = &raw_line[..colon_pos];
-                    if key_bytes.is_empty() {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
+                    let mut colon_pos: usize = raw_line.len();
                     let mut has_upper: bool = false;
-                    for &byte in key_bytes {
+                    let mut scan_idx: usize = 0;
+                    while scan_idx < raw_line.len() {
+                        let byte: u8 = raw_line[scan_idx];
+                        if byte == COLON_U8 {
+                            colon_pos = scan_idx;
+                            break;
+                        }
                         if !HTTP_HEADER_TOKEN_TABLE[byte as usize] {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         if byte.is_ascii_uppercase() {
                             has_upper = true;
                         }
+                        scan_idx += 1;
                     }
+                    if colon_pos == 0 || colon_pos == raw_line.len() {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    }
+                    let key_bytes: &[u8] = &raw_line[..colon_pos];
                     // SAFETY: Every byte passed `HTTP_HEADER_TOKEN_TABLE`, which only accepts ASCII (< 0x80).
                     let key: &str = unsafe { from_utf8_unchecked(key_bytes) };
                     Self::check_http_header_key_size(key, max_header_key_size)?;
                     let raw_val: &[u8] = &raw_line[colon_pos + 1..];
-                    let mut val_non_ascii: u8 = 0;
-                    for &byte in raw_val {
-                        if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
-                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                        }
-                        val_non_ascii |= byte & 0x80;
-                    }
+                    let Some(is_ascii_val) = r#fn::validate_header_value_swar(raw_val) else {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    };
                     let mut val_start: usize = 0;
                     let mut val_end: usize = raw_val.len();
                     while val_start < val_end
@@ -817,8 +823,8 @@ impl Request {
                     {
                         val_end -= 1;
                     }
-                    let value: &str = if val_non_ascii == 0 {
-                        // SAFETY: `val_non_ascii == 0` guarantees every byte in `raw_val` is ASCII (< 0x80).
+                    let value: &str = if is_ascii_val {
+                        // SAFETY: `is_ascii_val` guarantees every byte in `raw_val` is ASCII (< 0x80).
                         unsafe { from_utf8_unchecked(&raw_val[val_start..val_end]) }
                     } else {
                         match from_utf8(&raw_val[val_start..val_end]) {

@@ -402,35 +402,6 @@ fn value_has_continue_expectation(value: &str) -> bool {
     contains_continue_member(value.as_bytes())
 }
 
-/// Inserts a decoded lowercase header directly into `RequestHeaders` using pooled entries.
-///
-/// # Arguments
-///
-/// - `&mut RequestHeaders` - Destination header map.
-/// - `&str` - Validated lowercase header name.
-/// - `&str` - Validated header value.
-#[inline(always)]
-fn insert_pooled_h3_header(headers: &mut RequestHeaders, name: &str, value: &str) {
-    if let Some(existing) = headers.get_mut(name) {
-        existing.push_back(value.to_owned());
-        return;
-    }
-    let (mut key, mut values): (String, VecDeque<String>) =
-        take_protocol_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
-    key.clear();
-    key.push_str(name);
-    while values.len() > 1 {
-        values.pop_back();
-    }
-    if let Some(slot) = values.front_mut() {
-        slot.clear();
-        slot.push_str(value);
-    } else {
-        values.push_back(value.to_owned());
-    }
-    headers.insert(key, values);
-}
-
 /// Decodes a QPACK request header block directly into `request` and `target` in place.
 ///
 /// Requires static-table-only encoding (`Required Insert Count == 0`), matching the
@@ -505,7 +476,14 @@ fn decode_qpack_request_inner(
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
     let mut pos: usize = ric_len + base_len;
-    request.reset();
+    let needs_reset: bool = !request.get_path().is_empty()
+        || !request.get_host().is_empty()
+        || !request.get_headers().is_empty()
+        || !request.get_querys().is_empty()
+        || !request.get_body().is_empty();
+    if needs_reset {
+        request.reset();
+    }
     request.set_version(HttpVersion::Http3);
     target.clear();
     let max_header_count: usize = config.get_max_header_count();
@@ -516,11 +494,11 @@ fn decode_qpack_request_inner(
     let mut scheme: Option<&str> = None;
     let mut scheme_owned: Option<String> = None;
     let mut has_path: bool = false;
-    let mut authority_buf: [u8; 128] = [0; 128];
+    let mut authority_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
     let mut authority_len: usize = 0;
     let mut has_authority: bool = false;
     let mut authority_owned: Option<String> = None;
-    let mut host_buf: [u8; 128] = [0; 128];
+    let mut host_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
     let mut host_len: usize = 0;
     let mut has_host: bool = false;
     let mut host_owned: Option<String> = None;
@@ -528,300 +506,335 @@ fn decode_qpack_request_inner(
     let mut expect_continue: bool = false;
     let mut seen_regular_header: bool = false;
     let mut header_count: usize = 0;
-    while pos < payload.len() {
-        let first: u8 = payload[pos];
-        let (name_slice, val_slice): (&str, &str) = if (first & 0x80) != 0 {
-            if (first & 0x40) == 0 {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            let (idx_u64, consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 6)?;
-            pos += consumed;
-            let idx: usize = usize::try_from(idx_u64)
-                .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
-            *QPACK_STATIC_TABLE
-                .get(idx)
-                .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?
-        } else if (first & 0x40) != 0 {
-            if (first & 0x10) == 0 {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            let (idx_u64, name_consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 4)?;
-            pos += name_consumed;
-            let idx: usize = usize::try_from(idx_u64)
-                .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
-            let (static_name, _): (&str, &str) = *QPACK_STATIC_TABLE
-                .get(idx)
-                .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-            let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                decode_qpack_string(&payload[pos..], 7, val_scratch)?;
-            pos += val_consumed;
-            let val_bytes: &[u8] = if used_scratch {
-                val_scratch.as_deref().unwrap_or(&[])
-            } else {
-                raw_val
-            };
-            let val_str: &str = validate_h3_header_value(val_bytes)?;
-            (static_name, val_str)
-        } else if (first & 0x20) != 0 {
-            let (raw_name, used_name_scratch, name_consumed): (&[u8], bool, usize) =
-                decode_qpack_string(&payload[pos..], 3, name_scratch)?;
-            pos += name_consumed;
-            let name_bytes: &[u8] = if used_name_scratch {
-                name_scratch.as_deref().unwrap_or(&[])
-            } else {
-                raw_name
-            };
-            let (raw_val, used_val_scratch, val_consumed): (&[u8], bool, usize) =
-                decode_qpack_string(&payload[pos..], 7, val_scratch)?;
-            pos += val_consumed;
-            let val_bytes: &[u8] = if used_val_scratch {
-                val_scratch.as_deref().unwrap_or(&[])
-            } else {
-                raw_val
-            };
-            let name_str: &str = if name_bytes.starts_with(b":") {
-                from_utf8(name_bytes).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
-            } else {
-                validate_h3_header_name(name_bytes)?
-            };
-            let val_str: &str = validate_h3_header_value(val_bytes)?;
-            (name_str, val_str)
-        } else {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        };
-        if name_slice.starts_with(':') {
-            if seen_regular_header {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            match name_slice {
-                ":method" => {
-                    if method.is_some() || val_slice.is_empty() {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    if !val_slice.bytes().all(|byte: u8| {
-                        byte.is_ascii_alphanumeric() || H3_LOWER_TOKEN_BYTES.contains(&byte)
-                    }) {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    method = Some(match val_slice.as_bytes() {
-                        WIRE_METHOD_GET => Method::Get,
-                        WIRE_METHOD_POST => Method::Post,
-                        WIRE_METHOD_PUT => Method::Put,
-                        WIRE_METHOD_DELETE => Method::Delete,
-                        WIRE_METHOD_HEAD => Method::Head,
-                        WIRE_METHOD_OPTIONS => Method::Options,
-                        WIRE_METHOD_PATCH => Method::Patch,
-                        WIRE_METHOD_CONNECT => Method::Connect,
-                        WIRE_METHOD_TRACE => Method::Trace,
-                        _ => Method::Unknown(val_slice.to_owned()),
-                    });
-                }
-                ":scheme" => {
-                    if scheme.is_some() || scheme_owned.is_some() || val_slice.is_empty() {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    if val_slice == HTTP_SCHEME {
-                        scheme = Some(HTTP_SCHEME);
-                    } else if val_slice == HTTPS_SCHEME {
-                        scheme = Some(HTTPS_SCHEME);
-                    } else {
-                        scheme_owned = Some(val_slice.to_owned());
-                    }
-                }
-                ":path" => {
-                    if has_path || val_slice.is_empty() {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    has_path = true;
-                    target.push_str(val_slice);
-                }
-                ":authority" => {
-                    if has_authority {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    }
-                    has_authority = true;
-                    let bytes: &[u8] = val_slice.as_bytes();
-                    if bytes.len() <= authority_buf.len() {
-                        authority_buf[..bytes.len()].copy_from_slice(bytes);
-                        authority_len = bytes.len();
-                    } else {
-                        authority_owned = Some(val_slice.to_owned());
-                    }
-                }
-                _ => return Err(RequestError::HttpRead(HttpStatus::BadRequest)),
-            }
-            continue;
-        }
-        seen_regular_header = true;
-        header_count += 1;
-        if max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
-            && header_count > max_header_count
-        {
-            return Err(RequestError::TooManyHeaders(
-                HttpStatus::RequestHeaderFieldsTooLarge,
-            ));
-        }
-        if max_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
-            && name_slice.len() > max_key_size
-        {
-            return Err(RequestError::HeaderKeyTooLong(
-                HttpStatus::RequestHeaderFieldsTooLarge,
-            ));
-        }
-        if max_val_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
-            && val_slice.len() > max_val_size
-        {
-            return Err(RequestError::HeaderValueTooLong(
-                HttpStatus::RequestHeaderFieldsTooLarge,
-            ));
-        }
-        match name_slice {
-            "connection" | "proxy-connection" | "keep-alive" | "upgrade" | "transfer-encoding" => {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            "te" if !val_slice.eq_ignore_ascii_case("trailers") => {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            "host" => {
-                if has_host {
+    PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+        let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+        while pos < payload.len() {
+            let first: u8 = payload[pos];
+            let is_static_indexed: bool = (first & 0x80) != 0;
+            let (name_slice, val_slice): (&str, &str) = if is_static_indexed {
+                if (first & 0x40) == 0 {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
-                has_host = true;
-                let bytes: &[u8] = val_slice.as_bytes();
-                if bytes.len() <= host_buf.len() {
-                    host_buf[..bytes.len()].copy_from_slice(bytes);
-                    host_len = bytes.len();
+                let (idx_u64, consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 6)?;
+                pos += consumed;
+                let idx: usize = usize::try_from(idx_u64)
+                    .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
+                *QPACK_STATIC_TABLE
+                    .get(idx)
+                    .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?
+            } else if (first & 0x40) != 0 {
+                if (first & 0x10) == 0 {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                let (idx_u64, name_consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 4)?;
+                pos += name_consumed;
+                let idx: usize = usize::try_from(idx_u64)
+                    .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
+                let (static_name, _): (&str, &str) = *QPACK_STATIC_TABLE
+                    .get(idx)
+                    .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+                let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
+                    decode_qpack_string(&payload[pos..], 7, val_scratch)?;
+                pos += val_consumed;
+                let val_bytes: &[u8] = if used_scratch {
+                    val_scratch.as_deref().unwrap_or(&[])
                 } else {
-                    host_owned = Some(val_slice.to_owned());
+                    raw_val
+                };
+                let val_str: &str = validate_h3_header_value(val_bytes)?;
+                (static_name, val_str)
+            } else if (first & 0x20) != 0 {
+                let (raw_name, used_name_scratch, name_consumed): (&[u8], bool, usize) =
+                    decode_qpack_string(&payload[pos..], 3, name_scratch)?;
+                pos += name_consumed;
+                let name_bytes: &[u8] = if used_name_scratch {
+                    name_scratch.as_deref().unwrap_or(&[])
+                } else {
+                    raw_name
+                };
+                let (raw_val, used_val_scratch, val_consumed): (&[u8], bool, usize) =
+                    decode_qpack_string(&payload[pos..], 7, val_scratch)?;
+                pos += val_consumed;
+                let val_bytes: &[u8] = if used_val_scratch {
+                    val_scratch.as_deref().unwrap_or(&[])
+                } else {
+                    raw_val
+                };
+                let name_str: &str = if name_bytes.starts_with(b":") {
+                    from_utf8(name_bytes)
+                        .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
+                } else {
+                    validate_h3_header_name(name_bytes)?
+                };
+                let val_str: &str = validate_h3_header_value(val_bytes)?;
+                (name_str, val_str)
+            } else {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            };
+            if name_slice.starts_with(':') {
+                if seen_regular_header {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
+                match name_slice {
+                    ":method" => {
+                        if method.is_some() || val_slice.is_empty() {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        if !is_static_indexed
+                            && !val_slice.bytes().all(|byte: u8| {
+                                byte.is_ascii_alphanumeric() || H3_LOWER_TOKEN_BYTES.contains(&byte)
+                            })
+                        {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        method = Some(match val_slice.as_bytes() {
+                            WIRE_METHOD_GET => Method::Get,
+                            WIRE_METHOD_POST => Method::Post,
+                            WIRE_METHOD_PUT => Method::Put,
+                            WIRE_METHOD_DELETE => Method::Delete,
+                            WIRE_METHOD_HEAD => Method::Head,
+                            WIRE_METHOD_OPTIONS => Method::Options,
+                            WIRE_METHOD_PATCH => Method::Patch,
+                            WIRE_METHOD_CONNECT => Method::Connect,
+                            WIRE_METHOD_TRACE => Method::Trace,
+                            _ => Method::Unknown(val_slice.to_owned()),
+                        });
+                    }
+                    ":scheme" => {
+                        if scheme.is_some() || scheme_owned.is_some() || val_slice.is_empty() {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        if val_slice == HTTP_SCHEME {
+                            scheme = Some(HTTP_SCHEME);
+                        } else if val_slice == HTTPS_SCHEME {
+                            scheme = Some(HTTPS_SCHEME);
+                        } else {
+                            scheme_owned = Some(val_slice.to_owned());
+                        }
+                    }
+                    ":path" => {
+                        if has_path || val_slice.is_empty() {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        has_path = true;
+                        target.push_str(val_slice);
+                    }
+                    ":authority" => {
+                        if has_authority {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        has_authority = true;
+                        let bytes: &[u8] = val_slice.as_bytes();
+                        if bytes.len() <= authority_buf.len() {
+                            // SAFETY: `bytes.len() <= authority_buf.len()` and `MaybeUninit<u8>` has `u8` layout.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    authority_buf.as_mut_ptr().cast::<u8>(),
+                                    bytes.len(),
+                                );
+                            }
+                            authority_len = bytes.len();
+                        } else {
+                            authority_owned = Some(val_slice.to_owned());
+                        }
+                    }
+                    _ => return Err(RequestError::HttpRead(HttpStatus::BadRequest)),
+                }
+                continue;
             }
-            CONTENT_LENGTH => {
-                if declared_content_length.is_some() {
-                    return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-                }
-                if val_slice.is_empty() || !val_slice.bytes().all(|b: u8| b.is_ascii_digit()) {
-                    return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-                }
-                let parsed_len: usize = val_slice
-                    .parse::<usize>()
-                    .map_err(|_| RequestError::InvalidContentLength(HttpStatus::BadRequest))?;
-                if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE && parsed_len > max_body_size
-                {
-                    return Err(RequestError::ContentLengthTooLarge(
-                        HttpStatus::PayloadTooLarge,
-                    ));
-                }
-                declared_content_length = Some(parsed_len);
+            seen_regular_header = true;
+            header_count += 1;
+            if max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
+                && header_count > max_header_count
+            {
+                return Err(RequestError::TooManyHeaders(
+                    HttpStatus::RequestHeaderFieldsTooLarge,
+                ));
             }
-            "expect" if value_has_continue_expectation(val_slice) => {
-                expect_continue = true;
+            if max_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
+                && name_slice.len() > max_key_size
+            {
+                return Err(RequestError::HeaderKeyTooLong(
+                    HttpStatus::RequestHeaderFieldsTooLarge,
+                ));
             }
-            _ => {}
+            if max_val_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
+                && val_slice.len() > max_val_size
+            {
+                return Err(RequestError::HeaderValueTooLong(
+                    HttpStatus::RequestHeaderFieldsTooLarge,
+                ));
+            }
+            match name_slice {
+                "connection" | "proxy-connection" | "keep-alive" | "upgrade"
+                | "transfer-encoding" => {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                "te" if !val_slice.eq_ignore_ascii_case("trailers") => {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                "host" => {
+                    if has_host {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    }
+                    has_host = true;
+                    let bytes: &[u8] = val_slice.as_bytes();
+                    if bytes.len() <= host_buf.len() {
+                        // SAFETY: `bytes.len() <= host_buf.len()` and `MaybeUninit<u8>` has `u8` layout.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                host_buf.as_mut_ptr().cast::<u8>(),
+                                bytes.len(),
+                            );
+                        }
+                        host_len = bytes.len();
+                    } else {
+                        host_owned = Some(val_slice.to_owned());
+                    }
+                }
+                CONTENT_LENGTH => {
+                    if declared_content_length.is_some() {
+                        return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                    }
+                    if val_slice.is_empty() || !val_slice.bytes().all(|b: u8| b.is_ascii_digit()) {
+                        return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                    }
+                    let parsed_len: usize = val_slice
+                        .parse::<usize>()
+                        .map_err(|_| RequestError::InvalidContentLength(HttpStatus::BadRequest))?;
+                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                        && parsed_len > max_body_size
+                    {
+                        return Err(RequestError::ContentLengthTooLarge(
+                            HttpStatus::PayloadTooLarge,
+                        ));
+                    }
+                    declared_content_length = Some(parsed_len);
+                }
+                "expect" if value_has_continue_expectation(val_slice) => {
+                    expect_continue = true;
+                }
+                _ => {}
+            }
+            insert_pooled_map_entry(
+                request.get_mut_headers(),
+                &mut pool_guard,
+                name_slice,
+                val_slice,
+            );
         }
-        insert_pooled_h3_header(request.get_mut_headers(), name_slice, val_slice);
-    }
-    let method: Method = method.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-    let scheme_str: Option<&str> = scheme.or(scheme_owned.as_deref());
-    if method == Method::Connect {
-        if has_path || scheme_str.is_some() || !has_authority {
+        let method: Method = method.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+        let scheme_str: Option<&str> = scheme.or(scheme_owned.as_deref());
+        if method == Method::Connect {
+            if has_path || scheme_str.is_some() || !has_authority {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            target.push_str(DEFAULT_HTTP_PATH);
+        } else {
+            let scheme_ok: bool = if scheme.is_some() {
+                has_path
+            } else {
+                let scheme_value: &str =
+                    scheme_str.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+                let scheme_bytes: &[u8] = scheme_value.as_bytes();
+                let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                    && scheme_bytes.iter().all(|byte: &u8| {
+                        byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte)
+                    });
+                has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok()
+            };
+            if !scheme_ok {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            if (!target.starts_with(DEFAULT_HTTP_PATH)
+                && !(target == "*" && method == Method::Options))
+                || target.contains(HASH)
+            {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+        }
+        let max_path_size: usize = config.get_max_path_size();
+        if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
+            return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
+        }
+        let auth_str: Option<&str> = if has_authority {
+            match authority_owned.as_deref() {
+                Some(owned) => Some(owned),
+                None => {
+                    // SAFETY: `authority_buf[..authority_len]` was copied from a validated `&str`.
+                    let initialized: &[u8] = unsafe {
+                        slice::from_raw_parts(authority_buf.as_ptr().cast::<u8>(), authority_len)
+                    };
+                    from_utf8(initialized).ok()
+                }
+            }
+        } else {
+            None
+        };
+        let host_str: Option<&str> = if has_host {
+            match host_owned.as_deref() {
+                Some(owned) => Some(owned),
+                None => {
+                    // SAFETY: `host_buf[..host_len]` was copied from a validated `&str`.
+                    let initialized: &[u8] =
+                        unsafe { slice::from_raw_parts(host_buf.as_ptr().cast::<u8>(), host_len) };
+                    from_utf8(initialized).ok()
+                }
+            }
+        } else {
+            None
+        };
+        let effective_authority: &str = auth_str
+            .or(host_str)
+            .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+        if !is_valid_authority_value(effective_authority) {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
-        target.push_str(DEFAULT_HTTP_PATH);
-    } else {
-        let scheme_value: &str =
-            scheme_str.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-        let scheme_bytes: &[u8] = scheme_value.as_bytes();
-        let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
-            && scheme_bytes.iter().all(|byte: &u8| {
-                byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte)
-            });
-        let scheme_ok: bool = has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok();
-        if !scheme_ok {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
-        if (!target.starts_with(DEFAULT_HTTP_PATH) && !(target == "*" && method == Method::Options))
-            || target.contains(HASH)
+        if let (Some(auth), Some(host)) = (auth_str, host_str)
+            && !same_authority(auth, host, scheme_str)
         {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
-    }
-    let max_path_size: usize = config.get_max_path_size();
-    if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
-        return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
-    }
-    let auth_str: Option<&str> = if has_authority {
-        match authority_owned.as_deref() {
-            Some(owned) => Some(owned),
-            None => from_utf8(&authority_buf[..authority_len]).ok(),
+        let host_out: &mut String = request.get_mut_host();
+        host_out.clear();
+        if let Some(auth) = auth_str {
+            host_out.push_str(auth);
+        } else if let Some(host) = host_str {
+            host_out.push_str(host);
         }
-    } else {
-        None
-    };
-    let host_str: Option<&str> = if has_host {
-        match host_owned.as_deref() {
-            Some(owned) => Some(owned),
-            None => from_utf8(&host_buf[..host_len]).ok(),
-        }
-    } else {
-        None
-    };
-    let effective_authority: &str = auth_str
-        .or(host_str)
-        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-    let parsed_authority: Authority = effective_authority
-        .parse::<Authority>()
-        .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
-    if effective_authority.contains('@') || parsed_authority.host().is_empty() {
-        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-    }
-    if let (Some(auth), Some(host)) = (auth_str, host_str)
-        && !same_authority(auth, host, scheme_str)
-    {
-        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-    }
-    let host_out: &mut String = request.get_mut_host();
-    host_out.clear();
-    if let Some(auth) = auth_str {
-        host_out.push_str(auth);
-    } else if let Some(host) = host_str {
-        host_out.push_str(host);
-    }
-    let path_str: &str = target.as_str();
-    let hash_index: Option<usize> = path_str.find(HASH);
-    let query_index: Option<usize> = path_str.find(QUERY);
-    let (clean_path, query_str): (&str, &str) = match (query_index, hash_index) {
-        (Some(q), Some(h)) if q < h => (&path_str[..q], &path_str[q + 1..h]),
-        (Some(q), None) => (&path_str[..q], &path_str[q + 1..]),
-        (_, Some(h)) => (&path_str[..h], ""),
-        (None, None) => (path_str, ""),
-    };
-    request.get_mut_path().push_str(clean_path);
-    if !query_str.is_empty() {
-        let querys: &mut RequestQuerys = request.get_mut_querys();
-        let mut param_count: usize = 0;
-        for pair in query_str.split(AND) {
-            if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
-                break;
-            }
-            if let Some((k, v)) = pair.split_once(EQUAL) {
-                if !k.is_empty() {
+        let path_str: &str = target.as_str();
+        let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
+            Some(q) => (&path_str[..q], &path_str[q + 1..]),
+            None => (path_str, EMPTY_STR),
+        };
+        request.get_mut_path().push_str(clean_path);
+        if !query_str.is_empty() {
+            let querys: &mut RequestQuerys = request.get_mut_querys();
+            let mut param_count: usize = 0;
+            for pair in query_str.split(AND) {
+                if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
+                    break;
+                }
+                if let Some((k, v)) = pair.split_once(EQUAL) {
+                    if !k.is_empty() {
+                        param_count += 1;
+                        insert_pooled_map_entry(querys, &mut pool_guard, k, v);
+                    }
+                } else if !pair.is_empty() {
                     param_count += 1;
-                    insert_pooled_h3_header(querys, k, v);
-                }
-            } else if !pair.is_empty() {
-                param_count += 1;
-                if !querys.contains_key(pair) {
-                    querys.insert(pair.to_owned(), VecDeque::new());
+                    insert_pooled_empty_query_entry(querys, &mut pool_guard, pair);
                 }
             }
         }
-    }
-    let is_head: bool = method.is_head();
-    request.set_method(method);
-    Ok(H3DecodedRequestMeta {
-        declared_content_length,
-        expect_continue: expect_continue && declared_content_length != Some(0),
-        is_head,
+        let is_head: bool = method.is_head();
+        request.set_method(method);
+        Ok(H3DecodedRequestMeta {
+            declared_content_length,
+            expect_continue: expect_continue && declared_content_length != Some(0),
+            is_head,
+        })
     })
 }
 
