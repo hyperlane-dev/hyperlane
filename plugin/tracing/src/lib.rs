@@ -22,7 +22,7 @@ pub(crate) use r#static::*;
 
 use std::{
     process,
-    str::Split,
+    str::from_utf8,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -31,6 +31,9 @@ use std::{
 };
 
 use {
-    hyperlane::{Context, SERVER_TIMING, ServerHook, Status, Stream, X_REQUEST_ID},
+    hyperlane::{
+        ArcAnySendSync, Context, Request, RequestHeadersValue, SERVER_TIMING, ServerHook, Status,
+        Stream, X_REQUEST_ID,
+    },
     lombok_macros::*,
 };

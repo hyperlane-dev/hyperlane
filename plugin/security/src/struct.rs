@@ -78,6 +78,15 @@ pub struct SecurityConfig {
     pub(crate) guard: RequestGuardConfig,
 }
 
+/// Precomputed SHA-256 ipad and opad midstates for zero-allocation HMAC-SHA256 verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HmacSha256Key {
+    /// SHA-256 state after compressing the 64-byte `key ^ 0x36` inner pad block.
+    pub(crate) ipad_state: [u32; 8],
+    /// SHA-256 state after compressing the 64-byte `key ^ 0x5c` outer pad block.
+    pub(crate) opad_state: [u32; 8],
+}
+
 /// Process-wide [`SecurityPlugin`] singleton holding prebuilt headers, guards, and custom rules.
 #[derive(Clone)]
 pub struct SecurityPlugin {
@@ -87,6 +96,10 @@ pub struct SecurityPlugin {
     pub(crate) compiled_headers: Arc<Vec<(&'static str, String)>>,
     /// Extensible custom security rules evaluated on each incoming request.
     pub(crate) rules: Arc<Vec<SharedSecurityRule>>,
+    /// Precomputed HMAC-SHA256 key states when CSRF protection is enabled.
+    pub(crate) csrf_hmac_key: Option<HmacSha256Key>,
+    /// Lowercased CSRF request header name for O(1) borrowed map lookup.
+    pub(crate) csrf_header_lower: String,
 }
 
 /// Opt-in request middleware enforcing guards, CSRF checks, custom rules, and applying security headers.

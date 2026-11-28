@@ -47,10 +47,12 @@ impl ShutdownConfig {
 /// Drop implementation for [`ShutdownGuard`].
 impl Drop for ShutdownGuard {
     /// Decrements the lock-free in-flight counter and wakes drain waiters upon reaching zero.
+    #[inline]
     fn drop(&mut self) {
         let Self { inner } = self;
-        let prev: usize = inner.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 && inner.shutting_down.load(Ordering::Acquire) {
+        let prev: usize = inner.state.fetch_sub(1, Ordering::Release);
+        if prev == (SHUTDOWN_BIT | 1) {
+            fence(Ordering::Acquire);
             inner.drained_notify.notify_waiters();
         }
     }
@@ -78,9 +80,8 @@ impl ShutdownCoordinator {
     pub fn new(config: ShutdownConfig) -> Self {
         Self {
             inner: Arc::new(ShutdownCoordinatorInner {
+                state: AtomicUsize::new(0),
                 config,
-                shutting_down: AtomicBool::new(false),
-                in_flight: AtomicUsize::new(0),
                 shutdown_notify: Notify::new(),
                 drained_notify: Notify::new(),
                 callbacks: Vec::new(),
@@ -106,9 +107,8 @@ impl ShutdownCoordinator {
         callbacks.push(Arc::new(callback));
         Self {
             inner: Arc::new(ShutdownCoordinatorInner {
+                state: AtomicUsize::new(inner.state.load(Ordering::Acquire)),
                 config: inner.config.clone(),
-                shutting_down: AtomicBool::new(inner.shutting_down.load(Ordering::Acquire)),
-                in_flight: AtomicUsize::new(inner.in_flight.load(Ordering::Acquire)),
                 shutdown_notify: Notify::new(),
                 drained_notify: Notify::new(),
                 callbacks,
@@ -121,6 +121,7 @@ impl ShutdownCoordinator {
     /// # Returns
     ///
     /// - `&ShutdownConfig` - Active configuration.
+    #[inline]
     pub fn get_config(&self) -> &ShutdownConfig {
         let Self { inner } = self;
         &inner.config
@@ -131,9 +132,10 @@ impl ShutdownCoordinator {
     /// # Returns
     ///
     /// - `bool` - `true` once shutdown has started.
+    #[inline]
     pub fn is_shutting_down(&self) -> bool {
         let Self { inner } = self;
-        inner.shutting_down.load(Ordering::Acquire)
+        (inner.state.load(Ordering::Acquire) & SHUTDOWN_BIT) != 0
     }
 
     /// Returns the current number of active [`ShutdownGuard`] instances.
@@ -141,9 +143,10 @@ impl ShutdownCoordinator {
     /// # Returns
     ///
     /// - `usize` - In-flight guard count.
+    #[inline]
     pub fn in_flight(&self) -> usize {
         let Self { inner } = self;
-        inner.in_flight.load(Ordering::Acquire)
+        inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK
     }
 
     /// Acquires a lock-free RAII [`ShutdownGuard`] if shutdown has not yet started.
@@ -151,15 +154,14 @@ impl ShutdownCoordinator {
     /// # Returns
     ///
     /// - `Option<ShutdownGuard>` - Active guard, or `None` once shutdown has been triggered.
+    #[inline]
     pub fn enter(&self) -> Option<ShutdownGuard> {
         let Self { inner } = self;
-        if inner.shutting_down.load(Ordering::Acquire) {
-            return None;
-        }
-        inner.in_flight.fetch_add(1, Ordering::AcqRel);
-        if inner.shutting_down.load(Ordering::Acquire) {
-            let prev: usize = inner.in_flight.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
+        let prev: usize = inner.state.fetch_add(1, Ordering::Acquire);
+        if (prev & SHUTDOWN_BIT) != 0 {
+            let undo: usize = inner.state.fetch_sub(1, Ordering::Release);
+            if undo == (SHUTDOWN_BIT | 1) {
+                fence(Ordering::Acquire);
                 inner.drained_notify.notify_waiters();
             }
             return None;
@@ -172,9 +174,10 @@ impl ShutdownCoordinator {
     /// Triggers shutdown immediately and wakes all tasks awaiting [`ShutdownCoordinator::wait_triggered`].
     pub fn trigger(&self) {
         let Self { inner } = self;
-        if !inner.shutting_down.swap(true, Ordering::AcqRel) {
+        let prev: usize = inner.state.fetch_or(SHUTDOWN_BIT, Ordering::AcqRel);
+        if (prev & SHUTDOWN_BIT) == 0 {
             inner.shutdown_notify.notify_waiters();
-            if inner.in_flight.load(Ordering::Acquire) == 0 {
+            if prev == 0 {
                 inner.drained_notify.notify_waiters();
             }
         }
@@ -183,11 +186,12 @@ impl ShutdownCoordinator {
     /// Waits asynchronously until [`ShutdownCoordinator::trigger`] is invoked.
     pub async fn wait_triggered(&self) {
         let Self { inner } = self;
-        if inner.shutting_down.load(Ordering::Acquire) {
+        if (inner.state.load(Ordering::Acquire) & SHUTDOWN_BIT) != 0 {
             return;
         }
-        let notified: Notified<'_> = inner.shutdown_notify.notified();
-        if inner.shutting_down.load(Ordering::Acquire) {
+        let mut notified: Pin<&mut Notified<'_>> = pin!(inner.shutdown_notify.notified());
+        notified.as_mut().enable();
+        if (inner.state.load(Ordering::Acquire) & SHUTDOWN_BIT) != 0 {
             return;
         }
         notified.await;
@@ -207,13 +211,15 @@ impl ShutdownCoordinator {
         let started: Instant = Instant::now();
         self.trigger();
         let drain_budget: Duration = Duration::from_millis(inner.config.get_drain_timeout_ms());
-        let drained_cleanly: bool = if inner.in_flight.load(Ordering::Acquire) == 0 {
+        let drained_cleanly: bool = if (inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) == 0 {
             true
         } else {
             timeout(drain_budget, async {
                 loop {
-                    let notified: Notified<'_> = inner.drained_notify.notified();
-                    if inner.in_flight.load(Ordering::Acquire) == 0 {
+                    let mut notified: Pin<&mut Notified<'_>> =
+                        pin!(inner.drained_notify.notified());
+                    notified.as_mut().enable();
+                    if (inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) == 0 {
                         break;
                     }
                     notified.await;
@@ -222,7 +228,7 @@ impl ShutdownCoordinator {
             .await
             .is_ok()
         };
-        let remaining_in_flight: usize = inner.in_flight.load(Ordering::Acquire);
+        let remaining_in_flight: usize = inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK;
         let cb_budget: Duration =
             Duration::from_millis(inner.config.get_callback_timeout_ms().max(1));
         let mut completed_callbacks: Vec<String> = Vec::with_capacity(inner.callbacks.len());

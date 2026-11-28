@@ -40,5 +40,25 @@ pub(crate) const MSG_INVALID_PARAMS: &str = "Invalid params";
 /// Standard Internal Error message.
 pub(crate) const MSG_INTERNAL_ERROR: &str = "Internal error";
 
-/// Error message when a batch exceeds `max_batch_size`.
-pub(crate) const MSG_BATCH_TOO_LARGE: &str = "Batch size exceeds configured limit";
+/// Prebuilt JSON-RPC 2.0 Parse Error response bytes avoiding per-error serialization.
+pub(crate) const PREBUILT_PARSE_ERROR: &[u8] =
+    br#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}"#;
+
+/// Prebuilt JSON-RPC 2.0 Invalid Request response bytes avoiding per-error serialization.
+pub(crate) const PREBUILT_INVALID_REQUEST: &[u8] =
+    br#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}"#;
+
+/// Prebuilt JSON-RPC 2.0 batch-limit-exceeded error response bytes.
+pub(crate) const PREBUILT_BATCH_TOO_LARGE: &[u8] = br#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Batch size exceeds configured limit"},"id":null}"#;
+
+/// Initial buffer capacity in bytes when serializing a single JSON-RPC 2.0 response.
+pub(crate) const RPC_SINGLE_RESPONSE_CAP: usize = 64;
+
+/// Static JSON prefix for compact JSON-RPC 2.0 response objects.
+pub(crate) const RPC_JSON_PREFIX: &[u8] = br#"{"jsonrpc":"2.0","id":"#;
+
+/// Static JSON field separator before the `"result"` payload.
+pub(crate) const RPC_JSON_RESULT_KEY: &[u8] = br#","result":"#;
+
+/// Static JSON field separator before the `"error"` payload.
+pub(crate) const RPC_JSON_ERROR_KEY: &[u8] = br#","error":"#;

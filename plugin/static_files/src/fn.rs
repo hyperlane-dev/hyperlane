@@ -1,21 +1,22 @@
 use super::*;
 
-/// Computes the cache shard index for a canonical file path using `XxHash3_64`.
+/// Computes the cache shard index for a normalized URL key using `XxHash3_64`.
 ///
 /// # Arguments
 ///
-/// - `&Path` - Canonical file path.
+/// - `&str` - Normalized relative URL path.
 ///
 /// # Returns
 ///
 /// - `usize` - Shard index in `0..STATIC_CACHE_SHARDS`.
-pub(crate) fn static_cache_shard_index(path: &Path) -> usize {
+#[inline]
+pub(crate) fn static_cache_shard_index(key: &str) -> usize {
     let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(path.as_os_str().as_encoded_bytes());
+    hasher.write(key.as_bytes());
     (hasher.finish() as usize) & (STATIC_CACHE_SHARDS - 1)
 }
 
-/// Percent-decodes a URL path segment while rejecting NUL bytes (`%00`) and invalid UTF-8.
+/// Percent-decodes a URL path segment while rejecting NUL bytes (`%00`) and backslashes.
 ///
 /// # Arguments
 ///
@@ -62,6 +63,7 @@ pub(crate) fn percent_decode_path(raw: &str) -> Option<String> {
 /// # Returns
 ///
 /// - `Option<u8>` - 4-bit value `0..=15`, or `None` when not hex.
+#[inline]
 pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -69,6 +71,72 @@ pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// Validates every slash-separated segment of a decoded relative path for traversal and dotfiles.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed relative URL path without leading slashes.
+/// - `bool` - Whether hidden dotfiles/dotdirs are permitted.
+///
+/// # Returns
+///
+/// - `bool` - `true` when every segment is safe.
+#[inline]
+pub(crate) fn is_safe_relative_segments(trimmed: &str, allow_dotfiles: bool) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || (!allow_dotfiles && seg.starts_with('.')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates and percent-decodes `relative_url` without allocating when no `%` escape is present.
+///
+/// # Arguments
+///
+/// - `&'a str` - Raw relative URL path after stripping mount prefix.
+/// - `bool` - Whether dotfiles are allowed.
+///
+/// # Returns
+///
+/// - `Option<Cow<'a, str>>` - Safe normalized relative path without leading slashes, or `None` on traversal/invalid bytes.
+#[inline]
+pub(crate) fn validate_and_decode_relative<'a>(
+    relative_url: &'a str,
+    allow_dotfiles: bool,
+) -> Option<Cow<'a, str>> {
+    let bytes: &[u8] = relative_url.as_bytes();
+    let mut has_percent: bool = false;
+    for &b in bytes {
+        if b == 0 || b == b'\\' {
+            return None;
+        }
+        if b == b'%' {
+            has_percent = true;
+        }
+    }
+    if !has_percent {
+        let trimmed: &'a str = relative_url.trim_start_matches('/');
+        if !is_safe_relative_segments(trimmed, allow_dotfiles) {
+            return None;
+        }
+        return Some(Cow::Borrowed(trimmed));
+    }
+    let decoded: String = percent_decode_path(relative_url)?;
+    let trimmed: &str = decoded.trim_start_matches('/');
+    if !is_safe_relative_segments(trimmed, allow_dotfiles) {
+        return None;
+    }
+    Some(Cow::Owned(trimmed.to_owned()))
 }
 
 /// Safely joins an untrusted relative URL path onto a canonicalized `root_dir`, rejecting traversal and dotfiles.
@@ -82,15 +150,30 @@ pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
 /// # Returns
 ///
 /// - `Option<PathBuf>` - Validated filesystem path inside `root_dir`, or `None` on traversal/escape.
+#[inline]
 pub fn resolve_safe_path(
     root_dir: &Path,
     relative_url: &str,
     allow_dotfiles: bool,
 ) -> Option<PathBuf> {
-    let decoded: String = percent_decode_path(relative_url)?;
-    let trimmed: &str = decoded.trim_start_matches('/');
-    let mut candidate: PathBuf = root_dir.to_path_buf();
-    for component in Path::new(trimmed).components() {
+    let safe_rel: Cow<'_, str> = validate_and_decode_relative(relative_url, allow_dotfiles)?;
+    let rel_str: &str = safe_rel.as_ref();
+    let mut candidate: PathBuf =
+        PathBuf::with_capacity(root_dir.as_os_str().len() + rel_str.len() + 1);
+    candidate.push(root_dir);
+    if rel_str.is_empty() {
+        return Some(candidate);
+    }
+    let has_special: bool = rel_str == "."
+        || rel_str.starts_with("./")
+        || rel_str.ends_with("/.")
+        || rel_str.contains("/./")
+        || rel_str.contains("//");
+    if !has_special {
+        candidate.push(rel_str);
+        return Some(candidate);
+    }
+    for component in Path::new(rel_str).components() {
         match component {
             Component::Normal(seg) => {
                 let seg_str: &str = seg.to_str()?;
@@ -106,7 +189,7 @@ pub fn resolve_safe_path(
     Some(candidate)
 }
 
-/// Resolves the MIME `Content-Type` string for `path` using Hyperlane's [`FileExtension`] table.
+/// Resolves the MIME `Content-Type` string for `path` using Hyperlane's [`FileExtension`] table without heap allocation.
 ///
 /// # Arguments
 ///
@@ -115,19 +198,64 @@ pub fn resolve_safe_path(
 /// # Returns
 ///
 /// - `&'static str` - Canonical MIME type (defaults to `application/octet-stream`).
+#[inline]
 pub fn mime_for_path(path: &Path) -> &'static str {
-    let path_str: &str = path.to_str().unwrap_or_default();
-    let ext: String = FileExtension::get_extension_name(path_str);
-    if ext.is_empty() {
+    let Some(ext_str) = path.extension().and_then(OsStr::to_str) else {
+        return APPLICATION_OCTET_STREAM;
+    };
+    if ext_str.is_empty() {
         return APPLICATION_OCTET_STREAM;
     }
-    let parsed: FileExtension = FileExtension::parse(ext.to_ascii_lowercase());
+    let bytes: &[u8] = ext_str.as_bytes();
+    let parsed: FileExtension = if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+        FileExtension::parse(ext_str)
+    } else if bytes.len() <= MIME_EXT_STACK_CAP {
+        let mut stack_buf: [u8; MIME_EXT_STACK_CAP] = [0u8; MIME_EXT_STACK_CAP];
+        for (dst, &src) in stack_buf.iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match from_utf8(&stack_buf[..bytes.len()]) {
+            Ok(lower) => FileExtension::parse(lower),
+            Err(_) => FileExtension::parse(ext_str.to_ascii_lowercase()),
+        }
+    } else {
+        FileExtension::parse(ext_str.to_ascii_lowercase())
+    };
     let mime: &'static str = parsed.get_content_type();
     if mime.is_empty() {
         APPLICATION_OCTET_STREAM
     } else {
         mime
     }
+}
+
+/// Appends lowercase hexadecimal digits for `value` into `buf` at `pos` and returns the new offset.
+///
+/// # Arguments
+///
+/// - `u64` - Unsigned integer to format in lowercase hex.
+/// - `&mut [u8]` - Destination byte slice.
+/// - `usize` - Starting write offset.
+///
+/// # Returns
+///
+/// - `usize` - Updated write offset.
+#[inline]
+pub(crate) fn write_hex_u64_compact(mut value: u64, buf: &mut [u8], pos: usize) -> usize {
+    if value == 0 {
+        buf[pos] = b'0';
+        return pos + 1;
+    }
+    let mut tmp: [u8; 16] = [0u8; 16];
+    let mut idx: usize = 16;
+    while value > 0 {
+        idx -= 1;
+        tmp[idx] = HEX_DIGITS[(value & 0x0F) as usize];
+        value >>= 4;
+    }
+    let slice: &[u8] = &tmp[idx..];
+    buf[pos..pos + slice.len()].copy_from_slice(slice);
+    pos + slice.len()
 }
 
 /// Computes a deterministic strong `ETag` from file byte length and modification timestamp.
@@ -140,8 +268,16 @@ pub fn mime_for_path(path: &Path) -> &'static str {
 /// # Returns
 ///
 /// - `String` - Quoted strong ETag (for example `"\"400-18f123ab\""`).
+#[inline]
 pub(crate) fn compute_file_etag(size: u64, modified_ms: u64) -> String {
-    format!("\"{size:x}-{modified_ms:x}\"")
+    let mut buf: [u8; ETAG_STACK_CAP] = [0u8; ETAG_STACK_CAP];
+    buf[0] = b'"';
+    let mut pos: usize = write_hex_u64_compact(size, &mut buf, 1);
+    buf[pos] = b'-';
+    pos = write_hex_u64_compact(modified_ms, &mut buf, pos + 1);
+    buf[pos] = b'"';
+    pos += 1;
+    from_utf8(&buf[..pos]).unwrap_or_default().to_owned()
 }
 
 /// Extracts modification time in milliseconds since Unix epoch from filesystem [`Metadata`].
@@ -153,6 +289,7 @@ pub(crate) fn compute_file_etag(size: u64, modified_ms: u64) -> String {
 /// # Returns
 ///
 /// - `u64` - Modification timestamp in milliseconds, or `0` if unavailable.
+#[inline]
 pub(crate) fn metadata_modified_ms(meta: &Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -171,16 +308,43 @@ pub(crate) fn metadata_modified_ms(meta: &Metadata) -> u64 {
 /// # Returns
 ///
 /// - `bool` - `true` when the client validator matches (`304 Not Modified`).
+#[inline]
 pub fn if_none_match_matches(header: &str, etag: &str) -> bool {
     let trimmed: &str = header.trim();
-    if trimmed == "*" {
+    if trimmed == ETAG_WILDCARD || trimmed == etag {
         return true;
     }
     trimmed.split(',').any(|token: &str| {
         let candidate: &str = token.trim();
-        let normalized: &str = candidate.strip_prefix("W/").unwrap_or(candidate);
+        let normalized: &str = candidate
+            .strip_prefix(WEAK_ETAG_PREFIX)
+            .unwrap_or(candidate);
         normalized == etag
     })
+}
+
+/// Parses an ASCII unsigned decimal integer from `bytes` without allocating.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed ASCII digit bytes.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Parsed integer, or `None` on empty, non-digit, or overflow.
+#[inline]
+pub(crate) fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: usize = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    Some(acc)
 }
 
 /// Parses a single RFC 9110 byte `Range` header (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
@@ -193,34 +357,35 @@ pub fn if_none_match_matches(header: &str, etag: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<(usize, usize)>` - Inclusive `(start, end)` byte offsets, or `None` when unsatisfiable/invalid.
+#[inline]
 pub fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)> {
     if total_len == 0 {
         return None;
     }
     let trimmed: &str = header.trim();
     let spec: &str = trimmed.strip_prefix(RANGE_BYTES_PREFIX)?;
-    if spec.contains(',') {
+    if spec.as_bytes().contains(&b',') {
         return None;
     }
     let (start_str, end_str): (&str, &str) = spec.split_once('-')?;
-    let start_str: &str = start_str.trim();
-    let end_str: &str = end_str.trim();
-    if start_str.is_empty() {
-        let suffix: usize = end_str.parse::<usize>().ok()?;
+    let start_bytes: &[u8] = start_str.trim().as_bytes();
+    let end_bytes: &[u8] = end_str.trim().as_bytes();
+    if start_bytes.is_empty() {
+        let suffix: usize = parse_ascii_usize(end_bytes)?;
         if suffix == 0 {
             return None;
         }
         let start: usize = total_len.saturating_sub(suffix);
         return Some((start, total_len - 1));
     }
-    let start: usize = start_str.parse::<usize>().ok()?;
+    let start: usize = parse_ascii_usize(start_bytes)?;
     if start >= total_len {
         return None;
     }
-    let end: usize = if end_str.is_empty() {
+    let end: usize = if end_bytes.is_empty() {
         total_len - 1
     } else {
-        end_str.parse::<usize>().ok()?.min(total_len - 1)
+        parse_ascii_usize(end_bytes)?.min(total_len - 1)
     };
     if start > end {
         return None;
@@ -228,23 +393,120 @@ pub fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)
     Some((start, end))
 }
 
-/// Reports whether `accept_encoding` permits `token` without `q=0`.
+/// Appends decimal digits for `value` into `buf` at `pos` and returns the new offset.
+///
+/// # Arguments
+///
+/// - `usize` - Unsigned integer to format.
+/// - `&mut [u8]` - Destination byte slice.
+/// - `usize` - Starting write offset.
+///
+/// # Returns
+///
+/// - `usize` - Updated write offset.
+#[inline]
+pub(crate) fn write_usize_decimal(mut value: usize, buf: &mut [u8], pos: usize) -> usize {
+    if value == 0 {
+        buf[pos] = b'0';
+        return pos + 1;
+    }
+    let mut digits: [u8; 20] = [0u8; 20];
+    let mut idx: usize = 20;
+    while value > 0 {
+        idx -= 1;
+        digits[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    let slice: &[u8] = &digits[idx..];
+    buf[pos..pos + slice.len()].copy_from_slice(slice);
+    pos + slice.len()
+}
+
+/// Formats `bytes <start>-<end>/<total>` into a stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Inclusive range start offset.
+/// - `usize` - Inclusive range end offset.
+/// - `usize` - Total entity length in bytes.
+/// - `&mut [u8; CONTENT_RANGE_STACK_CAP]` - Stack destination buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed formatted `Content-Range` value.
+#[inline]
+pub(crate) fn format_content_range_stack(
+    start: usize,
+    end: usize,
+    total: usize,
+    buf: &mut [u8; CONTENT_RANGE_STACK_CAP],
+) -> &str {
+    let prefix: &[u8] = CONTENT_RANGE_BYTES_PREFIX.as_bytes();
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut pos: usize = write_usize_decimal(start, buf, prefix.len());
+    buf[pos] = b'-';
+    pos = write_usize_decimal(end, buf, pos + 1);
+    buf[pos] = b'/';
+    pos = write_usize_decimal(total, buf, pos + 1);
+    from_utf8(&buf[..pos]).unwrap_or_default()
+}
+
+/// Formats `bytes */<total>` into a stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Total entity length in bytes.
+/// - `&mut [u8; CONTENT_RANGE_STACK_CAP]` - Stack destination buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed formatted unsatisfiable `Content-Range` value.
+#[inline]
+pub(crate) fn format_unsatisfiable_range_stack(
+    total: usize,
+    buf: &mut [u8; CONTENT_RANGE_STACK_CAP],
+) -> &str {
+    let prefix: &[u8] = CONTENT_RANGE_UNSAT_PREFIX.as_bytes();
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let pos: usize = write_usize_decimal(total, buf, prefix.len());
+    from_utf8(&buf[..pos]).unwrap_or_default()
+}
+
+/// Parses `Accept-Encoding` into a two-bit sidecar acceptance mask (`ENCODING_MASK_BR | ENCODING_MASK_GZIP`) in one pass.
 ///
 /// # Arguments
 ///
 /// - `&str` - Incoming `Accept-Encoding` header value.
-/// - `&str` - Target encoding token (`"br"` or `"gzip"`).
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when accepted.
-pub(crate) fn accepts_encoding(accept_encoding: &str, token: &str) -> bool {
+/// - `u8` - Bitmask of accepted precompressed sidecar encodings.
+#[inline]
+pub(crate) fn accept_encoding_mask(accept_encoding: &str) -> u8 {
+    let has_params: bool = accept_encoding.as_bytes().contains(&b';');
+    let mut mask: u8 = 0;
     for part in accept_encoding.split(',') {
-        let mut segments: Split<'_, char> = part.trim().split(';');
-        let coding: &str = segments.next().unwrap_or_default().trim();
-        if !coding.eq_ignore_ascii_case(token) {
+        if !has_params {
+            let coding: &str = part.trim();
+            if coding.eq_ignore_ascii_case(ENCODING_BR) {
+                mask |= ENCODING_MASK_BR;
+            } else if coding.eq_ignore_ascii_case(ENCODING_GZIP) {
+                mask |= ENCODING_MASK_GZIP;
+            }
+            if mask == (ENCODING_MASK_BR | ENCODING_MASK_GZIP) {
+                break;
+            }
             continue;
         }
+        let mut segments: Split<'_, char> = part.trim().split(';');
+        let coding: &str = segments.next().unwrap_or_default().trim();
+        let bit: u8 = if coding.eq_ignore_ascii_case(ENCODING_BR) {
+            ENCODING_MASK_BR
+        } else if coding.eq_ignore_ascii_case(ENCODING_GZIP) {
+            ENCODING_MASK_GZIP
+        } else {
+            continue;
+        };
         let mut rejected: bool = false;
         for param in segments {
             let trimmed: &str = param.trim();
@@ -257,8 +519,27 @@ pub(crate) fn accepts_encoding(accept_encoding: &str, token: &str) -> bool {
             }
         }
         if !rejected {
-            return true;
+            mask |= bit;
         }
     }
-    false
+    mask
+}
+
+/// Borrows the last value of lowercase request header `name` without allocating.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Lowercase header key.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[inline]
+pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .get_headers()
+        .get(name)
+        .and_then(|values: &RequestHeadersValue| values.back())
+        .map(String::as_str)
 }

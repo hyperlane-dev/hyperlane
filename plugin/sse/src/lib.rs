@@ -26,6 +26,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     hash::Hasher,
+    str::from_utf8,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},

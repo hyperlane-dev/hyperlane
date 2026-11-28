@@ -23,8 +23,10 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
+    fmt::{self, Write},
     hash::Hasher,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
+    str::from_utf8,
     sync::{
         Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -34,8 +36,9 @@ use std::{
 
 use {
     hyperlane::{
-        Context, HashMapXxHash3_64, HttpStatus, RETRY_AFTER, Response, ResponseData, ResponseError,
-        ServerHook, Status, Stream, X_FORWARDED_FOR, X_REAL_IP, XxHash3_64, hash_map_xx_hash3_64,
+        Context, EMPTY_STR, HashMapXxHash3_64, HttpStatus, RETRY_AFTER, Request,
+        RequestHeadersValue, Response, ResponseData, ResponseError, ServerHook, Status, Stream,
+        X_FORWARDED_FOR, X_REAL_IP, XxHash3_64, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };
