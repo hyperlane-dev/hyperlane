@@ -12,7 +12,7 @@
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 
-[API Docs][api] · [Quick Start](#quick-start) · [Workspace Architecture](#workspace-architecture) · [Plugin Ecosystem](#opt-in-plugin-ecosystem) · [Benchmarks](#benchmarks) · [Agent Governance](./AGENTS.md)
+[API Docs][api] · [Quick Start](#quick-start) · [Workspace Architecture](#workspace-architecture) · [Plugin Ecosystem](#opt-in-plugin-ecosystem) · [Benchmarks](#benchmarks)
 
 </div>
 
@@ -185,8 +185,7 @@ cargo test --workspace --all-features
 cargo check --release --workspace --all-features
 ```
 
-- Engineering standards, wire invariants, module boundaries, and documentation update triggers live in [`AGENTS.md`](./AGENTS.md).
-- Project-specific agent workflows live in [`.agents/skills/hyperlane/SKILL.md`](./.agents/skills/hyperlane/SKILL.md).
+- Engineering standards, wire invariants, module boundaries, and project-specific agent workflows live in [`.agents/skills/hyperlane/SKILL.md`](./.agents/skills/hyperlane/SKILL.md).
 - Production starter template: [`hyperlane-quick-start`][example].
 
 ## License
