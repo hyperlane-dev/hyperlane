@@ -22,8 +22,29 @@ pub const GRPC_FRAME_HEADER_LEN: usize = 5;
 /// Default decompression scratch buffer size.
 pub(crate) const GRPC_DECOMPRESS_BUF_SIZE: usize = 4096;
 
+/// Stack buffer capacity for direct HTTP/1.1 gRPC wire assembly without heap allocation.
+pub(crate) const GRPC_WIRE_STACK_CAP: usize = 4096;
+
+/// Stack buffer capacity for formatting `usize` content-length values.
+pub(crate) const GRPC_LEN_STACK_BUF: usize = 20;
+
+/// Prebuilt HTTP/1.1 gRPC response wire prefix up to the `grpc-status` code.
+pub(crate) const GRPC_WIRE_PREFIX: &[u8] =
+    b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-type: application/grpc\r\ngrpc-status: ";
+
+/// Prebuilt HTTP/1.1 header segment introducing `content-length`.
+pub(crate) const GRPC_WIRE_CL: &[u8] = b"\r\ncontent-length: ";
+
+/// HTTP/1.1 double-CRLF header terminator preceding the framed gRPC payload.
+pub(crate) const GRPC_WIRE_END: &[u8] = b"\r\n\r\n";
+
 /// Uppercase hexadecimal digits for RFC 3986 percent-encoding of `grpc-message`.
 pub(crate) const GRPC_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Pre-formatted numeric strings for canonical gRPC status codes `0..=16`.
+pub(crate) const GRPC_STATUS_CODE_STRS: [&str; 17] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+];
 
 /// Identity encoding token indicating uncompressed gRPC frames.
 pub(crate) const GRPC_IDENTITY_ENCODING: &str = "identity";

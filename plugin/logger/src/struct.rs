@@ -17,6 +17,18 @@ pub struct LoggerConfig {
     pub(crate) sink: Option<SharedLogSink>,
 }
 
+/// Streaming plain-text `fmt::Write` adapter sanitizing control bytes directly into a reusable buffer.
+pub(crate) struct PlainSanitizingWriter<'a> {
+    /// Target output string buffer.
+    pub(crate) out: &'a mut String,
+}
+
+/// Streaming JSON `fmt::Write` adapter escaping quotes, backslashes, and control bytes directly into a buffer.
+pub(crate) struct JsonSanitizingWriter<'a> {
+    /// Target output string buffer.
+    pub(crate) out: &'a mut String,
+}
+
 /// The plugin that writes the log of the server.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoggerPlugin;

@@ -1,5 +1,12 @@
 use super::*;
 
+/// Fast zero-dependency 64-bit FNV-1a hasher for internal broker tables.
+#[derive(Clone, Copy)]
+pub(crate) struct FnvHasher {
+    /// Running 64-bit FNV-1a hash state.
+    pub(crate) state: u64,
+}
+
 /// Configuration controlling queue bounds, visibility timeouts, retries, and DLQ naming.
 #[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct MqConfig {
@@ -77,32 +84,48 @@ pub struct MqStats {
     pub(crate) acked_total: u64,
 }
 
+/// Per-consumer-group queue and counters indexed directly in [`TopicBrokerState::groups`].
+pub(crate) struct GroupState {
+    /// Ready FIFO message queue for this group.
+    pub(crate) queue: VecDeque<QueuedMessage>,
+    /// Number of currently leased in-flight messages for this group.
+    pub(crate) in_flight_count: usize,
+    /// Cumulative acknowledged messages for this group.
+    pub(crate) acked_total: u64,
+}
+
 /// One leased message waiting for ack or visibility timeout expiry.
 pub(crate) struct InFlightEntry {
-    /// Consumer group owning this lease.
-    pub(crate) group: String,
-    /// Leased message.
-    pub(crate) message: MqMessage,
+    /// Dense slot index into [`TopicBrokerState::groups`] (zero string allocation).
+    pub(crate) group_idx: usize,
+    /// Delivery attempt count recorded for this lease.
+    pub(crate) attempts: u32,
+    /// Leased message handle (zero-clone [`Arc`] when fanned out across multiple groups).
+    pub(crate) message: QueuedMessage,
 }
 
 /// Per-topic mutable state independently locked inside a [`TopicBroker`].
 pub(crate) struct TopicBrokerState {
-    /// Registered consumer groups on this topic.
-    pub(crate) groups: HashSet<String>,
-    /// Ready FIFO queues keyed by consumer group name.
-    pub(crate) queues: HashMap<String, VecDeque<MqMessage>>,
+    /// Group name to dense slot index in `groups`.
+    pub(crate) group_index: FnvHashMap<String, usize>,
+    /// Dense per-group queue and counters for cache-friendly zero-alloc publish/ack/nack.
+    pub(crate) groups: Vec<GroupState>,
+    /// Dense slot indices of explicitly subscribed consumer groups.
+    pub(crate) explicit_groups: Vec<usize>,
+    /// Dense slot index of [`DEFAULT_MQ_GROUP`] used when `explicit_groups` is empty, or [`MQ_GROUP_UNSET`].
+    pub(crate) default_group_idx: usize,
     /// Active leased deliveries keyed by `receipt_id`.
-    pub(crate) in_flight: HashMap<u64, InFlightEntry>,
+    pub(crate) in_flight: FnvHashMap<u64, InFlightEntry>,
     /// Min-heap of `(visible_after_ms, receipt_id)` for `O(1)` peek / `O(log N)` reclaim.
     pub(crate) deadlines: BinaryHeap<Reverse<(u64, u64)>>,
     /// Dead-letter queue for this topic.
     pub(crate) dlq: VecDeque<MqMessage>,
-    /// Total acknowledged messages per consumer group.
-    pub(crate) acked_totals: HashMap<String, u64>,
 }
 
 /// Independently locked broker slice owning one topic.
 pub(crate) struct TopicBroker {
+    /// Unique dense identifier encoded into the upper bits of every `receipt_id`.
+    pub(crate) topic_id: u32,
     /// Cumulative messages published to this topic (lock-free).
     pub(crate) published_total: AtomicU64,
     /// Per-topic queues, in-flight leases, deadline heap, and DLQ.
@@ -115,12 +138,16 @@ pub(crate) struct InMemoryBrokerInner {
     pub(crate) config: MqConfig,
     /// Monotonic message id counter.
     pub(crate) next_msg_id: AtomicU64,
-    /// Monotonic delivery receipt counter.
-    pub(crate) next_receipt_id: AtomicU64,
+    /// Monotonic per-receipt sequence counter.
+    pub(crate) next_receipt_seq: AtomicU64,
+    /// Monotonic dense topic identifier allocator.
+    pub(crate) next_topic_id: AtomicU32,
     /// 64-way sharded topic table isolating contention per topic.
     pub(crate) topic_shards: TopicShardArray,
-    /// 64-way sharded receipt-to-topic index enabling `O(1)` ack/nack routing.
-    pub(crate) receipt_shards: ReceiptShardArray,
+    /// Lock-free O(1) topic lookup table indexed by `topic_id` for `ack`/`nack`.
+    pub(crate) fast_topics: FastTopicTable,
+    /// Overflow topic lookup vector for brokers exceeding [`MQ_FAST_TOPIC_SLOTS`] topics.
+    pub(crate) overflow_topics: RwLock<Vec<Arc<TopicBroker>>>,
 }
 
 /// Production-ready sharded high-concurrency in-memory [`MessageBroker`] implementation.

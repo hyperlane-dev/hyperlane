@@ -15,6 +15,36 @@ pub struct JwtHeader {
     pub(crate) kid: Option<String>,
 }
 
+/// Zero-copy borrowed JWT JWS header used during token verification.
+#[derive(Deserialize)]
+pub(crate) struct JwtHeaderRef<'a> {
+    /// JWS algorithm identifier borrowed from decoded stack bytes when unescaped.
+    #[serde(borrow)]
+    pub(crate) alg: Cow<'a, str>,
+    /// Optional key identifier borrowed from decoded stack bytes when unescaped.
+    #[serde(borrow, default)]
+    pub(crate) kid: Option<Cow<'a, str>>,
+}
+
+/// Precomputed HMAC-SHA256 inner and outer SHA-256 midstates for a secret key.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HmacSha256Key {
+    /// SHA-256 state after compressing the 64-byte `key ^ 0x36` ipad block.
+    pub(crate) inner_state: [u32; 8],
+    /// SHA-256 state after compressing the 64-byte `key ^ 0x5c` opad block.
+    pub(crate) outer_state: [u32; 8],
+}
+
+/// Stack-backed `io::Write` buffer spilling to the heap only when payload exceeds `JWT_STACK_PAYLOAD_CAP`.
+pub(crate) struct StackJsonBuf {
+    /// Inline stack storage for typical JWT claim payloads.
+    pub(crate) stack: [u8; JWT_STACK_PAYLOAD_CAP],
+    /// Number of valid bytes in `stack` when `heap` is `None`.
+    pub(crate) len: usize,
+    /// Heap fallback used only for payloads exceeding `JWT_STACK_PAYLOAD_CAP`.
+    pub(crate) heap: Option<Vec<u8>>,
+}
+
 /// Standard and extensible JSON Web Token claims payload.
 #[derive(Clone, Data, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct JwtClaims {
@@ -57,10 +87,16 @@ pub struct JwtClaims {
 pub struct JwtCodec {
     /// Primary signing secret used when no `kid` is specified.
     pub(crate) default_secret: Vec<u8>,
+    /// Precomputed HMAC-SHA256 midstates for `default_secret`.
+    pub(crate) default_hmac: HmacSha256Key,
     /// Optional default `kid` stamped into minted tokens.
     pub(crate) default_kid: Option<String>,
+    /// Pre-encoded base64url JWT header matching `default_kid`.
+    pub(crate) default_header_b64: String,
     /// Key rotation keyring indexed by `kid` (`XxHash3_64`).
     pub(crate) keyring: HashMapXxHash3_64<String, Vec<u8>>,
+    /// Precomputed HMAC-SHA256 midstates indexed by `kid` (`XxHash3_64`).
+    pub(crate) keyring_hmac: HashMapXxHash3_64<String, HmacSha256Key>,
     /// Clock-skew leeway in seconds applied to `exp` and `nbf`.
     pub(crate) leeway_secs: u64,
     /// Optional required `iss` value.
@@ -94,7 +130,7 @@ pub struct JwtAuthenticator {
 /// Built-in [`Authenticator`] validating static or rotated API keys from a configured header.
 #[derive(Clone, Debug)]
 pub struct ApiKeyAuthenticator {
-    /// Header name carrying the API key (default `X-Api-Key`).
+    /// Pre-lowercased header name carrying the API key (default `x-api-key`).
     pub(crate) header_name: String,
     /// Registered `(api_key, subject, roles)` records scanned with constant-time comparison.
     pub(crate) entries: Vec<(Vec<u8>, String, Vec<String>)>,
@@ -135,6 +171,8 @@ pub struct AuthPlugin {
     pub(crate) config: AuthConfig,
     /// Active authenticator implementation.
     pub(crate) authenticator: SharedAuthenticator,
+    /// Optional `O(1)` lookup set compiled when `exempt_paths.len() > EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
 }
 
 /// Opt-in [`ServerHook`] authenticating incoming requests and populating [`ATTR_AUTH_PRINCIPAL`].

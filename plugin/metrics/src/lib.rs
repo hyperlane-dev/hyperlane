@@ -19,7 +19,9 @@ pub use {r#const::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
+    array::from_fn,
     fmt::{self, Write},
+    str::from_utf8,
     sync::{
         Arc, OnceLock, RwLock,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -30,7 +32,8 @@ use std::{
 use {
     hyperlane::{
         AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus,
-        ResponseData, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        Request, RequestHeadersValue, ResponseData, ResponseError, ServerHook, Status, Stream,
+        hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };

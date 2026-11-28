@@ -1,93 +1,154 @@
 use super::*;
 
-/// Appends sanitized plain-text characters from `input` into `out` without extra allocations.
+/// Resolves a [`RequestMethod`] to a borrowed string slice without allocating.
+///
+/// # Arguments
+///
+/// - `&RequestMethod` - Incoming HTTP request method.
+///
+/// # Returns
+///
+/// - `&str` - Canonical method string, or [`METHOD_UNKNOWN`] when empty.
+#[inline(always)]
+pub(crate) fn request_method_str(method: &RequestMethod) -> &str {
+    match method {
+        RequestMethod::Get => GET,
+        RequestMethod::Post => POST,
+        RequestMethod::Put => PUT,
+        RequestMethod::Delete => DELETE,
+        RequestMethod::Patch => PATCH,
+        RequestMethod::Head => HEAD,
+        RequestMethod::Options => OPTIONS,
+        RequestMethod::Connect => CONNECT,
+        RequestMethod::Trace => TRACE,
+        RequestMethod::Unknown(custom) => {
+            if custom.is_empty() {
+                METHOD_UNKNOWN
+            } else {
+                custom.as_str()
+            }
+        }
+    }
+}
+
+/// Appends sanitized plain-text characters from `input` into `out` with zero-copy fast path for clean text.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw input text.
 /// - `&mut String` - Destination buffer receiving sanitized text.
+#[inline]
 pub(crate) fn push_sanitized_plain(input: &str, out: &mut String) {
-    let needs_escape: bool = input
-        .bytes()
-        .any(|b: u8| b < 0x20 && b != b'\t' || b == 0x7f);
-    if !needs_escape {
+    let bytes: &[u8] = input.as_bytes();
+    let first_bad: Option<usize> = bytes
+        .iter()
+        .position(|&b: &u8| (b < 0x20 && b != b'\t') || b == 0x7f);
+    let Some(start) = first_bad else {
         out.push_str(input);
         return;
-    }
-    for ch in input.chars() {
-        match ch {
-            '\r' => out.push_str(ESCAPED_CR),
-            '\n' => out.push_str(ESCAPED_LF),
-            '\x1b' => out.push_str(ESCAPED_ESC),
-            '\t' => out.push('\t'),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
+    };
+    out.push_str(&input[..start]);
+    let mut safe_start: usize = start;
+    for (rel_idx, ch) in input[start..].char_indices() {
+        let abs_idx: usize = start + rel_idx;
+        let replacement: Option<&str> = match ch {
+            '\r' => Some(ESCAPED_CR),
+            '\n' => Some(ESCAPED_LF),
+            '\x1b' => Some(ESCAPED_ESC),
+            '\t' => None,
+            c if c.is_control() => Some(" "),
+            _ => None,
+        };
+        if let Some(esc) = replacement {
+            if safe_start < abs_idx {
+                out.push_str(&input[safe_start..abs_idx]);
+            }
+            out.push_str(esc);
+            safe_start = abs_idx + ch.len_utf8();
         }
+    }
+    if safe_start < input.len() {
+        out.push_str(&input[safe_start..]);
     }
 }
 
-/// Appends JSON-escaped and control-sanitized text from `input` into `out`.
+/// Appends JSON-escaped and control-sanitized text from `input` into `out` with zero-copy fast path.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw text to embed inside a JSON string literal.
 /// - `&mut String` - Destination buffer receiving escaped characters.
+#[inline]
 pub(crate) fn push_sanitized_json(input: &str, out: &mut String) {
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str(ESCAPED_QUOTE),
-            '\\' => out.push_str(ESCAPED_BACKSLASH),
-            '\r' => out.push_str(ESCAPED_CR),
-            '\n' => out.push_str(ESCAPED_LF),
-            '\t' => out.push_str(ESCAPED_TAB),
-            '\x1b' => out.push_str(ESCAPED_ESC),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
+    let bytes: &[u8] = input.as_bytes();
+    let first_bad: Option<usize> = bytes
+        .iter()
+        .position(|&b: &u8| b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f);
+    let Some(start) = first_bad else {
+        out.push_str(input);
+        return;
+    };
+    out.push_str(&input[..start]);
+    let mut safe_start: usize = start;
+    for (rel_idx, ch) in input[start..].char_indices() {
+        let abs_idx: usize = start + rel_idx;
+        let replacement: Option<&str> = match ch {
+            '"' => Some(ESCAPED_QUOTE),
+            '\\' => Some(ESCAPED_BACKSLASH),
+            '\r' => Some(ESCAPED_CR),
+            '\n' => Some(ESCAPED_LF),
+            '\t' => Some(ESCAPED_TAB),
+            '\x1b' => Some(ESCAPED_ESC),
+            c if c.is_control() => Some(" "),
+            _ => None,
+        };
+        if let Some(esc) = replacement {
+            if safe_start < abs_idx {
+                out.push_str(&input[safe_start..abs_idx]);
+            }
+            out.push_str(esc);
+            safe_start = abs_idx + ch.len_utf8();
         }
+    }
+    if safe_start < input.len() {
+        out.push_str(&input[safe_start..]);
     }
 }
 
-/// Formats one [`Record`] according to `format` using a single output allocation.
+/// Formats one [`Record`] directly into `out` without intermediate message allocations.
 ///
 /// # Arguments
 ///
 /// - `&Record<'_>` - Incoming log record.
 /// - `LogFormat` - Output wire format.
-///
-/// # Returns
-///
-/// - `String` - Formatted single-line record ready for console, file, or sink output.
-pub(crate) fn format_log_record(record: &Record<'_>, format: LogFormat) -> String {
-    let raw_message: String = match record.args().as_str() {
-        Some(literal) => literal.to_owned(),
-        None => {
-            let mut buf: String = String::with_capacity(64);
-            let _: fmt::Result = fmt::write(&mut buf, *record.args());
-            buf
-        }
-    };
+/// - `&mut String` - Reusable destination line buffer.
+#[inline]
+pub(crate) fn format_log_record_into(record: &Record<'_>, format: LogFormat, out: &mut String) {
+    let level_str: &str = record.level().as_str();
     match format {
         LogFormat::Plain => {
-            let level_str: &str = record.level().as_str();
-            let mut line: String = String::with_capacity(level_str.len() + 1 + raw_message.len());
-            line.push_str(level_str);
-            line.push(' ');
-            push_sanitized_plain(&raw_message, &mut line);
-            line
+            out.push_str(level_str);
+            out.push(' ');
+            if let Some(literal) = record.args().as_str() {
+                push_sanitized_plain(literal, out);
+            } else {
+                let mut writer: PlainSanitizingWriter<'_> = PlainSanitizingWriter { out };
+                let _: fmt::Result = fmt::write(&mut writer, *record.args());
+            }
         }
         LogFormat::Json => {
-            let level_str: &str = record.level().as_str();
-            let target_str: &str = record.target();
-            let mut line: String =
-                String::with_capacity(64 + level_str.len() + target_str.len() + raw_message.len());
-            line.push_str(JSON_PREFIX_LEVEL);
-            line.push_str(level_str);
-            line.push_str(JSON_SEP_TARGET);
-            push_sanitized_json(target_str, &mut line);
-            line.push_str(JSON_SEP_MESSAGE);
-            push_sanitized_json(&raw_message, &mut line);
-            line.push_str(JSON_SUFFIX);
-            line
+            out.push_str(JSON_PREFIX_LEVEL);
+            out.push_str(level_str);
+            out.push_str(JSON_SEP_TARGET);
+            push_sanitized_json(record.target(), out);
+            out.push_str(JSON_SEP_MESSAGE);
+            if let Some(literal) = record.args().as_str() {
+                push_sanitized_json(literal, out);
+            } else {
+                let mut writer: JsonSanitizingWriter<'_> = JsonSanitizingWriter { out };
+                let _: fmt::Result = fmt::write(&mut writer, *record.args());
+            }
+            out.push_str(JSON_SUFFIX);
         }
     }
 }

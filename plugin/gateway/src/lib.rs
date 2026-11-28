@@ -36,9 +36,9 @@ use std::{
 use {
     http_request::{HttpRequest, HttpResponse, RequestBuilder, RequestError},
     hyperlane::{
-        CONNECTION, Context, HOST, HttpStatus, KEEP_ALIVE, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION,
-        RequestHeadersValue, Response, ResponseData, ResponseError, ServerHook, Status, Stream, TE,
-        TRANSFER_ENCODING, UPGRADE,
+        CONNECTION, Context, HOST, HashMapXxHash3_64, HttpStatus, KEEP_ALIVE, PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION, Request, RequestHeadersValue, Response, ResponseData, ResponseError,
+        ServerHook, Status, Stream, TE, TRANSFER_ENCODING, UPGRADE,
     },
     lombok_macros::*,
 };

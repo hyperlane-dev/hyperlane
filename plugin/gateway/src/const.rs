@@ -28,8 +28,14 @@ pub(crate) const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// Golden-ratio odd multiplier used for Power-of-Two-Choices index mixing.
 pub(crate) const P2C_MIX_MULTIPLIER: usize = 0x9E37_79B9;
 
+/// Maximum precomputed slot count for `O(1)` weighted round-robin selection.
+pub(crate) const WEIGHTED_RING_MAX_LEN: usize = 256;
+
 /// Lowercase `http` protocol tag for `X-Forwarded-Proto`.
 pub(crate) const PROTO_HTTP: &str = "http";
+
+/// Lowercase `close` token commonly present in `Connection` headers.
+pub(crate) const HEADER_VALUE_CLOSE: &str = "close";
 
 /// Lowercase `proxy-connection` legacy hop-by-hop header name.
 pub(crate) const HEADER_PROXY_CONNECTION: &str = "proxy-connection";

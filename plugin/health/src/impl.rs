@@ -226,9 +226,21 @@ impl HealthRegistry {
     /// # Returns
     ///
     /// - `bool` - `true` when draining.
+    #[inline(always)]
     pub fn is_draining(&self) -> bool {
         let Self { draining, .. } = self;
         draining.load(Ordering::Acquire)
+    }
+
+    /// Reports whether this registry has no registered dependency checks.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when no checks are registered.
+    #[inline(always)]
+    pub(crate) fn has_no_checks(&self) -> bool {
+        let Self { checks, .. } = self;
+        checks.is_empty()
     }
 
     /// Evaluates liveness (fast lock-free check that never fails due to draining).
@@ -236,6 +248,7 @@ impl HealthRegistry {
     /// # Returns
     ///
     /// - `HealthReport` - Liveness report with `HealthStatus::Up`.
+    #[inline]
     pub fn liveness_report(&self) -> HealthReport {
         HealthReport {
             status: HealthStatus::Up,
@@ -244,7 +257,7 @@ impl HealthRegistry {
         }
     }
 
-    /// Evaluates all registered checks concurrently with `check_timeout_ms` and optional snapshot cache.
+    /// Evaluates checks and returns a shared pre-serialized [`CachedHealthSnapshot`].
     ///
     /// # Arguments
     ///
@@ -253,22 +266,64 @@ impl HealthRegistry {
     ///
     /// # Returns
     ///
-    /// - `HealthReport` - Aggregate health report.
-    pub async fn evaluate(&self, check_timeout_ms: u64, cache_ttl_ms: u64) -> HealthReport {
+    /// - `Arc<CachedHealthSnapshot>` - Pre-serialized report snapshot.
+    pub(crate) async fn evaluate_snapshot(
+        &self,
+        check_timeout_ms: u64,
+        cache_ttl_ms: u64,
+    ) -> Arc<CachedHealthSnapshot> {
         let Self { checks, cache, .. } = self;
-        if self.is_draining() {
-            return HealthReport {
-                status: HealthStatus::Down,
-                draining: true,
-                checks: Vec::new(),
-            };
-        }
         if cache_ttl_ms > 0
             && let Ok(guard) = cache.read()
-            && let Some((captured_at, report)) = guard.as_ref()
-            && captured_at.elapsed() <= Duration::from_millis(cache_ttl_ms)
+            && let Some(snapshot) = guard.as_ref()
+            && snapshot.captured_at.elapsed() <= Duration::from_millis(cache_ttl_ms)
         {
-            return report.clone();
+            return Arc::clone(snapshot);
+        }
+        let report: HealthReport = self.run_checks(checks, check_timeout_ms).await;
+        let status_code: usize = if report.get_status() == HealthStatus::Down {
+            HttpStatus::ServiceUnavailable.code()
+        } else {
+            HttpStatus::Ok.code()
+        };
+        let json_vec: Vec<u8> = to_vec(&report).unwrap_or_default();
+        let http11_wire: Arc<[u8]> = build_health_http11_wire(status_code, &json_vec);
+        let snapshot: Arc<CachedHealthSnapshot> = Arc::new(CachedHealthSnapshot {
+            captured_at: Instant::now(),
+            report,
+            json_bytes: Arc::from(json_vec),
+            status_code,
+            http11_wire,
+        });
+        if cache_ttl_ms > 0
+            && let Ok(mut guard) = cache.write()
+        {
+            *guard = Some(Arc::clone(&snapshot));
+        }
+        snapshot
+    }
+
+    /// Executes all registered checks concurrently with `check_timeout_ms`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[SharedHealthCheck]` - Registered dependency checks.
+    /// - `u64` - Per-probe timeout in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `HealthReport` - Aggregate health report.
+    async fn run_checks(
+        &self,
+        checks: &[SharedHealthCheck],
+        check_timeout_ms: u64,
+    ) -> HealthReport {
+        if checks.is_empty() {
+            return HealthReport {
+                status: HealthStatus::Up,
+                draining: self.is_draining(),
+                checks: Vec::new(),
+            };
         }
         let timeout_dur: Duration = Duration::from_millis(check_timeout_ms.max(1));
         let mut handles: Vec<(String, JoinHandle<CheckReport>)> = Vec::with_capacity(checks.len());
@@ -314,17 +369,49 @@ impl HealthRegistry {
             }
             reports.push(entry);
         }
-        let report: HealthReport = HealthReport {
+        HealthReport {
             status: aggregate,
             draining: self.is_draining(),
             checks: reports,
-        };
-        if cache_ttl_ms > 0
-            && let Ok(mut guard) = cache.write()
-        {
-            *guard = Some((Instant::now(), report.clone()));
         }
-        report
+    }
+
+    /// Evaluates all registered checks concurrently with `check_timeout_ms` and optional snapshot cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Per-probe timeout in milliseconds.
+    /// - `u64` - Snapshot cache TTL in milliseconds (`0` disables caching).
+    ///
+    /// # Returns
+    ///
+    /// - `HealthReport` - Aggregate health report.
+    pub async fn evaluate(&self, check_timeout_ms: u64, cache_ttl_ms: u64) -> HealthReport {
+        if self.is_draining() {
+            return HealthReport {
+                status: HealthStatus::Down,
+                draining: true,
+                checks: Vec::new(),
+            };
+        }
+        let Self { checks, cache, .. } = self;
+        if checks.is_empty() {
+            return HealthReport {
+                status: HealthStatus::Up,
+                draining: false,
+                checks: Vec::new(),
+            };
+        }
+        if cache_ttl_ms > 0
+            && let Ok(guard) = cache.read()
+            && let Some(snapshot) = guard.as_ref()
+            && snapshot.captured_at.elapsed() <= Duration::from_millis(cache_ttl_ms)
+        {
+            return snapshot.report.clone();
+        }
+        let snapshot: Arc<CachedHealthSnapshot> =
+            self.evaluate_snapshot(check_timeout_ms, cache_ttl_ms).await;
+        snapshot.report.clone()
     }
 }
 
@@ -341,7 +428,16 @@ impl HealthPlugin {
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(config: HealthConfig, registry: HealthRegistry) -> &'static Self {
-        HEALTH_PLUGIN.get_or_init(|| Self { config, registry })
+        HEALTH_PLUGIN.get_or_init(|| Self {
+            config,
+            registry,
+            wire_up: build_health_http11_wire(HttpStatus::Ok.code(), JSON_HEALTH_UP),
+            wire_live_draining: build_health_http11_wire(HttpStatus::Ok.code(), JSON_LIVE_DRAINING),
+            wire_ready_draining: build_health_http11_wire(
+                HttpStatus::ServiceUnavailable.code(),
+                JSON_READY_DRAINING,
+            ),
+        })
     }
 
     /// Returns the initialized global [`HealthPlugin`], if [`HealthPlugin::init`] was called.
@@ -349,6 +445,7 @@ impl HealthPlugin {
     /// # Returns
     ///
     /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         HEALTH_PLUGIN.get()
     }
@@ -358,6 +455,7 @@ impl HealthPlugin {
     /// # Returns
     ///
     /// - `&HealthConfig` - Probe configuration.
+    #[inline(always)]
     pub fn get_config(&self) -> &HealthConfig {
         &self.config
     }
@@ -367,6 +465,7 @@ impl HealthPlugin {
     /// # Returns
     ///
     /// - `&HealthRegistry` - Health check registry and drain controller.
+    #[inline(always)]
     pub fn get_registry(&self) -> &HealthRegistry {
         &self.registry
     }
@@ -384,6 +483,7 @@ impl ServerHook for HealthHook {
     /// # Returns
     ///
     /// - `Self` - Hook instance.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
@@ -404,37 +504,96 @@ impl ServerHook for HealthHook {
             return Status::Continue;
         };
         let config: &HealthConfig = plugin.get_config();
-        let path: &str = ctx.get_request().get_path();
+        let req: &Request = ctx.get_request();
+        let path: &str = req.get_path();
         let is_live: bool = path == config.get_live_path();
-        let is_ready_or_health: bool =
-            path == config.get_ready_path() || path == config.get_health_path();
-        if !is_live && !is_ready_or_health {
+        if !is_live && path != config.get_ready_path() && path != config.get_health_path() {
             return Status::Continue;
         }
-        let report: HealthReport = if is_live {
-            plugin.get_registry().liveness_report()
-        } else {
-            plugin
-                .get_registry()
-                .evaluate(config.get_check_timeout_ms(), config.get_cache_ttl_ms())
-                .await
-        };
-        let status_code: usize = if report.get_status() == HealthStatus::Down {
-            HttpStatus::ServiceUnavailable.code()
-        } else {
-            HttpStatus::Ok.code()
-        };
-        let body: Vec<u8> = if ctx.get_request().get_method().is_head() {
-            Vec::new()
-        } else {
-            to_vec(&report).unwrap_or_default()
-        };
-        ctx.get_mut_response()
-            .set_status_code(status_code)
+        let is_head: bool = req.get_method().is_head();
+        let can_use_prebuilt_wire: bool = !is_head
+            && ctx.get_response().get_version().is_http1_1()
+            && ctx.get_response().get_headers().is_empty();
+        let registry: &HealthRegistry = plugin.get_registry();
+        if is_live {
+            let draining: bool = registry.is_draining();
+            let status_code: usize = HttpStatus::Ok.code();
+            if can_use_prebuilt_wire {
+                let wire: &[u8] = if draining {
+                    &plugin.wire_live_draining
+                } else {
+                    &plugin.wire_up
+                };
+                ctx.get_mut_response().set_status_code(status_code);
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                return Status::Reject;
+            }
+            let body: &[u8] = if is_head {
+                &[]
+            } else if draining {
+                JSON_LIVE_DRAINING
+            } else {
+                JSON_HEALTH_UP
+            };
+            let resp: &mut Response = ctx.get_mut_response();
+            resp.set_status_code(status_code)
+                .set_header(CONTENT_TYPE, APPLICATION_JSON)
+                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
+                .set_body(body);
+            let wire: ResponseData = resp.build();
+            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            return Status::Reject;
+        }
+        if registry.is_draining() {
+            let status_code: usize = HttpStatus::ServiceUnavailable.code();
+            if can_use_prebuilt_wire {
+                ctx.get_mut_response().set_status_code(status_code);
+                let _: Result<(), ResponseError> =
+                    stream.try_send(&plugin.wire_ready_draining).await;
+                return Status::Reject;
+            }
+            let body: &[u8] = if is_head { &[] } else { JSON_READY_DRAINING };
+            let resp: &mut Response = ctx.get_mut_response();
+            resp.set_status_code(status_code)
+                .set_header(CONTENT_TYPE, APPLICATION_JSON)
+                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
+                .set_body(body);
+            let wire: ResponseData = resp.build();
+            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            return Status::Reject;
+        }
+        if registry.has_no_checks() {
+            let status_code: usize = HttpStatus::Ok.code();
+            if can_use_prebuilt_wire {
+                ctx.get_mut_response().set_status_code(status_code);
+                let _: Result<(), ResponseError> = stream.try_send(&plugin.wire_up).await;
+                return Status::Reject;
+            }
+            let body: &[u8] = if is_head { &[] } else { JSON_HEALTH_UP };
+            let resp: &mut Response = ctx.get_mut_response();
+            resp.set_status_code(status_code)
+                .set_header(CONTENT_TYPE, APPLICATION_JSON)
+                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
+                .set_body(body);
+            let wire: ResponseData = resp.build();
+            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            return Status::Reject;
+        }
+        let snapshot: Arc<CachedHealthSnapshot> = registry
+            .evaluate_snapshot(config.get_check_timeout_ms(), config.get_cache_ttl_ms())
+            .await;
+        if can_use_prebuilt_wire {
+            ctx.get_mut_response().set_status_code(snapshot.status_code);
+            let _: Result<(), ResponseError> = stream.try_send(&snapshot.http11_wire).await;
+            return Status::Reject;
+        }
+        let body: &[u8] = if is_head { &[] } else { &snapshot.json_bytes };
+        let resp: &mut Response = ctx.get_mut_response();
+        resp.set_status_code(snapshot.status_code)
             .set_header(CONTENT_TYPE, APPLICATION_JSON)
             .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
             .set_body(body);
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: ResponseData = resp.build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }
