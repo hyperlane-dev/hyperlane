@@ -1,0 +1,850 @@
+use super::*;
+
+/// Formats [`BreakerRule`] for debugging without requiring `Debug` on the status predicate closure.
+impl Debug for BreakerRule {
+    /// Renders rule parameters and a placeholder for any custom failure predicate.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct(DEBUG_BREAKER_RULE)
+            .field("prefix", &self.prefix)
+            .field("failure_rate_threshold", &self.failure_rate_threshold)
+            .field("minimum_requests", &self.minimum_requests)
+            .field("window_ms", &self.window_ms)
+            .field("bucket_count", &self.bucket_count)
+            .field("open_duration_ms", &self.open_duration_ms)
+            .field("half_open_max_probes", &self.half_open_max_probes)
+            .field(
+                "half_open_success_threshold",
+                &self.half_open_success_threshold,
+            )
+            .field(
+                "failure_predicate",
+                &self
+                    .failure_predicate
+                    .as_ref()
+                    .map(|_: &FailureStatusPredicate| DEBUG_FAILURE_PREDICATE),
+            )
+            .finish()
+    }
+}
+
+/// Default construction for [`BreakerRule`].
+impl Default for BreakerRule {
+    /// Constructs a catch-all `"/"` rule (50% failure rate, 20 min requests, 10 s window, 30 s open cooldown).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default breaker rule.
+    fn default() -> Self {
+        Self {
+            prefix: "/".to_owned(),
+            failure_rate_threshold: DEFAULT_FAILURE_RATE_THRESHOLD,
+            minimum_requests: DEFAULT_MINIMUM_REQUESTS,
+            window_ms: DEFAULT_WINDOW_MS,
+            bucket_count: DEFAULT_BUCKET_COUNT,
+            open_duration_ms: DEFAULT_OPEN_DURATION_MS,
+            half_open_max_probes: DEFAULT_HALF_OPEN_MAX_PROBES,
+            half_open_success_threshold: DEFAULT_HALF_OPEN_SUCCESS_THRESHOLD,
+            retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
+            reject_content_type: DEFAULT_OPEN_CONTENT_TYPE.to_owned(),
+            reject_body: DEFAULT_OPEN_BODY.to_vec(),
+            failure_predicate: None,
+        }
+    }
+}
+
+/// Fluent builders for [`BreakerRule`].
+impl BreakerRule {
+    /// Creates a route-prefix-scoped [`BreakerRule`] with sensible production defaults.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Route path prefix (for example `"/api/payments"` or `"/"`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed breaker rule.
+    pub fn new<S>(prefix: S) -> Self
+    where
+        S: Into<String>,
+    {
+        let mut rule: Self = Self::default();
+        rule.set_prefix(prefix.into());
+        rule
+    }
+
+    /// Sets the failure-rate threshold in `(0.0, 1.0]` required to trip the circuit open.
+    ///
+    /// # Arguments
+    ///
+    /// - `f64` - Failure ratio clamped to `[0.01, 1.0]`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_failure_rate_threshold(mut self, threshold: f64) -> Self {
+        self.set_failure_rate_threshold(threshold.clamp(0.01, 1.0));
+        self
+    }
+
+    /// Sets the minimum requests in the sliding window before failure-rate evaluation triggers.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Minimum request count (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_minimum_requests(mut self, min_requests: u64) -> Self {
+        self.set_minimum_requests(min_requests.max(1));
+        self
+    }
+
+    /// Sets the sliding-window duration in milliseconds and ring bucket count.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Total sliding-window duration in milliseconds (`>= 10`).
+    /// - `usize` - Number of atomic ring buckets (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_window(mut self, window_ms: u64, bucket_count: usize) -> Self {
+        self.set_window_ms(window_ms.max(10))
+            .set_bucket_count(bucket_count.max(1));
+        self
+    }
+
+    /// Sets how long the breaker remains `Open` before transitioning to `HalfOpen`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Cooldown duration in milliseconds (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_open_duration_ms(mut self, open_duration_ms: u64) -> Self {
+        self.set_open_duration_ms(open_duration_ms.max(1));
+        self
+    }
+
+    /// Configures `HalfOpen` concurrent probe cap and consecutive successes required to close.
+    ///
+    /// # Arguments
+    ///
+    /// - `u32` - Maximum concurrent probe requests (`>= 1`).
+    /// - `u32` - Consecutive probe successes required to close (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_half_open(mut self, max_probes: u32, success_threshold: u32) -> Self {
+        self.set_half_open_max_probes(max_probes.max(1))
+            .set_half_open_success_threshold(success_threshold.max(1));
+        self
+    }
+
+    /// Sets the `Retry-After` header seconds emitted on open-circuit `503` responses.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Retry delay in seconds (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_retry_after_secs(mut self, secs: u64) -> Self {
+        self.set_retry_after_secs(secs.max(1));
+        self
+    }
+
+    /// Customizes the `Content-Type` and body emitted on open-circuit `503` responses.
+    ///
+    /// # Arguments
+    ///
+    /// - `C` - `Content-Type` header value.
+    /// - `B` - Response body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_reject_body<C, B>(mut self, content_type: C, body: B) -> Self
+    where
+        C: Into<String>,
+        B: Into<Vec<u8>>,
+    {
+        self.set_reject_content_type(content_type.into())
+            .set_reject_body(body.into());
+        self
+    }
+
+    /// Installs a custom response status failure predicate (replaces default `status >= 500`).
+    ///
+    /// # Arguments
+    ///
+    /// - `F` - Thread-safe predicate returning `true` when the HTTP status code is a failure.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated rule.
+    pub fn with_failure_predicate<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(usize) -> bool + Send + Sync + 'static,
+    {
+        self.set_failure_predicate(Some(Arc::new(predicate)));
+        self
+    }
+}
+
+/// Default construction for [`CircuitBreakerConfig`].
+impl Default for CircuitBreakerConfig {
+    /// Constructs an empty [`CircuitBreakerConfig`] with no active rules.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty configuration.
+    fn default() -> Self {
+        Self { rules: Vec::new() }
+    }
+}
+
+/// Fluent configuration builders for [`CircuitBreakerConfig`].
+impl CircuitBreakerConfig {
+    /// Creates a [`CircuitBreakerConfig`] starting with one global or prefix [`BreakerRule`].
+    ///
+    /// # Arguments
+    ///
+    /// - `BreakerRule` - Initial breaker rule.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Configuration containing `rule`.
+    pub fn new(rule: BreakerRule) -> Self {
+        Self { rules: vec![rule] }
+    }
+
+    /// Appends another route-scoped [`BreakerRule`].
+    ///
+    /// # Arguments
+    ///
+    /// - `BreakerRule` - Additional breaker rule.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_rule(mut self, rule: BreakerRule) -> Self {
+        self.get_mut_rules().push(rule);
+        self
+    }
+}
+
+/// Ensures an abandoned `HalfOpen` probe releases its probe slot atomically.
+impl Drop for HalfOpenProbeGuardInner {
+    /// Decrements `half_open_in_flight` if [`HalfOpenProbeGuard::complete`] was never invoked.
+    fn drop(&mut self) {
+        let Self {
+            completed, breaker, ..
+        } = self;
+        if !completed.swap(true, Ordering::AcqRel) {
+            breaker.half_open_in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Inherent helpers for [`HalfOpenProbeGuard`].
+impl HalfOpenProbeGuard {
+    /// Marks the probe completed and releases its in-flight probe slot exactly once.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if this call performed the completion transition; `false` if already completed.
+    pub(crate) fn mark_completed(&self) -> bool {
+        let Self { inner } = self;
+        if inner.completed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        inner
+            .breaker
+            .half_open_in_flight
+            .fetch_sub(1, Ordering::Release);
+        true
+    }
+
+    /// Returns the compiled breaker index owned by this probe guard.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Breaker index.
+    #[inline]
+    pub(crate) fn slot_idx(&self) -> usize {
+        let Self { inner } = self;
+        inner.slot_idx
+    }
+}
+
+/// Lock-free atomic sliding-window and state-machine implementation for [`CompiledBreaker`].
+impl CompiledBreaker {
+    /// Compiles one [`BreakerRule`] with prebuilt `503` wire bytes and ring buckets.
+    ///
+    /// # Arguments
+    ///
+    /// - `BreakerRule` - Source rule configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Ready lock-free breaker.
+    pub(crate) fn compile(rule: BreakerRule) -> Self {
+        let prefix: String = normalize_prefix(rule.get_prefix());
+        let bucket_count: usize = rule.get_bucket_count().max(1);
+        let bucket_ms: u64 = (rule.get_window_ms() / (bucket_count as u64)).max(1);
+        let mut buckets: Vec<WindowBucket> = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            buckets.push(WindowBucket {
+                epoch_slot: AtomicU64::new(0),
+                total: AtomicU64::new(0),
+                failures: AtomicU64::new(0),
+            });
+        }
+        let mut reject_resp: Response = Response::default();
+        reject_resp
+            .set_status_code(HttpStatus::ServiceUnavailable.code())
+            .set_header(RETRY_AFTER, rule.get_retry_after_secs().to_string())
+            .set_header(CONTENT_TYPE, rule.get_reject_content_type())
+            .set_body(rule.get_reject_body().clone());
+        let prebuilt_reject_wire: ResponseData = reject_resp.build();
+        Self {
+            prefix,
+            rule,
+            bucket_ms,
+            epoch: Instant::now(),
+            state: AtomicU8::new(STATE_CLOSED),
+            opened_at_ms: AtomicU64::new(0),
+            half_open_in_flight: AtomicU32::new(0),
+            half_open_successes: AtomicU32::new(0),
+            rejected_count: AtomicU64::new(0),
+            tripped_count: AtomicU64::new(0),
+            buckets,
+            prebuilt_reject_wire,
+        }
+    }
+
+    /// Returns monotonic elapsed milliseconds since this breaker was created.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Monotonic milliseconds.
+    #[inline]
+    pub(crate) fn now_ms(&self) -> u64 {
+        let Self { epoch, .. } = self;
+        epoch.elapsed().as_millis() as u64
+    }
+
+    /// Evaluates whether `status_code` counts as a failure under this rule.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - HTTP response status code.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the status code is classified as a failure.
+    #[inline]
+    pub(crate) fn is_failure_status(&self, status_code: usize) -> bool {
+        let Self { rule, .. } = self;
+        match rule.try_get_failure_predicate() {
+            Some(pred) => pred(status_code),
+            None => is_default_failure_status(status_code),
+        }
+    }
+
+    /// Clears all sliding-window buckets atomically when closing after `HalfOpen` recovery.
+    pub(crate) fn reset_window(&self) {
+        let Self { buckets, .. } = self;
+        for bucket in buckets {
+            bucket.epoch_slot.store(0, Ordering::Release);
+            bucket.total.store(0, Ordering::Relaxed);
+            bucket.failures.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Sums live `(total, failures)` counts across all non-expired sliding-window buckets.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - `(window_total, window_failures)`.
+    pub(crate) fn read_window_totals(&self, now_ms: u64) -> (u64, u64) {
+        let Self {
+            buckets, bucket_ms, ..
+        } = self;
+        let current_slot: u64 = (now_ms / *bucket_ms).saturating_add(1);
+        let min_live_slot: u64 = current_slot.saturating_sub(buckets.len() as u64 - 1);
+        let mut total: u64 = 0;
+        let mut failures: u64 = 0;
+        for bucket in buckets {
+            let slot: u64 = bucket.epoch_slot.load(Ordering::Acquire);
+            if slot >= min_live_slot && slot <= current_slot {
+                total = total.saturating_add(bucket.total.load(Ordering::Relaxed));
+                failures = failures.saturating_add(bucket.failures.load(Ordering::Relaxed));
+            }
+        }
+        (total, failures)
+    }
+
+    /// Records one completed request outcome into the lock-free sliding window ring.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    /// - `bool` - `true` when the request failed.
+    pub(crate) fn record_window_sample(&self, now_ms: u64, is_failure: bool) {
+        let Self {
+            buckets, bucket_ms, ..
+        } = self;
+        let current_slot: u64 = (now_ms / *bucket_ms).saturating_add(1);
+        let idx: usize = (current_slot as usize) % buckets.len();
+        let bucket: &WindowBucket = &buckets[idx];
+        let fail_inc: u64 = u64::from(is_failure);
+        let observed: u64 = bucket.epoch_slot.load(Ordering::Acquire);
+        if observed != current_slot
+            && bucket
+                .epoch_slot
+                .compare_exchange(observed, current_slot, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            bucket.total.store(1, Ordering::Release);
+            bucket.failures.store(fail_inc, Ordering::Release);
+            return;
+        }
+        bucket.total.fetch_add(1, Ordering::Relaxed);
+        if is_failure {
+            bucket.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Transitions the breaker to `Open` and updates `opened_at_ms`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Expected current state (`STATE_CLOSED` or `STATE_HALF_OPEN`).
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    pub(crate) fn trip_open(&self, expected_state: u8, now_ms: u64) {
+        let Self {
+            state,
+            opened_at_ms,
+            tripped_count,
+            half_open_successes,
+            ..
+        } = self;
+        if state
+            .compare_exchange(
+                expected_state,
+                STATE_OPEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            opened_at_ms.store(now_ms, Ordering::Release);
+            half_open_successes.store(0, Ordering::Release);
+            tripped_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Evaluates whether an incoming request may proceed through this breaker.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Arc<Self>` - Shared reference to this compiled breaker.
+    /// - `usize` - Index of this breaker in the parent engine.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BreakerPermit>` - Admitted permit, or `None` when short-circuited (`503`).
+    #[inline]
+    pub(crate) fn try_admit(breaker_arc: &Arc<Self>, slot_idx: usize) -> Option<BreakerPermit> {
+        let current_state: u8 = breaker_arc.state.load(Ordering::Acquire);
+        if current_state == STATE_CLOSED {
+            return Some(BreakerPermit::Closed { slot_idx });
+        }
+        if current_state == STATE_OPEN {
+            let now_ms: u64 = breaker_arc.now_ms();
+            let opened: u64 = breaker_arc.opened_at_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(opened) < breaker_arc.rule.get_open_duration_ms() {
+                breaker_arc.rejected_count.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if breaker_arc
+                .state
+                .compare_exchange(
+                    STATE_OPEN,
+                    STATE_HALF_OPEN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                breaker_arc.half_open_in_flight.store(0, Ordering::Release);
+                breaker_arc.half_open_successes.store(0, Ordering::Release);
+            }
+        }
+        let max_probes: u32 = breaker_arc.rule.get_half_open_max_probes();
+        let mut inflight: u32 = breaker_arc.half_open_in_flight.load(Ordering::Acquire);
+        loop {
+            if breaker_arc.state.load(Ordering::Acquire) != STATE_HALF_OPEN {
+                let recheck: u8 = breaker_arc.state.load(Ordering::Acquire);
+                if recheck == STATE_CLOSED {
+                    return Some(BreakerPermit::Closed { slot_idx });
+                }
+                breaker_arc.rejected_count.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if inflight >= max_probes {
+                breaker_arc.rejected_count.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match breaker_arc.half_open_in_flight.compare_exchange_weak(
+                inflight,
+                inflight + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(BreakerPermit::HalfOpenProbe(HalfOpenProbeGuard {
+                        inner: Arc::new(HalfOpenProbeGuardInner {
+                            completed: AtomicBool::new(false),
+                            breaker: Arc::clone(breaker_arc),
+                            slot_idx,
+                        }),
+                    }));
+                }
+                Err(actual) => inflight = actual,
+            }
+        }
+    }
+
+    /// Records the final HTTP response outcome for an admitted request or probe.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BreakerPermit` - Request or probe permit produced by [`CompiledBreaker::try_admit`].
+    /// - `usize` - Final HTTP response status code.
+    pub(crate) fn record_outcome(&self, permit: &BreakerPermit, status_code: usize) {
+        let Self {
+            state,
+            rule,
+            half_open_successes,
+            ..
+        } = self;
+        let is_failure: bool = self.is_failure_status(status_code);
+        let now_ms: u64 = self.now_ms();
+        match permit {
+            BreakerPermit::Closed { .. } => {
+                self.record_window_sample(now_ms, is_failure);
+                if is_failure && state.load(Ordering::Acquire) == STATE_CLOSED {
+                    let (total, failures): (u64, u64) = self.read_window_totals(now_ms);
+                    if total >= rule.get_minimum_requests() {
+                        let ratio: f64 = (failures as f64) / (total as f64);
+                        if ratio >= rule.get_failure_rate_threshold() {
+                            self.trip_open(STATE_CLOSED, now_ms);
+                        }
+                    }
+                }
+            }
+            BreakerPermit::HalfOpenProbe(guard) => {
+                if !guard.mark_completed() {
+                    return;
+                }
+                if is_failure {
+                    self.trip_open(STATE_HALF_OPEN, now_ms);
+                } else {
+                    let successes: u32 = half_open_successes.fetch_add(1, Ordering::AcqRel) + 1;
+                    if successes >= rule.get_half_open_success_threshold()
+                        && state
+                            .compare_exchange(
+                                STATE_HALF_OPEN,
+                                STATE_CLOSED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                    {
+                        self.reset_window();
+                        half_open_successes.store(0, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Produces a lock-free diagnostic snapshot of this breaker.
+    ///
+    /// # Returns
+    ///
+    /// - `BreakerSnapshot` - Live state and sliding-window totals.
+    pub(crate) fn snapshot(&self) -> BreakerSnapshot {
+        let Self {
+            state,
+            rejected_count,
+            tripped_count,
+            half_open_in_flight,
+            ..
+        } = self;
+        let now_ms: u64 = self.now_ms();
+        let (window_total, window_failures): (u64, u64) = self.read_window_totals(now_ms);
+        BreakerSnapshot {
+            state: decode_state(state.load(Ordering::Acquire)),
+            window_total,
+            window_failures,
+            rejected_count: rejected_count.load(Ordering::Acquire),
+            tripped_count: tripped_count.load(Ordering::Acquire),
+            half_open_in_flight: half_open_in_flight.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Inherent compilation, request gating, response recording, and inspection for [`CircuitBreakerEngine`].
+impl CircuitBreakerEngine {
+    /// Compiles `config` into a lock-free longest-prefix-first [`CircuitBreakerEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// - `CircuitBreakerConfig` - Route-scoped circuit breaker rules.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled engine.
+    pub fn new(config: CircuitBreakerConfig) -> Self {
+        let mut compiled: Vec<Arc<CompiledBreaker>> = config
+            .get_rules()
+            .iter()
+            .filter(|r: &&BreakerRule| !r.get_prefix().trim().is_empty())
+            .map(|r: &BreakerRule| Arc::new(CompiledBreaker::compile(r.clone())))
+            .collect();
+        compiled.sort_by_key(|b: &Arc<CompiledBreaker>| Reverse(b.prefix.len()));
+        Self {
+            breakers: Arc::new(compiled),
+        }
+    }
+
+    /// Finds the index of the longest matching route breaker for `path`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matched breaker index, if any.
+    #[inline]
+    pub(crate) fn match_slot(&self, path: &str) -> Option<usize> {
+        let Self { breakers } = self;
+        for (idx, breaker) in breakers.iter().enumerate() {
+            if path_matches_prefix(path, &breaker.prefix) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Checks whether a request for `path` is admitted by the matched circuit breaker.
+    ///
+    /// Returns `Ok(None)` when no rule matches `path`, `Ok(Some(permit))` when admitted, or
+    /// `Err(&ResponseData)` containing prebuilt `503` wire bytes when open/saturated.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<BreakerPermit>, &ResponseData>` - Admitted permit or prebuilt rejection bytes.
+    #[inline]
+    pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &ResponseData> {
+        let Self { breakers } = self;
+        let Some(slot_idx) = self.match_slot(path) else {
+            return Ok(None);
+        };
+        let breaker: &Arc<CompiledBreaker> = &breakers[slot_idx];
+        match CompiledBreaker::try_admit(breaker, slot_idx) {
+            Some(permit) => Ok(Some(permit)),
+            None => Err(&breaker.prebuilt_reject_wire),
+        }
+    }
+
+    /// Records the final HTTP `status_code` for a previously admitted [`BreakerPermit`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&BreakerPermit` - Permit produced by [`CircuitBreakerEngine::before_request`].
+    /// - `usize` - Final HTTP response status code.
+    #[inline]
+    pub fn after_response(&self, permit: &BreakerPermit, status_code: usize) {
+        let Self { breakers } = self;
+        let slot_idx: usize = match permit {
+            BreakerPermit::Closed { slot_idx } => *slot_idx,
+            BreakerPermit::HalfOpenProbe(guard) => guard.slot_idx(),
+        };
+        if let Some(breaker) = breakers.get(slot_idx) {
+            breaker.record_outcome(permit, status_code);
+        }
+    }
+
+    /// Returns a diagnostic [`BreakerSnapshot`] for the rule matching `prefix`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Configured route prefix.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BreakerSnapshot>` - Live breaker state and counters.
+    pub fn snapshot(&self, prefix: &str) -> Option<BreakerSnapshot> {
+        let Self { breakers } = self;
+        let normalized: String = normalize_prefix(prefix);
+        breakers
+            .iter()
+            .find(|b: &&Arc<CompiledBreaker>| b.prefix == normalized)
+            .map(|b: &Arc<CompiledBreaker>| b.snapshot())
+    }
+}
+
+/// Process-wide singleton management for [`CircuitBreakerPlugin`].
+impl CircuitBreakerPlugin {
+    /// Initializes the global [`CircuitBreakerPlugin`] once with `config`.
+    ///
+    /// # Arguments
+    ///
+    /// - `CircuitBreakerConfig` - Route-scoped circuit breaker configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the initialized global plugin.
+    pub fn init(config: CircuitBreakerConfig) -> &'static Self {
+        CIRCUIT_BREAKER_PLUGIN.get_or_init(|| Self {
+            engine: CircuitBreakerEngine::new(config),
+        })
+    }
+
+    /// Returns the initialized global [`CircuitBreakerPlugin`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline]
+    pub fn get() -> Option<&'static Self> {
+        CIRCUIT_BREAKER_PLUGIN.get()
+    }
+
+    /// Returns the compiled [`CircuitBreakerEngine`].
+    ///
+    /// # Returns
+    ///
+    /// - `&CircuitBreakerEngine` - Active circuit breaker engine.
+    #[inline]
+    pub fn get_engine(&self) -> &CircuitBreakerEngine {
+        let Self { engine } = self;
+        engine
+    }
+}
+
+/// Implements [`ServerHook`] for [`CircuitBreakerRequestHook`].
+impl ServerHook for CircuitBreakerRequestHook {
+    /// Constructs a per-request [`CircuitBreakerRequestHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Gates incoming requests against the matched breaker, short-circuiting open circuits with `503`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` when admitted/unconfigured; `Status::Reject` when open.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CircuitBreakerPlugin::get() else {
+            return Status::Continue;
+        };
+        let path: &str = ctx.get_request().get_path();
+        match plugin.get_engine().before_request(path) {
+            Ok(Some(permit)) => {
+                ctx.set_attribute(ATTR_CIRCUIT_BREAKER_TOKEN, permit);
+                Status::Continue
+            }
+            Ok(None) => Status::Continue,
+            Err(prebuilt_wire) => {
+                let _: Result<(), ResponseError> = stream.try_send(prebuilt_wire).await;
+                Status::Reject
+            }
+        }
+    }
+}
+
+/// Implements [`ServerHook`] for [`CircuitBreakerResponseHook`].
+impl ServerHook for CircuitBreakerResponseHook {
+    /// Constructs a per-response [`CircuitBreakerResponseHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Observes the final response status code and updates the matched circuit breaker state machine.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CircuitBreakerPlugin::get() else {
+            return Status::Continue;
+        };
+        let Some(permit) = ctx.try_get_attribute::<BreakerPermit, _>(ATTR_CIRCUIT_BREAKER_TOKEN)
+        else {
+            return Status::Continue;
+        };
+        let status_code: usize = ctx.get_response().get_status_code();
+        plugin.get_engine().after_response(&permit, status_code);
+        ctx.remove_attribute(ATTR_CIRCUIT_BREAKER_TOKEN);
+        Status::Continue
+    }
+}

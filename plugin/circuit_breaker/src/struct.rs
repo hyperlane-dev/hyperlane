@@ -1,0 +1,148 @@
+use super::*;
+
+/// Per-route-prefix HTTP circuit-breaker policy.
+#[derive(Clone, Data)]
+pub struct BreakerRule {
+    /// Route path prefix matched on segment boundaries (`"/"` acts as global catch-all).
+    pub(crate) prefix: String,
+    /// Failure ratio in `(0.0, 1.0]` at or above which the circuit trips open.
+    #[get(type(copy))]
+    pub(crate) failure_rate_threshold: f64,
+    /// Minimum completed requests within the sliding window required before tripping.
+    #[get(type(copy))]
+    pub(crate) minimum_requests: u64,
+    /// Sliding-window length in milliseconds.
+    #[get(type(copy))]
+    pub(crate) window_ms: u64,
+    /// Number of atomic ring buckets dividing `window_ms` (`>= 1`).
+    #[get(type(copy))]
+    pub(crate) bucket_count: usize,
+    /// Cooldown duration in milliseconds before an `Open` circuit transitions to `HalfOpen`.
+    #[get(type(copy))]
+    pub(crate) open_duration_ms: u64,
+    /// Maximum concurrent probe requests permitted while `HalfOpen`.
+    #[get(type(copy))]
+    pub(crate) half_open_max_probes: u32,
+    /// Consecutive probe successes required to transition `HalfOpen -> Closed`.
+    #[get(type(copy))]
+    pub(crate) half_open_success_threshold: u32,
+    /// `Retry-After` header value in seconds on open-circuit `503` responses.
+    #[get(type(copy))]
+    pub(crate) retry_after_secs: u64,
+    /// `Content-Type` header emitted on open-circuit `503` responses.
+    pub(crate) reject_content_type: String,
+    /// Body bytes emitted on open-circuit `503` responses.
+    pub(crate) reject_body: Vec<u8>,
+    /// Optional custom predicate deciding which response status codes count as failures (default `>= 500`).
+    #[get(type(clone))]
+    pub(crate) failure_predicate: Option<FailureStatusPredicate>,
+}
+
+/// Top-level configuration collecting route-scoped [`BreakerRule`] definitions.
+#[derive(Clone, Data, Debug)]
+pub struct CircuitBreakerConfig {
+    /// Configured circuit breaker rules (matched longest-prefix first).
+    pub(crate) rules: Vec<BreakerRule>,
+}
+
+/// One lock-free time-slice bucket inside a circuit breaker's sliding-window ring.
+pub(crate) struct WindowBucket {
+    /// Monotonic time-slice identifier (`(now_ms / bucket_ms) + 1`, `0` = empty).
+    pub(crate) epoch_slot: AtomicU64,
+    /// Total requests recorded in this time slice.
+    pub(crate) total: AtomicU64,
+    /// Failure requests recorded in this time slice.
+    pub(crate) failures: AtomicU64,
+}
+
+/// Lock-free runtime state for one compiled route-prefix circuit breaker.
+pub(crate) struct CompiledBreaker {
+    /// Normalized prefix string (without trailing slash except `"/"`).
+    pub(crate) prefix: String,
+    /// Source rule parameters.
+    pub(crate) rule: BreakerRule,
+    /// Duration of one ring bucket in milliseconds (`>= 1`).
+    pub(crate) bucket_ms: u64,
+    /// Monotonic time origin for lock-free millisecond timestamps.
+    pub(crate) epoch: Instant,
+    /// Atomic state machine (`STATE_CLOSED` / `STATE_OPEN` / `STATE_HALF_OPEN`).
+    pub(crate) state: AtomicU8,
+    /// Monotonic timestamp (ms since `epoch`) when the breaker last opened.
+    pub(crate) opened_at_ms: AtomicU64,
+    /// Currently active in-flight probe requests in `HalfOpen`.
+    pub(crate) half_open_in_flight: AtomicU32,
+    /// Consecutive successful probe completions in `HalfOpen`.
+    pub(crate) half_open_successes: AtomicU32,
+    /// Cumulative count of short-circuited `503` rejections.
+    pub(crate) rejected_count: AtomicU64,
+    /// Cumulative count of transitions into `Open`.
+    pub(crate) tripped_count: AtomicU64,
+    /// Lock-free atomic ring buffer of sliding-window buckets.
+    pub(crate) buckets: Vec<WindowBucket>,
+    /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
+    pub(crate) prebuilt_reject_wire: ResponseData,
+}
+
+/// Interior RAII guard releasing a `HalfOpen` probe slot if the handler exits early or panics.
+pub(crate) struct HalfOpenProbeGuardInner {
+    /// Single-release atomic guard preventing double decrements.
+    pub(crate) completed: AtomicBool,
+    /// Owning compiled breaker reference.
+    pub(crate) breaker: Arc<CompiledBreaker>,
+    /// Index of this breaker in [`CircuitBreakerEngine`].
+    pub(crate) slot_idx: usize,
+}
+
+/// Leak-proof RAII probe handle carried by [`BreakerPermit::HalfOpenProbe`].
+#[derive(Clone)]
+pub struct HalfOpenProbeGuard {
+    /// Shared single-release probe guard state.
+    pub(crate) inner: Arc<HalfOpenProbeGuardInner>,
+}
+
+/// Diagnostic point-in-time snapshot of one route-scoped circuit breaker.
+#[derive(Clone, Copy, Data, Debug, Eq, PartialEq)]
+pub struct BreakerSnapshot {
+    /// Current circuit breaker state (`Closed`, `Open`, or `HalfOpen`).
+    #[get(type(copy))]
+    pub(crate) state: CircuitState,
+    /// Active requests counted inside the live sliding window.
+    #[get(type(copy))]
+    pub(crate) window_total: u64,
+    /// Active failures counted inside the live sliding window.
+    #[get(type(copy))]
+    pub(crate) window_failures: u64,
+    /// Cumulative short-circuited `503` rejections.
+    #[get(type(copy))]
+    pub(crate) rejected_count: u64,
+    /// Cumulative transitions into `Open`.
+    #[get(type(copy))]
+    pub(crate) tripped_count: u64,
+    /// Currently executing probe requests while `HalfOpen`.
+    #[get(type(copy))]
+    pub(crate) half_open_in_flight: u32,
+}
+
+/// Compiled thread-safe HTTP circuit breaker engine backing [`CircuitBreakerPlugin`].
+#[derive(Clone)]
+pub struct CircuitBreakerEngine {
+    /// Compiled route breakers sorted from longest prefix to shortest prefix.
+    pub(crate) breakers: Arc<Vec<Arc<CompiledBreaker>>>,
+}
+
+/// Process-wide [`CircuitBreakerPlugin`] singleton holding a [`CircuitBreakerEngine`].
+#[derive(Clone)]
+pub struct CircuitBreakerPlugin {
+    /// Compiled lock-free circuit breaker engine.
+    pub(crate) engine: CircuitBreakerEngine,
+}
+
+/// Opt-in request middleware short-circuiting open circuits with prebuilt `503` wire responses.
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-92)]
+pub struct CircuitBreakerRequestHook;
+
+/// Opt-in response middleware recording final HTTP status codes into the matched circuit breaker.
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(88)]
+pub struct CircuitBreakerResponseHook;
