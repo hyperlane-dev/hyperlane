@@ -18,3 +18,7 @@ pub type McpPromptFuture = Pin<Box<dyn Future<Output = Result<Value, McpError>> 
 
 /// Thread-safe async MCP prompt handler receiving optional prompt arguments JSON.
 pub type McpPromptHandler = Arc<dyn Fn(Value) -> McpPromptFuture + Send + Sync>;
+
+/// Shared fixed-size 16-shard active session map array.
+pub(crate) type McpSessionShardArray =
+    Arc<[RwLock<HashMapXxHash3_64<String, Instant>>; MCP_SESSION_SHARD_COUNT]>;

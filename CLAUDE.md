@@ -1,5 +1,5 @@
 # CLAUDE.md
 
-See [AGENTS.md](AGENTS.md) for workspace architecture, public API and security invariants, Rust coding standards, and verification commands.
+See [README.md](README.md) for workspace overview, crate architecture, quick start, and local verification commands.
 
-For framework usage, plugin patterns, `http-request` client usage, and performance benchmarking guides, read [.agents/skills/hyperlane/SKILL.md](.agents/skills/hyperlane/SKILL.md).
+For workspace standards, `ServerHook` and HTTP wire invariants, plugin patterns, `http-request` client usage, and performance benchmarking guides, read [.agents/skills/hyperlane/SKILL.md](.agents/skills/hyperlane/SKILL.md).

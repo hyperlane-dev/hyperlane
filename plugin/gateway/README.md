@@ -9,7 +9,7 @@
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-gateway/latest/) · [Agent Engineering Rules](../../AGENTS.md)
+[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-gateway/latest/)
 
 </div>
 
@@ -43,7 +43,7 @@ cargo test -p hyperlane-plugin-gateway --all-features
 
 ## Documentation & Governance
 
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change per [`../../AGENTS.md`](../../AGENTS.md).
+- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
 - Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License

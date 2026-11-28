@@ -24,10 +24,10 @@ pub(crate) use {r#fn::*, r#static::*};
 use std::{
     future::{Future, pending},
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering, fence},
     },
     time::{Duration, Instant},
 };

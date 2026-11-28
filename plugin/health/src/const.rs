@@ -21,3 +21,12 @@ pub(crate) const DETAIL_PROBE_TIMEOUT: &str = "probe timed out";
 
 /// Detail text recorded when a probe task failed to join.
 pub(crate) const DETAIL_PROBE_PANICKED: &str = "probe task panicked";
+
+/// Pre-serialized JSON payload for a healthy non-draining empty-check probe response.
+pub(crate) const JSON_HEALTH_UP: &[u8] = br#"{"status":"up","draining":false,"checks":[]}"#;
+
+/// Pre-serialized JSON payload for a liveness response while draining.
+pub(crate) const JSON_LIVE_DRAINING: &[u8] = br#"{"status":"up","draining":true,"checks":[]}"#;
+
+/// Pre-serialized JSON payload for a readiness/health response while draining.
+pub(crate) const JSON_READY_DRAINING: &[u8] = br#"{"status":"down","draining":true,"checks":[]}"#;

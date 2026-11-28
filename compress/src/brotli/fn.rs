@@ -15,8 +15,9 @@ use super::*;
 ///
 /// - `Cow<'_, [u8]>`: the compressed bytes, or an empty owned `Vec<u8>` on failure.
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+    let initial_capacity: usize = data.len().min(buffer_size).max(32);
     let mut encoder: CompressorWriter<Vec<u8>> = CompressorWriter::new(
-        Vec::new(),
+        Vec::with_capacity(initial_capacity),
         buffer_size,
         BROTLI_DEFAULT_QUALITY,
         BROTLI_DEFAULT_WINDOW_BITS,
@@ -44,7 +45,12 @@ pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let decompressor: Decompressor<&[u8]> = Decompressor::new(data, buffer_size);
     let mut limited: io::Take<Decompressor<&[u8]>> =
         decompressor.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
-    let mut decompressed_data: Vec<u8> = Vec::new();
+    let initial_capacity: usize = data
+        .len()
+        .saturating_mul(2)
+        .min(buffer_size)
+        .min(MAX_DECOMPRESSED_BYTES);
+    let mut decompressed_data: Vec<u8> = Vec::with_capacity(initial_capacity);
     match limited.read_to_end(&mut decompressed_data) {
         Ok(_) if decompressed_data.len() <= MAX_DECOMPRESSED_BYTES => Cow::Owned(decompressed_data),
         _ => Cow::Owned(Vec::new()),

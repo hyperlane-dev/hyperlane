@@ -36,3 +36,33 @@ pub(crate) const SIDECAR_GZ_EXT: &str = ".gz";
 
 /// `Vary` token emitted when serving negotiated precompressed sidecars.
 pub(crate) const VARY_ACCEPT_ENCODING: &str = "Accept-Encoding";
+
+/// Lowercase hexadecimal alphabet used for stack-allocated strong ETag formatting.
+pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Bitmask flag indicating client accepts Brotli content encoding.
+pub(crate) const ENCODING_MASK_BR: u8 = 0b01;
+
+/// Bitmask flag indicating client accepts Gzip content encoding.
+pub(crate) const ENCODING_MASK_GZIP: u8 = 0b10;
+
+/// Prefix for RFC 9110 `Content-Range` satisfied partial responses.
+pub(crate) const CONTENT_RANGE_BYTES_PREFIX: &str = "bytes ";
+
+/// Prefix for RFC 9110 `Content-Range` unsatisfiable (`416`) responses.
+pub(crate) const CONTENT_RANGE_UNSAT_PREFIX: &str = "bytes */";
+
+/// Stack buffer capacity in bytes for formatting `Content-Range` headers without heap allocation.
+pub(crate) const CONTENT_RANGE_STACK_CAP: usize = 64;
+
+/// Stack buffer capacity in bytes for lowercasing file extensions during MIME lookup.
+pub(crate) const MIME_EXT_STACK_CAP: usize = 24;
+
+/// Stack buffer capacity in bytes for formatting file ETags (`"<hex>-<hex>"`).
+pub(crate) const ETAG_STACK_CAP: usize = 40;
+
+/// Weak ETag prefix stripped during weak comparison.
+pub(crate) const WEAK_ETAG_PREFIX: &str = "W/";
+
+/// Wildcard `If-None-Match` token.
+pub(crate) const ETAG_WILDCARD: &str = "*";

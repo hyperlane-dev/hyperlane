@@ -247,10 +247,18 @@ impl SecurityPlugin {
     /// - `Self` - Compiled security engine.
     pub fn new(config: SecurityConfig, rules: Vec<SharedSecurityRule>) -> Self {
         let compiled_headers: Vec<(&'static str, String)> = config.get_headers().compile();
+        let csrf_hmac_key: Option<HmacSha256Key> = if config.get_csrf().get_enabled() {
+            Some(precompute_hmac_sha256_key(config.get_csrf().get_secret()))
+        } else {
+            None
+        };
+        let csrf_header_lower: String = config.get_csrf().get_header_name().to_ascii_lowercase();
         Self {
             config,
             compiled_headers: Arc::new(compiled_headers),
             rules: Arc::new(rules),
+            csrf_hmac_key,
+            csrf_header_lower,
         }
     }
 
@@ -312,15 +320,20 @@ impl SecurityPlugin {
     ///
     /// - `Result<(), SecurityViolation>` - `Ok(())` when all checks pass.
     pub fn inspect_request(&self, ctx: &Context) -> Result<(), SecurityViolation> {
-        let Self { config, rules, .. } = self;
+        let Self {
+            config,
+            rules,
+            csrf_hmac_key,
+            csrf_header_lower,
+            ..
+        } = self;
         let guard: &RequestGuardConfig = config.get_guard();
-        let path: &str = ctx.get_request().get_path();
+        let request: &Request = ctx.get_request();
+        let path: &str = request.get_path();
         if guard.get_max_uri_bytes() > 0 && path.len() > guard.get_max_uri_bytes() {
             return Err(SecurityViolation::UriTooLong);
         }
-        if guard.get_max_body_bytes() > 0
-            && ctx.get_request().get_body().len() > guard.get_max_body_bytes()
-        {
+        if guard.get_max_body_bytes() > 0 && request.get_body().len() > guard.get_max_body_bytes() {
             return Err(SecurityViolation::BodyTooLarge);
         }
         if guard.get_block_path_traversal() && has_path_traversal(path) {
@@ -328,43 +341,43 @@ impl SecurityPlugin {
         }
         if !guard.get_allowed_hosts().is_empty() {
             let host_ok: bool =
-                ctx.get_request()
-                    .try_get_header_back(HOST)
-                    .is_some_and(|incoming: String| {
-                        let trimmed: &str = incoming.trim();
-                        guard
-                            .get_allowed_hosts()
-                            .iter()
-                            .any(|allowed: &String| allowed.eq_ignore_ascii_case(trimmed))
-                    });
+                get_request_header_back_ref(request, HOST).is_some_and(|incoming: &str| {
+                    let trimmed: &str = incoming.trim();
+                    guard
+                        .get_allowed_hosts()
+                        .iter()
+                        .any(|allowed: &String| allowed.eq_ignore_ascii_case(trimmed))
+                });
             if !host_ok {
                 return Err(SecurityViolation::InvalidHost);
             }
         }
         let csrf: &CsrfConfig = config.get_csrf();
         if csrf.get_enabled()
-            && !is_csrf_safe_method(ctx.get_request().get_method())
+            && !is_csrf_safe_method(request.get_method())
             && !csrf
                 .get_exempt_paths()
                 .iter()
                 .any(|exempt: &String| exempt == path)
         {
-            let Some(header_token) = ctx
-                .get_request()
-                .try_get_header_back(csrf.get_header_name())
-            else {
+            let Some(header_token) = get_request_header_back_ref(request, csrf_header_lower) else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
-            let Some(raw_cookie) = ctx.get_request().try_get_header_back(COOKIE) else {
+            let Some(raw_cookie) = get_request_header_back_ref(request, COOKIE) else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
-            let cookies: Cookies = Cookie::parse(raw_cookie);
-            let Some(cookie_token) = cookies.get(csrf.get_cookie_name()) else {
+            let Some(cookie_token) = find_cookie_value(raw_cookie, csrf.get_cookie_name()) else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
-            if !constant_time_eq(header_token.as_bytes(), cookie_token.as_bytes())
-                || !verify_csrf_token(csrf.get_secret(), &header_token)
-            {
+            if !constant_time_eq(header_token.as_bytes(), cookie_token.as_bytes()) {
+                return Err(SecurityViolation::CsrfInvalid);
+            }
+            let sig_ok: bool = if let Some(pre) = csrf_hmac_key {
+                verify_csrf_token_with_key(pre, header_token)
+            } else {
+                verify_csrf_token(csrf.get_secret(), header_token)
+            };
+            if !sig_ok {
                 return Err(SecurityViolation::CsrfInvalid);
             }
         }
@@ -379,14 +392,22 @@ impl SecurityPlugin {
     /// # Arguments
     ///
     /// - `&mut Response` - Outgoing HTTP response.
+    #[inline]
     pub fn apply_headers(&self, response: &mut Response) {
         let Self {
             config,
             compiled_headers,
             ..
         } = self;
-        for (name, value) in compiled_headers.iter() {
-            if response.try_get_header_back(*name).is_none() {
+        let headers_slice: &[(&'static str, String)] = compiled_headers.as_slice();
+        if response.get_headers().is_empty() {
+            for (name, value) in headers_slice {
+                response.set_header(*name, value);
+            }
+            return;
+        }
+        for (name, value) in headers_slice {
+            if !response.has_header(*name) {
                 response.set_header(*name, value);
             }
         }

@@ -7,10 +7,8 @@ async fn test_session_signed_cookie_dirty_tracking_regeneration_and_destroy() {
         .with_signing_secret(secret.clone())
         .with_ttl_secs(120);
     let store: Arc<InMemorySessionStore> = Arc::new(InMemorySessionStore::new(128));
-    let plugin: SessionPlugin = SessionPlugin {
-        config: cfg,
-        store: store.clone(),
-    };
+    let plugin: SessionPlugin =
+        SessionPlugin::from_parts(cfg, store.clone(), Some((*store).clone()));
     let mut req1: Context = Context::default();
     let h1: SessionHandle = plugin.load_into_context(&mut req1).await;
     plugin.persist_from_context(&mut req1).await;

@@ -39,12 +39,22 @@ pub struct SseConfig {
     pub(crate) max_topics: usize,
 }
 
+/// Shared SSE event carrying lazily pre-encoded wire bytes reused zero-copy across subscribers.
+pub(crate) struct SharedSseEvent {
+    /// Logical SSE event payload.
+    pub(crate) event: SseEvent,
+    /// Lazily encoded wire bytes shared across all streaming subscribers.
+    pub(crate) encoded: OnceLock<Box<[u8]>>,
+}
+
 /// Per-topic broadcast channel and independently locked bounded replay ring.
 pub(crate) struct TopicState {
-    /// Live broadcast sender for this topic (lock-free fan-out).
-    pub(crate) sender: Sender<SseEvent>,
-    /// Bounded FIFO replay buffer storing `(sequence_id, event)`.
-    pub(crate) replay: Mutex<VecDeque<(u64, SseEvent)>>,
+    /// Lock-free active subscriber count avoiding broadcast channel mutex probes on hot paths.
+    pub(crate) subscribers: AtomicUsize,
+    /// Live broadcast sender for this topic (zero-copy `Arc` fan-out).
+    pub(crate) sender: Sender<Arc<SharedSseEvent>>,
+    /// Bounded FIFO replay buffer storing `(sequence_id, shared_event)`.
+    pub(crate) replay: Mutex<VecDeque<(u64, Arc<SharedSseEvent>)>>,
 }
 
 /// Shared sharded interior state of an [`SseHub`].
@@ -70,12 +80,14 @@ pub struct SseHub {
 pub struct SseSubscription {
     /// Topic name owned by this subscription for cleanup on drop.
     pub(crate) topic: String,
+    /// Cached topic state handle enabling lock-free fast-path drop checks.
+    pub(crate) state: Arc<TopicState>,
     /// Reference to the parent hub for automatic empty-topic eviction.
     pub(crate) hub: Arc<SseHubInner>,
     /// Buffered replay events captured on subscribe when `Last-Event-ID` matched.
-    pub(crate) replayed: VecDeque<SseEvent>,
+    pub(crate) replayed: VecDeque<Arc<SharedSseEvent>>,
     /// Live broadcast receiver for subsequent events.
-    pub(crate) receiver: Receiver<SseEvent>,
+    pub(crate) receiver: Receiver<Arc<SharedSseEvent>>,
 }
 
 /// Helper for configuring SSE response headers and streaming events over a Hyperlane [`Context`].

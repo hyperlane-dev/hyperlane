@@ -22,10 +22,11 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
+    borrow::Cow,
     collections::VecDeque,
     future::Future,
-    hash::Hasher,
     pin::Pin,
+    str::from_utf8,
     sync::{
         Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicUsize, Ordering},
@@ -35,9 +36,10 @@ use std::{
 
 use {
     hyperlane::{
-        AGE, AUTHORIZATION, CACHE_CONTROL, COOKIE, Context, HashMapXxHash3_64, HttpStatus,
-        RequestQuerys, Response, ResponseData, ResponseError, ServerHook, Status, Stream, VARY,
-        XxHash3_64, hash_map_xx_hash3_64,
+        AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, COOKIE, Context, HashMapXxHash3_64,
+        HttpStatus, Request, RequestHeadersValue, RequestQuerys, Response, ResponseData,
+        ResponseError, ResponseHeadersValue, ServerHook, Status, Stream, TRANSFER_ENCODING, VARY,
+        hash_map_xx_hash3_64,
         tokio::sync::{Notify, futures::Notified},
     },
     lombok_macros::*,

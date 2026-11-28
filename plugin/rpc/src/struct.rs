@@ -79,6 +79,38 @@ pub struct RpcPlugin {
     pub(crate) router: RpcRouter,
 }
 
+/// Zero-copy borrowed string wrapper enabling `Option<BorrowedStr<'a>>` to borrow directly from JSON slices.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(crate) struct BorrowedStr<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
+
+/// Zero-copy borrowed JSON-RPC 2.0 request envelope avoiding intermediate `Value` and `String` allocations.
+#[derive(Deserialize)]
+pub(crate) struct BorrowedRpcRequest<'a> {
+    /// Borrowed protocol version string (must equal `"2.0"`).
+    #[serde(default, borrow)]
+    pub(crate) jsonrpc: Option<BorrowedStr<'a>>,
+    /// Borrowed target RPC method name.
+    #[serde(default, borrow)]
+    pub(crate) method: Option<BorrowedStr<'a>>,
+    /// Optional positional array or named object parameters.
+    #[serde(default)]
+    pub(crate) params: Option<Value>,
+    /// Correlation identifier (`None` marks a notification).
+    #[serde(default)]
+    pub(crate) id: Option<RpcId>,
+}
+
+/// Compact outgoing JSON-RPC 2.0 response serialized directly with static envelope framing.
+pub(crate) struct CompactRpcResponse {
+    /// Success result value (`None` on error).
+    pub(crate) result: Option<Value>,
+    /// Structured error object (`None` on success).
+    pub(crate) error: Option<RpcError>,
+    /// Echoed correlation identifier.
+    pub(crate) id: RpcId,
+}
+
 /// Opt-in [`ServerHook`] dispatching HTTP `POST` requests on the configured JSON-RPC endpoint.
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-70)]

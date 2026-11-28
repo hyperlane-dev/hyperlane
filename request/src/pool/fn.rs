@@ -87,8 +87,9 @@ pub(crate) fn take_async_h1_conn(key: &PoolKey) -> Option<BoxAsyncReadWrite> {
     };
     let queue: &mut VecDeque<PooledAsyncConn> = map.get_mut(key)?;
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
+    let now: Instant = Instant::now();
     while let Some(conn) = queue.pop_back() {
-        if conn.idle_since.elapsed() < ttl {
+        if now.saturating_duration_since(conn.idle_since) < ttl {
             if queue.is_empty() {
                 map.remove(key);
             }
@@ -111,20 +112,27 @@ pub(crate) fn put_async_h1_conn(key: PoolKey, stream: BoxAsyncReadWrite) {
         return;
     };
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
-    let mut total: usize = 0;
-    map.retain(|_: &PoolKey, q: &mut VecDeque<PooledAsyncConn>| {
-        q.retain(|item: &PooledAsyncConn| item.idle_since.elapsed() < ttl);
-        total += q.len();
-        !q.is_empty()
-    });
+    let now: Instant = Instant::now();
+    let mut total: usize = map.values().map(VecDeque::len).sum();
     if total >= POOL_MAX_IDLE_TOTAL {
-        return;
+        total = 0;
+        map.retain(|_: &PoolKey, q: &mut VecDeque<PooledAsyncConn>| {
+            q.retain(|item: &PooledAsyncConn| now.saturating_duration_since(item.idle_since) < ttl);
+            total += q.len();
+            !q.is_empty()
+        });
+        if total >= POOL_MAX_IDLE_TOTAL {
+            return;
+        }
     }
     let queue: &mut VecDeque<PooledAsyncConn> = map.entry(key).or_default();
+    if queue.len() >= POOL_MAX_IDLE_PER_HOST {
+        queue.retain(|item: &PooledAsyncConn| now.saturating_duration_since(item.idle_since) < ttl);
+    }
     if queue.len() < POOL_MAX_IDLE_PER_HOST {
         queue.push_back(PooledAsyncConn {
             stream,
-            idle_since: Instant::now(),
+            idle_since: now,
         });
     }
 }
@@ -145,8 +153,9 @@ pub(crate) fn take_sync_h1_conn(key: &PoolKey) -> Option<BoxReadWrite> {
     };
     let queue: &mut VecDeque<PooledSyncConn> = map.get_mut(key)?;
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
+    let now: Instant = Instant::now();
     while let Some(conn) = queue.pop_back() {
-        if conn.idle_since.elapsed() < ttl {
+        if now.saturating_duration_since(conn.idle_since) < ttl {
             if queue.is_empty() {
                 map.remove(key);
             }
@@ -169,20 +178,27 @@ pub(crate) fn put_sync_h1_conn(key: PoolKey, stream: BoxReadWrite) {
         return;
     };
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
-    let mut total: usize = 0;
-    map.retain(|_: &PoolKey, q: &mut VecDeque<PooledSyncConn>| {
-        q.retain(|item: &PooledSyncConn| item.idle_since.elapsed() < ttl);
-        total += q.len();
-        !q.is_empty()
-    });
+    let now: Instant = Instant::now();
+    let mut total: usize = map.values().map(VecDeque::len).sum();
     if total >= POOL_MAX_IDLE_TOTAL {
-        return;
+        total = 0;
+        map.retain(|_: &PoolKey, q: &mut VecDeque<PooledSyncConn>| {
+            q.retain(|item: &PooledSyncConn| now.saturating_duration_since(item.idle_since) < ttl);
+            total += q.len();
+            !q.is_empty()
+        });
+        if total >= POOL_MAX_IDLE_TOTAL {
+            return;
+        }
     }
     let queue: &mut VecDeque<PooledSyncConn> = map.entry(key).or_default();
+    if queue.len() >= POOL_MAX_IDLE_PER_HOST {
+        queue.retain(|item: &PooledSyncConn| now.saturating_duration_since(item.idle_since) < ttl);
+    }
     if queue.len() < POOL_MAX_IDLE_PER_HOST {
         queue.push_back(PooledSyncConn {
             stream,
-            idle_since: Instant::now(),
+            idle_since: now,
         });
     }
 }

@@ -24,6 +24,7 @@ pub use log::LevelFilter;
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
+    cell::RefCell,
     fmt::{self, Debug, Formatter},
     fs::{File, OpenOptions},
     io::{self, BufWriter, Write, stdout},
@@ -33,10 +34,14 @@ use std::{
         mpsc::{Receiver, RecvError, SyncSender, TrySendError, sync_channel},
     },
     thread::{Builder, JoinHandle},
+    thread_local,
     time::Instant,
 };
 
 use {
-    hyperlane::{Context, RequestMethod, ServerHook, Status, Stream},
+    hyperlane::{
+        CONNECT, Context, DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, RequestMethod, ServerHook,
+        Status, Stream, TRACE,
+    },
     log::{Level, Metadata, Record, SetLoggerError, log_enabled, set_logger, set_max_level},
 };

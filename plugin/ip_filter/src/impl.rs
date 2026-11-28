@@ -1,0 +1,935 @@
+use super::*;
+
+/// Formats [`IpFilterError`] for display diagnostics.
+impl Display for IpFilterError {
+    /// Renders a human-readable CIDR parsing error message.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyCidr => f.write_str(ERR_EMPTY_CIDR),
+            Self::InvalidIp(raw) => write!(f, "{ERR_INVALID_IP}: {raw}"),
+            Self::InvalidPrefix(raw) => write!(f, "{ERR_INVALID_PREFIX}: {raw}"),
+            Self::PrefixOutOfRange(len) => write!(f, "{ERR_PREFIX_OUT_OF_RANGE}: /{len}"),
+        }
+    }
+}
+
+/// Marks [`IpFilterError`] as a standard error type.
+impl Error for IpFilterError {}
+
+/// Inherent constructors and membership checks for [`IpNet`].
+impl IpNet {
+    /// Parses a single IP address or CIDR specification (for example `"10.0.0.0/8"`, `"192.168.1.5"`, `"::ffff:10.0.0.0/104"`).
+    ///
+    /// IPv4-mapped IPv6 addresses and subnets (`>= /96` inside `::ffff:0:0/96`) are canonicalized to IPv4.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - IP or CIDR string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpFilterError>` - Canonicalized CIDR block or parse error.
+    pub fn parse(spec: &str) -> Result<Self, IpFilterError> {
+        let trimmed: &str = spec.trim();
+        if trimmed.is_empty() {
+            return Err(IpFilterError::EmptyCidr);
+        }
+        let (addr_part, prefix_part): (&str, Option<&str>) = match trimmed.split_once('/') {
+            Some((addr, prefix)) => (addr.trim(), Some(prefix.trim())),
+            None => (trimmed, None),
+        };
+        let ip: IpAddr = IpAddr::from_str(addr_part)
+            .map_err(|_| IpFilterError::InvalidIp(addr_part.to_owned()))?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix_len: u8 = match prefix_part {
+                    Some(raw) => raw
+                        .parse::<u8>()
+                        .map_err(|_| IpFilterError::InvalidPrefix(raw.to_owned()))?,
+                    None => IPV4_MAX_PREFIX,
+                };
+                if prefix_len > IPV4_MAX_PREFIX {
+                    return Err(IpFilterError::PrefixOutOfRange(prefix_len));
+                }
+                let mask: u32 = ipv4_prefix_mask(prefix_len);
+                let network: u32 = u32::from(v4) & mask;
+                Ok(Self::V4 {
+                    network,
+                    mask,
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix_len: u8 = match prefix_part {
+                    Some(raw) => raw
+                        .parse::<u8>()
+                        .map_err(|_| IpFilterError::InvalidPrefix(raw.to_owned()))?,
+                    None => IPV6_MAX_PREFIX,
+                };
+                if prefix_len > IPV6_MAX_PREFIX {
+                    return Err(IpFilterError::PrefixOutOfRange(prefix_len));
+                }
+                let bits: u128 = u128::from(v6);
+                if prefix_len >= IPV4_MAPPED_PREFIX_BITS
+                    && (bits & IPV6_HIGH_96_MASK) == IPV4_MAPPED_HIGH_96
+                {
+                    let v4_prefix: u8 = prefix_len - IPV4_MAPPED_PREFIX_BITS;
+                    let mask: u32 = ipv4_prefix_mask(v4_prefix);
+                    let network: u32 = (bits as u32) & mask;
+                    return Ok(Self::V4 {
+                        network,
+                        mask,
+                        prefix_len: v4_prefix,
+                    });
+                }
+                let mask: u128 = ipv6_prefix_mask(prefix_len);
+                let network: u128 = bits & mask;
+                Ok(Self::V6 {
+                    network,
+                    mask,
+                    prefix_len,
+                })
+            }
+        }
+    }
+
+    /// Creates a host-exact CIDR entry (`/32` or `/128`) from an [`IpAddr`].
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Host IP address.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Canonicalized single-host [`IpNet`].
+    pub fn from_host(ip: IpAddr) -> Self {
+        match canonicalize_ip(ip) {
+            IpAddr::V4(v4) => Self::V4 {
+                network: u32::from(v4),
+                mask: u32::MAX,
+                prefix_len: IPV4_MAX_PREFIX,
+            },
+            IpAddr::V6(v6) => Self::V6 {
+                network: u128::from(v6),
+                mask: u128::MAX,
+                prefix_len: IPV6_MAX_PREFIX,
+            },
+        }
+    }
+
+    /// Reports whether `ip` belongs to this CIDR block.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Candidate IP address (IPv4-mapped IPv6 is canonicalized automatically).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `ip` matches this network.
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, canonicalize_ip(ip)) {
+            (Self::V4 { network, mask, .. }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V6 { network, mask, .. }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+}
+
+/// Implements [`FromStr`] for [`IpNet`].
+impl FromStr for IpNet {
+    type Err = IpFilterError;
+
+    /// Parses an [`IpNet`] via [`IpNet::parse`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Input CIDR or IP string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, Self::Err>` - Parsed network or error.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Context extraction helper for [`ClientIp`].
+impl ClientIp {
+    /// Retrieves the [`ClientIp`] injected by [`IpFilterHook`] from `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Resolved client IP metadata when present.
+    pub fn from_context(ctx: &Context) -> Option<Self> {
+        ctx.try_get_attribute::<Self, _>(ATTR_CLIENT_IP)
+    }
+}
+
+/// Default construction for [`CidrTable`].
+impl Default for CidrTable {
+    /// Constructs an empty [`CidrTable`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty CIDR lookup table.
+    fn default() -> Self {
+        Self::from_nets(&[])
+    }
+}
+
+/// Inherent compilation and zero-allocation lookup methods for [`CidrTable`].
+impl CidrTable {
+    /// Compiles a slice of [`IpNet`] blocks into a `/8` radix-indexed lookup table.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[IpNet]` - Source CIDR entries.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled lookup table ready for zero-allocation queries.
+    pub fn from_nets(nets: &[IpNet]) -> Self {
+        let mut v4_any: bool = false;
+        let mut v6_any: bool = false;
+        let mut v4_short: Vec<(u32, u32)> = Vec::new();
+        let mut v6_short: Vec<(u128, u128)> = Vec::new();
+        let mut v4_exact: V4ExactBuckets = Box::new(from_fn(|_: usize| Vec::new()));
+        let mut v4_prefix: V4PrefixBuckets = Box::new(from_fn(|_: usize| Vec::new()));
+        let mut v6_exact: V6ExactBuckets = Box::new(from_fn(|_: usize| Vec::new()));
+        let mut v6_prefix: V6PrefixBuckets = Box::new(from_fn(|_: usize| Vec::new()));
+        for net in nets {
+            match *net {
+                IpNet::V4 {
+                    network,
+                    mask,
+                    prefix_len,
+                } => {
+                    if prefix_len == 0 {
+                        v4_any = true;
+                    } else if prefix_len < RADIX_PREFIX_BITS {
+                        v4_short.push((network, mask));
+                    } else {
+                        let bucket: usize = (network >> 24) as usize;
+                        if prefix_len == IPV4_MAX_PREFIX {
+                            v4_exact[bucket].push(network);
+                        } else {
+                            v4_prefix[bucket].push((network, mask));
+                        }
+                    }
+                }
+                IpNet::V6 {
+                    network,
+                    mask,
+                    prefix_len,
+                } => {
+                    if prefix_len == 0 {
+                        v6_any = true;
+                    } else if prefix_len < RADIX_PREFIX_BITS {
+                        v6_short.push((network, mask));
+                    } else {
+                        let bucket: usize = (network >> 120) as usize;
+                        if prefix_len == IPV6_MAX_PREFIX {
+                            v6_exact[bucket].push(network);
+                        } else {
+                            v6_prefix[bucket].push((network, mask));
+                        }
+                    }
+                }
+            }
+        }
+        v4_short.sort_unstable();
+        v4_short.dedup();
+        v6_short.sort_unstable();
+        v6_short.dedup();
+        for bucket in v4_exact.iter_mut() {
+            bucket.sort_unstable();
+            bucket.dedup();
+        }
+        for bucket in v4_prefix.iter_mut() {
+            bucket.sort_unstable();
+            bucket.dedup();
+        }
+        for bucket in v6_exact.iter_mut() {
+            bucket.sort_unstable();
+            bucket.dedup();
+        }
+        for bucket in v6_prefix.iter_mut() {
+            bucket.sort_unstable();
+            bucket.dedup();
+        }
+        Self {
+            v4_any,
+            v6_any,
+            v4_short,
+            v6_short,
+            v4_exact,
+            v4_prefix,
+            v6_exact,
+            v6_prefix,
+            entry_count: nets.len(),
+        }
+    }
+
+    /// Reports whether this table contains zero CIDR entries.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        let Self { entry_count, .. } = self;
+        *entry_count == 0
+    }
+
+    /// Returns the number of CIDR entries compiled into this table.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Entry count.
+    #[inline]
+    pub fn len(&self) -> usize {
+        let Self { entry_count, .. } = self;
+        *entry_count
+    }
+
+    /// Tests whether `ip` matches any compiled CIDR entry without heap allocation.
+    ///
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to IPv4 prior to lookup.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Candidate IP address.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `ip` matches at least one entry.
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        match canonicalize_ip(ip) {
+            IpAddr::V4(v4) => self.contains_v4(v4),
+            IpAddr::V6(v6) => self.contains_v6(v6),
+        }
+    }
+
+    /// Zero-allocation IPv4 lookup using `/8` radix indexing and binary search.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv4Addr` - Candidate IPv4 address.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when matched.
+    #[inline]
+    pub fn contains_v4(&self, ip: Ipv4Addr) -> bool {
+        let Self {
+            v4_any,
+            v4_short,
+            v4_exact,
+            v4_prefix,
+            ..
+        } = self;
+        if *v4_any {
+            return true;
+        }
+        let bits: u32 = u32::from(ip);
+        let bucket: usize = (bits >> 24) as usize;
+        let exact: &[u32] = &v4_exact[bucket];
+        if !exact.is_empty() && exact.binary_search(&bits).is_ok() {
+            return true;
+        }
+        for &(network, mask) in &v4_prefix[bucket] {
+            if (bits & mask) == network {
+                return true;
+            }
+        }
+        for &(network, mask) in v4_short {
+            if (bits & mask) == network {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Zero-allocation IPv6 lookup using `/8` radix indexing and binary search.
+    ///
+    /// # Arguments
+    ///
+    /// - `Ipv6Addr` - Candidate IPv6 address (must not be IPv4-mapped).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when matched.
+    #[inline]
+    pub fn contains_v6(&self, ip: Ipv6Addr) -> bool {
+        let Self {
+            v6_any,
+            v6_short,
+            v6_exact,
+            v6_prefix,
+            ..
+        } = self;
+        if *v6_any {
+            return true;
+        }
+        let bits: u128 = u128::from(ip);
+        let bucket: usize = (bits >> 120) as usize;
+        let exact: &[u128] = &v6_exact[bucket];
+        if !exact.is_empty() && exact.binary_search(&bits).is_ok() {
+            return true;
+        }
+        for &(network, mask) in &v6_prefix[bucket] {
+            if (bits & mask) == network {
+                return true;
+            }
+        }
+        for &(network, mask) in v6_short {
+            if (bits & mask) == network {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Default construction for [`IpFilterConfig`].
+impl Default for IpFilterConfig {
+    /// Constructs a permissive default [`IpFilterConfig`] with no trusted proxies and `403 Forbidden` rejection.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            allowlist: Vec::new(),
+            denylist: Vec::new(),
+            trusted_proxies: Vec::new(),
+            max_trusted_hops: DEFAULT_MAX_TRUSTED_HOPS,
+            trust_forwarded_header: true,
+            trust_x_real_ip: true,
+            exempt_paths: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            reject_status: HttpStatus::Forbidden,
+            reject_content_type: DEFAULT_REJECT_CONTENT_TYPE.to_owned(),
+            reject_body: DEFAULT_REJECT_BODY.to_vec(),
+        }
+    }
+}
+
+/// Fluent configuration builders for [`IpFilterConfig`].
+impl IpFilterConfig {
+    /// Parses and appends CIDR entries to the allowlist.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of CIDR or IP strings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpFilterError>` - Updated configuration or parse error.
+    pub fn with_allowlist<I, S>(mut self, cidrs: I) -> Result<Self, IpFilterError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for spec in cidrs {
+            let net: IpNet = IpNet::parse(spec.as_ref())?;
+            self.get_mut_allowlist().push(net);
+        }
+        Ok(self)
+    }
+
+    /// Parses and appends CIDR entries to the denylist.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of CIDR or IP strings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpFilterError>` - Updated configuration or parse error.
+    pub fn with_denylist<I, S>(mut self, cidrs: I) -> Result<Self, IpFilterError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for spec in cidrs {
+            let net: IpNet = IpNet::parse(spec.as_ref())?;
+            self.get_mut_denylist().push(net);
+        }
+        Ok(self)
+    }
+
+    /// Parses and appends trusted proxy CIDRs permitted to supply forwarding headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of CIDR or IP strings.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, IpFilterError>` - Updated configuration or parse error.
+    pub fn with_trusted_proxies<I, S>(mut self, cidrs: I) -> Result<Self, IpFilterError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for spec in cidrs {
+            let net: IpNet = IpNet::parse(spec.as_ref())?;
+            self.get_mut_trusted_proxies().push(net);
+        }
+        Ok(self)
+    }
+
+    /// Sets the maximum number of trusted proxy hops peeled right-to-left.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum hop count (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_trusted_hops(mut self, max_hops: usize) -> Self {
+        self.set_max_trusted_hops(max_hops.max(1));
+        self
+    }
+
+    /// Enables or disables RFC 7239 `Forwarded` header inspection.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether `Forwarded` is trusted behind trusted proxies.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_trust_forwarded_header(mut self, enabled: bool) -> Self {
+        self.set_trust_forwarded_header(enabled);
+        self
+    }
+
+    /// Enables or disables `X-Real-IP` fallback inspection.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether `X-Real-IP` is trusted behind trusted proxies.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_trust_x_real_ip(mut self, enabled: bool) -> Self {
+        self.set_trust_x_real_ip(enabled);
+        self
+    }
+
+    /// Sets exact request paths exempted from IP blocking.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of exact request paths (for example `"/healthz"`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_paths<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_paths(paths.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Sets path prefixes exempted from IP blocking on segment boundaries.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of path prefixes (for example `"/public"`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Customizes the HTTP status code, `Content-Type`, and body sent for rejected requests.
+    ///
+    /// # Arguments
+    ///
+    /// - `HttpStatus` - Rejection status code (for example `HttpStatus::Forbidden`).
+    /// - `C` - `Content-Type` header value.
+    /// - `B` - Rejection payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_reject_response<C, B>(
+        mut self,
+        status: HttpStatus,
+        content_type: C,
+        body: B,
+    ) -> Self
+    where
+        C: Into<String>,
+        B: Into<Vec<u8>>,
+    {
+        self.set_reject_status(status)
+            .set_reject_content_type(content_type.into())
+            .set_reject_body(body.into());
+        self
+    }
+}
+
+/// Inherent compilation, IP resolution, and filtering engine for [`CompiledIpFilter`].
+impl CompiledIpFilter {
+    /// Precompiles `config` into radix CIDR tables and a pre-serialized rejection wire buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpFilterConfig` - Source filter policy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled zero-allocation IP filter.
+    pub fn compile(config: IpFilterConfig) -> Self {
+        let allowlist: CidrTable = CidrTable::from_nets(config.get_allowlist());
+        let denylist: CidrTable = CidrTable::from_nets(config.get_denylist());
+        let trusted_proxies: CidrTable = CidrTable::from_nets(config.get_trusted_proxies());
+        let mut exempt_exact: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+        for path in config.get_exempt_paths() {
+            if !path.is_empty() {
+                exempt_exact.insert(path.clone());
+            }
+        }
+        let exempt_prefixes: Vec<String> = config
+            .get_exempt_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect();
+        let mut reject_resp: Response = Response::default();
+        reject_resp
+            .set_status_code(config.get_reject_status().code())
+            .set_header(CONTENT_TYPE, config.get_reject_content_type())
+            .set_body(config.get_reject_body().clone());
+        let prebuilt_reject_wire: ResponseData = reject_resp.build();
+        Self {
+            config,
+            allowlist,
+            denylist,
+            trusted_proxies,
+            exempt_exact,
+            exempt_prefixes,
+            prebuilt_reject_wire,
+        }
+    }
+
+    /// Returns the source [`IpFilterConfig`].
+    ///
+    /// # Returns
+    ///
+    /// - `&IpFilterConfig` - Source configuration.
+    pub fn get_config(&self) -> &IpFilterConfig {
+        let Self { config, .. } = self;
+        config
+    }
+
+    /// Returns the pre-serialized HTTP rejection response wire bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `&ResponseData` - Prebuilt wire response buffer.
+    #[inline]
+    pub fn get_prebuilt_reject_wire(&self) -> &ResponseData {
+        let Self {
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        prebuilt_reject_wire
+    }
+
+    /// Reports whether `path` is exempted from allowlist/denylist enforcement.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when exempt.
+    #[inline]
+    pub fn is_path_exempt(&self, path: &str) -> bool {
+        let Self {
+            exempt_exact,
+            exempt_prefixes,
+            ..
+        } = self;
+        if !exempt_exact.is_empty() && exempt_exact.contains(path) {
+            return true;
+        }
+        exempt_prefixes
+            .iter()
+            .any(|prefix: &String| path_matches_prefix(path, prefix))
+    }
+
+    /// Resolves the real client IP from `peer_ip` and trusted forwarding headers with zero heap allocations.
+    ///
+    /// Forwarding headers are strictly ignored unless `peer_ip` matches `trusted_proxies`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<IpAddr>` - Direct transport peer IP address.
+    /// - `&RequestHeaders` - Incoming request headers.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<ClientIp>` - Resolved client IP metadata.
+    #[inline]
+    pub fn resolve_client_ip(
+        &self,
+        peer_ip: Option<IpAddr>,
+        headers: &RequestHeaders,
+    ) -> Option<ClientIp> {
+        let Self {
+            config,
+            trusted_proxies,
+            ..
+        } = self;
+        let canonical_peer: IpAddr = canonicalize_ip(peer_ip?);
+        if trusted_proxies.is_empty() || !trusted_proxies.contains(canonical_peer) {
+            return Some(ClientIp {
+                ip: canonical_peer,
+                peer_ip: Some(canonical_peer),
+                via_proxy: false,
+            });
+        }
+        let max_hops: usize = config.get_max_trusted_hops();
+        if let Some(xff_vals) = find_header_values(headers, X_FORWARDED_FOR)
+            && let Some(resolved) = peel_xff_right_to_left(xff_vals, trusted_proxies, max_hops)
+        {
+            return Some(ClientIp {
+                ip: resolved,
+                peer_ip: Some(canonical_peer),
+                via_proxy: true,
+            });
+        }
+        if config.get_trust_forwarded_header()
+            && let Some(fwd_vals) = find_header_values(headers, FORWARDED)
+            && let Some(resolved) =
+                peel_forwarded_right_to_left(fwd_vals, trusted_proxies, max_hops)
+        {
+            return Some(ClientIp {
+                ip: resolved,
+                peer_ip: Some(canonical_peer),
+                via_proxy: true,
+            });
+        }
+        if config.get_trust_x_real_ip()
+            && let Some(real_vals) = find_header_values(headers, X_REAL_IP)
+            && let Some(raw_val) = real_vals.back()
+            && let Some(resolved) = parse_forwarded_ip_token(raw_val)
+        {
+            return Some(ClientIp {
+                ip: resolved,
+                peer_ip: Some(canonical_peer),
+                via_proxy: true,
+            });
+        }
+        Some(ClientIp {
+            ip: canonical_peer,
+            peer_ip: Some(canonical_peer),
+            via_proxy: false,
+        })
+    }
+
+    /// Evaluates whether `ip` is permitted by the compiled denylist and allowlist.
+    ///
+    /// Denylist rules always take precedence over allowlist rules.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Resolved client IP.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when permitted; `false` when rejected.
+    #[inline]
+    pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+        let Self {
+            allowlist,
+            denylist,
+            ..
+        } = self;
+        if denylist.contains(ip) {
+            return false;
+        }
+        if !allowlist.is_empty() && !allowlist.contains(ip) {
+            return false;
+        }
+        true
+    }
+
+    /// Resolves `ClientIp`, stores it in `ctx` under [`ATTR_CLIENT_IP`], and enforces allow/deny rules.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<IpAddr>` - Direct transport peer IP address.
+    /// - `&mut Context` - Incoming request and outgoing response context.
+    ///
+    /// # Returns
+    ///
+    /// - `IpFilterDecision` - Enforcement outcome and resolved client IP metadata.
+    pub fn evaluate(&self, peer_ip: Option<IpAddr>, ctx: &mut Context) -> IpFilterDecision {
+        let Self {
+            allowlist, config, ..
+        } = self;
+        let client_ip: Option<ClientIp> =
+            self.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
+        if let Some(resolved) = client_ip {
+            ctx.set_attribute(ATTR_CLIENT_IP, resolved);
+        }
+        if self.is_path_exempt(ctx.get_request().get_path()) {
+            return IpFilterDecision {
+                action: IpFilterAction::Exempt,
+                client_ip,
+            };
+        }
+        let allowed: bool = match client_ip {
+            Some(resolved) => self.is_ip_allowed(resolved.get_ip()),
+            None => allowlist.is_empty(),
+        };
+        if allowed {
+            return IpFilterDecision {
+                action: IpFilterAction::Allow,
+                client_ip,
+            };
+        }
+        ctx.get_mut_response()
+            .set_status_code(config.get_reject_status().code())
+            .set_header(CONTENT_TYPE, config.get_reject_content_type())
+            .set_body(config.get_reject_body().clone());
+        IpFilterDecision {
+            action: IpFilterAction::Deny,
+            client_ip,
+        }
+    }
+}
+
+/// Process-wide singleton management for [`IpFilterPlugin`].
+impl IpFilterPlugin {
+    /// Initializes the global [`IpFilterPlugin`] once with `config`.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpFilterConfig` - IP extraction and CIDR filtering configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the initialized global plugin.
+    pub fn init(config: IpFilterConfig) -> &'static Self {
+        IP_FILTER_PLUGIN.get_or_init(|| Self {
+            compiled: CompiledIpFilter::compile(config),
+        })
+    }
+
+    /// Returns the initialized global [`IpFilterPlugin`], if [`IpFilterPlugin::init`] was called.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline]
+    pub fn get() -> Option<&'static Self> {
+        IP_FILTER_PLUGIN.get()
+    }
+
+    /// Returns the compiled [`CompiledIpFilter`] engine.
+    ///
+    /// # Returns
+    ///
+    /// - `&CompiledIpFilter` - Compiled filter engine.
+    #[inline]
+    pub fn get_compiled(&self) -> &CompiledIpFilter {
+        let Self { compiled } = self;
+        compiled
+    }
+}
+
+/// Implements [`ServerHook`] for [`IpFilterHook`].
+impl ServerHook for IpFilterHook {
+    /// Constructs a per-request [`IpFilterHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Extracts client IP into `Context` and short-circuits disallowed peers with prebuilt wire bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` after sending prebuilt rejection bytes; `Status::Continue` otherwise.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = IpFilterPlugin::get() else {
+            return Status::Continue;
+        };
+        let compiled: &CompiledIpFilter = plugin.get_compiled();
+        let peer_ip: Option<IpAddr> = stream
+            .get_peer_addr()
+            .ok()
+            .map(|addr: SocketAddr| addr.ip());
+        let client_ip: Option<ClientIp> =
+            compiled.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
+        if let Some(resolved) = client_ip {
+            ctx.set_attribute(ATTR_CLIENT_IP, resolved);
+        }
+        if compiled.is_path_exempt(ctx.get_request().get_path()) {
+            return Status::Continue;
+        }
+        let allowed: bool = match client_ip {
+            Some(resolved) => compiled.is_ip_allowed(resolved.get_ip()),
+            None => compiled.allowlist.is_empty(),
+        };
+        if allowed {
+            return Status::Continue;
+        }
+        let _: Result<(), ResponseError> =
+            stream.try_send(compiled.get_prebuilt_reject_wire()).await;
+        Status::Reject
+    }
+}

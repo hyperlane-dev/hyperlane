@@ -63,7 +63,7 @@ impl fmt::Debug for ShardUdpSocket {
 
 /// Implements [`AsyncUdpSocket`] for [`ShardUdpSocket`].
 impl AsyncUdpSocket for ShardUdpSocket {
-    /// Delegates write-readiness polling directly to the real exclusive OS UDP socket.
+    /// Delegates outbound write readiness polling directly to the real OS UDP socket.
     ///
     /// # Arguments
     ///
@@ -86,12 +86,17 @@ impl AsyncUdpSocket for ShardUdpSocket {
     /// # Returns
     ///
     /// - `io::Result<()>` - The direct OS send result.
+    #[inline(always)]
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         let Self { real_socket, .. } = self;
         real_socket.try_send(transmit)
     }
 
     /// Drains CID-steered inbound datagrams from this shard's queue into Quinn's receive buffers.
+    ///
+    /// Copies payloads directly into Quinn's caller-supplied slices and recycles each buffer
+    /// into `state.pool` under a single lock acquisition, avoiding secondary mutexes and stack
+    /// staging arrays on every receive poll.
     ///
     /// # Arguments
     ///
@@ -108,62 +113,42 @@ impl AsyncUdpSocket for ShardUdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let Self { queue, recycle, .. } = self;
+        let Self { queue, .. } = self;
         let max_take: usize = bufs.len().min(meta.len()).min(BATCH_SIZE);
         if max_take == 0 {
             return Poll::Ready(Ok(0));
         }
-        let mut taken: [Option<ShardDatagram>; BATCH_SIZE] = [const { None }; BATCH_SIZE];
+        let Ok(mut state) = queue.lock() else {
+            return Poll::Ready(Err(io::Error::other("quic shard queue poisoned")));
+        };
         let mut delivered: usize = 0;
-        {
-            let Ok(mut state) = queue.lock() else {
-                return Poll::Ready(Err(io::Error::other("quic shard queue poisoned")));
+        while delivered < max_take {
+            let Some(mut datagram) = state.queue.pop_front() else {
+                break;
             };
-            if let Ok(mut recycled) = recycle.lock()
-                && !recycled.is_empty()
+            let copy_len: usize = datagram.data.len().min(bufs[delivered].len());
+            bufs[delivered][..copy_len].copy_from_slice(&datagram.data[..copy_len]);
+            let mut item_meta: RecvMeta = datagram.meta;
+            item_meta.len = copy_len;
+            item_meta.stride = copy_len;
+            meta[delivered] = item_meta;
+            if state.pool.len() < QUIC_SHARD_POOL_CAP
+                && datagram.data.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4
             {
-                let room: usize = QUIC_SHARD_POOL_CAP.saturating_sub(state.pool.len());
-                if room > 0 {
-                    let take: usize = room.min(recycled.len());
-                    state.pool.extend(recycled.drain(..take));
-                }
-                recycled.clear();
+                datagram.data.clear();
+                state.pool.push(datagram.data);
             }
-            while delivered < max_take {
-                let Some(datagram) = state.queue.pop_front() else {
-                    break;
-                };
-                taken[delivered] = Some(datagram);
-                delivered += 1;
-            }
-            if delivered == 0 {
-                if state.closed {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "quic shard dispatcher stopped",
-                    )));
-                }
-                state.waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
+            delivered += 1;
         }
-        let mut recycled_guard: Option<MutexGuard<'_, Vec<Vec<u8>>>> = recycle.lock().ok();
-        for idx in 0..delivered {
-            if let Some(mut datagram) = taken[idx].take() {
-                let copy_len: usize = datagram.data.len().min(bufs[idx].len());
-                bufs[idx][..copy_len].copy_from_slice(&datagram.data[..copy_len]);
-                let mut item_meta: RecvMeta = datagram.meta;
-                item_meta.len = copy_len;
-                item_meta.stride = copy_len;
-                meta[idx] = item_meta;
-                if let Some(recycled) = recycled_guard.as_mut()
-                    && recycled.len() < QUIC_SHARD_POOL_CAP
-                    && datagram.data.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4
-                {
-                    datagram.data.clear();
-                    recycled.push(datagram.data);
-                }
+        if delivered == 0 {
+            if state.closed {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "quic shard dispatcher stopped",
+                )));
             }
+            state.waker = Some(cx.waker().clone());
+            return Poll::Pending;
         }
         Poll::Ready(Ok(delivered))
     }

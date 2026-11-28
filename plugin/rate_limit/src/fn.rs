@@ -9,6 +9,7 @@ use super::*;
 /// # Returns
 ///
 /// - `usize` - Shard index in `0..RATE_LIMIT_SHARD_COUNT`.
+#[inline]
 pub(crate) fn rate_limit_shard_index(key: &str) -> usize {
     let mut hasher: XxHash3_64 = XxHash3_64::default();
     hasher.write(key.as_bytes());
@@ -24,11 +25,189 @@ pub(crate) fn rate_limit_shard_index(key: &str) -> usize {
 /// # Returns
 ///
 /// - `u64` - Ceiling whole seconds.
+#[inline]
 pub(crate) fn ceil_nanos_to_secs(nanos: u64) -> u64 {
     if nanos == 0 {
         return 0;
     }
     nanos.div_ceil(NANOS_PER_SEC)
+}
+
+/// Formats an unsigned 64-bit integer into `buf` without heap allocation.
+///
+/// # Arguments
+///
+/// - `u64` - Value to format in decimal.
+/// - `&mut [u8; U64_STACK_BUF_LEN]` - Stack byte buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed decimal string slice inside `buf`.
+#[inline]
+pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]) -> &str {
+    if value == 0 {
+        buf[U64_STACK_BUF_LEN - 1] = b'0';
+        return from_utf8(&buf[U64_STACK_BUF_LEN - 1..]).unwrap_or_default();
+    }
+    let mut pos: usize = U64_STACK_BUF_LEN;
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    from_utf8(&buf[pos..]).unwrap_or_default()
+}
+
+/// Borrows the last value of request header `name` case-insensitively without heap allocation.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Header name to inspect.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[inline]
+pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    let bytes: &[u8] = name.as_bytes();
+    if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+        return request
+            .get_headers()
+            .get(name)
+            .and_then(|values: &RequestHeadersValue| values.back())
+            .map(String::as_str);
+    }
+    if bytes.len() <= STACK_HEADER_NAME_LEN {
+        let mut stack_key: [u8; STACK_HEADER_NAME_LEN] = [0u8; STACK_HEADER_NAME_LEN];
+        for (dst, &src) in stack_key.iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = from_utf8(&stack_key[..bytes.len()]) {
+            return request
+                .get_headers()
+                .get(lower)
+                .and_then(|values: &RequestHeadersValue| values.back())
+                .map(String::as_str);
+        }
+    }
+    request
+        .get_headers()
+        .get(&name.to_ascii_lowercase())
+        .and_then(|values: &RequestHeadersValue| values.back())
+        .map(String::as_str)
+}
+
+/// Appends one decimal octet (`0..=255`) into `buf` at `pos` and returns the new offset.
+///
+/// # Arguments
+///
+/// - `u8` - Octet value.
+/// - `&mut [u8]` - Destination byte slice.
+/// - `usize` - Starting write offset.
+///
+/// # Returns
+///
+/// - `usize` - Updated write offset.
+#[inline]
+pub(crate) fn write_octet(octet: u8, buf: &mut [u8], mut pos: usize) -> usize {
+    if octet >= 100 {
+        buf[pos] = b'0' + (octet / 100);
+        buf[pos + 1] = b'0' + ((octet / 10) % 10);
+        buf[pos + 2] = b'0' + (octet % 10);
+        pos += 3;
+    } else if octet >= 10 {
+        buf[pos] = b'0' + (octet / 10);
+        buf[pos + 1] = b'0' + (octet % 10);
+        pos += 2;
+    } else {
+        buf[pos] = b'0' + octet;
+        pos += 1;
+    }
+    pos
+}
+
+/// Formats `ip` into `buf` without heap allocation.
+///
+/// # Arguments
+///
+/// - `IpAddr` - Peer IP address.
+/// - `&mut [u8; IP_STACK_BUF_LEN]` - Stack byte buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed formatted IP string slice inside `buf`.
+#[inline]
+pub(crate) fn format_ip_stack(ip: IpAddr, buf: &mut [u8; IP_STACK_BUF_LEN]) -> &str {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets: [u8; 4] = v4.octets();
+            let mut pos: usize = write_octet(octets[0], buf, 0);
+            buf[pos] = b'.';
+            pos = write_octet(octets[1], buf, pos + 1);
+            buf[pos] = b'.';
+            pos = write_octet(octets[2], buf, pos + 1);
+            buf[pos] = b'.';
+            pos = write_octet(octets[3], buf, pos + 1);
+            from_utf8(&buf[..pos]).unwrap_or(FALLBACK_CLIENT_KEY)
+        }
+        IpAddr::V6(v6) => {
+            let mut writer: StackFmtWriter<'_> = StackFmtWriter { buf, len: 0 };
+            let _: fmt::Result = write!(&mut writer, "{v6}");
+            let written: usize = writer.len;
+            from_utf8(&buf[..written]).unwrap_or(FALLBACK_CLIENT_KEY)
+        }
+    }
+}
+
+/// Resolves the client IP key directly as a borrowed slice without heap allocation.
+///
+/// # Arguments
+///
+/// - `&Stream` - Transport stream.
+/// - `&'a Context` - Request context.
+/// - `bool` - Whether forwarding headers (`X-Forwarded-For` / `X-Real-Ip`) are trusted.
+/// - `&'a mut [u8; IP_STACK_BUF_LEN]` - Stack scratch buffer used when formatting peer socket IPs.
+///
+/// # Returns
+///
+/// - `&'a str` - Borrowed client IP partition key.
+#[inline]
+pub(crate) fn resolve_client_ip_ref<'a>(
+    stream: &Stream,
+    ctx: &'a Context,
+    trust_proxy: bool,
+    buf: &'a mut [u8; IP_STACK_BUF_LEN],
+) -> &'a str {
+    if trust_proxy {
+        let request: &'a Request = ctx.get_request();
+        if let Some(xff) = request
+            .get_headers()
+            .get(X_FORWARDED_FOR)
+            .and_then(|values: &RequestHeadersValue| values.back())
+            && let Some(first) = xff.split(XFF_COMMA_DELIMITER).next()
+        {
+            let trimmed: &'a str = first.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        if let Some(real_ip) = request
+            .get_headers()
+            .get(X_REAL_IP)
+            .and_then(|values: &RequestHeadersValue| values.back())
+        {
+            let trimmed: &'a str = real_ip.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    if let Ok(addr) = stream.get_peer_addr() {
+        let peer: SocketAddr = addr;
+        return format_ip_stack(peer.ip(), buf);
+    }
+    FALLBACK_CLIENT_KEY
 }
 
 /// Extracts the first client IP token from `X-Forwarded-For`, `X-Real-Ip`, or peer socket address.
@@ -42,26 +221,8 @@ pub(crate) fn ceil_nanos_to_secs(nanos: u64) -> u64 {
 /// # Returns
 ///
 /// - `String` - Resolved client key.
+#[inline]
 pub(crate) fn resolve_client_ip(stream: &Stream, ctx: &Context, trust_proxy: bool) -> String {
-    if trust_proxy {
-        if let Some(xff) = ctx.get_request().try_get_header_back(X_FORWARDED_FOR)
-            && let Some(first) = xff.split(',').next()
-        {
-            let trimmed: &str = first.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-        if let Some(real_ip) = ctx.get_request().try_get_header_back(X_REAL_IP) {
-            let trimmed: &str = real_ip.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    stream
-        .get_peer_addr()
-        .ok()
-        .map(|addr: SocketAddr| addr.ip().to_string())
-        .unwrap_or_else(|| FALLBACK_CLIENT_KEY.to_owned())
+    let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
+    resolve_client_ip_ref(stream, ctx, trust_proxy, &mut ip_buf).to_owned()
 }

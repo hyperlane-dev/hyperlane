@@ -56,7 +56,7 @@ use std::{
     future::{self, Future},
     hash::Hash,
     io::{self, ErrorKind},
-    mem,
+    mem::{self, MaybeUninit},
     net::{IpAddr, SocketAddr},
     num::ParseIntError,
     pin::{Pin, pin},
@@ -64,7 +64,7 @@ use std::{
     result::Result,
     str::{FromStr, from_utf8, from_utf8_unchecked},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{self, AtomicBool, AtomicUsize},
     },
     task::{Context, Poll},

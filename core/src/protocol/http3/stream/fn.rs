@@ -66,6 +66,57 @@ fn is_reserved_h2_frame(id: u64) -> bool {
     low_reserved || high_reserved
 }
 
+/// Accepts and drives all peer unidirectional HTTP/3 streams with an isolated `FuturesUnordered` waker.
+///
+/// Running unidirectional stream acceptance inside a `FuturesUnordered` sub-task keeps
+/// control and QPACK streams completely off the bidirectional request hot path so incoming
+/// requests never lock Quinn's connection mutex to re-poll idle unidirectional streams.
+///
+/// # Arguments
+///
+/// - `&QuicConnection` - The active QUIC connection.
+/// - `&H3ControlState` - Atomic critical-stream tracking flags.
+async fn drive_h3_uni_streams(connection: &QuicConnection, control_state: &H3ControlState) {
+    let mut active: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut accept_uni: Pin<&mut Option<_>> = pin!(None);
+    poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
+        loop {
+            let mut progressed: bool = false;
+            while !active.is_empty() {
+                match active.poll_next_unpin(cx) {
+                    Poll::Ready(Some(())) => {
+                        progressed = true;
+                    }
+                    Poll::Ready(None) | Poll::Pending => break,
+                }
+            }
+            let mut accepted: usize = 0;
+            while accepted < 8 {
+                if accept_uni.is_none() {
+                    accept_uni.set(Some(connection.accept_uni()));
+                }
+                let Some(uni_fut) = accept_uni.as_mut().as_pin_mut() else {
+                    break;
+                };
+                match Future::poll(uni_fut, cx) {
+                    Poll::Ready(Ok(recv)) => {
+                        accept_uni.set(None);
+                        active.push(handle_h3_uni_stream(connection, recv, control_state));
+                        accepted += 1;
+                        progressed = true;
+                    }
+                    Poll::Ready(Err(_)) => return Poll::Ready(()),
+                    Poll::Pending => break,
+                }
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
+}
+
 /// Serves one QUIC connection speaking HTTP/3 until it closes.
 ///
 /// Opens the server unidirectional control stream with a pre-encoded empty
@@ -96,18 +147,18 @@ pub(crate) async fn serve_h3_connection(
     let control_state: H3ControlState = H3ControlState::default();
     let mut first_req: Pin<&mut Option<_>> = pin!(None);
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
-    let mut first_uni: Pin<&mut Option<_>> = pin!(None);
-    let mut extra_unis: Option<FuturesUnordered<_>> = None;
+    let mut uni_driver: FuturesUnordered<_> = FuturesUnordered::new();
+    uni_driver.push(drive_h3_uni_streams(&connection, &control_state));
     let mut accept_bi: Pin<&mut Option<_>> = pin!(None);
-    let mut accept_uni: Pin<&mut Option<_>> = pin!(None);
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
+        if let Poll::Ready(Some(())) = uni_driver.poll_next_unpin(cx) {
+            return Poll::Ready(());
+        }
         loop {
-            let mut progressed: bool = false;
             if let Some(fut) = first_req.as_mut().as_pin_mut()
                 && Future::poll(fut, cx).is_ready()
             {
                 first_req.set(None);
-                progressed = true;
             }
             let mut completed_reqs: usize = 0;
             if let Some(queue) = extra_reqs.as_mut() {
@@ -115,23 +166,6 @@ pub(crate) async fn serve_h3_connection(
                     match queue.poll_next_unpin(cx) {
                         Poll::Ready(Some(_)) => {
                             completed_reqs += 1;
-                            progressed = true;
-                        }
-                        Poll::Ready(None) | Poll::Pending => break,
-                    }
-                }
-            }
-            if let Some(fut) = first_uni.as_mut().as_pin_mut()
-                && Future::poll(fut, cx).is_ready()
-            {
-                first_uni.set(None);
-                progressed = true;
-            }
-            if let Some(queue) = extra_unis.as_mut() {
-                while !queue.is_empty() {
-                    match queue.poll_next_unpin(cx) {
-                        Poll::Ready(Some(())) => {
-                            progressed = true;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
                     }
@@ -177,51 +211,17 @@ pub(crate) async fn serve_h3_connection(
                             );
                         }
                         accepted_bi += 1;
-                        progressed = true;
                     }
                     Poll::Ready(Err(_)) => return Poll::Ready(()),
                     Poll::Pending => break,
                 }
-            }
-            let mut accepted_uni: usize = 0;
-            while accepted_uni < 8 {
-                if accept_uni.is_none() {
-                    accept_uni.set(Some(connection.accept_uni()));
-                }
-                let Some(uni_fut) = accept_uni.as_mut().as_pin_mut() else {
-                    break;
-                };
-                match Future::poll(uni_fut, cx) {
-                    Poll::Ready(Ok(recv)) => {
-                        accept_uni.set(None);
-                        if first_uni.is_none() {
-                            first_uni.set(Some(handle_h3_uni_stream(
-                                &connection,
-                                recv,
-                                &control_state,
-                            )));
-                            if let Some(fut) = first_uni.as_mut().as_pin_mut()
-                                && Future::poll(fut, cx).is_ready()
-                            {
-                                first_uni.set(None);
-                            }
-                        } else {
-                            extra_unis
-                                .get_or_insert_with(FuturesUnordered::new)
-                                .push(handle_h3_uni_stream(&connection, recv, &control_state));
-                        }
-                        accepted_uni += 1;
-                        progressed = true;
-                    }
-                    Poll::Ready(Err(_)) => return Poll::Ready(()),
-                    Poll::Pending => break,
-                }
-            }
-            if !progressed {
-                return Poll::Pending;
             }
             if accepted_bi == 64 || completed_reqs == 64 {
                 cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && first_req.is_some());
+            if !need_loop {
                 return Poll::Pending;
             }
         }
@@ -884,14 +884,13 @@ async fn read_h3_request_headers_fast(
     request: &mut Request,
     target: &mut String,
 ) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
-    let chunk_res: Result<Option<Chunk>, ReadError> =
-        recv.read_chunk(H3_READ_CHUNK_SIZE, true).await;
-    let first_chunk: Chunk = match chunk_res {
-        Ok(Some(chunk)) if !chunk.bytes.is_empty() => chunk,
+    let mut chunks: [Bytes; 2] = [Bytes::new(), Bytes::new()];
+    let count: usize = match recv.read_chunks(&mut chunks).await {
+        Ok(Some(count)) if count > 0 && !chunks[0].is_empty() => count,
         Ok(Some(_)) | Ok(None) => return Ok(None),
         Err(error) => return Err(RequestError::Request(error.to_string())),
     };
-    let bytes: &[u8] = &first_chunk.bytes;
+    let bytes: &[u8] = &chunks[0];
     if let Some((frame_type, type_len)) = decode_varint(bytes)
         && frame_type == H3_FRAME_HEADERS
         && let Some((payload_len_u64, len_bytes)) = decode_varint(&bytes[type_len..])
@@ -908,9 +907,14 @@ async fn read_h3_request_headers_fast(
         {
             let meta: H3DecodedRequestMeta =
                 decode_qpack_request(&bytes[header_start..frame_end], config, request, target)?;
-            if frame_end < bytes.len() {
+            if frame_end < bytes.len() || (count > 1 && !chunks[1].is_empty()) {
                 let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-                buf.extend_from_slice(&bytes[frame_end..]);
+                if frame_end < bytes.len() {
+                    buf.extend_from_slice(&bytes[frame_end..]);
+                }
+                if count > 1 && !chunks[1].is_empty() {
+                    buf.extend_from_slice(&chunks[1]);
+                }
                 *read_pos = 0;
             }
             return Ok(Some(meta));
@@ -918,6 +922,9 @@ async fn read_h3_request_headers_fast(
     }
     let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
     buf.extend_from_slice(bytes);
+    if count > 1 && !chunks[1].is_empty() {
+        buf.extend_from_slice(&chunks[1]);
+    }
     *read_pos = 0;
     read_h3_request_headers(connection, recv, buf, read_pos, config, request, target).await
 }

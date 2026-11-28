@@ -19,7 +19,7 @@ use super::*;
 ///   compressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
 ///   is returned.
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
-    let initial_capacity: usize = data.len().min(buffer_size);
+    let initial_capacity: usize = data.len().saturating_add(16).min(buffer_size.max(16));
     let mut encoder: DeflateEncoder<Vec<u8>> =
         DeflateEncoder::new(Vec::with_capacity(initial_capacity), Compression::default());
     if encoder.write_all(data).is_err() {
@@ -42,7 +42,11 @@ pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let decoder: DeflateDecoder<&[u8]> = DeflateDecoder::new(data);
     let mut limited: io::Take<DeflateDecoder<&[u8]>> =
         decoder.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
-    let initial_capacity: usize = data.len().min(buffer_size);
+    let initial_capacity: usize = data
+        .len()
+        .saturating_mul(2)
+        .min(buffer_size)
+        .min(MAX_DECOMPRESSED_BYTES);
     let mut decompressed_data: Vec<u8> = Vec::with_capacity(initial_capacity);
     match limited.read_to_end(&mut decompressed_data) {
         Ok(_) if decompressed_data.len() <= MAX_DECOMPRESSED_BYTES => Cow::Owned(decompressed_data),

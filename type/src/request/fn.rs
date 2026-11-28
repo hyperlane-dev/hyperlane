@@ -192,6 +192,101 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
     true
 }
 
+/// Finds the first index of `needle` inside `bytes` using 8-byte SWAR word scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The byte slice to search.
+/// - `u8` - The target byte value.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[inline(always)]
+pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    let repeat: u64 = u64::from_ne_bytes([needle; 8]);
+    while idx + 8 <= len {
+        let chunk: [u8; 8] = [
+            bytes[idx],
+            bytes[idx + 1],
+            bytes[idx + 2],
+            bytes[idx + 3],
+            bytes[idx + 4],
+            bytes[idx + 5],
+            bytes[idx + 6],
+            bytes[idx + 7],
+        ];
+        let word: u64 = u64::from_le_bytes(chunk) ^ repeat;
+        let mask: u64 = word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS;
+        if mask != 0 {
+            return Some(idx + ((mask.trailing_zeros() as usize) >> 3));
+        }
+        idx += 8;
+    }
+    while idx < len {
+        if bytes[idx] == needle {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Validates an HTTP header field value slice and reports whether it is pure ASCII.
+///
+/// Uses an 8-byte SWAR printable-ASCII fast path (`0x20..=0x7E`) and falls back to
+/// `HTTP_HEADER_VALUE_VALID_TABLE` for tabs or obs-text (`>= 0x80`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - The raw field value bytes after the colon.
+///
+/// # Returns
+///
+/// - `Option<bool>` - `Some(true)` if valid pure ASCII, `Some(false)` if valid with non-ASCII bytes, or `None` if forbidden control bytes exist.
+#[inline(always)]
+pub(crate) fn validate_header_value_swar(bytes: &[u8]) -> Option<bool> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    let mut non_ascii: u8 = 0;
+    while idx + 8 <= len {
+        let chunk: [u8; 8] = [
+            bytes[idx],
+            bytes[idx + 1],
+            bytes[idx + 2],
+            bytes[idx + 3],
+            bytes[idx + 4],
+            bytes[idx + 5],
+            bytes[idx + 6],
+            bytes[idx + 7],
+        ];
+        let word: u64 = u64::from_le_bytes(chunk);
+        let invalid_or_non_printable: u64 =
+            (word | word.wrapping_sub(SWAR_SPACES) | word.wrapping_add(SWAR_LO_ONES))
+                & SWAR_HI_BITS;
+        if invalid_or_non_printable != 0 {
+            for &byte in &chunk {
+                if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+                    return None;
+                }
+                non_ascii |= byte & 0x80;
+            }
+        }
+        idx += 8;
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
+            return None;
+        }
+        non_ascii |= byte & 0x80;
+        idx += 1;
+    }
+    Some(non_ascii == 0)
+}
+
 /// Parses one entity-tag prefix without allocating or interpreting escapes.
 ///
 /// # Arguments

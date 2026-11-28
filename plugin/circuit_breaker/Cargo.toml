@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-circuit-breaker"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """A lock-free atomic sliding-window HTTP circuit breaker plugin for the Hyperlane framework with route-prefix scoping, configurable failure-status predicates, Closed/Open/HalfOpen atomic probe gating, RAII probe guards, and prebuilt 503 Retry-After wire responses."""
+keywords = ["http", "circuit-breaker", "resilience", "middleware", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

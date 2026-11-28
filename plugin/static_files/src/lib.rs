@@ -22,14 +22,15 @@ pub(crate) use {r#static::*, r#type::*};
 
 use std::{
     array::from_fn,
-    ffi::OsString,
+    borrow::Cow,
+    ffi::{OsStr, OsString},
     fs::{Metadata, canonicalize},
     hash::Hasher,
     io,
     path::{Component, Path, PathBuf},
-    str::Split,
+    str::{Split, from_utf8},
     sync::{
-        Arc, OnceLock, RwLock,
+        Arc, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -38,9 +39,10 @@ use std::{
 use {
     hyperlane::{
         ACCEPT_ENCODING, ACCEPT_RANGES, APPLICATION_OCTET_STREAM, CACHE_CONTROL, CONTENT_ENCODING,
-        CONTENT_RANGE, CONTENT_TYPE, Context, ETAG, FileExtension, HashMapXxHash3_64, HttpStatus,
-        IF_NONE_MATCH, RANGE, Response, ResponseData, ResponseError, ServerHook, Status, Stream,
-        VARY, XxHash3_64, hash_map_xx_hash3_64, tokio::fs,
+        CONTENT_RANGE, CONTENT_TYPE, Context, EMPTY_STR, ETAG, FileExtension, HashMapXxHash3_64,
+        HttpStatus, IF_NONE_MATCH, RANGE, Request, RequestHeadersValue, Response, ResponseData,
+        ResponseError, ServerHook, Status, Stream, VARY, XxHash3_64, hash_map_xx_hash3_64,
+        tokio::fs,
     },
     lombok_macros::*,
 };

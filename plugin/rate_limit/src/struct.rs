@@ -106,6 +106,14 @@ pub struct PathAndIpKeyExtractor {
     pub(crate) trust_proxy_headers: bool,
 }
 
+/// Stack-backed `fmt::Write` cursor for zero-allocation IPv6 formatting.
+pub(crate) struct StackFmtWriter<'a> {
+    /// Destination byte buffer.
+    pub(crate) buf: &'a mut [u8],
+    /// Current number of written UTF-8 bytes.
+    pub(crate) len: usize,
+}
+
 /// Process-wide [`RateLimitPlugin`] registry storing policy, [`RateLimitStore`], and [`KeyExtractor`].
 #[derive(Clone)]
 pub struct RateLimitPlugin {
@@ -115,6 +123,8 @@ pub struct RateLimitPlugin {
     pub(crate) store: SharedRateLimitStore,
     /// Partition key extractor.
     pub(crate) key_extractor: SharedKeyExtractor,
+    /// When `true`, uses the zero-allocation stack IP extraction fast path directly.
+    pub(crate) use_default_ip_fast_path: bool,
 }
 
 /// Opt-in [`ServerHook`] enforcing configured rate limits and attaching RFC `RateLimit-*` headers.

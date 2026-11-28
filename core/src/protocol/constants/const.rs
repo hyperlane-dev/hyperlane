@@ -1,5 +1,19 @@
+/// Forbidden printable ASCII bytes disallowed inside an RFC 9110 authority or host value.
+pub(crate) const FORBIDDEN_AUTHORITY_BYTES: [u8; 15] = [
+    b'@', b'/', b'\\', b'?', b'#', b',', b';', b'"', b'<', b'>', b'{', b'}', 0x7c, b'^', b'`',
+];
+
 /// Byte delimiting a quoted HTTP field member.
 pub(crate) const HTTP_QUOTED_FIELD_QUOTE: u8 = b'"';
+
+/// SWAR constant with the lowest bit set in every byte lane of a `u64`.
+pub(crate) const PROTOCOL_SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR constant with the highest bit set in every byte lane of a `u64`.
+pub(crate) const PROTOCOL_SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR constant repeating the `\n` byte across all 8 lanes of a `u64`.
+pub(crate) const PROTOCOL_SWAR_LF_MASK: u64 = PROTOCOL_SWAR_LO_ONES * (b'\n' as u64);
 
 /// Byte escaping the next character inside a quoted HTTP field member.
 pub(crate) const HTTP_QUOTED_FIELD_ESCAPE: u8 = b'\\';

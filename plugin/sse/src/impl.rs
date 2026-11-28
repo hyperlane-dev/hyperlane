@@ -243,23 +243,30 @@ impl SseEvent {
         let has_data: bool = !data.is_empty() || comment.is_none();
         if has_data {
             let bytes: &[u8] = data.as_bytes();
-            let mut start: usize = 0;
-            let mut idx: usize = 0;
-            while idx < bytes.len() {
-                if bytes[idx] == b'\r' || bytes[idx] == b'\n' {
-                    out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
-                    out.extend_from_slice(&bytes[start..idx]);
-                    out.push(b'\n');
-                    if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
-                        idx += 1;
+            let has_line_break: bool = bytes.iter().any(|b: &u8| *b == b'\r' || *b == b'\n');
+            if !has_line_break {
+                out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
+                out.extend_from_slice(bytes);
+                out.push(b'\n');
+            } else {
+                let mut start: usize = 0;
+                let mut idx: usize = 0;
+                while idx < bytes.len() {
+                    if bytes[idx] == b'\r' || bytes[idx] == b'\n' {
+                        out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
+                        out.extend_from_slice(&bytes[start..idx]);
+                        out.push(b'\n');
+                        if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+                            idx += 1;
+                        }
+                        start = idx + 1;
                     }
-                    start = idx + 1;
+                    idx += 1;
                 }
-                idx += 1;
+                out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
+                out.extend_from_slice(&bytes[start..]);
+                out.push(b'\n');
             }
-            out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
-            out.extend_from_slice(&bytes[start..]);
-            out.push(b'\n');
         }
         out.push(b'\n');
     }
@@ -273,6 +280,39 @@ impl SseEvent {
         let mut out: Vec<u8> = Vec::with_capacity(self.get_data().len() + 64);
         self.encode_into(&mut out);
         out
+    }
+}
+
+/// Inherent implementation of [`SharedSseEvent`].
+impl SharedSseEvent {
+    /// Wraps `event` for zero-copy fan-out across replay rings and broadcast subscribers.
+    ///
+    /// # Arguments
+    ///
+    /// - `SseEvent` - Owned event payload.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Shared event wrapper.
+    #[inline]
+    pub(crate) fn new(event: SseEvent) -> Self {
+        Self {
+            event,
+            encoded: OnceLock::new(),
+        }
+    }
+
+    /// Returns lazily cached WHATWG wire bytes shared across all subscribers of this event.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Pre-encoded wire bytes.
+    #[inline]
+    pub(crate) fn encoded_bytes(&self) -> &[u8] {
+        let Self { event, encoded } = self;
+        encoded
+            .get_or_init(|| event.encode().into_boxed_slice())
+            .as_ref()
     }
 }
 
@@ -351,8 +391,10 @@ impl SseHub {
         }
         let chan_cap: usize = inner.config.get_channel_capacity().max(1);
         let replay_cap: usize = inner.config.get_replay_capacity();
-        let (tx, _): (Sender<SseEvent>, Receiver<SseEvent>) = broadcast::channel(chan_cap);
+        let (tx, _): (Sender<Arc<SharedSseEvent>>, Receiver<Arc<SharedSseEvent>>) =
+            broadcast::channel(chan_cap);
         let state: Arc<TopicState> = Arc::new(TopicState {
+            subscribers: AtomicUsize::new(0),
             sender: tx,
             replay: Mutex::new(VecDeque::with_capacity(replay_cap)),
         });
@@ -378,19 +420,28 @@ impl SseHub {
         let topic_name: String = topic.into();
         let state: Arc<TopicState> = self.get_or_create_topic(&topic_name)?;
         let seq: u64 = inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        if event.get_id().is_none() {
-            event.set_id(Some(seq.to_string()));
-        }
         let replay_cap: usize = inner.config.get_replay_capacity();
+        let has_subs: bool = state.subscribers.load(Ordering::Relaxed) > 0;
+        if replay_cap == 0 && !has_subs {
+            return Ok(seq);
+        }
+        let SseEvent { id, .. } = &mut event;
+        if id.is_none() {
+            *id = Some(format_u64_string(seq));
+        }
+        let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
         if replay_cap > 0
             && let Ok(mut replay) = state.replay.lock()
         {
             if replay.len() >= replay_cap {
-                let _: Option<(u64, SseEvent)> = replay.pop_front();
+                let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
             }
-            replay.push_back((seq, event.clone()));
+            replay.push_back((seq, Arc::clone(&shared)));
         }
-        let _: Result<usize, broadcast::error::SendError<SseEvent>> = state.sender.send(event);
+        if has_subs {
+            let _: Result<usize, broadcast::error::SendError<Arc<SharedSseEvent>>> =
+                state.sender.send(shared);
+        }
         Ok(seq)
     }
 
@@ -409,12 +460,56 @@ impl SseHub {
         T: Into<String>,
         I: IntoIterator<Item = SseEvent>,
     {
+        let Self { inner } = self;
+        let mut iter: I::IntoIter = events.into_iter();
+        let (lower, upper): (usize, Option<usize>) = iter.size_hint();
+        let Some(first_event) = iter.next() else {
+            return Ok(None);
+        };
         let topic_name: String = topic.into();
-        let mut last_seq: Option<u64> = None;
-        for event in events {
-            last_seq = Some(self.publish(topic_name.as_str(), event)?);
+        let state: Arc<TopicState> = self.get_or_create_topic(&topic_name)?;
+        let replay_cap: usize = inner.config.get_replay_capacity();
+        let has_subs: bool = state.subscribers.load(Ordering::Relaxed) > 0;
+        let exact_batch_base: Option<u64> = if upper == Some(lower) && lower > 0 {
+            Some(inner.next_seq.fetch_add(lower as u64, Ordering::Relaxed))
+        } else {
+            None
+        };
+        let mut replay_guard: Option<MutexGuard<'_, SseReplayQueue>> = if replay_cap > 0 {
+            state.replay.lock().ok()
+        } else {
+            None
+        };
+        let mut idx: u64 = 0;
+        let mut last_seq: u64 = 0;
+        let mut current: Option<SseEvent> = Some(first_event);
+        while let Some(mut event) = current {
+            let seq: u64 = match exact_batch_base {
+                Some(base) => base + idx,
+                None => inner.next_seq.fetch_add(1, Ordering::Relaxed),
+            };
+            idx += 1;
+            last_seq = seq;
+            if replay_cap > 0 || has_subs {
+                let SseEvent { id, .. } = &mut event;
+                if id.is_none() {
+                    *id = Some(format_u64_string(seq));
+                }
+                let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
+                if let Some(replay) = replay_guard.as_mut() {
+                    if replay.len() >= replay_cap {
+                        let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
+                    }
+                    replay.push_back((seq, Arc::clone(&shared)));
+                }
+                if has_subs {
+                    let _: Result<usize, broadcast::error::SendError<Arc<SharedSseEvent>>> =
+                        state.sender.send(shared);
+                }
+            }
+            current = iter.next();
         }
-        Ok(last_seq)
+        Ok(Some(last_seq))
     }
 
     /// Subscribes to `topic`, replaying retained events newer than `last_event_id` when supplied.
@@ -439,19 +534,21 @@ impl SseHub {
         let topic_name: String = topic.into();
         let after_seq: Option<u64> = parse_last_event_id(last_event_id);
         let state: Arc<TopicState> = self.get_or_create_topic(&topic_name)?;
-        let receiver: Receiver<SseEvent> = state.sender.subscribe();
-        let mut replayed: VecDeque<SseEvent> = VecDeque::new();
+        let receiver: Receiver<Arc<SharedSseEvent>> = state.sender.subscribe();
+        state.subscribers.fetch_add(1, Ordering::Relaxed);
+        let mut replayed: VecDeque<Arc<SharedSseEvent>> = VecDeque::new();
         if let Some(cursor) = after_seq
             && let Ok(replay) = state.replay.lock()
         {
             for (seq, ev) in replay.iter() {
                 if *seq > cursor {
-                    replayed.push_back(ev.clone());
+                    replayed.push_back(Arc::clone(ev));
                 }
             }
         }
         Ok(SseSubscription {
             topic: topic_name,
+            state,
             hub: Arc::clone(inner),
             replayed,
             receiver,
@@ -523,7 +620,7 @@ impl SseHub {
             .and_then(
                 |map: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<TopicState>>>| {
                     map.get(topic)
-                        .map(|state: &Arc<TopicState>| state.sender.receiver_count())
+                        .map(|state: &Arc<TopicState>| state.subscribers.load(Ordering::Acquire))
                 },
             )
             .unwrap_or(0)
@@ -550,23 +647,33 @@ impl SseSubscription {
         topic
     }
 
+    /// Receives the next shared event handle without cloning the underlying `SseEvent`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Arc<SharedSseEvent>, SseError>` - Next shared SSE event or channel error.
+    pub(crate) async fn recv_shared(&mut self) -> Result<Arc<SharedSseEvent>, SseError> {
+        let Self {
+            replayed, receiver, ..
+        } = self;
+        if let Some(shared) = replayed.pop_front() {
+            return Ok(shared);
+        }
+        match receiver.recv().await {
+            Ok(shared) => Ok(shared),
+            Err(RecvError::Lagged(skipped)) => Err(SseError::Lagged(skipped)),
+            Err(RecvError::Closed) => Err(SseError::ChannelClosed),
+        }
+    }
+
     /// Receives the next event (draining `Last-Event-ID` replay entries before live broadcasts).
     ///
     /// # Returns
     ///
     /// - `Result<SseEvent, SseError>` - Next SSE event or channel error.
     pub async fn recv(&mut self) -> Result<SseEvent, SseError> {
-        let Self {
-            replayed, receiver, ..
-        } = self;
-        if let Some(event) = replayed.pop_front() {
-            return Ok(event);
-        }
-        match receiver.recv().await {
-            Ok(event) => Ok(event),
-            Err(RecvError::Lagged(skipped)) => Err(SseError::Lagged(skipped)),
-            Err(RecvError::Closed) => Err(SseError::ChannelClosed),
-        }
+        let shared: Arc<SharedSseEvent> = self.recv_shared().await?;
+        Ok(shared.event.clone())
     }
 }
 
@@ -574,15 +681,24 @@ impl SseSubscription {
 impl Drop for SseSubscription {
     /// Evicts empty ephemeral topics when the last subscriber disconnects.
     fn drop(&mut self) {
-        let Self { hub, topic, .. } = self;
+        let Self {
+            hub, topic, state, ..
+        } = self;
+        if state.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        if state.replay.lock().is_ok_and(
+            |replay: MutexGuard<'_, VecDeque<(u64, Arc<SharedSseEvent>)>>| !replay.is_empty(),
+        ) {
+            return;
+        }
         let shard_idx: usize = sse_shard_index(topic);
         if let Ok(mut write_map) = hub.shards[shard_idx].write()
-            && let Some(state) = write_map.get(topic)
-            && state.sender.receiver_count() <= 1
-            && state
-                .replay
-                .lock()
-                .is_ok_and(|replay: MutexGuard<'_, VecDeque<(u64, SseEvent)>>| replay.is_empty())
+            && let Some(current) = write_map.get(topic)
+            && current.subscribers.load(Ordering::Acquire) == 0
+            && current.replay.lock().is_ok_and(
+                |replay: MutexGuard<'_, VecDeque<(u64, Arc<SharedSseEvent>)>>| replay.is_empty(),
+            )
         {
             write_map.remove(topic);
             hub.active_topics.fetch_sub(1, Ordering::AcqRel);
@@ -656,8 +772,15 @@ impl SseStream {
     ///
     /// - `Result<(), SseError>` - `Ok(())` on successful write, or [`SseError::Transport`].
     pub async fn send_comment(stream: &mut Stream, comment: &str) -> Result<(), SseError> {
-        let frame: SseEvent = SseEvent::comment_only(comment);
-        Self::send_event(stream, &frame).await
+        let mut buf: Vec<u8> = Vec::with_capacity(comment.len() + 4);
+        buf.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
+        write_sanitized_sse_bytes(comment, &mut buf);
+        buf.push(b'\n');
+        buf.push(b'\n');
+        stream
+            .try_send(&buf)
+            .await
+            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))
     }
 
     /// Prepares headers, sends the HTTP head, and pumps `subscription` with heartbeats until disconnect.
@@ -684,8 +807,8 @@ impl SseStream {
             .try_send(&head)
             .await
             .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
-        let mut scratch: Vec<u8> = Vec::with_capacity(256);
         if config.get_retry_ms() > 0 {
+            let mut scratch: Vec<u8> = Vec::with_capacity(64);
             let hint: SseEvent =
                 SseEvent::comment_only(SSE_HEARTBEAT_COMMENT).with_retry(config.get_retry_ms());
             Self::send_event_buffered(stream, &hint, &mut scratch).await?;
@@ -693,8 +816,13 @@ impl SseStream {
         let heartbeat_ms: u64 = config.get_heartbeat_ms();
         if heartbeat_ms == 0 {
             loop {
-                match subscription.recv().await {
-                    Ok(event) => Self::send_event_buffered(stream, &event, &mut scratch).await?,
+                match subscription.recv_shared().await {
+                    Ok(shared) => {
+                        stream
+                            .try_send(shared.encoded_bytes())
+                            .await
+                            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+                    }
                     Err(SseError::Lagged(_)) => continue,
                     Err(SseError::ChannelClosed) => {
                         stream.set_closed(true);
@@ -704,7 +832,6 @@ impl SseStream {
                 }
             }
         }
-        let heartbeat_frame: Vec<u8> = SseEvent::comment_only(SSE_HEARTBEAT_COMMENT).encode();
         let mut ticker: Interval = interval(Duration::from_millis(heartbeat_ms));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let _: Instant = ticker.tick().await;
@@ -712,13 +839,18 @@ impl SseStream {
             select! {
                 _ = ticker.tick() => {
                     stream
-                        .try_send(&heartbeat_frame)
+                        .try_send(SSE_HEARTBEAT_FRAME)
                         .await
                         .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
                 }
-                next = subscription.recv() => {
+                next = subscription.recv_shared() => {
                     match next {
-                        Ok(event) => Self::send_event_buffered(stream, &event, &mut scratch).await?,
+                        Ok(shared) => {
+                            stream
+                                .try_send(shared.encoded_bytes())
+                                .await
+                                .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+                        }
                         Err(SseError::Lagged(_)) => continue,
                         Err(SseError::ChannelClosed) => {
                             stream.set_closed(true);

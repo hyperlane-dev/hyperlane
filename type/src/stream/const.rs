@@ -23,3 +23,6 @@ pub(crate) const MAX_POOLED_HEADER_STRING_CAPACITY: usize = 4 * 1024;
 
 /// The maximum retained capacity of a reusable repeated-value list.
 pub(crate) const MAX_POOLED_HEADER_VALUE_CAPACITY: usize = B_4;
+
+/// Size of the stack-allocated read buffer used by the zero-pool HTTP/1.1 fast path.
+pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE;

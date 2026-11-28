@@ -109,71 +109,17 @@ pub(crate) const MSG_MCP_UNKNOWN_RESOURCE: &str = "Unknown MCP resource";
 /// Error text when an unknown prompt name is requested.
 pub(crate) const MSG_MCP_UNKNOWN_PROMPT: &str = "Unknown MCP prompt";
 
-/// JSON field key for JSON-RPC version.
-pub(crate) const KEY_JSONRPC: &str = "jsonrpc";
-
-/// JSON field key for JSON-RPC identifier.
-pub(crate) const KEY_ID: &str = "id";
-
-/// JSON field key for JSON-RPC method name.
-pub(crate) const KEY_METHOD: &str = "method";
-
-/// JSON field key for JSON-RPC params.
-pub(crate) const KEY_PARAMS: &str = "params";
-
-/// JSON field key for JSON-RPC result.
-pub(crate) const KEY_RESULT: &str = "result";
-
-/// JSON field key for JSON-RPC error object.
-pub(crate) const KEY_ERROR: &str = "error";
-
-/// JSON field key for JSON-RPC error code.
-pub(crate) const KEY_CODE: &str = "code";
-
-/// JSON field key for JSON-RPC error message.
-pub(crate) const KEY_MESSAGE: &str = "message";
-
 /// JSON field key for MCP content block type.
 pub(crate) const KEY_TYPE: &str = "type";
 
 /// JSON field key and value for MCP text content.
 pub(crate) const KEY_TEXT: &str = "text";
 
-/// JSON field key for MCP protocol version.
-pub(crate) const KEY_PROTOCOL_VERSION: &str = "protocolVersion";
-
-/// JSON field key for MCP server capabilities.
-pub(crate) const KEY_CAPABILITIES: &str = "capabilities";
-
-/// JSON field key for MCP tools capability and list field.
-pub(crate) const KEY_TOOLS: &str = "tools";
-
-/// JSON field key for MCP resources capability and list field.
-pub(crate) const KEY_RESOURCES: &str = "resources";
-
-/// JSON field key for MCP prompts capability and list field.
-pub(crate) const KEY_PROMPTS: &str = "prompts";
-
-/// JSON field key for MCP listChanged capability flag.
-pub(crate) const KEY_LIST_CHANGED: &str = "listChanged";
-
-/// JSON field key for MCP subscribe capability flag.
-pub(crate) const KEY_SUBSCRIBE: &str = "subscribe";
-
-/// JSON field key for MCP serverInfo object.
-pub(crate) const KEY_SERVER_INFO: &str = "serverInfo";
-
 /// JSON field key for entity name.
 pub(crate) const KEY_NAME: &str = "name";
-
-/// JSON field key for server version.
-pub(crate) const KEY_VERSION: &str = "version";
 
 /// JSON field key for tool or prompt arguments.
 pub(crate) const KEY_ARGUMENTS: &str = "arguments";
 
 /// JSON field key for resource URI.
 pub(crate) const KEY_URI: &str = "uri";
-
-/// JSON field key for resource read contents list.
-pub(crate) const KEY_CONTENTS: &str = "contents";

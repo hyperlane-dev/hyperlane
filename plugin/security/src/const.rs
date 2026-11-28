@@ -41,14 +41,17 @@ pub const DEFAULT_SECURITY_MAX_BODY_BYTES: usize = 0;
 /// Lowercase hexadecimal digits used for HMAC signature encoding.
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-/// Encoded dot traversal sequence (lowercase).
-pub(crate) const ENCODED_DOT_LOWER: &str = "%2e";
+/// Allowed RFC 2616 / RFC 6265 punctuation bytes inside a valid cookie name token.
+pub(crate) const COOKIE_TOKEN_PUNCTUATION: &[u8] = b"!#$%&'*+-.^_`|~";
 
-/// Encoded NUL byte sequence.
-pub(crate) const ENCODED_NUL: &str = "%00";
+/// Stack buffer length for lowercasing custom header names without heap allocation.
+pub(crate) const STACK_HEADER_NAME_LEN: usize = 64;
 
-/// Encoded backslash sequence (lowercase).
-pub(crate) const ENCODED_BACKSLASH_LOWER: &str = "%5c";
+/// Semicolon delimiter separating cookie pairs in a `Cookie` header.
+pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
+
+/// Equals delimiter separating cookie name and value.
+pub(crate) const COOKIE_KV_DELIMITER: char = '=';
 
 /// Violation message when request body exceeds configured limit.
 pub(crate) const MSG_BODY_TOO_LARGE: &str = "request body exceeds security limit";

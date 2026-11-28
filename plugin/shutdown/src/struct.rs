@@ -37,12 +37,10 @@ pub struct ShutdownReport {
 
 /// Shared lock-free interior state of [`ShutdownCoordinator`].
 pub(crate) struct ShutdownCoordinatorInner {
+    /// Packed atomic state: high bit = `SHUTDOWN_BIT`, low bits = active in-flight guard count.
+    pub(crate) state: AtomicUsize,
     /// Active timeout and signal configuration.
     pub(crate) config: ShutdownConfig,
-    /// Lock-free shutdown flag (`false` = running, `true` = draining/stopped).
-    pub(crate) shutting_down: AtomicBool,
-    /// Lock-free count of currently held [`ShutdownGuard`] handles.
-    pub(crate) in_flight: AtomicUsize,
     /// Notifier woken whenever shutdown is triggered.
     pub(crate) shutdown_notify: Notify,
     /// Notifier woken when `in_flight` transitions down to `0` during shutdown.

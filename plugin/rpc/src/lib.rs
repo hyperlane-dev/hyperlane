@@ -19,23 +19,24 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 
-pub(crate) use {r#fn::*, r#static::*, r#type::PreparedRpcCall};
+pub(crate) use {r#fn::*, r#static::*, r#type::PreparedBorrowedCall, r#type::PreparedRpcCall};
 
 use std::{
+    borrow::Cow,
     error::Error,
     fmt::{self, Display, Formatter},
-    future::Future,
+    future::{Future, poll_fn},
     pin::Pin,
     sync::{Arc, OnceLock},
+    task::{self, Poll},
 };
 
 use {
     hyperlane::{
         APPLICATION_JSON, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, ResponseData,
         ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
-        tokio::{spawn, task::JoinHandle},
     },
     lombok_macros::*,
-    serde::{Deserialize, Serialize},
-    serde_json::{Value, from_slice, from_value, to_vec},
+    serde::{Deserialize, Serialize, de::IgnoredAny},
+    serde_json::{self, Value, from_slice, from_value, to_writer},
 };

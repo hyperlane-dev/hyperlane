@@ -16,11 +16,30 @@ pub const DEFAULT_SESSION_TTL_SECS: u64 = 3_600;
 /// Default maximum active sessions stored in memory.
 pub const DEFAULT_MAX_SESSIONS: usize = 65_536;
 
+/// Preformatted internal map key for zero-allocation borrowed lookup of [`crate::SessionHandle`].
+pub(crate) const ATTR_SESSION_HANDLE_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_session_handle\")";
+
 /// Number of independent session shards (`64`, power of two).
 pub(crate) const SESSION_SHARD_COUNT: usize = 64;
 
 /// Lowercase hexadecimal digits used for session IDs and HMAC signatures.
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Allowed RFC 2616 / RFC 6265 punctuation bytes inside a valid cookie name token.
+pub(crate) const COOKIE_TOKEN_PUNCTUATION: &[u8] = b"!#$%&'*+-.^_`|~";
+
+/// Semicolon delimiter separating cookie pairs in a `Cookie` header.
+pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
+
+/// Equals delimiter separating cookie name and value.
+pub(crate) const COOKIE_KV_DELIMITER: char = '=';
+
+/// Placeholder value used once during initialization to extract the validated `Set-Cookie` suffix.
+pub(crate) const COOKIE_TEMPLATE_VALUE: &str = "x";
+
+/// Stack buffer capacity in bytes for formatting outgoing `Set-Cookie` headers without heap allocation.
+pub(crate) const SET_COOKIE_STACK_CAP: usize = 512;
 
 /// SplitMix64 Weyl increment constant.
 pub(crate) const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
