@@ -99,8 +99,12 @@ pub(crate) struct CompiledRoute {
     pub(crate) route: GatewayRoute,
     /// Normalized prefix (without trailing slash except `"/"`).
     pub(crate) normalized_prefix: String,
+    /// Pre-trimmed optional `Host` matcher stored for zero-allocation matching.
+    pub(crate) normalized_host: Option<String>,
     /// Live upstream runtime nodes.
     pub(crate) upstreams: Vec<Arc<UpstreamRuntime>>,
+    /// Precomputed `O(1)` weighted selection ring when total weight is bounded.
+    pub(crate) weighted_ring: Vec<usize>,
     /// Round-robin / weighted selection cursor.
     pub(crate) cursor: AtomicUsize,
     /// Optional compiled lock-free GCRA limiter.
@@ -116,6 +120,8 @@ pub struct GatewayRuntime {
     pub(crate) routes: Arc<Vec<CompiledRoute>>,
     /// Pluggable interceptors invoked around upstream forwarding.
     pub(crate) interceptors: Arc<Vec<SharedGatewayInterceptor>>,
+    /// `true` when at least one route carries a `Host` matcher.
+    pub(crate) any_host_route: bool,
 }
 
 /// Process-wide [`GatewayPlugin`] registry storing [`GatewayRuntime`].

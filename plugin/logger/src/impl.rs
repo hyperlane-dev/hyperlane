@@ -1,5 +1,43 @@
 use super::*;
 
+/// Implements [`fmt::Write`] for [`PlainSanitizingWriter`].
+impl fmt::Write for PlainSanitizingWriter<'_> {
+    /// Sanitizes and appends `s` directly into the wrapped line buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Formatted chunk to sanitize.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Always `Ok(())`.
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Self { out } = self;
+        push_sanitized_plain(s, out);
+        Ok(())
+    }
+}
+
+/// Implements [`fmt::Write`] for [`JsonSanitizingWriter`].
+impl fmt::Write for JsonSanitizingWriter<'_> {
+    /// JSON-escapes and appends `s` directly into the wrapped line buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Formatted chunk to escape.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Always `Ok(())`.
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Self { out } = self;
+        push_sanitized_json(s, out);
+        Ok(())
+    }
+}
+
 /// Formatting / debug-printing for [`LoggerConfig`].
 impl Debug for LoggerConfig {
     /// Formats the [`LoggerConfig`] without requiring [`LogSink`] to implement [`Debug`].
@@ -65,6 +103,7 @@ impl LoggerConfig {
     /// # Returns
     ///
     /// - `LevelFilter` - Active maximum log level.
+    #[inline(always)]
     pub fn get_level(&self) -> LevelFilter {
         self.level
     }
@@ -74,6 +113,7 @@ impl LoggerConfig {
     /// # Returns
     ///
     /// - `Option<&str>` - Configured log file path, if any.
+    #[inline(always)]
     pub fn get_file(&self) -> Option<&str> {
         self.file.as_deref()
     }
@@ -83,6 +123,7 @@ impl LoggerConfig {
     /// # Returns
     ///
     /// - `bool` - `true` when console logging is enabled.
+    #[inline(always)]
     pub fn get_console(&self) -> bool {
         self.console
     }
@@ -92,6 +133,7 @@ impl LoggerConfig {
     /// # Returns
     ///
     /// - `LogFormat` - Plain or JSON output format.
+    #[inline(always)]
     pub fn get_format(&self) -> LogFormat {
         self.format
     }
@@ -101,6 +143,7 @@ impl LoggerConfig {
     /// # Returns
     ///
     /// - `usize` - Maximum queued log records before dropping.
+    #[inline(always)]
     pub fn get_channel_capacity(&self) -> usize {
         self.channel_capacity
     }
@@ -288,6 +331,7 @@ impl log::Log for LoggerPlugin {
     /// # Returns
     ///
     /// - `bool` - Whether the record is written.
+    #[inline(always)]
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         CONFIG
             .get()
@@ -300,27 +344,72 @@ impl log::Log for LoggerPlugin {
     ///
     /// - `&Record<'_>` - The record to write.
     fn log(&self, record: &Record<'_>) {
-        if !self.enabled(record.metadata()) {
+        let config_opt: Option<&LoggerConfig> = CONFIG.get();
+        if let Some(config) = config_opt
+            && record.metadata().level() > config.get_level()
+        {
             return;
         }
-        let config_opt: Option<&LoggerConfig> = CONFIG.get();
         let format: LogFormat = config_opt.map_or(LogFormat::Plain, LoggerConfig::get_format);
         let console: bool = config_opt.is_none_or(LoggerConfig::get_console);
-        let line: String = format_log_record(record, format);
-        if let Some(config) = config_opt
-            && let Some(sink) = config.sink.as_ref()
-        {
-            sink.write_record(record.level().to_level_filter(), &line);
+        let sink: Option<&SharedLogSink> = config_opt.and_then(|c: &LoggerConfig| c.sink.as_ref());
+        let writer_tx: Option<&SyncSender<WriterCommand>> =
+            WRITER_TX.get().and_then(Option::as_ref);
+        if !console && sink.is_none() && writer_tx.is_none() {
+            return;
         }
-        if let Some(Some(tx)) = WRITER_TX.get()
-            && tx.try_send(WriterCommand::Line(line.clone())).is_err()
-        {
-            DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
+        let level_filter: LevelFilter = record.level().to_level_filter();
+        if let Some(tx) = writer_tx {
+            let mut line: String = String::with_capacity(128);
+            format_log_record_into(record, format, &mut line);
+            if let Some(custom_sink) = sink {
+                custom_sink.write_record(level_filter, &line);
+            }
+            if console {
+                line.push('\n');
+                let mut out: io::StdoutLock<'static> = stdout().lock();
+                let _: io::Result<()> = out.write_all(line.as_bytes());
+                let _: Option<char> = line.pop();
+            }
+            if tx.try_send(WriterCommand::Line(line)).is_err() {
+                DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
         }
-        if console {
-            let mut out: io::StdoutLock<'static> = stdout().lock();
-            let _: io::Result<()> = out.write_all(line.as_bytes());
-            let _: io::Result<()> = out.write_all(b"\n");
+        let dispatched: bool = LOG_LINE_BUF
+            .try_with(|cell: &RefCell<String>| {
+                if let Ok(mut buf) = cell.try_borrow_mut() {
+                    buf.clear();
+                    format_log_record_into(record, format, &mut buf);
+                    if let Some(custom_sink) = sink {
+                        custom_sink.write_record(level_filter, &buf);
+                    }
+                    if console {
+                        buf.push('\n');
+                        let mut out: io::StdoutLock<'static> = stdout().lock();
+                        let _: io::Result<()> = out.write_all(buf.as_bytes());
+                    }
+                    if buf.capacity() > 4096 {
+                        buf.clear();
+                        buf.shrink_to(256);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !dispatched {
+            let mut line: String = String::with_capacity(128);
+            format_log_record_into(record, format, &mut line);
+            if let Some(custom_sink) = sink {
+                custom_sink.write_record(level_filter, &line);
+            }
+            if console {
+                line.push('\n');
+                let mut out: io::StdoutLock<'static> = stdout().lock();
+                let _: io::Result<()> = out.write_all(line.as_bytes());
+            }
         }
     }
 
@@ -351,8 +440,15 @@ impl LoggerPlugin {
     /// # Returns
     ///
     /// - `String` - Single-line sanitized log text.
+    #[inline]
     pub fn sanitize_log_text(input: &str) -> String {
-        let mut out: String = String::with_capacity(input.len());
+        let needs_escape: bool = input
+            .bytes()
+            .any(|b: u8| (b < 0x20 && b != b'\t') || b == 0x7f);
+        if !needs_escape {
+            return input.to_owned();
+        }
+        let mut out: String = String::with_capacity(input.len() + 16);
         push_sanitized_plain(input, &mut out);
         out
     }
@@ -404,6 +500,7 @@ impl LoggerPlugin {
     /// # Returns
     ///
     /// - `Option<&'static LoggerConfig>` - The configuration, when it was set.
+    #[inline(always)]
     pub fn get() -> Option<&'static LoggerConfig> {
         CONFIG.get()
     }
@@ -413,6 +510,7 @@ impl LoggerPlugin {
     /// # Returns
     ///
     /// - `u64` - Cumulative dropped record count.
+    #[inline(always)]
     pub fn dropped_count() -> u64 {
         DROPPED_RECORDS.load(Ordering::Relaxed)
     }
@@ -490,6 +588,7 @@ impl ServerHook for RequestLogger {
     /// # Returns
     ///
     /// - `Self` - The middleware.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
@@ -526,6 +625,7 @@ impl ServerHook for ResponseLogger {
     /// # Returns
     ///
     /// - `Self` - The middleware.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
@@ -550,17 +650,12 @@ impl ServerHook for ResponseLogger {
             Some(started_at) => started_at.elapsed().as_millis(),
             None => 0,
         };
-        let method: &RequestMethod = ctx.get_request().get_method();
+        let method_text: &str = request_method_str(ctx.get_request().get_method());
         let path: &str = ctx.get_request().get_path().as_str();
         let status: usize = ctx.get_response().get_status_code();
-        let method_text: String = method.to_string();
         log::info!(
             "{} {} {} {}ms",
-            if method_text.is_empty() {
-                METHOD_UNKNOWN
-            } else {
-                method_text.as_str()
-            },
+            method_text,
             if path.is_empty() { PATH_UNKNOWN } else { path },
             status,
             elapsed

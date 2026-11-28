@@ -14,6 +14,7 @@ impl Counter {
     }
 
     /// Increments the counter by `1`.
+    #[inline(always)]
     pub fn inc(&self) {
         self.inc_by(1);
     }
@@ -23,6 +24,7 @@ impl Counter {
     /// # Arguments
     ///
     /// - `u64` - Increment amount.
+    #[inline(always)]
     pub fn inc_by(&self, delta: u64) {
         let Self { value } = self;
         value.fetch_add(delta, Ordering::Relaxed);
@@ -33,6 +35,7 @@ impl Counter {
     /// # Returns
     ///
     /// - `u64` - Cumulative count.
+    #[inline(always)]
     pub fn get(&self) -> u64 {
         let Self { value } = self;
         value.load(Ordering::Relaxed)
@@ -53,12 +56,14 @@ impl Gauge {
     }
 
     /// Increments the gauge by `1`.
+    #[inline(always)]
     pub fn inc(&self) {
         let Self { value } = self;
         value.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Decrements the gauge by `1`.
+    #[inline(always)]
     pub fn dec(&self) {
         let Self { value } = self;
         value.fetch_sub(1, Ordering::Relaxed);
@@ -69,6 +74,7 @@ impl Gauge {
     /// # Arguments
     ///
     /// - `i64` - Signed delta.
+    #[inline(always)]
     pub fn add(&self, delta: i64) {
         let Self { value } = self;
         value.fetch_add(delta, Ordering::Relaxed);
@@ -79,6 +85,7 @@ impl Gauge {
     /// # Arguments
     ///
     /// - `i64` - New gauge value.
+    #[inline(always)]
     pub fn set(&self, next: i64) {
         let Self { value } = self;
         value.store(next, Ordering::Relaxed);
@@ -89,6 +96,7 @@ impl Gauge {
     /// # Returns
     ///
     /// - `i64` - Current value.
+    #[inline(always)]
     pub fn get(&self) -> i64 {
         let Self { value } = self;
         value.load(Ordering::Relaxed)
@@ -114,23 +122,26 @@ impl Histogram {
             .collect();
         sorted.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
         sorted.dedup();
+        let bound_labels: Vec<String> = sorted.iter().map(|b: &f64| b.to_string()).collect();
         let mut bucket_counts: Vec<AtomicU64> = Vec::with_capacity(sorted.len() + 1);
         for _ in 0..=sorted.len() {
             bucket_counts.push(AtomicU64::new(0));
         }
         Self {
             bounds: sorted,
+            bound_labels,
             bucket_counts,
             total_count: AtomicU64::new(0),
             sum_bits: AtomicU64::new(0.0_f64.to_bits()),
         }
     }
 
-    /// Records a single floating-point observation in `O(log B)` without locks.
+    /// Records a single floating-point observation without locks.
     ///
     /// # Arguments
     ///
     /// - `f64` - Observed value (for example latency in seconds).
+    #[inline]
     pub fn observe(&self, sample: f64) {
         if !sample.is_finite() {
             return;
@@ -140,8 +151,17 @@ impl Histogram {
             bucket_counts,
             total_count,
             sum_bits,
+            ..
         } = self;
-        let idx: usize = bounds.partition_point(|bound: &f64| *bound < sample);
+        let idx: usize = if bounds.len() <= LINEAR_SCAN_BUCKET_LIMIT {
+            let mut count: usize = 0;
+            for &bound in bounds {
+                count += usize::from(bound < sample);
+            }
+            count
+        } else {
+            bounds.partition_point(|bound: &f64| *bound < sample)
+        };
         bucket_counts[idx].fetch_add(1, Ordering::Relaxed);
         total_count.fetch_add(1, Ordering::Relaxed);
         atomic_f64_add(sum_bits, sample);
@@ -152,6 +172,7 @@ impl Histogram {
     /// # Returns
     ///
     /// - `u64` - Observation count.
+    #[inline(always)]
     pub fn count(&self) -> u64 {
         let Self { total_count, .. } = self;
         total_count.load(Ordering::Relaxed)
@@ -162,6 +183,7 @@ impl Histogram {
     /// # Returns
     ///
     /// - `f64` - Observation sum.
+    #[inline(always)]
     pub fn sum(&self) -> f64 {
         let Self { sum_bits, .. } = self;
         f64::from_bits(sum_bits.load(Ordering::Relaxed))
@@ -176,21 +198,40 @@ impl Histogram {
     /// - `&mut String` - Destination Prometheus exposition buffer.
     pub(crate) fn write_prometheus(&self, name: &str, help: &str, out: &mut String) {
         let Self {
-            bounds,
+            bound_labels,
             bucket_counts,
             ..
         } = self;
-        let _: fmt::Result = writeln!(out, "# HELP {name} {help}");
-        let _: fmt::Result = writeln!(out, "# TYPE {name} histogram");
+        out.push_str(PROM_HELP_PREFIX);
+        out.push_str(name);
+        out.push(' ');
+        out.push_str(help);
+        out.push('\n');
+        out.push_str(PROM_TYPE_PREFIX);
+        out.push_str(name);
+        out.push_str(PROM_TYPE_HISTOGRAM_NL);
         let mut cumulative: u64 = 0;
-        for (idx, bound) in bounds.iter().enumerate() {
+        for (idx, bound_label) in bound_labels.iter().enumerate() {
             cumulative += bucket_counts[idx].load(Ordering::Relaxed);
-            let _: fmt::Result = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+            out.push_str(name);
+            out.push_str(PROM_BUCKET_LE_OPEN);
+            out.push_str(bound_label);
+            out.push_str(PROM_BUCKET_LE_CLOSE);
+            push_u64(cumulative, out);
+            out.push('\n');
         }
         let total: u64 = self.count();
-        let _: fmt::Result = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}");
-        let _: fmt::Result = writeln!(out, "{name}_sum {}", self.sum());
-        let _: fmt::Result = writeln!(out, "{name}_count {total}");
+        out.push_str(name);
+        out.push_str(PROM_BUCKET_INF);
+        push_u64(total, out);
+        out.push('\n');
+        out.push_str(name);
+        out.push_str(PROM_SUM_SUFFIX);
+        let _: fmt::Result = writeln!(out, "{}", self.sum());
+        out.push_str(name);
+        out.push_str(PROM_COUNT_SUFFIX);
+        push_u64(total, out);
+        out.push('\n');
     }
 }
 
@@ -258,6 +299,16 @@ impl MetricsConfig {
         self.set_bearer_token(Some(token.into()));
         self
     }
+
+    /// Borrows the optional bearer token without cloning.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Borrowed bearer token, if configured.
+    #[inline(always)]
+    pub(crate) fn get_bearer_token_ref(&self) -> Option<&str> {
+        self.bearer_token.as_deref()
+    }
 }
 
 /// Default construction for [`MetricsRegistry`].
@@ -283,9 +334,45 @@ impl MetricsRegistry {
     where
         N: Into<String>,
     {
+        let ns: String = namespace.into();
+        let duration_seconds: Histogram = Histogram::new(&DEFAULT_LATENCY_BUCKETS);
+        let prom_req_header: String = format!(
+            "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class.\n# TYPE {ns}_http_requests_total counter\n"
+        );
+        let prom_req_lines: [String; 6] = from_fn(|idx: usize| {
+            format!(
+                "{ns}_http_requests_total{{status_class=\"{}\"}} ",
+                STATUS_CLASS_LABELS[idx]
+            )
+        });
+        let prom_in_flight_prefix: String = format!(
+            "# HELP {ns}_http_requests_in_flight Current number of active in-flight HTTP requests.\n# TYPE {ns}_http_requests_in_flight gauge\n{ns}_http_requests_in_flight "
+        );
+        let prom_resp_bytes_prefix: String = format!(
+            "# HELP {ns}_http_response_bytes_total Cumulative HTTP response body bytes sent.\n# TYPE {ns}_http_response_bytes_total counter\n{ns}_http_response_bytes_total "
+        );
+        let dur_name: String = format!("{ns}_http_request_duration_seconds");
+        let prom_dur_header: String =
+            format!("# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n");
+        let prom_dur_bucket_prefixes: Vec<String> = duration_seconds
+            .bound_labels
+            .iter()
+            .map(|label: &String| format!("{dur_name}_bucket{{le=\"{label}\"}} "))
+            .collect();
+        let prom_dur_inf_prefix: String = format!("{dur_name}_bucket{{le=\"+Inf\"}} ");
+        let prom_dur_sum_prefix: String = format!("{dur_name}_sum ");
+        let prom_dur_count_prefix: String = format!("{dur_name}_count ");
         Self {
             inner: Arc::new(MetricsRegistryInner {
-                namespace: namespace.into(),
+                prom_req_header,
+                prom_req_lines,
+                prom_in_flight_prefix,
+                prom_resp_bytes_prefix,
+                prom_dur_header,
+                prom_dur_bucket_prefixes,
+                prom_dur_inf_prefix,
+                prom_dur_sum_prefix,
+                prom_dur_count_prefix,
                 status_class_counts: [
                     Counter::new(),
                     Counter::new(),
@@ -296,7 +383,7 @@ impl MetricsRegistry {
                 ],
                 in_flight: Gauge::new(),
                 response_bytes_total: Counter::new(),
-                duration_seconds: Histogram::new(&DEFAULT_LATENCY_BUCKETS),
+                duration_seconds,
                 custom_counters: RwLock::new(hash_map_xx_hash3_64()),
                 custom_gauges: RwLock::new(hash_map_xx_hash3_64()),
                 custom_histograms: RwLock::new(hash_map_xx_hash3_64()),
@@ -328,11 +415,15 @@ impl MetricsRegistry {
         }
         let metric: Arc<Counter> = Arc::new(Counter::new());
         if let Ok(mut write_map) = inner.custom_counters.write() {
-            let entry: &mut RegisteredCounter =
-                write_map.entry(key).or_insert_with(|| RegisteredCounter {
-                    help: help.into(),
+            let entry: &mut RegisteredCounter = write_map.entry(key.clone()).or_insert_with(|| {
+                let help_str: String = help.into();
+                let prom_prefix: String =
+                    format!("# HELP {key} {help_str}\n# TYPE {key} counter\n{key} ");
+                RegisteredCounter {
+                    prom_prefix,
                     metric: Arc::clone(&metric),
-                });
+                }
+            });
             return Arc::clone(&entry.metric);
         }
         metric
@@ -362,11 +453,15 @@ impl MetricsRegistry {
         }
         let metric: Arc<Gauge> = Arc::new(Gauge::new());
         if let Ok(mut write_map) = inner.custom_gauges.write() {
-            let entry: &mut RegisteredGauge =
-                write_map.entry(key).or_insert_with(|| RegisteredGauge {
-                    help: help.into(),
+            let entry: &mut RegisteredGauge = write_map.entry(key.clone()).or_insert_with(|| {
+                let help_str: String = help.into();
+                let prom_prefix: String =
+                    format!("# HELP {key} {help_str}\n# TYPE {key} gauge\n{key} ");
+                RegisteredGauge {
+                    prom_prefix,
                     metric: Arc::clone(&metric),
-                });
+                }
+            });
             return Arc::clone(&entry.metric);
         }
         metric
@@ -408,6 +503,7 @@ impl MetricsRegistry {
     }
 
     /// Increments the built-in in-flight HTTP request gauge.
+    #[inline(always)]
     pub fn record_request_start(&self) {
         let Self { inner } = self;
         inner.in_flight.inc();
@@ -420,6 +516,7 @@ impl MetricsRegistry {
     /// - `usize` - HTTP status code.
     /// - `usize` - Response body length in bytes.
     /// - `f64` - Request duration in seconds.
+    #[inline]
     pub fn record_request_finish(
         &self,
         status_code: usize,
@@ -428,12 +525,12 @@ impl MetricsRegistry {
     ) {
         let Self { inner } = self;
         inner.in_flight.dec();
-        let class_idx: usize = match status_code {
-            100..=199 => 0,
-            200..=299 => 1,
-            300..=399 => 2,
-            400..=499 => 3,
-            500..=599 => 4,
+        let class_idx: usize = match status_code / 100 {
+            2 => 1,
+            4 => 3,
+            3 => 2,
+            5 => 4,
+            1 => 0,
             _ => 5,
         };
         inner.status_class_counts[class_idx].inc();
@@ -446,6 +543,7 @@ impl MetricsRegistry {
     /// # Returns
     ///
     /// - `u64` - Cumulative request count.
+    #[inline]
     pub fn total_http_requests(&self) -> u64 {
         let Self { inner } = self;
         inner.status_class_counts.iter().map(Counter::get).sum()
@@ -458,59 +556,48 @@ impl MetricsRegistry {
     /// - `String` - Prometheus scrape body.
     pub fn render_prometheus(&self) -> String {
         let Self { inner } = self;
-        let ns: &str = &inner.namespace;
         let mut out: String = String::with_capacity(2048);
-        let _: fmt::Result = writeln!(
-            out,
-            "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class."
-        );
-        let _: fmt::Result = writeln!(out, "# TYPE {ns}_http_requests_total counter");
-        let labels: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "other"];
-        for (idx, label) in labels.iter().enumerate() {
-            let count: u64 = inner.status_class_counts[idx].get();
-            let _: fmt::Result = writeln!(
-                out,
-                "{ns}_http_requests_total{{status_class=\"{label}\"}} {count}"
-            );
+        out.push_str(&inner.prom_req_header);
+        for (idx, line_prefix) in inner.prom_req_lines.iter().enumerate() {
+            out.push_str(line_prefix);
+            push_u64(inner.status_class_counts[idx].get(), &mut out);
+            out.push('\n');
         }
-        let _: fmt::Result = writeln!(
-            out,
-            "# HELP {ns}_http_requests_in_flight Current number of active in-flight HTTP requests."
-        );
-        let _: fmt::Result = writeln!(out, "# TYPE {ns}_http_requests_in_flight gauge");
-        let _: fmt::Result = writeln!(
-            out,
-            "{ns}_http_requests_in_flight {}",
-            inner.in_flight.get()
-        );
-        let _: fmt::Result = writeln!(
-            out,
-            "# HELP {ns}_http_response_bytes_total Cumulative HTTP response body bytes sent."
-        );
-        let _: fmt::Result = writeln!(out, "# TYPE {ns}_http_response_bytes_total counter");
-        let _: fmt::Result = writeln!(
-            out,
-            "{ns}_http_response_bytes_total {}",
-            inner.response_bytes_total.get()
-        );
-        let dur_name: String = format!("{ns}_http_request_duration_seconds");
-        inner.duration_seconds.write_prometheus(
-            &dur_name,
-            "HTTP request latency distribution in seconds.",
-            &mut out,
-        );
+        out.push_str(&inner.prom_in_flight_prefix);
+        push_i64(inner.in_flight.get(), &mut out);
+        out.push('\n');
+        out.push_str(&inner.prom_resp_bytes_prefix);
+        push_u64(inner.response_bytes_total.get(), &mut out);
+        out.push('\n');
+        out.push_str(&inner.prom_dur_header);
+        let mut cumulative: u64 = 0;
+        for (idx, bucket_prefix) in inner.prom_dur_bucket_prefixes.iter().enumerate() {
+            cumulative += inner.duration_seconds.bucket_counts[idx].load(Ordering::Relaxed);
+            out.push_str(bucket_prefix);
+            push_u64(cumulative, &mut out);
+            out.push('\n');
+        }
+        let dur_total: u64 = inner.duration_seconds.count();
+        out.push_str(&inner.prom_dur_inf_prefix);
+        push_u64(dur_total, &mut out);
+        out.push('\n');
+        out.push_str(&inner.prom_dur_sum_prefix);
+        let _: fmt::Result = writeln!(out, "{}", inner.duration_seconds.sum());
+        out.push_str(&inner.prom_dur_count_prefix);
+        push_u64(dur_total, &mut out);
+        out.push('\n');
         if let Ok(counters) = inner.custom_counters.read() {
-            for (name, entry) in counters.iter() {
-                let _: fmt::Result = writeln!(out, "# HELP {name} {}", entry.help);
-                let _: fmt::Result = writeln!(out, "# TYPE {name} counter");
-                let _: fmt::Result = writeln!(out, "{name} {}", entry.metric.get());
+            for entry in counters.values() {
+                out.push_str(&entry.prom_prefix);
+                push_u64(entry.metric.get(), &mut out);
+                out.push('\n');
             }
         }
         if let Ok(gauges) = inner.custom_gauges.read() {
-            for (name, entry) in gauges.iter() {
-                let _: fmt::Result = writeln!(out, "# HELP {name} {}", entry.help);
-                let _: fmt::Result = writeln!(out, "# TYPE {name} gauge");
-                let _: fmt::Result = writeln!(out, "{name} {}", entry.metric.get());
+            for entry in gauges.values() {
+                out.push_str(&entry.prom_prefix);
+                push_i64(entry.metric.get(), &mut out);
+                out.push('\n');
             }
         }
         if let Ok(histograms) = inner.custom_histograms.read() {
@@ -557,6 +644,7 @@ impl MetricsPlugin {
     /// # Returns
     ///
     /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         METRICS_PLUGIN.get()
     }
@@ -566,6 +654,7 @@ impl MetricsPlugin {
     /// # Returns
     ///
     /// - `&MetricsConfig` - Active metrics configuration.
+    #[inline(always)]
     pub fn get_config(&self) -> &MetricsConfig {
         &self.config
     }
@@ -575,6 +664,7 @@ impl MetricsPlugin {
     /// # Returns
     ///
     /// - `&MetricsRegistry` - Active metrics registry.
+    #[inline(always)]
     pub fn get_registry(&self) -> &MetricsRegistry {
         &self.registry
     }
@@ -592,6 +682,7 @@ impl ServerHook for MetricsRequestHook {
     /// # Returns
     ///
     /// - `Self` - Hook instance.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
@@ -613,10 +704,10 @@ impl ServerHook for MetricsRequestHook {
         };
         let config: &MetricsConfig = plugin.get_config();
         if ctx.get_request().get_path() == config.get_endpoint() {
-            if !is_scrape_authorized(ctx, config.try_get_bearer_token().as_deref()) {
+            if !is_scrape_authorized(ctx, config.get_bearer_token_ref()) {
                 ctx.get_mut_response()
                     .set_status_code(HttpStatus::Unauthorized.code())
-                    .set_body(Vec::new());
+                    .set_body(&[] as &[u8]);
             } else {
                 let body: Vec<u8> = if ctx.get_request().get_method().is_head() {
                     Vec::new()
@@ -651,6 +742,7 @@ impl ServerHook for MetricsResponseHook {
     /// # Returns
     ///
     /// - `Self` - Hook instance.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }

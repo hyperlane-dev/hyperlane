@@ -6,6 +6,7 @@
 
 mod r#const;
 mod r#enum;
+mod r#fn;
 mod r#impl;
 mod r#static;
 mod r#struct;
@@ -18,7 +19,7 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     future::Future,
@@ -32,8 +33,8 @@ use std::{
 
 use {
     hyperlane::{
-        APPLICATION_JSON, CACHE_CONTROL, CONTENT_TYPE, Context, HttpStatus, ResponseData,
-        ResponseError, ServerHook, Status, Stream,
+        APPLICATION_JSON, CACHE_CONTROL, CONTENT_TYPE, Context, HttpStatus, Request, Response,
+        ResponseData, ResponseError, ServerHook, Status, Stream,
         tokio::{spawn, task::JoinHandle, time::timeout},
     },
     lombok_macros::*,

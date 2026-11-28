@@ -8,3 +8,8 @@ pub(super) static WRITER_TX: OnceLock<Option<SyncSender<WriterCommand>>> = OnceL
 
 /// Lock-free count of records dropped when the background writer channel was saturated.
 pub(super) static DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Thread-local reusable line formatting buffer eliminating per-record heap allocations.
+    pub(crate) static LOG_LINE_BUF: RefCell<String> = RefCell::new(String::with_capacity(256));
+}

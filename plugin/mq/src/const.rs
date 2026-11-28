@@ -13,10 +13,22 @@ pub const DEFAULT_MQ_GROUP: &str = "default";
 /// Default suffix appended to a topic name for its dead-letter queue.
 pub const DEFAULT_MQ_DLQ_SUFFIX: &str = ".dlq";
 
-/// Number of lock-striped shards for topic and receipt indexes in [`crate::InMemoryBroker`].
+/// Number of lock-striped shards for topic lookup tables in [`crate::InMemoryBroker`].
 pub(crate) const MQ_SHARD_COUNT: usize = 64;
 
-/// 64-bit FNV-1a offset basis used for zero-dependency topic shard hashing.
+/// Sentinel slot index indicating the default consumer group has not been created yet.
+pub(crate) const MQ_GROUP_UNSET: usize = usize::MAX;
+
+/// Lock-free direct topic lookup table capacity before spilling to overflow vector.
+pub(crate) const MQ_FAST_TOPIC_SLOTS: usize = 1024;
+
+/// Number of lower bits reserved for per-receipt sequence inside `receipt_id`.
+pub(crate) const MQ_RECEIPT_SEQ_BITS: u32 = 40;
+
+/// Bitmask extracting the 40-bit sequence component of a `receipt_id`.
+pub(crate) const MQ_RECEIPT_SEQ_MASK: u64 = (1u64 << MQ_RECEIPT_SEQ_BITS) - 1;
+
+/// 64-bit FNV-1a offset basis used for zero-dependency hashing.
 pub(crate) const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// 64-bit FNV-1a prime multiplier.

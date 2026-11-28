@@ -15,7 +15,17 @@ pub struct CachedValue {
     pub(crate) stored_at_ms: u64,
 }
 
-/// Internal cache record pairing a [`CachedValue`] with expiration and byte footprint.
+/// Prebuilt HTTP/1.1 wire fragments for zero-allocation cache-hit transmission.
+pub(crate) struct CachedHttp11Wire {
+    /// Complete HTTP/1.1 response bytes without diagnostic `X-Cache`/`Age` headers.
+    pub(crate) without_diag: Vec<u8>,
+    /// HTTP/1.1 response bytes up to and including `x-cache: HIT\r\nage: `.
+    pub(crate) with_diag_prefix: Vec<u8>,
+    /// Remaining HTTP/1.1 bytes starting with `\r\n\r\n` followed by the body.
+    pub(crate) with_diag_suffix: Vec<u8>,
+}
+
+/// Internal cache record pairing a [`CachedValue`] with expiration, footprint, and lazy wire cache.
 pub(crate) struct CacheEntry {
     /// Cached payload.
     pub(crate) value: CachedValue,
@@ -23,6 +33,8 @@ pub(crate) struct CacheEntry {
     pub(crate) expires_at_ms: u64,
     /// Approximate memory footprint in bytes for budget enforcement.
     pub(crate) footprint_bytes: usize,
+    /// Lazily initialized HTTP/1.1 wire bytes shared across concurrent cache hits.
+    pub(crate) wire_cache: OnceLock<Option<Box<CachedHttp11Wire>>>,
 }
 
 /// Single-flight coordination slot coalescing concurrent cache misses for one key.
@@ -84,6 +96,8 @@ pub struct CachePlugin {
     pub(crate) config: CacheConfig,
     /// Backing cache store (default [`ShardedMemoryCache`] or custom distributed store).
     pub(crate) store: SharedCacheStore,
+    /// Direct zero-boxing handle when initialized with the built-in [`ShardedMemoryCache`].
+    pub(crate) local_store: Option<ShardedMemoryCache>,
 }
 
 /// Opt-in request middleware serving cached `GET`/`HEAD` responses with `X-Cache: HIT` and `Age`.

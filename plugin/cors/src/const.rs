@@ -16,6 +16,12 @@ pub(crate) const HEADER_VALUE_TRUE: &str = "true";
 /// Separator used when joining multiple CORS header tokens.
 pub(crate) const COMMA_SPACE: &str = ", ";
 
+/// URL scheme separator used when extracting an origin host.
+pub(crate) const ORIGIN_SCHEME_SEP: &str = "://";
+
+/// Stack buffer capacity for zero-allocation ASCII lowercasing of incoming origins.
+pub(crate) const ORIGIN_LOWER_STACK_CAP: usize = 128;
+
 /// `Vary` token representing the incoming `Origin` header.
 pub(crate) const VARY_ORIGIN: &str = "Origin";
 
@@ -24,6 +30,14 @@ pub(crate) const VARY_PREFLIGHT_METHOD: &str = "Access-Control-Request-Method";
 
 /// `Vary` token for preflight request header negotiation.
 pub(crate) const VARY_PREFLIGHT_HEADERS: &str = "Access-Control-Request-Headers";
+
+/// Pre-joined `Vary` header value for credentialed or non-wildcard preflight responses.
+pub(crate) const VARY_PREFLIGHT_WITH_ORIGIN: &str =
+    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+
+/// Pre-joined `Vary` header value for wildcard preflight responses.
+pub(crate) const VARY_PREFLIGHT_WITHOUT_ORIGIN: &str =
+    "Access-Control-Request-Method, Access-Control-Request-Headers";
 
 /// Default allowed HTTP methods when none are explicitly configured.
 pub(crate) const DEFAULT_ALLOWED_METHODS: [&str; 6] =
@@ -44,6 +58,3 @@ pub(crate) const DEBUG_ALLOW_ORIGIN_SUFFIX: &str = "Suffix";
 
 /// Debug label rendered for `AllowOrigin::Custom`.
 pub(crate) const DEBUG_ALLOW_ORIGIN_CUSTOM: &str = "Custom(<fn>)";
-
-/// Context attribute key marking that CORS headers were already applied during request handling.
-pub(crate) const ATTR_CORS_ORIGIN_APPLIED: &str = "hyperlane_plugin_cors_origin";

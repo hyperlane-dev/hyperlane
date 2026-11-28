@@ -19,9 +19,68 @@ pub(crate) const PREFIX_BEARER: &str = "bearer ";
 /// Prefix for HTTP `Authorization: Basic <base64>` headers.
 pub(crate) const PREFIX_BASIC: &str = "basic ";
 
+/// Pre-encoded base64url representation of `{"alg":"HS256","typ":"JWT"}`.
+pub(crate) const DEFAULT_HS256_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+
+/// Stack decode buffer capacity for JWT headers.
+pub(crate) const JWT_STACK_HEADER_CAP: usize = 256;
+
+/// Stack decode/serialize buffer capacity for JWT payloads.
+pub(crate) const JWT_STACK_PAYLOAD_CAP: usize = 1024;
+
+/// Stack decode buffer capacity for HTTP Basic credentials.
+pub(crate) const BASIC_STACK_CAP: usize = 256;
+
+/// Unpadded base64url encoded length of a 32-byte HMAC-SHA256 signature.
+pub(crate) const HMAC_SIG_B64_LEN: usize = 43;
+
+/// Threshold above which exempt path lookups use a hash set instead of linear scan.
+pub(crate) const EXEMPT_SET_THRESHOLD: usize = 4;
+
+/// Invalid-character sentinel stored in 256-byte base64 decoding tables.
+pub(crate) const B64_INVALID: u8 = 0xFF;
+
 /// Base64URL alphabet (RFC 4648 Section 5, unpadded).
 pub(crate) const BASE64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Constant-time 256-byte lookup table for RFC 4648 base64url decoding.
+pub(crate) const BASE64URL_DECODE_TABLE: [u8; 256] = {
+    let mut table: [u8; 256] = [B64_INVALID; 256];
+    let mut i: usize = 0;
+    while i < 26 {
+        table[(b'A' as usize) + i] = i as u8;
+        table[(b'a' as usize) + i] = (i + 26) as u8;
+        i += 1;
+    }
+    let mut d: usize = 0;
+    while d < 10 {
+        table[(b'0' as usize) + d] = (d + 52) as u8;
+        d += 1;
+    }
+    table[b'-' as usize] = 62;
+    table[b'_' as usize] = 63;
+    table
+};
+
+/// Constant-time 256-byte lookup table for standard RFC 4648 base64 decoding.
+pub(crate) const BASE64_STD_DECODE_TABLE: [u8; 256] = {
+    let mut table: [u8; 256] = [B64_INVALID; 256];
+    let mut i: usize = 0;
+    while i < 26 {
+        table[(b'A' as usize) + i] = i as u8;
+        table[(b'a' as usize) + i] = (i + 26) as u8;
+        i += 1;
+    }
+    let mut d: usize = 0;
+    while d < 10 {
+        table[(b'0' as usize) + d] = (d + 52) as u8;
+        d += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table
+};
 
 /// Error description when credentials are absent from the request.
 pub(crate) const MSG_AUTH_MISSING: &str = "missing authentication credentials";

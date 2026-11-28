@@ -41,6 +41,20 @@ pub struct HealthReport {
     pub(crate) checks: Vec<CheckReport>,
 }
 
+/// Pre-serialized cached snapshot of a health evaluation paired with HTTP wire bytes.
+pub(crate) struct CachedHealthSnapshot {
+    /// Capture timestamp for TTL enforcement.
+    pub(crate) captured_at: Instant,
+    /// Structured health report for [`HealthRegistry::evaluate`].
+    pub(crate) report: HealthReport,
+    /// Pre-serialized JSON payload bytes.
+    pub(crate) json_bytes: Arc<[u8]>,
+    /// HTTP status code (`200` or `503`).
+    pub(crate) status_code: usize,
+    /// Prebuilt HTTP/1.1 GET response bytes for zero-allocation probe serving.
+    pub(crate) http11_wire: Arc<[u8]>,
+}
+
 /// Endpoint paths, timeout, and snapshot cache configuration for [`HealthPlugin`].
 #[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct HealthConfig {
@@ -65,8 +79,8 @@ pub struct HealthRegistry {
     pub(crate) checks: Arc<Vec<SharedHealthCheck>>,
     /// Lock-free flag flipped during graceful shutdown to fail readiness probes immediately.
     pub(crate) draining: Arc<AtomicBool>,
-    /// Cached readiness/health report paired with its capture timestamp.
-    pub(crate) cache: Arc<RwLock<Option<(Instant, HealthReport)>>>,
+    /// Pre-serialized cached readiness/health snapshot paired with capture timestamp.
+    pub(crate) cache: Arc<RwLock<Option<Arc<CachedHealthSnapshot>>>>,
 }
 
 /// Process-wide [`HealthPlugin`] singleton storing [`HealthConfig`] and [`HealthRegistry`].
@@ -76,6 +90,12 @@ pub struct HealthPlugin {
     pub(crate) config: HealthConfig,
     /// Registered probes and drain state.
     pub(crate) registry: HealthRegistry,
+    /// Prebuilt HTTP/1.1 wire bytes for healthy non-draining empty probes.
+    pub(crate) wire_up: Arc<[u8]>,
+    /// Prebuilt HTTP/1.1 wire bytes for liveness probes while draining.
+    pub(crate) wire_live_draining: Arc<[u8]>,
+    /// Prebuilt HTTP/1.1 wire bytes for readiness/health probes while draining.
+    pub(crate) wire_ready_draining: Arc<[u8]>,
 }
 
 /// Opt-in [`ServerHook`] answering `/healthz`, `/livez`, and `/readyz` probes.

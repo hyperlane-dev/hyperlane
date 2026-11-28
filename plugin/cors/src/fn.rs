@@ -1,5 +1,43 @@
 use super::*;
 
+/// Borrows the last value of a lowercased HTTP request header without heap allocation.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[inline(always)]
+pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
+    req.get_headers()
+        .get(lower_key)
+        .and_then(|values: &RequestHeadersValue| values.back())
+        .map(String::as_str)
+}
+
+/// Checks whether `haystack` ends with `suffix` using zero-allocation ASCII case-insensitive comparison.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate string.
+/// - `&str` - Expected suffix.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `haystack` ends with `suffix` ignoring ASCII case.
+#[inline(always)]
+pub(crate) fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let h_len: usize = haystack.len();
+    let s_len: usize = suffix.len();
+    if h_len < s_len {
+        return false;
+    }
+    haystack.as_bytes()[h_len - s_len..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Extracts the lowercased scheme+host authority or host portion of an `Origin` URL for suffix checks.
 ///
 /// # Arguments
@@ -9,9 +47,10 @@ use super::*;
 /// # Returns
 ///
 /// - `&str` - Host slice without scheme or port, or empty when malformed.
+#[inline]
 pub(crate) fn extract_origin_host(origin: &str) -> &str {
     let trimmed: &str = origin.trim();
-    let without_scheme: &str = match trimmed.split_once("://") {
+    let without_scheme: &str = match trimmed.split_once(ORIGIN_SCHEME_SEP) {
         Some((_, rest)) => rest,
         None => return "",
     };
@@ -32,26 +71,22 @@ pub(crate) fn extract_origin_host(origin: &str) -> &str {
 ///
 /// - `&mut Response` - Target HTTP response.
 /// - `&str` - Header token to add to `Vary`.
+#[inline]
 pub(crate) fn merge_vary_header(response: &mut Response, token: &str) {
-    let existing: Option<String> = response.try_get_header_back(VARY);
-    match existing {
-        None => {
-            response.set_header(VARY, token);
+    if let Some(values) = response.get_mut_headers().get_mut(VARY)
+        && let Some(last) = values.back_mut()
+    {
+        let already: bool = last
+            .split(',')
+            .any(|part: &str| part.trim().eq_ignore_ascii_case(token));
+        if !already {
+            last.reserve(COMMA_SPACE.len() + token.len());
+            last.push_str(COMMA_SPACE);
+            last.push_str(token);
         }
-        Some(current) => {
-            let already: bool = current
-                .split(',')
-                .any(|part: &str| part.trim().eq_ignore_ascii_case(token));
-            if !already {
-                let mut merged: String =
-                    String::with_capacity(current.len() + COMMA_SPACE.len() + token.len());
-                merged.push_str(&current);
-                merged.push_str(COMMA_SPACE);
-                merged.push_str(token);
-                response.set_header(VARY, merged);
-            }
-        }
+        return;
     }
+    response.set_header(VARY, token);
 }
 
 /// Reports whether a request header token list contains any non-wildcard explicit header name.

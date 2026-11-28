@@ -19,6 +19,8 @@ pub struct Gauge {
 pub struct Histogram {
     /// Sorted finite upper bucket bounds.
     pub(crate) bounds: Vec<f64>,
+    /// Pre-formatted bound text slices matching `bounds` for fast Prometheus rendering.
+    pub(crate) bound_labels: Vec<String>,
     /// Per-bucket observation counts (`bounds.len() + 1` including `+Inf`).
     pub(crate) bucket_counts: Vec<AtomicU64>,
     /// Total count of all observations.
@@ -27,18 +29,18 @@ pub struct Histogram {
     pub(crate) sum_bits: AtomicU64,
 }
 
-/// Registered custom counter entry with Prometheus help text.
+/// Registered custom counter entry with prebuilt Prometheus header text.
 pub(crate) struct RegisteredCounter {
-    /// Human-readable `# HELP` string.
-    pub(crate) help: String,
+    /// Pre-formatted `# HELP ... # TYPE ... counter\n<name> ` prefix.
+    pub(crate) prom_prefix: String,
     /// Lock-free atomic counter handle.
     pub(crate) metric: Arc<Counter>,
 }
 
-/// Registered custom gauge entry with Prometheus help text.
+/// Registered custom gauge entry with prebuilt Prometheus header text.
 pub(crate) struct RegisteredGauge {
-    /// Human-readable `# HELP` string.
-    pub(crate) help: String,
+    /// Pre-formatted `# HELP ... # TYPE ... gauge\n<name> ` prefix.
+    pub(crate) prom_prefix: String,
     /// Lock-free atomic gauge handle.
     pub(crate) metric: Arc<Gauge>,
 }
@@ -65,8 +67,24 @@ pub struct MetricsConfig {
 
 /// Shared interior state of [`MetricsRegistry`].
 pub(crate) struct MetricsRegistryInner {
-    /// Namespace prefix applied to built-in HTTP metrics.
-    pub(crate) namespace: String,
+    /// Pre-formatted `# HELP` + `# TYPE` header for built-in HTTP request counter.
+    pub(crate) prom_req_header: String,
+    /// Pre-formatted line prefixes for each of the 6 status class counters.
+    pub(crate) prom_req_lines: [String; 6],
+    /// Pre-formatted `# HELP` + `# TYPE` + metric prefix for in-flight gauge.
+    pub(crate) prom_in_flight_prefix: String,
+    /// Pre-formatted `# HELP` + `# TYPE` + metric prefix for response bytes counter.
+    pub(crate) prom_resp_bytes_prefix: String,
+    /// Pre-formatted `# HELP` + `# TYPE` header for built-in latency histogram.
+    pub(crate) prom_dur_header: String,
+    /// Pre-formatted bucket line prefixes for each built-in latency bucket.
+    pub(crate) prom_dur_bucket_prefixes: Vec<String>,
+    /// Pre-formatted `+Inf` bucket line prefix for built-in latency histogram.
+    pub(crate) prom_dur_inf_prefix: String,
+    /// Pre-formatted `_sum ` prefix for built-in latency histogram.
+    pub(crate) prom_dur_sum_prefix: String,
+    /// Pre-formatted `_count ` prefix for built-in latency histogram.
+    pub(crate) prom_dur_count_prefix: String,
     /// Lock-free HTTP request counters partitioned by status class (`[1xx, 2xx, 3xx, 4xx, 5xx, other]`).
     pub(crate) status_class_counts: [Counter; 6],
     /// Lock-free gauge tracking active in-flight HTTP requests.

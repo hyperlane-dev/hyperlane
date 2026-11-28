@@ -5,11 +5,30 @@ use super::*;
 /// # Returns
 ///
 /// - `u64` - Milliseconds since Unix epoch.
+#[inline]
 pub(crate) fn gateway_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|dur: Duration| dur.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Borrows the last value of a lowercased HTTP request header without heap allocation.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[inline(always)]
+pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
+    req.get_headers()
+        .get(lower_key)
+        .and_then(|values: &RequestHeadersValue| values.back())
+        .map(String::as_str)
 }
 
 /// Normalizes a route prefix so segment-boundary matching is canonical.
@@ -46,6 +65,7 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when `path` falls under `prefix`.
+#[inline(always)]
 pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     if prefix == "/" {
         return true;
@@ -53,7 +73,7 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     let Some(rest) = path.strip_prefix(prefix) else {
         return false;
     };
-    rest.is_empty() || rest.starts_with('/')
+    rest.is_empty() || rest.as_bytes()[0] == b'/'
 }
 
 /// Rewrites an incoming path + optional query string onto `base_url`.
@@ -69,6 +89,7 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `String` - Complete upstream URL ready for `http-request`.
+#[inline]
 pub fn build_upstream_url(
     base_url: &str,
     path: &str,
@@ -84,8 +105,8 @@ pub fn build_upstream_url(
     } else {
         path
     };
-    let mut url: String =
-        String::with_capacity(base_url.len() + forward_path.len() + query.len() + 1);
+    let extra: usize = if query.is_empty() { 0 } else { 1 + query.len() };
+    let mut url: String = String::with_capacity(base_url.len() + forward_path.len() + extra);
     url.push_str(base_url);
     url.push_str(forward_path);
     if !query.is_empty() {
@@ -95,10 +116,62 @@ pub fn build_upstream_url(
     url
 }
 
+/// Rewrites an incoming request path and query parameters directly onto `base_url` in one allocation.
+///
+/// # Arguments
+///
+/// - `&str` - Normalized upstream base URL (no trailing slash).
+/// - `&Request` - Incoming HTTP request.
+/// - `&str` - Normalized matched prefix.
+/// - `bool` - Whether to strip `prefix` from the forwarded path.
+///
+/// # Returns
+///
+/// - `String` - Complete upstream URL ready for `http-request`.
+#[inline]
+pub(crate) fn build_upstream_url_from_request(
+    base_url: &str,
+    req: &Request,
+    prefix: &str,
+    strip_prefix: bool,
+) -> String {
+    let path: &str = req.get_path();
+    let forward_path: &str = if strip_prefix && prefix != "/" {
+        let stripped: &str = path.strip_prefix(prefix).unwrap_or(path);
+        if stripped.is_empty() { "/" } else { stripped }
+    } else if path.is_empty() {
+        "/"
+    } else {
+        path
+    };
+    let mut query_len: usize = 0;
+    for (k, vals) in req.get_querys() {
+        for v in vals {
+            query_len += 1 + k.len() + if v.is_empty() { 0 } else { 1 + v.len() };
+        }
+    }
+    let mut url: String = String::with_capacity(base_url.len() + forward_path.len() + query_len);
+    url.push_str(base_url);
+    url.push_str(forward_path);
+    let mut first: bool = true;
+    for (k, vals) in req.get_querys() {
+        for v in vals {
+            url.push(if first { '?' } else { '&' });
+            first = false;
+            url.push_str(k);
+            if !v.is_empty() {
+                url.push('=');
+                url.push_str(v);
+            }
+        }
+    }
+    url
+}
+
 /// Reports whether `name` is an RFC 9110 hop-by-hop header that proxies must not forward.
 ///
-/// Uses zero-allocation ASCII case-insensitive comparison for standard hop-by-hop headers
-/// and only lowercases when `extra_connection_headers` is non-empty.
+/// Uses length-dispatched zero-allocation ASCII case-insensitive comparison for standard
+/// hop-by-hop headers and only consults `extra_connection_headers` when non-empty.
 ///
 /// # Arguments
 ///
@@ -108,42 +181,90 @@ pub fn build_upstream_url(
 /// # Returns
 ///
 /// - `bool` - `true` when the header must be stripped before forwarding.
+#[inline(always)]
 pub fn is_hop_by_hop_header(name: &str, extra_connection_headers: &HashSet<String>) -> bool {
-    if name.eq_ignore_ascii_case(CONNECTION)
-        || name.eq_ignore_ascii_case(KEEP_ALIVE)
-        || name.eq_ignore_ascii_case(PROXY_AUTHENTICATE)
-        || name.eq_ignore_ascii_case(PROXY_AUTHORIZATION)
-        || name.eq_ignore_ascii_case(HEADER_PROXY_CONNECTION)
-        || name.eq_ignore_ascii_case(TE)
-        || name.eq_ignore_ascii_case(HEADER_TRAILER)
-        || name.eq_ignore_ascii_case(TRANSFER_ENCODING)
-        || name.eq_ignore_ascii_case(UPGRADE)
-    {
+    let is_standard: bool = match name.len() {
+        2 => name.eq_ignore_ascii_case(TE),
+        7 => name.eq_ignore_ascii_case(UPGRADE) || name.eq_ignore_ascii_case(HEADER_TRAILER),
+        10 => name.eq_ignore_ascii_case(CONNECTION) || name.eq_ignore_ascii_case(KEEP_ALIVE),
+        16 => name.eq_ignore_ascii_case(HEADER_PROXY_CONNECTION),
+        17 => name.eq_ignore_ascii_case(TRANSFER_ENCODING),
+        18 => name.eq_ignore_ascii_case(PROXY_AUTHENTICATE),
+        19 => name.eq_ignore_ascii_case(PROXY_AUTHORIZATION),
+        _ => false,
+    };
+    if is_standard {
         return true;
     }
     if extra_connection_headers.is_empty() {
         return false;
     }
+    if extra_connection_headers.contains(name) {
+        return true;
+    }
+    if !name.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+        return false;
+    }
     extra_connection_headers.contains(&name.to_ascii_lowercase())
 }
 
-/// Extracts lowercased header names listed in `Connection` header values.
+/// Inserts non-trivial lowercased `Connection` header tokens into `tokens` lazily.
 ///
 /// # Arguments
 ///
-/// - `&[String]` - Raw values of any `Connection` headers present.
+/// - `&str` - Raw `Connection` header value.
+/// - `&mut HashSet<String>` - Destination set receiving custom nominated header names.
+#[inline]
+pub(crate) fn collect_custom_connection_tokens(val: &str, tokens: &mut HashSet<String>) {
+    for part in val.split(',') {
+        let trimmed: &str = part.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(KEEP_ALIVE)
+            || trimmed.eq_ignore_ascii_case(HEADER_VALUE_CLOSE)
+        {
+            continue;
+        }
+        tokens.insert(trimmed.to_ascii_lowercase());
+    }
+}
+
+/// Extracts custom lowercased header names listed in incoming request `Connection` headers.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
 ///
 /// # Returns
 ///
-/// - `HashSet<String>` - Lowercased token names to strip alongside standard hop-by-hop headers.
-pub(crate) fn extract_connection_header_tokens(values: &[String]) -> HashSet<String> {
+/// - `HashSet<String>` - Custom nominated header names (empty without allocation on standard `keep-alive`/`close`).
+#[inline]
+pub(crate) fn extract_request_connection_tokens(req: &Request) -> HashSet<String> {
     let mut tokens: HashSet<String> = HashSet::new();
-    for val in values {
-        for part in val.split(',') {
-            let trimmed: &str = part.trim();
-            if !trimmed.is_empty() {
-                tokens.insert(trimmed.to_ascii_lowercase());
-            }
+    if let Some(values) = req.get_headers().get(CONNECTION) {
+        for val in values {
+            collect_custom_connection_tokens(val, &mut tokens);
+        }
+    }
+    tokens
+}
+
+/// Extracts custom lowercased header names listed in upstream response `Connection` headers.
+///
+/// # Arguments
+///
+/// - `&HashMapXxHash3_64<String, String>` - Upstream response headers.
+///
+/// # Returns
+///
+/// - `HashSet<String>` - Custom nominated header names (empty without allocation on standard `keep-alive`/`close`).
+#[inline]
+pub(crate) fn extract_response_connection_tokens(
+    headers: &HashMapXxHash3_64<String, String>,
+) -> HashSet<String> {
+    let mut tokens: HashSet<String> = HashSet::new();
+    for (k, val) in headers {
+        if k.len() == CONNECTION.len() && k.eq_ignore_ascii_case(CONNECTION) {
+            collect_custom_connection_tokens(val, &mut tokens);
         }
     }
     tokens

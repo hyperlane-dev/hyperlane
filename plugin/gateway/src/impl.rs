@@ -170,6 +170,7 @@ impl TokenBucket {
     /// # Returns
     ///
     /// - `bool` - `true` when permitted; `false` when rate-limited.
+    #[inline]
     pub(crate) fn try_acquire(&self) -> bool {
         let Self {
             emission_interval_ns,
@@ -204,30 +205,40 @@ impl TokenBucket {
 
 /// Inherent implementation of [`UpstreamRuntime`].
 impl UpstreamRuntime {
-    /// Reports whether this upstream's circuit breaker is currently closed or ready to probe.
+    /// Reports whether this upstream's circuit breaker is closed or ready to probe, reading wall clock lazily.
     ///
     /// # Arguments
     ///
-    /// - `u64` - Current Unix timestamp in milliseconds.
+    /// - `&mut Option<u64>` - Lazy cached Unix timestamp in milliseconds, populated only if a circuit is open.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when traffic may be dispatched to this upstream.
-    pub(crate) fn is_available(&self, now_ms: u64) -> bool {
+    #[inline(always)]
+    pub(crate) fn is_available_lazy(&self, now_cache: &mut Option<u64>) -> bool {
         let Self { open_until_ms, .. } = self;
         let open_until: u64 = open_until_ms.load(Ordering::Relaxed);
-        open_until == 0 || now_ms >= open_until
+        if open_until == 0 {
+            return true;
+        }
+        let now_ms: u64 = *now_cache.get_or_insert_with(gateway_now_ms);
+        now_ms >= open_until
     }
 
     /// Records a successful upstream exchange, resetting failure count and closing the circuit.
+    #[inline]
     pub(crate) fn record_success(&self) {
         let Self {
             consecutive_failures,
             open_until_ms,
             ..
         } = self;
-        consecutive_failures.store(0, Ordering::Relaxed);
-        open_until_ms.store(0, Ordering::Relaxed);
+        if consecutive_failures.load(Ordering::Relaxed) != 0 {
+            consecutive_failures.store(0, Ordering::Relaxed);
+        }
+        if open_until_ms.load(Ordering::Relaxed) != 0 {
+            open_until_ms.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Records an upstream failure, opening the circuit when consecutive failures hit `threshold`.
@@ -252,19 +263,17 @@ impl UpstreamRuntime {
 
 /// Inherent implementation of [`CompiledRoute`].
 impl CompiledRoute {
-    /// Selects one healthy upstream node without heap allocation according to [`LoadBalanceStrategy`].
-    ///
-    /// # Arguments
-    ///
-    /// - `u64` - Current Unix timestamp in milliseconds.
+    /// Selects one healthy upstream node reference without heap or atomic-refcount overhead.
     ///
     /// # Returns
     ///
-    /// - `Option<Arc<UpstreamRuntime>>` - Chosen upstream, or `None` when all circuits are open.
-    pub(crate) fn select_upstream(&self, now_ms: u64) -> Option<Arc<UpstreamRuntime>> {
+    /// - `Option<&UpstreamRuntime>` - Borrowed chosen upstream, or `None` when all circuits are open.
+    #[inline]
+    pub(crate) fn select_upstream_ref(&self) -> Option<&UpstreamRuntime> {
         let Self {
             route,
             upstreams,
+            weighted_ring,
             cursor,
             ..
         } = self;
@@ -272,28 +281,49 @@ impl CompiledRoute {
         if len == 0 {
             return None;
         }
+        let mut now_cache: Option<u64> = None;
         match route.get_strategy() {
             LoadBalanceStrategy::RoundRobin => {
                 let start: usize = cursor.fetch_add(1, Ordering::Relaxed) % len;
-                for offset in 0..len {
-                    let candidate: &Arc<UpstreamRuntime> = &upstreams[(start + offset) % len];
-                    if candidate.is_available(now_ms) {
-                        return Some(Arc::clone(candidate));
+                let primary: &UpstreamRuntime = upstreams[start].as_ref();
+                if primary.is_available_lazy(&mut now_cache) {
+                    return Some(primary);
+                }
+                for offset in 1..len {
+                    let candidate: &UpstreamRuntime = upstreams[(start + offset) % len].as_ref();
+                    if candidate.is_available_lazy(&mut now_cache) {
+                        return Some(candidate);
                     }
                 }
                 None
             }
-            LoadBalanceStrategy::LeastConnections => upstreams
-                .iter()
-                .filter(|node: &&Arc<UpstreamRuntime>| node.is_available(now_ms))
-                .min_by_key(|node: &&Arc<UpstreamRuntime>| {
-                    node.active_conns.load(Ordering::Relaxed)
-                })
-                .cloned(),
+            LoadBalanceStrategy::LeastConnections => {
+                let mut best: Option<&UpstreamRuntime> = None;
+                let mut best_conns: usize = usize::MAX;
+                for node in upstreams {
+                    let candidate: &UpstreamRuntime = node.as_ref();
+                    if candidate.is_available_lazy(&mut now_cache) {
+                        let conns: usize = candidate.active_conns.load(Ordering::Relaxed);
+                        if conns < best_conns {
+                            best_conns = conns;
+                            best = Some(candidate);
+                        }
+                    }
+                }
+                best
+            }
             LoadBalanceStrategy::WeightedRoundRobin => {
+                if !weighted_ring.is_empty() {
+                    let ring_slot: usize =
+                        cursor.fetch_add(1, Ordering::Relaxed) % weighted_ring.len();
+                    let candidate: &UpstreamRuntime = upstreams[weighted_ring[ring_slot]].as_ref();
+                    if candidate.is_available_lazy(&mut now_cache) {
+                        return Some(candidate);
+                    }
+                }
                 let total_weight: usize = upstreams
                     .iter()
-                    .filter(|node: &&Arc<UpstreamRuntime>| node.is_available(now_ms))
+                    .filter(|node: &&Arc<UpstreamRuntime>| node.is_available_lazy(&mut now_cache))
                     .map(|node: &Arc<UpstreamRuntime>| node.weight.max(1) as usize)
                     .sum();
                 if total_weight == 0 {
@@ -301,12 +331,13 @@ impl CompiledRoute {
                 }
                 let mut slot: usize = cursor.fetch_add(1, Ordering::Relaxed) % total_weight;
                 for node in upstreams {
-                    if !node.is_available(now_ms) {
+                    let candidate: &UpstreamRuntime = node.as_ref();
+                    if !candidate.is_available_lazy(&mut now_cache) {
                         continue;
                     }
-                    let w: usize = node.weight.max(1) as usize;
+                    let w: usize = candidate.weight.max(1) as usize;
                     if slot < w {
-                        return Some(Arc::clone(node));
+                        return Some(candidate);
                     }
                     slot -= w;
                 }
@@ -314,33 +345,33 @@ impl CompiledRoute {
             }
             LoadBalanceStrategy::PowerOfTwoChoices => {
                 if len == 1 {
-                    let single: &Arc<UpstreamRuntime> = &upstreams[0];
-                    return single.is_available(now_ms).then(|| Arc::clone(single));
+                    let single: &UpstreamRuntime = upstreams[0].as_ref();
+                    return single.is_available_lazy(&mut now_cache).then_some(single);
                 }
                 let tick: usize = cursor.fetch_add(1, Ordering::Relaxed);
                 let idx_a: usize = tick % len;
                 let step: usize = ((tick.wrapping_mul(P2C_MIX_MULTIPLIER) >> 16) % (len - 1)) + 1;
                 let idx_b: usize = (idx_a + step) % len;
-                let node_a: &Arc<UpstreamRuntime> = &upstreams[idx_a];
-                let node_b: &Arc<UpstreamRuntime> = &upstreams[idx_b];
-                let avail_a: bool = node_a.is_available(now_ms);
-                let avail_b: bool = node_b.is_available(now_ms);
+                let node_a: &UpstreamRuntime = upstreams[idx_a].as_ref();
+                let node_b: &UpstreamRuntime = upstreams[idx_b].as_ref();
+                let avail_a: bool = node_a.is_available_lazy(&mut now_cache);
+                let avail_b: bool = node_b.is_available_lazy(&mut now_cache);
                 match (avail_a, avail_b) {
                     (true, true) => {
                         if node_a.active_conns.load(Ordering::Relaxed)
                             <= node_b.active_conns.load(Ordering::Relaxed)
                         {
-                            Some(Arc::clone(node_a))
+                            Some(node_a)
                         } else {
-                            Some(Arc::clone(node_b))
+                            Some(node_b)
                         }
                     }
-                    (true, false) => Some(Arc::clone(node_a)),
-                    (false, true) => Some(Arc::clone(node_b)),
+                    (true, false) => Some(node_a),
+                    (false, true) => Some(node_b),
                     (false, false) => upstreams
                         .iter()
-                        .find(|node: &&Arc<UpstreamRuntime>| node.is_available(now_ms))
-                        .cloned(),
+                        .map(Arc::as_ref)
+                        .find(|node: &&UpstreamRuntime| node.is_available_lazy(&mut now_cache)),
                 }
             }
         }
@@ -359,11 +390,19 @@ impl GatewayRuntime {
     ///
     /// - `Self` - Ready reverse-proxy runtime.
     pub fn new(config: GatewayConfig) -> Self {
+        let mut any_host_route: bool = false;
         let mut compiled: Vec<CompiledRoute> = config
             .get_routes()
             .iter()
             .map(|route: &GatewayRoute| {
                 let normalized_prefix: String = normalize_prefix(route.get_prefix());
+                let normalized_host: Option<String> = route
+                    .get_host()
+                    .map(|h: String| h.trim().to_owned())
+                    .filter(|h: &String| !h.is_empty());
+                if normalized_host.is_some() {
+                    any_host_route = true;
+                }
                 let upstreams: Vec<Arc<UpstreamRuntime>> = route
                     .get_upstreams()
                     .iter()
@@ -377,11 +416,28 @@ impl GatewayRuntime {
                         })
                     })
                     .collect();
+                let mut weighted_ring: Vec<usize> = Vec::new();
+                if route.get_strategy() == LoadBalanceStrategy::WeightedRoundRobin {
+                    let total_weight: usize = upstreams
+                        .iter()
+                        .map(|u: &Arc<UpstreamRuntime>| u.weight as usize)
+                        .sum();
+                    if total_weight > 0 && total_weight <= WEIGHTED_RING_MAX_LEN {
+                        weighted_ring.reserve(total_weight);
+                        for (idx, u) in upstreams.iter().enumerate() {
+                            for _ in 0..u.weight {
+                                weighted_ring.push(idx);
+                            }
+                        }
+                    }
+                }
                 let limiter: Option<TokenBucket> = route.get_rate_limit().map(TokenBucket::new);
                 CompiledRoute {
                     route: route.clone(),
                     normalized_prefix,
+                    normalized_host,
                     upstreams,
+                    weighted_ring,
                     cursor: AtomicUsize::new(0),
                     limiter,
                 }
@@ -392,16 +448,16 @@ impl GatewayRuntime {
                 .len()
                 .cmp(&a.normalized_prefix.len())
                 .then_with(|| {
-                    b.route
-                        .get_host()
+                    b.normalized_host
                         .is_some()
-                        .cmp(&a.route.get_host().is_some())
+                        .cmp(&a.normalized_host.is_some())
                 })
         });
         Self {
             config,
             routes: Arc::new(compiled),
             interceptors: Arc::new(Vec::new()),
+            any_host_route,
         }
     }
 
@@ -422,6 +478,7 @@ impl GatewayRuntime {
             config,
             routes,
             interceptors,
+            any_host_route,
         } = self;
         let mut list: Vec<SharedGatewayInterceptor> = (*interceptors).clone();
         list.push(Arc::new(interceptor));
@@ -429,6 +486,7 @@ impl GatewayRuntime {
             config,
             routes,
             interceptors: Arc::new(list),
+            any_host_route,
         }
     }
 
@@ -437,6 +495,7 @@ impl GatewayRuntime {
     /// # Returns
     ///
     /// - `&GatewayConfig` - Gateway configuration.
+    #[inline(always)]
     pub fn get_config(&self) -> &GatewayConfig {
         &self.config
     }
@@ -451,22 +510,45 @@ impl GatewayRuntime {
     /// # Returns
     ///
     /// - `Option<&CompiledRoute>` - Best matching route, or `None`.
+    #[inline]
     pub(crate) fn match_route(&self, host: Option<&str>, path: &str) -> Option<&CompiledRoute> {
         let Self { routes, .. } = self;
         for compiled in routes.iter() {
-            if let Some(required_host) = compiled.route.get_host() {
+            if !path_matches_prefix(path, &compiled.normalized_prefix) {
+                continue;
+            }
+            if let Some(ref required_host) = compiled.normalized_host {
                 let matches_host: bool = host.is_some_and(|incoming: &str| {
-                    incoming.trim().eq_ignore_ascii_case(&required_host)
+                    incoming.trim().eq_ignore_ascii_case(required_host.as_str())
                 });
                 if !matches_host {
                     continue;
                 }
             }
-            if path_matches_prefix(path, &compiled.normalized_prefix) {
-                return Some(compiled);
-            }
+            return Some(compiled);
         }
         None
+    }
+
+    /// Reports whether any route in this runtime matches `ctx` without heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one route matches.
+    #[inline]
+    pub(crate) fn has_matching_route(&self, ctx: &Context) -> bool {
+        let Self { any_host_route, .. } = self;
+        let req: &Request = ctx.get_request();
+        let host_hdr: Option<&str> = if *any_host_route {
+            request_header_back(req, HOST)
+        } else {
+            None
+        };
+        self.match_route(host_hdr, req.get_path()).is_some()
     }
 
     /// Selects the next healthy upstream URL for a `(host, path)` pair (useful for inspection/testing).
@@ -479,11 +561,12 @@ impl GatewayRuntime {
     /// # Returns
     ///
     /// - `Option<String>` - Selected upstream base URL, or `None`.
+    #[inline]
     pub fn select_target_url(&self, host: Option<&str>, path: &str) -> Option<String> {
         let route: &CompiledRoute = self.match_route(host, path)?;
         route
-            .select_upstream(gateway_now_ms())
-            .map(|node: Arc<UpstreamRuntime>| node.base_url.clone())
+            .select_upstream_ref()
+            .map(|node: &UpstreamRuntime| node.base_url.clone())
     }
 
     /// Forwards an incoming Hyperlane [`Context`] to the matched route's healthy upstream.
@@ -497,49 +580,46 @@ impl GatewayRuntime {
     ///
     /// - `bool` - `true` when a route matched and populated `ctx.response`; `false` otherwise.
     pub async fn forward(&self, ctx: &mut Context, peer_ip: Option<&str>) -> bool {
-        let Self { interceptors, .. } = self;
-        let path: String = ctx.get_request().get_path().clone();
-        let host_hdr: Option<String> = ctx.get_request().try_get_header_back(HOST);
-        let Some(compiled) = self.match_route(host_hdr.as_deref(), &path) else {
-            return false;
+        let Self {
+            interceptors,
+            any_host_route,
+            ..
+        } = self;
+        let compiled: &CompiledRoute = {
+            let req: &Request = ctx.get_request();
+            let host_for_match: Option<&str> = if *any_host_route {
+                request_header_back(req, HOST)
+            } else {
+                None
+            };
+            let Some(found) = self.match_route(host_for_match, req.get_path()) else {
+                return false;
+            };
+            found
         };
         if let Some(limiter) = &compiled.limiter
             && !limiter.try_acquire()
         {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::TooManyRequests.code())
-                .set_body(Vec::new());
+                .set_body(&[] as &[u8]);
             return true;
         }
         if ctx.get_request().get_body().len() > self.get_config().get_max_body_size() {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
-                .set_body(Vec::new());
+                .set_body(&[] as &[u8]);
             return true;
         }
-        let Some(upstream) = compiled.select_upstream(gateway_now_ms()) else {
+        let Some(upstream) = compiled.select_upstream_ref() else {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::ServiceUnavailable.code())
-                .set_body(Vec::new());
+                .set_body(&[] as &[u8]);
             return true;
         };
-        let mut query: String = String::new();
-        for (k, vals) in ctx.get_request().get_querys() {
-            for v in vals {
-                if !query.is_empty() {
-                    query.push('&');
-                }
-                query.push_str(k);
-                if !v.is_empty() {
-                    query.push('=');
-                    query.push_str(v);
-                }
-            }
-        }
-        let target_url: String = build_upstream_url(
+        let target_url: String = build_upstream_url_from_request(
             &upstream.base_url,
-            &path,
-            &query,
+            ctx.get_request(),
             &compiled.normalized_prefix,
             compiled.route.get_strip_prefix(),
         );
@@ -548,52 +628,58 @@ impl GatewayRuntime {
                 return true;
             }
         }
-        let req_body: Vec<u8> = ctx.get_request().get_body().clone();
-        let conn_vals: Vec<String> = ctx
-            .get_request()
-            .get_headers()
-            .iter()
-            .filter(|(k, _): &(&String, &RequestHeadersValue)| k.eq_ignore_ascii_case(CONNECTION))
-            .flat_map(|(_, vals): (&String, &RequestHeadersValue)| vals.iter().cloned())
-            .collect();
-        let extra_hop: HashSet<String> = if conn_vals.is_empty() {
-            HashSet::new()
+        let req: &Request = ctx.get_request();
+        let req_body: Vec<u8> = if req.get_body().is_empty() {
+            Vec::new()
         } else {
-            extract_connection_header_tokens(&conn_vals)
+            req.get_body().clone()
         };
+        let extra_hop: HashSet<String> = extract_request_connection_tokens(req);
         let mut forward_headers: HashMap<String, String> =
-            HashMap::with_capacity(ctx.get_request().get_headers().len() + 3);
-        for (name, values) in ctx.get_request().get_headers() {
-            if name.eq_ignore_ascii_case(HOST)
-                || name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH)
+            HashMap::with_capacity(req.get_headers().len() + 3);
+        for (name, values) in req.get_headers() {
+            if (name.len() == HOST.len() && name.eq_ignore_ascii_case(HOST))
+                || (name.len() == HEADER_CONTENT_LENGTH.len()
+                    && name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH))
                 || is_hop_by_hop_header(name, &extra_hop)
             {
                 continue;
             }
             if let Some(last) = values.back() {
-                forward_headers.insert(name.to_ascii_lowercase(), last.clone());
+                let key: String = if name.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+                    name.to_ascii_lowercase()
+                } else {
+                    name.clone()
+                };
+                forward_headers.insert(key, last.clone());
             }
         }
         if let Some(client_ip) = peer_ip
             && !client_ip.is_empty()
         {
-            let xff: String = match forward_headers.get(HEADER_X_FORWARDED_FOR) {
-                Some(prev) if !prev.is_empty() => format!("{prev}, {client_ip}"),
-                _ => client_ip.to_owned(),
-            };
-            forward_headers.insert(HEADER_X_FORWARDED_FOR.to_owned(), xff);
+            if let Some(prev) = forward_headers.get_mut(HEADER_X_FORWARDED_FOR) {
+                if prev.is_empty() {
+                    prev.push_str(client_ip);
+                } else {
+                    prev.reserve(2 + client_ip.len());
+                    prev.push_str(", ");
+                    prev.push_str(client_ip);
+                }
+            } else {
+                forward_headers.insert(HEADER_X_FORWARDED_FOR.to_owned(), client_ip.to_owned());
+            }
         }
-        if let Some(original_host) = host_hdr {
-            forward_headers
-                .entry(HEADER_X_FORWARDED_HOST.to_owned())
-                .or_insert(original_host);
+        if let Some(original_host) = request_header_back(req, HOST)
+            && !forward_headers.contains_key(HEADER_X_FORWARDED_HOST)
+        {
+            forward_headers.insert(HEADER_X_FORWARDED_HOST.to_owned(), original_host.to_owned());
         }
-        forward_headers
-            .entry(HEADER_X_FORWARDED_PROTO.to_owned())
-            .or_insert_with(|| PROTO_HTTP.to_owned());
+        if !forward_headers.contains_key(HEADER_X_FORWARDED_PROTO) {
+            forward_headers.insert(HEADER_X_FORWARDED_PROTO.to_owned(), PROTO_HTTP.to_owned());
+        }
         let mut builder: RequestBuilder = RequestBuilder::new();
         builder
-            .method(ctx.get_request().get_method().clone())
+            .method(req.get_method().clone())
             .url(target_url)
             .headers(forward_headers)
             .body(req_body)
@@ -609,7 +695,8 @@ impl GatewayRuntime {
         upstream.active_conns.fetch_sub(1, Ordering::Relaxed);
         match send_res {
             Ok(resp) => {
-                if resp.get_status_code() >= 502 && resp.get_status_code() <= 504 {
+                let status_code: usize = resp.get_status_code();
+                if (502..=504).contains(&status_code) {
                     upstream.record_failure(
                         self.get_config().get_circuit_failure_threshold(),
                         self.get_config().get_circuit_reset_ms(),
@@ -617,21 +704,13 @@ impl GatewayRuntime {
                 } else {
                     upstream.record_success();
                 }
-                let resp_conn_vals: Vec<String> = resp
-                    .get_headers()
-                    .iter()
-                    .filter(|(k, _): &(&String, &String)| k.eq_ignore_ascii_case(CONNECTION))
-                    .map(|(_, v): (&String, &String)| v.clone())
-                    .collect();
-                let resp_extra_hop: HashSet<String> = if resp_conn_vals.is_empty() {
-                    HashSet::new()
-                } else {
-                    extract_connection_header_tokens(&resp_conn_vals)
-                };
+                let resp_extra_hop: HashSet<String> =
+                    extract_response_connection_tokens(resp.get_headers());
                 let out_resp: &mut Response = ctx.get_mut_response();
-                out_resp.set_status_code(resp.get_status_code());
+                out_resp.set_status_code(status_code);
                 for (name, value) in resp.get_headers() {
-                    if name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH)
+                    if (name.len() == HEADER_CONTENT_LENGTH.len()
+                        && name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH))
                         || is_hop_by_hop_header(name, &resp_extra_hop)
                     {
                         continue;
@@ -652,7 +731,7 @@ impl GatewayRuntime {
                 );
                 ctx.get_mut_response()
                     .set_status_code(HttpStatus::BadGateway.code())
-                    .set_body(Vec::new());
+                    .set_body(&[] as &[u8]);
             }
         }
         true
@@ -694,6 +773,7 @@ impl GatewayPlugin {
     /// # Returns
     ///
     /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         GATEWAY_PLUGIN.get()
     }
@@ -703,6 +783,7 @@ impl GatewayPlugin {
     /// # Returns
     ///
     /// - `&GatewayRuntime` - Active reverse-proxy runtime.
+    #[inline(always)]
     pub fn get_runtime(&self) -> &GatewayRuntime {
         &self.runtime
     }
@@ -720,6 +801,7 @@ impl ServerHook for GatewayHook {
     /// # Returns
     ///
     /// - `Self` - Hook instance.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
@@ -739,11 +821,15 @@ impl ServerHook for GatewayHook {
         let Some(plugin) = GatewayPlugin::get() else {
             return Status::Continue;
         };
+        let runtime: &GatewayRuntime = plugin.get_runtime();
+        if !runtime.has_matching_route(ctx) {
+            return Status::Continue;
+        }
         let peer_ip: Option<String> = stream
             .get_peer_addr()
             .ok()
             .map(|addr: SocketAddr| addr.ip().to_string());
-        if plugin.get_runtime().forward(ctx, peer_ip.as_deref()).await {
+        if runtime.forward(ctx, peer_ip.as_deref()).await {
             let wire: ResponseData = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;

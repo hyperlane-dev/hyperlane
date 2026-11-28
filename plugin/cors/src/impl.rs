@@ -97,6 +97,7 @@ impl AllowOrigin {
     /// # Returns
     ///
     /// - `bool` - `true` when `origin` is allowed.
+    #[inline]
     pub fn is_allowed(&self, origin: &str) -> bool {
         let trimmed: &str = origin.trim();
         if trimmed.is_empty() {
@@ -108,18 +109,34 @@ impl AllowOrigin {
                 if set.contains(trimmed) {
                     return true;
                 }
+                let bytes: &[u8] = trimmed.as_bytes();
+                if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+                    return false;
+                }
+                if bytes.len() <= ORIGIN_LOWER_STACK_CAP {
+                    let mut stack: [u8; ORIGIN_LOWER_STACK_CAP] = [0u8; ORIGIN_LOWER_STACK_CAP];
+                    let mut i: usize = 0;
+                    while i < bytes.len() {
+                        stack[i] = bytes[i].to_ascii_lowercase();
+                        i += 1;
+                    }
+                    if let Ok(lower) = from_utf8(&stack[..bytes.len()]) {
+                        return set.contains(lower);
+                    }
+                }
                 set.contains(&trimmed.to_ascii_lowercase())
             }
             Self::Suffix(suffixes) => {
-                let host: String = extract_origin_host(trimmed).to_ascii_lowercase();
+                let host: &str = extract_origin_host(trimmed);
                 if host.is_empty() {
                     return false;
                 }
                 suffixes.iter().any(|suffix: &String| {
                     if let Some(bare) = suffix.strip_prefix('.') {
-                        host == bare || host.ends_with(suffix.as_str())
+                        host.eq_ignore_ascii_case(bare)
+                            || ends_with_ignore_ascii_case(host, suffix.as_str())
                     } else {
-                        host == *suffix
+                        host.eq_ignore_ascii_case(suffix.as_str())
                     }
                 })
             }
@@ -344,6 +361,7 @@ impl CompiledCors {
     /// # Returns
     ///
     /// - `&CorsConfig` - Active CORS configuration.
+    #[inline(always)]
     pub fn get_config(&self) -> &CorsConfig {
         &self.config
     }
@@ -359,6 +377,7 @@ impl CompiledCors {
     /// # Returns
     ///
     /// - `Option<&'a str>` - Header value to emit, or `None` when the origin is rejected.
+    #[inline]
     pub fn resolve_origin<'a>(&self, origin: &'a str) -> Option<&'a str> {
         let Self { config, .. } = self;
         let trimmed: &'a str = origin.trim();
@@ -391,35 +410,65 @@ impl CompiledCors {
             max_age_header,
             vary_origin,
         } = self;
-        let Some(origin) = ctx.get_request().try_get_header_back(ORIGIN) else {
-            return false;
+        let mut origin_stack: [u8; ORIGIN_LOWER_STACK_CAP] = [0u8; ORIGIN_LOWER_STACK_CAP];
+        let (
+            is_wildcard,
+            origin_stack_len,
+            origin_heap,
+            is_preflight,
+            req_headers,
+            wants_private_net,
+        ): (bool, usize, Option<String>, bool, Option<String>, bool) = {
+            let req: &Request = ctx.get_request();
+            let Some(origin) = request_header_back(req, ORIGIN) else {
+                return false;
+            };
+            let Some(allow_origin_val) = self.resolve_origin(origin) else {
+                return false;
+            };
+            let (is_wildcard, origin_stack_len, origin_heap): (bool, usize, Option<String>) =
+                if allow_origin_val == CORS_WILDCARD {
+                    (true, 0, None)
+                } else {
+                    let raw_bytes: &[u8] = allow_origin_val.as_bytes();
+                    if raw_bytes.len() <= ORIGIN_LOWER_STACK_CAP {
+                        origin_stack[..raw_bytes.len()].copy_from_slice(raw_bytes);
+                        (false, raw_bytes.len(), None)
+                    } else {
+                        (false, 0, Some(allow_origin_val.to_owned()))
+                    }
+                };
+            let is_preflight: bool = req.get_method().is_options()
+                && req
+                    .get_headers()
+                    .contains_key(ACCESS_CONTROL_REQUEST_METHOD);
+            let req_headers: Option<String> = if is_preflight && headers_header.is_none() {
+                request_header_back(req, ACCESS_CONTROL_REQUEST_HEADERS).map(str::to_owned)
+            } else {
+                None
+            };
+            let wants_private_net: bool = is_preflight
+                && config.get_allow_private_network()
+                && request_header_back(req, ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK)
+                    .is_some_and(|val: &str| val.trim().eq_ignore_ascii_case(HEADER_VALUE_TRUE));
+            (
+                is_wildcard,
+                origin_stack_len,
+                origin_heap,
+                is_preflight,
+                req_headers,
+                wants_private_net,
+            )
         };
-        let Some(allow_origin_val) = self.resolve_origin(&origin) else {
-            return false;
-        };
-        let allow_origin_owned: String = allow_origin_val.to_owned();
-        let req_method: Option<String> = ctx
-            .get_request()
-            .try_get_header_back(ACCESS_CONTROL_REQUEST_METHOD);
-        let is_preflight: bool =
-            ctx.get_request().get_method().is_options() && req_method.is_some();
-        let req_headers: Option<String> = if is_preflight {
-            ctx.get_request()
-                .try_get_header_back(ACCESS_CONTROL_REQUEST_HEADERS)
+        let allow_origin_str: &str = if is_wildcard {
+            CORS_WILDCARD
+        } else if let Some(ref owned) = origin_heap {
+            owned.as_str()
         } else {
-            None
+            from_utf8(&origin_stack[..origin_stack_len]).unwrap_or_default()
         };
-        let wants_private_net: bool = is_preflight
-            && config.get_allow_private_network()
-            && ctx
-                .get_request()
-                .try_get_header_back(ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK)
-                .is_some_and(|val: String| val.trim().eq_ignore_ascii_case(HEADER_VALUE_TRUE));
         let response: &mut Response = ctx.get_mut_response();
-        response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, &allow_origin_owned);
-        if *vary_origin {
-            merge_vary_header(response, VARY_ORIGIN);
-        }
+        response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
         if config.get_allow_credentials() {
             response.set_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
         }
@@ -438,17 +487,31 @@ impl CompiledCors {
             if wants_private_net {
                 response.set_header(ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK, HEADER_VALUE_TRUE);
             }
-            merge_vary_header(response, VARY_PREFLIGHT_METHOD);
-            merge_vary_header(response, VARY_PREFLIGHT_HEADERS);
+            if !response.has_header(VARY) {
+                let preflight_vary: &str = if *vary_origin {
+                    VARY_PREFLIGHT_WITH_ORIGIN
+                } else {
+                    VARY_PREFLIGHT_WITHOUT_ORIGIN
+                };
+                response.set_header(VARY, preflight_vary);
+            } else {
+                if *vary_origin {
+                    merge_vary_header(response, VARY_ORIGIN);
+                }
+                merge_vary_header(response, VARY_PREFLIGHT_METHOD);
+                merge_vary_header(response, VARY_PREFLIGHT_HEADERS);
+            }
             response
                 .set_status_code(HttpStatus::NoContent.code())
-                .set_body(Vec::new());
+                .set_body(&[] as &[u8]);
             return true;
+        }
+        if *vary_origin {
+            merge_vary_header(response, VARY_ORIGIN);
         }
         if let Some(expose) = expose_header {
             response.set_header(ACCESS_CONTROL_EXPOSE_HEADERS, expose);
         }
-        ctx.set_attribute(ATTR_CORS_ORIGIN_APPLIED, allow_origin_owned);
         false
     }
 
@@ -457,32 +520,54 @@ impl CompiledCors {
     /// # Arguments
     ///
     /// - `&mut Context` - Active request/response context.
+    #[inline]
     pub fn ensure_response_headers(&self, ctx: &mut Context) {
+        if ctx.get_response().has_header(ACCESS_CONTROL_ALLOW_ORIGIN) {
+            return;
+        }
         let Self {
             config,
             expose_header,
             vary_origin,
             ..
         } = self;
-        let Some(allow_origin_val) = ctx.try_get_attribute::<String, _>(ATTR_CORS_ORIGIN_APPLIED)
-        else {
-            return;
+        let mut origin_stack: [u8; ORIGIN_LOWER_STACK_CAP] = [0u8; ORIGIN_LOWER_STACK_CAP];
+        let (is_wildcard, origin_stack_len, origin_heap): (bool, usize, Option<String>) = {
+            let Some(origin) = request_header_back(ctx.get_request(), ORIGIN) else {
+                return;
+            };
+            let Some(allow_origin_val) = self.resolve_origin(origin) else {
+                return;
+            };
+            if allow_origin_val == CORS_WILDCARD {
+                (true, 0, None)
+            } else {
+                let raw_bytes: &[u8] = allow_origin_val.as_bytes();
+                if raw_bytes.len() <= ORIGIN_LOWER_STACK_CAP {
+                    origin_stack[..raw_bytes.len()].copy_from_slice(raw_bytes);
+                    (false, raw_bytes.len(), None)
+                } else {
+                    (false, 0, Some(allow_origin_val.to_owned()))
+                }
+            }
+        };
+        let allow_origin_str: &str = if is_wildcard {
+            CORS_WILDCARD
+        } else if let Some(ref owned) = origin_heap {
+            owned.as_str()
+        } else {
+            from_utf8(&origin_stack[..origin_stack_len]).unwrap_or_default()
         };
         let response: &mut Response = ctx.get_mut_response();
-        if response
-            .try_get_header_back(ACCESS_CONTROL_ALLOW_ORIGIN)
-            .is_none()
-        {
-            response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, &allow_origin_val);
-            if *vary_origin {
-                merge_vary_header(response, VARY_ORIGIN);
-            }
-            if config.get_allow_credentials() {
-                response.set_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
-            }
-            if let Some(expose) = expose_header {
-                response.set_header(ACCESS_CONTROL_EXPOSE_HEADERS, expose);
-            }
+        response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+        if *vary_origin {
+            merge_vary_header(response, VARY_ORIGIN);
+        }
+        if config.get_allow_credentials() {
+            response.set_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+        }
+        if let Some(expose) = expose_header {
+            response.set_header(ACCESS_CONTROL_EXPOSE_HEADERS, expose);
         }
     }
 }
@@ -509,6 +594,7 @@ impl CorsPlugin {
     /// # Returns
     ///
     /// - `Option<&'static Self>` - Global plugin reference, or `None`.
+    #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         CORS_PLUGIN.get()
     }
@@ -518,6 +604,7 @@ impl CorsPlugin {
     /// # Returns
     ///
     /// - `&CompiledCors` - Precompiled CORS policy.
+    #[inline(always)]
     pub fn get_compiled(&self) -> &CompiledCors {
         &self.compiled
     }
@@ -535,6 +622,7 @@ impl ServerHook for CorsRequestHook {
     /// # Returns
     ///
     /// - `Self` - Hook instance.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
@@ -575,6 +663,7 @@ impl ServerHook for CorsResponseHook {
     /// # Returns
     ///
     /// - `Self` - Hook instance.
+    #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
     }
