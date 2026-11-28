@@ -170,9 +170,7 @@ impl H3DirectState {
             Poll::Ready(Ok(())) => {
                 if is_complete && !self.get_finished() {
                     self.set_finished(true);
-                    if let Some(mut stream) = self.get_mut_send_stream().take() {
-                        let _: Result<(), _> = stream.finish();
-                    }
+                    let _: Option<QuicSendStream> = self.get_mut_send_stream().take();
                 }
                 Poll::Ready(Ok(consumed))
             }
@@ -498,9 +496,7 @@ impl AsyncWrite for H3DirectTransport {
             Poll::Ready(Ok(())) => {
                 if is_complete && !state.finished {
                     state.finished = true;
-                    if let Some(mut stream) = state.send_stream.take() {
-                        let _: Result<(), _> = stream.finish();
-                    }
+                    let _: Option<QuicSendStream> = state.send_stream.take();
                 }
                 Poll::Ready(Ok(accepted))
             }
@@ -565,9 +561,7 @@ impl AsyncWrite for H3DirectTransport {
         }
         if !state.finished {
             state.finished = true;
-            if let Some(mut stream) = state.send_stream.take() {
-                let _: Result<(), _> = stream.finish();
-            }
+            let _: Option<QuicSendStream> = state.send_stream.take();
         }
         Poll::Ready(Ok(()))
     }

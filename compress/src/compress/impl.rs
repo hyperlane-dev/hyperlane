@@ -119,10 +119,10 @@ impl Compress {
     where
         H: AsRef<str>,
     {
-        let mut brotli: Option<f32> = None;
-        let mut gzip: Option<f32> = None;
-        let mut deflate: Option<f32> = None;
-        let mut wildcard: Option<f32> = None;
+        let mut brotli: Option<u16> = None;
+        let mut gzip: Option<u16> = None;
+        let mut deflate: Option<u16> = None;
+        let mut wildcard: Option<u16> = None;
         for item in header.as_ref().split(ACCEPT_ENCODING_SEPARATOR) {
             let Some((coding, quality)) = Self::split_accept_item(item) else {
                 continue;
@@ -139,15 +139,15 @@ impl Compress {
                 deflate = Some(quality);
             }
         }
-        let candidates: [(Self, Option<f32>); 3] = [
+        let candidates: [(Self, Option<u16>); 3] = [
             (Self::Br, brotli),
             (Self::Gzip, gzip),
             (Self::Deflate, deflate),
         ];
         let mut best: Option<Self> = None;
-        let mut best_quality: f32 = 0.0;
+        let mut best_quality: u16 = 0;
         for (coding, quality) in candidates {
-            let quality: f32 = quality.or(wildcard).unwrap_or(0.0);
+            let quality: u16 = quality.or(wildcard).unwrap_or(0);
             if quality <= best_quality {
                 continue;
             }
@@ -157,12 +157,10 @@ impl Compress {
         best
     }
 
-    /// Splits one entry of an `Accept-Encoding` field value into its coding and quality.
+    /// Splits one entry of an `Accept-Encoding` field value into its coding and scaled quality (`0..=1000`).
     ///
-    /// A quality that is absent counts as `1`, and a quality that is present but
-    /// does not parse as a number inside the unit interval refuses the entry,
-    /// because a client that cannot say how much it wants a coding cannot be
-    /// answered with it.
+    /// A quality that is absent counts as `1000` (`1.0`), and a quality that is present but
+    /// does not match RFC 9110 Section 12.4.2 grammar refuses the entry.
     ///
     /// # Arguments
     ///
@@ -170,10 +168,9 @@ impl Compress {
     ///
     /// # Returns
     ///
-    /// - `Option<(&str, f32)>` - The coding and its quality, or `None` when the
-    ///   entry names no coding or carries a quality the interval does not hold.
+    /// - `Option<(&str, u16)>` - The coding and its scaled quality (`0..=1000`), or `None` when invalid.
     #[inline]
-    fn split_accept_item(item: &str) -> Option<(&str, f32)> {
+    fn split_accept_item(item: &str) -> Option<(&str, u16)> {
         let (coding, parameters): (&str, &str) = match item.split_once(PARAMETER_SEPARATOR) {
             Some((coding, parameters)) => (coding, parameters),
             None => (item, EMPTY_STR),
@@ -182,6 +179,9 @@ impl Compress {
         if coding.is_empty() {
             return None;
         }
+        if parameters.is_empty() {
+            return Some((coding, DEFAULT_QUALITY_MILLI));
+        }
         for parameter in parameters.split(PARAMETER_SEPARATOR) {
             let Some((name, value)) = parameter.split_once(PARAMETER_ASSIGN) else {
                 continue;
@@ -189,17 +189,13 @@ impl Compress {
             if !name.trim().eq_ignore_ascii_case(ACCEPT_ENCODING_QUALITY) {
                 continue;
             }
-            let quality_text: &str = value.trim();
-            if !Self::is_valid_qvalue(quality_text) {
-                return None;
-            }
-            let quality: f32 = quality_text.parse().ok()?;
+            let quality: u16 = Self::parse_qvalue(value.trim())?;
             return Some((coding, quality));
         }
-        Some((coding, DEFAULT_QUALITY))
+        Some((coding, DEFAULT_QUALITY_MILLI))
     }
 
-    /// Validates an RFC 9110 Section 12.4.2 quality value (`qvalue`).
+    /// Validates and parses an RFC 9110 Section 12.4.2 quality value (`qvalue`) into `0..=1000`.
     ///
     /// # Arguments
     ///
@@ -207,19 +203,29 @@ impl Compress {
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when the value matches `0[.0-9{0,3}]` or `1[.0{0,3}]`.
+    /// - `Option<u16>` - Scaled quality in `0..=1000`, or `None` when syntactically invalid.
     #[inline(always)]
-    fn is_valid_qvalue(value: &str) -> bool {
+    fn parse_qvalue(value: &str) -> Option<u16> {
         let bytes: &[u8] = value.as_bytes();
         match bytes {
-            [b'0'] | [b'1'] => true,
-            [b'0', b'.', frac @ ..] if frac.len() <= 3 => {
-                frac.iter().all(|byte: &u8| byte.is_ascii_digit())
+            [b'0'] => Some(0),
+            [b'1'] => Some(1000),
+            [b'0', b'.'] => Some(0),
+            [b'0', b'.', d1] if d1.is_ascii_digit() => Some(u16::from(d1 - b'0') * 100),
+            [b'0', b'.', d1, d2] if d1.is_ascii_digit() && d2.is_ascii_digit() => {
+                Some(u16::from(d1 - b'0') * 100 + u16::from(d2 - b'0') * 10)
             }
-            [b'1', b'.', frac @ ..] if frac.len() <= 3 => {
-                frac.iter().all(|byte: &u8| *byte == b'0')
+            [b'0', b'.', d1, d2, d3]
+                if d1.is_ascii_digit() && d2.is_ascii_digit() && d3.is_ascii_digit() =>
+            {
+                Some(u16::from(d1 - b'0') * 100 + u16::from(d2 - b'0') * 10 + u16::from(d3 - b'0'))
             }
-            _ => false,
+            [b'1', b'.', frac @ ..]
+                if frac.len() <= 3 && frac.iter().all(|byte: &u8| *byte == b'0') =>
+            {
+                Some(1000)
+            }
+            _ => None,
         }
     }
 

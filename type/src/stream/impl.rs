@@ -416,13 +416,134 @@ impl Stream {
         let config: RequestConfig = *self.get_request_config();
         let buffer_size: usize = config.get_buffer_size();
         let max_path_size: usize = config.get_max_path_size();
-        // Move read-ahead storage and its valid window into the reader instead
-        // of allocating and copying the remaining pipeline for every request.
-        let start: usize = self.get_leftover_start();
-        let end: usize = self.get_leftover_end();
-        let buffer: Vec<u8> = mem::take(self.get_mut_leftover());
+        // Fast path: when no pipelined leftover bytes exist, read directly into an
+        // uninitialized stack buffer inside `poll_fn` (zero future size overhead,
+        // zero idle connection memory, zero `READ_BUFFER_POOL` TLS churn).
+        let mut start: usize = self.get_leftover_start();
+        let mut end: usize = self.get_leftover_end();
+        let mut buffer: Vec<u8> = mem::take(self.get_mut_leftover());
         self.set_leftover_start(0);
         self.set_leftover_end(0);
+        let mut pre_parsed_framing: Option<RequestFraming> = None;
+        if start >= end {
+            if !buffer.is_empty() {
+                return_read_buffer(buffer);
+            }
+            let read_cap: usize = buffer_size.clamp(1, STACK_READ_BUF_SIZE);
+            let fast_outcome: FastHttpRead = {
+                let Stream {
+                    stream,
+                    line_buffer,
+                    ..
+                } = self;
+                line_buffer.clear();
+                future::poll_fn(|cx: &mut Context<'_>| {
+                    let mut stack_buf: [MaybeUninit<u8>; STACK_READ_BUF_SIZE] =
+                        [const { MaybeUninit::uninit() }; STACK_READ_BUF_SIZE];
+                    let mut read_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack_buf[..read_cap]);
+                    match Pin::new(&mut **stream).poll_read(cx, &mut read_buf) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(Err(error)) => Poll::Ready(Err(RequestError::from(error))),
+                        Poll::Ready(Ok(())) => {
+                            let filled: &[u8] = read_buf.filled();
+                            let filled_len: usize = filled.len();
+                            if filled_len == 0 {
+                                return Poll::Ready(Err(RequestError::ClientClosedConnection(
+                                    HttpStatus::BadRequest,
+                                )));
+                            }
+                            match request.parse_http_head_from_slice(filled, &config, line_buffer) {
+                                Err(error) => Poll::Ready(Err(error)),
+                                Ok(Some((RequestFraming::Fixed(content_size), consumed))) => {
+                                    let avail: usize = filled_len - consumed;
+                                    if content_size <= avail {
+                                        if content_size > 0 {
+                                            let body: &mut RequestBody = request.get_mut_body();
+                                            body.clear();
+                                            body.extend_from_slice(
+                                                &filled[consumed..consumed + content_size],
+                                            );
+                                        }
+                                        let after_body: usize = consumed + content_size;
+                                        if after_body < filled_len {
+                                            let mut pooled: Vec<u8> =
+                                                take_read_buffer(buffer_size.max(filled_len));
+                                            pooled[after_body..filled_len]
+                                                .copy_from_slice(&filled[after_body..filled_len]);
+                                            Poll::Ready(Ok(FastHttpRead::CompleteWithLeftover(
+                                                pooled, after_body, filled_len,
+                                            )))
+                                        } else {
+                                            Poll::Ready(Ok(FastHttpRead::Complete))
+                                        }
+                                    } else {
+                                        let pooled: Vec<u8> = if avail > 0 {
+                                            let mut buf: Vec<u8> =
+                                                take_read_buffer(buffer_size.max(avail));
+                                            buf[..avail]
+                                                .copy_from_slice(&filled[consumed..filled_len]);
+                                            buf
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        Poll::Ready(Ok(FastHttpRead::BodyPending(
+                                            RequestFraming::Fixed(content_size),
+                                            pooled,
+                                            avail,
+                                        )))
+                                    }
+                                }
+                                Ok(Some((RequestFraming::Chunked, consumed))) => {
+                                    let avail: usize = filled_len - consumed;
+                                    let pooled: Vec<u8> = if avail > 0 {
+                                        let mut buf: Vec<u8> =
+                                            take_read_buffer(buffer_size.max(avail));
+                                        buf[..avail].copy_from_slice(&filled[consumed..filled_len]);
+                                        buf
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    Poll::Ready(Ok(FastHttpRead::BodyPending(
+                                        RequestFraming::Chunked,
+                                        pooled,
+                                        avail,
+                                    )))
+                                }
+                                Ok(None) => {
+                                    let mut pooled: Vec<u8> =
+                                        take_read_buffer(buffer_size.max(filled_len));
+                                    pooled[..filled_len].copy_from_slice(filled);
+                                    Poll::Ready(Ok(FastHttpRead::IncompleteHead(
+                                        pooled, filled_len,
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                })
+                .await?
+            };
+            match fast_outcome {
+                FastHttpRead::Complete => return Ok(()),
+                FastHttpRead::CompleteWithLeftover(pooled, leftover_start, leftover_end) => {
+                    self.set_leftover(pooled);
+                    self.set_leftover_start(leftover_start);
+                    self.set_leftover_end(leftover_end);
+                    return Ok(());
+                }
+                FastHttpRead::BodyPending(framing, pooled, avail) => {
+                    buffer = pooled;
+                    start = 0;
+                    end = avail;
+                    pre_parsed_framing = Some(framing);
+                }
+                FastHttpRead::IncompleteHead(pooled, filled_len) => {
+                    buffer = pooled;
+                    start = 0;
+                    end = filled_len;
+                }
+            }
+        }
         // Split the borrow of the stream: the reader takes the transport, the
         // line buffers are separate fields, so both can be held at once.
         let Stream {
@@ -434,64 +555,76 @@ impl Stream {
         let mut reader: PooledReader<'_> = PooledReader::new(stream, buffer, buffer_size);
         reader.set_start(start);
         reader.set_end(end);
-        line_buffer.clear();
-        let filled_len: usize = future::poll_fn(|cx: &mut Context<'_>| {
-            Pin::new(&mut reader).poll_fill_buf(cx).map_ok(<[u8]>::len)
-        })
-        .await?;
-        if filled_len == 0 {
-            return Err(RequestError::ClientClosedConnection(HttpStatus::BadRequest));
-        }
-        let fast_framing: Option<RequestFraming> = {
-            let slice: &[u8] = &reader.get_buffer()[reader.get_start()..reader.get_end()];
-            match request.parse_http_head_from_slice(slice, &config, line_buffer)? {
-                Some((framing, consumed)) => {
-                    Pin::new(&mut reader).consume(consumed);
-                    Some(framing)
-                }
-                None => None,
-            }
-        };
-        let framing: RequestFraming = match fast_framing {
+        let framing: RequestFraming = match pre_parsed_framing {
             Some(framing) => framing,
             None => {
-                let max_request_line: usize = if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE
-                {
-                    usize::MAX
-                } else {
-                    max_path_size.saturating_add(HTTP_REQUEST_LINE_OVERHEAD)
-                };
-                let line_len: usize = read_http_line_bounded(
-                    &mut reader,
-                    line_buffer,
-                    max_request_line,
-                    RequestError::RequestTooLong(HttpStatus::URITooLong),
-                )
+                line_buffer.clear();
+                let filled_len: usize = future::poll_fn(|cx: &mut Context<'_>| {
+                    Pin::new(&mut reader).poll_fill_buf(cx).map_ok(<[u8]>::len)
+                })
                 .await?;
-                if line_len == 0 {
+                if filled_len == 0 {
                     return Err(RequestError::ClientClosedConnection(HttpStatus::BadRequest));
                 }
-                let (method, path, version): (RequestMethod, &str, RequestVersion) =
-                    Request::get_http_first_line(line_buffer)?;
-                Request::check_http_path_size(path, max_path_size)?;
-                let (query_index, hash_index): (Option<usize>, Option<usize>) =
-                    Request::find_path_separators(path);
-                let query: &str = Request::get_http_query(path, query_index, hash_index);
-                let max_query_count: usize = if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE
-                {
-                    usize::MAX
-                } else {
-                    HTTP_MAX_QUERY_PARAM_COUNT
+                let fast_framing: Option<RequestFraming> = {
+                    let slice: &[u8] = &reader.get_buffer()[reader.get_start()..reader.get_end()];
+                    match request.parse_http_head_from_slice(slice, &config, line_buffer)? {
+                        Some((framing, consumed)) => {
+                            Pin::new(&mut reader).consume(consumed);
+                            Some(framing)
+                        }
+                        None => None,
+                    }
                 };
-                Request::fill_http_querys(query, request.get_mut_querys(), max_query_count)?;
-                let path_slice: &str = Request::get_http_path(path, query_index, hash_index);
-                request.get_mut_path().push_str(path_slice);
-                request.set_version(version);
-                let framing: RequestFraming = request
-                    .get_http_headers(&mut reader, &config, header_line_buffer)
-                    .await?;
-                request.set_method(method);
-                framing
+                match fast_framing {
+                    Some(framing) => framing,
+                    None => {
+                        let max_request_line: usize =
+                            if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
+                                usize::MAX
+                            } else {
+                                max_path_size.saturating_add(HTTP_REQUEST_LINE_OVERHEAD)
+                            };
+                        let line_len: usize = read_http_line_bounded(
+                            &mut reader,
+                            line_buffer,
+                            max_request_line,
+                            RequestError::RequestTooLong(HttpStatus::URITooLong),
+                        )
+                        .await?;
+                        if line_len == 0 {
+                            return Err(RequestError::ClientClosedConnection(
+                                HttpStatus::BadRequest,
+                            ));
+                        }
+                        let (method, path, version): (RequestMethod, &str, RequestVersion) =
+                            Request::get_http_first_line(line_buffer)?;
+                        Request::check_http_path_size(path, max_path_size)?;
+                        let (query_index, hash_index): (Option<usize>, Option<usize>) =
+                            Request::find_path_separators(path);
+                        let query: &str = Request::get_http_query(path, query_index, hash_index);
+                        let max_query_count: usize =
+                            if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
+                                usize::MAX
+                            } else {
+                                HTTP_MAX_QUERY_PARAM_COUNT
+                            };
+                        Request::fill_http_querys(
+                            query,
+                            request.get_mut_querys(),
+                            max_query_count,
+                        )?;
+                        let path_slice: &str =
+                            Request::get_http_path(path, query_index, hash_index);
+                        request.get_mut_path().push_str(path_slice);
+                        request.set_version(version);
+                        let framing: RequestFraming = request
+                            .get_http_headers(&mut reader, &config, header_line_buffer)
+                            .await?;
+                        request.set_method(method);
+                        framing
+                    }
+                }
             }
         };
         match framing {

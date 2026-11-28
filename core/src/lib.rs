@@ -58,7 +58,7 @@ use std::{
 };
 
 use {
-    bytes::Bytes,
+    bytes::{Buf, Bytes},
     futures::{FutureExt, StreamExt, stream::FuturesUnordered},
     h2::{
         Reason,

@@ -37,8 +37,8 @@ pub(crate) const ACCEPT_ENCODING_WILDCARD: &str = "*";
 /// The parameter name that carries the relative quality of a coding.
 pub(crate) const ACCEPT_ENCODING_QUALITY: &str = "q";
 
-/// The quality a coding counts as when the field names no `q` parameter for it.
-pub(crate) const DEFAULT_QUALITY: f32 = 1.0;
+/// The quality (scaled by 1000) a coding counts as when no `q` parameter is present.
+pub(crate) const DEFAULT_QUALITY_MILLI: u16 = 1000;
 
 /// Maximum decompressed output size permitted per decode call to defend against decompression bombs.
 pub(crate) const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;

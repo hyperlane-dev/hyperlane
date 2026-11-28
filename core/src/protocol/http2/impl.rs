@@ -1,5 +1,150 @@
 use super::*;
 
+/// Inherent implementation of [`H2BodyBuf`].
+impl H2BodyBuf {
+    /// Creates an empty HTTP/2 DATA payload buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - An empty [`H2BodyBuf`].
+    #[inline(always)]
+    pub(super) fn empty() -> Self {
+        Self::Empty
+    }
+
+    /// Copies a response body slice into an inline or pooled HTTP/2 DATA buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - The response body slice to copy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - An inline buffer for small payloads or a pooled buffer for larger ones.
+    #[inline(always)]
+    pub(super) fn from_slice(bytes: &[u8]) -> Self {
+        let len: usize = bytes.len();
+        if len == 0 {
+            return Self::Empty;
+        }
+        if len <= H2_INLINE_BODY_CAP {
+            let mut data: [MaybeUninit<u8>; H2_INLINE_BODY_CAP] =
+                [const { MaybeUninit::uninit() }; H2_INLINE_BODY_CAP];
+            // SAFETY: `len <= H2_INLINE_BODY_CAP` and `MaybeUninit<u8>` has identical layout to `u8`.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), data.as_mut_ptr().cast::<u8>(), len);
+            }
+            return Self::Inline {
+                data,
+                pos: 0,
+                len: len as u8,
+            };
+        }
+        let mut buf: Vec<u8> = H2_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            pool.borrow_mut()
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(len))
+        });
+        buf.clear();
+        buf.extend_from_slice(bytes);
+        Self::Pooled { buf, pos: 0 }
+    }
+}
+
+/// Implements [`Buf`] for [`H2BodyBuf`].
+impl Buf for H2BodyBuf {
+    /// Reports the number of unread bytes remaining in this buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Remaining byte count.
+    #[inline(always)]
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline { pos, len, .. } => usize::from(*len - *pos),
+            Self::Pooled { buf, pos } => buf.len() - *pos,
+        }
+    }
+
+    /// Returns the currently readable contiguous slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Remaining bytes ready for HTTP/2 framing.
+    #[inline(always)]
+    fn chunk(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { data, pos, len } => {
+                let start: usize = usize::from(*pos);
+                let end: usize = usize::from(*len);
+                // SAFETY: `data[0..end]` was initialized in `from_slice`, and `start <= end <= H2_INLINE_BODY_CAP`.
+                unsafe { slice::from_raw_parts(data.as_ptr().cast::<u8>().add(start), end - start) }
+            }
+            Self::Pooled { buf, pos } => &buf[*pos..],
+        }
+    }
+
+    /// Advances the internal read cursor by `cnt` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of bytes consumed by the HTTP/2 framer.
+    #[inline(always)]
+    fn advance(&mut self, cnt: usize) {
+        match self {
+            Self::Empty => {}
+            Self::Inline { pos, len, .. } => {
+                let step: usize = cnt.min(usize::from(*len - *pos));
+                *pos += step as u8;
+            }
+            Self::Pooled { buf, pos } => {
+                let step: usize = cnt.min(buf.len() - *pos);
+                *pos += step;
+            }
+        }
+    }
+}
+
+/// Implements [`fmt::Debug`] for [`H2BodyBuf`].
+impl fmt::Debug for H2BodyBuf {
+    /// Formats the remaining payload length for diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::Formatter<'_>` - The destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("H2BodyBuf")
+            .field("remaining", &self.remaining())
+            .finish()
+    }
+}
+
+/// Returns pooled heap storage back to [`H2_BODY_POOL`] when a large DATA buffer drops.
+impl Drop for H2BodyBuf {
+    /// Recycles bounded backing vectors into the worker-local pool.
+    fn drop(&mut self) {
+        if let Self::Pooled { buf, .. } = self {
+            let mut owned: Vec<u8> = mem::take(buf);
+            if owned.capacity() > 0 && owned.capacity() <= MAX_POOLED_BUFFER_CAPACITY {
+                owned.clear();
+                H2_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+                    let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+                    if pool.len() < MAX_POOLED_H2_BODIES {
+                        pool.push(owned);
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Inherent implementation of [`H2DirectState`].
 impl H2DirectState {
     /// Reinitializes pooled state for a new HTTP/2 request stream while retaining buffer capacity.
@@ -112,7 +257,8 @@ impl H2DirectState {
                     let end: usize = start + take;
                     let new_len: usize = self.get_body_len() + take;
                     let is_final: bool = self.try_get_announced_len() == Some(new_len);
-                    let chunk: Bytes = Bytes::copy_from_slice(&self.get_pending_body()[start..end]);
+                    let chunk: H2BodyBuf =
+                        H2BodyBuf::from_slice(&self.get_pending_body()[start..end]);
                     let Some(send_stream) = self.get_mut_send_stream().as_mut() else {
                         return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
                     };
@@ -203,7 +349,7 @@ impl H2DirectState {
             Poll::Ready(Some(Ok(capacity))) if capacity > 0 => {
                 let take: usize = capacity.min(body_bytes.len());
                 let is_final: bool = self.try_get_announced_len() == Some(take);
-                let chunk: Bytes = Bytes::copy_from_slice(&body_bytes[..take]);
+                let chunk: H2BodyBuf = H2BodyBuf::from_slice(&body_bytes[..take]);
                 if let Err(error) = send_stream.send_data(chunk, is_final) {
                     return Err(self.fail(&error.to_string()));
                 }
@@ -538,7 +684,7 @@ impl AsyncWrite for H2DirectTransport {
                     let take: usize = capacity.min(bytes.len());
                     let new_len: usize = current_body_len + take;
                     let is_final: bool = announced_len == Some(new_len);
-                    let chunk: Bytes = Bytes::copy_from_slice(&bytes[..take]);
+                    let chunk: H2BodyBuf = H2BodyBuf::from_slice(&bytes[..take]);
                     let Some(send_stream) = state.send_stream.as_mut() else {
                         return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
                     };
@@ -622,7 +768,7 @@ impl AsyncWrite for H2DirectTransport {
         if !state.finished {
             state.finished = true;
             if let Some(mut send_stream) = state.send_stream.take()
-                && let Err(error) = send_stream.send_data(Bytes::new(), true)
+                && let Err(error) = send_stream.send_data(H2BodyBuf::empty(), true)
             {
                 return Poll::Ready(Err(state.fail(&error.to_string())));
             }

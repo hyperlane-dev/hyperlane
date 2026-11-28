@@ -139,3 +139,12 @@ pub(crate) const HTTP_HEADER_VALUE_VALID_TABLE: [bool; 256] = {
     }
     table
 };
+
+/// Broadcast `0x01` byte pattern used for 8-byte SWAR zero-byte detection.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// Broadcast `0x80` byte pattern used for 8-byte SWAR high-bit masks.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// Broadcast `0x20` byte pattern used for 8-byte SWAR printable-ASCII lower-bound checks.
+pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;

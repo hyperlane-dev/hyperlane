@@ -226,6 +226,51 @@ pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, Reque
     Ok(None)
 }
 
+/// Finds the next `\n` byte offset inside `bytes` using 8-byte SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Slice to search.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Relative index of the first `\n` byte, if present.
+#[inline(always)]
+fn find_lf_swar(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut index: usize = 0;
+    while index + 8 <= len {
+        let word: u64 = u64::from_ne_bytes([
+            bytes[index],
+            bytes[index + 1],
+            bytes[index + 2],
+            bytes[index + 3],
+            bytes[index + 4],
+            bytes[index + 5],
+            bytes[index + 6],
+            bytes[index + 7],
+        ]);
+        let xored: u64 = word ^ REQ_SWAR_LF_MASK;
+        let has_match: u64 = xored.wrapping_sub(REQ_SWAR_LO_ONES) & !xored & REQ_SWAR_HI_BITS;
+        if has_match != 0 {
+            let bit_index: usize = if cfg!(target_endian = "little") {
+                has_match.trailing_zeros() as usize
+            } else {
+                has_match.leading_zeros() as usize
+            };
+            return Some(index + (bit_index >> 3));
+        }
+        index += 8;
+    }
+    while index < len {
+        if bytes[index] == b'\n' {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
 /// Locate `\r\n\r\n` (end of response headers) starting at `start`.
 ///
 /// # Arguments
@@ -237,15 +282,18 @@ pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, Reque
 ///
 /// - `Option<usize>`: The absolute offset of the terminator, or `None` when absent.
 pub(crate) fn find_double_crlf(data: &[u8], start: usize) -> Option<usize> {
-    let search_data: &[u8] = &data[start..];
-    for i in 0..search_data.len().saturating_sub(3) {
-        if search_data[i] == b'\r'
-            && search_data[i + 1] == b'\n'
-            && search_data[i + 2] == b'\r'
-            && search_data[i + 3] == b'\n'
-        {
-            return Some(start + i);
+    let len: usize = data.len();
+    if len.saturating_sub(start) < 4 {
+        return None;
+    }
+    let mut pos: usize = start + 1;
+    while pos + 2 < len {
+        let rel: usize = find_lf_swar(&data[pos..len - 2])?;
+        let lf_idx: usize = pos + rel;
+        if data[lf_idx - 1] == b'\r' && data[lf_idx + 1] == b'\r' && data[lf_idx + 2] == b'\n' {
+            return Some(lf_idx - 1);
         }
+        pos = lf_idx + 1;
     }
     None
 }
@@ -292,11 +340,18 @@ pub(crate) fn find_pattern_case_insensitive(haystack: &[u8], needle: &[u8]) -> O
 ///
 /// - `Option<usize>`: The absolute offset of the terminator, or `None` when absent.
 pub(crate) fn find_crlf(data: &[u8], start: usize) -> Option<usize> {
-    let search_data: &[u8] = &data[start..];
-    for i in 0..search_data.len().saturating_sub(1) {
-        if search_data[i] == b'\r' && search_data[i + 1] == b'\n' {
-            return Some(start + i);
+    let len: usize = data.len();
+    if len.saturating_sub(start) < 2 {
+        return None;
+    }
+    let mut pos: usize = start + 1;
+    while pos < len {
+        let rel: usize = find_lf_swar(&data[pos..])?;
+        let lf_idx: usize = pos + rel;
+        if data[lf_idx - 1] == b'\r' {
+            return Some(lf_idx - 1);
         }
+        pos = lf_idx + 1;
     }
     None
 }
@@ -310,6 +365,7 @@ pub(crate) fn find_crlf(data: &[u8], start: usize) -> Option<usize> {
 /// # Returns
 ///
 /// - `Result<Option<usize>, RequestError>` - The declared length, absence, or invalid framing.
+#[cfg(test)]
 pub(crate) fn get_content_length(response_bytes: &[u8]) -> Result<Option<usize>, RequestError> {
     let value: Option<&[u8]> = response_header_value(
         response_bytes,
@@ -336,6 +392,7 @@ pub(crate) fn get_content_length(response_bytes: &[u8]) -> Result<Option<usize>,
 /// # Returns
 ///
 /// - `Result<bool, RequestError>` - Whether chunked framing is present, or an error for unsupported coding.
+#[cfg(test)]
 pub(crate) fn is_chunked_encoding(headers_bytes: &[u8]) -> Result<bool, RequestError> {
     let name: &[u8] = &TRANSFER_ENCODING_PATTERN[..TRANSFER_ENCODING_PATTERN.len() - 1];
     match response_header_value(headers_bytes, name)? {
@@ -482,6 +539,7 @@ pub(crate) fn validate_header_block<'a>(
 /// # Returns
 ///
 /// - `Result<Option<&'a [u8]>, RequestError>` - The trimmed value, absence, or invalid or duplicate fields.
+#[cfg(test)]
 pub(crate) fn response_header_value<'a>(
     headers_bytes: &'a [u8],
     field_name: &[u8],
@@ -573,12 +631,70 @@ pub(crate) fn parse_response_headers(
     {
         return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
     }
+    let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
+    let cl_name: &[u8] = &CONTENT_LENGTH_PATTERN[..CONTENT_LENGTH_PATTERN.len() - 1];
+    let te_name: &[u8] = &TRANSFER_ENCODING_PATTERN[..TRANSFER_ENCODING_PATTERN.len() - 1];
+    let loc_name: &[u8] = LOCATION.as_bytes();
+    let mut cl_raw: Option<&[u8]> = None;
+    let mut te_raw: Option<&[u8]> = None;
+    let mut loc_raw: Option<&[u8]> = None;
+    let mut pos: usize = 0;
+    while pos < headers_bytes.len() {
+        let end: usize = find_crlf(headers_bytes, pos).unwrap_or(headers_bytes.len());
+        let line: &[u8] = &headers_bytes[pos..end];
+        if line.is_empty() {
+            break;
+        }
+        if !(pos == 0 && line.starts_with(HTTP_STATUS_PREFIX)) {
+            let separator: usize = line
+                .iter()
+                .position(|byte: &u8| *byte == COLON_U8)
+                .ok_or_else(|| RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()))?;
+            let name: &[u8] = &line[..separator];
+            let raw_value: &[u8] = &line[separator + 1..];
+            if !is_valid_header_name(name) || !is_valid_header_value(raw_value) {
+                return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+            }
+            if !is_head && name.eq_ignore_ascii_case(cl_name) {
+                if cl_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                cl_raw = Some(raw_value.trim_ascii());
+            } else if !is_head && name.eq_ignore_ascii_case(te_name) {
+                if te_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                te_raw = Some(raw_value.trim_ascii());
+            } else if is_redirect_status && name.eq_ignore_ascii_case(loc_name) {
+                if loc_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                loc_raw = Some(raw_value.trim_ascii());
+            }
+        }
+        if end == headers_bytes.len() {
+            break;
+        }
+        pos = end + HTTP_BR_BYTES.len();
+    }
     let framing: ResponseFraming = if is_head {
-        let _: Option<&[u8]> = response_header_value(headers_bytes, &[])?;
         ResponseFraming::Fixed(0)
     } else {
-        let length: Option<usize> = get_content_length(headers_bytes)?;
-        let chunked: bool = is_chunked_encoding(headers_bytes)?;
+        let length: Option<usize> = match cl_raw {
+            Some(bytes) => {
+                let parsed: usize = parse_decimal_bytes(bytes)?;
+                if parsed > isize::MAX as usize {
+                    return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let chunked: bool = match te_raw {
+            Some(value) if value.eq_ignore_ascii_case(CHUNKED_PATTERN) => true,
+            Some(_) => return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned())),
+            None => false,
+        };
         match (length, chunked) {
             (Some(_), true) => {
                 return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
@@ -603,11 +719,7 @@ pub(crate) fn parse_response_headers(
     if status_code < HttpStatus::Ok.code() {
         return Ok(None);
     }
-    let redirect: Option<Vec<u8>> = if [301, 302, 303, 307, 308].contains(&status_code) {
-        response_header_value(headers_bytes, LOCATION.as_bytes())?.map(<[u8]>::to_vec)
-    } else {
-        None
-    };
+    let redirect: Option<Vec<u8>> = loc_raw.map(<[u8]>::to_vec);
     Ok(Some((framing, redirect)))
 }
 
