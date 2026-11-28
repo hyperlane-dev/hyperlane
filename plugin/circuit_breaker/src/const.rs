@@ -1,0 +1,50 @@
+/// Context attribute key storing the active circuit-breaker tracking token.
+pub const ATTR_CIRCUIT_BREAKER_TOKEN: &str = "hyperlane_plugin_circuit_breaker_token";
+
+/// Default failure-rate threshold (`0.5` = 50% failures open the circuit).
+pub const DEFAULT_FAILURE_RATE_THRESHOLD: f64 = 0.5;
+
+/// Default minimum requests in the sliding window before evaluating the failure rate.
+pub const DEFAULT_MINIMUM_REQUESTS: u64 = 20;
+
+/// Default sliding-window duration in milliseconds (10 seconds).
+pub const DEFAULT_WINDOW_MS: u64 = 10_000;
+
+/// Default number of atomic buckets partitioning the sliding window ring.
+pub const DEFAULT_BUCKET_COUNT: usize = 10;
+
+/// Default cooldown duration in milliseconds while the circuit stays `Open` (30 seconds).
+pub const DEFAULT_OPEN_DURATION_MS: u64 = 30_000;
+
+/// Default maximum concurrent probe requests admitted while `HalfOpen`.
+pub const DEFAULT_HALF_OPEN_MAX_PROBES: u32 = 3;
+
+/// Default consecutive probe successes required to close a `HalfOpen` circuit.
+pub const DEFAULT_HALF_OPEN_SUCCESS_THRESHOLD: u32 = 2;
+
+/// Default `Retry-After` header value in seconds on open-circuit `503` responses.
+pub const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
+
+/// Default response body emitted when a circuit is open.
+pub const DEFAULT_OPEN_BODY: &[u8] = b"Circuit Open";
+
+/// Default `Content-Type` header emitted on open-circuit `503` responses.
+pub const DEFAULT_OPEN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+/// Atomic state tag representing [`CircuitState::Closed`].
+pub(crate) const STATE_CLOSED: u8 = 0;
+
+/// Atomic state tag representing [`CircuitState::Open`].
+pub(crate) const STATE_OPEN: u8 = 1;
+
+/// Atomic state tag representing [`CircuitState::HalfOpen`].
+pub(crate) const STATE_HALF_OPEN: u8 = 2;
+
+/// Minimum HTTP status code treated as a server failure by the default predicate (`500`).
+pub(crate) const DEFAULT_FAILURE_STATUS_MIN: usize = 500;
+
+/// Debug placeholder printed for custom failure-status predicate closures.
+pub(crate) const DEBUG_FAILURE_PREDICATE: &str = "<StatusPredicate>";
+
+/// Debug struct label rendered for [`BreakerRule`].
+pub(crate) const DEBUG_BREAKER_RULE: &str = "BreakerRule";
