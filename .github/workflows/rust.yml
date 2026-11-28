@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache@v3
         with:
           path: ~/.cargo/bin/crate
-          key: crate-cli-10.9.0-${{ runner.os }}
+          key: crate-cli-10.11.0-${{ runner.os }}
       - name: Install crate-cli
         if: steps.cache_crate_cli.outputs.cache-hit != 'true'
         run: |
