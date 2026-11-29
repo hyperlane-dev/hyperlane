@@ -23,9 +23,19 @@ mod tls;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {config::*, context::*, error::*, hook::*, route::*, server::*};
+pub use {
+    config::{ServerConfig, *},
+    context::*,
+    error::*,
+    hook::*,
+    route::*,
+    server::*,
+};
 
-pub use {http_type::*, inventory};
+pub use {
+    http_type::{Method, Request, Response, *},
+    inventory,
+};
 
 pub(crate) use {listener::*, protocol::*, tls::*};
 
@@ -33,7 +43,7 @@ use std::{
     any::Any,
     cell::{RefCell, RefMut},
     cmp::Ordering,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
     fmt,
     future::{Future, poll_fn},
@@ -47,7 +57,7 @@ use std::{
     pin::{Pin, pin},
     process::abort,
     ptr, slice,
-    str::{Split, SplitWhitespace, Utf8Error, from_utf8},
+    str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
         self, Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicUsize},
@@ -61,11 +71,11 @@ use {
     bytes::{Buf, Bytes},
     futures::{FutureExt, StreamExt, stream::FuturesUnordered},
     h2::{
-        Reason,
+        self, Reason,
         server::{Builder, SendResponse},
     },
     http::{
-        HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
+        self, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
         request::Parts,
         status::InvalidStatusCode,
         uri::{Authority, Scheme},
@@ -81,7 +91,7 @@ use {
     },
     regex::Regex,
     rustls::{
-        SupportedCipherSuite,
+        self, SupportedCipherSuite, SupportedProtocolVersion,
         crypto::{
             CryptoProvider, SecureRandom,
             ring::{

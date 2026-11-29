@@ -56,26 +56,36 @@ pub struct IpFilterConfig {
     pub(crate) reject_body: Vec<u8>,
 }
 
-/// Zero-allocation `/8` radix-indexed IPv4/IPv6 CIDR lookup table.
+/// Flat CSR `/8` radix table of sorted disjoint IPv4 `(start, end)` intervals.
+#[derive(Clone, Debug)]
+pub(crate) struct V4CidrCsr {
+    /// 256-bit bitmap marking IPv4 `/8` blocks fully covered (`O(1)` single bit test).
+    pub(crate) full_slash8: [u64; 4],
+    /// Bucket boundary offsets (`offsets[b]..offsets[b + 1]`).
+    pub(crate) offsets: Box<[u32; CIDR_OFFSET_LEN]>,
+    /// Contiguous sorted disjoint IPv4 intervals across all `/8` buckets.
+    pub(crate) intervals: Box<[(u32, u32)]>,
+}
+
+/// Flat CSR `/8` radix table of sorted disjoint IPv6 `(start, end)` intervals.
+#[derive(Clone, Debug)]
+pub(crate) struct V6CidrCsr {
+    /// 256-bit bitmap marking IPv6 `/8` blocks fully covered (`O(1)` single bit test).
+    pub(crate) full_slash8: [u64; 4],
+    /// Bucket boundary offsets (`offsets[b]..offsets[b + 1]`).
+    pub(crate) offsets: Box<[u32; CIDR_OFFSET_LEN]>,
+    /// Contiguous sorted disjoint IPv6 intervals across all `/8` buckets.
+    pub(crate) intervals: Box<[(u128, u128)]>,
+}
+
+/// Zero-allocation `/8` radix-indexed IPv4/IPv6 CIDR lookup table using merged disjoint intervals.
 #[derive(Clone, Debug)]
 pub struct CidrTable {
-    /// Fast path set when `0.0.0.0/0` is present.
-    pub(crate) v4_any: bool,
-    /// Fast path set when `::/0` is present.
-    pub(crate) v6_any: bool,
-    /// IPv4 prefixes shorter than `/8`.
-    pub(crate) v4_short: Vec<(u32, u32)>,
-    /// IPv6 prefixes shorter than `/8`.
-    pub(crate) v6_short: Vec<(u128, u128)>,
-    /// `/8`-indexed sorted exact IPv4 `/32` addresses for `O(log N)` binary search.
-    pub(crate) v4_exact: V4ExactBuckets,
-    /// `/8`-indexed IPv4 prefixes (`/8`..`/31`).
-    pub(crate) v4_prefix: V4PrefixBuckets,
-    /// `/8`-indexed sorted exact IPv6 `/128` addresses for `O(log N)` binary search.
-    pub(crate) v6_exact: V6ExactBuckets,
-    /// `/8`-indexed IPv6 prefixes (`/8`..`/127`).
-    pub(crate) v6_prefix: V6PrefixBuckets,
-    /// Total number of CIDR entries compiled into this table.
+    /// Compiled IPv4 CIDR lookup index (inline for small tables, `/8` CSR radix for large tables).
+    pub(crate) v4: V4CidrIndex,
+    /// Compiled IPv6 CIDR lookup index (inline for small tables, `/8` CSR radix for large tables).
+    pub(crate) v6: V6CidrIndex,
+    /// Total number of source CIDR entries compiled into this table.
     pub(crate) entry_count: usize,
 }
 
@@ -90,12 +100,14 @@ pub struct CompiledIpFilter {
     pub(crate) denylist: CidrTable,
     /// Compiled trusted proxy CIDR table.
     pub(crate) trusted_proxies: CidrTable,
-    /// Exact exempt paths in an `O(1)` `XxHash3_64` hash set.
-    pub(crate) exempt_exact: HashSetXxHash3_64<String>,
+    /// Small inline exact exempt path list used when `len <= EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_small: Box<[String]>,
+    /// Exact exempt paths in an `O(1)` `XxHash3_64` hash set when `len > EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized exempt path prefixes.
-    pub(crate) exempt_prefixes: Vec<String>,
+    pub(crate) exempt_prefixes: Box<[String]>,
     /// Pre-serialized HTTP rejection response wire bytes sent without allocating.
-    pub(crate) prebuilt_reject_wire: ResponseData,
+    pub(crate) prebuilt_reject_wire: Vec<u8>,
 }
 
 /// Process-wide [`IpFilterPlugin`] singleton holding a compiled [`CompiledIpFilter`].

@@ -131,17 +131,17 @@ pub(crate) async fn serve_h2_connection<T>(
 ///
 /// - `&ConnectionShared` - The shared server, compiled pipeline and request limits.
 /// - `StreamPeers` - The connection addresses.
-/// - `ProtocolRequest<H2RecvStream>` - The decoded protocol request.
-/// - `H2SendResponse` - The response half of the stream.
+/// - `http::Request<h2::RecvStream>` - The decoded protocol request.
+/// - `SendResponse<H2BodyBuf>` - The response half of the stream.
 pub(crate) async fn h2_request_task(
     shared: &ConnectionShared,
     peers: StreamPeers,
-    request: ProtocolRequest<H2RecvStream>,
-    mut send_response: H2SendResponse,
+    request: http::Request<h2::RecvStream>,
+    mut send_response: SendResponse<H2BodyBuf>,
 ) {
     let server: &Server = &shared.server;
     let request_config: RequestConfig = shared.request_config;
-    let (mut parts, mut recv_stream): (Parts, H2RecvStream) = request.into_parts();
+    let (mut parts, mut recv_stream): (Parts, h2::RecvStream) = request.into_parts();
     let mut ctx: Context = take_pooled_context();
     let mut target: String = take_target_buffer();
     let has_body_stream: bool = !recv_stream.is_end_stream();
@@ -228,7 +228,7 @@ pub(crate) async fn h2_request_task(
 /// - `&Server` - The server owning the request error hooks.
 /// - `RequestConfig` - The parsing limits and read timeout.
 /// - `StreamPeers` - The connection's socket addresses.
-/// - `H2SendResponse` - The response half of the stream.
+/// - `SendResponse<H2BodyBuf>` - The response half of the stream.
 /// - `&mut Context` - The context passed to error hooks.
 /// - `HttpVersion` - The real protocol version to stamp on the error context.
 /// - `RequestError` - The failure that stopped the request.
@@ -237,7 +237,7 @@ pub(crate) async fn h2_fail_request(
     server: &Server,
     request_config: RequestConfig,
     peers: StreamPeers,
-    send_response: H2SendResponse,
+    send_response: SendResponse<H2BodyBuf>,
     ctx: &mut Context,
     version: HttpVersion,
     error: RequestError,
@@ -258,8 +258,8 @@ pub(crate) async fn h2_fail_request(
 ///
 /// # Arguments
 ///
-/// - `&mut H2SendResponse` - The response sender for an optional interim response.
-/// - `&mut H2RecvStream` - The receive half of the request stream.
+/// - `&mut SendResponse<H2BodyBuf>` - The response sender for an optional interim response.
+/// - `&mut h2::RecvStream` - The receive half of the request stream.
 /// - `&RequestConfig` - The parsing limits to enforce.
 /// - `Option<usize>` - Validated `content-length` header value when declared.
 /// - `bool` - Whether the peer requested a `100 Continue` interim response.
@@ -269,8 +269,8 @@ pub(crate) async fn h2_fail_request(
 ///
 /// - `Result<(), RequestError>` - `Ok(())` once the body is complete, or the failure.
 async fn collect_h2_body(
-    send_response: &mut H2SendResponse,
-    recv_stream: &mut H2RecvStream,
+    send_response: &mut SendResponse<H2BodyBuf>,
+    recv_stream: &mut h2::RecvStream,
     request_config: &RequestConfig,
     declared: Option<usize>,
     expect_continue: bool,
@@ -291,7 +291,7 @@ async fn collect_h2_body(
     if expect_continue {
         send_response
             .send_informational(continue_response())
-            .map_err(|error: H2Error| RequestError::Request(error.to_string()))?;
+            .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     }
     let read_timeout_ms: u64 = request_config.get_read_timeout_ms();
     if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
@@ -322,7 +322,7 @@ async fn collect_h2_body(
 ///
 /// # Arguments
 ///
-/// - `&mut H2RecvStream` - The receive half of the request stream.
+/// - `&mut h2::RecvStream` - The receive half of the request stream.
 /// - `usize` - The maximum number of body bytes to accept.
 /// - `Option<usize>` - Declared `content-length`, if present.
 /// - `&mut Vec<u8>` - The buffer to collect the body into.
@@ -331,27 +331,27 @@ async fn collect_h2_body(
 ///
 /// - `Result<(), RequestError>` - `Ok(())` once the body is complete, or the failure.
 async fn collect_h2_body_until_end(
-    recv_stream: &mut H2RecvStream,
+    recv_stream: &mut h2::RecvStream,
     max_body_size: usize,
     declared: Option<usize>,
     body: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     loop {
-        let received: Option<Result<Bytes, H2Error>> = recv_stream.data().await;
+        let received: Option<Result<Bytes, h2::Error>> = recv_stream.data().await;
         let Some(received) = received else {
             return Ok(());
         };
         let data: Bytes =
-            received.map_err(|error: H2Error| RequestError::Request(error.to_string()))?;
+            received.map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
         let data_len: usize = data.len();
         if let Some(expected) = declared
             && data_len > expected.saturating_sub(body.len())
         {
-            let _: Result<(), H2Error> = recv_stream.flow_control().release_capacity(data_len);
+            let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(data_len);
             return Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()));
         }
         let collected: Result<(), RequestError> = push_bounded_body(max_body_size, body, data);
-        let _: Result<(), H2Error> = recv_stream.flow_control().release_capacity(data_len);
+        let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(data_len);
         collected?;
     }
 }

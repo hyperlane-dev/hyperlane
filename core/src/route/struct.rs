@@ -8,7 +8,7 @@ use super::*;
 #[derive(Clone, Debug, DisplayDebug, Getter)]
 pub struct RoutePattern(
     /// The collection of segments that make up the route pattern.
-    pub(super) RouteSegmentList,
+    pub(super) Vec<RouteSegment>,
 );
 
 /// The core routing engine responsible for matching request paths to their corresponding handlers.
@@ -25,7 +25,7 @@ pub struct RouteMatcher {
     /// These are route without any variable path segments.
     #[set(skip)]
     #[debug(skip)]
-    pub(crate) static_route: ServerHookMap,
+    pub(crate) static_route: HashMapXxHash3_64<String, ServerHookHandler>,
     /// A layered map of dynamic routes grouped by segment count.
     /// Routes are organized by path segment count for efficient filtering during matching.
     #[set(skip)]

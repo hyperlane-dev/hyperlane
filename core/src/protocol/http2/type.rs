@@ -1,7 +1,7 @@
 use super::*;
 
-/// Shared mutable handle to an HTTP/2 direct framing state.
-pub(crate) type H2DirectStateHandle = Arc<Mutex<H2DirectState>>;
+/// The HTTP/2 connection half shared by every request stream of one connection.
+pub(crate) type ConnectionH2<T> = h2::server::Connection<T, H2BodyBuf>;
 
-/// One pooled boxed `Stream` paired with its direct HTTP/2 state handle.
-pub(crate) type PooledH2Stream = (Stream, H2DirectStateHandle);
+/// Pooled `(Stream, Arc<Mutex<H2DirectState>>)` pair reused across HTTP/2 requests.
+pub(crate) type PooledH2Stream = (Stream, Arc<Mutex<H2DirectState>>);

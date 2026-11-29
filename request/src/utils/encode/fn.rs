@@ -10,25 +10,30 @@ use super::*;
 ///
 /// - `String` - The base64 encoded string.
 pub(crate) fn base64_encode(input: &[u8]) -> String {
-    let mut result: String = String::new();
-    for chunk in input.chunks(3) {
-        let mut buf: [u8; 3] = [0u8; 3];
-        for (i, &byte) in chunk.iter().enumerate() {
-            buf[i] = byte;
-        }
-        let bits_value: u32 = ((buf[0] as u32) << 16) | ((buf[1] as u32) << 8) | (buf[2] as u32);
-        result.push(CHARS[((bits_value >> 18) & 63) as usize] as char);
-        result.push(CHARS[((bits_value >> 12) & 63) as usize] as char);
-        result.push(if chunk.len() > 1 {
-            CHARS[((bits_value >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        result.push(if chunk.len() > 2 {
-            CHARS[(bits_value & 63) as usize] as char
-        } else {
-            '='
-        });
+    let out_len: usize = input.len().div_ceil(3) * 4;
+    let mut encoded: Vec<u8> = Vec::with_capacity(out_len);
+    let (chunks, remainder): (&[[u8; 3]], &[u8]) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        encoded.push(CHARS[(b0 >> 2) as usize]);
+        encoded.push(CHARS[(((b0 & 0b11) << 4) | (b1 >> 4)) as usize]);
+        encoded.push(CHARS[(((b1 & 0b1111) << 2) | (b2 >> 6)) as usize]);
+        encoded.push(CHARS[(b2 & 0b11_1111) as usize]);
     }
-    result
+    match remainder {
+        [b0] => {
+            encoded.push(CHARS[(*b0 >> 2) as usize]);
+            encoded.push(CHARS[((*b0 & 0b11) << 4) as usize]);
+            encoded.push(BASE64_PAD);
+            encoded.push(BASE64_PAD);
+        }
+        [b0, b1] => {
+            encoded.push(CHARS[(*b0 >> 2) as usize]);
+            encoded.push(CHARS[(((*b0 & 0b11) << 4) | (*b1 >> 4)) as usize]);
+            encoded.push(CHARS[((*b1 & 0b1111) << 2) as usize]);
+            encoded.push(BASE64_PAD);
+        }
+        _ => {}
+    }
+    // SAFETY: Every byte pushed comes from `CHARS` or `'='`, all valid ASCII.
+    unsafe { String::from_utf8_unchecked(encoded) }
 }

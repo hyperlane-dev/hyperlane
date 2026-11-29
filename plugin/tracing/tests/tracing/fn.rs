@@ -69,3 +69,67 @@ fn test_tracing_w3c_parse_propagate_and_span_export() {
     assert_eq!(recorded[0].get_path(), "/orders");
     assert_eq!(recorded[0].get_status_code(), 200usize);
 }
+
+#[test]
+fn test_tracing_rejects_invalid_header_values_on_response_emit() {
+    let bad_ids: [&str; 5] = [
+        "req\r\nX-Injected: 1",
+        "req\nline",
+        "req\0nul",
+        "req\x0bvtab",
+        "req\x7fdel",
+    ];
+    let mut bad_cfg: TracingConfig = TracingConfig::default();
+    bad_cfg.set_server_timing_label("bad\x0blabel".to_owned());
+    let plugin: TracingPlugin = TracingPlugin {
+        config: bad_cfg,
+        exporters: Arc::new(Vec::new()),
+    };
+    for bad_id in bad_ids {
+        let mut ctx: Context = Context::default();
+        ctx.get_mut_request()
+            .set_method(Method::Get)
+            .set_path("/check".to_owned());
+        ctx.get_mut_request()
+            .get_mut_headers()
+            .insert(X_REQUEST_ID.to_owned(), VecDeque::from([bad_id.to_owned()]));
+        let _: TraceContext = plugin.start_request(&mut ctx);
+        assert!(
+            ctx.get_response()
+                .try_get_header_back(X_REQUEST_ID)
+                .is_none()
+        );
+        plugin.finish_request(&mut ctx);
+        assert!(
+            ctx.get_response()
+                .try_get_header_back(X_REQUEST_ID)
+                .is_none()
+        );
+        assert!(
+            ctx.get_response()
+                .try_get_header_back(SERVER_TIMING)
+                .is_none()
+        );
+    }
+    let mut tab_ctx: Context = Context::default();
+    tab_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/tab".to_owned());
+    tab_ctx.get_mut_request().get_mut_headers().insert(
+        X_REQUEST_ID.to_owned(),
+        VecDeque::from(["req\tid".to_owned()]),
+    );
+    let ok_plugin: TracingPlugin = TracingPlugin {
+        config: TracingConfig::default(),
+        exporters: Arc::new(Vec::new()),
+    };
+    let _: TraceContext = ok_plugin.start_request(&mut tab_ctx);
+    assert_eq!(
+        tab_ctx
+            .get_response()
+            .try_get_header_back(X_REQUEST_ID)
+            .as_deref(),
+        Some("req\tid")
+    );
+}

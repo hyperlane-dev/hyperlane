@@ -45,11 +45,38 @@ pub struct RateLimitPolicy {
     pub(crate) exempt_paths: Vec<String>,
 }
 
+/// Zero-allocation multiplicative 64-bit hasher for rate-limit shard tables.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxHasher {
+    /// Running 64-bit hash accumulator.
+    pub(crate) state: u64,
+}
+
+/// Precomputed Granlund-Montgomery fast unsigned 64-bit divider avoiding runtime `udiv` instructions.
+#[derive(Clone, Copy)]
+pub(crate) struct FastDiv64 {
+    /// Original divisor (`>= 1`).
+    pub(crate) divisor: u64,
+    /// Magic high multiplier (`0` when `divisor` is a power of two).
+    pub(crate) mult: u64,
+    /// Post-shift amount (`trailing_zeros` for powers of two, `l - 1` otherwise).
+    pub(crate) shift: u32,
+    /// Whether `divisor` is a power of two (`n >> shift` fast path).
+    pub(crate) is_pow2: bool,
+}
+
+/// Cache-line-aligned rate-limiter shard preventing cross-thread false sharing.
+#[repr(align(64))]
+pub(crate) struct RateLimitShard {
+    /// Per-shard read-write lock guarding bucket entries.
+    pub(crate) map: RwLock<RateLimitShardMap>,
+}
+
 /// Lock-free atomic state for one partition key inside [`ShardedRateLimiter`].
 pub(crate) struct BucketEntry {
-    /// GCRA theoretical arrival time (ns) or fixed-window bucket index.
+    /// GCRA theoretical arrival time (ns) or fixed-window packed `(window_id, count)` / window index.
     pub(crate) primary: AtomicU64,
-    /// Fixed-window request count (unused by GCRA).
+    /// Fixed-window overflow request count (used only when window or limit exceeds `u32::MAX`).
     pub(crate) counter: AtomicU64,
     /// Monotonic last-access timestamp in nanoseconds since limiter epoch.
     pub(crate) last_seen_ns: AtomicU64,
@@ -63,14 +90,20 @@ pub(crate) struct ShardedRateLimiterInner {
     pub(crate) epoch: Instant,
     /// Precomputed GCRA emission interval in nanoseconds (`window_ns / requests_per_window`).
     pub(crate) emission_interval_ns: u64,
+    /// Fast reciprocal divider for `emission_interval_ns`.
+    pub(crate) emission_div: FastDiv64,
     /// Precomputed GCRA burst tolerance in nanoseconds (`emission_interval_ns * burst`).
     pub(crate) burst_tolerance_ns: u64,
     /// Precomputed window duration in nanoseconds.
     pub(crate) window_ns: u64,
+    /// Fast reciprocal divider for `window_ns`.
+    pub(crate) window_div: FastDiv64,
+    /// Minimum nanoseconds elapsed before refreshing `BucketEntry::last_seen_ns` to avoid dirtying cache lines.
+    pub(crate) last_seen_step_ns: u64,
     /// Lock-free count of tracked keys across all 64 shards.
     pub(crate) key_count: AtomicUsize,
-    /// 64-way lock-striped key tables.
-    pub(crate) shards: RateLimitShardArray,
+    /// 64-way cache-aligned lock-striped key tables.
+    pub(crate) shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]>,
 }
 
 /// High-concurrency 64-way sharded lock-free in-memory [`RateLimitStore`].
@@ -120,9 +153,15 @@ pub struct RateLimitPlugin {
     /// Active rate-limiting policy.
     pub(crate) policy: RateLimitPolicy,
     /// Backend store evaluating quota decisions.
-    pub(crate) store: SharedRateLimitStore,
+    pub(crate) store: Arc<dyn RateLimitStore>,
+    /// Optional direct [`ShardedRateLimiter`] handle bypassing `dyn RateLimitStore` virtual dispatch.
+    pub(crate) fast_store: Option<ShardedRateLimiter>,
+    /// Preformatted default `RateLimit-Limit` header value.
+    pub(crate) preformatted_limit: String,
+    /// Expected limit value matching `preformatted_limit`.
+    pub(crate) expected_limit: u64,
     /// Partition key extractor.
-    pub(crate) key_extractor: SharedKeyExtractor,
+    pub(crate) key_extractor: Arc<dyn KeyExtractor>,
     /// When `true`, uses the zero-allocation stack IP extraction fast path directly.
     pub(crate) use_default_ip_fast_path: bool,
 }

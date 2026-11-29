@@ -42,9 +42,7 @@ pub(crate) fn route_gate(slot: GateSlot) -> &'static RouteGate {
     }
 }
 
-pub(crate) type GateLease = MutexGuard<'static, ()>;
-
-pub(crate) async fn gate_lease(slot: GateSlot) -> GateLease {
+pub(crate) async fn gate_lease(slot: GateSlot) -> MutexGuard<'static, ()> {
     slot_mutex(slot).lock().await
 }
 

@@ -61,7 +61,7 @@ pub(crate) const ENTITY_TAG_LIST_PADDING: &[u8] = b" \t,";
 pub(crate) const HTTP_HEADER_CONTROL_LIMIT: u8 = 0x20;
 
 /// The request version that requires a Host field.
-pub(crate) const HTTP_HOST_REQUIRED_VERSION: RequestVersion = RequestVersion::Http1_1;
+pub(crate) const HTTP_HOST_REQUIRED_VERSION: HttpVersion = HttpVersion::Http1_1;
 
 /// The carriage return preceding a line feed.
 pub(crate) const HTTP_HEADER_CARRIAGE_RETURN: char = '\r';
@@ -135,6 +135,37 @@ pub(crate) const HTTP_HEADER_VALUE_VALID_TABLE: [bool; 256] = {
         let is_invalid: bool = (byte < HTTP_HEADER_CONTROL_LIMIT && byte != HTTP_HEADER_TAB)
             || byte == HTTP_HEADER_DELETE;
         table[idx] = !is_invalid;
+        idx += 1;
+    }
+    table
+};
+
+/// Compile-time lookup table of bytes allowed inside an HTTP `Host` reg-name (RFC 9110 §7.2).
+pub(crate) const HTTP_HOST_REG_NAME_TABLE: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let byte: u8 = idx as u8;
+        let is_alnum: bool = byte.is_ascii_alphanumeric();
+        let is_sub_delim: bool = matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        );
+        table[idx] = is_alnum || is_sub_delim;
         idx += 1;
     }
     table

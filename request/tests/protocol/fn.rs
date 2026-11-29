@@ -412,7 +412,7 @@ fn test_builder_extended_methods_query_auth_cookie_form_and_multipart() {
     );
     assert!(err_resp.is_client_error());
     assert!(!err_resp.is_server_error());
-    let cookies: Cookies = err_resp.try_get_cookies().unwrap();
+    let cookies: HashMapXxHash3_64<String, String> = err_resp.try_get_cookies().unwrap();
     assert_eq!(cookies.get("sid").map(String::as_str), Some("xyz"));
 }
 
@@ -544,4 +544,172 @@ async fn test_security_async_timeout_interim_cap_and_proxy_hardening() {
         .get_mut_config()
         .set_http_version(HttpVersion::Unknown("HTTP/1.1\r\nX: y".to_owned()));
     assert!(bad_ver.send_async().await.is_err());
+}
+
+#[tokio::test]
+async fn test_h1_pool_removes_drained_and_expired_keys() {
+    let roots: RootCertStore = RootCertStore::empty();
+    let async_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let async_addr: SocketAddr = async_listener.local_addr().unwrap();
+    let async_port: u16 = async_addr.port();
+    let async_accept: JoinHandle<()> = spawn(async move {
+        let _: bool = async_listener.accept().await.is_ok();
+        let _: bool = async_listener.accept().await.is_ok();
+    });
+    let async_stream: Box<dyn AsyncReadWrite> = Box::new(
+        http_type::tokio::net::TcpStream::connect(async_addr)
+            .await
+            .unwrap(),
+    );
+    put_async_h1_conn(
+        false,
+        "drain-async.invalid",
+        async_port,
+        None,
+        &roots,
+        async_stream,
+    );
+    assert!(
+        ASYNC_H1_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains_key(&async_port)
+    );
+    assert!(take_async_h1_conn(false, "drain-async.invalid", async_port, None, &roots).is_some());
+    assert!(
+        !ASYNC_H1_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains_key(&async_port)
+    );
+    let expired_async: Box<dyn AsyncReadWrite> = Box::new(
+        http_type::tokio::net::TcpStream::connect(async_addr)
+            .await
+            .unwrap(),
+    );
+    let expired_key_async: PoolKey =
+        make_pool_key(false, "expired-async.invalid", async_port, None, &roots, 0);
+    {
+        let mut map: MutexGuard<'_, AsyncH1PoolMap> = ASYNC_H1_POOL
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        let mut queue: VecDeque<PooledAsyncConn> = VecDeque::new();
+        queue.push_back(PooledAsyncConn {
+            stream: expired_async,
+            idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
+        });
+        map.entry(async_port)
+            .or_default()
+            .push((expired_key_async, queue));
+    }
+    assert!(take_async_h1_conn(false, "expired-async.invalid", async_port, None, &roots).is_none());
+    assert!(
+        !ASYNC_H1_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains_key(&async_port)
+    );
+    async_accept.abort();
+    let sync_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sync_addr: SocketAddr = sync_listener.local_addr().unwrap();
+    let sync_port: u16 = sync_addr.port();
+    let sync_stream: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
+    put_sync_h1_conn(
+        false,
+        "drain-sync.invalid",
+        sync_port,
+        None,
+        &roots,
+        500,
+        sync_stream,
+    );
+    assert!(
+        SYNC_H1_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains_key(&sync_port)
+    );
+    assert!(take_sync_h1_conn(false, "drain-sync.invalid", sync_port, None, &roots, 500).is_some());
+    assert!(
+        !SYNC_H1_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains_key(&sync_port)
+    );
+    let expired_sync: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
+    let expired_key_sync: PoolKey =
+        make_pool_key(false, "expired-sync.invalid", sync_port, None, &roots, 500);
+    {
+        let mut map: MutexGuard<'_, SyncH1PoolMap> = SYNC_H1_POOL
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        let mut queue: VecDeque<PooledSyncConn> = VecDeque::new();
+        queue.push_back(PooledSyncConn {
+            stream: expired_sync,
+            idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
+        });
+        map.entry(sync_port)
+            .or_default()
+            .push((expired_key_sync, queue));
+    }
+    assert!(
+        take_sync_h1_conn(false, "expired-sync.invalid", sync_port, None, &roots, 500).is_none()
+    );
+    assert!(
+        !SYNC_H1_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains_key(&sync_port)
+    );
+}
+
+#[test]
+fn test_parse_url_fast_delegates_non_canonical_hosts_to_whatwg_parser() {
+    let hex_ipv4_urls: [&str; 3] = [
+        "http://0x7f.0.0.1/",
+        "http://0x7f000001/",
+        "http://127.0.0.0x1/",
+    ];
+    for url in hex_ipv4_urls {
+        assert!(parse_url_fast(url).is_none());
+        let parsed: HttpUrlComponents = HttpUrlComponents::parse(url).unwrap();
+        assert_eq!(parsed.get_host().as_deref(), Some("127.0.0.1"));
+    }
+    let invalid_urls: [&str; 4] = [
+        "http://foo.123/",
+        "http://foo.0x1/",
+        "http://xn--invalid---/",
+        "http://sub.xn--invalid---.com/",
+    ];
+    for url in invalid_urls {
+        assert!(parse_url_fast(url).is_none());
+        assert!(HttpUrlComponents::parse(url).is_err());
+    }
+    assert!(parse_url_fast("http://example.com/a/%2e%2e/b").is_none());
+    let fast_ip: FastUrlParts<'_> = parse_url_fast("http://127.0.0.1:8080/ping?a=1").unwrap();
+    assert!(!fast_ip.is_https);
+    assert_eq!(fast_ip.host, "127.0.0.1");
+    assert_eq!(fast_ip.port, 8080);
+    assert_eq!(fast_ip.path, "/ping");
+    assert_eq!(fast_ip.query, "a=1");
+    let fast_dns: FastUrlParts<'_> = parse_url_fast("https://123.example.com/v1/items").unwrap();
+    assert!(fast_dns.is_https);
+    assert_eq!(fast_dns.host, "123.example.com");
+    assert_eq!(fast_dns.port, 443);
+    assert_eq!(fast_dns.path, "/v1/items");
+    assert_eq!(fast_dns.query, "");
 }

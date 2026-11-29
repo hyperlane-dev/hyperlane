@@ -24,3 +24,6 @@ pub(crate) const COOKIE_VALUE_FORBIDDEN_BACKSLASH: u8 = 0x5C;
 /// RFC 2616 Section 2.2 admits these bytes in a token, and RFC 6265 Section
 /// 4.1.1 takes a cookie name from that production.
 pub(crate) const COOKIE_TOKEN_PUNCTUATION: &str = "!#$%&'*+-.^_`|~";
+
+/// Minus sign byte prefixed onto negative `Max-Age` cookie attribute values.
+pub(crate) const COOKIE_MINUS_SIGN: u8 = b'-';

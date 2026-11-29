@@ -27,3 +27,36 @@ pub(crate) const MAX_RETRY_BACKOFF_MS: u64 = 1000;
 
 /// Base exponential backoff delay for the first retry attempt (milliseconds).
 pub(crate) const BASE_RETRY_BACKOFF_MS: u64 = 50;
+
+/// Multipart boundary double-dash prefix bytes.
+pub(crate) const MULTIPART_DASH_BYTES: &[u8] = b"--";
+
+/// Multipart `Content-Disposition` form-data name header prefix bytes.
+pub(crate) const MULTIPART_DISPOSITION_PREFIX: &[u8] = b"Content-Disposition: form-data; name=\"";
+
+/// Multipart filename parameter prefix bytes.
+pub(crate) const MULTIPART_FILENAME_PREFIX: &[u8] = b"; filename=\"";
+
+/// Multipart `Content-Type` header prefix bytes.
+pub(crate) const MULTIPART_CONTENT_TYPE_PREFIX: &[u8] = b"Content-Type: ";
+
+/// Double-quote byte used in multipart parameters and URL validation.
+pub(crate) const QUOTE_U8: u8 = b'"';
+
+/// Underscore replacement byte for unsafe multipart parameter characters.
+pub(crate) const UNDERSCORE_U8: u8 = b'_';
+
+/// Hyphen byte allowed inside DNS host labels.
+pub(crate) const HYPHEN_U8: u8 = b'-';
+
+/// Forbidden ASCII bytes inside the fast-path URL path component.
+pub(crate) const FAST_URL_PATH_FORBIDDEN: &[u8] = b"\\\"<>`{}^";
+
+/// Forbidden ASCII bytes inside the fast-path URL query component.
+pub(crate) const FAST_URL_QUERY_FORBIDDEN: &[u8] = b"\"<>`";
+
+/// IDNA punycode label prefix requiring full WHATWG URL host validation.
+pub(crate) const PUNYCODE_PREFIX: &str = "xn--";
+
+/// Percent byte introducing percent-encoded sequences in URL paths.
+pub(crate) const PERCENT_U8: u8 = b'%';

@@ -74,42 +74,42 @@ fn test_any_send_sync_clone_impl_for_string() {
 
 #[test]
 fn test_box_any_downcast() {
-    let boxed: BoxAny = Box::new(42_i32);
+    let boxed: Box<dyn Any> = Box::new(42_i32);
     let result: Option<&i32> = boxed.downcast_ref::<i32>();
     assert_eq!(result, Some(&42));
 }
 
 #[test]
 fn test_box_any_send_downcast() {
-    let boxed: BoxAnySend = Box::new(42_i32);
+    let boxed: Box<dyn Any + Send> = Box::new(42_i32);
     let result: Option<&i32> = boxed.downcast_ref::<i32>();
     assert_eq!(result, Some(&42));
 }
 
 #[test]
 fn test_box_any_send_sync_downcast() {
-    let boxed: BoxAnySendSync = Box::new(42_i32);
+    let boxed: Box<dyn Any + Send + Sync> = Box::new(42_i32);
     let result: Option<&i32> = boxed.downcast_ref::<i32>();
     assert_eq!(result, Some(&42));
 }
 
 #[test]
 fn test_rc_any_downcast() {
-    let rc: RcAny = Rc::new(42_i32);
+    let rc: Rc<dyn Any> = Rc::new(42_i32);
     let result: Option<&i32> = rc.downcast_ref::<i32>();
     assert_eq!(result, Some(&42));
 }
 
 #[test]
 fn test_arc_any_downcast() {
-    let arc: ArcAny = Arc::new(42_i32);
+    let arc: Arc<dyn Any> = Arc::new(42_i32);
     let result: Option<&i32> = arc.downcast_ref::<i32>();
     assert_eq!(result, Some(&42));
 }
 
 #[test]
 fn test_arc_any_send_downcast() {
-    let arc: ArcAnySend = Arc::new(42_i32);
+    let arc: Arc<dyn Any + Send> = Arc::new(42_i32);
     let result: Option<&i32> = arc.downcast_ref::<i32>();
     assert_eq!(result, Some(&42));
 }
@@ -123,35 +123,35 @@ fn test_arc_any_send_sync_downcast() {
 
 #[test]
 fn test_box_any_downcast_wrong_type() {
-    let boxed: BoxAny = Box::new(42_i32);
+    let boxed: Box<dyn Any> = Box::new(42_i32);
     let result: Option<&String> = boxed.downcast_ref::<String>();
     assert!(result.is_none());
 }
 
 #[test]
 fn test_rc_any_downcast_wrong_type() {
-    let rc: RcAny = Rc::new(42_i32);
+    let rc: Rc<dyn Any> = Rc::new(42_i32);
     let result: Option<&String> = rc.downcast_ref::<String>();
     assert!(result.is_none());
 }
 
 #[test]
 fn test_arc_any_downcast_wrong_type() {
-    let arc: ArcAny = Arc::new(42_i32);
+    let arc: Arc<dyn Any> = Arc::new(42_i32);
     let result: Option<&String> = arc.downcast_ref::<String>();
     assert!(result.is_none());
 }
 
 #[test]
 fn test_box_any_with_string() {
-    let boxed: BoxAny = Box::new("hello".to_string());
+    let boxed: Box<dyn Any> = Box::new("hello".to_string());
     let result: Option<&String> = boxed.downcast_ref::<String>();
     assert_eq!(result, Some(&"hello".to_string()));
 }
 
 #[test]
 fn test_arc_any_send_with_string() {
-    let arc: ArcAnySend = Arc::new("hello".to_string());
+    let arc: Arc<dyn Any + Send> = Arc::new("hello".to_string());
     let result: Option<&String> = arc.downcast_ref::<String>();
     assert_eq!(result, Some(&"hello".to_string()));
 }

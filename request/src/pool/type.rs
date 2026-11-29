@@ -1,13 +1,7 @@
 use super::*;
 
-/// Shared HTTP/2 multiplexed client sender type.
-pub(crate) type H2SendRequest = SendRequest<Bytes>;
+/// Process-wide idle HTTP/1.1 asynchronous connection pool bucketed by target port for zero-allocation lookup.
+pub(crate) type AsyncH1PoolMap = HashMap<u16, Vec<(PoolKey, VecDeque<PooledAsyncConn>)>>;
 
-/// Global async HTTP/1.1 idle connection pool map.
-pub(crate) type AsyncH1PoolMap = HashMap<PoolKey, VecDeque<PooledAsyncConn>>;
-
-/// Global sync HTTP/1.1 idle connection pool map.
-pub(crate) type SyncH1PoolMap = HashMap<PoolKey, VecDeque<PooledSyncConn>>;
-
-/// Global async HTTP/2 multiplexed sender map.
-pub(crate) type AsyncH2PoolMap = HashMap<PoolKey, H2SendRequest>;
+/// Process-wide idle HTTP/1.1 synchronous connection pool bucketed by target port for zero-allocation lookup.
+pub(crate) type SyncH1PoolMap = HashMap<u16, Vec<(PoolKey, VecDeque<PooledSyncConn>)>>;

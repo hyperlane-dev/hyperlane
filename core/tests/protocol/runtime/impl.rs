@@ -7,8 +7,8 @@ impl Drop for UringDropProbe {
             URING_REACTOR.with(|cell: &RefCell<Option<UringReactor>>| cell.try_borrow().is_ok());
         state
             .borrow_available
-            .store(available, AtomicOrdering::Release);
-        state.dropped.store(true, AtomicOrdering::Release);
+            .store(available, sync::atomic::Ordering::Release);
+        state.dropped.store(true, sync::atomic::Ordering::Release);
     }
 }
 
@@ -26,7 +26,9 @@ impl ServerHook for UringPendingDropRoute {
         let UringDropProbe { state } = &probe;
         let entered: bool =
             URING_REACTOR.with(|cell: &RefCell<Option<UringReactor>>| cell.borrow().is_some());
-        state.entered_uring.store(entered, AtomicOrdering::Release);
+        state
+            .entered_uring
+            .store(entered, sync::atomic::Ordering::Release);
         state.started.notify_one();
         pending::<()>().await;
         drop(probe);

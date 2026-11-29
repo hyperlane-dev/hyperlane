@@ -16,6 +16,21 @@ pub trait BroadcastTypeTrait: ToString + PartialOrd + Clone {
         None
     }
 
+    /// Writes UTF-8 identifier bytes directly into `buf` without `fmt::Write` dispatch or allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Number of valid UTF-8 bytes written, or `None` to fall back to [`Self::write_broadcast_key`].
+    #[doc(hidden)]
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, _buf: &mut [u8]) -> Option<usize> {
+        None
+    }
+
     /// Writes this identifier directly into `f` without intermediate `String` allocation.
     ///
     /// # Arguments

@@ -8,8 +8,8 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `ArcRwLock<T>` - A new atomic reference-counted read-write lock.
+/// - `Arc<RwLock<T>>` - A new atomic reference-counted read-write lock.
 #[inline(always)]
-pub fn arc_rwlock<T>(data: T) -> ArcRwLock<T> {
+pub fn arc_rwlock<T>(data: T) -> Arc<RwLock<T>> {
     Arc::new(RwLock::new(data))
 }

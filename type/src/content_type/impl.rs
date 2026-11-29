@@ -67,7 +67,7 @@ impl ContentType {
     {
         let mut html: String = String::with_capacity(64);
         html.push_str(HTML_TABLE_OPEN);
-        html.push_str(&format!("{data:?}"));
+        let _: fmt::Result = write!(&mut html, "{data:?}");
         html.push_str(HTML_TABLE_CLOSE);
         html
     }
@@ -202,14 +202,21 @@ impl FromStr for ContentType {
     /// # Returns
     ///
     /// - `Result<Self, Self::Err>` - Parse result
+    #[inline(always)]
     fn from_str(data: &str) -> Result<Self, Self::Err> {
-        match data.to_ascii_lowercase().as_str() {
-            APPLICATION_JSON => Ok(Self::ApplicationJson),
-            APPLICATION_XML => Ok(Self::ApplicationXml),
-            TEXT_PLAIN => Ok(Self::TextPlain),
-            TEXT_HTML => Ok(Self::TextHtml),
-            FORM_URLENCODED => Ok(Self::FormUrlEncoded),
-            _ => Ok(Self::Unknown),
-        }
+        let variant: Self = if data.eq_ignore_ascii_case(APPLICATION_JSON) {
+            Self::ApplicationJson
+        } else if data.eq_ignore_ascii_case(APPLICATION_XML) {
+            Self::ApplicationXml
+        } else if data.eq_ignore_ascii_case(TEXT_PLAIN) {
+            Self::TextPlain
+        } else if data.eq_ignore_ascii_case(TEXT_HTML) {
+            Self::TextHtml
+        } else if data.eq_ignore_ascii_case(FORM_URLENCODED) {
+            Self::FormUrlEncoded
+        } else {
+            Self::Unknown
+        };
+        Ok(variant)
     }
 }

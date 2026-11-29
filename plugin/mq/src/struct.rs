@@ -1,10 +1,17 @@
 use super::*;
 
-/// Fast zero-dependency 64-bit FNV-1a hasher for internal broker tables.
-#[derive(Clone, Copy)]
+/// Fast zero-dependency word-at-a-time 64-bit hasher for internal broker tables.
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FnvHasher {
-    /// Running 64-bit FNV-1a hash state.
+    /// Running 64-bit hash state.
     pub(crate) state: u64,
+}
+
+/// Cache-line-aligned topic registry shard preventing cross-thread false sharing.
+#[repr(align(64))]
+pub(crate) struct TopicShard {
+    /// Per-shard read-write lock guarding topic brokers.
+    pub(crate) map: RwLock<FnvHashMap<String, Arc<TopicBroker>>>,
 }
 
 /// Configuration controlling queue bounds, visibility timeouts, retries, and DLQ naming.
@@ -86,6 +93,8 @@ pub struct MqStats {
 
 /// Per-consumer-group queue and counters indexed directly in [`TopicBrokerState::groups`].
 pub(crate) struct GroupState {
+    /// Consumer group name for fast small-group linear lookup without hashing.
+    pub(crate) name: String,
     /// Ready FIFO message queue for this group.
     pub(crate) queue: VecDeque<QueuedMessage>,
     /// Number of currently leased in-flight messages for this group.
@@ -114,21 +123,25 @@ pub(crate) struct TopicBrokerState {
     pub(crate) explicit_groups: Vec<usize>,
     /// Dense slot index of [`DEFAULT_MQ_GROUP`] used when `explicit_groups` is empty, or [`MQ_GROUP_UNSET`].
     pub(crate) default_group_idx: usize,
+    /// Inline single-entry in-flight slot bypassing `in_flight` map probes when concurrency is one.
+    pub(crate) fast_in_flight: Option<(u64, InFlightEntry)>,
     /// Active leased deliveries keyed by `receipt_id`.
     pub(crate) in_flight: FnvHashMap<u64, InFlightEntry>,
-    /// Min-heap of `(visible_after_ms, receipt_id)` for `O(1)` peek / `O(log N)` reclaim.
-    pub(crate) deadlines: BinaryHeap<Reverse<(u64, u64)>>,
+    /// Monotonic FIFO queue of `(visible_after_mono_ms, receipt_id)` for `O(1)` lease expiry and front-pruning.
+    pub(crate) deadlines: VecDeque<(u64, u64)>,
     /// Dead-letter queue for this topic.
     pub(crate) dlq: VecDeque<MqMessage>,
 }
 
 /// Independently locked broker slice owning one topic.
 pub(crate) struct TopicBroker {
+    /// Owned topic name enabling lock-free primary-topic matching without shard lookup.
+    pub(crate) topic: String,
     /// Unique dense identifier encoded into the upper bits of every `receipt_id`.
     pub(crate) topic_id: u32,
     /// Cumulative messages published to this topic (lock-free).
     pub(crate) published_total: AtomicU64,
-    /// Per-topic queues, in-flight leases, deadline heap, and DLQ.
+    /// Per-topic queues, in-flight leases, deadline queue, and DLQ.
     pub(crate) state: Mutex<TopicBrokerState>,
 }
 
@@ -136,6 +149,8 @@ pub(crate) struct TopicBroker {
 pub(crate) struct InMemoryBrokerInner {
     /// Broker configuration.
     pub(crate) config: MqConfig,
+    /// Monotonic clock anchor for visibility-timeout calculations.
+    pub(crate) start_instant: Instant,
     /// Monotonic message id counter.
     pub(crate) next_msg_id: AtomicU64,
     /// Monotonic per-receipt sequence counter.
@@ -143,9 +158,9 @@ pub(crate) struct InMemoryBrokerInner {
     /// Monotonic dense topic identifier allocator.
     pub(crate) next_topic_id: AtomicU32,
     /// 64-way sharded topic table isolating contention per topic.
-    pub(crate) topic_shards: TopicShardArray,
+    pub(crate) topic_shards: Box<[TopicShard; MQ_SHARD_COUNT]>,
     /// Lock-free O(1) topic lookup table indexed by `topic_id` for `ack`/`nack`.
-    pub(crate) fast_topics: FastTopicTable,
+    pub(crate) fast_topics: Box<[OnceLock<Arc<TopicBroker>>; MQ_FAST_TOPIC_SLOTS]>,
     /// Overflow topic lookup vector for brokers exceeding [`MQ_FAST_TOPIC_SLOTS`] topics.
     pub(crate) overflow_topics: RwLock<Vec<Arc<TopicBroker>>>,
 }
@@ -165,5 +180,5 @@ pub struct MqPlugin {
     /// Shared process-wide in-memory broker.
     pub(crate) broker: InMemoryBroker,
     /// Optional custom pluggable broker backend installed via [`MqPlugin::init_with_broker`].
-    pub(crate) custom_broker: Option<SharedBroker>,
+    pub(crate) custom_broker: Option<Arc<dyn MessageBroker>>,
 }

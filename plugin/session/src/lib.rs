@@ -20,11 +20,18 @@ pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
 
 pub(crate) use r#static::*;
 
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+use std::arch::aarch64::{
+    uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+};
 use std::{
     array::from_fn,
-    collections::HashMap,
+    collections::{HashMap, VecDeque, hash_map::Entry},
     future::Future,
-    hash::Hasher,
+    hash::{BuildHasher, Hasher},
     pin::Pin,
     process,
     str::from_utf8,
@@ -37,8 +44,7 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, COOKIE, Context, CookieBuilder, HashMapXxHash3_64, RequestHeadersValue,
-        SET_COOKIE, ServerHook, Status, Stream, XxHash3_64, hash_map_xx_hash3_64,
+        ArcAnySendSync, COOKIE, Context, CookieBuilder, SET_COOKIE, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

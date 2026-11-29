@@ -17,3 +17,17 @@ pub(crate) struct H2ExchangeTarget<'a> {
     /// Pool key identifying the multiplexed HTTP/2 connection.
     pub(crate) pool_key: PoolKey,
 }
+
+/// Borrowed URL components parsed directly from a clean ASCII HTTP/HTTPS URL without allocating.
+pub(crate) struct FastUrlParts<'a> {
+    /// Whether the URL scheme is `https`.
+    pub(crate) is_https: bool,
+    /// Lowercased ASCII hostname or IPv4 literal.
+    pub(crate) host: &'a str,
+    /// Effective TCP port.
+    pub(crate) port: u16,
+    /// Normalized request path (always starting with `/`).
+    pub(crate) path: &'a str,
+    /// Optional query string without the leading `?`.
+    pub(crate) query: &'a str,
+}

@@ -20,11 +20,15 @@ pub(crate) fn request_body_macro(
     let multi_body: MultiRequestBodyData = parse_macro_input!(attr as MultiRequestBodyData);
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_body.variables.iter().map(|variable: &Ident| {
-            quote! {
-                let #variable: &::hyperlane::RequestBody = #new_context.get_request().get_body();
-            }
-        }).collect();
+        let statements: Vec<proc_macro2::TokenStream> = multi_body
+            .variables
+            .iter()
+            .map(|variable: &Ident| {
+                quote! {
+                    let #variable: &::std::vec::Vec<u8> = #new_context.get_request().get_body();
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -413,7 +417,7 @@ pub(crate) fn route_params_macro(
             .iter()
             .map(|variable: &Ident| {
                 quote! {
-                    let #variable: &::hyperlane::RouteParams = #new_context.get_route_params();
+                    let #variable: &::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #new_context.get_route_params();
                 }
             })
             .collect();
@@ -444,7 +448,7 @@ pub(crate) fn try_get_request_query_macro(
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_query.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
-                let #variable: Option<::hyperlane::RequestQuerysValue> = #context.get_request().try_get_query(#key_name);
+                let #variable: Option<::std::collections::VecDeque<::std::string::String>> = #context.get_request().try_get_query(#key_name);
             }
         }).collect();
         quote! {
@@ -474,7 +478,7 @@ pub(crate) fn request_query_macro(
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_query.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
-                let #variable: ::hyperlane::RequestQuerysValue = #context.get_request().get_query(#key_name);
+                let #variable: ::std::collections::VecDeque<::std::string::String> = #context.get_request().get_query(#key_name);
             }
         }).collect();
         quote! {
@@ -535,7 +539,7 @@ pub(crate) fn try_get_request_header_macro(
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_header.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
-                let #variable: Option<::hyperlane::RequestHeadersValueItem> = #context.get_request().try_get_header_back(#key_name);
+                let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#key_name);
             }
         }).collect();
         quote! {
@@ -565,7 +569,7 @@ pub(crate) fn request_header_macro(
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_header.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
-                let #variable: ::hyperlane::RequestHeadersValueItem = #context.get_request().get_header_back(#key_name);
+                let #variable: ::std::string::String = #context.get_request().get_header_back(#key_name);
             }
         }).collect();
         quote! {
@@ -626,7 +630,7 @@ pub(crate) fn try_get_request_cookie_macro(
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_cookie.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
-                let #variable: Option<::hyperlane::CookieValue> = #context.get_request().try_get_cookie(#key_name);
+                let #variable: Option<::std::string::String> = #context.get_request().try_get_cookie(#key_name);
             }
         }).collect();
         quote! {
@@ -656,7 +660,7 @@ pub(crate) fn request_cookie_macro(
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_cookie.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
-                let #variable: ::hyperlane::CookieValue = #context.get_request().get_cookie(#key_name);
+                let #variable: ::std::string::String = #context.get_request().get_cookie(#key_name);
             }
         }).collect();
         quote! {
@@ -689,7 +693,7 @@ pub(crate) fn request_cookies_macro(
             .iter()
             .map(|variable: &Ident| {
                 quote! {
-                    let #variable: ::hyperlane::Cookies = #context.get_request().get_cookies();
+                    let #variable: ::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #context.get_request().get_cookies();
                 }
             })
             .collect();
@@ -722,7 +726,7 @@ pub(crate) fn request_version_macro(
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_version.variables.iter().map(|variable: &Ident| {
             quote! {
-                let #variable: &::hyperlane::RequestVersion = #new_context.get_request().get_version();
+                let #variable: &::hyperlane::HttpVersion = #new_context.get_request().get_version();
             }
         }).collect();
         quote! {
@@ -751,11 +755,15 @@ pub(crate) fn request_path_macro(
     let multi_path: MultiRequestPathData = parse_macro_input!(attr as MultiRequestPathData);
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
-        let statements: Vec<proc_macro2::TokenStream> = multi_path.variables.iter().map(|variable: &Ident| {
-            quote! {
-                let #variable: &::hyperlane::RequestPath = #new_context.get_request().get_path();
-            }
-        }).collect();
+        let statements: Vec<proc_macro2::TokenStream> = multi_path
+            .variables
+            .iter()
+            .map(|variable: &Ident| {
+                quote! {
+                    let #variable: &::std::string::String = #new_context.get_request().get_path();
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }

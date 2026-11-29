@@ -130,13 +130,13 @@ async fn uring_shutdown_drops_user_futures_outside_reactor_borrows() {
     timeout(Duration::from_secs(3), state.started.notified())
         .await
         .unwrap();
-    assert!(state.entered_uring.load(AtomicOrdering::Acquire));
+    assert!(state.entered_uring.load(sync::atomic::Ordering::Acquire));
     timeout(Duration::from_secs(3), control.shutdown())
         .await
         .unwrap();
     timeout(Duration::from_secs(3), control.wait())
         .await
         .unwrap();
-    assert!(state.dropped.load(AtomicOrdering::Acquire));
-    assert!(state.borrow_available.load(AtomicOrdering::Acquire));
+    assert!(state.dropped.load(sync::atomic::Ordering::Acquire));
+    assert!(state.borrow_available.load(sync::atomic::Ordering::Acquire));
 }

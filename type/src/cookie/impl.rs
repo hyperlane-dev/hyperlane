@@ -79,63 +79,47 @@ impl CookieBuilder {
         C: AsRef<str>,
     {
         let mut cookie_builder: Self = Self::default();
-        let parts: Vec<&str> = cookie.as_ref().split(SEMICOLON).collect();
-        if parts.is_empty() {
+        let mut parts: Split<'_, &str> = cookie.as_ref().split(SEMICOLON);
+        let Some(first_part) = parts.next() else {
             return cookie_builder;
-        }
-        if let Some(name_value_pair) = parts.first() {
-            let name_value_pair: &str = name_value_pair.trim();
-            if let Some((name, value)) = name_value_pair.split_once(EQUAL) {
-                let name: &str = name.trim();
-                let value: &str = value.trim();
-                if is_cookie_name_valid(name) && !value.bytes().any(is_control_byte) {
-                    cookie_builder.set_name(name);
-                    cookie_builder.set_value(value);
-                }
+        };
+        let name_value_pair: &str = first_part.trim();
+        if let Some((name, value)) = name_value_pair.split_once(EQUAL) {
+            let name: &str = name.trim();
+            let value: &str = value.trim();
+            if is_cookie_name_valid(name) && !value.bytes().any(is_control_byte) {
+                cookie_builder.set_name(name);
+                cookie_builder.set_value(value);
             }
         }
-        for part in parts.iter().skip(1) {
+        for part in parts {
             let part: &str = part.trim();
             if part.is_empty() {
                 continue;
             }
             if let Some((key, value)) = part.split_once(EQUAL) {
-                let key_lowercase: String = key.trim().to_lowercase();
-                let value: String = value.trim().to_string();
-                if !is_cookie_attribute_valid(&value) {
+                let key: &str = key.trim();
+                let value: &str = value.trim();
+                if !is_cookie_attribute_valid(value) {
                     continue;
                 }
-                match key_lowercase.as_str() {
-                    COOKIE_EXPIRES_LOWERCASE => {
-                        cookie_builder.set_expires(value);
+                if key.eq_ignore_ascii_case(COOKIE_EXPIRES_LOWERCASE) {
+                    cookie_builder.set_expires(value);
+                } else if key.eq_ignore_ascii_case(COOKIE_MAX_AGE_LOWERCASE) {
+                    if let Ok(max_age_value) = value.parse::<i64>() {
+                        cookie_builder.set_max_age(max_age_value);
                     }
-                    COOKIE_MAX_AGE_LOWERCASE => {
-                        if let Ok(max_age_value) = value.parse::<i64>() {
-                            cookie_builder.set_max_age(max_age_value);
-                        }
-                    }
-                    COOKIE_DOMAIN_LOWERCASE => {
-                        cookie_builder.set_domain(value);
-                    }
-                    COOKIE_PATH_LOWERCASE => {
-                        cookie_builder.set_path(value);
-                    }
-                    COOKIE_SAME_SITE_LOWERCASE => {
-                        cookie_builder.set_same_site(value);
-                    }
-                    _ => {}
+                } else if key.eq_ignore_ascii_case(COOKIE_DOMAIN_LOWERCASE) {
+                    cookie_builder.set_domain(value);
+                } else if key.eq_ignore_ascii_case(COOKIE_PATH_LOWERCASE) {
+                    cookie_builder.set_path(value);
+                } else if key.eq_ignore_ascii_case(COOKIE_SAME_SITE_LOWERCASE) {
+                    cookie_builder.set_same_site(value);
                 }
-            } else {
-                let attribute_lowercase: String = part.to_lowercase();
-                match attribute_lowercase.as_str() {
-                    COOKIE_SECURE_LOWERCASE => {
-                        cookie_builder.secure = Some(true);
-                    }
-                    COOKIE_HTTP_ONLY_LOWERCASE => {
-                        cookie_builder.http_only = Some(true);
-                    }
-                    _ => {}
-                }
+            } else if part.eq_ignore_ascii_case(COOKIE_SECURE_LOWERCASE) {
+                cookie_builder.secure();
+            } else if part.eq_ignore_ascii_case(COOKIE_HTTP_ONLY_LOWERCASE) {
+                cookie_builder.http_only();
             }
         }
         cookie_builder
@@ -342,14 +326,62 @@ impl CookieBuilder {
         {
             return Err(CookieError::InvalidAttribute);
         }
-        let mut cookie_string: String = format!("{}={}", self.get_name(), self.get_value());
+        let mut max_age_buf: [u8; 20] = [0u8; 20];
+        let mut max_age_start: usize = max_age_buf.len();
+        let has_max_age: bool = if let Some(max_age_value) = self.try_get_max_age() {
+            let mut num: u64 = max_age_value.unsigned_abs();
+            loop {
+                max_age_start -= 1;
+                max_age_buf[max_age_start] = ZERO_STR_U8 + (num % 10) as u8;
+                num /= 10;
+                if num == 0 {
+                    break;
+                }
+            }
+            if max_age_value < 0 {
+                max_age_start -= 1;
+                max_age_buf[max_age_start] = COOKIE_MINUS_SIGN;
+            }
+            true
+        } else {
+            false
+        };
+        let mut total_len: usize = self.get_name().len() + 1 + self.get_value().len();
+        if let Some(expires_value) = self.try_get_expires() {
+            total_len += COOKIE_EXPIRES_ATTRIBUTE_LOWERCASE.len() + expires_value.len();
+        }
+        if has_max_age {
+            total_len +=
+                COOKIE_MAX_AGE_ATTRIBUTE_LOWERCASE.len() + (max_age_buf.len() - max_age_start);
+        }
+        if let Some(domain_value) = self.try_get_domain() {
+            total_len += COOKIE_DOMAIN_ATTRIBUTE_LOWERCASE.len() + domain_value.len();
+        }
+        if let Some(path_value) = self.try_get_path() {
+            total_len += COOKIE_PATH_ATTRIBUTE_LOWERCASE.len() + path_value.len();
+        }
+        if let Some(true) = self.try_get_secure() {
+            total_len += COOKIE_SECURE_ATTRIBUTE_LOWERCASE.len();
+        }
+        if let Some(true) = self.try_get_http_only() {
+            total_len += COOKIE_HTTP_ONLY_ATTRIBUTE_LOWERCASE.len();
+        }
+        if let Some(same_site_value) = self.try_get_same_site() {
+            total_len += COOKIE_SAME_SITE_ATTRIBUTE_LOWERCASE.len() + same_site_value.len();
+        }
+        let mut cookie_string: String = String::with_capacity(total_len);
+        cookie_string.push_str(self.get_name());
+        cookie_string.push_str(EQUAL);
+        cookie_string.push_str(self.get_value());
         if let Some(expires_value) = self.try_get_expires() {
             cookie_string.push_str(COOKIE_EXPIRES_ATTRIBUTE_LOWERCASE);
             cookie_string.push_str(expires_value);
         }
-        if let Some(max_age_value) = self.try_get_max_age() {
+        if has_max_age {
             cookie_string.push_str(COOKIE_MAX_AGE_ATTRIBUTE_LOWERCASE);
-            cookie_string.push_str(&max_age_value.to_string());
+            // SAFETY: `max_age_buf[max_age_start..]` contains only ASCII digits and optional '-'.
+            let max_age_str: &str = unsafe { from_utf8_unchecked(&max_age_buf[max_age_start..]) };
+            cookie_string.push_str(max_age_str);
         }
         if let Some(domain_value) = self.try_get_domain() {
             cookie_string.push_str(COOKIE_DOMAIN_ATTRIBUTE_LOWERCASE);
@@ -391,18 +423,24 @@ impl Cookie {
     ///
     /// # Returns
     ///
-    /// A `Cookies` collection (a hash map) containing all parsed cookie key-value pairs.
-    pub fn parse<C>(cookie: C) -> Cookies
+    /// A `HashMapXxHash3_64<String, String>` collection (a hash map) containing all parsed cookie key-value pairs.
+    pub fn parse<C>(cookie: C) -> HashMapXxHash3_64<String, String>
     where
         C: AsRef<str>,
     {
         let cookie_ref: &str = cookie.as_ref();
-        let mut cookies: Cookies = hash_map_xx_hash3_64();
         if cookie_ref.trim().is_empty() {
-            return cookies;
+            return hash_map_xx_hash3_64();
         }
-        let parts: Vec<&str> = cookie_ref.split(SEMICOLON).collect();
-        for part in parts {
+        let estimated: usize = cookie_ref
+            .as_bytes()
+            .iter()
+            .filter(|byte: &&u8| **byte == SEMICOLON_U8)
+            .count()
+            + 1;
+        let mut cookies: HashMapXxHash3_64<String, String> =
+            HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
+        for part in cookie_ref.split(SEMICOLON) {
             let part: &str = part.trim();
             if part.is_empty() {
                 continue;
@@ -410,10 +448,11 @@ impl Cookie {
             if let Some((name, value)) = part.split_once(EQUAL) {
                 let name: &str = name.trim();
                 let value: &str = value.trim();
-                if is_cookie_name_valid(name) && !value.bytes().any(is_control_byte) {
-                    cookies
-                        .entry(name.to_owned())
-                        .or_insert_with(|| value.to_owned());
+                if is_cookie_name_valid(name)
+                    && !value.bytes().any(is_control_byte)
+                    && !cookies.contains_key(name)
+                {
+                    cookies.insert(name.to_owned(), value.to_owned());
                 }
             }
         }

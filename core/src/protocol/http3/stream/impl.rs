@@ -6,16 +6,11 @@ impl H3DirectState {
     ///
     /// # Arguments
     ///
-    /// - `QuicSendStream` - The QUIC send half of the new request stream.
+    /// - `SendStream` - The QUIC send half of the new request stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     #[inline(always)]
-    pub(super) fn reinit(
-        &mut self,
-        send_stream: QuicSendStream,
-        peers: StreamPeers,
-        is_head: bool,
-    ) {
+    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
         self.set_send_stream(Some(send_stream));
         self.get_mut_pending_wire().clear();
         self.set_pending_wire_offset(0);
@@ -36,7 +31,7 @@ impl H3DirectState {
         if !self.get_finished() {
             self.reset();
         }
-        let _: Option<QuicSendStream> = self.get_mut_send_stream().take();
+        let _: Option<SendStream> = self.get_mut_send_stream().take();
         if self.get_pending_wire().capacity() > MAX_POOLED_BUFFER_CAPACITY {
             self.set_pending_wire(Vec::with_capacity(H3_READ_CHUNK_SIZE));
         } else {
@@ -116,32 +111,26 @@ impl H3DirectState {
         Poll::Ready(Ok(()))
     }
 
-    /// Encodes the HTTP/3 `HEADERS` frame plus optional coalesced `DATA` frame and writes once.
+    /// Finishes framing and transmitting an already-encoded HTTP/3 `HEADERS` frame plus optional inline body.
     ///
     /// # Arguments
     ///
     /// - `&mut task::Context<'_>` - The task context.
-    /// - `&[u8]` - Serialized HTTP/1.1 head bytes up to and including `\r\n\r\n`.
+    /// - `H3EncodedResponseMeta` - Extracted framing metadata for the encoded head.
     /// - `&[u8]` - Optional trailing body bytes already present in the same write.
-    /// - `usize` - Caller byte count corresponding to `head_bytes` + `body_bytes`.
+    /// - `usize` - Caller byte count corresponding to head + `body_bytes`.
     ///
     /// # Returns
     ///
     /// - `Poll<io::Result<usize>>` - Number of caller bytes accepted, or framing error.
-    pub(super) fn poll_emit_head(
+    #[inline(always)]
+    pub(super) fn poll_emit_encoded_head(
         &mut self,
         context: &mut task::Context<'_>,
-        head_bytes: &[u8],
+        meta: H3EncodedResponseMeta,
         body_bytes: &[u8],
         caller_len: usize,
     ) -> Poll<io::Result<usize>> {
-        let is_head: bool = self.get_is_head();
-        let wire: &mut Vec<u8> = self.get_mut_pending_wire();
-        wire.clear();
-        let meta: H3EncodedResponseMeta = match encode_h3_response_head(head_bytes, is_head, wire) {
-            Ok(meta) => meta,
-            Err(error) => return Poll::Ready(Err(self.fail(&error.to_string()))),
-        };
         self.set_announced_len(meta.announced_len);
         self.set_suppress_body(meta.suppress_body);
         self.set_head_sent(true);
@@ -170,12 +159,41 @@ impl H3DirectState {
             Poll::Ready(Ok(())) => {
                 if is_complete && !self.get_finished() {
                     self.set_finished(true);
-                    let _: Option<QuicSendStream> = self.get_mut_send_stream().take();
+                    let _: Option<SendStream> = self.get_mut_send_stream().take();
                 }
                 Poll::Ready(Ok(consumed))
             }
             Poll::Pending => Poll::Ready(Ok(consumed)),
         }
+    }
+
+    /// Encodes the HTTP/3 `HEADERS` frame plus optional coalesced `DATA` frame and writes once.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    /// - `&[u8]` - Serialized HTTP/1.1 head bytes up to and including `\r\n\r\n`.
+    /// - `&[u8]` - Optional trailing body bytes already present in the same write.
+    /// - `usize` - Caller byte count corresponding to `head_bytes` + `body_bytes`.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - Number of caller bytes accepted, or framing error.
+    pub(super) fn poll_emit_head(
+        &mut self,
+        context: &mut task::Context<'_>,
+        head_bytes: &[u8],
+        body_bytes: &[u8],
+        caller_len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let is_head: bool = self.get_is_head();
+        let wire: &mut Vec<u8> = self.get_mut_pending_wire();
+        wire.clear();
+        let meta: H3EncodedResponseMeta = match encode_h3_response_head(head_bytes, is_head, wire) {
+            Ok(meta) => meta,
+            Err(error) => return Poll::Ready(Err(self.fail(&error.to_string()))),
+        };
+        self.poll_emit_encoded_head(context, meta, body_bytes, caller_len)
     }
 }
 
@@ -201,7 +219,7 @@ impl H3StreamGuard {
     ///
     /// # Arguments
     ///
-    /// - `QuicSendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `RequestConfig` - The active request limits for the stream.
     /// - `bool` - Whether the incoming request method was `HEAD`.
@@ -211,14 +229,14 @@ impl H3StreamGuard {
     /// - `Self` - Guard owning the ready `Stream` until dropped.
     #[inline(always)]
     pub(crate) fn take(
-        send_stream: QuicSendStream,
+        send_stream: SendStream,
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
     ) -> Self {
-        let pooled: Option<PooledH3Stream> =
+        let pooled: Option<(Stream, Arc<Mutex<H3DirectState>>)> =
             H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
-        let pair: PooledH3Stream = match pooled {
+        let pair: (Stream, Arc<Mutex<H3DirectState>>) = match pooled {
             Some((mut stream, state)) if *stream.get_request_config() == request_config => {
                 if let Ok(mut guard) = state.lock() {
                     guard.reinit(send_stream, peers, is_head);
@@ -260,7 +278,9 @@ impl H3StreamGuard {
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
         let Self { inner } = self;
-        inner.as_mut().map(|pair: &mut PooledH3Stream| &mut pair.0)
+        inner
+            .as_mut()
+            .map(|pair: &mut (Stream, Arc<Mutex<H3DirectState>>)| &mut pair.0)
     }
 
     /// Finalizes the QUIC send stream if not yet finished, then recycles the pooled `Stream`.
@@ -288,7 +308,7 @@ impl H3StreamGuard {
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<PooledH3Stream>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
                 pool.push((stream, state));
             }
@@ -311,7 +331,7 @@ impl Drop for H3StreamGuard {
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<PooledH3Stream>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
                 pool.push((stream, state));
             }
@@ -435,6 +455,18 @@ impl AsyncWrite for H3DirectTransport {
         }
         if !state.head_sent {
             if state.pending_head.is_empty() {
+                let is_head: bool = state.get_is_head();
+                let wire: &mut Vec<u8> = state.get_mut_pending_wire();
+                wire.clear();
+                if let Some((meta, body_start)) = try_encode_fast_h3_200_wire(bytes, is_head, wire)
+                {
+                    return state.poll_emit_encoded_head(
+                        context,
+                        meta,
+                        &bytes[body_start..],
+                        bytes.len(),
+                    );
+                }
                 if let Some(body_start) = find_head_end(bytes) {
                     if body_start > RESPONSE_HEAD_MAX {
                         return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
@@ -496,7 +528,7 @@ impl AsyncWrite for H3DirectTransport {
             Poll::Ready(Ok(())) => {
                 if is_complete && !state.finished {
                     state.finished = true;
-                    let _: Option<QuicSendStream> = state.send_stream.take();
+                    let _: Option<SendStream> = state.send_stream.take();
                 }
                 Poll::Ready(Ok(accepted))
             }
@@ -561,7 +593,7 @@ impl AsyncWrite for H3DirectTransport {
         }
         if !state.finished {
             state.finished = true;
-            let _: Option<QuicSendStream> = state.send_stream.take();
+            let _: Option<SendStream> = state.send_stream.take();
         }
         Poll::Ready(Ok(()))
     }

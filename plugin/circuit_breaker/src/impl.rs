@@ -248,15 +248,104 @@ impl CircuitBreakerConfig {
     }
 }
 
+/// Fast invariant-divisor unsigned 64-bit division and remainder implementation.
+impl FastDiv64 {
+    /// Precomputes multiplier and shift constants for `divisor` (`>= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Positive divisor.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Precomputed fast divider.
+    pub(crate) fn new(divisor: u64) -> Self {
+        let d: u64 = divisor.max(1);
+        if d.is_power_of_two() {
+            return Self {
+                divisor: d,
+                magic: 0,
+                shift: d.trailing_zeros(),
+            };
+        }
+        if d >= FAST_DIV_MAX {
+            return Self {
+                divisor: d,
+                magic: 0,
+                shift: u32::MAX,
+            };
+        }
+        let sh: u32 = 63 - d.leading_zeros();
+        let magic: u64 = (((1u128 << (64 + sh)) / (d as u128)) + 1) as u64;
+        Self {
+            divisor: d,
+            magic,
+            shift: sh,
+        }
+    }
+
+    /// Computes `n / self.divisor` without hardware division on the common path.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact quotient.
+    #[inline(always)]
+    pub(crate) fn div(self, n: u64) -> u64 {
+        let Self {
+            divisor,
+            magic,
+            shift,
+        } = self;
+        if magic != 0 && n < FAST_DIV_MAX {
+            return (((n as u128).wrapping_mul(magic as u128)) >> (64 + shift)) as u64;
+        }
+        if shift != u32::MAX && magic == 0 {
+            return n >> shift;
+        }
+        n / divisor
+    }
+
+    /// Computes `n % self.divisor` without hardware division on the common path.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Exact remainder.
+    #[inline(always)]
+    pub(crate) fn rem(self, n: u64) -> usize {
+        let Self {
+            divisor,
+            magic,
+            shift,
+        } = self;
+        if magic == 0 && shift != u32::MAX {
+            return (n & (divisor - 1)) as usize;
+        }
+        let q: u64 = self.div(n);
+        (n - q.wrapping_mul(divisor)) as usize
+    }
+}
+
 /// Ensures an abandoned `HalfOpen` probe releases its probe slot atomically.
 impl Drop for HalfOpenProbeGuardInner {
-    /// Decrements `half_open_in_flight` if [`HalfOpenProbeGuard::complete`] was never invoked.
+    /// Decrements `half_open_in_flight` if [`HalfOpenProbeGuard::mark_completed`] was never invoked.
     fn drop(&mut self) {
         let Self {
-            completed, breaker, ..
+            completed,
+            breakers,
+            slot_idx,
         } = self;
-        if !completed.swap(true, Ordering::AcqRel) {
-            breaker.half_open_in_flight.fetch_sub(1, Ordering::Release);
+        if !*completed.get_mut() {
+            breakers[*slot_idx]
+                .half_open_in_flight
+                .fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -273,8 +362,7 @@ impl HalfOpenProbeGuard {
         if inner.completed.swap(true, Ordering::AcqRel) {
             return false;
         }
-        inner
-            .breaker
+        inner.breakers[inner.slot_idx]
             .half_open_in_flight
             .fetch_sub(1, Ordering::Release);
         true
@@ -285,7 +373,7 @@ impl HalfOpenProbeGuard {
     /// # Returns
     ///
     /// - `usize` - Breaker index.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn slot_idx(&self) -> usize {
         let Self { inner } = self;
         inner.slot_idx
@@ -305,48 +393,84 @@ impl CompiledBreaker {
     /// - `Self` - Ready lock-free breaker.
     pub(crate) fn compile(rule: BreakerRule) -> Self {
         let prefix: String = normalize_prefix(rule.get_prefix());
+        let is_catch_all: bool = prefix == "/";
         let bucket_count: usize = rule.get_bucket_count().max(1);
         let bucket_ms: u64 = (rule.get_window_ms() / (bucket_count as u64)).max(1);
-        let mut buckets: Vec<WindowBucket> = Vec::with_capacity(bucket_count);
+        let is_one_sec_bucket: bool = bucket_ms == MILLIS_PER_SECOND;
+        let bucket_ms_div: FastDiv64 = FastDiv64::new(bucket_ms);
+        let bucket_len_div: FastDiv64 = FastDiv64::new(bucket_count as u64);
+        let mut buckets_vec: Vec<WindowBucket> = Vec::with_capacity(bucket_count);
         for _ in 0..bucket_count {
-            buckets.push(WindowBucket {
+            buckets_vec.push(WindowBucket {
                 epoch_slot: AtomicU64::new(0),
                 total: AtomicU64::new(0),
                 failures: AtomicU64::new(0),
             });
         }
+        let buckets: Box<[WindowBucket]> = buckets_vec.into_boxed_slice();
         let mut reject_resp: Response = Response::default();
         reject_resp
             .set_status_code(HttpStatus::ServiceUnavailable.code())
             .set_header(RETRY_AFTER, rule.get_retry_after_secs().to_string())
             .set_header(CONTENT_TYPE, rule.get_reject_content_type())
             .set_body(rule.get_reject_body().clone());
-        let prebuilt_reject_wire: ResponseData = reject_resp.build();
+        let prebuilt_reject_wire: Vec<u8> = reject_resp.build();
         Self {
-            prefix,
-            rule,
-            bucket_ms,
-            epoch: Instant::now(),
             state: AtomicU8::new(STATE_CLOSED),
+            is_catch_all,
+            is_one_sec_bucket,
+            bucket_ms_div,
+            bucket_len_div,
+            epoch: Instant::now(),
             opened_at_ms: AtomicU64::new(0),
             half_open_in_flight: AtomicU32::new(0),
             half_open_successes: AtomicU32::new(0),
             rejected_count: AtomicU64::new(0),
             tripped_count: AtomicU64::new(0),
             buckets,
+            prefix,
+            rule,
             prebuilt_reject_wire,
         }
     }
 
-    /// Returns monotonic elapsed milliseconds since this breaker was created.
+    /// Returns monotonic elapsed milliseconds since this breaker was created without `u128` division.
     ///
     /// # Returns
     ///
     /// - `u64` - Monotonic milliseconds.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn now_ms(&self) -> u64 {
         let Self { epoch, .. } = self;
-        epoch.elapsed().as_millis() as u64
+        let elapsed: Duration = epoch.elapsed();
+        elapsed
+            .as_secs()
+            .wrapping_mul(MILLIS_PER_SECOND)
+            .wrapping_add(u64::from(elapsed.subsec_millis()))
+    }
+
+    /// Computes the current monotonic bucket time-slice identifier using precomputed fast division.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Monotonic bucket time-slice identifier.
+    #[inline(always)]
+    pub(crate) fn current_slot_fast(&self) -> u64 {
+        let Self {
+            epoch,
+            is_one_sec_bucket,
+            bucket_ms_div,
+            ..
+        } = self;
+        let elapsed: Duration = epoch.elapsed();
+        if *is_one_sec_bucket {
+            return elapsed.as_secs().wrapping_add(1);
+        }
+        let now_ms: u64 = elapsed
+            .as_secs()
+            .wrapping_mul(MILLIS_PER_SECOND)
+            .wrapping_add(u64::from(elapsed.subsec_millis()));
+        bucket_ms_div.div(now_ms).wrapping_add(1)
     }
 
     /// Evaluates whether `status_code` counts as a failure under this rule.
@@ -358,7 +482,7 @@ impl CompiledBreaker {
     /// # Returns
     ///
     /// - `bool` - `true` when the status code is classified as a failure.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_failure_status(&self, status_code: usize) -> bool {
         let Self { rule, .. } = self;
         match rule.try_get_failure_predicate() {
@@ -370,7 +494,7 @@ impl CompiledBreaker {
     /// Clears all sliding-window buckets atomically when closing after `HalfOpen` recovery.
     pub(crate) fn reset_window(&self) {
         let Self { buckets, .. } = self;
-        for bucket in buckets {
+        for bucket in buckets.iter() {
             bucket.epoch_slot.store(0, Ordering::Release);
             bucket.total.store(0, Ordering::Relaxed);
             bucket.failures.store(0, Ordering::Relaxed);
@@ -381,24 +505,22 @@ impl CompiledBreaker {
     ///
     /// # Arguments
     ///
-    /// - `u64` - Current monotonic timestamp in milliseconds.
+    /// - `u64` - Active monotonic bucket slot identifier.
     ///
     /// # Returns
     ///
     /// - `(u64, u64)` - `(window_total, window_failures)`.
-    pub(crate) fn read_window_totals(&self, now_ms: u64) -> (u64, u64) {
-        let Self {
-            buckets, bucket_ms, ..
-        } = self;
-        let current_slot: u64 = (now_ms / *bucket_ms).saturating_add(1);
+    #[inline]
+    pub(crate) fn read_window_totals_for_slot(&self, current_slot: u64) -> (u64, u64) {
+        let Self { buckets, .. } = self;
         let min_live_slot: u64 = current_slot.saturating_sub(buckets.len() as u64 - 1);
         let mut total: u64 = 0;
         let mut failures: u64 = 0;
-        for bucket in buckets {
-            let slot: u64 = bucket.epoch_slot.load(Ordering::Acquire);
+        for bucket in buckets.iter() {
+            let slot: u64 = bucket.epoch_slot.load(Ordering::Relaxed);
             if slot >= min_live_slot && slot <= current_slot {
-                total = total.saturating_add(bucket.total.load(Ordering::Relaxed));
-                failures = failures.saturating_add(bucket.failures.load(Ordering::Relaxed));
+                total = total.wrapping_add(bucket.total.load(Ordering::Relaxed));
+                failures = failures.wrapping_add(bucket.failures.load(Ordering::Relaxed));
             }
         }
         (total, failures)
@@ -408,22 +530,30 @@ impl CompiledBreaker {
     ///
     /// # Arguments
     ///
-    /// - `u64` - Current monotonic timestamp in milliseconds.
+    /// - `u64` - Active monotonic bucket slot identifier.
     /// - `bool` - `true` when the request failed.
-    pub(crate) fn record_window_sample(&self, now_ms: u64, is_failure: bool) {
+    #[inline(always)]
+    pub(crate) fn record_window_sample_slot(&self, current_slot: u64, is_failure: bool) {
         let Self {
-            buckets, bucket_ms, ..
+            buckets,
+            bucket_len_div,
+            ..
         } = self;
-        let current_slot: u64 = (now_ms / *bucket_ms).saturating_add(1);
-        let idx: usize = (current_slot as usize) % buckets.len();
+        let idx: usize = bucket_len_div.rem(current_slot);
         let bucket: &WindowBucket = &buckets[idx];
+        let observed: u64 = bucket.epoch_slot.load(Ordering::Relaxed);
+        if observed == current_slot {
+            bucket.total.fetch_add(1, Ordering::Relaxed);
+            if is_failure {
+                bucket.failures.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let fail_inc: u64 = u64::from(is_failure);
-        let observed: u64 = bucket.epoch_slot.load(Ordering::Acquire);
-        if observed != current_slot
-            && bucket
-                .epoch_slot
-                .compare_exchange(observed, current_slot, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+        if bucket
+            .epoch_slot
+            .compare_exchange(observed, current_slot, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
         {
             bucket.total.store(1, Ordering::Release);
             bucket.failures.store(fail_inc, Ordering::Release);
@@ -441,6 +571,7 @@ impl CompiledBreaker {
     ///
     /// - `u8` - Expected current state (`STATE_CLOSED` or `STATE_HALF_OPEN`).
     /// - `u64` - Current monotonic timestamp in milliseconds.
+    #[cold]
     pub(crate) fn trip_open(&self, expected_state: u8, now_ms: u64) {
         let Self {
             state,
@@ -468,26 +599,48 @@ impl CompiledBreaker {
     ///
     /// # Arguments
     ///
-    /// - `&Arc<Self>` - Shared reference to this compiled breaker.
+    /// - `&Arc<[Self]>` - Shared reference to the compiled breaker slice.
     /// - `usize` - Index of this breaker in the parent engine.
     ///
     /// # Returns
     ///
     /// - `Option<BreakerPermit>` - Admitted permit, or `None` when short-circuited (`503`).
-    #[inline]
-    pub(crate) fn try_admit(breaker_arc: &Arc<Self>, slot_idx: usize) -> Option<BreakerPermit> {
-        let current_state: u8 = breaker_arc.state.load(Ordering::Acquire);
+    #[inline(always)]
+    pub(crate) fn try_admit(breakers: &Arc<[Self]>, slot_idx: usize) -> Option<BreakerPermit> {
+        let breaker: &Self = &breakers[slot_idx];
+        let current_state: u8 = breaker.state.load(Ordering::Relaxed);
         if current_state == STATE_CLOSED {
             return Some(BreakerPermit::Closed { slot_idx });
         }
+        Self::try_admit_non_closed(breakers, slot_idx, current_state)
+    }
+
+    /// Handles `Open` cooldown transitions and `HalfOpen` probe gating off the `Closed` fast path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Arc<[Self]>` - Shared reference to the compiled breaker slice.
+    /// - `usize` - Index of this breaker in the parent engine.
+    /// - `u8` - Observed non-closed state tag.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BreakerPermit>` - Admitted permit, or `None` when short-circuited (`503`).
+    #[cold]
+    pub(crate) fn try_admit_non_closed(
+        breakers: &Arc<[Self]>,
+        slot_idx: usize,
+        current_state: u8,
+    ) -> Option<BreakerPermit> {
+        let breaker: &Self = &breakers[slot_idx];
         if current_state == STATE_OPEN {
-            let now_ms: u64 = breaker_arc.now_ms();
-            let opened: u64 = breaker_arc.opened_at_ms.load(Ordering::Acquire);
-            if now_ms.saturating_sub(opened) < breaker_arc.rule.get_open_duration_ms() {
-                breaker_arc.rejected_count.fetch_add(1, Ordering::Relaxed);
+            let now_ms: u64 = breaker.now_ms();
+            let opened: u64 = breaker.opened_at_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(opened) < breaker.rule.get_open_duration_ms() {
+                breaker.rejected_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            if breaker_arc
+            if breaker
                 .state
                 .compare_exchange(
                     STATE_OPEN,
@@ -497,26 +650,26 @@ impl CompiledBreaker {
                 )
                 .is_ok()
             {
-                breaker_arc.half_open_in_flight.store(0, Ordering::Release);
-                breaker_arc.half_open_successes.store(0, Ordering::Release);
+                breaker.half_open_in_flight.store(0, Ordering::Release);
+                breaker.half_open_successes.store(0, Ordering::Release);
             }
         }
-        let max_probes: u32 = breaker_arc.rule.get_half_open_max_probes();
-        let mut inflight: u32 = breaker_arc.half_open_in_flight.load(Ordering::Acquire);
+        let max_probes: u32 = breaker.rule.get_half_open_max_probes();
+        let mut inflight: u32 = breaker.half_open_in_flight.load(Ordering::Acquire);
         loop {
-            if breaker_arc.state.load(Ordering::Acquire) != STATE_HALF_OPEN {
-                let recheck: u8 = breaker_arc.state.load(Ordering::Acquire);
-                if recheck == STATE_CLOSED {
+            let live_state: u8 = breaker.state.load(Ordering::Acquire);
+            if live_state != STATE_HALF_OPEN {
+                if live_state == STATE_CLOSED {
                     return Some(BreakerPermit::Closed { slot_idx });
                 }
-                breaker_arc.rejected_count.fetch_add(1, Ordering::Relaxed);
+                breaker.rejected_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             if inflight >= max_probes {
-                breaker_arc.rejected_count.fetch_add(1, Ordering::Relaxed);
+                breaker.rejected_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            match breaker_arc.half_open_in_flight.compare_exchange_weak(
+            match breaker.half_open_in_flight.compare_exchange_weak(
                 inflight,
                 inflight + 1,
                 Ordering::AcqRel,
@@ -526,7 +679,7 @@ impl CompiledBreaker {
                     return Some(BreakerPermit::HalfOpenProbe(HalfOpenProbeGuard {
                         inner: Arc::new(HalfOpenProbeGuardInner {
                             completed: AtomicBool::new(false),
-                            breaker: Arc::clone(breaker_arc),
+                            breakers: Arc::clone(breakers),
                             slot_idx,
                         }),
                     }));
@@ -542,6 +695,7 @@ impl CompiledBreaker {
     ///
     /// - `&BreakerPermit` - Request or probe permit produced by [`CompiledBreaker::try_admit`].
     /// - `usize` - Final HTTP response status code.
+    #[inline]
     pub(crate) fn record_outcome(&self, permit: &BreakerPermit, status_code: usize) {
         let Self {
             state,
@@ -550,16 +704,17 @@ impl CompiledBreaker {
             ..
         } = self;
         let is_failure: bool = self.is_failure_status(status_code);
-        let now_ms: u64 = self.now_ms();
         match permit {
             BreakerPermit::Closed { .. } => {
-                self.record_window_sample(now_ms, is_failure);
-                if is_failure && state.load(Ordering::Acquire) == STATE_CLOSED {
-                    let (total, failures): (u64, u64) = self.read_window_totals(now_ms);
+                let current_slot: u64 = self.current_slot_fast();
+                self.record_window_sample_slot(current_slot, is_failure);
+                if is_failure && state.load(Ordering::Relaxed) == STATE_CLOSED {
+                    let (total, failures): (u64, u64) =
+                        self.read_window_totals_for_slot(current_slot);
                     if total >= rule.get_minimum_requests() {
                         let ratio: f64 = (failures as f64) / (total as f64);
                         if ratio >= rule.get_failure_rate_threshold() {
-                            self.trip_open(STATE_CLOSED, now_ms);
+                            self.trip_open(STATE_CLOSED, self.now_ms());
                         }
                     }
                 }
@@ -569,7 +724,7 @@ impl CompiledBreaker {
                     return;
                 }
                 if is_failure {
-                    self.trip_open(STATE_HALF_OPEN, now_ms);
+                    self.trip_open(STATE_HALF_OPEN, self.now_ms());
                 } else {
                     let successes: u32 = half_open_successes.fetch_add(1, Ordering::AcqRel) + 1;
                     if successes >= rule.get_half_open_success_threshold()
@@ -603,8 +758,9 @@ impl CompiledBreaker {
             half_open_in_flight,
             ..
         } = self;
-        let now_ms: u64 = self.now_ms();
-        let (window_total, window_failures): (u64, u64) = self.read_window_totals(now_ms);
+        let current_slot: u64 = self.current_slot_fast();
+        let (window_total, window_failures): (u64, u64) =
+            self.read_window_totals_for_slot(current_slot);
         BreakerSnapshot {
             state: decode_state(state.load(Ordering::Acquire)),
             window_total,
@@ -628,15 +784,17 @@ impl CircuitBreakerEngine {
     ///
     /// - `Self` - Compiled engine.
     pub fn new(config: CircuitBreakerConfig) -> Self {
-        let mut compiled: Vec<Arc<CompiledBreaker>> = config
+        let mut compiled: Vec<CompiledBreaker> = config
             .get_rules()
             .iter()
             .filter(|r: &&BreakerRule| !r.get_prefix().trim().is_empty())
-            .map(|r: &BreakerRule| Arc::new(CompiledBreaker::compile(r.clone())))
+            .map(|r: &BreakerRule| CompiledBreaker::compile(r.clone()))
             .collect();
-        compiled.sort_by_key(|b: &Arc<CompiledBreaker>| Reverse(b.prefix.len()));
+        compiled.sort_by_key(|b: &CompiledBreaker| Reverse(b.prefix.len()));
+        let single_catch_all: bool = compiled.len() == 1 && compiled[0].is_catch_all;
         Self {
-            breakers: Arc::new(compiled),
+            breakers: Arc::from(compiled),
+            single_catch_all,
         }
     }
 
@@ -649,11 +807,20 @@ impl CircuitBreakerEngine {
     /// # Returns
     ///
     /// - `Option<usize>` - Matched breaker index, if any.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn match_slot(&self, path: &str) -> Option<usize> {
-        let Self { breakers } = self;
+        let Self {
+            breakers,
+            single_catch_all,
+        } = self;
+        if *single_catch_all {
+            return Some(0);
+        }
+        let path_bytes: &[u8] = path.as_bytes();
         for (idx, breaker) in breakers.iter().enumerate() {
-            if path_matches_prefix(path, &breaker.prefix) {
+            if breaker.is_catch_all
+                || path_matches_non_root_prefix(path_bytes, breaker.prefix.as_bytes())
+            {
                 return Some(idx);
             }
         }
@@ -663,7 +830,7 @@ impl CircuitBreakerEngine {
     /// Checks whether a request for `path` is admitted by the matched circuit breaker.
     ///
     /// Returns `Ok(None)` when no rule matches `path`, `Ok(Some(permit))` when admitted, or
-    /// `Err(&ResponseData)` containing prebuilt `503` wire bytes when open/saturated.
+    /// `Err(&Vec<u8>)` containing prebuilt `503` wire bytes when open/saturated.
     ///
     /// # Arguments
     ///
@@ -671,17 +838,16 @@ impl CircuitBreakerEngine {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<BreakerPermit>, &ResponseData>` - Admitted permit or prebuilt rejection bytes.
+    /// - `Result<Option<BreakerPermit>, &Vec<u8>>` - Admitted permit or prebuilt rejection bytes.
     #[inline]
-    pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &ResponseData> {
-        let Self { breakers } = self;
+    pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &Vec<u8>> {
+        let Self { breakers, .. } = self;
         let Some(slot_idx) = self.match_slot(path) else {
             return Ok(None);
         };
-        let breaker: &Arc<CompiledBreaker> = &breakers[slot_idx];
-        match CompiledBreaker::try_admit(breaker, slot_idx) {
+        match CompiledBreaker::try_admit(breakers, slot_idx) {
             Some(permit) => Ok(Some(permit)),
-            None => Err(&breaker.prebuilt_reject_wire),
+            None => Err(&breakers[slot_idx].prebuilt_reject_wire),
         }
     }
 
@@ -693,7 +859,7 @@ impl CircuitBreakerEngine {
     /// - `usize` - Final HTTP response status code.
     #[inline]
     pub fn after_response(&self, permit: &BreakerPermit, status_code: usize) {
-        let Self { breakers } = self;
+        let Self { breakers, .. } = self;
         let slot_idx: usize = match permit {
             BreakerPermit::Closed { slot_idx } => *slot_idx,
             BreakerPermit::HalfOpenProbe(guard) => guard.slot_idx(),
@@ -713,12 +879,12 @@ impl CircuitBreakerEngine {
     ///
     /// - `Option<BreakerSnapshot>` - Live breaker state and counters.
     pub fn snapshot(&self, prefix: &str) -> Option<BreakerSnapshot> {
-        let Self { breakers } = self;
+        let Self { breakers, .. } = self;
         let normalized: String = normalize_prefix(prefix);
         breakers
             .iter()
-            .find(|b: &&Arc<CompiledBreaker>| b.prefix == normalized)
-            .map(|b: &Arc<CompiledBreaker>| b.snapshot())
+            .find(|b: &&CompiledBreaker| b.prefix == normalized)
+            .map(CompiledBreaker::snapshot)
     }
 }
 

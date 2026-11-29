@@ -72,7 +72,7 @@ pub struct TracingPlugin {
     /// Active tracing configuration.
     pub(crate) config: TracingConfig,
     /// Registered span exporters invoked upon response completion.
-    pub(crate) exporters: Arc<Vec<SharedSpanExporter>>,
+    pub(crate) exporters: Arc<Vec<Arc<dyn SpanExporter>>>,
 }
 
 /// Opt-in request middleware establishing [`TraceContext`] and setting correlation headers early.
@@ -84,3 +84,19 @@ pub struct TracingRequestHook;
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::response_middleware(90)]
 pub struct TracingResponseHook;
+
+/// Stack-allocated trace identifiers extracted or originated at request start.
+pub(crate) struct PreparedTraceStart {
+    /// 32-byte lowercase hex trace identifier.
+    pub(crate) trace_bytes: [u8; 32],
+    /// 16-byte lowercase hex span identifier.
+    pub(crate) span_bytes: [u8; 16],
+    /// Optional 16-byte lowercase hex upstream parent span identifier.
+    pub(crate) parent_bytes: Option<[u8; 16]>,
+    /// W3C sampled flag.
+    pub(crate) sampled: bool,
+    /// Optional incoming `X-Request-Id` header value.
+    pub(crate) incoming_req_id: Option<String>,
+    /// Optional incoming `tracestate` header value.
+    pub(crate) tracestate: Option<String>,
+}

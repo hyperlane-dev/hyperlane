@@ -33,7 +33,7 @@ fn context_mut_into_address() {
 #[test]
 fn context_route_params() {
     let mut ctx: Context = Context::default();
-    let mut params: RouteParams = RouteParams::default();
+    let mut params: HashMapXxHash3_64<String, String> = HashMapXxHash3_64::default();
     params.insert("id".to_string(), "123".to_string());
     ctx.set_route_params(params);
     let id: Option<String> = ctx.try_get_route_param("id");

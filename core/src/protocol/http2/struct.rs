@@ -7,12 +7,12 @@ pub(crate) struct H2DirectState {
     #[get(skip)]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) send_response: Option<H2SendResponse>,
+    pub(super) send_response: Option<SendResponse<H2BodyBuf>>,
     /// The data stream half, used to emit DATA frames and EOS.
     #[get(skip)]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) send_stream: Option<H2SendStream>,
+    pub(super) send_stream: Option<h2::SendStream<H2BodyBuf>>,
     /// Buffered bytes accumulated only when a response head spans multiple writes.
     #[get(pub(super))]
     #[get_mut(pub(super))]
@@ -78,11 +78,11 @@ pub(crate) struct H2DirectTransport {
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) state: H2DirectStateHandle,
+    pub(super) state: Arc<Mutex<H2DirectState>>,
 }
 
 /// RAII guard borrowing a pooled boxed HTTP/2 `Stream` and returning it on drop.
 pub(crate) struct H2StreamGuard {
     /// Pooled `(Stream, state)` pair released back to [`H2_STREAM_POOL`] on drop.
-    pub(super) inner: Option<PooledH2Stream>,
+    pub(super) inner: Option<(Stream, Arc<Mutex<H2DirectState>>)>,
 }

@@ -385,8 +385,8 @@ impl WebSocketFrame {
     ///
     /// # Returns
     ///
-    /// - `Vec<ResponseBody>` - A vector of `ResponseBody` (byte vectors), where each element represents a framed WebSocket message.
-    pub fn create_frame_list<D>(data: D) -> Vec<ResponseBody>
+    /// - `Vec<Vec<u8>>` - A vector of `Vec<u8>` (byte vectors), where each element represents a framed WebSocket message.
+    pub fn create_frame_list<D>(data: D) -> Vec<Vec<u8>>
     where
         D: AsRef<[u8]>,
     {
@@ -396,8 +396,7 @@ impl WebSocketFrame {
             return vec![vec![0x81, 0x00]];
         }
         let mut offset: usize = 0;
-        let mut frames_list: Vec<ResponseBody> =
-            Vec::with_capacity((total_len / MAX_FRAME_SIZE) + 1);
+        let mut frames_list: Vec<Vec<u8>> = Vec::with_capacity((total_len / MAX_FRAME_SIZE) + 1);
         let mut is_first_frame: bool = true;
         let is_valid_utf8: bool = from_utf8(data_ref).is_ok();
         let base_opcode: WebSocketOpcode = if is_valid_utf8 {
@@ -416,7 +415,7 @@ impl WebSocketFrame {
                     frame_size = remaining.min(MAX_FRAME_SIZE);
                 }
             }
-            let mut frame: ResponseBody = Vec::with_capacity(frame_size + 10);
+            let mut frame: Vec<u8> = Vec::with_capacity(frame_size + 10);
             let opcode: WebSocketOpcode = if is_first_frame {
                 base_opcode
             } else {
@@ -443,10 +442,95 @@ impl WebSocketFrame {
         frames_list
     }
 
+    /// Compresses one 64-byte SHA-1 block into `hash_state`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u32; 5]` - Running SHA-1 state words.
+    /// - `&[u8; 64]` - One 512-bit input block.
+    #[inline(always)]
+    fn sha1_compress_block(hash_state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut message_schedule: [u32; 80] = [0u32; 80];
+        let (words, _): (&[[u8; 4]], &[u8]) = block.as_chunks::<4>();
+        for (chunk_index, block_chunk) in words.iter().enumerate() {
+            message_schedule[chunk_index] = u32::from_be_bytes(*block_chunk);
+        }
+        for schedule_index in 16..80 {
+            message_schedule[schedule_index] = (message_schedule[schedule_index - 3]
+                ^ message_schedule[schedule_index - 8]
+                ^ message_schedule[schedule_index - 14]
+                ^ message_schedule[schedule_index - 16])
+                .rotate_left(1);
+        }
+        let [mut hash_a, mut hash_b, mut hash_c, mut hash_d, mut hash_e] = *hash_state;
+        for &schedule_word in &message_schedule[0..20] {
+            let round_function: u32 = (hash_b & hash_c) | (!hash_b & hash_d);
+            let temp: u32 = hash_a
+                .rotate_left(5)
+                .wrapping_add(round_function)
+                .wrapping_add(hash_e)
+                .wrapping_add(0x5A82_7999)
+                .wrapping_add(schedule_word);
+            hash_e = hash_d;
+            hash_d = hash_c;
+            hash_c = hash_b.rotate_left(30);
+            hash_b = hash_a;
+            hash_a = temp;
+        }
+        for &schedule_word in &message_schedule[20..40] {
+            let round_function: u32 = hash_b ^ hash_c ^ hash_d;
+            let temp: u32 = hash_a
+                .rotate_left(5)
+                .wrapping_add(round_function)
+                .wrapping_add(hash_e)
+                .wrapping_add(0x6ED9_EBA1)
+                .wrapping_add(schedule_word);
+            hash_e = hash_d;
+            hash_d = hash_c;
+            hash_c = hash_b.rotate_left(30);
+            hash_b = hash_a;
+            hash_a = temp;
+        }
+        for &schedule_word in &message_schedule[40..60] {
+            let round_function: u32 = (hash_b & hash_c) | (hash_b & hash_d) | (hash_c & hash_d);
+            let temp: u32 = hash_a
+                .rotate_left(5)
+                .wrapping_add(round_function)
+                .wrapping_add(hash_e)
+                .wrapping_add(0x8F1B_BCDC)
+                .wrapping_add(schedule_word);
+            hash_e = hash_d;
+            hash_d = hash_c;
+            hash_c = hash_b.rotate_left(30);
+            hash_b = hash_a;
+            hash_a = temp;
+        }
+        for &schedule_word in &message_schedule[60..80] {
+            let round_function: u32 = hash_b ^ hash_c ^ hash_d;
+            let temp: u32 = hash_a
+                .rotate_left(5)
+                .wrapping_add(round_function)
+                .wrapping_add(hash_e)
+                .wrapping_add(0xCA62_C1D6)
+                .wrapping_add(schedule_word);
+            hash_e = hash_d;
+            hash_d = hash_c;
+            hash_c = hash_b.rotate_left(30);
+            hash_b = hash_a;
+            hash_a = temp;
+        }
+        hash_state[0] = hash_state[0].wrapping_add(hash_a);
+        hash_state[1] = hash_state[1].wrapping_add(hash_b);
+        hash_state[2] = hash_state[2].wrapping_add(hash_c);
+        hash_state[3] = hash_state[3].wrapping_add(hash_d);
+        hash_state[4] = hash_state[4].wrapping_add(hash_e);
+    }
+
     /// Calculates the SHA-1 hash of the input data.
     ///
     /// This function implements the SHA-1 cryptographic hash algorithm according to RFC 3174.
-    /// It processes the input data in 512-bit (64-byte) blocks and produces a 160-bit (20-byte) hash.
+    /// It processes the input data in 512-bit (64-byte) blocks without heap allocation and
+    /// produces a 160-bit (20-byte) hash.
     ///
     /// # Arguments
     ///
@@ -461,59 +545,21 @@ impl WebSocketFrame {
     {
         let data_ref: &[u8] = data.as_ref();
         let mut hash_state: [u32; 5] = HASH_STATE;
-        let mut padded_data: Vec<u8> = Vec::from(data_ref);
-        let original_size_bits: u64 = (padded_data.len() * 8) as u64;
-        padded_data.push(0x80);
-        while !(padded_data.len() + 8).is_multiple_of(64) {
-            padded_data.push(0);
+        let original_size_bits: u64 = (data_ref.len() as u64).wrapping_mul(8);
+        let (blocks, remainder): (&[[u8; 64]], &[u8]) = data_ref.as_chunks::<64>();
+        for block in blocks {
+            Self::sha1_compress_block(&mut hash_state, block);
         }
-        padded_data.extend_from_slice(&original_size_bits.to_be_bytes());
-        for block in padded_data.as_chunks::<64>().0 {
-            let mut message_schedule: [u32; 80] = [0u32; 80];
-            for (chunk_index, block_chunk) in block.as_chunks::<4>().0.iter().enumerate().take(16) {
-                message_schedule[chunk_index] = u32::from_be_bytes([
-                    block_chunk[0],
-                    block_chunk[1],
-                    block_chunk[2],
-                    block_chunk[3],
-                ]);
-            }
-            for schedule_index in 16..80 {
-                message_schedule[schedule_index] = (message_schedule[schedule_index - 3]
-                    ^ message_schedule[schedule_index - 8]
-                    ^ message_schedule[schedule_index - 14]
-                    ^ message_schedule[schedule_index - 16])
-                    .rotate_left(1);
-            }
-            let [mut hash_a, mut hash_b, mut hash_c, mut hash_d, mut hash_e] = hash_state;
-            for (round_index, &schedule_word) in message_schedule.iter().enumerate() {
-                let (round_function, round_constant): (u32, u32) = match round_index {
-                    0..=19 => ((hash_b & hash_c) | (!hash_b & hash_d), 0x5A827999),
-                    20..=39 => (hash_b ^ hash_c ^ hash_d, 0x6ED9EBA1),
-                    40..=59 => (
-                        (hash_b & hash_c) | (hash_b & hash_d) | (hash_c & hash_d),
-                        0x8F1BBCDC,
-                    ),
-                    _ => (hash_b ^ hash_c ^ hash_d, 0xCA62C1D6),
-                };
-                let temp: u32 = hash_a
-                    .rotate_left(5)
-                    .wrapping_add(round_function)
-                    .wrapping_add(hash_e)
-                    .wrapping_add(round_constant)
-                    .wrapping_add(schedule_word);
-                hash_e = hash_d;
-                hash_d = hash_c;
-                hash_c = hash_b.rotate_left(30);
-                hash_b = hash_a;
-                hash_a = temp;
-            }
-            hash_state[0] = hash_state[0].wrapping_add(hash_a);
-            hash_state[1] = hash_state[1].wrapping_add(hash_b);
-            hash_state[2] = hash_state[2].wrapping_add(hash_c);
-            hash_state[3] = hash_state[3].wrapping_add(hash_d);
-            hash_state[4] = hash_state[4].wrapping_add(hash_e);
+        let mut final_block: [u8; 64] = [0u8; 64];
+        let rem_len: usize = remainder.len();
+        final_block[..rem_len].copy_from_slice(remainder);
+        final_block[rem_len] = 0x80;
+        if rem_len >= 56 {
+            Self::sha1_compress_block(&mut hash_state, &final_block);
+            final_block = [0u8; 64];
         }
+        final_block[56..64].copy_from_slice(&original_size_bits.to_be_bytes());
+        Self::sha1_compress_block(&mut hash_state, &final_block);
         let mut result: [u8; 20] = [0u8; 20];
         for (state_index, &state_value) in hash_state.iter().enumerate() {
             result[state_index * 4..(state_index + 1) * 4]
@@ -539,12 +585,14 @@ impl WebSocketFrame {
     {
         let key_bytes: &[u8] = key.as_ref().as_bytes();
         if key_bytes.len() != 24
-            || key_bytes[22] != b'='
-            || key_bytes[23] != b'='
-            || !key_bytes[..22]
-                .iter()
-                .all(|byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
+            || key_bytes[22] != WS_KEY_PAD_BYTE
+            || key_bytes[23] != WS_KEY_PAD_BYTE
         {
+            return None;
+        }
+        if !key_bytes[..22].iter().all(|byte: &u8| {
+            byte.is_ascii_alphanumeric() || *byte == WS_KEY_PLUS_BYTE || *byte == WS_KEY_SLASH_BYTE
+        }) {
             return None;
         }
         let mut data: [u8; 60] = [0u8; 60];
@@ -603,24 +651,34 @@ impl WebSocketFrame {
         D: AsRef<[u8]>,
     {
         let data_ref: &[u8] = data.as_ref();
-        let mut encoded_data: Vec<u8> = Vec::with_capacity(data_ref.len().div_ceil(3) * 4);
-        for chunk in data_ref.chunks(3) {
-            let mut buffer: [u8; 3] = [0u8; 3];
-            buffer[..chunk.len()].copy_from_slice(chunk);
-            let indices: [u8; 4] = [
-                buffer[0] >> 2,
-                ((buffer[0] & 0b11) << 4) | (buffer[1] >> 4),
-                ((buffer[1] & 0b1111) << 2) | (buffer[2] >> 6),
-                buffer[2] & 0b111111,
-            ];
-            for &idx in &indices[..chunk.len() + 1] {
-                encoded_data.push(BASE64_CHARSET_TABLE[idx as usize]);
-            }
-            while !encoded_data.len().is_multiple_of(4) {
-                encoded_data.push(EQUAL_BYTES[0]);
-            }
+        let out_len: usize = data_ref.len().div_ceil(3) * 4;
+        let mut encoded_data: Vec<u8> = Vec::with_capacity(out_len);
+        let (chunks, remainder): (&[[u8; 3]], &[u8]) = data_ref.as_chunks::<3>();
+        for &[b0, b1, b2] in chunks {
+            encoded_data.push(BASE64_CHARSET_TABLE[(b0 >> 2) as usize]);
+            encoded_data.push(BASE64_CHARSET_TABLE[(((b0 & 0b11) << 4) | (b1 >> 4)) as usize]);
+            encoded_data.push(BASE64_CHARSET_TABLE[(((b1 & 0b1111) << 2) | (b2 >> 6)) as usize]);
+            encoded_data.push(BASE64_CHARSET_TABLE[(b2 & 0b11_1111) as usize]);
         }
-        String::from_utf8(encoded_data).ok()
+        let pad: u8 = EQUAL_BYTES[0];
+        match remainder {
+            [b0] => {
+                encoded_data.push(BASE64_CHARSET_TABLE[(*b0 >> 2) as usize]);
+                encoded_data.push(BASE64_CHARSET_TABLE[((*b0 & 0b11) << 4) as usize]);
+                encoded_data.push(pad);
+                encoded_data.push(pad);
+            }
+            [b0, b1] => {
+                encoded_data.push(BASE64_CHARSET_TABLE[(*b0 >> 2) as usize]);
+                encoded_data
+                    .push(BASE64_CHARSET_TABLE[(((*b0 & 0b11) << 4) | (*b1 >> 4)) as usize]);
+                encoded_data.push(BASE64_CHARSET_TABLE[((*b1 & 0b1111) << 2) as usize]);
+                encoded_data.push(pad);
+            }
+            _ => {}
+        }
+        // SAFETY: Every byte pushed comes from `BASE64_CHARSET_TABLE` or `'='`, all valid ASCII.
+        Some(unsafe { String::from_utf8_unchecked(encoded_data) })
     }
 
     /// Encodes the input data as a base64 string.

@@ -21,6 +21,7 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#type::*};
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
+    collections::VecDeque,
     fmt::{self, Debug, Formatter},
     str::from_utf8,
     sync::{Arc, OnceLock},
@@ -31,8 +32,8 @@ use {
         ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
         ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
         ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        Context, HashSetXxHash3_64, HttpStatus, ORIGIN, Request, RequestHeadersValue, Response,
-        ResponseData, ResponseError, ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
+        Context, HashSetXxHash3_64, HttpStatus, ORIGIN, Request, Response, ResponseError,
+        ResponseHeaders, ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
     },
     lombok_macros::*,
 };

@@ -22,13 +22,21 @@ pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
 
 pub(crate) use {r#static::*, r#type::*};
 
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+use std::arch::aarch64::{
+    uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+};
 use std::{
     array::from_fn,
     cmp::Reverse,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque, hash_map::Entry},
     fmt::{self, Debug, Formatter},
+    hash::{BuildHasherDefault, Hasher},
     sync::{
-        Arc, OnceLock, RwLock, RwLockWriteGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,8 +44,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, RequestHeaders, Response,
-        ResponseData, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        CONTENT_TYPE, Context, HttpStatus, RequestHeaders, Response, ResponseError, ServerHook,
+        Status, Stream,
     },
     lombok_macros::*,
 };

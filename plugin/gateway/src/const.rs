@@ -45,3 +45,6 @@ pub(crate) const HEADER_TRAILER: &str = "trailer";
 
 /// Lowercase `content-length` header name.
 pub(crate) const HEADER_CONTENT_LENGTH: &str = "content-length";
+
+/// ASCII forward-slash byte (`/`).
+pub(crate) const ASCII_SLASH: u8 = b'/';

@@ -54,7 +54,7 @@ pub(crate) fn methods_macro(
                     let method_str: String = method.to_string();
                     let check_fn: Ident = Ident::new(&format!("is_{method_str}"), method.span());
                     quote! {
-                        #context.get_request().get_method().#check_fn()
+                        __hyperlane_method.#check_fn()
                     }
                 })
                 .collect();
@@ -63,7 +63,10 @@ pub(crate) fn methods_macro(
                 TokenStream::from(quote! { #input_fn }),
                 |_: &Ident, _: &Ident| {
                     quote! {
-                        if !(#(#method_checks)||*) {
+                        if {
+                            let __hyperlane_method: &::hyperlane::Method = #context.get_request().get_method();
+                            !(#(#method_checks)||*)
+                        } {
                             return ::hyperlane::Status::Continue;
                         }
                     }

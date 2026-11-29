@@ -23,11 +23,14 @@ pub(crate) const ATTR_SESSION_HANDLE_MAP_KEY: &str =
 /// Number of independent session shards (`64`, power of two).
 pub(crate) const SESSION_SHARD_COUNT: usize = 64;
 
-/// Lowercase hexadecimal digits used for session IDs and HMAC signatures.
-pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+/// FxHash 64-bit mixing constant for zero-allocation shard and map hashing.
+pub(crate) const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 
-/// Allowed RFC 2616 / RFC 6265 punctuation bytes inside a valid cookie name token.
-pub(crate) const COOKIE_TOKEN_PUNCTUATION: &[u8] = b"!#$%&'*+-.^_`|~";
+/// Stack buffer capacity in bytes for temporarily copying a verified session ID across borrows.
+pub(crate) const SID_STACK_CAP: usize = 128;
+
+/// ASCII dot byte separating session ID from HMAC signature.
+pub(crate) const BYTE_DOT: u8 = b'.';
 
 /// Semicolon delimiter separating cookie pairs in a `Cookie` header.
 pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
@@ -35,11 +38,72 @@ pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
 /// Equals delimiter separating cookie name and value.
 pub(crate) const COOKIE_KV_DELIMITER: char = '=';
 
+/// Dot delimiter separating signed cookie payload and signature.
+pub(crate) const COOKIE_SIG_DELIMITER: char = '.';
+
 /// Placeholder value used once during initialization to extract the validated `Set-Cookie` suffix.
 pub(crate) const COOKIE_TEMPLATE_VALUE: &str = "x";
 
 /// Stack buffer capacity in bytes for formatting outgoing `Set-Cookie` headers without heap allocation.
 pub(crate) const SET_COOKIE_STACK_CAP: usize = 512;
+
+/// 256-entry 2-byte lowercase hexadecimal lookup table for branchless hex encoding.
+pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = [DIGITS[i >> 4], DIGITS[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
+
+/// 256-entry lookup table marking valid RFC 6265 / RFC 2616 cookie token bytes.
+pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let byte: u8 = b as u8;
+        table[b] = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        b += 1;
+    }
+    table
+};
+
+/// 256-entry lookup table marking bytes forbidden inside an RFC 6265 `Set-Cookie` value.
+pub(crate) const SET_COOKIE_VALUE_BAD_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let byte: u8 = b as u8;
+        table[b] = byte <= 0x1F
+            || byte == 0x7F
+            || byte == b'"'
+            || byte == b','
+            || byte == b';'
+            || byte == b'\\';
+        b += 1;
+    }
+    table
+};
 
 /// SplitMix64 Weyl increment constant.
 pub(crate) const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -49,6 +113,13 @@ pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 
 /// SplitMix64 second avalanche multiplier.
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
+
+/// Whether ARMv8 little-endian `sha2` hardware acceleration is available at compile time.
+pub(crate) const USE_AARCH64_SHA2: bool = cfg!(all(
+    target_arch = "aarch64",
+    target_feature = "sha2",
+    target_endian = "little"
+));
 
 /// SHA-256 initial hash values `H0..H7` per FIPS 180-4.
 pub(crate) const SHA256_INIT: [u32; 8] = [

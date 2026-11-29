@@ -128,9 +128,9 @@ impl Histogram {
             bucket_counts.push(AtomicU64::new(0));
         }
         Self {
-            bounds: sorted,
-            bound_labels,
-            bucket_counts,
+            bounds: sorted.into_boxed_slice(),
+            bound_labels: bound_labels.into_boxed_slice(),
+            bucket_counts: bucket_counts.into_boxed_slice(),
             total_count: AtomicU64::new(0),
             sum_bits: AtomicU64::new(0.0_f64.to_bits()),
         }
@@ -155,7 +155,7 @@ impl Histogram {
         } = self;
         let idx: usize = if bounds.len() <= LINEAR_SCAN_BUCKET_LIMIT {
             let mut count: usize = 0;
-            for &bound in bounds {
+            for &bound in bounds.iter() {
                 count += usize::from(bound < sample);
             }
             count
@@ -189,49 +189,72 @@ impl Histogram {
         f64::from_bits(sum_bits.load(Ordering::Relaxed))
     }
 
-    /// Appends Prometheus cumulative `_bucket`, `_sum`, and `_count` lines for `name` into `out`.
+    /// Appends Prometheus cumulative `_bucket`, `_sum`, and `_count` lines using pre-formatted prefixes.
     ///
     /// # Arguments
     ///
-    /// - `&str` - Metric name.
-    /// - `&str` - Help text.
+    /// - `&str` - Pre-formatted `# HELP` and `# TYPE` header.
+    /// - `&[String]` - Pre-formatted finite bucket line prefixes matching `bucket_counts`.
+    /// - `&str` - Pre-formatted `+Inf` bucket line prefix.
+    /// - `&str` - Pre-formatted `_sum ` line prefix.
+    /// - `&str` - Pre-formatted `_count ` line prefix.
     /// - `&mut String` - Destination Prometheus exposition buffer.
-    pub(crate) fn write_prometheus(&self, name: &str, help: &str, out: &mut String) {
-        let Self {
-            bound_labels,
-            bucket_counts,
-            ..
-        } = self;
-        out.push_str(PROM_HELP_PREFIX);
-        out.push_str(name);
-        out.push(' ');
-        out.push_str(help);
-        out.push('\n');
-        out.push_str(PROM_TYPE_PREFIX);
-        out.push_str(name);
-        out.push_str(PROM_TYPE_HISTOGRAM_NL);
+    #[inline]
+    pub(crate) fn write_prometheus_preformatted(
+        &self,
+        header: &str,
+        bucket_prefixes: &[String],
+        inf_prefix: &str,
+        sum_prefix: &str,
+        count_prefix: &str,
+        out: &mut String,
+    ) {
+        let Self { bucket_counts, .. } = self;
+        out.push_str(header);
         let mut cumulative: u64 = 0;
-        for (idx, bound_label) in bound_labels.iter().enumerate() {
-            cumulative += bucket_counts[idx].load(Ordering::Relaxed);
-            out.push_str(name);
-            out.push_str(PROM_BUCKET_LE_OPEN);
-            out.push_str(bound_label);
-            out.push_str(PROM_BUCKET_LE_CLOSE);
-            push_u64(cumulative, out);
-            out.push('\n');
+        let mut num_buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+        let mut num_start: usize = INT_STACK_BUF_LEN;
+        let mut formatted_val: u64 = 0;
+        for (bucket_prefix, bucket_count) in bucket_prefixes.iter().zip(bucket_counts.iter()) {
+            cumulative += bucket_count.load(Ordering::Relaxed);
+            out.push_str(bucket_prefix);
+            if cumulative < 100 {
+                out.push_str(PROM_DEC_0_99_NL[cumulative as usize]);
+            } else {
+                if cumulative != formatted_val {
+                    num_start = format_u64_nl_into(cumulative, &mut num_buf);
+                    formatted_val = cumulative;
+                }
+                if let Ok(text) = from_utf8(&num_buf[num_start..]) {
+                    out.push_str(text);
+                }
+            }
         }
         let total: u64 = self.count();
-        out.push_str(name);
-        out.push_str(PROM_BUCKET_INF);
-        push_u64(total, out);
-        out.push('\n');
-        out.push_str(name);
-        out.push_str(PROM_SUM_SUFFIX);
-        let _: fmt::Result = writeln!(out, "{}", self.sum());
-        out.push_str(name);
-        out.push_str(PROM_COUNT_SUFFIX);
-        push_u64(total, out);
-        out.push('\n');
+        out.push_str(inf_prefix);
+        if total < 100 {
+            let total_str: &str = PROM_DEC_0_99_NL[total as usize];
+            out.push_str(total_str);
+            out.push_str(sum_prefix);
+            push_f64_nl(self.sum(), out);
+            out.push_str(count_prefix);
+            out.push_str(total_str);
+        } else {
+            if total != formatted_val {
+                num_start = format_u64_nl_into(total, &mut num_buf);
+            }
+            if let Ok(text) = from_utf8(&num_buf[num_start..]) {
+                out.push_str(text);
+                out.push_str(sum_prefix);
+                push_f64_nl(self.sum(), out);
+                out.push_str(count_prefix);
+                out.push_str(text);
+            } else {
+                out.push_str(sum_prefix);
+                push_f64_nl(self.sum(), out);
+                out.push_str(count_prefix);
+            }
+        }
     }
 }
 
@@ -354,16 +377,37 @@ impl MetricsRegistry {
         let dur_name: String = format!("{ns}_http_request_duration_seconds");
         let prom_dur_header: String =
             format!("# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n");
-        let prom_dur_bucket_prefixes: Vec<String> = duration_seconds
+        let prom_dur_bucket_prefixes: Box<[String]> = duration_seconds
             .bound_labels
             .iter()
             .map(|label: &String| format!("{dur_name}_bucket{{le=\"{label}\"}} "))
-            .collect();
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
         let prom_dur_inf_prefix: String = format!("{dur_name}_bucket{{le=\"+Inf\"}} ");
         let prom_dur_sum_prefix: String = format!("{dur_name}_sum ");
         let prom_dur_count_prefix: String = format!("{dur_name}_count ");
+        let mut builtin_est_bytes: usize = prom_req_header.len()
+            + prom_in_flight_prefix.len()
+            + PROM_EST_DIGITS_PER_LINE
+            + prom_resp_bytes_prefix.len()
+            + PROM_EST_DIGITS_PER_LINE
+            + prom_dur_header.len()
+            + prom_dur_inf_prefix.len()
+            + PROM_EST_DIGITS_PER_LINE
+            + prom_dur_sum_prefix.len()
+            + PROM_EST_DIGITS_PER_LINE
+            + 8
+            + prom_dur_count_prefix.len()
+            + PROM_EST_DIGITS_PER_LINE;
+        for line_prefix in &prom_req_lines {
+            builtin_est_bytes += line_prefix.len() + PROM_EST_DIGITS_PER_LINE;
+        }
+        for bucket_prefix in prom_dur_bucket_prefixes.iter() {
+            builtin_est_bytes += bucket_prefix.len() + PROM_EST_DIGITS_PER_LINE;
+        }
         Self {
             inner: Arc::new(MetricsRegistryInner {
+                builtin_est_bytes,
                 prom_req_header,
                 prom_req_lines,
                 prom_in_flight_prefix,
@@ -384,6 +428,10 @@ impl MetricsRegistry {
                 in_flight: Gauge::new(),
                 response_bytes_total: Counter::new(),
                 duration_seconds,
+                custom_counter_count: AtomicUsize::new(0),
+                custom_gauge_count: AtomicUsize::new(0),
+                custom_histogram_count: AtomicUsize::new(0),
+                custom_est_bytes: AtomicUsize::new(0),
                 custom_counters: RwLock::new(hash_map_xx_hash3_64()),
                 custom_gauges: RwLock::new(hash_map_xx_hash3_64()),
                 custom_histograms: RwLock::new(hash_map_xx_hash3_64()),
@@ -415,15 +463,23 @@ impl MetricsRegistry {
         }
         let metric: Arc<Counter> = Arc::new(Counter::new());
         if let Ok(mut write_map) = inner.custom_counters.write() {
+            let mut inserted_est: usize = 0;
             let entry: &mut RegisteredCounter = write_map.entry(key.clone()).or_insert_with(|| {
                 let help_str: String = help.into();
                 let prom_prefix: String =
                     format!("# HELP {key} {help_str}\n# TYPE {key} counter\n{key} ");
+                inserted_est = prom_prefix.len() + PROM_EST_DIGITS_PER_LINE;
                 RegisteredCounter {
                     prom_prefix,
                     metric: Arc::clone(&metric),
                 }
             });
+            if inserted_est != 0 {
+                inner.custom_counter_count.fetch_add(1, Ordering::Release);
+                inner
+                    .custom_est_bytes
+                    .fetch_add(inserted_est, Ordering::Relaxed);
+            }
             return Arc::clone(&entry.metric);
         }
         metric
@@ -453,15 +509,23 @@ impl MetricsRegistry {
         }
         let metric: Arc<Gauge> = Arc::new(Gauge::new());
         if let Ok(mut write_map) = inner.custom_gauges.write() {
+            let mut inserted_est: usize = 0;
             let entry: &mut RegisteredGauge = write_map.entry(key.clone()).or_insert_with(|| {
                 let help_str: String = help.into();
                 let prom_prefix: String =
                     format!("# HELP {key} {help_str}\n# TYPE {key} gauge\n{key} ");
+                inserted_est = prom_prefix.len() + PROM_EST_DIGITS_PER_LINE;
                 RegisteredGauge {
                     prom_prefix,
                     metric: Arc::clone(&metric),
                 }
             });
+            if inserted_est != 0 {
+                inner.custom_gauge_count.fetch_add(1, Ordering::Release);
+                inner
+                    .custom_est_bytes
+                    .fetch_add(inserted_est, Ordering::Relaxed);
+            }
             return Arc::clone(&entry.metric);
         }
         metric
@@ -492,11 +556,48 @@ impl MetricsRegistry {
         }
         let metric: Arc<Histogram> = Arc::new(Histogram::new(bounds));
         if let Ok(mut write_map) = inner.custom_histograms.write() {
+            let mut inserted_est: usize = 0;
             let entry: &mut RegisteredHistogram =
-                write_map.entry(key).or_insert_with(|| RegisteredHistogram {
-                    help: help.into(),
-                    metric: Arc::clone(&metric),
+                write_map.entry(key.clone()).or_insert_with(|| {
+                    let help_str: String = help.into();
+                    let prom_header: String =
+                        format!("# HELP {key} {help_str}\n# TYPE {key} histogram\n");
+                    let prom_bucket_prefixes: Box<[String]> = metric
+                        .bound_labels
+                        .iter()
+                        .map(|label: &String| format!("{key}_bucket{{le=\"{label}\"}} "))
+                        .collect::<Vec<String>>()
+                        .into_boxed_slice();
+                    let prom_inf_prefix: String = format!("{key}_bucket{{le=\"+Inf\"}} ");
+                    let prom_sum_prefix: String = format!("{key}_sum ");
+                    let prom_count_prefix: String = format!("{key}_count ");
+                    let mut est: usize = prom_header.len()
+                        + prom_inf_prefix.len()
+                        + PROM_EST_DIGITS_PER_LINE
+                        + prom_sum_prefix.len()
+                        + PROM_EST_DIGITS_PER_LINE
+                        + 8
+                        + prom_count_prefix.len()
+                        + PROM_EST_DIGITS_PER_LINE;
+                    for bucket_prefix in prom_bucket_prefixes.iter() {
+                        est += bucket_prefix.len() + PROM_EST_DIGITS_PER_LINE;
+                    }
+                    inserted_est = est;
+                    RegisteredHistogram {
+                        prom_header,
+                        prom_bucket_prefixes,
+                        prom_inf_prefix,
+                        prom_sum_prefix,
+                        prom_count_prefix,
+                        metric: Arc::clone(&metric),
+                    }
                 });
+            if inserted_est != 0 {
+                inner.custom_histogram_count.fetch_add(1, Ordering::Release);
+                inner
+                    .custom_est_bytes
+                    .fetch_add(inserted_est, Ordering::Relaxed);
+            }
             return Arc::clone(&entry.metric);
         }
         metric
@@ -556,53 +657,58 @@ impl MetricsRegistry {
     /// - `String` - Prometheus scrape body.
     pub fn render_prometheus(&self) -> String {
         let Self { inner } = self;
-        let mut out: String = String::with_capacity(2048);
+        let capacity: usize =
+            inner.builtin_est_bytes + inner.custom_est_bytes.load(Ordering::Relaxed);
+        let mut out: String = String::with_capacity(capacity);
         out.push_str(&inner.prom_req_header);
-        for (idx, line_prefix) in inner.prom_req_lines.iter().enumerate() {
+        for (line_prefix, counter) in inner
+            .prom_req_lines
+            .iter()
+            .zip(inner.status_class_counts.iter())
+        {
             out.push_str(line_prefix);
-            push_u64(inner.status_class_counts[idx].get(), &mut out);
-            out.push('\n');
+            push_u64_nl(counter.get(), &mut out);
         }
         out.push_str(&inner.prom_in_flight_prefix);
-        push_i64(inner.in_flight.get(), &mut out);
-        out.push('\n');
+        push_i64_nl(inner.in_flight.get(), &mut out);
         out.push_str(&inner.prom_resp_bytes_prefix);
-        push_u64(inner.response_bytes_total.get(), &mut out);
-        out.push('\n');
-        out.push_str(&inner.prom_dur_header);
-        let mut cumulative: u64 = 0;
-        for (idx, bucket_prefix) in inner.prom_dur_bucket_prefixes.iter().enumerate() {
-            cumulative += inner.duration_seconds.bucket_counts[idx].load(Ordering::Relaxed);
-            out.push_str(bucket_prefix);
-            push_u64(cumulative, &mut out);
-            out.push('\n');
-        }
-        let dur_total: u64 = inner.duration_seconds.count();
-        out.push_str(&inner.prom_dur_inf_prefix);
-        push_u64(dur_total, &mut out);
-        out.push('\n');
-        out.push_str(&inner.prom_dur_sum_prefix);
-        let _: fmt::Result = writeln!(out, "{}", inner.duration_seconds.sum());
-        out.push_str(&inner.prom_dur_count_prefix);
-        push_u64(dur_total, &mut out);
-        out.push('\n');
-        if let Ok(counters) = inner.custom_counters.read() {
+        push_u64_nl(inner.response_bytes_total.get(), &mut out);
+        inner.duration_seconds.write_prometheus_preformatted(
+            &inner.prom_dur_header,
+            &inner.prom_dur_bucket_prefixes,
+            &inner.prom_dur_inf_prefix,
+            &inner.prom_dur_sum_prefix,
+            &inner.prom_dur_count_prefix,
+            &mut out,
+        );
+        if inner.custom_counter_count.load(Ordering::Acquire) != 0
+            && let Ok(counters) = inner.custom_counters.read()
+        {
             for entry in counters.values() {
                 out.push_str(&entry.prom_prefix);
-                push_u64(entry.metric.get(), &mut out);
-                out.push('\n');
+                push_u64_nl(entry.metric.get(), &mut out);
             }
         }
-        if let Ok(gauges) = inner.custom_gauges.read() {
+        if inner.custom_gauge_count.load(Ordering::Acquire) != 0
+            && let Ok(gauges) = inner.custom_gauges.read()
+        {
             for entry in gauges.values() {
                 out.push_str(&entry.prom_prefix);
-                push_i64(entry.metric.get(), &mut out);
-                out.push('\n');
+                push_i64_nl(entry.metric.get(), &mut out);
             }
         }
-        if let Ok(histograms) = inner.custom_histograms.read() {
-            for (name, entry) in histograms.iter() {
-                entry.metric.write_prometheus(name, &entry.help, &mut out);
+        if inner.custom_histogram_count.load(Ordering::Acquire) != 0
+            && let Ok(histograms) = inner.custom_histograms.read()
+        {
+            for entry in histograms.values() {
+                entry.metric.write_prometheus_preformatted(
+                    &entry.prom_header,
+                    &entry.prom_bucket_prefixes,
+                    &entry.prom_inf_prefix,
+                    &entry.prom_sum_prefix,
+                    &entry.prom_count_prefix,
+                    &mut out,
+                );
             }
         }
         out
@@ -720,7 +826,7 @@ impl ServerHook for MetricsRequestHook {
                     .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
                     .set_body(body);
             }
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }

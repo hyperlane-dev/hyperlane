@@ -13,7 +13,7 @@ pub(crate) async fn h2_plaintext_session(
 }
 
 pub(crate) async fn h2_tls_alpn(port: u16) -> Result<(Option<Vec<u8>>, H2TlsSession), String> {
-    let stream: ClientTlsStream = connect_tls(port, ALPN_HTTP2)
+    let stream: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP2)
         .await
         .map_err(|error: io::Error| format!("h2 tls connect failed: {error}"))?;
     let alpn: Option<Vec<u8>> = negotiated_alpn(&stream);
@@ -29,7 +29,7 @@ pub(crate) async fn h2_request(
     method: &str,
     target: &str,
     body: &[u8],
-) -> Result<H2Reply, String> {
+) -> Result<(u16, Version, Vec<u8>), String> {
     let request: http::Request<()> = http::Request::builder()
         .method(method)
         .uri(target)
@@ -78,7 +78,7 @@ pub(crate) async fn h2_request_with_headers(
     method: &str,
     target: &str,
     body: &[u8],
-) -> Result<H2HeadReply, String> {
+) -> Result<(u16, HeaderMap, Vec<u8>), String> {
     let request: http::Request<()> = http::Request::builder()
         .method(method)
         .uri(target)

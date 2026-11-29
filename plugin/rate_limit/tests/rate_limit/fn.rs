@@ -49,3 +49,32 @@ async fn test_rate_limit_fixed_window_reset_and_max_keys_eviction() {
     let evicted: usize = limiter.purge_expired();
     assert_eq!(evicted, 0usize);
 }
+
+#[tokio::test]
+async fn test_rate_limit_purge_never_evicts_active_fixed_window_or_gcra_debt() {
+    let fw: ShardedRateLimiter = ShardedRateLimiter::new(
+        RateLimitPolicy::new(1, 100)
+            .with_algorithm(RateLimitAlgorithm::FixedWindow)
+            .with_max_keys(16),
+    );
+    sleep(Duration::from_millis(92)).await;
+    assert!(fw.check("client-fw").get_allowed());
+    sleep(Duration::from_millis(12)).await;
+    assert!(fw.check("client-fw").get_allowed());
+    assert!(!fw.check("client-fw").get_allowed());
+    sleep(Duration::from_millis(82)).await;
+    assert_eq!(fw.purge_expired(), 0usize);
+    assert!(!fw.check("client-fw").get_allowed());
+    let gcra: ShardedRateLimiter = ShardedRateLimiter::new(
+        RateLimitPolicy::new(2, 100)
+            .with_burst(2)
+            .with_algorithm(RateLimitAlgorithm::Gcra)
+            .with_max_keys(16),
+    );
+    assert!(gcra.check("client-gcra").get_allowed());
+    sleep(Duration::from_millis(5)).await;
+    assert!(gcra.check("client-gcra").get_allowed());
+    assert!(!gcra.check("client-gcra").get_allowed());
+    assert_eq!(gcra.purge_expired(), 0usize);
+    assert!(!gcra.check("client-gcra").get_allowed());
+}

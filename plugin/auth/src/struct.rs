@@ -35,50 +35,48 @@ pub(crate) struct HmacSha256Key {
     pub(crate) outer_state: [u32; 8],
 }
 
-/// Stack-backed `io::Write` buffer spilling to the heap only when payload exceeds `JWT_STACK_PAYLOAD_CAP`.
+/// Stack-backed `io::Write` buffer spilling to the heap only when payload exceeds `JWT_STACK_ENCODE_CAP`.
 pub(crate) struct StackJsonBuf {
     /// Inline stack storage for typical JWT claim payloads.
-    pub(crate) stack: [u8; JWT_STACK_PAYLOAD_CAP],
+    pub(crate) stack: [u8; JWT_STACK_ENCODE_CAP],
     /// Number of valid bytes in `stack` when `heap` is `None`.
     pub(crate) len: usize,
-    /// Heap fallback used only for payloads exceeding `JWT_STACK_PAYLOAD_CAP`.
+    /// Heap fallback used only for payloads exceeding `JWT_STACK_ENCODE_CAP`.
     pub(crate) heap: Option<Vec<u8>>,
 }
 
+/// Zero-buffering Serde [`Visitor`] for single-pass [`JwtClaims`] JSON deserialization.
+pub(crate) struct JwtClaimsVisitor;
+
+/// Zero-allocation Serde [`Visitor`] decoding [`JwtClaimField`] keys without cloning standard names.
+pub(crate) struct JwtClaimFieldVisitor;
+
 /// Standard and extensible JSON Web Token claims payload.
-#[derive(Clone, Data, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Data, Debug, Default, PartialEq)]
 pub struct JwtClaims {
     /// Subject identifier (`sub`).
     pub(crate) sub: String,
     /// Optional issuer (`iss`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[get(type(clone))]
     pub(crate) iss: Option<String>,
     /// Optional audience (`aud`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[get(type(clone))]
     pub(crate) aud: Option<String>,
     /// Optional expiration Unix timestamp in seconds (`exp`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[get(type(copy))]
     pub(crate) exp: Option<u64>,
     /// Optional not-before Unix timestamp in seconds (`nbf`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[get(type(copy))]
     pub(crate) nbf: Option<u64>,
     /// Optional issued-at Unix timestamp in seconds (`iat`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[get(type(copy))]
     pub(crate) iat: Option<u64>,
     /// Optional unique JWT identifier (`jti`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[get(type(clone))]
     pub(crate) jti: Option<String>,
     /// Optional role list used for RBAC authorization checks.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) roles: Vec<String>,
     /// Arbitrary additional custom claims flattened into the JWT JSON object.
-    #[serde(flatten, default, skip_serializing_if = "HashMap::is_empty")]
     pub(crate) extra: HashMap<String, Value>,
 }
 
@@ -147,7 +145,7 @@ pub struct BasicAuthenticator {
 #[derive(Clone)]
 pub struct CompositeAuthenticator {
     /// Ordered authenticator chain.
-    pub(crate) chain: Vec<SharedAuthenticator>,
+    pub(crate) chain: Vec<Arc<dyn Authenticator>>,
 }
 
 /// Configuration policy for [`AuthPlugin`] and [`AuthHook`].
@@ -170,9 +168,13 @@ pub struct AuthPlugin {
     /// Authorization and path-exclusion configuration.
     pub(crate) config: AuthConfig,
     /// Active authenticator implementation.
-    pub(crate) authenticator: SharedAuthenticator,
+    pub(crate) authenticator: Arc<dyn Authenticator>,
     /// Optional `O(1)` lookup set compiled when `exempt_paths.len() > EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Pre-serialized `401 Unauthorized` wire response including configured `WWW-Authenticate`.
+    pub(crate) prebuilt_401_wire: Vec<u8>,
+    /// Pre-serialized `403 Forbidden` wire response.
+    pub(crate) prebuilt_403_wire: Vec<u8>,
 }
 
 /// Opt-in [`ServerHook`] authenticating incoming requests and populating [`ATTR_AUTH_PRINCIPAL`].

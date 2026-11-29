@@ -77,7 +77,7 @@ fn request_query_keeps_every_value_of_a_repeated_key() {
     values.push_back("b".to_string());
     values.push_back("c".to_string());
     request.get_mut_querys().insert("tag".to_string(), values);
-    let all: RequestQuerysValue = request.get_query("tag");
+    let all: VecDeque<String> = request.get_query("tag");
     assert_eq!(all.len(), 3);
     assert_eq!(request.try_get_query_size("tag"), Some(3));
     assert_eq!(request.try_get_query_front("tag"), Some("a".to_string()));
@@ -310,7 +310,7 @@ fn request_cookie_operations() {
     let mut values: VecDeque<String> = VecDeque::new();
     values.push_back("session_id=abc123; user_id=xyz789".to_string());
     request.headers.insert("cookie".to_string(), values);
-    let cookies: Cookies = request.get_cookies();
+    let cookies: HashMapXxHash3_64<String, String> = request.get_cookies();
     assert_eq!(cookies.len(), 2);
     assert_eq!(cookies.get("session_id"), Some(&"abc123".to_string()));
     assert_eq!(cookies.get("user_id"), Some(&"xyz789".to_string()));
@@ -324,9 +324,9 @@ fn request_try_get_cookies() {
     let mut values: VecDeque<String> = VecDeque::new();
     values.push_back("theme=dark".to_string());
     request.headers.insert("cookie".to_string(), values);
-    let cookies_opt: Option<Cookies> = request.try_get_cookies();
+    let cookies_opt: Option<HashMapXxHash3_64<String, String>> = request.try_get_cookies();
     assert!(cookies_opt.is_some());
-    let cookies: Cookies = cookies_opt.unwrap();
+    let cookies: HashMapXxHash3_64<String, String> = cookies_opt.unwrap();
     assert_eq!(cookies.get("theme"), Some(&"dark".to_string()));
 }
 
@@ -357,19 +357,19 @@ fn request_get_cookie() {
 #[should_panic(expected = "called `Option::unwrap()` on a `None` value")]
 fn request_get_cookie_panic() {
     let request: Request = Request::default();
-    let _: CookieValue = request.get_cookie("not_exist");
+    let _: String = request.get_cookie("not_exist");
 }
 
 #[test]
 #[should_panic(expected = "called `Option::unwrap()` on a `None` value")]
 fn request_get_cookies_panic() {
     let request: Request = Request::default();
-    let _: Cookies = request.get_cookies();
+    let _: HashMapXxHash3_64<String, String> = request.get_cookies();
 }
 
 fn request_with_if_none_match(values: &[&str]) -> Request {
     let mut request: Request = Request::default();
-    let headers: RequestHeadersValue = values
+    let headers: VecDeque<String> = values
         .iter()
         .map(|value: &&str| (*value).to_owned())
         .collect();

@@ -35,7 +35,7 @@ pub(crate) struct ProxyKey {
 /// One idle asynchronous HTTP/1.1 connection stored in [`ASYNC_H1_POOL`].
 pub(crate) struct PooledAsyncConn {
     /// The keep-alive async transport.
-    pub(crate) stream: BoxAsyncReadWrite,
+    pub(crate) stream: Box<dyn AsyncReadWrite>,
     /// Timestamp when this connection became idle.
     pub(crate) idle_since: Instant,
 }
@@ -43,7 +43,7 @@ pub(crate) struct PooledAsyncConn {
 /// One idle synchronous HTTP/1.1 connection stored in [`SYNC_H1_POOL`].
 pub(crate) struct PooledSyncConn {
     /// The keep-alive sync transport.
-    pub(crate) stream: BoxReadWrite,
+    pub(crate) stream: Box<dyn ReadWrite>,
     /// Timestamp when this connection became idle.
     pub(crate) idle_since: Instant,
 }

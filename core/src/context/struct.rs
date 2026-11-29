@@ -11,7 +11,7 @@ pub struct Context {
     /// The outgoing HTTP response.
     pub(crate) response: Response,
     /// Parameters extracted from the route path.
-    pub(crate) route_params: RouteParams,
+    pub(crate) route_params: HashMapXxHash3_64<String, String>,
     /// The original wire request target, before routing or query-map conversion.
     ///
     /// The target is read on every request and written on every request, so it

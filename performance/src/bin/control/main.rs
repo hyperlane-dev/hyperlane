@@ -15,14 +15,15 @@ pub(crate) use r#protocol::*;
 use std::{env::var, io::Error, net::SocketAddr, process::exit, sync::Arc};
 
 use bytes::{Buf, Bytes};
-use h2::{RecvStream, SendStream, server::handshake};
+use h2::{self, RecvStream, SendStream, server::handshake};
 use h3::{
+    self,
     error::StreamError,
-    server::{RequestResolver, RequestStream, builder},
+    server::{RequestStream, builder},
 };
-use h3_quinn::BidiStream;
+use h3_quinn::{self, BidiStream};
 use http::{HeaderValue, Response, header::CONTENT_LENGTH};
-use quinn::{Connection, Endpoint, crypto::rustls::QuicServerConfig};
+use quinn::{self, Connection, Endpoint, crypto::rustls::QuicServerConfig};
 use rustls::{
     ServerConfig, SupportedProtocolVersion,
     crypto::ring::default_provider,
@@ -37,18 +38,10 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
-/// The HTTP response construction error used by the protocol module.
-pub(crate) type HttpError = http::Error;
-/// The HTTP/2 error, distinct from the socket I/O error.
-pub(crate) type Http2Error = h2::Error;
 /// The HTTP/2 server connection, distinct from the QUIC connection.
 pub(crate) type Http2Connection = h2::server::Connection<Box<dyn Transport>, Bytes>;
-/// The HTTP/3 transport adapter, distinct from the QUIC connection.
-pub(crate) type Http3Transport = h3_quinn::Connection;
 /// The HTTP/3 server connection, distinct from the QUIC connection.
-pub(crate) type Http3Connection = h3::server::Connection<Http3Transport, Bytes>;
-/// The QUIC endpoint configuration, distinct from the TLS configuration.
-pub(crate) type QuicEndpointConfig = quinn::ServerConfig;
+pub(crate) type Http3Connection = h3::server::Connection<h3_quinn::Connection, Bytes>;
 
 /// Starts the control server and serves until it is shut down.
 ///
@@ -171,7 +164,7 @@ async fn serve_http3(
         Err(error) => return Err(error.to_string()),
     };
     let endpoint: Endpoint =
-        match Endpoint::server(QuicEndpointConfig::with_crypto(Arc::new(quic)), bind) {
+        match Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(quic)), bind) {
             Ok(endpoint) => endpoint,
             Err(error) => return Err(error.to_string()),
         };

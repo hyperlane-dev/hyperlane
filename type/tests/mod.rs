@@ -35,7 +35,7 @@ use std::{
     future::poll_fn,
     io::{self, ErrorKind},
     mem,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     num::ParseIntError,
     pin::Pin,
     ptr,

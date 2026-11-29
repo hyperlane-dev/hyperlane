@@ -1,16 +1,13 @@
 use super::*;
 
-/// Type-erased poll entry point for an inline stack-allocated hook future.
+/// Function pointer that polls a type-erased inline hook state stored in an inline slot.
 pub(crate) type InlinePollFn = unsafe fn(*mut u8, &mut task::Context<'_>) -> Poll<Status>;
 
-/// Type-erased destructor for an inline stack-allocated hook future.
-pub(crate) type InlineDropFn = unsafe fn(*mut u8);
-
-/// Initializer that constructs a concrete [`ServerHook`] future in place or falls back to boxing.
+/// Factory function that initializes a type-erased inline hook future directly in a slot.
 pub(crate) type InlineInitFn = fn(usize, usize, *mut u8, usize) -> InlinePollState;
 
-/// Map of static route paths to compiled hook entries.
-pub(crate) type CompiledHookMap = HashMapXxHash3_64<String, CompiledHook>;
+/// Flat vector indexed by route segment count holding `(pattern, hook)` buckets for fixed-length dynamic routes.
+pub(crate) type CompiledPatternBuckets = Vec<Vec<(RoutePattern, CompiledHook)>>;
 
-/// Map of segment counts to compiled pattern route entries.
-pub(crate) type CompiledPatternRoutes = HashMapXxHash3_64<usize, Vec<(RoutePattern, CompiledHook)>>;
+/// Flat vector holding `(min_segment_count, pattern, hook)` entries for tail-regex routes.
+pub(crate) type CompiledTailRegexRoutes = Vec<(usize, RoutePattern, CompiledHook)>;

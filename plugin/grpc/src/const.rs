@@ -22,8 +22,26 @@ pub const GRPC_FRAME_HEADER_LEN: usize = 5;
 /// Default decompression scratch buffer size.
 pub(crate) const GRPC_DECOMPRESS_BUF_SIZE: usize = 4096;
 
+/// Fast-path stack buffer capacity for direct HTTP/1.1 gRPC wire assembly of small messages.
+pub(crate) const GRPC_WIRE_FAST_STACK_CAP: usize = 512;
+
 /// Stack buffer capacity for direct HTTP/1.1 gRPC wire assembly without heap allocation.
 pub(crate) const GRPC_WIRE_STACK_CAP: usize = 4096;
+
+/// Maximum registered method count scanned linearly in [`GrpcRouter`] before hashing.
+pub(crate) const GRPC_SMALL_METHODS_LIMIT: usize = 4;
+
+/// SWAR high-bit mask for testing 8 ASCII bytes simultaneously.
+pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of `0x20` (ASCII space) for `< 0x20` range check.
+pub(crate) const SWAR_SPACE_BROADCAST: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast of `0x01` for `0x7f` and byte-equality tests.
+pub(crate) const SWAR_ONES_BROADCAST: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast of `b'%'` (`0x25`) for percent-sign detection.
+pub(crate) const SWAR_PERCENT_BROADCAST: u64 = 0x2525_2525_2525_2525;
 
 /// Stack buffer capacity for formatting `usize` content-length values.
 pub(crate) const GRPC_LEN_STACK_BUF: usize = 20;
@@ -69,3 +87,33 @@ pub(crate) const ERR_GRPC_UNIMPLEMENTED: &str = "gRPC method not implemented";
 
 /// Error text when a gRPC handler exceeds the caller's `grpc-timeout` deadline.
 pub(crate) const ERR_GRPC_DEADLINE_EXCEEDED: &str = "gRPC deadline exceeded";
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII percent byte (`%`).
+pub(crate) const ASCII_PERCENT: u8 = b'%';
+
+/// ASCII plus byte (`+`).
+pub(crate) const ASCII_PLUS: u8 = b'+';
+
+/// ASCII semicolon byte (`;`).
+pub(crate) const ASCII_SEMICOLON: u8 = b';';
+
+/// gRPC timeout unit byte for hours (`H`).
+pub(crate) const TIMEOUT_UNIT_HOURS: u8 = b'H';
+
+/// gRPC timeout unit byte for minutes (`M`).
+pub(crate) const TIMEOUT_UNIT_MINUTES: u8 = b'M';
+
+/// gRPC timeout unit byte for seconds (`S`).
+pub(crate) const TIMEOUT_UNIT_SECONDS: u8 = b'S';
+
+/// gRPC timeout unit byte for milliseconds (`m`).
+pub(crate) const TIMEOUT_UNIT_MILLIS: u8 = b'm';
+
+/// gRPC timeout unit byte for microseconds (`u`).
+pub(crate) const TIMEOUT_UNIT_MICROS: u8 = b'u';
+
+/// gRPC timeout unit byte for nanoseconds (`n`).
+pub(crate) const TIMEOUT_UNIT_NANOS: u8 = b'n';

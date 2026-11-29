@@ -17,7 +17,7 @@ use r#common::{
     r#server::*,
 };
 
-use r#http2::{r#fn::*, r#type::*};
+use r#http2::r#fn::*;
 
 use r#http3::{r#fn::*, r#type::*};
 

@@ -1148,7 +1148,28 @@ impl FromStr for FileExtension {
     ///
     /// A `Result` indicating either the parsed `FileExtension` or an empty error.
     fn from_str(data: &str) -> Result<Self, Self::Err> {
-        match data.to_ascii_lowercase().as_str() {
+        let bytes: &[u8] = data.as_bytes();
+        let mut stack_buf: [MaybeUninit<u8>; 32] = [const { MaybeUninit::uninit() }; 32];
+        let owned_lower: String;
+        let normalized: &str = if !bytes.iter().any(|byte: &u8| byte.is_ascii_uppercase()) {
+            data
+        } else if bytes.len() <= stack_buf.len() {
+            for (idx, &byte) in bytes.iter().enumerate() {
+                stack_buf[idx].write(byte.to_ascii_lowercase());
+            }
+            // SAFETY: Replacing ASCII uppercase bytes with ASCII lowercase preserves UTF-8 validity,
+            // and `0..bytes.len()` were all initialized above.
+            unsafe {
+                from_utf8_unchecked(slice::from_raw_parts(
+                    stack_buf.as_ptr().cast::<u8>(),
+                    bytes.len(),
+                ))
+            }
+        } else {
+            owned_lower = data.to_ascii_lowercase();
+            owned_lower.as_str()
+        };
+        match normalized {
             FILE_EXTENSION_123 => Ok(Self::FileExtension123),
             FILE_EXTENSION_3DML => Ok(Self::FileExtension3dml),
             FILE_EXTENSION_3DS => Ok(Self::FileExtension3ds),

@@ -90,9 +90,9 @@ impl Hook {
     ///
     /// # Returns
     ///
-    /// - `ServerControlHookHandler<()>` - A default `ServerControlHookHandler<()>` instance.
+    /// - `Arc<dyn FutureFn<()>>` - A default `Arc<dyn FutureFn<()>>` instance.
     #[inline(always)]
-    pub fn default_control_handler() -> ServerControlHookHandler<()> {
+    pub fn default_control_handler() -> Arc<dyn FutureFn<()>> {
         Arc::new(|| Box::pin(async {}))
     }
 
@@ -138,7 +138,7 @@ impl Hook {
             },
         );
         let key: usize = Arc::as_ptr(&handler) as *const () as usize;
-        key_slot.store(key, AtomicOrdering::Relaxed);
+        key_slot.store(key, sync::atomic::Ordering::Relaxed);
         register_inline_hook(key, inline_init_hook::<R>);
         handler
     }
@@ -263,10 +263,10 @@ impl HookType {
     ///
     /// # Returns
     ///
-    /// - `Option<ServerHookHandlerFactory>` - `Some(factory)` for the hook
+    /// - `Option<fn() -> ServerHookHandler>` - `Some(factory)` for the hook
     ///   variants that carry one, otherwise `None`.
     #[inline(always)]
-    pub fn try_get_hook(&self) -> Option<ServerHookHandlerFactory> {
+    pub fn try_get_hook(&self) -> Option<fn() -> ServerHookHandler> {
         match *self {
             HookType::RequestMiddleware(_, hook)
             | HookType::ResponseMiddleware(_, hook)

@@ -360,14 +360,12 @@ fn validate_h3_header_name(bytes: &[u8]) -> Result<&str, RequestError> {
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
     for &byte in bytes {
-        let valid: bool = byte.is_ascii_lowercase()
-            || byte.is_ascii_digit()
-            || H3_LOWER_TOKEN_BYTES.contains(&byte);
-        if !valid {
+        if !H3_LOWER_TOKEN_TABLE[byte as usize] {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
     }
-    from_utf8(bytes).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))
+    // SAFETY: Every byte passed `H3_LOWER_TOKEN_TABLE`, which only accepts ASCII (< 0x80).
+    Ok(unsafe { from_utf8_unchecked(bytes) })
 }
 
 /// Validates a decoded header value (no NUL/CR/LF/control bytes except HTAB).
@@ -581,9 +579,9 @@ fn decode_qpack_request_inner(
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         if !is_static_indexed
-                            && !val_slice.bytes().all(|byte: u8| {
-                                byte.is_ascii_alphanumeric() || H3_LOWER_TOKEN_BYTES.contains(&byte)
-                            })
+                            && !val_slice
+                                .bytes()
+                                .all(|byte: u8| H3_TOKEN_TABLE[byte as usize])
                         {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
@@ -964,10 +962,7 @@ fn encode_qpack_status(status_code: usize, out: &mut Vec<u8>) {
 /// - `bool` - `true` when every byte is a legal HTTP token character.
 #[inline(always)]
 fn is_valid_response_header_name(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|byte: &u8| byte.is_ascii_alphanumeric() || H3_LOWER_TOKEN_BYTES.contains(byte))
+    !bytes.is_empty() && bytes.iter().all(|byte: &u8| H3_TOKEN_TABLE[*byte as usize])
 }
 
 /// Validates an HTTP response header value (matching `http::HeaderValue::from_bytes`).
@@ -1005,6 +1000,73 @@ fn is_hop_by_hop_h3_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case(TRAILER_HEADER)
 }
 
+/// Fast-path QPACK encoder matching canonical `Response::build()` 200 OK heads directly on a
+/// full wire buffer without scanning for the header terminator first.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate serialized response bytes (head + optional body).
+/// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut Vec<u8>` - Destination wire buffer receiving the complete HTTP/3 `HEADERS` frame.
+///
+/// # Returns
+///
+/// - `Option<(H3EncodedResponseMeta, usize)>` - Framing metadata and body start offset when matched.
+#[inline(always)]
+pub(crate) fn try_encode_fast_h3_200_wire(
+    bytes: &[u8],
+    is_head: bool,
+    out: &mut Vec<u8>,
+) -> Option<(H3EncodedResponseMeta, usize)> {
+    let (prefix_len, rest): (usize, &[u8]) =
+        if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H3_200_PREFIX) {
+            (FAST_PROTOCOL_H3_200_PREFIX.len(), after)
+        } else {
+            let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX)?;
+            (FAST_PROTOCOL_H11_200_PREFIX.len(), after)
+        };
+    let max_digits: usize = rest.len().min(20);
+    let mut digits_len: usize = 0;
+    let mut length: usize = 0;
+    while digits_len < max_digits {
+        let byte: u8 = rest[digits_len];
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        length = length
+            .checked_mul(10)?
+            .checked_add((byte - ZERO_STR_U8) as usize)?;
+        digits_len += 1;
+    }
+    if digits_len == 0 || !rest[digits_len..].starts_with(FAST_PROTOCOL_DEFAULT_SUFFIX) {
+        return None;
+    }
+    let digits: &[u8] = &rest[..digits_len];
+    let body_start: usize = prefix_len + digits_len + FAST_PROTOCOL_DEFAULT_SUFFIX.len();
+    let block_len: usize = if digits == b"0" { 5 } else { 6 + digits_len };
+    out.reserve(2 + block_len);
+    out.push(H3_FRAME_HEADERS as u8);
+    out.push(block_len as u8);
+    out.push(0x00);
+    out.push(0x00);
+    out.push(0xC0 | 25);
+    if digits == b"0" {
+        out.push(0xC0 | 4);
+    } else {
+        out.push(0x50 | 4);
+        out.push(digits_len as u8);
+        out.extend_from_slice(digits);
+    }
+    out.push(0xC0 | 52);
+    Some((
+        H3EncodedResponseMeta {
+            announced_len: if is_head { None } else { Some(length) },
+            suppress_body: is_head,
+        },
+        body_start,
+    ))
+}
+
 /// Fast-path QPACK encoder for canonical `Response::build()` 200 OK heads without UTF-8 or scratch buffers.
 ///
 /// # Arguments
@@ -1036,7 +1098,7 @@ fn try_encode_fast_h3_200_head(
         }
         length = length
             .checked_mul(10)?
-            .checked_add((byte - b'0') as usize)?;
+            .checked_add((byte - ZERO_STR_U8) as usize)?;
     }
     let block_len: usize = if digits == b"0" { 5 } else { 6 + digits.len() };
     out.reserve(2 + block_len);
@@ -1084,7 +1146,7 @@ pub(crate) fn encode_h3_response_head(
     }
     let text: &str =
         from_utf8(head).map_err(|error: Utf8Error| ResponseError::Send(error.to_string()))?;
-    let mut lines: SplitLines<'_> = text.split(CRLF);
+    let mut lines: Split<'_, &'static str> = text.split(CRLF);
     let status_line: &str = lines
         .next()
         .ok_or_else(|| ResponseError::Send(MISSING_RESPONSE_VERSION.to_owned()))?;

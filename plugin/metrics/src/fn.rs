@@ -14,47 +14,100 @@ use super::*;
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
     req.get_headers()
         .get(lower_key)
-        .and_then(|values: &RequestHeadersValue| values.back())
+        .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
 }
 
-/// Appends an unsigned 64-bit integer to `out` using a stack buffer without `fmt::Arguments` overhead.
+/// Formats an unsigned 64-bit integer followed by `'\n'` into the tail of `buf` using 4-digit chunks.
+///
+/// # Arguments
+///
+/// - `u64` - Unsigned integer to format.
+/// - `&mut [u8; INT_STACK_BUF_LEN]` - Destination stack byte buffer.
+///
+/// # Returns
+///
+/// - `usize` - Start offset in `buf` of the formatted ASCII slice ending at `INT_STACK_BUF_LEN`.
+#[inline(always)]
+pub(crate) fn format_u64_nl_into(mut value: u64, buf: &mut [u8; INT_STACK_BUF_LEN]) -> usize {
+    let mut pos: usize = INT_STACK_BUF_LEN - 1;
+    buf[pos] = b'\n';
+    while value >= 10_000 {
+        let chunk: usize = (value % 10_000) as usize;
+        value /= 10_000;
+        let lo_pair: usize = (chunk % 100) * 2;
+        let hi_pair: usize = (chunk / 100) * 2;
+        pos -= 4;
+        buf[pos] = PROM_DEC_DIGITS_LUT[hi_pair];
+        buf[pos + 1] = PROM_DEC_DIGITS_LUT[hi_pair + 1];
+        buf[pos + 2] = PROM_DEC_DIGITS_LUT[lo_pair];
+        buf[pos + 3] = PROM_DEC_DIGITS_LUT[lo_pair + 1];
+    }
+    if value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = PROM_DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = PROM_DEC_DIGITS_LUT[pair + 1];
+    }
+    if value < 10 {
+        pos -= 1;
+        buf[pos] = ASCII_ZERO + (value as u8);
+    } else {
+        let pair: usize = (value as usize) * 2;
+        pos -= 2;
+        buf[pos] = PROM_DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = PROM_DEC_DIGITS_LUT[pair + 1];
+    }
+    pos
+}
+
+/// Appends an unsigned 64-bit integer followed by `'\n'` to `out` using LUT fast paths.
 ///
 /// # Arguments
 ///
 /// - `u64` - Unsigned integer to format.
 /// - `&mut String` - Destination text buffer.
 #[inline(always)]
-pub(crate) fn push_u64(mut value: u64, out: &mut String) {
-    let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
-    let mut pos: usize = INT_STACK_BUF_LEN;
-    if value == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        while value > 0 {
-            pos -= 1;
-            buf[pos] = b'0' + (value % 10) as u8;
-            value /= 10;
-        }
+pub(crate) fn push_u64_nl(value: u64, out: &mut String) {
+    if value < 100 {
+        out.push_str(PROM_DEC_0_99_NL[value as usize]);
+        return;
     }
+    let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+    let pos: usize = format_u64_nl_into(value, &mut buf);
     if let Ok(text) = from_utf8(&buf[pos..]) {
         out.push_str(text);
     }
 }
 
-/// Appends a signed 64-bit integer to `out` using a stack buffer without `fmt::Arguments` overhead.
+/// Appends a signed 64-bit integer followed by `'\n'` to `out` without `fmt::Arguments` overhead.
 ///
 /// # Arguments
 ///
 /// - `i64` - Signed integer to format.
 /// - `&mut String` - Destination text buffer.
 #[inline(always)]
-pub(crate) fn push_i64(value: i64, out: &mut String) {
+pub(crate) fn push_i64_nl(value: i64, out: &mut String) {
     if value < 0 {
         out.push('-');
     }
-    push_u64(value.unsigned_abs(), out);
+    push_u64_nl(value.unsigned_abs(), out);
+}
+
+/// Appends a floating-point sum followed by `'\n'` to `out`, fast-pathing exact zero.
+///
+/// # Arguments
+///
+/// - `f64` - Floating-point value to format.
+/// - `&mut String` - Destination text buffer.
+#[inline(always)]
+pub(crate) fn push_f64_nl(value: f64, out: &mut String) {
+    if value == 0.0 {
+        out.push_str(PROM_DEC_0_99_NL[0]);
+        return;
+    }
+    let _: fmt::Result = writeln!(out, "{value}");
 }
 
 /// Compares two byte slices in constant time for optional bearer token authentication.

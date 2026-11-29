@@ -8,8 +8,8 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `BoxRwLock<T>` - A new boxed read-write lock.
+/// - `Box<RwLock<T>>` - A new boxed read-write lock.
 #[inline(always)]
-pub fn box_rwlock<T>(data: T) -> BoxRwLock<T> {
+pub fn box_rwlock<T>(data: T) -> Box<RwLock<T>> {
     Box::new(RwLock::new(data))
 }

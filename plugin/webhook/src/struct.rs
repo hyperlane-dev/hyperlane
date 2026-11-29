@@ -102,6 +102,20 @@ pub(crate) struct CompiledSecret {
     pub(crate) key: HmacSha256Key,
 }
 
+/// Zero-cost identity hasher reading 8 bytes directly from already-uniform SHA-256 replay digests.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DigestIdentityHasher {
+    /// Extracted 64-bit hash word.
+    pub(crate) state: u64,
+}
+
+/// Cache-line-aligned replay cache shard avoiding false sharing across worker threads.
+#[repr(align(64))]
+pub(crate) struct ReplayShard {
+    /// Per-shard mutex guarding the digest expiration table.
+    pub(crate) map: Mutex<ReplayShardMap>,
+}
+
 /// Precompiled endpoint entry ready for hot-path verification.
 #[derive(Clone)]
 pub(crate) struct CompiledEndpoint {
@@ -125,6 +139,10 @@ pub(crate) struct CompiledEndpoint {
     pub(crate) replay_ttl_secs: u64,
     /// Maximum accepted payload length in bytes.
     pub(crate) max_body_bytes: usize,
+    /// Pre-seeded SHA-256 state after absorbing `prefix || REPLAY_SEPARATOR`.
+    pub(crate) replay_prefix_state: Sha256State,
+    /// Precomputed flag indicating whether verification requires wall-clock seconds.
+    pub(crate) needs_now: bool,
 }
 
 /// Shared interior state of the 64-way sharded bounded [`ReplayNonceCache`].
@@ -134,7 +152,7 @@ pub(crate) struct ReplayNonceCacheInner {
     /// Lock-free active entry count.
     pub(crate) count: AtomicUsize,
     /// 64-way lock-striped digest tables.
-    pub(crate) shards: ReplayShardArray,
+    pub(crate) shards: Box<[ReplayShard; REPLAY_SHARD_COUNT]>,
 }
 
 /// High-concurrency 64-way sharded bounded TTL replay-nonce cache.
@@ -152,11 +170,11 @@ pub struct WebhookVerifier {
     /// 64-shard bounded replay-nonce cache.
     pub(crate) replay_cache: ReplayNonceCache,
     /// Prebuilt `401 Unauthorized` wire bytes.
-    pub(crate) prebuilt_unauthorized_wire: ResponseData,
+    pub(crate) prebuilt_unauthorized_wire: Vec<u8>,
     /// Prebuilt `409 Conflict` wire bytes for detected replays.
-    pub(crate) prebuilt_replay_wire: ResponseData,
+    pub(crate) prebuilt_replay_wire: Vec<u8>,
     /// Prebuilt `413 Payload Too Large` wire bytes.
-    pub(crate) prebuilt_too_large_wire: ResponseData,
+    pub(crate) prebuilt_too_large_wire: Vec<u8>,
 }
 
 /// Process-wide [`WebhookPlugin`] singleton holding a [`WebhookVerifier`].

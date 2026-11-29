@@ -29,7 +29,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use h2::{
-    Error, RecvStream, SendStream,
+    self, Error, RecvStream, SendStream,
     client::{ResponseFuture, SendRequest, handshake},
 };
 use h3::{
@@ -37,9 +37,9 @@ use h3::{
     error::{Code, StreamError},
 };
 use h3_quinn::{BidiStream, OpenStreams};
-use http::{HeaderMap, HeaderValue, Uri, Version, request::Builder};
+use http::{self, HeaderMap, HeaderValue, Uri, Version, request::Builder};
 use quinn::{
-    ConnectError, Connecting, Endpoint, crypto::rustls::HandshakeData,
+    self, ConnectError, Connecting, Endpoint, crypto::rustls::HandshakeData,
     crypto::rustls::QuicClientConfig,
 };
 use rustls::{
@@ -60,5 +60,3 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_rustls::{Connect, TlsConnector, client::TlsStream};
-
-pub(crate) type ClientTlsStream = TlsStream<TcpStream>;

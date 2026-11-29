@@ -1,5 +1,145 @@
 use super::*;
 
+/// Implements [`Hasher`] for [`FxHasher`] with zero heap allocations and 8-byte word mixing.
+impl Hasher for FxHasher {
+    /// Finalizes the 64-bit hash state.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Finalized 64-bit hash.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+
+    /// Mixes `bytes` into the hash state 8 bytes at a time without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
+        }
+        *state = h;
+    }
+
+    /// Mixes a single `u8` byte directly into the hash state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Input byte.
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        let Self { state } = self;
+        *state = (state.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_HASH_K);
+    }
+}
+
+/// Exact precomputed unsigned 64-bit division helpers for [`FastDiv64`].
+impl FastDiv64 {
+    /// Precomputes Granlund-Montgomery reciprocal parameters for `divisor >= 1`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Positive divisor.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Precomputed fast divider.
+    pub(crate) fn new(divisor: u64) -> Self {
+        let d: u64 = divisor.max(1);
+        if d.is_power_of_two() {
+            return Self {
+                divisor: d,
+                mult: 0,
+                shift: d.trailing_zeros(),
+                is_pow2: true,
+            };
+        }
+        let l: u32 = 64 - (d - 1).leading_zeros();
+        if l >= 64 {
+            return Self {
+                divisor: d,
+                mult: 0,
+                shift: 64,
+                is_pow2: false,
+            };
+        }
+        let pow: u128 = 1u128 << (64 + l);
+        let m_full: u128 = (pow + u128::from(d) - 1) / u128::from(d);
+        let mult: u64 = (m_full - (1u128 << 64)) as u64;
+        Self {
+            divisor: d,
+            mult,
+            shift: l - 1,
+            is_pow2: false,
+        }
+    }
+
+    /// Computes exact `n / self.divisor` without executing a hardware `udiv` instruction.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Exact unsigned integer quotient.
+    #[inline(always)]
+    pub(crate) fn div(self, n: u64) -> u64 {
+        let Self {
+            divisor,
+            mult,
+            shift,
+            is_pow2,
+        } = self;
+        if is_pow2 {
+            return n >> shift;
+        }
+        if shift >= 64 {
+            return u64::from(n >= divisor);
+        }
+        let t: u64 = ((u128::from(n) * u128::from(mult)) >> 64) as u64;
+        (((n - t) >> 1) + t) >> shift
+    }
+
+    /// Computes exact `(n / self.divisor, n % self.divisor)` in one reciprocal multiply.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64)` - Exact `(quotient, remainder)`.
+    #[inline(always)]
+    pub(crate) fn div_rem(self, n: u64) -> (u64, u64) {
+        let q: u64 = self.div(n);
+        let Self { divisor, .. } = self;
+        (q, n - q.wrapping_mul(divisor))
+    }
+}
+
 /// Implements `fmt::Write` for [`StackFmtWriter`].
 impl Write for StackFmtWriter<'_> {
     /// Copies `s` into the underlying stack byte slice if capacity permits.
@@ -160,31 +300,47 @@ impl BucketEntry {
         }
     }
 
-    /// Evaluates one GCRA request atomically using a lock-free CAS loop.
+    /// Refreshes `last_seen_ns` only when elapsed time exceeds `step_ns` to avoid dirtying hot cache lines.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current monotonic timestamp in nanoseconds.
+    /// - `u64` - Refresh interval step in nanoseconds.
+    #[inline(always)]
+    fn touch_last_seen(&self, now_ns: u64, step_ns: u64) {
+        let Self { last_seen_ns, .. } = self;
+        let prev: u64 = last_seen_ns.load(Ordering::Relaxed);
+        if now_ns.saturating_sub(prev) >= step_ns {
+            last_seen_ns.store(now_ns, Ordering::Relaxed);
+        }
+    }
+
+    /// Evaluates one GCRA request atomically using a lock-free CAS loop and reciprocal division.
     ///
     /// # Arguments
     ///
     /// - `u64` - Current elapsed nanoseconds since limiter epoch.
     /// - `u64` - Emission interval in nanoseconds per token.
+    /// - `FastDiv64` - Precomputed reciprocal divider for `emission_interval_ns`.
     /// - `u64` - Burst tolerance in nanoseconds (`emission_interval_ns * burst`).
     /// - `u64` - Effective burst limit.
+    /// - `u64` - Lazy `last_seen_ns` refresh step in nanoseconds.
     ///
     /// # Returns
     ///
     /// - `RateLimitDecision` - Admission decision and remaining tokens.
+    #[inline]
     pub(crate) fn check_gcra(
         &self,
         now_ns: u64,
         emission_interval_ns: u64,
+        emission_div: FastDiv64,
         burst_tolerance_ns: u64,
         limit: u64,
+        last_seen_step_ns: u64,
     ) -> RateLimitDecision {
-        let Self {
-            primary,
-            last_seen_ns,
-            ..
-        } = self;
-        last_seen_ns.store(now_ns, Ordering::Relaxed);
+        let Self { primary, .. } = self;
+        self.touch_last_seen(now_ns, last_seen_step_ns);
         let max_tat: u64 = now_ns.saturating_add(burst_tolerance_ns);
         let mut observed: u64 = primary.load(Ordering::Relaxed);
         loop {
@@ -209,7 +365,7 @@ impl BucketEntry {
             ) {
                 Ok(_) => {
                     let headroom_ns: u64 = max_tat.saturating_sub(next_tat);
-                    let remaining: u64 = headroom_ns / emission_interval_ns;
+                    let remaining: u64 = emission_div.div(headroom_ns);
                     let reset_ns: u64 = next_tat.saturating_sub(now_ns);
                     return RateLimitDecision {
                         allowed: true,
@@ -224,33 +380,75 @@ impl BucketEntry {
         }
     }
 
-    /// Evaluates one fixed-window request atomically without locks.
+    /// Evaluates one fixed-window request atomically via a single packed `(window_id, count)` CAS when representable.
     ///
     /// # Arguments
     ///
     /// - `u64` - Current elapsed nanoseconds since limiter epoch.
     /// - `u64` - Window size in nanoseconds.
+    /// - `FastDiv64` - Precomputed reciprocal divider for `window_ns`.
     /// - `u64` - Maximum requests permitted in one window.
+    /// - `u64` - Lazy `last_seen_ns` refresh step in nanoseconds.
     ///
     /// # Returns
     ///
     /// - `RateLimitDecision` - Admission decision and remaining quota.
+    #[inline]
     pub(crate) fn check_fixed_window(
         &self,
         now_ns: u64,
         window_ns: u64,
+        window_div: FastDiv64,
         limit: u64,
+        last_seen_step_ns: u64,
     ) -> RateLimitDecision {
         let Self {
-            primary,
-            counter,
-            last_seen_ns,
+            primary, counter, ..
         } = self;
-        last_seen_ns.store(now_ns, Ordering::Relaxed);
-        let current_win: u64 = (now_ns / window_ns).saturating_add(1);
-        let elapsed_in_win: u64 = now_ns % window_ns;
+        self.touch_last_seen(now_ns, last_seen_step_ns);
+        let (win_quot, elapsed_in_win): (u64, u64) = window_div.div_rem(now_ns);
+        let current_win: u64 = win_quot.saturating_add(1);
         let reset_ns: u64 = window_ns.saturating_sub(elapsed_in_win);
         let reset_secs: u64 = ceil_nanos_to_secs(reset_ns).max(1);
+        if limit <= FIXED_WIN_COUNT_MASK && current_win <= FIXED_WIN_COUNT_MASK {
+            let win_prefix: u64 = current_win << FIXED_WIN_PACK_SHIFT;
+            let mut packed: u64 = primary.load(Ordering::Relaxed);
+            loop {
+                let cur_count: u64 = if (packed >> FIXED_WIN_PACK_SHIFT) == current_win {
+                    packed & FIXED_WIN_COUNT_MASK
+                } else {
+                    0
+                };
+                if cur_count >= limit {
+                    return RateLimitDecision {
+                        allowed: false,
+                        limit,
+                        remaining: 0,
+                        reset_after_secs: reset_secs,
+                        retry_after_secs: reset_secs,
+                    };
+                }
+                let next_count: u64 = cur_count + 1;
+                let next_packed: u64 = win_prefix | next_count;
+                match primary.compare_exchange_weak(
+                    packed,
+                    next_packed,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        return RateLimitDecision {
+                            allowed: true,
+                            limit,
+                            remaining: limit.saturating_sub(next_count),
+                            reset_after_secs: reset_secs,
+                            retry_after_secs: 0,
+                        };
+                    }
+                    Err(actual) => packed = actual,
+                }
+            }
+        }
         let observed_win: u64 = primary.load(Ordering::Acquire);
         if observed_win != current_win
             && primary
@@ -300,7 +498,7 @@ impl BucketEntry {
 
 /// Inherent implementation of [`ShardedRateLimiter`].
 impl ShardedRateLimiter {
-    /// Builds a 64-way sharded lock-free [`ShardedRateLimiter`] governed by `policy`.
+    /// Builds a 64-way cache-aligned sharded lock-free [`ShardedRateLimiter`] governed by `policy`.
     ///
     /// # Arguments
     ///
@@ -315,15 +513,23 @@ impl ShardedRateLimiter {
         let burst: u64 = policy.get_burst().max(1);
         let emission_interval_ns: u64 = (window_ns / rpw).max(1);
         let burst_tolerance_ns: u64 = emission_interval_ns.saturating_mul(burst);
-        let shards: RateLimitShardArray =
-            Box::new(from_fn(|_: usize| RwLock::new(hash_map_xx_hash3_64())));
+        let emission_div: FastDiv64 = FastDiv64::new(emission_interval_ns);
+        let window_div: FastDiv64 = FastDiv64::new(window_ns);
+        let last_seen_step_ns: u64 = (window_ns >> 3).min(NANOS_PER_SEC);
+        let shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| RateLimitShard {
+                map: RwLock::new(HashMap::default()),
+            }));
         Self {
             inner: Arc::new(ShardedRateLimiterInner {
                 policy,
                 epoch: Instant::now(),
                 emission_interval_ns,
+                emission_div,
                 burst_tolerance_ns,
                 window_ns,
+                window_div,
+                last_seen_step_ns,
                 key_count: AtomicUsize::new(0),
                 shards,
             }),
@@ -350,21 +556,84 @@ impl ShardedRateLimiter {
     /// # Returns
     ///
     /// - `RateLimitDecision` - Admission decision and remaining quota.
-    #[inline]
+    #[inline(always)]
     fn eval_entry(&self, entry: &BucketEntry, now_ns: u64) -> RateLimitDecision {
         let Self { inner } = self;
         match inner.policy.get_algorithm() {
             RateLimitAlgorithm::Gcra => entry.check_gcra(
                 now_ns,
                 inner.emission_interval_ns,
+                inner.emission_div,
                 inner.burst_tolerance_ns,
                 inner.policy.get_burst().max(1),
+                inner.last_seen_step_ns,
             ),
             RateLimitAlgorithm::FixedWindow => entry.check_fixed_window(
                 now_ns,
                 inner.window_ns,
+                inner.window_div,
                 inner.policy.get_requests_per_window().max(1),
+                inner.last_seen_step_ns,
             ),
+        }
+    }
+
+    /// Computes the eviction staleness cutoff accounting for `window_ns`, `burst_tolerance_ns`, and `last_seen_step_ns` lag.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Current timestamp in nanoseconds since limiter epoch.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Cutoff timestamp below or equal to which idle buckets may be evicted.
+    #[inline(always)]
+    fn stale_cutoff_ns(&self, now_ns: u64) -> u64 {
+        let Self { inner } = self;
+        let retention_ns: u64 = inner
+            .window_ns
+            .max(inner.burst_tolerance_ns)
+            .saturating_add(inner.last_seen_step_ns);
+        now_ns.saturating_sub(retention_ns)
+    }
+
+    /// Reports whether `entry` must be retained because it is within the retention window or carries live quota state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&BucketEntry` - Candidate bucket entry.
+    /// - `u64` - Current timestamp in nanoseconds since limiter epoch.
+    /// - `u64` - Precomputed staleness cutoff timestamp.
+    /// - `u64` - Current fixed-window identifier (`0` for GCRA).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the bucket must not be evicted.
+    #[inline(always)]
+    fn is_entry_live(
+        &self,
+        entry: &BucketEntry,
+        now_ns: u64,
+        stale_cutoff: u64,
+        current_win: u64,
+    ) -> bool {
+        if entry.last_seen_ns.load(Ordering::Relaxed) > stale_cutoff {
+            return true;
+        }
+        let Self { inner } = self;
+        match inner.policy.get_algorithm() {
+            RateLimitAlgorithm::Gcra => entry.primary.load(Ordering::Relaxed) > now_ns,
+            RateLimitAlgorithm::FixedWindow => {
+                let limit: u64 = inner.policy.get_requests_per_window().max(1);
+                let primary_val: u64 = entry.primary.load(Ordering::Relaxed);
+                let entry_win: u64 =
+                    if limit <= FIXED_WIN_COUNT_MASK && current_win <= FIXED_WIN_COUNT_MASK {
+                        primary_val >> FIXED_WIN_PACK_SHIFT
+                    } else {
+                        primary_val
+                    };
+                entry_win == current_win
+            }
         }
     }
 
@@ -379,6 +648,7 @@ impl ShardedRateLimiter {
     /// # Returns
     ///
     /// - `Option<RateLimitDecision>` - Decision once inserted or found, or `None` when capacity is full.
+    #[cold]
     fn check_or_insert_slow(
         &self,
         key: &str,
@@ -390,16 +660,17 @@ impl ShardedRateLimiter {
         if inner.key_count.load(Ordering::Relaxed) >= max_keys {
             let _: usize = self.purge_expired();
         }
-        let mut write_map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, BucketEntry>> =
-            inner.shards[idx].write().ok()?;
+        let mut write_map: RwLockWriteGuard<'_, RateLimitShardMap> =
+            inner.shards[idx].map.write().ok()?;
         if let Some(existing) = write_map.get(key) {
             return Some(self.eval_entry(existing, now_ns));
         }
         if inner.key_count.load(Ordering::Relaxed) >= max_keys {
-            let stale_cutoff: u64 = now_ns.saturating_sub(inner.window_ns);
+            let stale_cutoff: u64 = self.stale_cutoff_ns(now_ns);
+            let current_win: u64 = inner.window_div.div(now_ns).saturating_add(1);
             let before: usize = write_map.len();
             write_map.retain(|_: &String, entry: &mut BucketEntry| {
-                entry.last_seen_ns.load(Ordering::Relaxed) > stale_cutoff
+                self.is_entry_live(entry, now_ns, stale_cutoff, current_win)
             });
             let removed: usize = before.saturating_sub(write_map.len());
             if removed > 0 {
@@ -415,11 +686,8 @@ impl ShardedRateLimiter {
         inner.key_count.fetch_add(1, Ordering::Relaxed);
         Some(decision)
     }
-}
 
-/// Implements [`RateLimitStore`] for [`ShardedRateLimiter`].
-impl RateLimitStore for ShardedRateLimiter {
-    /// Evaluates one request against `key` using the configured lock-free algorithm.
+    /// Direct non-virtual quota evaluation fast path called by [`RateLimitPlugin`].
     ///
     /// # Arguments
     ///
@@ -429,14 +697,11 @@ impl RateLimitStore for ShardedRateLimiter {
     ///
     /// - `RateLimitDecision` - Admission decision and remaining quota.
     #[inline]
-    fn check(&self, key: &str) -> RateLimitDecision {
+    pub(crate) fn check_direct(&self, key: &str) -> RateLimitDecision {
         let Self { inner } = self;
-        let now_ns: u64 = Instant::now()
-            .duration_since(inner.epoch)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
+        let now_ns: u64 = inner.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let idx: usize = rate_limit_shard_index(key);
-        if let Ok(read_map) = inner.shards[idx].read()
+        if let Ok(read_map) = inner.shards[idx].map.read()
             && let Some(existing) = read_map.get(key)
         {
             return self.eval_entry(existing, now_ns);
@@ -454,6 +719,23 @@ impl RateLimitStore for ShardedRateLimiter {
             retry_after_secs: reset_secs,
         }
     }
+}
+
+/// Implements [`RateLimitStore`] for [`ShardedRateLimiter`].
+impl RateLimitStore for ShardedRateLimiter {
+    /// Evaluates one request against `key` using the configured lock-free algorithm.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Bucket partition key.
+    ///
+    /// # Returns
+    ///
+    /// - `RateLimitDecision` - Admission decision and remaining quota.
+    #[inline]
+    fn check(&self, key: &str) -> RateLimitDecision {
+        self.check_direct(key)
+    }
 
     /// Evicts entries whose idle age exceeds the configured window duration across all 64 shards.
     ///
@@ -462,29 +744,23 @@ impl RateLimitStore for ShardedRateLimiter {
     /// - `usize` - Total number of stale keys evicted.
     fn purge_expired(&self) -> usize {
         let Self { inner } = self;
-        let now_ns: u64 = Instant::now()
-            .duration_since(inner.epoch)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        let stale_cutoff: u64 =
-            now_ns.saturating_sub(inner.window_ns.max(inner.burst_tolerance_ns));
+        let now_ns: u64 = inner.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let stale_cutoff: u64 = self.stale_cutoff_ns(now_ns);
+        let current_win: u64 = inner.window_div.div(now_ns).saturating_add(1);
         let mut evicted: usize = 0;
         for shard in inner.shards.iter() {
             let needs_evict: bool = shard
+                .map
                 .read()
-                .map(
-                    |map: RwLockReadGuard<'_, HashMapXxHash3_64<String, BucketEntry>>| {
-                        !map.is_empty()
-                    },
-                )
+                .map(|map: RwLockReadGuard<'_, RateLimitShardMap>| !map.is_empty())
                 .unwrap_or(false);
             if !needs_evict {
                 continue;
             }
-            if let Ok(mut map) = shard.write() {
+            if let Ok(mut map) = shard.map.write() {
                 let before: usize = map.len();
                 map.retain(|_: &String, entry: &mut BucketEntry| {
-                    entry.last_seen_ns.load(Ordering::Relaxed) > stale_cutoff
+                    self.is_entry_live(entry, now_ns, stale_cutoff, current_win)
                 });
                 evicted += before.saturating_sub(map.len());
             }
@@ -636,11 +912,20 @@ impl RateLimitPlugin {
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(policy: RateLimitPolicy) -> &'static Self {
-        let store: SharedRateLimitStore = Arc::new(ShardedRateLimiter::new(policy.clone()));
-        let key_extractor: SharedKeyExtractor = Arc::new(ClientIpKeyExtractor::new(false));
+        let limiter: ShardedRateLimiter = ShardedRateLimiter::new(policy.clone());
+        let store: Arc<dyn RateLimitStore> = Arc::new(limiter.clone());
+        let expected_limit: u64 = match policy.get_algorithm() {
+            RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
+            RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
+        };
+        let preformatted_limit: String = expected_limit.to_string();
+        let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
         RATE_LIMIT_PLUGIN.get_or_init(|| Self {
             policy,
             store,
+            fast_store: Some(limiter),
+            preformatted_limit,
+            expected_limit,
             key_extractor,
             use_default_ip_fast_path: true,
         })
@@ -651,20 +936,28 @@ impl RateLimitPlugin {
     /// # Arguments
     ///
     /// - `RateLimitPolicy` - Quota header and exempt-path policy.
-    /// - `SharedRateLimitStore` - Custom or distributed backend store.
-    /// - `SharedKeyExtractor` - Custom partition key extractor.
+    /// - `Arc<dyn RateLimitStore>` - Custom or distributed backend store.
+    /// - `Arc<dyn KeyExtractor>` - Custom partition key extractor.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init_custom(
         policy: RateLimitPolicy,
-        store: SharedRateLimitStore,
-        key_extractor: SharedKeyExtractor,
+        store: Arc<dyn RateLimitStore>,
+        key_extractor: Arc<dyn KeyExtractor>,
     ) -> &'static Self {
+        let expected_limit: u64 = match policy.get_algorithm() {
+            RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
+            RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
+        };
+        let preformatted_limit: String = expected_limit.to_string();
         RATE_LIMIT_PLUGIN.get_or_init(|| Self {
             policy,
             store,
+            fast_store: None,
+            preformatted_limit,
+            expected_limit,
             key_extractor,
             use_default_ip_fast_path: false,
         })
@@ -685,25 +978,28 @@ impl RateLimitPlugin {
     ///
     /// - `&RateLimitPolicy` - Active policy.
     pub fn get_policy(&self) -> &RateLimitPolicy {
-        &self.policy
+        let Self { policy, .. } = self;
+        policy
     }
 
-    /// Returns the active [`SharedRateLimitStore`].
+    /// Returns the active [`Arc<dyn RateLimitStore>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedRateLimitStore` - Active backend store.
-    pub fn get_store(&self) -> &SharedRateLimitStore {
-        &self.store
+    /// - `&Arc<dyn RateLimitStore>` - Active backend store.
+    pub fn get_store(&self) -> &Arc<dyn RateLimitStore> {
+        let Self { store, .. } = self;
+        store
     }
 
-    /// Returns the active [`SharedKeyExtractor`].
+    /// Returns the active [`Arc<dyn KeyExtractor>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedKeyExtractor` - Active key extractor.
-    pub fn get_key_extractor(&self) -> &SharedKeyExtractor {
-        &self.key_extractor
+    /// - `&Arc<dyn KeyExtractor>` - Active key extractor.
+    pub fn get_key_extractor(&self) -> &Arc<dyn KeyExtractor> {
+        let Self { key_extractor, .. } = self;
+        key_extractor
     }
 
     /// Reports whether the zero-allocation default peer-IP fast path is enabled.
@@ -732,13 +1028,28 @@ impl RateLimitPlugin {
     /// - `RateLimitDecision` - Quota decision for this request.
     #[inline]
     pub fn evaluate_key(&self, key: &str, ctx: &mut Context) -> RateLimitDecision {
-        let decision: RateLimitDecision = self.get_store().check(key);
+        let Self {
+            policy,
+            store,
+            fast_store,
+            preformatted_limit,
+            expected_limit,
+            ..
+        } = self;
+        let decision: RateLimitDecision = match fast_store {
+            Some(limiter) => limiter.check_direct(key),
+            None => store.check(key),
+        };
         let response: &mut Response = ctx.get_mut_response();
-        if self.get_policy().get_include_headers() {
+        if policy.get_include_headers() {
             let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
             let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
             let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let limit_str: &str = format_u64_stack(decision.get_limit(), &mut limit_buf);
+            let limit_str: &str = if decision.get_limit() == *expected_limit {
+                preformatted_limit.as_str()
+            } else {
+                format_u64_stack(decision.get_limit(), &mut limit_buf)
+            };
             let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
             let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
             response
@@ -811,7 +1122,7 @@ impl ServerHook for RateLimitHook {
         if decision.get_allowed() {
             return Status::Continue;
         }
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

@@ -11,7 +11,6 @@ mod r#fn;
 mod r#impl;
 mod r#static;
 mod r#struct;
-mod r#type;
 
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
@@ -19,22 +18,21 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
 
-pub(crate) use {r#static::*, r#type::*};
+pub(crate) use r#static::*;
 
 use std::{
-    array::from_fn,
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    str::FromStr,
+    str::{FromStr, from_utf8},
     sync::OnceLock,
 };
 
 use {
     hyperlane::{
         CONTENT_TYPE, Context, FORWARDED, HashSetXxHash3_64, HttpStatus, RequestHeaders, Response,
-        ResponseData, ResponseError, ServerHook, Status, Stream, X_FORWARDED_FOR, X_REAL_IP,
+        ResponseError, ServerHook, Status, Stream, X_FORWARDED_FOR, X_REAL_IP,
         hash_set_xx_hash3_64,
     },
     lombok_macros::*,

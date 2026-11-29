@@ -14,6 +14,200 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     sha256_finalize_from_state(SHA256_INIT, data, 0)
 }
 
+/// Computes the RFC 4231 HMAC-SHA256 authentication code of `data` under `key`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Secret HMAC key bytes.
+/// - `&[u8]` - Message payload bytes.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+#[inline]
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let pre: HmacSha256Key = precompute_hmac_sha256_key(key);
+    hmac_sha256_with_key(&pre, data)
+}
+
+/// Compares two byte slices in constant time with respect to their contents using 8-byte word XORs.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First byte slice.
+/// - `&[u8]` - Second byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff both slices have identical length and contents.
+#[inline]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
+    let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+    let mut diff64: u64 = 0;
+    for i in 0..a_chunks.len() {
+        diff64 |= u64::from_ne_bytes(a_chunks[i]) ^ u64::from_ne_bytes(b_chunks[i]);
+    }
+    let mut diff8: u8 = 0;
+    for i in 0..a_rem.len() {
+        diff8 |= a_rem[i] ^ b_rem[i];
+    }
+    diff64 == 0 && diff8 == 0
+}
+
+/// Issues a stateless HMAC-SHA256 signed CSRF token `"<nonce>.<hex_mac>"`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Server-side CSRF HMAC secret.
+/// - `&str` - Caller-supplied unique nonce (must not contain `'.'`).
+///
+/// # Returns
+///
+/// - `String` - Signed CSRF token suitable for double-submit cookie and header transport.
+pub fn issue_csrf_token(secret: &[u8], nonce: &str) -> String {
+    let mac: [u8; 32] = hmac_sha256(secret, nonce.as_bytes());
+    let sig_bytes: [u8; 64] = encode_hex_32_stack(&mac);
+    let mut out: String = String::with_capacity(nonce.len() + 1 + sig_bytes.len());
+    out.push_str(nonce);
+    out.push('.');
+    if let Ok(sig) = from_utf8(&sig_bytes) {
+        out.push_str(sig);
+    }
+    out
+}
+
+/// Verifies a stateless HMAC-SHA256 signed CSRF token in constant time.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Server-side CSRF HMAC secret.
+/// - `&str` - Candidate CSRF token (`"<nonce>.<hex_mac>"`).
+///
+/// # Returns
+///
+/// - `bool` - `true` when the token signature is valid under `secret`.
+#[inline]
+pub fn verify_csrf_token(secret: &[u8], token: &str) -> bool {
+    let Some((nonce, provided_sig)) = token.split_once('.') else {
+        return false;
+    };
+    if nonce.is_empty() || provided_sig.len() != 64 {
+        return false;
+    }
+    let expected_mac: [u8; 32] = hmac_sha256(secret, nonce.as_bytes());
+    let expected_sig: [u8; 64] = encode_hex_32_stack(&expected_mac);
+    constant_time_eq(provided_sig.as_bytes(), &expected_sig)
+}
+
+/// Detects raw or percent-encoded path traversal (`..`, `%2e%2e`), backslashes, or NUL bytes via 8-byte SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming URL path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when a suspicious path-traversal sequence is present.
+#[inline]
+pub fn has_path_traversal(path: &str) -> bool {
+    let bytes: &[u8] = path.as_bytes();
+    let len: usize = bytes.len();
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    let mut start: usize = chunks.len() * 8;
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let w: u64 = u64::from_ne_bytes(*chunk);
+        if swar_has_zero(w)
+            || swar_has_zero(w ^ SWAR_DOT_MASK)
+            || swar_has_zero(w ^ SWAR_PCT_MASK)
+            || swar_has_zero(w ^ SWAR_BSLASH_MASK)
+        {
+            start = ci * 8;
+            break;
+        }
+    }
+    if start == chunks.len() * 8 {
+        let mut has_interesting: bool = false;
+        for &b in rem {
+            if b == 0 || b == BYTE_BACKSLASH {
+                return true;
+            }
+            if b == BYTE_DOT || b == BYTE_PERCENT {
+                has_interesting = true;
+            }
+        }
+        if !has_interesting {
+            return false;
+        }
+    }
+    let mut i: usize = start;
+    while i < len {
+        let b: u8 = bytes[i];
+        if b == BYTE_BACKSLASH || b == 0 {
+            return true;
+        }
+        if b == BYTE_DOT {
+            if (i + 1 < len && bytes[i + 1] == BYTE_DOT) || is_encoded_dot_at(bytes, i + 1) {
+                return true;
+            }
+        } else if b == BYTE_PERCENT && i + 2 < len {
+            let b1: u8 = bytes[i + 1];
+            let b2: u8 = bytes[i + 2];
+            if (b1 == BYTE_ZERO && b2 == BYTE_ZERO)
+                || (b1 == BYTE_FIVE && (b2 == BYTE_LOWER_C || b2 == BYTE_UPPER_C))
+                || (b1 == BYTE_TWO
+                    && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E)
+                    && ((i + 3 < len && bytes[i + 3] == BYTE_DOT)
+                        || is_encoded_dot_at(bytes, i + 3)))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Tests whether an 8-byte word contains any zero byte using SWAR bit-parallel arithmetic.
+///
+/// # Arguments
+///
+/// - `u64` - Input 8-byte word.
+///
+/// # Returns
+///
+/// - `bool` - `true` if any lane equals `0x00`.
+#[inline(always)]
+pub(crate) fn swar_has_zero(word: u64) -> bool {
+    (word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS) != 0
+}
+
+/// Converts eight SHA-256 state words into a 32-byte big-endian digest array.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Final SHA-256 state words.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 256-bit digest.
+#[inline(always)]
+pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    out[0..4].copy_from_slice(&state[0].to_be_bytes());
+    out[4..8].copy_from_slice(&state[1].to_be_bytes());
+    out[8..12].copy_from_slice(&state[2].to_be_bytes());
+    out[12..16].copy_from_slice(&state[3].to_be_bytes());
+    out[16..20].copy_from_slice(&state[4].to_be_bytes());
+    out[20..24].copy_from_slice(&state[5].to_be_bytes());
+    out[24..28].copy_from_slice(&state[6].to_be_bytes());
+    out[28..32].copy_from_slice(&state[7].to_be_bytes());
+    out
+}
+
 /// Completes a SHA-256 digest starting from an existing midstate after `prefix_bytes`.
 ///
 /// # Arguments
@@ -49,11 +243,7 @@ pub(crate) fn sha256_finalize_from_state(
         last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &last_block);
     }
-    let mut out: [u8; 32] = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    sha256_state_to_bytes(&state)
 }
 
 /// Finalizes a SHA-256 digest over a fixed 32-byte inner digest starting from an existing midstate.
@@ -67,7 +257,7 @@ pub(crate) fn sha256_finalize_from_state(
 /// # Returns
 ///
 /// - `[u8; 32]` - Final 256-bit SHA-256 digest.
-#[inline]
+#[inline(always)]
 pub(crate) fn sha256_finalize_32(
     mut state: [u32; 8],
     digest: &[u8; 32],
@@ -79,14 +269,77 @@ pub(crate) fn sha256_finalize_32(
     block[32] = 0x80;
     block[56..64].copy_from_slice(&bit_len.to_be_bytes());
     sha256_compress(&mut state, &block);
-    let mut out: [u8; 32] = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    sha256_state_to_bytes(&state)
 }
 
-/// Executes a single SHA-256 compression round updating `d` and `h` in place.
+/// Processes one 64-byte SHA-256 message block into `state` using ARMv8 `sha2` SIMD instructions.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block array.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = block.as_ptr();
+        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
+        let mut m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+/// Executes a single register-rotating scalar SHA-256 compression round.
 ///
 /// # Arguments
 ///
@@ -112,13 +365,13 @@ fn sha256_round_at(s: &mut [u32; 8], base: usize, kw: u32) {
     s[(base + 7) & 7] = temp1.wrapping_add(s0.wrapping_add(maj));
 }
 
-/// Processes one 64-byte SHA-256 message block into `state`.
+/// Processes one 64-byte SHA-256 message block into `state` using an unrolled scalar fallback.
 ///
 /// # Arguments
 ///
 /// - `&mut [u32; 8]` - Running SHA-256 hash state.
 /// - `&[u8; 64]` - 512-bit input block array.
-pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+pub(crate) fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w: [u32; 64] = [0u32; 64];
     let (words, _): (&[[u8; 4]], &[u8]) = block.as_chunks::<4>();
     for (slot, word) in w[..16].iter_mut().zip(words.iter()) {
@@ -149,6 +402,24 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     }
     for (dst, &delta) in state.iter_mut().zip(s.iter()) {
         *dst = dst.wrapping_add(delta);
+    }
+}
+
+/// Processes one 64-byte SHA-256 message block into `state`, dispatching to ARMv8 `sha2` SIMD when available.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block array.
+#[inline]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    if USE_AARCH64_SHA2 {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_feature = "sha2")]
+        #[cfg(target_endian = "little")]
+        sha256_compress_aarch64(state, block);
+    } else {
+        sha256_compress_scalar(state, block);
     }
 }
 
@@ -203,45 +474,7 @@ pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32]
     sha256_finalize_32(pre.opad_state, &inner_hash, 64)
 }
 
-/// Computes the RFC 4231 HMAC-SHA256 authentication code of `data` under `key`.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Secret HMAC key bytes.
-/// - `&[u8]` - Message payload bytes.
-///
-/// # Returns
-///
-/// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
-#[inline]
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let pre: HmacSha256Key = precompute_hmac_sha256_key(key);
-    hmac_sha256_with_key(&pre, data)
-}
-
-/// Compares two byte slices in constant time with respect to their contents.
-///
-/// # Arguments
-///
-/// - `&[u8]` - First byte slice.
-/// - `&[u8]` - Second byte slice.
-///
-/// # Returns
-///
-/// - `bool` - `true` iff both slices have identical length and contents.
-#[inline]
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array.
+/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array using a 2-byte LUT.
 ///
 /// # Arguments
 ///
@@ -250,34 +483,13 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `[u8; 64]` - Lowercase ASCII hexadecimal bytes.
-#[inline]
+#[inline(always)]
 pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
     let mut out: [u8; 64] = [0u8; 64];
-    for (idx, &byte) in bytes.iter().enumerate() {
-        out[idx * 2] = HEX_DIGITS[(byte >> 4) as usize];
-        out[idx * 2 + 1] = HEX_DIGITS[(byte & 0x0F) as usize];
-    }
-    out
-}
-
-/// Issues a stateless HMAC-SHA256 signed CSRF token `"<nonce>.<hex_mac>"`.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Server-side CSRF HMAC secret.
-/// - `&str` - Caller-supplied unique nonce (must not contain `'.'`).
-///
-/// # Returns
-///
-/// - `String` - Signed CSRF token suitable for double-submit cookie and header transport.
-pub fn issue_csrf_token(secret: &[u8], nonce: &str) -> String {
-    let mac: [u8; 32] = hmac_sha256(secret, nonce.as_bytes());
-    let sig_bytes: [u8; 64] = encode_hex_32_stack(&mac);
-    let mut out: String = String::with_capacity(nonce.len() + 1 + sig_bytes.len());
-    out.push_str(nonce);
-    out.push('.');
-    if let Ok(sig) = from_utf8(&sig_bytes) {
-        out.push_str(sig);
+    for i in 0..32usize {
+        let pair: [u8; 2] = HEX_ENCODE_PAIRS[bytes[i] as usize];
+        out[i * 2] = pair[0];
+        out[i * 2 + 1] = pair[1];
     }
     out
 }
@@ -305,29 +517,6 @@ pub(crate) fn verify_csrf_token_with_key(pre: &HmacSha256Key, token: &str) -> bo
     constant_time_eq(provided_sig.as_bytes(), &expected_sig)
 }
 
-/// Verifies a stateless HMAC-SHA256 signed CSRF token in constant time.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Server-side CSRF HMAC secret.
-/// - `&str` - Candidate CSRF token (`"<nonce>.<hex_mac>"`).
-///
-/// # Returns
-///
-/// - `bool` - `true` when the token signature is valid under `secret`.
-#[inline]
-pub fn verify_csrf_token(secret: &[u8], token: &str) -> bool {
-    let Some((nonce, provided_sig)) = token.split_once('.') else {
-        return false;
-    };
-    if nonce.is_empty() || provided_sig.len() != 64 {
-        return false;
-    }
-    let expected_mac: [u8; 32] = hmac_sha256(secret, nonce.as_bytes());
-    let expected_sig: [u8; 64] = encode_hex_32_stack(&expected_mac);
-    constant_time_eq(provided_sig.as_bytes(), &expected_sig)
-}
-
 /// Checks whether `bytes` starts with `%2e` or `%2E` at offset `idx`.
 ///
 /// # Arguments
@@ -338,59 +527,15 @@ pub fn verify_csrf_token(secret: &[u8], token: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when `%2e`/`%2E` starts at `idx`.
-#[inline]
+#[inline(always)]
 pub(crate) fn is_encoded_dot_at(bytes: &[u8], idx: usize) -> bool {
     idx + 2 < bytes.len()
-        && bytes[idx] == b'%'
-        && bytes[idx + 1] == b'2'
-        && (bytes[idx + 2] == b'e' || bytes[idx + 2] == b'E')
+        && bytes[idx] == BYTE_PERCENT
+        && bytes[idx + 1] == BYTE_TWO
+        && (bytes[idx + 2] == BYTE_LOWER_E || bytes[idx + 2] == BYTE_UPPER_E)
 }
 
-/// Detects raw or percent-encoded path traversal (`..`, `%2e%2e`), backslashes, or NUL bytes.
-///
-/// # Arguments
-///
-/// - `&str` - Incoming URL path.
-///
-/// # Returns
-///
-/// - `bool` - `true` when a suspicious path-traversal sequence is present.
-#[inline]
-pub fn has_path_traversal(path: &str) -> bool {
-    let bytes: &[u8] = path.as_bytes();
-    let len: usize = bytes.len();
-    let mut i: usize = 0;
-    while i < len {
-        let b: u8 = bytes[i];
-        if b == b'\\' || b == 0 {
-            return true;
-        }
-        if b == b'.' {
-            if (i + 1 < len && bytes[i + 1] == b'.') || is_encoded_dot_at(bytes, i + 1) {
-                return true;
-            }
-        } else if b == b'%' && i + 2 < len {
-            let b1: u8 = bytes[i + 1];
-            let b2: u8 = bytes[i + 2];
-            if b1 == b'0' && b2 == b'0' {
-                return true;
-            }
-            if b1 == b'5' && (b2 == b'c' || b2 == b'C') {
-                return true;
-            }
-            if b1 == b'2'
-                && (b2 == b'e' || b2 == b'E')
-                && ((i + 3 < len && bytes[i + 3] == b'.') || is_encoded_dot_at(bytes, i + 3))
-            {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Reports whether `name` is a valid RFC 6265 cookie token.
+/// Reports whether `name` is a valid RFC 6265 cookie token via 256-entry LUT.
 ///
 /// # Arguments
 ///
@@ -399,27 +544,45 @@ pub fn has_path_traversal(path: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when non-empty and all bytes are valid HTTP token characters.
-#[inline]
+#[inline(always)]
 pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b: u8| b.is_ascii_alphanumeric() || COOKIE_TOKEN_PUNCTUATION.contains(&b))
+    !name.is_empty() && name.bytes().all(|b: u8| COOKIE_TOKEN_LUT[b as usize])
 }
 
-/// Extracts the first valid cookie value matching `target_name` directly from a raw `Cookie` header without allocating.
+/// Reports whether `value` contains only RFC 9110 valid HTTP header value bytes.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate HTTP header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when valid for direct wire emission.
+#[inline(always)]
+pub(crate) fn is_valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b: u8| b == BYTE_TAB || (b >= 0x20 && b != 0x7F))
+}
+
+/// Extracts the first valid cookie value matching pre-validated `target_name` directly from a raw `Cookie` header.
 ///
 /// # Arguments
 ///
 /// - `&'a str` - Raw `Cookie` request header value.
 /// - `&str` - Target cookie name.
+/// - `bool` - Precomputed RFC 6265 validity of `target_name`.
 ///
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed cookie value when found and valid.
 #[inline]
-pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> Option<&'a str> {
-    if raw_cookie.trim().is_empty() {
+pub(crate) fn find_cookie_value<'a>(
+    raw_cookie: &'a str,
+    target_name: &str,
+    target_valid: bool,
+) -> Option<&'a str> {
+    if !target_valid || raw_cookie.is_empty() {
         return None;
     }
     for part in raw_cookie.split(COOKIE_PAIR_DELIMITER) {
@@ -433,7 +596,7 @@ pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> O
                 continue;
             }
             let value: &'a str = value.trim();
-            if is_valid_cookie_name(name) && !value.bytes().any(|b: u8| b <= 0x1F || b == 0x7F) {
+            if !value.bytes().any(|b: u8| b <= 0x1F || b == 0x7F) {
                 return Some(value);
             }
         }
@@ -470,7 +633,7 @@ pub(crate) fn get_request_header_back_ref<'a>(
             return request
                 .get_headers()
                 .get(lower)
-                .and_then(|values: &RequestHeadersValue| values.back())
+                .and_then(|values: &VecDeque<String>| values.back())
                 .map(String::as_str);
         }
     }
@@ -486,7 +649,7 @@ pub(crate) fn get_request_header_back_ref<'a>(
 /// # Returns
 ///
 /// - `bool` - `true` for `GET`, `HEAD`, `OPTIONS`, or `TRACE`.
-#[inline]
+#[inline(always)]
 pub(crate) fn is_csrf_safe_method(method: &Method) -> bool {
     method.is_get() || method.is_head() || method.is_options() || method.is_trace()
 }

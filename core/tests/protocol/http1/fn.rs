@@ -69,7 +69,7 @@ async fn http1_tls_negotiates_http11_alpn_against_validated_chain() {
         start_protocol_server(ServerProtocol::Http1, Some(trusted_tls_config()))
             .await
             .expect("http1 tls server must start");
-    let stream: ClientTlsStream = connect_tls(port, ALPN_HTTP1)
+    let stream: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1)
         .await
         .expect("validating client must complete the handshake");
     let alpn: Option<Vec<u8>> = negotiated_alpn(&stream);
@@ -96,12 +96,12 @@ async fn http1_tls_rejects_a_client_whose_alpn_never_matches() {
         start_protocol_server(ServerProtocol::Http1, Some(trusted_tls_config()))
             .await
             .expect("http1 tls server must start");
-    let outcome: io::Result<ClientTlsStream> = connect_tls(port, ALPN_HTTP2).await;
+    let outcome: io::Result<TlsStream<TcpStream>> = connect_tls(port, ALPN_HTTP2).await;
     assert!(
         outcome.is_err(),
         "an http1 listener must refuse an h2-only client instead of silently downgrading"
     );
-    let valid: io::Result<ClientTlsStream> = connect_tls(port, ALPN_HTTP1).await;
+    let valid: io::Result<TlsStream<TcpStream>> = connect_tls(port, ALPN_HTTP1).await;
     assert!(
         valid.is_ok(),
         "a rejected client must not disturb a later valid connection"
@@ -181,7 +181,7 @@ async fn http1_tls_streams_split_writes_through_the_tls_listener() {
         start_protocol_server(ServerProtocol::Http1, Some(trusted_tls_config()))
             .await
             .expect("http1 tls server must start");
-    let stream: ClientTlsStream = connect_tls(port, ALPN_HTTP1)
+    let stream: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1)
         .await
         .expect("validating client must complete the handshake");
     let request: Vec<u8> = http1_close_request("GET", SPLIT_ROUTE_PATH);
@@ -244,7 +244,7 @@ async fn http1_sse_chunk_reaches_the_client_before_the_handler_finishes() {
         start_protocol_server(ServerProtocol::Http1, None)
             .await
             .expect("http1 plaintext server must start");
-    let _lease: GateLease = gate_lease(GateSlot::SseHttp1).await;
+    let _lease: MutexGuard<'static, ()> = gate_lease(GateSlot::SseHttp1).await;
     let mut stream: TcpStream = connect_tcp(port).await.expect("socket must connect");
     let request: Vec<u8> = http1_close_request("GET", SSE_ROUTE_PATH);
     write_bounded(&mut stream, &request)
@@ -282,8 +282,8 @@ async fn http1_tls_sse_chunk_reaches_the_client_before_the_handler_finishes() {
         start_protocol_server(ServerProtocol::Http1, Some(trusted_tls_config()))
             .await
             .expect("http1 tls server must start");
-    let _lease: GateLease = gate_lease(GateSlot::SseHttp1).await;
-    let mut stream: ClientTlsStream = connect_tls(port, ALPN_HTTP1)
+    let _lease: MutexGuard<'static, ()> = gate_lease(GateSlot::SseHttp1).await;
+    let mut stream: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1)
         .await
         .expect("validating client must complete the handshake");
     let request: Vec<u8> = http1_close_request("GET", SSE_ROUTE_PATH);
@@ -314,7 +314,7 @@ async fn http1_sse_response_carries_the_event_stream_content_type() {
         start_protocol_server(ServerProtocol::Http1, None)
             .await
             .expect("http1 plaintext server must start");
-    let _lease: GateLease = gate_lease(GateSlot::SseHttp1).await;
+    let _lease: MutexGuard<'static, ()> = gate_lease(GateSlot::SseHttp1).await;
     let mut stream: TcpStream = connect_tcp(port).await.expect("socket must connect");
     let request: Vec<u8> = http1_close_request("GET", SSE_ROUTE_PATH);
     write_bounded(&mut stream, &request)

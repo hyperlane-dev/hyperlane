@@ -59,15 +59,22 @@ impl FromStr for UpgradeType {
     ///   implementation always returns `Ok`.
     #[inline(always)]
     fn from_str(from_str: &str) -> Result<Self, Self::Err> {
-        match from_str.to_ascii_lowercase().as_str() {
-            WEBSOCKET => Ok(Self::WebSocket),
-            H2C_LOWERCASE => Ok(Self::H2c),
-            val if val.starts_with(TLS_LOWERCASE) => Ok(Self::Tls(val.to_string())),
-            other => Ok(Self::Unknown(other.to_string())),
+        if from_str.eq_ignore_ascii_case(WEBSOCKET) {
+            return Ok(Self::WebSocket);
+        }
+        if from_str.eq_ignore_ascii_case(H2C_LOWERCASE) {
+            return Ok(Self::H2c);
+        }
+        let lower: String = from_str.to_ascii_lowercase();
+        if lower.starts_with(TLS_LOWERCASE) {
+            Ok(Self::Tls(lower))
+        } else {
+            Ok(Self::Unknown(lower))
         }
     }
 }
 
+/// Inherent implementation of [`UpgradeType`].
 impl UpgradeType {
     /// Checks if the current upgrade type is `WebSocket`.
     ///

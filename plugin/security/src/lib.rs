@@ -11,17 +11,24 @@ mod r#impl;
 mod r#static;
 mod r#struct;
 mod r#trait;
-mod r#type;
 
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
 
 pub(crate) use r#static::*;
 
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+use std::arch::aarch64::{
+    uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+};
 use std::{
+    collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
     str::from_utf8,
@@ -32,7 +39,7 @@ use {
     hyperlane::{
         CONTENT_SECURITY_POLICY, COOKIE, CROSS_ORIGIN_EMBEDDER_POLICY, CROSS_ORIGIN_OPENER_POLICY,
         CROSS_ORIGIN_RESOURCE_POLICY, Context, HOST, HttpStatus, Method, PERMISSIONS_POLICY,
-        REFERRER_POLICY, Request, RequestHeadersValue, Response, ResponseData, ResponseError,
+        REFERRER_POLICY, Request, Response, ResponseError, ResponseHeaders,
         STRICT_TRANSPORT_SECURITY, ServerHook, Status, Stream, X_CONTENT_TYPE_OPTIONS,
         X_FRAME_OPTIONS, X_POWERED_BY,
     },

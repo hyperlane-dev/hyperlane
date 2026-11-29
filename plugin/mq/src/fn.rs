@@ -13,7 +13,7 @@ pub(crate) fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Computes a deterministic shard slot for `topic` using 64-bit FNV-1a hashing.
+/// Computes a deterministic shard slot for `topic` using 8-byte word multiplicative hashing.
 ///
 /// # Arguments
 ///
@@ -24,12 +24,10 @@ pub(crate) fn now_epoch_ms() -> u64 {
 /// - `usize` - Shard index in `0..MQ_SHARD_COUNT`.
 #[inline(always)]
 pub(crate) fn mq_topic_shard_index(topic: &str) -> usize {
-    let mut hash: u64 = FNV1A_OFFSET_BASIS;
-    for &b in topic.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV1A_PRIME);
-    }
-    (hash as usize) & (MQ_SHARD_COUNT - 1)
+    let mut hasher: FnvHasher = FnvHasher::default();
+    hasher.write(topic.as_bytes());
+    let h: u64 = hasher.finish();
+    (((h >> 32) ^ h) as usize) & (MQ_SHARD_COUNT - 1)
 }
 
 /// Encodes `topic_id` and monotonic `seq` into one globally unique `receipt_id`.

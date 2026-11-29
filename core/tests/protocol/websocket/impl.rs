@@ -31,7 +31,7 @@ impl ServerHook for WebsocketUpgradeMiddleware {
 
 impl WebsocketEchoRoute {
     async fn try_send_frame(&self, stream: &mut Stream, body: &[u8]) -> Result<(), ResponseError> {
-        let frame_list: Vec<ResponseBody> = WebSocketFrame::create_frame_list(body);
+        let frame_list: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(body);
         stream.try_send_list(&frame_list).await
     }
 }

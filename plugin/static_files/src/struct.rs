@@ -28,8 +28,22 @@ pub struct StaticFilesConfig {
     pub(crate) max_file_cache_bytes: usize,
 }
 
+/// Zero-allocation multiplicative 64-bit hasher for hot-file cache lookup.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxHasher {
+    /// Running 64-bit hash accumulator.
+    pub(crate) state: u64,
+}
+
+/// Cache-line-aligned hot-file cache shard avoiding cross-thread false sharing.
+#[repr(align(64))]
+pub(crate) struct StaticCacheShard {
+    /// Per-shard read-write lock guarding cached route entries.
+    pub(crate) map: RwLock<StaticCacheShardMap>,
+}
+
 /// Immutable cached static file payload stored inside [`StaticFilesRuntime`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct CachedFile {
     /// Shared zero-copy file contents bytes.
     pub(crate) bytes: Arc<[u8]>,
@@ -39,6 +53,12 @@ pub(crate) struct CachedFile {
     pub(crate) content_type: &'static str,
     /// Optional precompressed `Content-Encoding` (`"br"` or `"gzip"`).
     pub(crate) content_encoding: Option<&'static str>,
+    /// Lazily built HTTP/1.1 `200 OK` full wire response (headers + body).
+    pub(crate) wire_ok: OnceLock<Arc<[u8]>>,
+    /// Lazily built HTTP/1.1 `200 OK` `HEAD` wire response (headers only).
+    pub(crate) wire_head: OnceLock<Arc<[u8]>>,
+    /// Lazily built HTTP/1.1 `304 Not Modified` wire response.
+    pub(crate) wire_304: OnceLock<Arc<[u8]>>,
 }
 
 /// Cached asset entry holding the uncompressed representation plus optional `.br` and `.gz` sidecars.
@@ -63,7 +83,7 @@ pub(crate) struct StaticFilesRuntimeInner {
     /// Current cached byte usage across all 64 shards.
     pub(crate) cached_bytes: AtomicUsize,
     /// 64-way sharded hot-file memory cache.
-    pub(crate) cache_shards: StaticCacheShardArray,
+    pub(crate) cache_shards: Box<[StaticCacheShard; STATIC_CACHE_SHARDS]>,
 }
 
 /// Thread-safe static asset engine with 64-way sharded hot-file caching and security checks.

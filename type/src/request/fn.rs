@@ -4,13 +4,13 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `&RequestHeadersValue` - The values in wire order.
+/// - `&VecDeque<String>` - The values in wire order.
 /// # Returns
 ///
 /// - `Result<RequestFraming, RequestError>` - Chunked framing or the reason it cannot be decoded.
 #[cold]
 pub(super) fn parse_transfer_encoding(
-    values: &RequestHeadersValue,
+    values: &VecDeque<String>,
 ) -> Result<RequestFraming, RequestError> {
     let invalid: RequestError = RequestError::HttpRead(HttpStatus::BadRequest);
     let mut chunked: bool = false;
@@ -114,79 +114,58 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
         return true;
     }
     let bytes: &[u8] = value.as_bytes();
-    let (host_part, port_part): (&[u8], Option<&[u8]>) = if bytes[0] == b'[' {
-        let Some(close_idx) = bytes.iter().position(|byte: &u8| *byte == b']') else {
+    let port_part: Option<&[u8]> = if bytes[0] == LEFT_SQUARE_BRACKET_U8 {
+        let Some(close_idx) = bytes
+            .iter()
+            .position(|byte: &u8| *byte == RIGHT_SQUARE_BRACKET_U8)
+        else {
             return false;
         };
         let literal: &[u8] = &bytes[1..close_idx];
         if literal.is_empty()
             || !literal
                 .iter()
-                .all(|byte: &u8| byte.is_ascii_hexdigit() || *byte == b':' || *byte == b'.')
+                .all(|byte: &u8| byte.is_ascii_hexdigit() || *byte == COLON_U8 || *byte == POINT_U8)
         {
             return false;
         }
         let rest: &[u8] = &bytes[close_idx + 1..];
         if rest.is_empty() {
-            (literal, None)
-        } else if let Some(port) = rest.strip_prefix(b":") {
-            (literal, Some(port))
+            None
+        } else if let Some(port) = rest.strip_prefix(COLON_BYTES) {
+            Some(port)
         } else {
             return false;
         }
     } else {
         let mut colon_pos: Option<usize> = None;
         for (idx, &byte) in bytes.iter().enumerate() {
-            if byte == b':' {
-                if colon_pos.is_some() {
+            if byte == COLON_U8 {
+                if idx == 0 {
                     return false;
                 }
                 colon_pos = Some(idx);
+                break;
+            }
+            if !HTTP_HOST_REG_NAME_TABLE[byte as usize] {
+                return false;
             }
         }
-        match colon_pos {
-            Some(idx) => (&bytes[..idx], Some(&bytes[idx + 1..])),
-            None => (bytes, None),
-        }
+        colon_pos.map(|idx: usize| &bytes[idx + 1..])
     };
-    if bytes[0] != b'[' {
-        if host_part.is_empty() {
-            return false;
-        }
-        let valid_reg_name: bool = host_part.iter().all(|byte: &u8| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    *byte,
-                    b'-' | b'.'
-                        | b'_'
-                        | b'~'
-                        | b'%'
-                        | b'!'
-                        | b'$'
-                        | b'&'
-                        | b'\''
-                        | b'('
-                        | b')'
-                        | b'*'
-                        | b'+'
-                        | b','
-                        | b';'
-                        | b'='
-                )
-        });
-        if !valid_reg_name {
-            return false;
-        }
-    }
     if let Some(port) = port_part {
-        if port.is_empty() || !port.iter().all(|byte: &u8| byte.is_ascii_digit()) {
+        if port.is_empty() {
             return false;
         }
-        let Ok(port_str) = from_utf8(port) else {
-            return false;
-        };
-        if port_str.parse::<u16>().is_err() {
-            return false;
+        let mut acc: u32 = 0;
+        for &byte in port {
+            if !byte.is_ascii_digit() {
+                return false;
+            }
+            acc = acc * 10 + u32::from(byte - ZERO_STR_U8);
+            if acc > u32::from(u16::MAX) {
+                return false;
+            }
         }
     }
     true

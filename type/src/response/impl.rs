@@ -133,9 +133,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<ResponseHeadersValue>` - The optional header values.
+    /// - `Option<VecDeque<String>>` - The optional header values.
     #[inline(always)]
-    pub fn try_get_header<K>(&self, key: K) -> Option<ResponseHeadersValue>
+    pub fn try_get_header<K>(&self, key: K) -> Option<VecDeque<String>>
     where
         K: AsRef<str>,
     {
@@ -150,13 +150,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseHeadersValue` - The optional header values.
+    /// - `VecDeque<String>` - The optional header values.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header<K>(&self, key: K) -> ResponseHeadersValue
+    pub fn get_header<K>(&self, key: K) -> VecDeque<String>
     where
         K: AsRef<str>,
     {
@@ -171,9 +171,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<ResponseHeadersValueItem>` - The first header value if exists.
+    /// - `Option<String>` - The first header value if exists.
     #[inline(always)]
-    pub fn try_get_header_front<K>(&self, key: K) -> Option<ResponseHeadersValueItem>
+    pub fn try_get_header_front<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -190,13 +190,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseHeadersValueItem` - The first header value if exists.
+    /// - `String` - The first header value if exists.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header_front<K>(&self, key: K) -> ResponseHeadersValueItem
+    pub fn get_header_front<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -211,9 +211,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<ResponseHeadersValueItem>` - The last header value if exists.
+    /// - `Option<String>` - The last header value if exists.
     #[inline(always)]
-    pub fn try_get_header_back<K>(&self, key: K) -> Option<ResponseHeadersValueItem>
+    pub fn try_get_header_back<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -230,13 +230,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseHeadersValueItem` - The last header value if exists.
+    /// - `String` - The last header value if exists.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header_back<K>(&self, key: K) -> ResponseHeadersValueItem
+    pub fn get_header_back<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -449,42 +449,6 @@ impl Response {
             && version
                 .bytes()
                 .all(|byte: u8| byte > SPACE_U8 && byte < HTTP_HEADER_DELETE)
-    }
-
-    /// Looks up the last value of a response header case-insensitively.
-    ///
-    /// # Arguments
-    ///
-    /// - `&'a ResponseHeaders` - The header map to search.
-    /// - `&str` - The lowercase canonical header name.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<&'a String>` - The last header value if present.
-    #[inline(always)]
-    fn find_header_back_ci<'a>(headers: &'a ResponseHeaders, target: &str) -> Option<&'a String> {
-        if let Some(values) = headers.get(target) {
-            return values.back();
-        }
-        headers
-            .iter()
-            .find(|(name, _): &(&String, &ResponseHeadersValue)| name.eq_ignore_ascii_case(target))
-            .and_then(|(_, values): (&String, &ResponseHeadersValue)| values.back())
-    }
-
-    /// Checks whether a response header exists case-insensitively with at least one value.
-    ///
-    /// # Arguments
-    ///
-    /// - `&ResponseHeaders` - The header map to search.
-    /// - `&str` - The lowercase canonical header name.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` if any matching header has at least one value.
-    #[inline(always)]
-    fn has_header_ci(headers: &ResponseHeaders, target: &str) -> bool {
-        Self::find_header_back_ci(headers, target).is_some()
     }
 
     /// Determines whether the header should be skipped during setting.
@@ -706,7 +670,7 @@ impl Response {
         self.set_version(HttpVersion::Http1_1);
         self.set_status_code(http_status.code());
         let phrase: &'static str = HttpStatus::phrase_ref(http_status.code());
-        let stored: &mut ResponseReasonPhrase = self.get_mut_reason_phrase();
+        let stored: &mut String = self.get_mut_reason_phrase();
         if stored.as_str() != phrase {
             stored.clear();
             stored.push_str(phrase);
@@ -740,10 +704,10 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<Cookies>` - The parsed cookies if the `Set-Cookie` header exists, otherwise `None`.
+    /// - `Option<HashMapXxHash3_64<String, String>>` - The parsed cookies if the `Set-Cookie` header exists, otherwise `None`.
     #[inline(always)]
-    pub fn try_get_cookies(&self) -> Option<Cookies> {
-        let mut cookies: Cookies = hash_map_xx_hash3_64();
+    pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
+        let mut cookies: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
         let mut found_header: bool = false;
         for (name, values) in self.get_headers() {
             if !name.eq_ignore_ascii_case(SET_COOKIE) {
@@ -767,13 +731,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Cookies` - The parsed cookies.
+    /// - `HashMapXxHash3_64<String, String>` - The parsed cookies.
     ///
     /// # Panics
     ///
     /// This function will panic if the `Set-Cookie` header is not found.
     #[inline(always)]
-    pub fn get_cookies(&self) -> Cookies {
+    pub fn get_cookies(&self) -> HashMapXxHash3_64<String, String> {
         self.try_get_cookies().unwrap()
     }
 
@@ -788,14 +752,16 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<CookieValue>` - The cookie value if exists.
+    /// - `Option<String>` - The cookie value if exists.
     #[inline(always)]
-    pub fn try_get_cookie<K>(&self, key: K) -> Option<CookieValue>
+    pub fn try_get_cookie<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
         self.try_get_cookies()
-            .and_then(|cookies: Cookies| cookies.get(key.as_ref()).cloned())
+            .and_then(|cookies: HashMapXxHash3_64<String, String>| {
+                cookies.get(key.as_ref()).cloned()
+            })
     }
 
     /// Gets a cookie value by its key from `Set-Cookie` headers.
@@ -809,14 +775,14 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `CookieValue` - The cookie value.
+    /// - `String` - The cookie value.
     ///
     /// # Panics
     ///
     /// This function will panic if the `Set-Cookie` header is not found
     /// or the cookie key does not exist.
     #[inline(always)]
-    pub fn get_cookie<K>(&self, key: K) -> CookieValue
+    pub fn get_cookie<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -827,7 +793,7 @@ impl Response {
     #[cold]
     fn clear_framing_headers(&mut self) {
         self.get_mut_headers()
-            .retain(|name: &String, _: &mut ResponseHeadersValue| {
+            .retain(|name: &String, _: &mut VecDeque<String>| {
                 !name.eq_ignore_ascii_case(CONTENT_LENGTH)
                     && !name.eq_ignore_ascii_case(TRANSFER_ENCODING)
             });
@@ -845,9 +811,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The complete HTTP response bytes.
+    /// - `Vec<u8>` - The complete HTTP response bytes.
     #[inline]
-    pub fn build(&mut self) -> ResponseData {
+    pub fn build(&mut self) -> Vec<u8> {
         Self::build_wire::<true>(self)
     }
 
@@ -859,9 +825,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The status line and headers ending at the header terminator.
+    /// - `Vec<u8>` - The status line and headers ending at the header terminator.
     #[must_use]
-    pub fn build_head(&mut self) -> ResponseData {
+    pub fn build_head(&mut self) -> Vec<u8> {
         Self::build_wire::<false>(self)
     }
 
@@ -869,9 +835,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The encoded HTTP response.
-    fn build_wire<const INCLUDE_BODY: bool>(&mut self) -> ResponseData {
-        let status_code: ResponseStatusCode = self.get_status_code();
+    /// - `Vec<u8>` - The encoded HTTP response.
+    fn build_wire<const INCLUDE_BODY: bool>(&mut self) -> Vec<u8> {
+        let status_code: usize = self.get_status_code();
         let is_default_ok: bool =
             status_code == HttpStatus::Ok.code() && self.get_reason_phrase().as_str() == OK;
         if !is_default_ok
@@ -884,7 +850,7 @@ impl Response {
             // over stops allocating for it.
             let phrase: &'static str = HttpStatus::phrase_ref(status_code);
             if self.get_reason_phrase().as_str() != phrase {
-                let stored: &mut ResponseReasonPhrase = self.get_mut_reason_phrase();
+                let stored: &mut String = self.get_mut_reason_phrase();
                 stored.clear();
                 stored.push_str(phrase);
             }
@@ -910,15 +876,29 @@ impl Response {
             } else {
                 None
             };
-            let mut response_bytes: Vec<u8> = if let Some(prefix) = fast_prefix {
-                let total_size: usize = prefix.len()
-                    + rendered_len.len()
-                    + FAST_DEFAULT_HEADERS_SUFFIX.len()
-                    + body_len;
+            let body_slice: &[u8] = self.get_body().as_slice();
+            let response_bytes: Vec<u8> = if let Some(prefix) = fast_prefix {
+                let prefix_len: usize = prefix.len();
+                let digits_bytes: &[u8] = rendered_len.as_bytes();
+                let digits_len: usize = digits_bytes.len();
+                let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
+                let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
                 let mut out: Vec<u8> = Vec::with_capacity(total_size);
-                out.extend_from_slice(prefix);
-                out.extend_from_slice(rendered_len.as_bytes());
-                out.extend_from_slice(FAST_DEFAULT_HEADERS_SUFFIX);
+                // SAFETY: `out` has capacity >= `total_size`; we copy four contiguous non-overlapping
+                // regions covering exactly `0..total_size` and then set length to `total_size`.
+                unsafe {
+                    let mut dst: *mut u8 = out.as_mut_ptr();
+                    ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix_len);
+                    dst = dst.add(prefix_len);
+                    ptr::copy_nonoverlapping(digits_bytes.as_ptr(), dst, digits_len);
+                    dst = dst.add(digits_len);
+                    ptr::copy_nonoverlapping(FAST_DEFAULT_HEADERS_SUFFIX.as_ptr(), dst, suffix_len);
+                    dst = dst.add(suffix_len);
+                    if body_len > 0 {
+                        ptr::copy_nonoverlapping(body_slice.as_ptr(), dst, body_len);
+                    }
+                    out.set_len(total_size);
+                }
                 out
             } else {
                 let raw_version: &str = self.get_version().as_str();
@@ -950,16 +930,58 @@ impl Response {
                 out.extend_from_slice(FAST_CL_PREFIX);
                 out.extend_from_slice(rendered_len.as_bytes());
                 out.extend_from_slice(FAST_DEFAULT_HEADERS_SUFFIX);
+                out.extend_from_slice(body_slice);
                 out
             };
-            response_bytes.extend_from_slice(self.get_body().as_slice());
             self.populate_default_headers_batch(content_type, rendered_len);
             return response_bytes;
         }
-        if !Self::has_header_ci(self.get_headers(), CONNECTION) {
+        let mut has_connection: bool = false;
+        let mut has_content_type: bool = false;
+        let mut is_event_stream: bool = false;
+        let mut has_transfer_encoding: bool = false;
+        let mut has_non_canonical_cl: bool = false;
+        let mut compress_type: Option<Compress> = None;
+        for (name, values) in self.get_headers() {
+            if name.len() == 14
+                && name != CONTENT_LENGTH
+                && name.eq_ignore_ascii_case(CONTENT_LENGTH)
+            {
+                has_non_canonical_cl = true;
+            }
+            if values.is_empty() {
+                continue;
+            }
+            match name.len() {
+                10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                    has_connection = true;
+                }
+                12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
+                    has_content_type = true;
+                    if let Some(value) = values.back() {
+                        is_event_stream = value
+                            .split(SEMICOLON)
+                            .next()
+                            .unwrap_or(EMPTY_STR)
+                            .trim()
+                            .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+                    }
+                }
+                16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                    compress_type = values
+                        .back()
+                        .map(|value: &String| value.parse::<Compress>().unwrap_or_default());
+                }
+                17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                    has_transfer_encoding = true;
+                }
+                _ => {}
+            }
+        }
+        if !has_connection {
             self.set_header_without_check(CONNECTION, KEEP_ALIVE);
         }
-        let compressed_body: Option<ResponseBody>;
+        let compressed_body: Option<Vec<u8>>;
         let body: &[u8] = match status_code {
             100..=199 | 204 | 205 | 304 => {
                 self.clear_framing_headers();
@@ -969,24 +991,9 @@ impl Response {
                 &[]
             }
             _ => {
-                let is_event_stream: bool = if let Some(value) =
-                    Self::find_header_back_ci(self.get_headers(), CONTENT_TYPE)
-                {
-                    value
-                        .split(SEMICOLON)
-                        .next()
-                        .unwrap_or(EMPTY_STR)
-                        .trim()
-                        .eq_ignore_ascii_case(TEXT_EVENT_STREAM)
-                } else {
+                if !has_content_type {
                     self.set_header_without_check(CONTENT_TYPE, default_content_type());
-                    false
-                };
-                let has_transfer_encoding: bool =
-                    Self::has_header_ci(self.get_headers(), TRANSFER_ENCODING);
-                let compress_type: Option<Compress> =
-                    Self::find_header_back_ci(self.get_headers(), CONTENT_ENCODING)
-                        .map(|value: &String| value.parse::<Compress>().unwrap_or_default());
+                }
                 if INCLUDE_BODY {
                     compressed_body = match compress_type {
                         Some(encoding) if !encoding.is_unknown() => Some(
@@ -997,17 +1004,19 @@ impl Response {
                         _ => None,
                     };
                     if has_transfer_encoding {
-                        self.get_mut_headers().retain(
-                            |name: &String, _: &mut ResponseHeadersValue| {
+                        self.get_mut_headers()
+                            .retain(|name: &String, _: &mut VecDeque<String>| {
                                 !name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                            },
-                        );
+                            });
                     } else if !is_event_stream {
-                        self.get_mut_headers().retain(
-                            |name: &String, _: &mut ResponseHeadersValue| {
-                                name == CONTENT_LENGTH || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                            },
-                        );
+                        if has_non_canonical_cl {
+                            self.get_mut_headers().retain(
+                                |name: &String, _: &mut VecDeque<String>| {
+                                    name == CONTENT_LENGTH
+                                        || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                                },
+                            );
+                        }
                         let body_len: usize = compressed_body
                             .as_ref()
                             .map_or_else(|| self.get_body().len(), Vec::len);
@@ -1081,6 +1090,7 @@ impl Response {
     ///
     /// - `&str` - The default content type value.
     /// - `&str` - The decimal body length string.
+    #[inline(always)]
     fn populate_default_headers_batch(&mut self, content_type: &str, rendered_len: &str) {
         let headers: &mut ResponseHeaders = self.get_mut_headers();
         let pairs: [(&str, &str); 3] = [
@@ -1096,14 +1106,19 @@ impl Response {
                     .unwrap_or_else(|| (String::new(), VecDeque::new()));
                 name.clear();
                 name.push_str(key);
-                while values.len() > 1 {
-                    values.pop_back();
-                }
-                if let Some(slot) = values.front_mut() {
-                    slot.clear();
-                    slot.push_str(value);
+                if values.len() == 1 {
+                    values[0].clear();
+                    values[0].push_str(value);
                 } else {
-                    values.push_back(value.to_owned());
+                    while values.len() > 1 {
+                        values.pop_back();
+                    }
+                    if let Some(slot) = values.front_mut() {
+                        slot.clear();
+                        slot.push_str(value);
+                    } else {
+                        values.push_back(value.to_owned());
+                    }
                 }
                 headers.insert(name, values);
             }

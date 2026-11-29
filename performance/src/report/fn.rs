@@ -120,12 +120,12 @@ fn extrema(values: &[f64]) -> (f64, f64) {
 /// # Arguments
 ///
 /// - `&str` - The variant label.
-/// - `&Repeats` - The variant results keyed by repeat.
+/// - `&BTreeMap<u32, MeasurementResult>` - The variant results keyed by repeat.
 ///
 /// # Returns
 ///
 /// - `String` - The formatted report line.
-fn describe(label: &str, results: &Repeats) -> String {
+fn describe(label: &str, results: &BTreeMap<u32, MeasurementResult>) -> String {
     let mut rps: Vec<f64> = Vec::new();
     let mut p50: Vec<f64> = Vec::new();
     let mut p99: Vec<f64> = Vec::new();
@@ -149,17 +149,17 @@ fn describe(label: &str, results: &Repeats) -> String {
 ///
 /// # Arguments
 ///
-/// - `&Repeats` - The baseline results keyed by repeat.
-/// - `&Repeats` - The candidate results keyed by repeat.
-/// - `&Repeats` - The control results keyed by repeat.
+/// - `&BTreeMap<u32, MeasurementResult>` - The baseline results keyed by repeat.
+/// - `&BTreeMap<u32, MeasurementResult>` - The candidate results keyed by repeat.
+/// - `&BTreeMap<u32, MeasurementResult>` - The control results keyed by repeat.
 ///
 /// # Returns
 ///
 /// - `(&'static str, String)` - The verdict and its reason.
 fn verdict_for(
-    baseline: &Repeats,
-    candidate: &Repeats,
-    control: &Repeats,
+    baseline: &BTreeMap<u32, MeasurementResult>,
+    candidate: &BTreeMap<u32, MeasurementResult>,
+    control: &BTreeMap<u32, MeasurementResult>,
 ) -> (&'static str, String) {
     let mut deltas: Vec<f64> = Vec::new();
     let mut shared: usize = 0;
@@ -225,7 +225,7 @@ pub fn render_report(path: &Path) -> Result<String, String> {
         return Err(NO_MEASUREMENTS_ERROR.to_owned());
     }
     let grouped: Cells = group_rows(rows);
-    let empty: Repeats = BTreeMap::new();
+    let empty: BTreeMap<u32, MeasurementResult> = BTreeMap::new();
     let mut report: String = String::new();
     report.push_str(REPORT_HEADER);
     for (cell, variants) in grouped {
@@ -240,9 +240,12 @@ pub fn render_report(path: &Path) -> Result<String, String> {
                 report.push_str(&describe(variant, results));
             }
         }
-        let baseline: &Repeats = variants.get(BASELINE_VARIANT).unwrap_or(&empty);
-        let candidate: &Repeats = variants.get(CANDIDATE_VARIANT).unwrap_or(&empty);
-        let control: &Repeats = variants.get(CONTROL_VARIANT).unwrap_or(&empty);
+        let baseline: &BTreeMap<u32, MeasurementResult> =
+            variants.get(BASELINE_VARIANT).unwrap_or(&empty);
+        let candidate: &BTreeMap<u32, MeasurementResult> =
+            variants.get(CANDIDATE_VARIANT).unwrap_or(&empty);
+        let control: &BTreeMap<u32, MeasurementResult> =
+            variants.get(CONTROL_VARIANT).unwrap_or(&empty);
         if baseline.is_empty() || candidate.is_empty() {
             report.push_str(&format!("  incomplete: {NOT_PAIRED_REASON}\n"));
             continue;

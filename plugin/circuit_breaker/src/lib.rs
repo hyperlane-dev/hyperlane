@@ -27,13 +27,13 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, RETRY_AFTER, Response, ResponseData, ResponseError,
-        ServerHook, Status, Stream,
+        CONTENT_TYPE, Context, HttpStatus, RETRY_AFTER, Response, ResponseError, ServerHook,
+        Status, Stream,
     },
     lombok_macros::*,
 };

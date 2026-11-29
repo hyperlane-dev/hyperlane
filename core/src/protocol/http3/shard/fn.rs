@@ -305,7 +305,7 @@ pub(crate) fn create_quic_endpoint_set(
         socket
             .set_nonblocking(true)
             .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
-        let std_udp: StdUdpSocket = StdUdpSocket::from(socket);
+        let std_udp: net::UdpSocket = net::UdpSocket::from(socket);
         let endpoint: Endpoint = Endpoint::new(
             EndpointConfig::default(),
             Some(
@@ -324,12 +324,12 @@ pub(crate) fn create_quic_endpoint_set(
         });
     }
     let shard_count: usize = workers.min(64);
-    let std_udp: StdUdpSocket = StdUdpSocket::bind(bind_addr)
+    let std_udp: net::UdpSocket = net::UdpSocket::bind(bind_addr)
         .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
     let sock_ref: SockRef<'_> = SockRef::from(&std_udp);
     let _: Result<(), io::Error> = sock_ref.set_recv_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
     let _: Result<(), io::Error> = sock_ref.set_send_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
-    let rx_udp: StdUdpSocket = std_udp
+    let rx_udp: net::UdpSocket = std_udp
         .try_clone()
         .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
     let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
@@ -374,10 +374,10 @@ pub(crate) fn create_quic_endpoint_set(
         endpoints.push(endpoint);
     }
     let (stop_tx, stop_rx): (Sender<()>, Receiver<()>) = channel(());
-    let dispatcher: ThreadJoinHandle<()> = ThreadBuilder::new()
+    let dispatcher: thread::JoinHandle<()> = thread::Builder::new()
         .name(QUIC_DISPATCHER_THREAD_NAME.to_owned())
         .spawn(move || {
-            if let Ok(rx_runtime) = RuntimeBuilder::new_current_thread().enable_io().build() {
+            if let Ok(rx_runtime) = runtime::Builder::new_current_thread().enable_io().build() {
                 rx_runtime.block_on(async move {
                     let rx_rt: Arc<dyn Runtime> = Arc::new(TokioRuntime);
                     if let Ok(rx_socket) = rx_rt.wrap_udp_socket(rx_udp) {

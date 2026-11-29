@@ -5,7 +5,7 @@ use super::*;
 /// # Arguments
 ///
 /// - `&mut R` - The buffered reader positioned at the first chunk size line.
-/// - `&mut RequestBody` - The reusable destination for the decoded data.
+/// - `&mut Vec<u8>` - The reusable destination for the decoded data.
 /// - `&RequestConfig` - The request limits for decoded data and trailers.
 ///
 /// # Returns
@@ -13,7 +13,7 @@ use super::*;
 /// - `Result<(), RequestError>` - Success after the final CRLF, or a framing, limit or I/O error.
 pub(crate) async fn fill_chunked_body<R>(
     reader: &mut R,
-    body: &mut RequestBody,
+    body: &mut Vec<u8>,
     config: &RequestConfig,
 ) -> Result<(), RequestError>
 where
@@ -96,7 +96,7 @@ where
 /// # Arguments
 ///
 /// - `&mut R` - The buffered reader positioned at the chunk data.
-/// - `&mut RequestBody` - The destination for the payload.
+/// - `&mut Vec<u8>` - The destination for the payload.
 /// - `usize` - The validated size of the current chunk.
 ///
 /// # Returns
@@ -104,7 +104,7 @@ where
 /// - `Result<(), RequestError>` - Success after the chunk delimiter, or an error.
 async fn read_chunk_data<R>(
     reader: &mut R,
-    body: &mut RequestBody,
+    body: &mut Vec<u8>,
     mut remaining: usize,
 ) -> Result<(), RequestError>
 where
@@ -175,7 +175,7 @@ fn skip_chunk_quoted_string(input: &[u8]) -> Result<&[u8], RequestError> {
             escaped = false;
         } else if byte == b'\\' {
             escaped = true;
-        } else if byte == b'"' {
+        } else if byte == CHUNK_QUOTE_U8 {
             return Ok(&input[index + 1..]);
         }
     }
@@ -228,7 +228,7 @@ where
 fn validate_chunk_trailer(line: &[u8], config: &RequestConfig) -> Result<(), RequestError> {
     let colon: usize = line
         .iter()
-        .position(|byte: &u8| *byte == b':')
+        .position(|byte: &u8| *byte == COLON_U8)
         .ok_or(INVALID_CHUNK)?;
     let key: &[u8] = &line[..colon];
     let value: &[u8] = &line[colon + 1..];

@@ -84,7 +84,7 @@ use {
 ///     #[is_ws_upgrade_type]
 ///     #[try_get_websocket_request(body)]
 ///     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-///         let body_list: Vec<ResponseBody> = WebSocketFrame::create_frame_list(&body);
+///         let body_list: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(&body);
 ///         stream.send_list(body_list).await;
 ///     }
 /// }
@@ -107,7 +107,7 @@ use {
 ///     #[is_ws_upgrade_type]
 ///     #[try_get_websocket_request(request)]
 ///     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-///         let body_list: Vec<ResponseBody> = WebSocketFrame::create_frame_list(&request);
+///         let body_list: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(&request);
 ///         stream.send_list(body_list).await;
 ///     }
 /// }
@@ -1135,7 +1135,7 @@ pub fn is_unknown_version(_attr: TokenStream, item: TokenStream) -> TokenStream 
 ///     #[is_ws_upgrade_type]
 ///     #[try_get_websocket_request(body)]
 ///     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-///         let body_list: Vec<ResponseBody> = WebSocketFrame::create_frame_list(&body);
+///         let body_list: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(&body);
 ///         stream.send_list(body_list).await;
 ///     }
 /// }
@@ -2146,7 +2146,7 @@ pub fn epilogue_hooks(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Extracts the raw request body into a specified variable.
 ///
 /// This attribute macro extracts the raw request body content into a variable
-/// with the fixed type `RequestBody`. The body content is not parsed or deserialized.
+/// with the fixed type `Vec<u8>`. The body content is not parsed or deserialized.
 ///
 /// # Usage
 ///
@@ -2197,7 +2197,7 @@ pub fn epilogue_hooks(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// The macro accepts one or more variable names separated by commas.
-/// Each variable will be available in the function scope as a `RequestBody` type.
+/// Each variable will be available in the function scope as a `Vec<u8>` type.
 ///
 /// # Arguments
 ///
@@ -3108,7 +3108,7 @@ pub fn route_param(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// The macro accepts a variable name that will contain all route parameters.
-/// The variable will be available as a RouteParams type in the function scope.
+/// The variable will be available as a `HashMapXxHash3_64<String, String>` type in the function scope.
 ///
 /// # Multi-Parameter Usage
 ///
@@ -3183,7 +3183,7 @@ pub fn route_params(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// The macro accepts a key-to-variable mapping in the format `"key" => variable_name`.
-/// The variable will be available as an `Option<RequestQuerysValue>` in the function scope.
+/// The variable will be available as an `Option<VecDeque<String>>` in the function scope.
 ///
 /// Supports multiple parameters: `#[try_get_request_query("k1" => v1, "k2" => v2)]`
 ///
@@ -3238,7 +3238,7 @@ pub fn try_get_request_query(attr: TokenStream, item: TokenStream) -> TokenStrea
 /// ```
 ///
 /// The macro accepts a key-to-variable mapping in the format `"key" => variable_name`.
-/// The variable will be available as an `RequestQuerysValue` in the function scope.
+/// The variable will be available as a `VecDeque<String>` in the function scope.
 ///
 /// Supports multiple parameters: `#[request_query("k1" => v1, "k2" => v2)]`
 ///
@@ -3351,7 +3351,7 @@ pub fn request_querys(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// The macro accepts a request header name-to-variable mapping in the format `HEADER_NAME => variable_name`
-/// or `"Header-Name" => variable_name`. The variable will be available as an `Option<RequestHeadersValueItem>`.
+/// or `"Header-Name" => variable_name`. The variable will be available as an `Option<String>`.
 ///
 /// # Arguments
 ///
@@ -3404,7 +3404,7 @@ pub fn try_get_request_header(attr: TokenStream, item: TokenStream) -> TokenStre
 /// ```
 ///
 /// The macro accepts a request header name-to-variable mapping in the format `HEADER_NAME => variable_name`
-/// or `"Header-Name" => variable_name`. The variable will be available as an `RequestHeadersValueItem`.
+/// or `"Header-Name" => variable_name`. The variable will be available as a `String`.
 ///
 /// # Panics
 ///
@@ -3617,7 +3617,7 @@ pub fn request_cookie(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// The macro accepts a variable name that will contain all cookies.
-/// The variable will be available as a Cookies type in the function scope.
+/// The variable will be available as a `HashMapXxHash3_64<String, String>` type in the function scope.
 ///
 /// # Multi-Parameter Usage
 ///
@@ -3686,7 +3686,7 @@ pub fn request_cookies(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// The macro accepts a variable name that will contain the HTTP request version.
-/// The variable will be available as a RequestVersion type in the function scope.
+/// The variable will be available as an `HttpVersion` type in the function scope.
 ///
 /// # Arguments
 ///
@@ -3735,7 +3735,7 @@ pub fn request_version(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// The macro accepts a variable name that will contain the HTTP request path.
-/// The variable will be available as a RequestPath type in the function scope.
+/// The variable will be available as a `String` type in the function scope.
 ///
 /// # Arguments
 ///

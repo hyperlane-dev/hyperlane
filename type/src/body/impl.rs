@@ -15,60 +15,65 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `Option<MultipartFormDataBoundary>` - The declared boundary, or `None` when absent.
-    pub fn get_boundary<C>(content_type: C) -> Option<MultipartFormDataBoundary>
+    /// - `Option<String>` - The declared boundary, or `None` when absent.
+    pub fn get_boundary<C>(content_type: C) -> Option<String>
     where
         C: AsRef<str>,
     {
-        for parameter in Self::split_header_parameters(content_type.as_ref())
-            .into_iter()
-            .skip(1)
-        {
+        let mut boundary: Option<String> = None;
+        Self::for_each_header_parameter(content_type.as_ref(), |index: usize, parameter: &str| {
+            if index == 0 {
+                return false;
+            }
             let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
-                continue;
+                return false;
             };
             if !key
                 .trim()
                 .eq_ignore_ascii_case(MULTIPART_BOUNDARY_PARAMETER)
             {
-                continue;
+                return false;
             }
             let value: &str = Self::unquote(value.trim());
             if !value.is_empty() {
-                return Some(value.to_string());
+                boundary = Some(value.to_string());
+                return true;
             }
-        }
-        None
+            false
+        });
+        boundary
     }
 
-    /// Splits a header value on semicolons that appear outside quoted strings.
+    /// Visits each semicolon-delimited header parameter outside quoted strings without allocating.
     ///
     /// # Arguments
     ///
-    /// - `&str` - The header value to split into parameter segments.
-    ///
-    /// # Returns
-    ///
-    /// - `Vec<&str>` - The unquoted-semicolon-delimited segments.
-    pub(crate) fn split_header_parameters(input: &str) -> Vec<&str> {
-        let mut segments: Vec<&str> = Vec::new();
+    /// - `&str` - The header value to scan for unquoted-semicolon-delimited segments.
+    /// - `F` - Callback invoked with `(segment_index, segment_str)`; returning `true` stops early.
+    pub(crate) fn for_each_header_parameter<F>(input: &str, mut visitor: F)
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
         let mut start: usize = 0;
+        let mut index: usize = 0;
         let mut quoted: bool = false;
         let mut escaped: bool = false;
         for (offset, byte) in input.bytes().enumerate() {
             match byte {
                 _ if escaped => escaped = false,
-                b'\\' if quoted => escaped = true,
-                b'"' => quoted = !quoted,
-                b';' if !quoted => {
-                    segments.push(&input[start..offset]);
+                HEADER_PARAM_BACKSLASH if quoted => escaped = true,
+                HEADER_PARAM_QUOTE => quoted = !quoted,
+                SEMICOLON_U8 if !quoted => {
+                    if visitor(index, &input[start..offset]) {
+                        return;
+                    }
+                    index += 1;
                     start = offset + 1;
                 }
                 _ => {}
             }
         }
-        segments.push(&input[start..]);
-        segments
+        let _: bool = visitor(index, &input[start..]);
     }
 
     /// Checks whether a content type declares a `multipart/form-data` body.
@@ -119,13 +124,27 @@ impl MultipartFormData {
     /// # Returns
     ///
     /// - `Option<usize>` - The offset of the first occurrence, or `None` when absent.
+    #[inline]
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        if needle.is_empty() || needle.len() > haystack.len() {
+        let needle_len: usize = needle.len();
+        if needle_len == 0 || needle_len > haystack.len() {
             return None;
         }
-        haystack
-            .windows(needle.len())
-            .position(|window: &[u8]| window == needle)
+        let first: u8 = needle[0];
+        let rest: &[u8] = &needle[1..];
+        let last_start: usize = haystack.len() - needle_len;
+        let mut pos: usize = 0;
+        while pos <= last_start {
+            let rel: usize = haystack[pos..=last_start]
+                .iter()
+                .position(|byte: &u8| *byte == first)?;
+            let cand: usize = pos + rel;
+            if &haystack[cand + 1..cand + needle_len] == rest {
+                return Some(cand);
+            }
+            pos = cand + 1;
+        }
+        None
     }
 
     /// Builds the byte delimiter that marks a boundary line in the body.
@@ -255,8 +274,8 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `Option<MultipartFormDataSegments<'a>>` - The body segments, or `None` when malformed.
-    fn split_segments<'a>(body: &'a [u8], boundary: &str) -> Option<MultipartFormDataSegments<'a>> {
+    /// - `Option<Vec<&'a [u8]>>` - The body segments, or `None` when malformed.
+    fn split_segments<'a>(body: &'a [u8], boundary: &str) -> Option<Vec<&'a [u8]>> {
         let delimiter: Vec<u8> = Self::build_delimiter(boundary);
         let positions: Vec<usize> = Self::find_delimiter_positions(body, &delimiter);
         let last_position: usize = positions.last().copied()?;
@@ -264,7 +283,7 @@ impl MultipartFormData {
         if !Self::is_closing_delimiter(&body[last_end..]) {
             return None;
         }
-        let mut segments: MultipartFormDataSegments = Vec::with_capacity(positions.len());
+        let mut segments: Vec<&[u8]> = Vec::with_capacity(positions.len());
         for index in 0..positions.len().saturating_sub(1) {
             let start: usize = positions[index] + delimiter.len();
             let end: usize = positions[index + 1];
@@ -303,21 +322,22 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `Option<BodyPartHeaders>` - The decoded headers, or `None` when not valid text.
-    fn parse_part_headers(header_block: &[u8]) -> Option<BodyPartHeaders> {
+    /// - `Option<HashMapXxHash3_64<String, String>>` - The decoded headers, or `None` when not valid text.
+    fn parse_part_headers(header_block: &[u8]) -> Option<HashMapXxHash3_64<String, String>> {
         let header_text: &str = from_utf8(header_block).ok()?;
-        let mut headers: BodyPartHeaders = hash_map_xx_hash3_64();
+        let mut headers: HashMapXxHash3_64<String, String> =
+            HashMap::with_capacity_and_hasher(2, BuildHasherDefault::default());
         for raw_line in header_text.split('\n') {
             let line: &str = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
             let (key, value) = line.split_once(COLON)?;
-            let key: String = key.trim().to_ascii_lowercase();
+            let key: &str = key.trim();
             if key.is_empty() {
                 continue;
             }
-            headers.insert(key, value.trim().to_string());
+            headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
         }
         Some(headers)
     }
@@ -330,24 +350,25 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `(BodyPartName, BodyPartFileName)` - The declared field name and file name.
-    fn parse_part_disposition(disposition: &str) -> (BodyPartName, BodyPartFileName) {
-        let mut name: BodyPartName = String::new();
-        let mut file_name: BodyPartFileName = String::new();
-        for parameter in Self::split_header_parameters(disposition)
-            .into_iter()
-            .skip(1)
-        {
-            let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
-                continue;
-            };
-            let value: &str = Self::unquote(value.trim());
-            match key.trim().to_ascii_lowercase().as_str() {
-                MULTIPART_NAME_PARAMETER => name = value.to_string(),
-                FILENAME => file_name = value.to_string(),
-                _ => {}
+    /// - `(String, String)` - The declared field name and file name.
+    fn parse_part_disposition(disposition: &str) -> (String, String) {
+        let mut name: String = String::new();
+        let mut file_name: String = String::new();
+        Self::for_each_header_parameter(disposition, |index: usize, parameter: &str| {
+            if index == 0 {
+                return false;
             }
-        }
+            let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
+                return false;
+            };
+            let key: &str = key.trim();
+            if key.eq_ignore_ascii_case(MULTIPART_NAME_PARAMETER) {
+                name = Self::unquote(value.trim()).to_owned();
+            } else if key.eq_ignore_ascii_case(FILENAME) {
+                file_name = Self::unquote(value.trim()).to_owned();
+            }
+            false
+        });
         (name, file_name)
     }
 
@@ -363,29 +384,29 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `Option<MultipartFormDataParts>` - The decoded parts, or `None` when malformed.
-    pub fn parse<B>(body: B, boundary: &str) -> Option<MultipartFormDataParts>
+    /// - `Option<Vec<BodyPart>>` - The decoded parts, or `None` when malformed.
+    pub fn parse<B>(body: B, boundary: &str) -> Option<Vec<BodyPart>>
     where
         B: AsRef<[u8]>,
     {
-        let segments: MultipartFormDataSegments = Self::split_segments(body.as_ref(), boundary)?;
-        let mut parts: MultipartFormDataParts = Vec::with_capacity(segments.len());
+        let segments: Vec<&[u8]> = Self::split_segments(body.as_ref(), boundary)?;
+        let mut parts: Vec<BodyPart> = Vec::with_capacity(segments.len());
         for segment in segments {
             if segment.is_empty() {
                 continue;
             }
             let (header_block, data) = Self::split_part(segment);
-            let headers: BodyPartHeaders = Self::parse_part_headers(header_block)?;
-            let disposition: String = headers
+            let headers: HashMapXxHash3_64<String, String> =
+                Self::parse_part_headers(header_block)?;
+            let disposition: &str = headers
                 .get(MULTIPART_CONTENT_DISPOSITION)
-                .cloned()
-                .unwrap_or_default();
-            let (name, file_name) = Self::parse_part_disposition(&disposition);
+                .map(String::as_str)
+                .unwrap_or(EMPTY_STR);
+            let (name, file_name) = Self::parse_part_disposition(disposition);
             if name.is_empty() || parts.len() >= MULTIPART_MAX_PARTS {
                 return None;
             }
-            let content_type: BodyPartContentType =
-                headers.get(CONTENT_TYPE).cloned().unwrap_or_default();
+            let content_type: String = headers.get(CONTENT_TYPE).cloned().unwrap_or_default();
             parts.push(BodyPart::new(
                 name,
                 file_name,
@@ -429,8 +450,8 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `Option<BodyFormValue>` - The field value, or `None` when absent or a file.
-    pub fn try_get_part_text<K>(parts: &[BodyPart], name: K) -> Option<BodyFormValue>
+    /// - `Option<String>` - The field value, or `None` when absent or a file.
+    pub fn try_get_part_text<K>(parts: &[BodyPart], name: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -449,19 +470,25 @@ impl MultipartFormData {
     ///
     /// # Returns
     ///
-    /// - `BodyForm` - The decoded form fields.
-    pub fn parse_url_encoded<B>(body: B) -> BodyForm
+    /// - `HashMapXxHash3_64<String, String>` - The decoded form fields.
+    pub fn parse_url_encoded<B>(body: B) -> HashMapXxHash3_64<String, String>
     where
         B: AsRef<[u8]>,
     {
-        let decoded: String = String::from_utf8_lossy(body.as_ref()).into_owned();
-        let mut form: BodyForm = hash_map_xx_hash3_64();
+        let raw_bytes: &[u8] = body.as_ref();
+        if raw_bytes.is_empty() {
+            return hash_map_xx_hash3_64();
+        }
+        let decoded: Cow<'_, str> = String::from_utf8_lossy(raw_bytes);
+        let estimated: usize = raw_bytes.iter().filter(|byte: &&u8| **byte == b'&').count() + 1;
+        let mut form: HashMapXxHash3_64<String, String> =
+            HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
         for pair in decoded.split(AND) {
             if pair.is_empty() {
                 continue;
             }
             let (key, value) = pair.split_once(EQUAL).unwrap_or((pair, EMPTY_STR));
-            let key: BodyFormKey = Self::decode_form_component(key);
+            let key: String = Self::decode_form_component(key);
             if key.is_empty() {
                 continue;
             }
@@ -483,7 +510,13 @@ impl MultipartFormData {
     ///
     /// - `String` - The decoded component.
     fn decode_form_component(component: &str) -> String {
-        let bytes: Vec<u8> = component.bytes().collect();
+        let bytes: &[u8] = component.as_bytes();
+        if !bytes
+            .iter()
+            .any(|byte: &u8| *byte == URL_ENCODED_PLUS || *byte == URL_ENCODED_PERCENT)
+        {
+            return component.to_owned();
+        }
         let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut index: usize = 0;
         while index < bytes.len() {
@@ -511,7 +544,9 @@ impl MultipartFormData {
                 }
             }
         }
-        String::from_utf8_lossy(&decoded).into_owned()
+        String::from_utf8(decoded).unwrap_or_else(|err: FromUtf8Error| {
+            String::from_utf8_lossy(err.as_bytes()).into_owned()
+        })
     }
 
     /// Reads the two hexadecimal digits of a percent escape.
@@ -559,9 +594,9 @@ impl BodyPart {
     ///
     /// # Returns
     ///
-    /// - `Option<&BodyPartName>` - The declared field name, or `None` when
+    /// - `Option<&String>` - The declared field name, or `None` when
     ///   the part declares none.
-    pub fn try_get_name(&self) -> Option<&BodyPartName> {
+    pub fn try_get_name(&self) -> Option<&String> {
         (!self.get_name().is_empty()).then_some(self.get_name())
     }
 
@@ -569,9 +604,9 @@ impl BodyPart {
     ///
     /// # Returns
     ///
-    /// - `Option<&BodyPartFileName>` - The declared file name, or `None`
+    /// - `Option<&String>` - The declared file name, or `None`
     ///   when this part is a plain field rather than a file upload.
-    pub fn try_get_file_name(&self) -> Option<&BodyPartFileName> {
+    pub fn try_get_file_name(&self) -> Option<&String> {
         (!self.get_file_name().is_empty()).then_some(self.get_file_name())
     }
 
@@ -579,9 +614,9 @@ impl BodyPart {
     ///
     /// # Returns
     ///
-    /// - `Option<&BodyPartContentType>` - The declared media type, or
+    /// - `Option<&String>` - The declared media type, or
     ///   `None` when the part declares none.
-    pub fn try_get_content_type(&self) -> Option<&BodyPartContentType> {
+    pub fn try_get_content_type(&self) -> Option<&String> {
         (!self.get_content_type().is_empty()).then_some(self.get_content_type())
     }
 
@@ -593,19 +628,31 @@ impl BodyPart {
     ///
     /// # Returns
     ///
-    /// - `Option<&BodyPartHeaderValue>` - The header value, or `None`
+    /// - `Option<&String>` - The header value, or `None`
     ///   when this part carries no such header.
-    pub fn try_get_header<K>(&self, key: K) -> Option<&BodyPartHeaderValue>
+    pub fn try_get_header<K>(&self, key: K) -> Option<&String>
     where
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        if !key_ref
-            .as_bytes()
-            .iter()
-            .any(|byte: &u8| byte.is_ascii_uppercase())
-        {
+        let bytes: &[u8] = key_ref.as_bytes();
+        if !bytes.iter().any(|byte: &u8| byte.is_ascii_uppercase()) {
             return self.get_headers().get(key_ref);
+        }
+        if bytes.len() <= 64 {
+            let mut stack_buf: [MaybeUninit<u8>; 64] = [const { MaybeUninit::uninit() }; 64];
+            for (idx, &byte) in bytes.iter().enumerate() {
+                stack_buf[idx].write(byte.to_ascii_lowercase());
+            }
+            // SAFETY: Replacing ASCII uppercase bytes with ASCII lowercase preserves UTF-8 validity,
+            // and `0..bytes.len()` were all initialized above.
+            let lower: &str = unsafe {
+                from_utf8_unchecked(slice::from_raw_parts(
+                    stack_buf.as_ptr().cast::<u8>(),
+                    bytes.len(),
+                ))
+            };
+            return self.get_headers().get(lower);
         }
         self.get_headers().get(&key_ref.to_ascii_lowercase())
     }
@@ -626,9 +673,9 @@ impl BodyPart {
     ///
     /// # Returns
     ///
-    /// - `Option<BodyFormValue>` - The decoded text, or `None` when the
+    /// - `Option<String>` - The decoded text, or `None` when the
     ///   part is empty.
-    pub fn try_get_text(&self) -> Option<BodyFormValue> {
+    pub fn try_get_text(&self) -> Option<String> {
         self.try_get_data()
             .map(|data: &[u8]| String::from_utf8_lossy(data).into_owned())
     }

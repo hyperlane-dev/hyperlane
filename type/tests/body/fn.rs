@@ -13,38 +13,37 @@ fn multipart_is_form_data() {
 
 #[test]
 fn multipart_get_boundary_unquoted() {
-    let boundary: Option<MultipartFormDataBoundary> =
+    let boundary: Option<String> =
         MultipartFormData::get_boundary("multipart/form-data; boundary=----WebKitFormBoundary");
     assert_eq!(boundary, Some("----WebKitFormBoundary".to_string()));
 }
 
 #[test]
 fn multipart_get_boundary_quoted() {
-    let boundary: Option<MultipartFormDataBoundary> =
+    let boundary: Option<String> =
         MultipartFormData::get_boundary("multipart/form-data; boundary=\"abc123\"");
     assert_eq!(boundary, Some("abc123".to_string()));
 }
 
 #[test]
 fn multipart_get_boundary_case_insensitive_and_extra_parameters() {
-    let boundary: Option<MultipartFormDataBoundary> =
+    let boundary: Option<String> =
         MultipartFormData::get_boundary("multipart/form-data; charset=utf-8; BOUNDARY=xyz");
     assert_eq!(boundary, Some("xyz".to_string()));
 }
 
 #[test]
 fn multipart_get_boundary_skips_parameter_without_equals() {
-    let boundary: Option<MultipartFormDataBoundary> =
+    let boundary: Option<String> =
         MultipartFormData::get_boundary("multipart/form-data; broken; boundary=late");
     assert_eq!(boundary, Some("late".to_string()));
 }
 
 #[test]
 fn multipart_get_boundary_missing() {
-    let boundary: Option<MultipartFormDataBoundary> =
-        MultipartFormData::get_boundary("multipart/form-data");
+    let boundary: Option<String> = MultipartFormData::get_boundary("multipart/form-data");
     assert_eq!(boundary, None);
-    let boundary_empty: Option<MultipartFormDataBoundary> =
+    let boundary_empty: Option<String> =
         MultipartFormData::get_boundary("multipart/form-data; boundary=");
     assert_eq!(boundary_empty, None);
 }
@@ -59,7 +58,7 @@ fn multipart_parse_single_text_field() {
         "--BOUND--\r\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     assert_eq!(parts.len(), 1);
     let part: &BodyPart = &parts[0];
     assert_eq!(part.try_get_name(), Some(&"title".to_string()));
@@ -78,7 +77,7 @@ fn multipart_parse_file_upload() {
         "--BOUND--\r\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     assert_eq!(parts.len(), 1);
     let part: &BodyPart = &parts[0];
     assert_eq!(part.try_get_name(), Some(&"upload".to_string()));
@@ -104,7 +103,7 @@ fn multipart_parse_multiple_parts() {
         "--BOUND--\r\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].try_get_name(), Some(&"field".to_string()));
     assert_eq!(parts[1].try_get_name(), Some(&"file".to_string()));
@@ -120,7 +119,7 @@ fn multipart_parse_binary_payload_is_byte_exact() {
     );
     body.extend_from_slice(&[0u8, 13, 10, 255, 128, 0, 65]);
     body.extend_from_slice(b"\r\n--BOUND--\r\n");
-    let parts: MultipartFormDataParts = MultipartFormData::parse(&body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(&body, "BOUND").unwrap();
     assert_eq!(parts.len(), 1);
     assert_eq!(
         parts[0].try_get_data(),
@@ -138,7 +137,7 @@ fn multipart_parse_accepts_bare_line_feeds() {
         "--BOUND--\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].try_get_name(), Some(&"title".to_string()));
 }
@@ -153,7 +152,7 @@ fn multipart_parse_ignores_boundary_like_inside_payload() {
         "--BOUND--\r\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     assert_eq!(parts.len(), 1);
     assert_eq!(
         parts[0].try_get_data(),
@@ -172,7 +171,7 @@ fn multipart_parse_header_keys_are_lowercased() {
         "--BOUND--\r\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     let part: &BodyPart = &parts[0];
     assert_eq!(
         part.try_get_header("x-custom-header"),
@@ -225,7 +224,7 @@ fn multipart_try_get_part() {
         "--BOUND--\r\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     let found: Option<&BodyPart> = MultipartFormData::try_get_part(&parts, "second");
     assert_eq!(
         found.and_then(|part: &BodyPart| part.try_get_text()),
@@ -248,7 +247,7 @@ fn multipart_try_get_part_text_skips_files() {
         "--BOUND--\r\n"
     )
     .to_string();
-    let parts: MultipartFormDataParts = MultipartFormData::parse(body, "BOUND").unwrap();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body, "BOUND").unwrap();
     assert_eq!(
         MultipartFormData::try_get_part_text(&parts, "field"),
         Some("plain value".to_string())
@@ -272,14 +271,14 @@ fn body_part_default_is_empty() {
 
 #[test]
 fn url_encoded_parse_basic_fields() {
-    let form: BodyForm = MultipartFormData::parse_url_encoded("a=1&b=2");
+    let form: HashMapXxHash3_64<String, String> = MultipartFormData::parse_url_encoded("a=1&b=2");
     assert_eq!(form.get("a"), Some(&"1".to_string()));
     assert_eq!(form.get("b"), Some(&"2".to_string()));
 }
 
 #[test]
 fn url_encoded_parse_decodes_percent_and_plus() {
-    let form: BodyForm =
+    let form: HashMapXxHash3_64<String, String> =
         MultipartFormData::parse_url_encoded("msg=hello+world%21&name=%E4%B8%AD%E6%96%87");
     assert_eq!(form.get("msg"), Some(&"hello world!".to_string()));
     assert_eq!(form.get("name"), Some(&"中文".to_string()));
@@ -287,7 +286,7 @@ fn url_encoded_parse_decodes_percent_and_plus() {
 
 #[test]
 fn url_encoded_parse_handles_empty_and_bare_keys() {
-    let form: BodyForm = MultipartFormData::parse_url_encoded("a=&b&&c=1");
+    let form: HashMapXxHash3_64<String, String> = MultipartFormData::parse_url_encoded("a=&b&&c=1");
     assert_eq!(form.get("a"), Some(&"".to_string()));
     assert_eq!(form.get("b"), Some(&"".to_string()));
     assert_eq!(form.get("c"), Some(&"1".to_string()));
@@ -296,13 +295,13 @@ fn url_encoded_parse_handles_empty_and_bare_keys() {
 
 #[test]
 fn url_encoded_parse_keeps_invalid_escape_verbatim() {
-    let form: BodyForm = MultipartFormData::parse_url_encoded("a=100%zz");
+    let form: HashMapXxHash3_64<String, String> = MultipartFormData::parse_url_encoded("a=100%zz");
     assert_eq!(form.get("a"), Some(&"100%zz".to_string()));
 }
 
 #[test]
 fn url_encoded_parse_empty_body_is_empty_form() {
-    let form: BodyForm = MultipartFormData::parse_url_encoded("");
+    let form: HashMapXxHash3_64<String, String> = MultipartFormData::parse_url_encoded("");
     assert!(form.is_empty());
 }
 
@@ -339,7 +338,7 @@ fn request_try_get_body_form_data_decodes_parts() {
         .get_mut_headers()
         .insert(CONTENT_TYPE.to_string(), values);
     request.set_body(body.into_bytes());
-    let parts: MultipartFormDataParts = request.try_get_body_form_data().unwrap();
+    let parts: Vec<BodyPart> = request.try_get_body_form_data().unwrap();
     assert_eq!(parts.len(), 2);
     assert_eq!(
         request.try_get_body_form_data_text("title"),
@@ -371,7 +370,7 @@ fn request_get_body_form_decodes_url_encoded() {
         body: "a=1&b=two".as_bytes().to_vec(),
         ..Default::default()
     };
-    let form: BodyForm = request.get_body_form();
+    let form: HashMapXxHash3_64<String, String> = request.get_body_form();
     assert_eq!(form.get("a"), Some(&"1".to_string()));
     assert_eq!(form.get("b"), Some(&"two".to_string()));
 }

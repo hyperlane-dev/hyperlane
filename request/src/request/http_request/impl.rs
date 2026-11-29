@@ -9,8 +9,8 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    pub fn send(&mut self) -> RequestResult {
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    pub fn send(&mut self) -> Result<HttpResponse, RequestError> {
         self.send_sync()
     }
 
@@ -18,8 +18,8 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    pub async fn send_async(&mut self) -> RequestResult {
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    pub async fn send_async(&mut self) -> Result<HttpResponse, RequestError> {
         self.send_async_impl().await
     }
 
@@ -302,23 +302,36 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<(String, bool), RequestError>` - `(method_token, is_head)` or an error on invalid tokens.
-    fn validated_http_method(&self) -> Result<(String, bool), RequestError> {
+    /// - `Result<(Cow<'static, str>, bool), RequestError>` - `(method_token, is_head)` or an error on invalid tokens.
+    fn validated_http_method(&self) -> Result<(Cow<'static, str>, bool), RequestError> {
         let method: Method = self.get_method();
-        let token: String = method.to_string();
-        if token.is_empty() || !is_valid_header_name(token.as_bytes()) {
-            return Err(RequestError::Request(INVALID_HTTP_METHOD.to_owned()));
-        }
-        Ok((token, method.is_head()))
+        let token: Cow<'static, str> = match method {
+            Method::Get => Cow::Borrowed(GET),
+            Method::Post => Cow::Borrowed(POST),
+            Method::Put => Cow::Borrowed(PUT),
+            Method::Delete => Cow::Borrowed(DELETE),
+            Method::Patch => Cow::Borrowed(PATCH),
+            Method::Head => return Ok((Cow::Borrowed(HEAD), true)),
+            Method::Options => Cow::Borrowed(OPTIONS),
+            Method::Connect => Cow::Borrowed(CONNECT),
+            Method::Trace => Cow::Borrowed(TRACE),
+            Method::Unknown(ref custom) => {
+                if custom.is_empty() || !is_valid_header_name(custom.as_bytes()) {
+                    return Err(RequestError::Request(INVALID_HTTP_METHOD.to_owned()));
+                }
+                Cow::Owned(custom.clone())
+            }
+        };
+        Ok((token, false))
     }
 
     /// Validate and serialize the configured HTTP version token.
     ///
     /// # Returns
     ///
-    /// - `Result<String, RequestError>` - Valid wire HTTP version token or an error.
-    fn validated_http_version(&self) -> Result<String, RequestError> {
-        let version: String = self.get_config().get_http_version().to_string();
+    /// - `Result<&str, RequestError>` - Valid wire HTTP version token or an error.
+    fn validated_http_version(&self) -> Result<&str, RequestError> {
+        let version: &str = self.get_config().get_http_version().as_str();
         if !version.as_bytes().starts_with(HTTP_STATUS_PREFIX)
             || version.len() <= HTTP_STATUS_PREFIX.len()
             || version
@@ -514,30 +527,64 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    pub(crate) fn send_sync(&mut self) -> RequestResult {
-        let initial_url: String = self.get_url().to_owned();
-        self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    pub(crate) fn send_sync(&mut self) -> Result<HttpResponse, RequestError> {
+        let mut redirect_started: bool = false;
         loop {
-            let url_obj: HttpUrlComponents = self.parse_url()?;
+            let mut owned_url: Option<HttpUrlComponents> = None;
+            let owned_host: String;
+            let owned_path: String;
+            let owned_query: String;
+            let target: FastUrlParts<'_> = if let Some(fast) = parse_url_fast(self.get_url()) {
+                fast
+            } else {
+                let parsed: HttpUrlComponents = self.parse_url()?;
+                let is_https: bool = Self::scheme_is_https(&parsed);
+                owned_host = parsed.get_host().unwrap_or_default();
+                owned_path = parsed.get_path().unwrap_or_default();
+                owned_query = parsed.get_query().unwrap_or_default();
+                let port: u16 =
+                    Self::resolve_port_for_scheme(parsed.get_port().unwrap_or_default(), is_https);
+                owned_url = Some(parsed);
+                FastUrlParts {
+                    is_https,
+                    host: owned_host.as_str(),
+                    port,
+                    path: owned_path.as_str(),
+                    query: owned_query.as_str(),
+                }
+            };
             validate_request_headers(self.get_headers())?;
-            let (method_token, is_head): (String, bool) = self.validated_http_method()?;
-            let version: String = self.validated_http_version()?;
-            let request_bytes: Vec<u8> =
-                build_wire_request_direct(self, &url_obj, &method_token, is_head, &version)?;
-            let is_https: bool = Self::scheme_is_https(&url_obj);
-            let host: String = url_obj.get_host().clone().unwrap_or_default();
-            let port: u16 =
-                Self::resolve_port_for_scheme(url_obj.get_port().unwrap_or_default(), is_https);
+            let (method_token, is_head): (Cow<'static, str>, bool) =
+                self.validated_http_method()?;
+            let version: &str = self.validated_http_version()?;
+            let mut request_bytes: Vec<u8> = take_client_buffer(256);
+            if let Err(error) = build_wire_request_parts_into(
+                self,
+                &target,
+                method_token.as_ref(),
+                is_head,
+                version,
+                &mut request_bytes,
+            ) {
+                return_client_buffer(request_bytes);
+                return Err(error);
+            }
             let max_retries: usize = if is_idempotent_method(&self.get_method()) {
                 self.get_config().get_max_retries()
             } else {
                 0
             };
             let mut attempt: usize = 0;
-            let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = loop {
-                let res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> =
-                    self.exchange_sync_once(&host, port, is_https, &request_bytes, is_head);
+            let exchange_result: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = loop {
+                let res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = self
+                    .exchange_sync_once(
+                        target.host,
+                        target.port,
+                        target.is_https,
+                        &request_bytes,
+                        is_head,
+                    );
                 match res {
                     Ok((resp, redir)) => {
                         if attempt < max_retries && is_retryable_status(resp.get_status_code()) {
@@ -545,7 +592,7 @@ impl HttpRequest {
                             attempt += 1;
                             continue;
                         }
-                        break (resp, redir);
+                        break Ok((resp, redir));
                     }
                     Err(error) => {
                         if attempt < max_retries && is_retryable_error(&error) {
@@ -553,16 +600,27 @@ impl HttpRequest {
                             attempt += 1;
                             continue;
                         }
-                        return Err(error);
+                        break Err(error);
                     }
                 }
             };
+            return_client_buffer(request_bytes);
+            let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
             if !self.get_config().get_redirect() || redirect_url.is_none() {
                 if !is_head && self.get_config().get_decode() {
-                    response = response.decode(self.effective_buffer_size());
+                    response.decode_in_place(self.effective_buffer_size());
                 }
                 return Ok(response);
             }
+            if !redirect_started {
+                redirect_started = true;
+                let initial_url: String = self.get_url().to_owned();
+                self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+            }
+            let url_obj: HttpUrlComponents = match owned_url {
+                Some(parsed) => parsed,
+                None => self.parse_url()?,
+            };
             let url_bytes: Vec<u8> = redirect_url
                 .ok_or_else(|| RequestError::Request(MISSING_REDIRECT_URL.to_string()))?;
             let location: String = String::from_utf8(url_bytes)
@@ -593,19 +651,16 @@ impl HttpRequest {
         is_head: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
         let disable_keep_alive: bool = request_disables_keep_alive(self);
-        let pool_key: PoolKey = make_pool_key(
-            is_https,
-            host,
-            port,
-            self.get_config().get_proxy().as_ref(),
-            self.get_tmp().get_root_cert(),
-            self.get_config().get_timeout(),
-        );
+        let proxy_opt: Option<Proxy> = self.get_config().get_proxy();
+        let proxy: Option<&Proxy> = proxy_opt.as_ref();
+        let roots: &RootCertStore = self.get_tmp().get_root_cert();
+        let sync_timeout_ms: u64 = self.get_config().get_timeout();
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (BoxReadWrite, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (Box<dyn ReadWrite>, bool) = if !disable_keep_alive
                 && !attempted_pooled
-                && let Some(cached) = take_sync_h1_conn(&pool_key)
+                && let Some(cached) =
+                    take_sync_h1_conn(is_https, host, port, proxy, roots, sync_timeout_ms)
             {
                 (cached, true)
             } else {
@@ -628,7 +683,15 @@ impl HttpRequest {
             match self.read_response_once_sync(&mut stream, is_head, disable_keep_alive) {
                 Ok((response, redirect_url, reusable)) => {
                     if reusable && !disable_keep_alive {
-                        put_sync_h1_conn(pool_key, stream);
+                        put_sync_h1_conn(
+                            is_https,
+                            host,
+                            port,
+                            proxy,
+                            roots,
+                            sync_timeout_ms,
+                            stream,
+                        );
                     }
                     return Ok((response, redirect_url));
                 }
@@ -647,30 +710,56 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    async fn send_async_impl(&mut self) -> RequestResult {
-        let initial_url: String = self.get_url().to_owned();
-        self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    async fn send_async_impl(&mut self) -> Result<HttpResponse, RequestError> {
+        let mut redirect_started: bool = false;
         loop {
-            let url_obj: HttpUrlComponents = self.parse_url()?;
-            validate_request_headers(self.get_headers())?;
-            let (method_token, is_head): (String, bool) = self.validated_http_method()?;
-            let is_https: bool = Self::scheme_is_https(&url_obj);
-            let host: String = url_obj.get_host().clone().unwrap_or_default();
-            let port: u16 =
-                Self::resolve_port_for_scheme(url_obj.get_port().unwrap_or_default(), is_https);
             let is_h2: bool = *self.get_config().get_http_version() == HttpVersion::Http2;
-            let request_bytes: Option<Vec<u8>> = if is_h2 {
+            let mut owned_url: Option<HttpUrlComponents> = None;
+            let owned_host: String;
+            let owned_path: String;
+            let owned_query: String;
+            let target: FastUrlParts<'_> = if !is_h2
+                && let Some(fast) = parse_url_fast(self.get_url())
+            {
+                fast
+            } else {
+                let parsed: HttpUrlComponents = self.parse_url()?;
+                let is_https: bool = Self::scheme_is_https(&parsed);
+                owned_host = parsed.get_host().unwrap_or_default();
+                owned_path = parsed.get_path().unwrap_or_default();
+                owned_query = parsed.get_query().unwrap_or_default();
+                let port: u16 =
+                    Self::resolve_port_for_scheme(parsed.get_port().unwrap_or_default(), is_https);
+                owned_url = Some(parsed);
+                FastUrlParts {
+                    is_https,
+                    host: owned_host.as_str(),
+                    port,
+                    path: owned_path.as_str(),
+                    query: owned_query.as_str(),
+                }
+            };
+            validate_request_headers(self.get_headers())?;
+            let (method_token, is_head): (Cow<'static, str>, bool) =
+                self.validated_http_method()?;
+            let mut request_bytes: Option<Vec<u8>> = if is_h2 {
                 None
             } else {
-                let version: String = self.validated_http_version()?;
-                Some(build_wire_request_direct(
+                let version: &str = self.validated_http_version()?;
+                let mut wire_buf: Vec<u8> = take_client_buffer(256);
+                if let Err(error) = build_wire_request_parts_into(
                     self,
-                    &url_obj,
-                    &method_token,
+                    &target,
+                    method_token.as_ref(),
                     is_head,
-                    &version,
-                )?)
+                    version,
+                    &mut wire_buf,
+                ) {
+                    return_client_buffer(wire_buf);
+                    return Err(error);
+                }
+                Some(wire_buf)
             };
             let timeout_ms: u64 = self.get_config().get_timeout();
             let max_retries: usize = if is_idempotent_method(&self.get_method()) {
@@ -679,29 +768,33 @@ impl HttpRequest {
                 0
             };
             let mut attempt: usize = 0;
-            let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = loop {
+            let exchange_result: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = loop {
                 let attempt_res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = if is_h2 {
+                    let url_ref: &HttpUrlComponents = match owned_url.as_ref() {
+                        Some(parsed) => parsed,
+                        None => return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest)),
+                    };
                     let pool_key: PoolKey = make_pool_key(
-                        is_https,
-                        &host,
-                        port,
+                        target.is_https,
+                        target.host,
+                        target.port,
                         self.get_config().get_proxy().as_ref(),
                         self.get_tmp().get_root_cert(),
                         0,
                     );
-                    let target: H2ExchangeTarget<'_> = H2ExchangeTarget {
-                        url_obj: &url_obj,
-                        method_token: &method_token,
+                    let h2_target: H2ExchangeTarget<'_> = H2ExchangeTarget {
+                        url_obj: url_ref,
+                        method_token: method_token.as_ref(),
                         is_head,
-                        host: &host,
-                        port,
-                        is_https,
+                        host: target.host,
+                        port: target.port,
+                        is_https: target.is_https,
                         pool_key,
                     };
                     if timeout_ms > 0 {
                         match tokio::time::timeout(
                             Duration::from_millis(timeout_ms),
-                            send_h2_exchange_async(self, target),
+                            send_h2_exchange_async(self, h2_target),
                         )
                         .await
                         {
@@ -709,14 +802,20 @@ impl HttpRequest {
                             Err(_) => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
                         }
                     } else {
-                        send_h2_exchange_async(self, target).await
+                        send_h2_exchange_async(self, h2_target).await
                     }
                 } else {
                     let wire: &[u8] = request_bytes.as_deref().unwrap_or_default();
                     if timeout_ms > 0 {
                         match tokio::time::timeout(
                             Duration::from_millis(timeout_ms),
-                            self.exchange_async_once(&host, port, is_https, wire, is_head),
+                            self.exchange_async_once(
+                                target.host,
+                                target.port,
+                                target.is_https,
+                                wire,
+                                is_head,
+                            ),
                         )
                         .await
                         {
@@ -724,8 +823,14 @@ impl HttpRequest {
                             Err(_) => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
                         }
                     } else {
-                        self.exchange_async_once(&host, port, is_https, wire, is_head)
-                            .await
+                        self.exchange_async_once(
+                            target.host,
+                            target.port,
+                            target.is_https,
+                            wire,
+                            is_head,
+                        )
+                        .await
                     }
                 };
                 match attempt_res {
@@ -735,7 +840,7 @@ impl HttpRequest {
                             attempt += 1;
                             continue;
                         }
-                        break (resp, redir);
+                        break Ok((resp, redir));
                     }
                     Err(error) => {
                         if attempt < max_retries && is_retryable_error(&error) {
@@ -743,16 +848,29 @@ impl HttpRequest {
                             attempt += 1;
                             continue;
                         }
-                        return Err(error);
+                        break Err(error);
                     }
                 }
             };
+            if let Some(wire_buf) = request_bytes.take() {
+                return_client_buffer(wire_buf);
+            }
+            let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
             if !self.get_config().get_redirect() || redirect_url.is_none() {
                 if !is_head && self.get_config().get_decode() {
-                    response = response.decode(self.effective_buffer_size());
+                    response.decode_in_place(self.effective_buffer_size());
                 }
                 return Ok(response);
             }
+            if !redirect_started {
+                redirect_started = true;
+                let initial_url: String = self.get_url().to_owned();
+                self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+            }
+            let url_obj: HttpUrlComponents = match owned_url {
+                Some(parsed) => parsed,
+                None => self.parse_url()?,
+            };
             let url_bytes: Vec<u8> = redirect_url
                 .ok_or_else(|| RequestError::Request(MISSING_REDIRECT_URL.to_string()))?;
             let location: String = String::from_utf8(url_bytes)
@@ -783,19 +901,14 @@ impl HttpRequest {
         is_head: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
         let disable_keep_alive: bool = request_disables_keep_alive(self);
-        let pool_key: PoolKey = make_pool_key(
-            is_https,
-            host,
-            port,
-            self.get_config().get_proxy().as_ref(),
-            self.get_tmp().get_root_cert(),
-            0,
-        );
+        let proxy_opt: Option<Proxy> = self.get_config().get_proxy();
+        let proxy: Option<&Proxy> = proxy_opt.as_ref();
+        let roots: &RootCertStore = self.get_tmp().get_root_cert();
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (BoxAsyncReadWrite, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (Box<dyn AsyncReadWrite>, bool) = if !disable_keep_alive
                 && !attempted_pooled
-                && let Some(cached) = take_async_h1_conn(&pool_key)
+                && let Some(cached) = take_async_h1_conn(is_https, host, port, proxy, roots)
             {
                 (cached, true)
             } else {
@@ -825,7 +938,7 @@ impl HttpRequest {
             {
                 Ok((response, redirect_url, reusable)) => {
                     if reusable && !disable_keep_alive {
-                        put_async_h1_conn(pool_key, stream);
+                        put_async_h1_conn(is_https, host, port, proxy, roots, stream);
                     }
                     return Ok((response, redirect_url));
                 }
@@ -942,13 +1055,13 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     fn open_sync_stream(
         &self,
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         if let Some(proxy) = &self.get_config().get_proxy() {
             return self.open_sync_proxy_stream(host, port, is_https, proxy);
         }
@@ -968,7 +1081,7 @@ impl HttpRequest {
     ///
     /// # Arguments
     ///
-    /// - `&mut BoxReadWrite` - The connected stream to read the response from.
+    /// - `&mut Box<dyn ReadWrite>` - The connected stream to read the response from.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
@@ -977,7 +1090,7 @@ impl HttpRequest {
     /// - `Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError>` - Response, optional redirect target, and pool reusability flag.
     fn read_response_once_sync(
         &self,
-        stream: &mut BoxReadWrite,
+        stream: &mut Box<dyn ReadWrite>,
         is_head: bool,
         disable_keep_alive: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
@@ -1079,13 +1192,13 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     async fn open_async_stream(
         &self,
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         if let Some(proxy) = &self.get_config().get_proxy() {
             return self
                 .open_async_proxy_stream(host, port, is_https, proxy, false)
@@ -1115,13 +1228,13 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - Connected transport ready for `h2::client::handshake`.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - Connected transport ready for `h2::client::handshake`.
     pub(crate) async fn open_async_stream_h2(
         &self,
         host: &str,
         port: u16,
         is_https: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         if let Some(proxy) = &self.get_config().get_proxy() {
             return self
                 .open_async_proxy_stream(host.to_owned(), port, is_https, proxy, true)
@@ -1148,7 +1261,7 @@ impl HttpRequest {
     ///
     /// # Arguments
     ///
-    /// - `&mut BoxAsyncReadWrite` - The connected stream to read the response from.
+    /// - `&mut Box<dyn AsyncReadWrite>` - The connected stream to read the response from.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
@@ -1157,19 +1270,28 @@ impl HttpRequest {
     /// - `Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError>` - Response, optional redirect target, and pool reusability flag.
     async fn read_response_once_async(
         &self,
-        stream: &mut BoxAsyncReadWrite,
+        stream: &mut Box<dyn AsyncReadWrite>,
         is_head: bool,
         disable_keep_alive: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
         let buffer_size: usize = self.effective_buffer_size();
-        let mut buffer: Vec<u8> = take_client_buffer(buffer_size);
-        buffer.resize(buffer_size, 0u8);
         let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
         let mut head: Option<FinalResponseHead> = None;
         let mut interim_count: usize = 0;
         let mut read_error: Option<RequestError> = None;
         loop {
-            let n: usize = match stream.read(&mut buffer).await {
+            if response_bytes.capacity() - response_bytes.len() < buffer_size.min(4096) {
+                let new_cap: usize = calculate_buffer_capacity(
+                    &response_bytes,
+                    buffer_size,
+                    response_bytes.capacity(),
+                );
+                if new_cap > 0 {
+                    response_bytes.reserve(new_cap.saturating_sub(response_bytes.capacity()));
+                }
+            }
+            let old_len: usize = response_bytes.len();
+            let n: usize = match stream.read_buf(&mut response_bytes).await {
                 Ok(n) => n,
                 Err(error) => {
                     read_error = Some(RequestError::Request(error.to_string()));
@@ -1179,13 +1301,6 @@ impl HttpRequest {
             if n == 0 {
                 break;
             }
-            let new_cap: usize =
-                calculate_buffer_capacity(&response_bytes, n, response_bytes.capacity());
-            if new_cap > 0 {
-                response_bytes.reserve(new_cap.saturating_sub(response_bytes.capacity()));
-            }
-            let old_len: usize = response_bytes.len();
-            response_bytes.extend_from_slice(&buffer[..n]);
             if head.is_none() {
                 match find_final_response_head(
                     &mut response_bytes,
@@ -1216,7 +1331,6 @@ impl HttpRequest {
                 }
             }
         }
-        return_client_buffer(buffer);
         if let Some(error) = read_error {
             return_client_buffer(response_bytes);
             return Err(error);
@@ -1260,14 +1374,14 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     fn open_sync_proxy_stream(
         &self,
         target_host: String,
         target_port: u16,
         is_https: bool,
         proxy: &Proxy,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         match *proxy.get_proxy_type() {
             ProxyType::Http | ProxyType::Https => {
                 self.open_sync_http_proxy(target_host, target_port, is_https, proxy)
@@ -1289,18 +1403,18 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     fn open_sync_http_proxy(
         &self,
         target_host: String,
         target_port: u16,
         is_https: bool,
         proxy: &Proxy,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         let connect_request: String =
             Self::build_connect_request(&target_host, target_port, proxy)?;
         let tcp: TcpStream = self.connect_sync_tcp(proxy.get_host(), proxy.get_port())?;
-        let mut proxy_stream: BoxReadWrite = if proxy.get_proxy_type() == &ProxyType::Https {
+        let mut proxy_stream: Box<dyn ReadWrite> = if proxy.get_proxy_type() == &ProxyType::Https {
             let tls_cfg: Arc<ClientConfig> = self.tls_client_config();
             let dns: ServerName<'static> = Self::server_name_for_host(proxy.get_host())?;
             let session: ClientConnection = ClientConnection::new(tls_cfg, dns)
@@ -1358,14 +1472,14 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     fn open_sync_socks5_proxy(
         &self,
         target_host: String,
         target_port: u16,
         is_https: bool,
         proxy: &Proxy,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         let has_auth: bool = proxy.get_username().is_some() && proxy.get_password().is_some();
         if let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password())
             && (u.len() > usize::from(u8::MAX) || p.len() > usize::from(u8::MAX))
@@ -1459,7 +1573,7 @@ impl HttpRequest {
             let dns: ServerName<'static> = Self::server_name_for_host(&target_host)?;
             let session: ClientConnection = ClientConnection::new(tls_cfg, dns)
                 .map_err(|e: Error| RequestError::Request(e.to_string()))?;
-            let proxy_box: BoxReadWrite = Box::new(tcp);
+            let proxy_box: Box<dyn ReadWrite> = Box::new(tcp);
             let tunnel: SyncProxyTunnelStream = SyncProxyTunnelStream::new(proxy_box, Vec::new());
             return Ok(Box::new(StreamOwned::new(session, tunnel)));
         }
@@ -1478,7 +1592,7 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     async fn open_async_proxy_stream(
         &self,
         target_host: String,
@@ -1486,7 +1600,7 @@ impl HttpRequest {
         is_https: bool,
         proxy: &Proxy,
         enable_h2: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         match *proxy.get_proxy_type() {
             ProxyType::Http | ProxyType::Https => {
                 self.open_async_http_proxy(target_host, target_port, is_https, proxy, enable_h2)
@@ -1511,7 +1625,7 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     async fn open_async_http_proxy(
         &self,
         target_host: String,
@@ -1519,23 +1633,24 @@ impl HttpRequest {
         is_https: bool,
         proxy: &Proxy,
         enable_h2: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         let connect_request: String =
             Self::build_connect_request(&target_host, target_port, proxy)?;
         let tcp: tokio::net::TcpStream = self
             .connect_async_tcp(proxy.get_host(), proxy.get_port())
             .await?;
-        let mut proxy_stream: BoxAsyncReadWrite = if proxy.get_proxy_type() == &ProxyType::Https {
-            let connector: TlsConnector = TlsConnector::from(self.tls_client_config());
-            let dns: ServerName<'static> = Self::server_name_for_host(proxy.get_host())?;
-            let tls: TlsStream<tokio::net::TcpStream> = connector
-                .connect(dns, tcp)
-                .await
-                .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
-            Box::new(tls)
-        } else {
-            Box::new(tcp)
-        };
+        let mut proxy_stream: Box<dyn AsyncReadWrite> =
+            if proxy.get_proxy_type() == &ProxyType::Https {
+                let connector: TlsConnector = TlsConnector::from(self.tls_client_config());
+                let dns: ServerName<'static> = Self::server_name_for_host(proxy.get_host())?;
+                let tls: TlsStream<tokio::net::TcpStream> = connector
+                    .connect(dns, tcp)
+                    .await
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
+                Box::new(tls)
+            } else {
+                Box::new(tcp)
+            };
         proxy_stream
             .write_all(connect_request.as_bytes())
             .await
@@ -1600,7 +1715,7 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     async fn open_async_socks5_proxy(
         &self,
         target_host: String,
@@ -1608,7 +1723,7 @@ impl HttpRequest {
         is_https: bool,
         proxy: &Proxy,
         enable_h2: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         let has_auth: bool = proxy.get_username().is_some() && proxy.get_password().is_some();
         if let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password())
             && (u.len() > usize::from(u8::MAX) || p.len() > usize::from(u8::MAX))
@@ -1717,7 +1832,7 @@ impl HttpRequest {
             };
             let connector: TlsConnector = TlsConnector::from(tls_cfg);
             let dns: ServerName<'static> = Self::server_name_for_host(&target_host)?;
-            let proxy_box: BoxAsyncReadWrite = Box::new(tcp);
+            let proxy_box: Box<dyn AsyncReadWrite> = Box::new(tcp);
             let tunnel: ProxyTunnelStream = ProxyTunnelStream::new(proxy_box, Vec::new());
             let tls: TlsStream<ProxyTunnelStream> = connector
                 .connect(dns, tunnel)

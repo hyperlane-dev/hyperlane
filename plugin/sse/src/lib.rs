@@ -22,10 +22,10 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
-    hash::Hasher,
+    hash::{BuildHasherDefault, Hasher},
     str::from_utf8,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,
@@ -36,11 +36,13 @@ use std::{
 
 use {
     hyperlane::{
-        CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64, ResponseData, ResponseError,
-        Stream, XxHash3_64, hash_map_xx_hash3_64,
+        CACHE_CONTROL, CONTENT_TYPE, Context, ResponseError, Stream,
         tokio::{
             select,
-            sync::broadcast::{self, Receiver, Sender, error::RecvError},
+            sync::broadcast::{
+                self, Receiver, Sender,
+                error::{RecvError, TryRecvError},
+            },
             time::{Instant, Interval, MissedTickBehavior, interval},
         },
     },

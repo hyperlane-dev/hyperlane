@@ -33,7 +33,7 @@ pub(crate) fn hyperlane_macro(attr: TokenStream, item: TokenStream) -> TokenStre
                 ::hyperlane::HookType::assert_unique_order(hooks.clone());
                 hooks.sort_by_key(|hook: &::hyperlane::HookType| hook.try_get_order());
                 for hook in hooks {
-                    #var_name.handle_hook(hook.clone());
+                    #var_name.handle_hook(hook);
                 }
             });
         }

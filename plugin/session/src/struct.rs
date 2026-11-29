@@ -29,6 +29,61 @@ pub struct SessionConfig {
     pub(crate) signing_secret: Option<Vec<u8>>,
 }
 
+/// Thread-safe handle stored in Hyperlane [`Context`] allowing handlers to read and mutate the active session.
+#[derive(Clone, Debug)]
+pub struct SessionHandle {
+    /// Shared per-request handle state.
+    pub(crate) inner: Arc<SessionHandleInner>,
+}
+
+/// High-concurrency 64-way sharded bounded in-memory [`SessionStore`].
+#[derive(Clone)]
+pub struct InMemorySessionStore {
+    /// Shared sharded store state.
+    pub(crate) inner: Arc<InMemorySessionStoreInner>,
+}
+
+/// Process-wide [`SessionPlugin`] singleton storing [`SessionConfig`] and a pluggable [`SessionStore`].
+#[derive(Clone)]
+pub struct SessionPlugin {
+    /// Cookie, signing, and TTL configuration.
+    pub(crate) config: SessionConfig,
+    /// Backing session store.
+    pub(crate) store: Arc<dyn SessionStore>,
+    /// Precompiled HMAC key and `Set-Cookie` templates.
+    pub(crate) compiled: Arc<SessionCompiled>,
+    /// Optional direct handle to the built-in [`InMemorySessionStore`] bypassing boxed async futures.
+    pub(crate) fast_store: Option<InMemorySessionStore>,
+}
+
+/// Opt-in request middleware loading the incoming session cookie into [`SessionHandle`].
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-85)]
+pub struct SessionRequestHook;
+
+/// Opt-in response middleware persisting modified/regenerated/destroyed sessions and emitting `Set-Cookie`.
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::response_middleware(-70)]
+pub struct SessionResponseHook;
+
+/// Fast zero-allocation 8-byte-word FxHash hasher for internal session shard maps.
+#[derive(Default)]
+pub(crate) struct SessionFxHasher {
+    /// Running 64-bit hash state.
+    pub(crate) hash: u64,
+}
+
+/// Zero-size [`BuildHasher`] producing [`SessionFxHasher`] instances.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SessionFxBuildHasher;
+
+/// Cache-line-aligned session shard preventing false sharing between concurrent readers and writers.
+#[repr(align(64))]
+pub(crate) struct SessionShard {
+    /// Lock-protected map of session IDs to stored snapshots.
+    pub(crate) map: RwLock<SessionFxHashMap<String, StoredSession>>,
+}
+
 /// Mutable per-request session state tracking dirty writes, regeneration, and destruction.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionState {
@@ -64,13 +119,6 @@ pub(crate) struct SessionHandleInner {
     pub(crate) state: Mutex<SessionState>,
 }
 
-/// Thread-safe handle stored in Hyperlane [`Context`] allowing handlers to read and mutate the active session.
-#[derive(Clone, Debug)]
-pub struct SessionHandle {
-    /// Shared per-request handle state.
-    pub(crate) inner: Arc<SessionHandleInner>,
-}
-
 /// Internal record stored inside each shard of [`InMemorySessionStore`].
 #[derive(Clone)]
 pub(crate) struct StoredSession {
@@ -86,15 +134,8 @@ pub(crate) struct InMemorySessionStoreInner {
     pub(crate) max_sessions: usize,
     /// Lock-free active session counter.
     pub(crate) count: AtomicUsize,
-    /// 64-way lock-striped session tables.
-    pub(crate) shards: SessionShardArray,
-}
-
-/// High-concurrency 64-way sharded bounded in-memory [`SessionStore`].
-#[derive(Clone)]
-pub struct InMemorySessionStore {
-    /// Shared sharded store state.
-    pub(crate) inner: Arc<InMemorySessionStoreInner>,
+    /// 64-way cache-aligned lock-striped session tables.
+    pub(crate) shards: Box<[SessionShard; SESSION_SHARD_COUNT]>,
 }
 
 /// Precompiled cookie template and HMAC key states derived once from [`SessionConfig`].
@@ -110,27 +151,6 @@ pub(crate) struct SessionCompiled {
     pub(crate) clear_cookie: String,
     /// Whether `CookieBuilder::try_build` accepted the configured name and attributes.
     pub(crate) valid_cookie_config: bool,
+    /// Whether the configured cookie name is a valid RFC 6265 token.
+    pub(crate) valid_cookie_name: bool,
 }
-
-/// Process-wide [`SessionPlugin`] singleton storing [`SessionConfig`] and a pluggable [`SessionStore`].
-#[derive(Clone)]
-pub struct SessionPlugin {
-    /// Cookie, signing, and TTL configuration.
-    pub(crate) config: SessionConfig,
-    /// Backing session store.
-    pub(crate) store: SharedSessionStore,
-    /// Precompiled HMAC key and `Set-Cookie` templates.
-    pub(crate) compiled: Arc<SessionCompiled>,
-    /// Optional direct handle to the built-in [`InMemorySessionStore`] bypassing boxed async futures.
-    pub(crate) fast_store: Option<InMemorySessionStore>,
-}
-
-/// Opt-in request middleware loading the incoming session cookie into [`SessionHandle`].
-#[derive(Clone, Copy, Debug, Default)]
-#[hyperlane::request_middleware(-85)]
-pub struct SessionRequestHook;
-
-/// Opt-in response middleware persisting modified/regenerated/destroyed sessions and emitting `Set-Cookie`.
-#[derive(Clone, Copy, Debug, Default)]
-#[hyperlane::response_middleware(-70)]
-pub struct SessionResponseHook;

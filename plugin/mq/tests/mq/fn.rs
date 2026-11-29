@@ -74,3 +74,46 @@ async fn test_mq_ttl_expiration_drops_stale_messages() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn test_mq_head_of_line_pinned_receipt_compacts_deadlines_and_reclaims() {
+    let mut cfg: MqConfig = MqConfig::default();
+    cfg.set_max_queue_len(512).set_visibility_timeout_ms(60);
+    let broker: InMemoryBroker = InMemoryBroker::new(cfg);
+    let _: u64 = broker
+        .publish(MqMessage::new("pinned", b"hold-me".to_vec()))
+        .await
+        .unwrap();
+    let held: MqDelivery = broker
+        .consume("pinned", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    for idx in 0..200usize {
+        let _: u64 = broker
+            .publish(MqMessage::new("pinned", format!("m-{idx}").into_bytes()))
+            .await
+            .unwrap();
+        let delivery: MqDelivery = broker
+            .consume("pinned", DEFAULT_MQ_GROUP)
+            .await
+            .unwrap()
+            .unwrap();
+        broker.ack(delivery.get_receipt_id()).await.unwrap();
+    }
+    let stats_mid: MqStats = broker.stats("pinned", DEFAULT_MQ_GROUP).await.unwrap();
+    assert_eq!(stats_mid.get_in_flight(), 1usize);
+    assert_eq!(stats_mid.get_acked_total(), 200u64);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let reclaimed: MqDelivery = broker
+        .consume("pinned", DEFAULT_MQ_GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.get_message().get_payload().as_slice(), b"hold-me");
+    assert_eq!(
+        broker.ack(held.get_receipt_id()).await,
+        Err(MqError::UnknownDelivery)
+    );
+    broker.ack(reclaimed.get_receipt_id()).await.unwrap();
+}

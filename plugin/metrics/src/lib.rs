@@ -20,11 +20,12 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
+    collections::VecDeque,
     fmt::{self, Write},
     str::from_utf8,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -32,8 +33,7 @@ use std::{
 use {
     hyperlane::{
         AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus,
-        Request, RequestHeadersValue, ResponseData, ResponseError, ServerHook, Status, Stream,
-        hash_map_xx_hash3_64,
+        Request, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };

@@ -1,4 +1,3 @@
-mod aliases;
 mod constants;
 mod http2;
 mod http3;
@@ -13,8 +12,7 @@ mod uring;
 #[cfg(target_os = "linux")]
 pub(crate) use uring::*;
 pub(crate) use {
-    aliases::*, constants::*, http2::*, http3::*, inline::*, pump::*, request::*, response::*,
-    transport::*,
+    constants::*, http2::*, http3::*, inline::*, pump::*, request::*, response::*, transport::*,
 };
 
 use super::*;

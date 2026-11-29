@@ -61,13 +61,20 @@ pub struct RpcConfig {
     pub(crate) max_batch_size: usize,
 }
 
-/// Thread-safe registry mapping JSON-RPC method names to async handlers with `XxHash3_64` lookup.
+/// Zero-allocation multiplicative 64-bit hasher for JSON-RPC method table lookups.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxHasher {
+    /// Running 64-bit hash accumulator.
+    pub(crate) state: u64,
+}
+
+/// Thread-safe registry mapping JSON-RPC method names to async handlers with zero-allocation lookup.
 #[derive(Clone)]
 pub struct RpcRouter {
     /// Registered method handlers keyed by method name.
-    pub(crate) methods: HashMapXxHash3_64<String, RpcHandler>,
+    pub(crate) methods: RpcMethodMap,
     /// Registered interceptors invoked before each method call.
-    pub(crate) interceptors: Vec<SharedRpcInterceptor>,
+    pub(crate) interceptors: Vec<Arc<dyn RpcInterceptor>>,
 }
 
 /// Process-wide [`RpcPlugin`] registry holding [`RpcConfig`] and an immutable [`RpcRouter`].
@@ -79,34 +86,34 @@ pub struct RpcPlugin {
     pub(crate) router: RpcRouter,
 }
 
-/// Zero-copy borrowed string wrapper enabling `Option<BorrowedStr<'a>>` to borrow directly from JSON slices.
-#[derive(Deserialize)]
-#[serde(transparent)]
-pub(crate) struct BorrowedStr<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
+/// Zero-copy visitor decoding [`RpcFieldKey`] without string allocations.
+pub(crate) struct RpcFieldKeyVisitor;
+
+/// Zero-copy visitor decoding [`LenientStr`] without `serde` content buffering.
+pub(crate) struct LenientStrVisitor;
+
+/// Zero-copy visitor decoding [`LenientId`] without `#[serde(untagged)]` buffering.
+pub(crate) struct LenientIdVisitor;
+
+/// Zero-copy streaming visitor decoding [`BorrowedBatchItem`] in a single pass.
+pub(crate) struct BorrowedBatchItemVisitor;
 
 /// Zero-copy borrowed JSON-RPC 2.0 request envelope avoiding intermediate `Value` and `String` allocations.
-#[derive(Deserialize)]
 pub(crate) struct BorrowedRpcRequest<'a> {
     /// Borrowed protocol version string (must equal `"2.0"`).
-    #[serde(default, borrow)]
-    pub(crate) jsonrpc: Option<BorrowedStr<'a>>,
+    pub(crate) jsonrpc: Option<Cow<'a, str>>,
     /// Borrowed target RPC method name.
-    #[serde(default, borrow)]
-    pub(crate) method: Option<BorrowedStr<'a>>,
+    pub(crate) method: Option<Cow<'a, str>>,
     /// Optional positional array or named object parameters.
-    #[serde(default)]
     pub(crate) params: Option<Value>,
     /// Correlation identifier (`None` marks a notification).
-    #[serde(default)]
     pub(crate) id: Option<RpcId>,
 }
 
 /// Compact outgoing JSON-RPC 2.0 response serialized directly with static envelope framing.
 pub(crate) struct CompactRpcResponse {
-    /// Success result value (`None` on error).
-    pub(crate) result: Option<Value>,
-    /// Structured error object (`None` on success).
-    pub(crate) error: Option<RpcError>,
+    /// Response body payload (`result`, dynamic `error`, or pre-serialized static `error`).
+    pub(crate) body: CompactRpcBody,
     /// Echoed correlation identifier.
     pub(crate) id: RpcId,
 }

@@ -59,24 +59,91 @@ pub async fn execute_fmt(target_root: &Path, check: bool) -> io::Result<Hyperlan
 /// - `(String, usize)` - Tuple of `(formatted_source, normalized_attribute_count)`.
 #[must_use]
 pub fn format_hyperlane_attributes_in_source(source: &str) -> (String, usize) {
-    let mut out: String = String::with_capacity(source.len());
+    let mut scratch: String = String::new();
+    format_hyperlane_attributes_with_scratch(source, &mut scratch)
+}
+
+/// Normalizes single-line Hyperlane attributes in `source` while reusing `scratch` across lines.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Rust source code.
+/// - `&mut String` - Reusable scratch buffer for normalizing candidate attribute lines.
+///
+/// # Returns
+///
+/// - `(String, usize)` - Tuple of `(formatted_source, normalized_attribute_count)`.
+fn format_hyperlane_attributes_with_scratch(source: &str, scratch: &mut String) -> (String, usize) {
+    let has_crlf: bool = source.contains(FMT_CRLF);
     let mut hits: usize = 0;
-    let ends_with_newline: bool = source.ends_with('\n');
-    let lines: Vec<&str> = source.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let formatted_line: String = match format_hyperlane_attr_line(line) {
-            Some(next) if next != *line => {
+    if !has_crlf {
+        let mut out: Option<String> = None;
+        let mut offset: usize = 0;
+        for raw_line in source.split_inclusive('\n') {
+            let (line, has_nl): (&str, bool) = match raw_line.strip_suffix('\n') {
+                Some(stripped) => (stripped, true),
+                None => (raw_line, false),
+            };
+            if format_hyperlane_attr_line_into(line, scratch) {
                 hits += 1;
-                next
+                let dst: &mut String = out.get_or_insert_with(|| {
+                    let mut buf: String = String::with_capacity(source.len());
+                    buf.push_str(&source[..offset]);
+                    buf
+                });
+                dst.push_str(scratch.as_str());
+                if has_nl {
+                    dst.push('\n');
+                }
+            } else if let Some(dst) = out.as_mut() {
+                dst.push_str(raw_line);
             }
-            _ => (*line).to_string(),
-        };
-        out.push_str(&formatted_line);
-        if idx + 1 < lines.len() || ends_with_newline {
+            offset += raw_line.len();
+        }
+        return (out.unwrap_or_else(|| source.to_owned()), hits);
+    }
+    let mut out: String = String::with_capacity(source.len());
+    let ends_with_newline: bool = source.ends_with('\n');
+    let mut first: bool = true;
+    for line in source.lines() {
+        if !first {
             out.push('\n');
         }
+        first = false;
+        if format_hyperlane_attr_line_into(line, scratch) {
+            hits += 1;
+            out.push_str(scratch.as_str());
+        } else {
+            out.push_str(line);
+        }
+    }
+    if ends_with_newline && !first {
+        out.push('\n');
     }
     (out, hits)
+}
+
+/// Checks whether `source` requires any Hyperlane attribute or CRLF normalization without allocating output.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Rust source code.
+/// - `&mut String` - Reusable scratch buffer for normalizing candidate attribute lines.
+///
+/// # Returns
+///
+/// - `bool` - `true` if formatting `source` would change its contents.
+fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut String) -> bool {
+    if source.contains(FMT_CRLF) {
+        return true;
+    }
+    for raw_line in source.split_inclusive('\n') {
+        let line: &str = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        if format_hyperlane_attr_line_into(line, scratch) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Formats Hyperlane attributes across all `.rs` files under `root` (or a single `.rs` file).
@@ -98,12 +165,20 @@ pub fn format_hyperlane_attributes_in_workspace(
     files.sort();
     let scanned: usize = files.len();
     let mut changed: Vec<String> = Vec::new();
+    let mut read_buf: String = String::new();
+    let mut scratch: String = String::new();
     for file_path in files {
-        let original: String = fs::read_to_string(&file_path)?;
-        let (formatted, _): (String, usize) = format_hyperlane_attributes_in_source(&original);
-        if formatted != original {
-            changed.push(file_path.display().to_string());
-            if !check {
+        read_buf.clear();
+        let _: usize = File::open(&file_path)?.read_to_string(&mut read_buf)?;
+        if check {
+            if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
+                changed.push(file_path.display().to_string());
+            }
+        } else if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
+            let (formatted, _): (String, usize) =
+                format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch);
+            if formatted != read_buf {
+                changed.push(file_path.display().to_string());
                 fs::write(&file_path, formatted)?;
             }
         }
@@ -175,8 +250,19 @@ fn collect_rs_files(path: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> io::R
     }
     for entry_res in fs::read_dir(path)? {
         let entry: DirEntry = entry_res?;
+        let file_type: FileType = entry.file_type()?;
         let child: PathBuf = entry.path();
-        if child.is_dir() {
+        let is_dir: bool = if file_type.is_symlink() {
+            child.is_dir()
+        } else {
+            file_type.is_dir()
+        };
+        if is_dir {
+            if let Some(name) = entry.file_name().to_str()
+                && FMT_SKIP_DIRS.contains(&name)
+            {
+                continue;
+            }
             collect_rs_files(&child, false, out)?;
         } else if child.extension().and_then(OsStr::to_str) == Some(FMT_EXT_RS) {
             out.push(child);
@@ -185,60 +271,69 @@ fn collect_rs_files(path: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> io::R
     Ok(())
 }
 
-/// Normalizes a single-line Hyperlane attribute if `line` matches `#[<hyperlane_attr>(...)]`.
+/// Normalizes a single-line Hyperlane attribute into `scratch` if `line` matches `#[<hyperlane_attr>(...)]` and changed.
 ///
 /// # Arguments
 ///
 /// - `&str` - Single source line.
+/// - `&mut String` - Reusable scratch buffer populated with the normalized line when `true` is returned.
 ///
 /// # Returns
 ///
-/// - `Option<String>` - Normalized line when it is a recognized single-line Hyperlane attribute.
-fn format_hyperlane_attr_line(line: &str) -> Option<String> {
+/// - `bool` - `true` when `line` is a recognized single-line Hyperlane attribute whose normalized text differs from `line`.
+fn format_hyperlane_attr_line_into(line: &str, scratch: &mut String) -> bool {
     let trimmed_start: &str = line.trim_start();
-    let indent_len: usize = line.len() - trimmed_start.len();
-    let indent: &str = &line[..indent_len];
+    if !trimmed_start.starts_with("#[") {
+        return false;
+    }
     let trimmed: &str = trimmed_start.trim_end();
-    if !trimmed.starts_with("#[") || !trimmed.ends_with(']') {
-        return None;
+    if !trimmed.ends_with(']') {
+        return false;
     }
     let body: &str = &trimmed[2..trimmed.len() - 1];
-    let open_paren: usize = body.find('(')?;
     if !body.ends_with(')') {
-        return None;
+        return false;
     }
+    let Some(open_paren) = body.find('(') else {
+        return false;
+    };
     let raw_path: &str = body[..open_paren].trim();
     let attr_ident: &str = raw_path.rsplit("::").next().unwrap_or(raw_path).trim();
-    if !HYPERLANE_ATTR_NAMES.contains(&attr_ident) {
-        return None;
+    if HYPERLANE_ATTR_NAMES.binary_search(&attr_ident).is_err() {
+        return false;
     }
+    let indent_len: usize = line.len() - trimmed_start.len();
+    let indent: &str = &line[..indent_len];
     let raw_args: &str = &body[open_paren + 1..body.len() - 1];
-    let norm_args: String = normalize_attr_arg_list(raw_args);
-    Some(format!("{indent}#[{raw_path}({norm_args})]"))
+    scratch.clear();
+    scratch.reserve(line.len());
+    scratch.push_str(indent);
+    scratch.push_str("#[");
+    scratch.push_str(raw_path);
+    scratch.push('(');
+    normalize_attr_arg_list_into(raw_args, scratch);
+    scratch.push_str(")]");
+    scratch.as_str() != line
 }
 
-/// Normalizes spacing around commas and outer parentheses in a single-line attribute argument list while preserving string literals verbatim.
+/// Normalizes spacing around commas and outer parentheses in a single-line attribute argument list directly into `out`.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw argument slice inside `(...)`.
-///
-/// # Returns
-///
-/// - `String` - Normalized argument list.
-fn normalize_attr_arg_list(raw: &str) -> String {
+/// - `&mut String` - Destination string receiving the normalized argument list.
+fn normalize_attr_arg_list_into(raw: &str, out: &mut String) {
     let trimmed: &str = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return;
     }
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur: String = String::new();
+    let mut part_start: usize = 0;
+    let mut emitted: usize = 0;
     let mut in_string: bool = false;
     let mut escaped: bool = false;
     let mut depth: usize = 0;
-    for ch in trimmed.chars() {
+    for (idx, ch) in trimmed.char_indices() {
         if in_string {
-            cur.push(ch);
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
@@ -251,29 +346,32 @@ fn normalize_attr_arg_list(raw: &str) -> String {
         match ch {
             '"' => {
                 in_string = true;
-                cur.push(ch);
             }
             '(' | '[' | '{' => {
                 depth += 1;
-                cur.push(ch);
             }
             ')' | ']' | '}' => {
                 depth = depth.saturating_sub(1);
-                cur.push(ch);
             }
             ',' if depth == 0 => {
-                let piece: String = cur.trim().to_string();
+                let piece: &str = trimmed[part_start..idx].trim();
                 if !piece.is_empty() {
-                    parts.push(piece);
+                    if emitted > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(piece);
+                    emitted += 1;
                 }
-                cur.clear();
+                part_start = idx + 1;
             }
-            _ => cur.push(ch),
+            _ => {}
         }
     }
-    let tail: String = cur.trim().to_string();
+    let tail: &str = trimmed[part_start..].trim();
     if !tail.is_empty() {
-        parts.push(tail);
+        if emitted > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(tail);
     }
-    parts.join(", ")
 }

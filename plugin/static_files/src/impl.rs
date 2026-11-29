@@ -1,5 +1,152 @@
 use super::*;
 
+/// Implements [`Hasher`] for [`FxHasher`] with zero heap allocations and 8-byte word mixing.
+impl Hasher for FxHasher {
+    /// Finalizes the 64-bit hash state.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Finalized 64-bit hash.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+
+    /// Mixes `bytes` into the hash state 8 bytes at a time without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
+        }
+        *state = h;
+    }
+
+    /// Mixes a single `u8` byte directly into the hash state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Input byte.
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        let Self { state } = self;
+        *state = (state.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_HASH_K);
+    }
+}
+
+/// Prebuilt HTTP/1.1 wire buffer helpers for [`CachedFile`].
+impl CachedFile {
+    /// Builds a complete serialized HTTP/1.1 wire buffer for this cached file with `status` and `include_body`.
+    ///
+    /// # Arguments
+    ///
+    /// - `HttpStatus` - Response HTTP status (`Ok` or `NotModified`).
+    /// - `&str` - Configured `Cache-Control` header value.
+    /// - `bool` - Whether to include file body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Arc<[u8]>` - Immutable serialized HTTP/1.1 wire bytes.
+    fn build_wire(&self, status: HttpStatus, cache_control: &str, include_body: bool) -> Arc<[u8]> {
+        let Self {
+            bytes,
+            etag,
+            content_type,
+            content_encoding,
+            ..
+        } = self;
+        let mut resp: Response = Response::default();
+        resp.set_status_code(status.code())
+            .set_header(CONTENT_TYPE, *content_type)
+            .set_header(ETAG, etag)
+            .set_header(ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
+        if !cache_control.is_empty() {
+            resp.set_header(CACHE_CONTROL, cache_control);
+        }
+        if let Some(enc) = *content_encoding {
+            resp.set_header(CONTENT_ENCODING, enc)
+                .set_header(VARY, VARY_ACCEPT_ENCODING);
+        }
+        if include_body {
+            resp.set_body(bytes.as_ref());
+        }
+        let wire: Vec<u8> = resp.build();
+        Arc::from(wire.into_boxed_slice())
+    }
+
+    /// Returns the lazily built zero-copy HTTP/1.1 `200 OK` wire response for `GET`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Configured `Cache-Control` header value.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Prebuilt HTTP/1.1 wire response bytes.
+    #[inline]
+    pub(crate) fn get_wire_ok(&self, cache_control: &str) -> &[u8] {
+        let Self { wire_ok, .. } = self;
+        wire_ok
+            .get_or_init(|| self.build_wire(HttpStatus::Ok, cache_control, true))
+            .as_ref()
+    }
+
+    /// Returns the lazily built zero-copy HTTP/1.1 `200 OK` wire response for `HEAD`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Configured `Cache-Control` header value.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Prebuilt HTTP/1.1 wire response bytes.
+    #[inline]
+    pub(crate) fn get_wire_head(&self, cache_control: &str) -> &[u8] {
+        let Self { wire_head, .. } = self;
+        wire_head
+            .get_or_init(|| self.build_wire(HttpStatus::Ok, cache_control, false))
+            .as_ref()
+    }
+
+    /// Returns the lazily built zero-copy HTTP/1.1 `304 Not Modified` wire response.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Configured `Cache-Control` header value.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Prebuilt HTTP/1.1 wire response bytes.
+    #[inline]
+    pub(crate) fn get_wire_304(&self, cache_control: &str) -> &[u8] {
+        let Self { wire_304, .. } = self;
+        wire_304
+            .get_or_init(|| self.build_wire(HttpStatus::NotModified, cache_control, false))
+            .as_ref()
+    }
+}
+
 /// Inherent constructors and builders for [`StaticFilesConfig`].
 impl StaticFilesConfig {
     /// Creates a [`StaticFilesConfig`] serving files from `root_dir` mounted at `"/"`.
@@ -116,8 +263,10 @@ impl StaticFilesRuntime {
         } else {
             format!("/{}", trimmed.trim_end_matches('/'))
         };
-        let cache_shards: StaticCacheShardArray =
-            Box::new(from_fn(|_: usize| RwLock::new(hash_map_xx_hash3_64())));
+        let cache_shards: Box<[StaticCacheShard; STATIC_CACHE_SHARDS]> =
+            Box::new(from_fn(|_: usize| StaticCacheShard {
+                map: RwLock::new(HashMap::default()),
+            }));
         Ok(Self {
             inner: Arc::new(StaticFilesRuntimeInner {
                 config,
@@ -224,6 +373,9 @@ impl StaticFilesRuntime {
             etag,
             content_type,
             content_encoding,
+            wire_ok: OnceLock::new(),
+            wire_head: OnceLock::new(),
+            wire_304: OnceLock::new(),
         }))
     }
 
@@ -344,7 +496,7 @@ impl StaticFilesRuntime {
                 .map_or(0, |f: &Arc<CachedFile>| f.bytes.len());
         if entry.raw.bytes.len() <= max_file_cache
             && inner.cached_bytes.load(Ordering::Relaxed) + entry_bytes <= max_cache
-            && let Ok(mut guard) = inner.cache_shards[shard_idx].write()
+            && let Ok(mut guard) = inner.cache_shards[shard_idx].map.write()
         {
             if let Some(prev) = guard.insert(cache_key.to_owned(), Arc::clone(&entry)) {
                 let prev_bytes: usize = prev.raw.bytes.len()
@@ -363,66 +515,64 @@ impl StaticFilesRuntime {
         Some(Self::select_cached_variant(&entry, enc_mask))
     }
 
-    /// Attempts to serve a static asset for `ctx`, populating status, headers, and body.
+    /// Resolves a matching [`CachedFile`] and `HEAD` flag for the incoming request context.
     ///
     /// # Arguments
     ///
-    /// - `&mut Context` - Incoming request and outgoing response context.
+    /// - `&Context` - Active Hyperlane request context.
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when a static file (or `304`/`206`/`416`) was served; `false` otherwise.
-    pub async fn serve_context(&self, ctx: &mut Context) -> bool {
+    /// - `Option<(Arc<CachedFile>, bool)>` - Resolved file and `is_head` flag, or `None` if unmatched.
+    #[inline]
+    async fn resolve_file_for_context(&self, ctx: &Context) -> Option<(Arc<CachedFile>, bool)> {
         let Self { inner } = self;
-        let is_get: bool = ctx.get_request().get_method().is_get();
-        let is_head: bool = ctx.get_request().get_method().is_head();
+        let request: &Request = ctx.get_request();
+        let is_get: bool = request.get_method().is_get();
+        let is_head: bool = !is_get && request.get_method().is_head();
         if !is_get && !is_head {
-            return false;
+            return None;
         }
-        let file: Arc<CachedFile> = {
-            let request: &Request = ctx.get_request();
-            let Some(relative_url) = self.strip_mount(request.get_path()) else {
-                return false;
-            };
-            let Some(safe_rel) =
-                validate_and_decode_relative(relative_url, inner.config.get_allow_dotfiles())
-            else {
-                return false;
-            };
-            let cache_key: &str = safe_rel.as_ref();
-            let enc_mask: u8 = if inner.config.get_serve_precompressed() {
-                get_request_header_back_ref(request, ACCEPT_ENCODING)
-                    .map_or(0, accept_encoding_mask)
-            } else {
-                0
-            };
-            let shard_idx: usize = static_cache_shard_index(cache_key);
-            let cached_hit: Option<Arc<CachedFile>> = if inner.config.get_max_cache_bytes() > 0 {
-                inner.cache_shards[shard_idx].read().ok().and_then(
-                    |guard: RwLockReadGuard<
-                        '_,
-                        HashMapXxHash3_64<String, Arc<CachedRouteEntry>>,
-                    >| {
-                        guard.get(cache_key).map(|entry: &Arc<CachedRouteEntry>| {
-                            Self::select_cached_variant(entry, enc_mask)
-                        })
-                    },
-                )
-            } else {
-                None
-            };
-            if let Some(hit) = cached_hit {
-                hit
-            } else {
-                let Some(loaded) = self
-                    .resolve_and_cache_miss(cache_key, shard_idx, enc_mask)
-                    .await
-                else {
-                    return false;
-                };
-                loaded
-            }
+        let relative_url: &str = self.strip_mount(request.get_path())?;
+        let safe_rel: Cow<'_, str> =
+            validate_and_decode_relative(relative_url, inner.config.get_allow_dotfiles())?;
+        let cache_key: &str = safe_rel.as_ref();
+        let enc_mask: u8 = if inner.config.get_serve_precompressed() {
+            get_request_header_back_ref(request, ACCEPT_ENCODING).map_or(0, accept_encoding_mask)
+        } else {
+            0
         };
+        let shard_idx: usize = static_cache_shard_index(cache_key);
+        let cached_hit: Option<Arc<CachedFile>> = if inner.config.get_max_cache_bytes() > 0 {
+            inner.cache_shards[shard_idx].map.read().ok().and_then(
+                |guard: RwLockReadGuard<'_, StaticCacheShardMap>| {
+                    guard.get(cache_key).map(|entry: &Arc<CachedRouteEntry>| {
+                        Self::select_cached_variant(entry, enc_mask)
+                    })
+                },
+            )
+        } else {
+            None
+        };
+        let file: Arc<CachedFile> = if let Some(hit) = cached_hit {
+            hit
+        } else {
+            self.resolve_and_cache_miss(cache_key, shard_idx, enc_mask)
+                .await?
+        };
+        Some((file, is_head))
+    }
+
+    /// Populates `ctx`'s outgoing response with status, headers, and body for `file`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request/response context.
+    /// - `&CachedFile` - Resolved static file representation.
+    /// - `bool` - Whether the request method is `HEAD`.
+    #[inline]
+    fn populate_response(&self, ctx: &mut Context, file: &CachedFile, is_head: bool) {
+        let Self { inner } = self;
         let is_not_modified: bool = get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH)
             .is_some_and(|inm: &str| if_none_match_matches(inm, &file.etag));
         let total: usize = file.bytes.len();
@@ -447,10 +597,9 @@ impl StaticFilesRuntime {
                 .set_header(VARY, VARY_ACCEPT_ENCODING);
         }
         if is_not_modified {
-            response
-                .set_status_code(HttpStatus::NotModified.code())
-                .set_body(EMPTY_STR);
-            return true;
+            response.set_status_code(HttpStatus::NotModified.code());
+            response.get_mut_body().clear();
+            return;
         }
         if let Some(parsed_range) = range_eval {
             let mut cr_buf: [u8; CONTENT_RANGE_STACK_CAP] = [0u8; CONTENT_RANGE_STACK_CAP];
@@ -460,29 +609,96 @@ impl StaticFilesRuntime {
                     response
                         .set_status_code(HttpStatus::PartialContent.code())
                         .set_header(CONTENT_RANGE, cr_str);
-                    if is_head {
-                        response.set_body(EMPTY_STR);
-                    } else {
-                        response.set_body(&file.bytes[start..=end]);
+                    let body_buf: &mut Vec<u8> = response.get_mut_body();
+                    body_buf.clear();
+                    if !is_head {
+                        body_buf.extend_from_slice(&file.bytes[start..=end]);
                     }
                 }
                 None => {
                     let cr_str: &str = format_unsatisfiable_range_stack(total, &mut cr_buf);
                     response
                         .set_status_code(HttpStatus::RangeNotSatisfiable.code())
-                        .set_header(CONTENT_RANGE, cr_str)
-                        .set_body(EMPTY_STR);
+                        .set_header(CONTENT_RANGE, cr_str);
+                    response.get_mut_body().clear();
                 }
             }
-            return true;
+            return;
         }
         response.set_status_code(HttpStatus::Ok.code());
-        if is_head {
-            response.set_body(EMPTY_STR);
-        } else {
-            response.set_body(file.bytes.as_ref());
+        let body_buf: &mut Vec<u8> = response.get_mut_body();
+        body_buf.clear();
+        if !is_head {
+            body_buf.extend_from_slice(file.bytes.as_ref());
         }
+    }
+
+    /// Attempts to serve a static asset for `ctx`, populating status, headers, and body.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request and outgoing response context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when a static file (or `304`/`206`/`416`) was served; `false` otherwise.
+    pub async fn serve_context(&self, ctx: &mut Context) -> bool {
+        let Some((file, is_head)) = self.resolve_file_for_context(ctx).await else {
+            return false;
+        };
+        self.populate_response(ctx, &file, is_head);
         true
+    }
+
+    /// Serves a matching static asset directly to `stream` using zero-copy prebuilt HTTP/1.1 wire buffers when eligible.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client connection stream.
+    /// - `&mut Context` - Incoming request and outgoing response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` once a static asset was served; `Status::Continue` otherwise.
+    #[inline]
+    pub(crate) async fn serve_and_send_hook(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> Status {
+        let Self { inner } = self;
+        let Some((file, is_head)) = self.resolve_file_for_context(ctx).await else {
+            return Status::Continue;
+        };
+        let resp: &Response = ctx.get_response();
+        let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
+            && resp.get_version().is_http1_1()
+            && resp.get_headers().is_empty()
+            && (resp.get_reason_phrase().is_empty() || resp.get_reason_phrase().as_str() == OK);
+        if can_fast_wire {
+            let cache_control: &str = inner.config.get_cache_control();
+            let is_not_modified: bool =
+                get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH)
+                    .is_some_and(|inm: &str| if_none_match_matches(inm, &file.etag));
+            if is_not_modified {
+                let wire: &[u8] = file.get_wire_304(cache_control);
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                return Status::Reject;
+            }
+            if get_request_header_back_ref(ctx.get_request(), RANGE).is_none() {
+                let wire: &[u8] = if is_head {
+                    file.get_wire_head(cache_control)
+                } else {
+                    file.get_wire_ok(cache_control)
+                };
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                return Status::Reject;
+            }
+        }
+        self.populate_response(ctx, &file, is_head);
+        let wire: Vec<u8> = ctx.get_mut_response().build();
+        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        Status::Reject
     }
 }
 
@@ -517,7 +733,8 @@ impl StaticFilesPlugin {
     ///
     /// - `&StaticFilesRuntime` - Active static file runtime.
     pub fn get_runtime(&self) -> &StaticFilesRuntime {
-        &self.runtime
+        let Self { runtime } = self;
+        runtime
     }
 }
 
@@ -552,11 +769,6 @@ impl ServerHook for StaticFilesHook {
         let Some(plugin) = StaticFilesPlugin::get() else {
             return Status::Continue;
         };
-        if plugin.get_runtime().serve_context(ctx).await {
-            let wire: ResponseData = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
-            return Status::Reject;
-        }
-        Status::Continue
+        plugin.get_runtime().serve_and_send_hook(stream, ctx).await
     }
 }

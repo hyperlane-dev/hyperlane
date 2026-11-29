@@ -141,6 +141,75 @@ impl Default for GatewayConfig {
     }
 }
 
+/// Inherent implementation of [`FastModU64`].
+impl FastModU64 {
+    /// Precomputes a division-free modulo table for `divisor` (clamped to `>= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Positive divisor.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Precomputed modulo helper.
+    pub(crate) fn new(divisor: usize) -> Self {
+        let d: u64 = (divisor.max(1)) as u64;
+        if d.is_power_of_two() {
+            return Self {
+                divisor: d,
+                pow2_mask: d - 1,
+                mult: 0,
+                shift: 0,
+                is_pow2: true,
+            };
+        }
+        let l: u32 = 64 - d.leading_zeros();
+        let mult: u64 = if l <= 63 {
+            let m_full: u128 = ((1u128 << (64 + l)) / u128::from(d)) + 1;
+            (m_full - (1u128 << 64)) as u64
+        } else {
+            0
+        };
+        Self {
+            divisor: d,
+            pow2_mask: 0,
+            mult,
+            shift: l.saturating_sub(1),
+            is_pow2: false,
+        }
+    }
+
+    /// Computes `n % self.divisor` without executing a hardware division instruction.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Dividend.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Remainder in `0..self.divisor`.
+    #[inline(always)]
+    pub(crate) fn rem(&self, n: usize) -> usize {
+        let Self {
+            divisor,
+            pow2_mask,
+            mult,
+            shift,
+            is_pow2,
+        } = *self;
+        let x: u64 = n as u64;
+        if is_pow2 {
+            return (x & pow2_mask) as usize;
+        }
+        if mult == 0 {
+            return (x % divisor) as usize;
+        }
+        let t: u64 = ((u128::from(mult) * u128::from(x)) >> 64) as u64;
+        let q: u64 = (((x - t) >> 1) + t) >> shift;
+        (x - q * divisor) as usize
+    }
+}
+
 /// Inherent implementation of [`TokenBucket`].
 impl TokenBucket {
     /// Builds a lock-free GCRA token-bucket rate limiter from `config`.
@@ -178,10 +247,11 @@ impl TokenBucket {
             epoch,
             tat_ns,
         } = self;
-        let elapsed_ns: u64 = Instant::now()
-            .duration_since(*epoch)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
+        let elapsed: Duration = epoch.elapsed();
+        let elapsed_ns: u64 = elapsed
+            .as_secs()
+            .saturating_mul(NANOS_PER_SECOND)
+            .saturating_add(u64::from(elapsed.subsec_nanos()));
         let max_tat: u64 = elapsed_ns.saturating_add(*burst_tolerance_ns);
         let mut observed: u64 = tat_ns.load(Ordering::Relaxed);
         loop {
@@ -193,7 +263,7 @@ impl TokenBucket {
             match tat_ns.compare_exchange_weak(
                 observed,
                 next_tat,
-                Ordering::AcqRel,
+                Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return true,
@@ -273,7 +343,10 @@ impl CompiledRoute {
         let Self {
             route,
             upstreams,
+            upstreams_mod,
+            upstreams_minus1_mod,
             weighted_ring,
+            weighted_ring_mod,
             cursor,
             ..
         } = self;
@@ -282,15 +355,24 @@ impl CompiledRoute {
             return None;
         }
         let mut now_cache: Option<u64> = None;
+        if len == 1 {
+            let single: &UpstreamRuntime = &upstreams[0];
+            return single.is_available_lazy(&mut now_cache).then_some(single);
+        }
         match route.get_strategy() {
             LoadBalanceStrategy::RoundRobin => {
-                let start: usize = cursor.fetch_add(1, Ordering::Relaxed) % len;
-                let primary: &UpstreamRuntime = upstreams[start].as_ref();
+                let start: usize = upstreams_mod.rem(cursor.fetch_add(1, Ordering::Relaxed));
+                let primary: &UpstreamRuntime = &upstreams[start];
                 if primary.is_available_lazy(&mut now_cache) {
                     return Some(primary);
                 }
-                for offset in 1..len {
-                    let candidate: &UpstreamRuntime = upstreams[(start + offset) % len].as_ref();
+                let mut idx: usize = start;
+                for _ in 1..len {
+                    idx += 1;
+                    if idx == len {
+                        idx = 0;
+                    }
+                    let candidate: &UpstreamRuntime = &upstreams[idx];
                     if candidate.is_available_lazy(&mut now_cache) {
                         return Some(candidate);
                     }
@@ -300,8 +382,7 @@ impl CompiledRoute {
             LoadBalanceStrategy::LeastConnections => {
                 let mut best: Option<&UpstreamRuntime> = None;
                 let mut best_conns: usize = usize::MAX;
-                for node in upstreams {
-                    let candidate: &UpstreamRuntime = node.as_ref();
+                for candidate in upstreams.iter() {
                     if candidate.is_available_lazy(&mut now_cache) {
                         let conns: usize = candidate.active_conns.load(Ordering::Relaxed);
                         if conns < best_conns {
@@ -315,23 +396,22 @@ impl CompiledRoute {
             LoadBalanceStrategy::WeightedRoundRobin => {
                 if !weighted_ring.is_empty() {
                     let ring_slot: usize =
-                        cursor.fetch_add(1, Ordering::Relaxed) % weighted_ring.len();
-                    let candidate: &UpstreamRuntime = upstreams[weighted_ring[ring_slot]].as_ref();
+                        weighted_ring_mod.rem(cursor.fetch_add(1, Ordering::Relaxed));
+                    let candidate: &UpstreamRuntime = &upstreams[weighted_ring[ring_slot] as usize];
                     if candidate.is_available_lazy(&mut now_cache) {
                         return Some(candidate);
                     }
                 }
                 let total_weight: usize = upstreams
                     .iter()
-                    .filter(|node: &&Arc<UpstreamRuntime>| node.is_available_lazy(&mut now_cache))
-                    .map(|node: &Arc<UpstreamRuntime>| node.weight.max(1) as usize)
+                    .filter(|node: &&UpstreamRuntime| node.is_available_lazy(&mut now_cache))
+                    .map(|node: &UpstreamRuntime| node.weight.max(1) as usize)
                     .sum();
                 if total_weight == 0 {
                     return None;
                 }
                 let mut slot: usize = cursor.fetch_add(1, Ordering::Relaxed) % total_weight;
-                for node in upstreams {
-                    let candidate: &UpstreamRuntime = node.as_ref();
+                for candidate in upstreams.iter() {
                     if !candidate.is_available_lazy(&mut now_cache) {
                         continue;
                     }
@@ -344,16 +424,14 @@ impl CompiledRoute {
                 None
             }
             LoadBalanceStrategy::PowerOfTwoChoices => {
-                if len == 1 {
-                    let single: &UpstreamRuntime = upstreams[0].as_ref();
-                    return single.is_available_lazy(&mut now_cache).then_some(single);
-                }
                 let tick: usize = cursor.fetch_add(1, Ordering::Relaxed);
-                let idx_a: usize = tick % len;
-                let step: usize = ((tick.wrapping_mul(P2C_MIX_MULTIPLIER) >> 16) % (len - 1)) + 1;
-                let idx_b: usize = (idx_a + step) % len;
-                let node_a: &UpstreamRuntime = upstreams[idx_a].as_ref();
-                let node_b: &UpstreamRuntime = upstreams[idx_b].as_ref();
+                let idx_a: usize = upstreams_mod.rem(tick);
+                let step: usize =
+                    upstreams_minus1_mod.rem(tick.wrapping_mul(P2C_MIX_MULTIPLIER) >> 16) + 1;
+                let sum: usize = idx_a + step;
+                let idx_b: usize = if sum >= len { sum - len } else { sum };
+                let node_a: &UpstreamRuntime = &upstreams[idx_a];
+                let node_b: &UpstreamRuntime = &upstreams[idx_b];
                 let avail_a: bool = node_a.is_available_lazy(&mut now_cache);
                 let avail_b: bool = node_b.is_available_lazy(&mut now_cache);
                 match (avail_a, avail_b) {
@@ -370,7 +448,6 @@ impl CompiledRoute {
                     (false, true) => Some(node_b),
                     (false, false) => upstreams
                         .iter()
-                        .map(Arc::as_ref)
                         .find(|node: &&UpstreamRuntime| node.is_available_lazy(&mut now_cache)),
                 }
             }
@@ -403,41 +480,50 @@ impl GatewayRuntime {
                 if normalized_host.is_some() {
                     any_host_route = true;
                 }
-                let upstreams: Vec<Arc<UpstreamRuntime>> = route
+                let upstreams: Box<[UpstreamRuntime]> = route
                     .get_upstreams()
                     .iter()
-                    .map(|u: &UpstreamTarget| {
-                        Arc::new(UpstreamRuntime {
-                            base_url: u.get_url().trim_end_matches('/').to_owned(),
-                            weight: u.get_weight().max(1),
-                            active_conns: AtomicUsize::new(0),
-                            consecutive_failures: AtomicU32::new(0),
-                            open_until_ms: AtomicU64::new(0),
-                        })
+                    .map(|u: &UpstreamTarget| UpstreamRuntime {
+                        base_url: u.get_url().trim_end_matches('/').to_owned(),
+                        weight: u.get_weight().max(1),
+                        active_conns: AtomicUsize::new(0),
+                        consecutive_failures: AtomicU32::new(0),
+                        open_until_ms: AtomicU64::new(0),
                     })
-                    .collect();
-                let mut weighted_ring: Vec<usize> = Vec::new();
-                if route.get_strategy() == LoadBalanceStrategy::WeightedRoundRobin {
+                    .collect::<Vec<UpstreamRuntime>>()
+                    .into_boxed_slice();
+                let upstreams_len: usize = upstreams.len();
+                let upstreams_mod: FastModU64 = FastModU64::new(upstreams_len);
+                let upstreams_minus1_mod: FastModU64 =
+                    FastModU64::new(upstreams_len.saturating_sub(1));
+                let mut weighted_ring_vec: Vec<u16> = Vec::new();
+                if route.get_strategy() == LoadBalanceStrategy::WeightedRoundRobin
+                    && upstreams_len <= usize::from(u16::MAX)
+                {
                     let total_weight: usize = upstreams
                         .iter()
-                        .map(|u: &Arc<UpstreamRuntime>| u.weight as usize)
+                        .map(|u: &UpstreamRuntime| u.weight as usize)
                         .sum();
                     if total_weight > 0 && total_weight <= WEIGHTED_RING_MAX_LEN {
-                        weighted_ring.reserve(total_weight);
+                        weighted_ring_vec.reserve(total_weight);
                         for (idx, u) in upstreams.iter().enumerate() {
                             for _ in 0..u.weight {
-                                weighted_ring.push(idx);
+                                weighted_ring_vec.push(idx as u16);
                             }
                         }
                     }
                 }
+                let weighted_ring_mod: FastModU64 = FastModU64::new(weighted_ring_vec.len());
                 let limiter: Option<TokenBucket> = route.get_rate_limit().map(TokenBucket::new);
                 CompiledRoute {
                     route: route.clone(),
                     normalized_prefix,
                     normalized_host,
                     upstreams,
-                    weighted_ring,
+                    upstreams_mod,
+                    upstreams_minus1_mod,
+                    weighted_ring: weighted_ring_vec.into_boxed_slice(),
+                    weighted_ring_mod,
                     cursor: AtomicUsize::new(0),
                     limiter,
                 }
@@ -455,8 +541,8 @@ impl GatewayRuntime {
         });
         Self {
             config,
-            routes: Arc::new(compiled),
-            interceptors: Arc::new(Vec::new()),
+            routes: Arc::from(compiled),
+            interceptors: Arc::from(Vec::new()),
             any_host_route,
         }
     }
@@ -480,12 +566,12 @@ impl GatewayRuntime {
             interceptors,
             any_host_route,
         } = self;
-        let mut list: Vec<SharedGatewayInterceptor> = (*interceptors).clone();
+        let mut list: Vec<Arc<dyn GatewayInterceptor>> = interceptors.to_vec();
         list.push(Arc::new(interceptor));
         Self {
             config,
             routes,
-            interceptors: Arc::new(list),
+            interceptors: Arc::from(list),
             any_host_route,
         }
     }
@@ -530,7 +616,7 @@ impl GatewayRuntime {
         None
     }
 
-    /// Reports whether any route in this runtime matches `ctx` without heap allocations.
+    /// Matches the first compiled route accepting `ctx` without heap allocations.
     ///
     /// # Arguments
     ///
@@ -538,9 +624,9 @@ impl GatewayRuntime {
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when at least one route matches.
+    /// - `Option<&CompiledRoute>` - Matched route, or `None`.
     #[inline]
-    pub(crate) fn has_matching_route(&self, ctx: &Context) -> bool {
+    pub(crate) fn match_route_for_ctx(&self, ctx: &Context) -> Option<&CompiledRoute> {
         let Self { any_host_route, .. } = self;
         let req: &Request = ctx.get_request();
         let host_hdr: Option<&str> = if *any_host_route {
@@ -548,7 +634,7 @@ impl GatewayRuntime {
         } else {
             None
         };
-        self.match_route(host_hdr, req.get_path()).is_some()
+        self.match_route(host_hdr, req.get_path())
     }
 
     /// Selects the next healthy upstream URL for a `(host, path)` pair (useful for inspection/testing).
@@ -580,42 +666,46 @@ impl GatewayRuntime {
     ///
     /// - `bool` - `true` when a route matched and populated `ctx.response`; `false` otherwise.
     pub async fn forward(&self, ctx: &mut Context, peer_ip: Option<&str>) -> bool {
-        let Self {
-            interceptors,
-            any_host_route,
-            ..
-        } = self;
-        let compiled: &CompiledRoute = {
-            let req: &Request = ctx.get_request();
-            let host_for_match: Option<&str> = if *any_host_route {
-                request_header_back(req, HOST)
-            } else {
-                None
-            };
-            let Some(found) = self.match_route(host_for_match, req.get_path()) else {
-                return false;
-            };
-            found
+        let Some(compiled) = self.match_route_for_ctx(ctx) else {
+            return false;
         };
+        self.forward_matched(compiled, ctx, peer_ip).await;
+        true
+    }
+
+    /// Forwards `ctx` using an already-matched [`CompiledRoute`], avoiding duplicate route scans.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledRoute` - Matched gateway route.
+    /// - `&mut Context` - Request and response context.
+    /// - `Option<&str>` - Optional client IP address for `X-Forwarded-For`.
+    pub(crate) async fn forward_matched(
+        &self,
+        compiled: &CompiledRoute,
+        ctx: &mut Context,
+        peer_ip: Option<&str>,
+    ) {
+        let Self { interceptors, .. } = self;
         if let Some(limiter) = &compiled.limiter
             && !limiter.try_acquire()
         {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::TooManyRequests.code())
                 .set_body(&[] as &[u8]);
-            return true;
+            return;
         }
         if ctx.get_request().get_body().len() > self.get_config().get_max_body_size() {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
                 .set_body(&[] as &[u8]);
-            return true;
+            return;
         }
         let Some(upstream) = compiled.select_upstream_ref() else {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::ServiceUnavailable.code())
                 .set_body(&[] as &[u8]);
-            return true;
+            return;
         };
         let target_url: String = build_upstream_url_from_request(
             &upstream.base_url,
@@ -625,7 +715,7 @@ impl GatewayRuntime {
         );
         for interceptor in interceptors.iter() {
             if !interceptor.before_forward(ctx, &target_url) {
-                return true;
+                return;
             }
         }
         let req: &Request = ctx.get_request();
@@ -734,7 +824,6 @@ impl GatewayRuntime {
                     .set_body(&[] as &[u8]);
             }
         }
-        true
     }
 }
 
@@ -822,18 +911,18 @@ impl ServerHook for GatewayHook {
             return Status::Continue;
         };
         let runtime: &GatewayRuntime = plugin.get_runtime();
-        if !runtime.has_matching_route(ctx) {
+        let Some(compiled) = runtime.match_route_for_ctx(ctx) else {
             return Status::Continue;
-        }
+        };
         let peer_ip: Option<String> = stream
             .get_peer_addr()
             .ok()
             .map(|addr: SocketAddr| addr.ip().to_string());
-        if runtime.forward(ctx, peer_ip.as_deref()).await {
-            let wire: ResponseData = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
-            return Status::Reject;
-        }
-        Status::Continue
+        runtime
+            .forward_matched(compiled, ctx, peer_ip.as_deref())
+            .await;
+        let wire: Vec<u8> = ctx.get_mut_response().build();
+        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        Status::Reject
     }
 }

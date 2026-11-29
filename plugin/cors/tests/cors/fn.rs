@@ -146,3 +146,35 @@ fn test_cors_preflight_and_normal_request_headers() {
         Some("https://web.example.com")
     );
 }
+
+#[test]
+fn test_cors_invalid_allow_headers_does_not_reflect_client_headers() {
+    let policy: CompiledCors = CompiledCors::compile(
+        CorsConfig::strict(["https://web.example.com"]).with_allow_headers(["X-Bad\r\nInjected"]),
+    );
+    assert!(!policy.mirror_headers);
+    let mut preflight_ctx: Context = Context::default();
+    preflight_ctx
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://web.example.com".to_owned()]),
+        );
+    preflight_ctx.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    preflight_ctx.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_HEADERS.to_owned(),
+        VecDeque::from(["x-arbitrary-client".to_owned()]),
+    );
+    assert!(policy.apply_request(&mut preflight_ctx));
+    assert_eq!(
+        preflight_ctx
+            .get_response()
+            .try_get_header_back(ACCESS_CONTROL_ALLOW_HEADERS),
+        None
+    );
+}

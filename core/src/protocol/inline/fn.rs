@@ -4,9 +4,9 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `&'static StdRwLock<HashMap<usize, InlineInitFn>>` - The registry lock.
-fn registry() -> &'static StdRwLock<HashMap<usize, InlineInitFn>> {
-    INLINE_HOOK_REGISTRY.get_or_init(|| StdRwLock::new(HashMap::new()))
+/// - `&'static sync::RwLock<HashMap<usize, InlineInitFn>>` - The registry lock.
+fn registry() -> &'static sync::RwLock<HashMap<usize, InlineInitFn>> {
+    INLINE_HOOK_REGISTRY.get_or_init(|| sync::RwLock::new(HashMap::new()))
 }
 
 /// Registers an inline initializer for a [`Hook::factory`] handler address.

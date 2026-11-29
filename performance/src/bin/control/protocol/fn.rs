@@ -326,16 +326,19 @@ pub(crate) async fn serve_http2(stream: Box<dyn Transport>) -> Result<(), String
             .map(|value: &str| value.to_owned());
         let body: Vec<u8> = read_h2_body(request.into_body()).await?;
         let answer: Answer = answer_for(&path, &query, tag.as_deref(), &body);
-        let response: Response<()> = Response::builder()
+        let response: Response<()> = match Response::builder()
             .status(STATUS_OK)
             .header(CONTENT_LENGTH, answer.body.len())
             .body(())
-            .map_err(|error: HttpError| error.to_string())?;
+        {
+            Ok(response) => response,
+            Err(error) => return Err(error.to_string()),
+        };
         let mut send_body: SendStream<Bytes> = match respond.send_response(response, false) {
             Ok(stream) => stream,
             Err(_) => continue,
         };
-        let _: Result<(), Http2Error> = send_body.send_data(Bytes::from(answer.body), true);
+        let _: bool = send_body.send_data(Bytes::from(answer.body), true).is_ok();
     }
     Ok(())
 }
@@ -371,19 +374,18 @@ pub(crate) async fn read_h2_body(mut body: RecvStream) -> Result<Vec<u8>, String
 ///
 /// - `Result<(), String>` - Nothing, or the reason the connection failed.
 pub(crate) async fn serve_http3_connection(connection: Connection) -> Result<(), String> {
-    let mut server: Http3Connection = match builder().build(Http3Transport::new(connection)).await {
-        Ok(server) => server,
-        Err(error) => return Err(error.to_string()),
-    };
-    loop {
-        let resolver: RequestResolver<Http3Transport, Bytes> = match server.accept().await {
-            Ok(Some(resolver)) => resolver,
-            Ok(None) => return Ok(()),
-            Err(_) => return Ok(()),
+    let mut server: Http3Connection =
+        match builder().build(h3_quinn::Connection::new(connection)).await {
+            Ok(server) => server,
+            Err(error) => return Err(error.to_string()),
         };
-        let (request, mut stream) = match resolver.resolve_request().await {
-            Ok(resolved) => resolved,
-            Err(_) => return Ok(()),
+    loop {
+        let (request, mut stream) = match server.accept().await {
+            Ok(Some(resolver)) => match resolver.resolve_request().await {
+                Ok(resolved) => resolved,
+                Err(_) => return Ok(()),
+            },
+            Ok(None) | Err(_) => return Ok(()),
         };
         let path: String = request.uri().path().to_owned();
         let query: String = request.uri().query().unwrap_or_default().to_owned();
@@ -394,11 +396,14 @@ pub(crate) async fn serve_http3_connection(connection: Connection) -> Result<(),
             .map(|value: &str| value.to_owned());
         let body: Vec<u8> = read_h3_body(&mut stream).await?;
         let answer: Answer = answer_for(&path, &query, tag.as_deref(), &body);
-        let response: Response<()> = Response::builder()
+        let response: Response<()> = match Response::builder()
             .status(STATUS_OK)
             .header(CONTENT_LENGTH, answer.body.len())
             .body(())
-            .map_err(|error: HttpError| error.to_string())?;
+        {
+            Ok(response) => response,
+            Err(error) => return Err(error.to_string()),
+        };
         let _: Result<(), StreamError> = stream.send_response(response).await;
         let _: Result<(), StreamError> = stream.send_data(Bytes::from(answer.body)).await;
         let _: Result<(), StreamError> = stream.finish().await;

@@ -43,7 +43,7 @@ fn no_alpn_client_config() -> Arc<ClientConfig> {
     )
 }
 
-pub(crate) fn negotiated_alpn(stream: &ClientTlsStream) -> Option<Vec<u8>> {
+pub(crate) fn negotiated_alpn(stream: &TlsStream<TcpStream>) -> Option<Vec<u8>> {
     stream
         .get_ref()
         .1
@@ -164,7 +164,7 @@ where
 }
 
 pub(crate) async fn tls_exchange(
-    mut stream: ClientTlsStream,
+    mut stream: TlsStream<TcpStream>,
     request: Vec<u8>,
 ) -> io::Result<Vec<u8>> {
     write_bounded(&mut stream, &request).await?;
@@ -195,7 +195,7 @@ pub(crate) async fn tls_exchange(
     Ok(received)
 }
 
-pub(crate) async fn connect_tls(port: u16, alpn: &[u8]) -> io::Result<ClientTlsStream> {
+pub(crate) async fn connect_tls(port: u16, alpn: &[u8]) -> io::Result<TlsStream<TcpStream>> {
     let name: ServerName<'static> =
         ServerName::try_from(TLS_SERVER_NAME).map_err(|error: InvalidDnsNameError| {
             io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
@@ -221,7 +221,7 @@ pub(crate) async fn connect_tls_untrusted(port: u16) -> Result<(), String> {
         .await
         .map_err(|error: io::Error| error.to_string())?;
     let bound: Duration = Duration::from_secs(CONNECT_TIMEOUT_SECS);
-    let outcome: io::Result<ClientTlsStream> = timeout(bound, connector.connect(name, socket))
+    let outcome: io::Result<TlsStream<TcpStream>> = timeout(bound, connector.connect(name, socket))
         .await
         .map_err(|_| "handshake timed out".to_string())?;
     match outcome {
@@ -239,7 +239,7 @@ fn untrusted_client_config(alpn: &[u8]) -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
-pub(crate) async fn connect_tls_without_alpn(port: u16) -> io::Result<ClientTlsStream> {
+pub(crate) async fn connect_tls_without_alpn(port: u16) -> io::Result<TlsStream<TcpStream>> {
     let name: ServerName<'static> =
         ServerName::try_from(TLS_SERVER_NAME).map_err(|error: InvalidDnsNameError| {
             io::Error::new(io::ErrorKind::InvalidInput, error.to_string())

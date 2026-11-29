@@ -224,28 +224,41 @@ impl GrpcFrame {
     /// - `Result<Vec<u8>, GrpcError>` - Wire bytes, or [`GrpcStatus::ResourceExhausted`] on length overflow.
     #[inline]
     pub fn encode(&self, encoding: Compress) -> Result<Vec<u8>, GrpcError> {
+        if matches!(encoding, Compress::Unknown) {
+            let payload: &[u8] = self.get_payload().as_slice();
+            let len_u32: u32 = u32::try_from(payload.len()).map_err(|_| {
+                GrpcError::new(GrpcStatus::ResourceExhausted, ERR_GRPC_MSG_TOO_LARGE)
+            })?;
+            let len_bytes: [u8; 4] = len_u32.to_be_bytes();
+            let mut wire: Vec<u8> = Vec::with_capacity(GRPC_FRAME_HEADER_LEN + payload.len());
+            wire.extend_from_slice(&[0u8, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
+            wire.extend_from_slice(payload);
+            return Ok(wire);
+        }
         let mut wire: Vec<u8> =
             Vec::with_capacity(GRPC_FRAME_HEADER_LEN + self.get_payload().len());
         self.encode_into(encoding, &mut wire)?;
         Ok(wire)
     }
 
-    /// Decodes one 5-byte length-prefixed gRPC wire frame and returns `(frame, bytes_consumed)`.
+    /// Decodes one 5-byte length-prefixed gRPC wire frame with optional spare capacity for in-place re-framing.
     ///
     /// # Arguments
     ///
     /// - `&[u8]` - Raw HTTP/2 request body bytes.
     /// - `Compress` - Negotiated `grpc-encoding` coding (`Compress::Unknown` for identity).
     /// - `usize` - Maximum allowed encoded and decoded payload length.
+    /// - `usize` - Extra spare capacity bytes reserved in the decoded uncompressed `Vec<u8>`.
     ///
     /// # Returns
     ///
     /// - `Result<(Self, usize), GrpcError>` - Decoded frame and consumed byte length.
     #[inline]
-    fn decode_prefix(
+    fn decode_prefix_with_spare(
         raw: &[u8],
         encoding: Compress,
         max_message_size: usize,
+        spare_cap: usize,
     ) -> Result<(Self, usize), GrpcError> {
         if raw.len() < GRPC_FRAME_HEADER_LEN {
             return Err(GrpcError::new(
@@ -273,10 +286,17 @@ impl GrpcFrame {
         }
         let frame_slice: &[u8] = &raw[GRPC_FRAME_HEADER_LEN..body_end];
         if flag == 0 {
+            let payload: Vec<u8> = if spare_cap == 0 {
+                frame_slice.to_vec()
+            } else {
+                let mut buf: Vec<u8> = Vec::with_capacity(declared_len.saturating_add(spare_cap));
+                buf.extend_from_slice(frame_slice);
+                buf
+            };
             return Ok((
                 Self {
                     compressed: false,
-                    payload: frame_slice.to_vec(),
+                    payload,
                 },
                 body_end,
             ));
@@ -322,7 +342,8 @@ impl GrpcFrame {
         encoding: Compress,
         max_message_size: usize,
     ) -> Result<Self, GrpcError> {
-        let (frame, _): (Self, usize) = Self::decode_prefix(raw, encoding, max_message_size)?;
+        let (frame, _): (Self, usize) =
+            Self::decode_prefix_with_spare(raw, encoding, max_message_size, 0)?;
         Ok(frame)
     }
 
@@ -354,7 +375,7 @@ impl GrpcFrame {
                 ));
             }
             let (frame, consumed): (Self, usize) =
-                Self::decode_prefix(&raw[offset..], encoding, max_message_size)?;
+                Self::decode_prefix_with_spare(&raw[offset..], encoding, max_message_size, 0)?;
             frames.push(frame);
             offset = offset.saturating_add(consumed);
         }
@@ -367,6 +388,7 @@ impl Default for GrpcRouter {
     /// Constructs an empty [`GrpcRouter`].
     fn default() -> Self {
         Self {
+            small_methods: Vec::new(),
             methods: hash_map_xx_hash3_64(),
             interceptors: Vec::new(),
         }
@@ -388,12 +410,12 @@ impl GrpcRouter {
     ///
     /// # Arguments
     ///
-    /// - `SharedGrpcInterceptor` - Interceptor implementation.
+    /// - `Arc<dyn GrpcInterceptor>` - Interceptor implementation.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - This router for fluent chaining.
-    pub fn add_interceptor(&mut self, interceptor: SharedGrpcInterceptor) -> &mut Self {
+    pub fn add_interceptor(&mut self, interceptor: Arc<dyn GrpcInterceptor>) -> &mut Self {
         let Self { interceptors, .. } = self;
         interceptors.push(interceptor);
         self
@@ -415,10 +437,54 @@ impl GrpcRouter {
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>, GrpcError>> + Send + 'static,
     {
-        let Self { methods, .. } = self;
+        let Self {
+            small_methods,
+            methods,
+            ..
+        } = self;
+        let path_str: String = path.into();
         let boxed: GrpcHandler = Arc::new(move |payload: Vec<u8>| Box::pin(handler(payload)));
-        methods.insert(path.into(), boxed);
+        methods.insert(path_str.clone(), Arc::clone(&boxed));
+        if methods.len() <= GRPC_SMALL_METHODS_LIMIT {
+            if let Some((_, slot)) = small_methods
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, GrpcHandler)| existing == &path_str)
+            {
+                *slot = boxed;
+            } else {
+                small_methods.push((path_str, boxed));
+            }
+        } else {
+            small_methods.clear();
+        }
         self
+    }
+
+    /// Looks up a registered handler by path, using linear scan for small routers to skip hashing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Full gRPC method path.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&GrpcHandler>` - Borrowed handler if registered.
+    #[inline(always)]
+    fn find_handler(&self, path: &str) -> Option<&GrpcHandler> {
+        let Self {
+            small_methods,
+            methods,
+            ..
+        } = self;
+        if !small_methods.is_empty() {
+            for (registered, handler) in small_methods {
+                if registered.as_str() == path {
+                    return Some(handler);
+                }
+            }
+            return None;
+        }
+        methods.get(path)
     }
 
     /// Reports whether `path` is registered on this router.
@@ -432,8 +498,7 @@ impl GrpcRouter {
     /// - `bool` - `true` when registered.
     #[inline]
     pub fn has_method(&self, path: &str) -> bool {
-        let Self { methods, .. } = self;
-        methods.contains_key(path)
+        self.find_handler(path).is_some()
     }
 
     /// Dispatches one gRPC unary call with interceptor check, frame decoding, optional timeout, and response framing.
@@ -457,27 +522,33 @@ impl GrpcRouter {
         deadline: Option<Duration>,
         config: &GrpcConfig,
     ) -> (GrpcStatus, String, Vec<u8>) {
-        let Self {
-            methods,
-            interceptors,
-        } = self;
+        let Self { interceptors, .. } = self;
         for interceptor in interceptors {
             if let Err(err) = interceptor.before_call(path) {
                 return (err.get_status(), err.encoded_message(), Vec::new());
             }
         }
-        let Some(handler) = methods.get(path) else {
+        let Some(handler) = self.find_handler(path) else {
             return (
                 GrpcStatus::Unimplemented,
                 ERR_GRPC_UNIMPLEMENTED.to_owned(),
                 Vec::new(),
             );
         };
-        let frame: GrpcFrame =
-            match GrpcFrame::decode(raw_body, req_encoding, config.get_max_message_size()) {
-                Ok(decoded) => decoded,
-                Err(err) => return (err.get_status(), err.encoded_message(), Vec::new()),
-            };
+        let spare_cap: usize = if matches!(config.get_compression(), Compress::Unknown) {
+            GRPC_FRAME_HEADER_LEN
+        } else {
+            0
+        };
+        let frame: GrpcFrame = match GrpcFrame::decode_prefix_with_spare(
+            raw_body,
+            req_encoding,
+            config.get_max_message_size(),
+            spare_cap,
+        ) {
+            Ok((decoded, _)) => decoded,
+            Err(err) => return (err.get_status(), err.encoded_message(), Vec::new()),
+        };
         let outcome: Result<Vec<u8>, GrpcError> = match deadline {
             Some(limit) => match timeout(limit, handler(frame.payload)).await {
                 Ok(res) => res,
@@ -603,7 +674,7 @@ impl ServerHook for GrpcHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(&[] as &[u8]);
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -636,6 +707,23 @@ impl ServerHook for GrpcHook {
                 + len_bytes.len()
                 + GRPC_WIRE_END.len()
                 + wire_body.len();
+            if total_len <= GRPC_WIRE_FAST_STACK_CAP {
+                let mut stack: [u8; GRPC_WIRE_FAST_STACK_CAP] = [0u8; GRPC_WIRE_FAST_STACK_CAP];
+                let mut off: usize = 0;
+                stack[off..off + GRPC_WIRE_PREFIX.len()].copy_from_slice(GRPC_WIRE_PREFIX);
+                off += GRPC_WIRE_PREFIX.len();
+                stack[off..off + status_bytes.len()].copy_from_slice(status_bytes);
+                off += status_bytes.len();
+                stack[off..off + GRPC_WIRE_CL.len()].copy_from_slice(GRPC_WIRE_CL);
+                off += GRPC_WIRE_CL.len();
+                stack[off..off + len_bytes.len()].copy_from_slice(len_bytes);
+                off += len_bytes.len();
+                stack[off..off + GRPC_WIRE_END.len()].copy_from_slice(GRPC_WIRE_END);
+                off += GRPC_WIRE_END.len();
+                stack[off..off + wire_body.len()].copy_from_slice(&wire_body);
+                let _: Result<(), ResponseError> = stream.try_send(&stack[..total_len]).await;
+                return Status::Reject;
+            }
             if total_len <= GRPC_WIRE_STACK_CAP {
                 let mut stack: [u8; GRPC_WIRE_STACK_CAP] = [0u8; GRPC_WIRE_STACK_CAP];
                 let mut off: usize = 0;
@@ -666,7 +754,7 @@ impl ServerHook for GrpcHook {
         if !matches!(config.get_compression(), Compress::Unknown) && status == GrpcStatus::Ok {
             response.set_header(GRPC_ENCODING_HEADER, config.get_compression().as_str());
         }
-        let wire: ResponseData = response.build();
+        let wire: Vec<u8> = response.build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

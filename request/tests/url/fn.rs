@@ -69,7 +69,7 @@ fn test_url_parse_error_display_message() {
 
 #[test]
 fn test_request_headers_alias_is_single_valued_map() {
-    let mut headers: RequestHeaders = hash_map_xx_hash3_64();
+    let mut headers: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
     assert!(headers.is_empty());
     headers.insert("accept".to_string(), "*/*".to_string());
     assert_eq!(headers.len(), 1usize);
@@ -78,9 +78,9 @@ fn test_request_headers_alias_is_single_valued_map() {
 
 #[test]
 fn test_request_result_alias_carries_request_error() {
-    let result: RequestResult = Err(RequestError::Request("boom".to_string()));
+    let result: Result<HttpResponse, RequestError> = Err(RequestError::Request("boom".to_string()));
     assert!(result.is_err());
-    let ok: RequestResult = Ok(HttpResponse::default());
+    let ok: Result<HttpResponse, RequestError> = Ok(HttpResponse::default());
     assert!(ok.is_ok());
 }
 

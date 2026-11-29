@@ -22,6 +22,29 @@ pub(crate) const ORIGIN_SCHEME_SEP: &str = "://";
 /// Stack buffer capacity for zero-allocation ASCII lowercasing of incoming origins.
 pub(crate) const ORIGIN_LOWER_STACK_CAP: usize = 128;
 
+/// Maximum exact-origin allowlist size scanned linearly without hashing on [`CompiledCors`].
+pub(crate) const CORS_SMALL_EXACT_LIMIT: usize = 8;
+
+/// Static HTTP/1.1 preflight `204 No Content` status line and `Access-Control-Allow-Origin: ` prefix.
+pub(crate) const PREFLIGHT_WIRE_STATUS_ORIGIN: &[u8] =
+    b"HTTP/1.1 204 No Content\r\naccess-control-allow-origin: ";
+
+/// CRLF line terminator used for direct preflight wire assembly.
+pub(crate) const PREFLIGHT_WIRE_CRLF: &[u8] = b"\r\n";
+
+/// HTTP/1.1 header name-value separator (`": "`).
+pub(crate) const PREFLIGHT_WIRE_COLON_SPACE: &[u8] = b": ";
+
+/// `Access-Control-Allow-Headers: ` prefix for dynamic mirrored preflight headers.
+pub(crate) const PREFLIGHT_WIRE_ALLOW_HEADERS: &[u8] = b"access-control-allow-headers: ";
+
+/// `Access-Control-Allow-Private-Network: true\r\n` header line.
+pub(crate) const PREFLIGHT_WIRE_PRIVATE_NET: &[u8] =
+    b"access-control-allow-private-network: true\r\n";
+
+/// Stack capacity for zero-allocation preflight wire assembly.
+pub(crate) const PREFLIGHT_WIRE_STACK_CAP: usize = 512;
+
 /// `Vary` token representing the incoming `Origin` header.
 pub(crate) const VARY_ORIGIN: &str = "Origin";
 

@@ -68,6 +68,13 @@ pub(crate) const MSG_PATH_TRAVERSAL: &str = "path traversal sequence rejected";
 /// Violation message when CSRF token is missing or invalid.
 pub(crate) const MSG_CSRF_INVALID: &str = "invalid or missing CSRF token";
 
+/// Whether ARMv8 little-endian `sha2` hardware acceleration is available at compile time.
+pub(crate) const USE_AARCH64_SHA2: bool = cfg!(all(
+    target_arch = "aarch64",
+    target_feature = "sha2",
+    target_endian = "little"
+));
+
 /// SHA-256 initial hash state `H0..H7` per FIPS 180-4.
 pub(crate) const SHA256_INIT: [u32; 8] = [
     0x6a09_e667,
@@ -79,6 +86,91 @@ pub(crate) const SHA256_INIT: [u32; 8] = [
     0x1f83_d9ab,
     0x5be0_cd19,
 ];
+
+/// Two-character lowercase hexadecimal lookup table for every byte `0x00..=0xFF`.
+pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
+    let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = [HEX_DIGITS[i >> 4], HEX_DIGITS[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
+
+/// 256-entry RFC 6265 / RFC 2616 cookie token character validity lookup table.
+pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut c: usize = b'0' as usize;
+    while c <= b'9' as usize {
+        table[c] = true;
+        c += 1;
+    }
+    let mut c: usize = b'A' as usize;
+    while c <= b'Z' as usize {
+        table[c] = true;
+        c += 1;
+    }
+    let mut c: usize = b'a' as usize;
+    while c <= b'z' as usize {
+        table[c] = true;
+        c += 1;
+    }
+    let mut i: usize = 0;
+    while i < COOKIE_TOKEN_PUNCTUATION.len() {
+        table[COOKIE_TOKEN_PUNCTUATION[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+/// SWAR per-byte low-bit mask (`0x01` replicated across 8 bytes).
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR per-byte high-bit mask (`0x80` replicated across 8 bytes).
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR replicated `'.'` byte (`0x2E`) across 8 lanes.
+pub(crate) const SWAR_DOT_MASK: u64 = 0x2E2E_2E2E_2E2E_2E2E;
+
+/// SWAR replicated `'%'` byte (`0x25`) across 8 lanes.
+pub(crate) const SWAR_PCT_MASK: u64 = 0x2525_2525_2525_2525;
+
+/// SWAR replicated `'\\'` byte (`0x5C`) across 8 lanes.
+pub(crate) const SWAR_BSLASH_MASK: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+/// ASCII backslash byte.
+pub(crate) const BYTE_BACKSLASH: u8 = b'\\';
+
+/// ASCII dot byte.
+pub(crate) const BYTE_DOT: u8 = b'.';
+
+/// ASCII percent byte.
+pub(crate) const BYTE_PERCENT: u8 = b'%';
+
+/// ASCII `'0'` byte.
+pub(crate) const BYTE_ZERO: u8 = b'0';
+
+/// ASCII `'2'` byte.
+pub(crate) const BYTE_TWO: u8 = b'2';
+
+/// ASCII `'5'` byte.
+pub(crate) const BYTE_FIVE: u8 = b'5';
+
+/// ASCII `'c'` byte.
+pub(crate) const BYTE_LOWER_C: u8 = b'c';
+
+/// ASCII `'C'` byte.
+pub(crate) const BYTE_UPPER_C: u8 = b'C';
+
+/// ASCII `'e'` byte.
+pub(crate) const BYTE_LOWER_E: u8 = b'e';
+
+/// ASCII `'E'` byte.
+pub(crate) const BYTE_UPPER_E: u8 = b'E';
+
+/// ASCII horizontal tab byte.
+pub(crate) const BYTE_TAB: u8 = b'\t';
 
 /// SHA-256 round constants `K[0..64]` per FIPS 180-4.
 pub(crate) const SHA256_K: [u32; 64] = [

@@ -7,7 +7,7 @@ pub(crate) struct H3DirectState {
     #[get(skip)]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) send_stream: Option<QuicSendStream>,
+    pub(super) send_stream: Option<SendStream>,
     /// Reusable wire buffer holding any backpressured encoded HTTP/3 frame bytes.
     #[get(pub(super))]
     #[get_mut(pub(super))]
@@ -73,13 +73,13 @@ pub(crate) struct H3DirectTransport {
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) state: H3DirectStateHandle,
+    pub(super) state: Arc<Mutex<H3DirectState>>,
 }
 
 /// RAII guard borrowing a pooled boxed HTTP/3 `Stream` and returning it on drop.
 pub(crate) struct H3StreamGuard {
     /// Pooled `(Stream, state)` pair released back to [`H3_STREAM_POOL`] on drop.
-    pub(super) inner: Option<PooledH3Stream>,
+    pub(super) inner: Option<(Stream, Arc<Mutex<H3DirectState>>)>,
 }
 
 /// Shared per-connection atomic flags tracking peer-initiated HTTP/3 critical streams.

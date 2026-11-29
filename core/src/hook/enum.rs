@@ -16,29 +16,29 @@ pub enum HookType {
     ///
     /// - `Option<isize>` - Optional execution priority. The smaller the value,
     ///   the earlier the hook runs.
-    /// - `ServerHookHandlerFactory` - Factory function creating the panic handler.
-    TaskPanic(Option<isize>, ServerHookHandlerFactory),
+    /// - `fn() -> ServerHookHandler` - Factory function creating the panic handler.
+    TaskPanic(Option<isize>, fn() -> ServerHookHandler),
     /// Hook triggered when a request error occurs during HTTP request processing.
     ///
     /// - `Option<isize>` - Optional execution priority. The smaller the value,
     ///   the earlier the hook runs.
-    /// - `ServerHookHandlerFactory` - Factory function creating the error handler.
-    RequestError(Option<isize>, ServerHookHandlerFactory),
+    /// - `fn() -> ServerHookHandler` - Factory function creating the error handler.
+    RequestError(Option<isize>, fn() -> ServerHookHandler),
     /// Hook executed before a request reaches its designated route handler.
     ///
     /// - `Option<isize>` - Optional execution priority. The smaller the value,
     ///   the earlier the hook runs.
-    /// - `ServerHookHandlerFactory` - Factory function creating the middleware handler.
-    RequestMiddleware(Option<isize>, ServerHookHandlerFactory),
+    /// - `fn() -> ServerHookHandler` - Factory function creating the middleware handler.
+    RequestMiddleware(Option<isize>, fn() -> ServerHookHandler),
     /// Hook representing a route handler for a specific path.
     ///
     /// - `&'static str` - The route path pattern handled by this hook.
-    /// - `ServerHookHandlerFactory` - Factory function creating the route handler.
-    Route(&'static str, ServerHookHandlerFactory),
+    /// - `fn() -> ServerHookHandler` - Factory function creating the route handler.
+    Route(&'static str, fn() -> ServerHookHandler),
     /// Hook executed after a route handler but before the response is sent.
     ///
     /// - `Option<isize>` - Optional execution priority. The smaller the value,
     ///   the earlier the hook runs.
-    /// - `ServerHookHandlerFactory` - Factory function creating the middleware handler.
-    ResponseMiddleware(Option<isize>, ServerHookHandlerFactory),
+    /// - `fn() -> ServerHookHandler` - Factory function creating the middleware handler.
+    ResponseMiddleware(Option<isize>, fn() -> ServerHookHandler),
 }

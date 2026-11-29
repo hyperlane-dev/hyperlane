@@ -68,7 +68,7 @@ pub(crate) async fn reply_to_request_error(
     if h1 {
         response.set_header(CONNECTION, CLOSE);
     }
-    let data: ResponseData = response.build();
+    let data: Vec<u8> = response.build();
     if stream.try_send(data).await.is_ok() && h1 {
         let _: Result<(), ResponseError> = stream.try_flush().await;
     }
@@ -78,10 +78,10 @@ pub(crate) async fn reply_to_request_error(
 ///
 /// # Returns
 ///
-/// - `ProtocolResponse<()>` - The 100 Continue response head.
+/// - `http::Response<()>` - The 100 Continue response head.
 #[cold]
-pub(crate) fn continue_response() -> ProtocolResponse<()> {
-    let mut response: ProtocolResponse<()> = ProtocolResponse::new(());
+pub(crate) fn continue_response() -> http::Response<()> {
+    let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::CONTINUE;
     response
 }
@@ -180,6 +180,71 @@ pub fn find_line_end(bytes: &[u8]) -> Option<usize> {
     find_lf_offset(bytes).map(|index: usize| index + 1)
 }
 
+/// Attempts to parse the default `Response::build()` 200 OK head directly from a full wire buffer
+/// without scanning for the header terminator first.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate serialized response bytes (head + optional body).
+/// - `bool` - Whether the incoming request method was `HEAD`.
+///
+/// # Returns
+///
+/// - `Option<(ParsedProtocolHead, usize)>` - Parsed protocol head and body start offset when matched.
+#[inline(always)]
+pub(crate) fn try_parse_fast_200_wire(
+    bytes: &[u8],
+    is_head: bool,
+) -> Option<(ParsedProtocolHead, usize)> {
+    let (prefix_len, rest): (usize, &[u8]) =
+        if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H2_200_PREFIX) {
+            (FAST_PROTOCOL_H2_200_PREFIX.len(), after)
+        } else {
+            let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX)?;
+            (FAST_PROTOCOL_H11_200_PREFIX.len(), after)
+        };
+    let max_digits: usize = rest.len().min(20);
+    let mut digits_len: usize = 0;
+    let mut length: usize = 0;
+    while digits_len < max_digits {
+        let byte: u8 = rest[digits_len];
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        length = length
+            .checked_mul(10)?
+            .checked_add((byte - ZERO_STR_U8) as usize)?;
+        digits_len += 1;
+    }
+    if digits_len == 0 || !rest[digits_len..].starts_with(FAST_PROTOCOL_DEFAULT_SUFFIX) {
+        return None;
+    }
+    let digits: &[u8] = &rest[..digits_len];
+    let body_start: usize = prefix_len + digits_len + FAST_PROTOCOL_DEFAULT_SUFFIX.len();
+    let mut response: http::Response<()> = http::Response::new(());
+    *response.status_mut() = StatusCode::OK;
+    let headers: &mut HeaderMap = response.headers_mut();
+    headers.reserve(2);
+    let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
+        HeaderValue::from_static(static_len)
+    } else {
+        HeaderValue::from_bytes(digits).ok()?
+    };
+    headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_value);
+    headers.append(
+        HeaderName::from_static(CONTENT_TYPE),
+        HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+    );
+    Some((
+        ParsedProtocolHead {
+            response,
+            announced_len: Some(length),
+            suppress_body: is_head,
+        },
+        body_start,
+    ))
+}
+
 /// Attempts to parse the default `Response::build()` 200 OK head layout in one slice check.
 ///
 /// # Arguments
@@ -206,11 +271,11 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
         }
         length = length
             .checked_mul(10)?
-            .checked_add((byte - b'0') as usize)?;
+            .checked_add((byte - ZERO_STR_U8) as usize)?;
     }
-    let mut response: ProtocolResponse<()> = ProtocolResponse::new(());
+    let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::OK;
-    let headers: &mut ProtocolHeaders = response.headers_mut();
+    let headers: &mut HeaderMap = response.headers_mut();
     headers.reserve(2);
     let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
         HeaderValue::from_static(static_len)
@@ -254,7 +319,7 @@ pub(crate) fn parse_protocol_response_head(
     }
     let text: &str =
         from_utf8(head).map_err(|error: Utf8Error| ResponseError::Send(error.to_string()))?;
-    let mut lines: SplitLines<'_> = text.split(CRLF);
+    let mut lines: Split<'_, &'static str> = text.split(CRLF);
     let status_line: &str = lines.next().unwrap_or(EMPTY_STR);
     let mut fields: SplitWhitespace<'_> = status_line.split_whitespace();
     let version: &str = fields.next().unwrap_or(EMPTY_STR);
@@ -271,9 +336,9 @@ pub(crate) fn parse_protocol_response_head(
     validate_status_code(status_code)?;
     let status: StatusCode = StatusCode::from_u16(status_code as u16)
         .map_err(|error: InvalidStatusCode| ResponseError::Send(error.to_string()))?;
-    let mut response: ProtocolResponse<()> = ProtocolResponse::new(());
+    let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = status;
-    let headers: &mut ProtocolHeaders = response.headers_mut();
+    let headers: &mut HeaderMap = response.headers_mut();
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
     let hide_length: bool = hides_entity_length(status_code, is_head);
     let mut announced_len: Option<usize> = None;
@@ -403,12 +468,12 @@ pub(crate) fn parse_protocol_response_head(
 ///
 /// # Returns
 ///
-/// - `Result<(usize, ProtocolHeaders), ResponseError>` - The status code and the
+/// - `Result<(usize, HeaderMap), ResponseError>` - The status code and the
 #[cfg(test)]
-pub fn parse_response_head(head: &[u8]) -> Result<(usize, ProtocolHeaders), ResponseError> {
+pub fn parse_response_head(head: &[u8]) -> Result<(usize, HeaderMap), ResponseError> {
     let text: &str =
         from_utf8(head).map_err(|error: Utf8Error| ResponseError::Send(error.to_string()))?;
-    let mut lines: SplitLines<'_> = text.split(CRLF);
+    let mut lines: Split<'_, &'static str> = text.split(CRLF);
     let status_line: &str = lines.next().unwrap_or(EMPTY_STR);
     let mut fields: SplitWhitespace<'_> = status_line.split_whitespace();
     let version: &str = fields.next().unwrap_or(EMPTY_STR);
@@ -422,7 +487,7 @@ pub fn parse_response_head(head: &[u8]) -> Result<(usize, ProtocolHeaders), Resp
     let status_code: usize = status_text
         .parse::<usize>()
         .map_err(|error: ParseIntError| ResponseError::Send(error.to_string()))?;
-    let mut headers: ProtocolHeaders = HeaderMap::new();
+    let mut headers: HeaderMap = HeaderMap::new();
     for line in lines {
         let line: &str = line.trim_end_matches(LF_CHAR);
         if line.is_empty() {
@@ -456,13 +521,13 @@ pub fn parse_response_head(head: &[u8]) -> Result<(usize, ProtocolHeaders), Resp
 ///
 /// # Arguments
 ///
-/// - `&ProtocolHeaders` - The decoded response headers.
+/// - `&HeaderMap` - The decoded response headers.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the head carries a `transfer-encoding` field.
 #[cfg(test)]
-pub fn has_transfer_encoding(headers: &ProtocolHeaders) -> bool {
+pub fn has_transfer_encoding(headers: &HeaderMap) -> bool {
     headers.contains_key(TRANSFER_ENCODING)
 }
 
@@ -477,13 +542,13 @@ pub fn has_transfer_encoding(headers: &ProtocolHeaders) -> bool {
 ///
 /// # Arguments
 ///
-/// - `&ProtocolHeaders` - The decoded response headers.
+/// - `&HeaderMap` - The decoded response headers.
 ///
 /// # Returns
 ///
 /// - `Result<Option<usize>, ResponseError>` - The announced length, `None` when
 #[cfg(test)]
-pub fn parse_content_length(headers: &ProtocolHeaders) -> Result<Option<usize>, ResponseError> {
+pub fn parse_content_length(headers: &HeaderMap) -> Result<Option<usize>, ResponseError> {
     let mut announced: Option<usize> = None;
     for value in headers.get_all(CONTENT_LENGTH).iter() {
         let Ok(value) = value.to_str() else {
@@ -514,14 +579,14 @@ pub fn parse_content_length(headers: &ProtocolHeaders) -> Result<Option<usize>, 
 ///
 /// # Arguments
 ///
-/// - `&ProtocolHeaders` - The headers to inspect.
+/// - `&HeaderMap` - The headers to inspect.
 /// - `&str` - The header name to test.
 ///
 /// # Returns
 ///
 /// - `bool` - Whether the `Connection` header nominates the name.
 #[cfg(test)]
-pub fn connection_nominates(headers: &ProtocolHeaders, name: &str) -> bool {
+pub fn connection_nominates(headers: &HeaderMap, name: &str) -> bool {
     if name.eq_ignore_ascii_case(CONNECTION) {
         return true;
     }

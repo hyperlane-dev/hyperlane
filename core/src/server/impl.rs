@@ -625,7 +625,7 @@ impl Server {
         let panicked: Option<PanicData> =
             catch_connection_panic(self.handle_connection(pipeline, stream, &mut ctx)).await;
         if let Some(panic) = panicked {
-            let version: RequestVersion = ctx.get_request().get_version().clone();
+            let version: HttpVersion = ctx.get_request().get_version().clone();
             ctx.set_task_panic(panic)
                 .get_mut_response()
                 .reset()
@@ -663,7 +663,7 @@ impl Server {
         let Some(panic) = panicked else {
             return;
         };
-        let version: RequestVersion = ctx.get_request().get_version().clone();
+        let version: HttpVersion = ctx.get_request().get_version().clone();
         ctx.set_task_panic(panic)
             .get_mut_response()
             .reset()
@@ -771,7 +771,7 @@ impl Server {
                 })
             }
         };
-        let wait_hook: ServerControlHookHandler<()> = Arc::new(move || {
+        let wait_hook: Arc<dyn FutureFn<()>> = Arc::new(move || {
             let mut running_receiver_clone: Receiver<bool> = running_receiver.clone();
             Box::pin(async move {
                 while !*running_receiver_clone.borrow_and_update() {
@@ -781,7 +781,7 @@ impl Server {
                 }
             })
         });
-        let shutdown_hook: ServerControlHookHandler<()> = Arc::new(move || {
+        let shutdown_hook: Arc<dyn FutureFn<()>> = Arc::new(move || {
             let shutdown_sender_clone: Sender<()> = shutdown_sender.clone();
             Box::pin(async move {
                 let _: Result<(), SendError<()>> = shutdown_sender_clone.send(());

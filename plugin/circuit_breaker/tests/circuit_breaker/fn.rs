@@ -20,7 +20,7 @@ impl ServerHook for FlakyRoute {
                 .set_status_code(HttpStatus::Ok.code())
                 .set_body(b"healthy");
         }
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Continue
     }

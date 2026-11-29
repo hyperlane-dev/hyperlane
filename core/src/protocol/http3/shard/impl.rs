@@ -147,7 +147,13 @@ impl AsyncUdpSocket for ShardUdpSocket {
                     "quic shard dispatcher stopped",
                 )));
             }
-            state.waker = Some(cx.waker().clone());
+            if state
+                .waker
+                .as_ref()
+                .is_none_or(|existing: &Waker| !existing.will_wake(cx.waker()))
+            {
+                state.waker = Some(cx.waker().clone());
+            }
             return Poll::Pending;
         }
         Poll::Ready(Ok(delivered))

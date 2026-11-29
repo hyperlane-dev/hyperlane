@@ -10,7 +10,10 @@ mod url;
 
 use super::*;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    MutexGuard,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use http_type::{
     BodyPart, CHUNKED, CONTENT_ENCODING, MultipartFormData, TRANSFER_ENCODING,

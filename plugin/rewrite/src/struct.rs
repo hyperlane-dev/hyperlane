@@ -1,5 +1,12 @@
 use super::*;
 
+/// Fast zero-allocation 64-bit multiplicative hasher for internal exact-path lookup tables.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxHasher {
+    /// Running 64-bit hash accumulator.
+    pub(crate) state: u64,
+}
+
 /// Static exact-path redirect or internal rewrite entry.
 #[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct ExactRewriteRule {
@@ -77,7 +84,7 @@ pub struct RewriteConfig {
     pub(crate) regex_rules: Vec<RegexRewriteRule>,
 }
 
-/// Compiled exact-path target stored in the `O(1)` `XxHash3_64` map.
+/// Compiled exact-path target stored in the `O(1)` lookup table.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledExactTarget {
     /// Replacement path or URL.
@@ -86,6 +93,8 @@ pub(crate) struct CompiledExactTarget {
     pub(crate) action: RewriteAction,
     /// Whether to append the original query string on redirects.
     pub(crate) preserve_query: bool,
+    /// Precomputed flag indicating whether `to` already contains `'?'`.
+    pub(crate) has_query: bool,
 }
 
 /// Compiled segment-bounded prefix rule sorted longest-prefix first.
@@ -99,15 +108,15 @@ pub(crate) struct CompiledPrefixRule {
     pub(crate) action: RewriteAction,
     /// Whether to append the original query string on redirects.
     pub(crate) preserve_query: bool,
+    /// Precomputed flag indicating whether `to` already contains `'?'`.
+    pub(crate) to_has_query: bool,
 }
 
 /// Precompiled regex rule ready for hot-path evaluation.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledRegexRule {
-    /// Precompiled regular expression engine.
-    pub(crate) regex: Regex,
-    /// Replacement template supporting capture groups.
-    pub(crate) replacement: String,
+    /// Optimized matcher (literal, single-capture, or general compiled regex).
+    pub(crate) matcher: CompiledRegexMatcher,
     /// Internal rewrite or redirect action.
     pub(crate) action: RewriteAction,
     /// Whether to append the original query string on redirects.
@@ -121,12 +130,18 @@ pub struct CompiledRewrite {
     pub(crate) config: RewriteConfig,
     /// Lowercased canonical host without redundant default port, if configured.
     pub(crate) canonical_host_lower: Option<String>,
-    /// `O(1)` `XxHash3_64` exact-path lookup table.
-    pub(crate) exact_map: HashMapXxHash3_64<String, CompiledExactTarget>,
+    /// Prebuilt `"https://<canonical_host>"` origin string when canonical host is set.
+    pub(crate) canonical_https_origin: Option<String>,
+    /// Prebuilt `"http://<canonical_host>"` origin string when canonical host is set.
+    pub(crate) canonical_http_origin: Option<String>,
+    /// `O(1)` zero-allocation exact-path lookup table.
+    pub(crate) exact_map: FxHashMap<String, CompiledExactTarget>,
     /// Longest-first segment-bounded prefix rewrite rules.
     pub(crate) prefix_rules: Vec<CompiledPrefixRule>,
-    /// Precompiled regex rewrite rules.
+    /// Precompiled regex rewrite rules (with regex-free fast matchers when applicable).
     pub(crate) regex_rules: Vec<CompiledRegexRule>,
+    /// Optional combined `RegexSet` prefilter when `>= 2` general regex rules exist.
+    pub(crate) general_regex_set: Option<RegexSet>,
 }
 
 /// Process-wide [`RewritePlugin`] singleton storing a [`CompiledRewrite`].

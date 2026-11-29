@@ -5,7 +5,7 @@ impl Drop for InlineHookGuard {
     /// Unregisters the associated handler address from the global inline registry.
     fn drop(&mut self) {
         let Self { key } = self;
-        let value: usize = key.load(AtomicOrdering::Relaxed);
+        let value: usize = key.load(sync::atomic::Ordering::Relaxed);
         unregister_inline_hook(value);
     }
 }
@@ -91,7 +91,7 @@ impl Future for InlineHookCall<'_> {
         match state {
             InlinePollState::Inline { poll_fn, drop_fn } => {
                 let poll_entry: InlinePollFn = *poll_fn;
-                let drop_entry: InlineDropFn = *drop_fn;
+                let drop_entry: unsafe fn(*mut u8) = *drop_fn;
                 let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
                 // SAFETY: `storage` holds the pinned concrete future initialized above.
                 match unsafe { poll_entry(ptr, cx) } {
@@ -152,11 +152,31 @@ impl CompiledPipeline {
     /// - `Self` - The compiled zero-lock dispatch table.
     pub(crate) fn from_server(server: &Server) -> Self {
         let matcher: &RouteMatcher = server.get_route_matcher();
-        let mut static_routes: CompiledHookMap = hash_map_xx_hash3_64();
+        let mut static_routes: HashMapXxHash3_64<String, CompiledHook> = hash_map_xx_hash3_64();
+        let mut min_static_len: usize = usize::MAX;
+        let mut max_static_len: usize = 0;
         for (path, handler) in matcher.get_static_route().iter() {
+            let len: usize = path.len();
+            if len < min_static_len {
+                min_static_len = len;
+            }
+            if len > max_static_len {
+                max_static_len = len;
+            }
             static_routes.insert(path.clone(), lookup_inline_hook(handler));
         }
-        let mut dynamic_routes: CompiledPatternRoutes = hash_map_xx_hash3_64();
+        let max_dyn_seg: usize = matcher
+            .get_dynamic_route()
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let has_dynamic: bool = !matcher.get_dynamic_route().is_empty();
+        let mut dynamic_routes: CompiledPatternBuckets = if has_dynamic {
+            vec![Vec::new(); max_dyn_seg + 1]
+        } else {
+            Vec::new()
+        };
         for (&count, list) in matcher.get_dynamic_route().iter() {
             let compiled: Vec<(RoutePattern, CompiledHook)> = list
                 .iter()
@@ -164,17 +184,26 @@ impl CompiledPipeline {
                     (pattern.clone(), lookup_inline_hook(handler))
                 })
                 .collect();
-            dynamic_routes.insert(count, compiled);
+            dynamic_routes[count] = compiled;
         }
-        let mut regex_routes: CompiledPatternRoutes = hash_map_xx_hash3_64();
+        let max_regex_seg: usize = matcher.get_regex_route().keys().copied().max().unwrap_or(0);
+        let has_regex: bool = !matcher.get_regex_route().is_empty();
+        let mut regex_routes: CompiledPatternBuckets = if has_regex {
+            vec![Vec::new(); max_regex_seg + 1]
+        } else {
+            Vec::new()
+        };
+        let mut regex_tail_routes: CompiledTailRegexRoutes = Vec::new();
         for (&count, list) in matcher.get_regex_route().iter() {
-            let compiled: Vec<(RoutePattern, CompiledHook)> = list
-                .iter()
-                .map(|(pattern, handler): &(RoutePattern, ServerHookHandler)| {
-                    (pattern.clone(), lookup_inline_hook(handler))
-                })
-                .collect();
-            regex_routes.insert(count, compiled);
+            let mut compiled: Vec<(RoutePattern, CompiledHook)> = Vec::with_capacity(list.len());
+            for (pattern, handler) in list.iter() {
+                let hook: CompiledHook = lookup_inline_hook(handler);
+                if pattern.has_tail_regex() {
+                    regex_tail_routes.push((count, pattern.clone(), hook.clone()));
+                }
+                compiled.push((pattern.clone(), hook));
+            }
+            regex_routes[count] = compiled;
         }
         let request_middleware: Vec<CompiledHook> = server
             .get_request_middleware()
@@ -188,8 +217,13 @@ impl CompiledPipeline {
             .collect();
         Self {
             static_routes,
+            min_static_len,
+            max_static_len,
             dynamic_routes,
+            has_dynamic,
             regex_routes,
+            regex_tail_routes,
+            has_regex,
             request_middleware,
             response_middleware,
         }
@@ -199,7 +233,7 @@ impl CompiledPipeline {
     ///
     /// # Arguments
     ///
-    /// - `&mut RouteParams` - The context route parameter map to fill.
+    /// - `&mut HashMapXxHash3_64<String, String>` - The context route parameter map to fill.
     /// - `&str` - The request path to match.
     ///
     /// # Returns
@@ -208,19 +242,28 @@ impl CompiledPipeline {
     #[inline(always)]
     pub(crate) fn resolve_route(
         &self,
-        params: &mut RouteParams,
+        params: &mut HashMapXxHash3_64<String, String>,
         path: &str,
     ) -> Option<&CompiledHook> {
         let Self {
             static_routes,
+            min_static_len,
+            max_static_len,
             dynamic_routes,
+            has_dynamic,
             regex_routes,
+            regex_tail_routes,
+            has_regex,
             ..
         } = self;
-        if let Some(hook) = static_routes.get(path) {
+        let path_len: usize = path.len();
+        if path_len >= *min_static_len
+            && path_len <= *max_static_len
+            && let Some(hook) = static_routes.get(path)
+        {
             return Some(hook);
         }
-        if dynamic_routes.is_empty() && regex_routes.is_empty() {
+        if !*has_dynamic && !*has_regex {
             return None;
         }
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
@@ -236,28 +279,27 @@ impl CompiledPipeline {
             }
             count
         };
-        if let Some(routes) = dynamic_routes.get(&segment_count) {
+        if *has_dynamic && let Some(routes) = dynamic_routes.get(segment_count) {
             for (pattern, hook) in routes.iter() {
                 if pattern.try_match_path_into(path, params) {
                     return Some(hook);
                 }
             }
         }
-        if !regex_routes.is_empty() {
-            if let Some(routes) = regex_routes.get(&segment_count) {
+        if *has_regex {
+            if let Some(routes) = regex_routes.get(segment_count) {
                 for (pattern, hook) in routes.iter() {
                     if pattern.try_match_path_into(path, params) {
                         return Some(hook);
                     }
                 }
             }
-            for (&pattern_seg_count, routes) in regex_routes.iter() {
-                if pattern_seg_count != segment_count && pattern_seg_count <= segment_count + 1 {
-                    for (pattern, hook) in routes.iter() {
-                        if pattern.has_tail_regex() && pattern.try_match_path_into(path, params) {
-                            return Some(hook);
-                        }
-                    }
+            for (pattern_seg_count, pattern, hook) in regex_tail_routes.iter() {
+                if *pattern_seg_count != segment_count
+                    && *pattern_seg_count <= segment_count + 1
+                    && pattern.try_match_path_into(path, params)
+                {
+                    return Some(hook);
                 }
             }
         }
@@ -334,7 +376,7 @@ impl CompiledPipeline {
             ..
         } = self;
         let keep_alive: bool = ctx.get_request().is_enable_keep_alive();
-        let version: RequestVersion = ctx.get_request().get_version().clone();
+        let version: HttpVersion = ctx.get_request().get_version().clone();
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
         ctx.get_mut_response().reset().set_version(version);
         ctx.clear_route_params();
@@ -346,13 +388,29 @@ impl CompiledPipeline {
             None => {
                 let line: &str = stream.get_line_buffer();
                 let bytes: &[u8] = line.as_bytes();
-                let parsed_target: Option<&str> = if !bytes.is_empty() && bytes[0] > b' ' {
-                    match bytes.iter().position(|byte: &u8| *byte == b' ') {
-                        Some(first_space) => {
+                let parsed_target: Option<&str> = if !bytes.is_empty() && bytes[0] > SPACE_U8 {
+                    let first_space: Option<usize> = if bytes.len() > 4
+                        && bytes[1] > SPACE_U8
+                        && bytes[2] > SPACE_U8
+                        && bytes[3] == SPACE_U8
+                    {
+                        Some(3)
+                    } else if bytes.len() > 5
+                        && bytes[1] > SPACE_U8
+                        && bytes[2] > SPACE_U8
+                        && bytes[3] > SPACE_U8
+                        && bytes[4] == SPACE_U8
+                    {
+                        Some(4)
+                    } else {
+                        bytes.iter().position(|byte: &u8| *byte <= SPACE_U8)
+                    };
+                    match first_space {
+                        Some(first_space) if bytes[first_space] == SPACE_U8 => {
                             let start: usize = first_space + 1;
-                            if start < bytes.len() && bytes[start] > b' ' {
+                            if start < bytes.len() && bytes[start] > SPACE_U8 {
                                 let rest: &[u8] = &bytes[start..];
-                                match rest.iter().position(|byte: &u8| *byte <= b' ') {
+                                match rest.iter().position(|byte: &u8| *byte <= SPACE_U8) {
                                     Some(rel_end) => Some(&line[start..start + rel_end]),
                                     None => Some(&line[start..]),
                                 }
@@ -360,7 +418,7 @@ impl CompiledPipeline {
                                 line.split_ascii_whitespace().nth(1)
                             }
                         }
-                        None => line.split_ascii_whitespace().nth(1),
+                        _ => line.split_ascii_whitespace().nth(1),
                     }
                 } else {
                     line.split_ascii_whitespace().nth(1)

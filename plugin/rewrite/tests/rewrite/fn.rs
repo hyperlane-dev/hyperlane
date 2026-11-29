@@ -16,15 +16,16 @@ impl ServerHook for PathEchoRoute {
         ctx.get_mut_response()
             .set_status_code(HttpStatus::Ok.code())
             .set_body(body.into_bytes());
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Continue
     }
 }
 
 async fn start_server(server: &mut Server) -> Result<(ServerControlHook, u16), String> {
-    let listener: TcpListener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e: io::Error| format!("bind failed: {e}"))?;
+    let listener: TcpListener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e: io::Error| format!("bind failed: {e}"))?;
     let port: u16 = listener
         .local_addr()
         .map_err(|e: io::Error| format!("local_addr failed: {e}"))?
@@ -159,6 +160,64 @@ fn test_rewrite_canonical_host_https_slash_exact_prefix_and_regex() {
         RedirectStatus::Found302,
     );
     assert!(CompiledRewrite::compile(unsafe_cfg).is_err());
+    assert!(!is_valid_wire_header_value_bytes(b"/safe?x=1\r\nX-Evil: 1"));
+    assert!(!is_valid_wire_header_value_bytes(b"/safe?x=\x0b"));
+    assert!(!is_valid_wire_header_value_bytes(b"/safe?x=\x0c"));
+    assert!(!is_valid_wire_header_value_bytes(b"/safe?x=\x1f"));
+    assert!(!is_valid_wire_header_value_bytes(b"/safe?x=\x7f"));
+    assert!(!is_valid_wire_header_value_bytes(b"/safe?x=\0"));
+    assert!(is_valid_wire_header_value_bytes(b"/safe?x=1\ty=2"));
+}
+
+#[tokio::test]
+async fn test_rewrite_hook_wire_falls_back_on_rfc9110_control_bytes() {
+    let compiled: CompiledRewrite = CompiledRewrite::compile(
+        RewriteConfig::default()
+            .with_canonical_host("example.com")
+            .with_exact_redirect("/legacy", "/v2/items", RedirectStatus::Temporary307),
+    )
+    .unwrap();
+    let cases: [(&str, &str, &str); 2] = [
+        ("/legacy", "\x0b1", "example.com"),
+        ("/dir/\x7fbad", "", "other.example"),
+    ];
+    for (path, bad_query_val, host) in cases {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+            tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client: TcpStream = client_res.unwrap();
+        let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+        let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+        let mut ctx: Context = Context::default();
+        ctx.get_mut_request().set_path(path.to_owned());
+        ctx.get_mut_request()
+            .get_mut_headers()
+            .insert(HOST.to_owned(), VecDeque::from([host.to_owned()]));
+        if !bad_query_val.is_empty() {
+            ctx.get_mut_request()
+                .get_mut_querys()
+                .insert("a".to_owned(), VecDeque::from([bad_query_val.to_owned()]));
+        }
+        let status: Status = compiled.apply_and_send_hook(&mut stream, &mut ctx).await;
+        assert!(status.is_reject());
+        drop(stream);
+        let mut buf: Vec<u8> = Vec::new();
+        let _: usize = client.read_to_end(&mut buf).await.unwrap();
+        let wire_text: &str = from_utf8(&buf).unwrap();
+        assert!(
+            !wire_text.contains('\x0b'),
+            "leaked 0x0b on wire: {wire_text:?}"
+        );
+        assert!(
+            !wire_text.contains('\x7f'),
+            "leaked 0x7f on wire: {wire_text:?}"
+        );
+        assert!(
+            !wire_text.to_ascii_lowercase().contains("location:"),
+            "invalid location header should be rejected by Response::set_header: {wire_text:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -313,7 +313,7 @@ async fn an_http2_tls_client_that_offers_no_alpn_is_not_served() {
         start_protocol_server(ServerProtocol::Http2, Some(trusted_tls_config()))
             .await
             .expect("http2 tls server must start");
-    let mut stream: ClientTlsStream = connect_tls_without_alpn(port)
+    let mut stream: TlsStream<TcpStream> = connect_tls_without_alpn(port)
         .await
         .expect("the handshake itself must still complete");
     let mut observed: Vec<u8> = Vec::new();
@@ -341,7 +341,7 @@ async fn an_http1_tls_client_that_offers_no_alpn_is_still_served() {
         start_protocol_server(ServerProtocol::Http1, Some(trusted_tls_config()))
             .await
             .expect("http1 tls server must start");
-    let mut stream: ClientTlsStream = connect_tls_without_alpn(port)
+    let mut stream: TlsStream<TcpStream> = connect_tls_without_alpn(port)
         .await
         .expect("a legacy client without alpn must complete the handshake");
     let request: String = format!(
@@ -411,7 +411,7 @@ async fn an_infinite_read_timeout_tls_close_still_delivers_close_notify() {
         .expect("http1 tls server must start with an infinite read timeout");
     drop(server);
     sleep(Duration::from_millis(SERVER_BOOT_MILLIS)).await;
-    let stream: ClientTlsStream = connect_tls(port, ALPN_HTTP1)
+    let stream: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1)
         .await
         .expect("validating client must complete the handshake");
     let request: Vec<u8> = http1_close_request("GET", VERSION_ROUTE_PATH);
@@ -441,7 +441,7 @@ async fn tls_pending_output_is_flushed_before_waiting_for_more_input() {
         .await
         .unwrap();
     let port: u16 = listener.local_addr().unwrap().port();
-    let config: Arc<TlsServerConfig> =
+    let config: Arc<rustls::ServerConfig> =
         build_stream_tls_config(&trusted_tls_config(), &ServerProtocol::Http1).unwrap();
     let (ready, waiting): (Sender<usize>, Receiver<usize>) = tokio::sync::oneshot::channel();
     let serving: JoinHandle<()> = spawn(async move {
@@ -471,7 +471,7 @@ async fn tls_pending_output_is_flushed_before_waiting_for_more_input() {
         assert_eq!(ack, [b'!']);
         transport.shutdown().await.unwrap();
     });
-    let mut client: ClientTlsStream = connect_tls(port, ALPN_HTTP1).await.unwrap();
+    let mut client: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1).await.unwrap();
     let expected: usize = waiting.await.unwrap();
     let result: Result<(), Elapsed> = timeout(Duration::from_secs(3), async {
         let mut received: Vec<u8> = vec![0; expected];
@@ -500,7 +500,7 @@ async fn tls_key_updates_and_fragmented_reads_preserve_record_boundaries() {
         .await
         .unwrap();
     let port: u16 = listener.local_addr().unwrap().port();
-    let config: Arc<TlsServerConfig> =
+    let config: Arc<rustls::ServerConfig> =
         build_stream_tls_config(&trusted_tls_config(), &ServerProtocol::Http1).unwrap();
     let serving: JoinHandle<()> = spawn(async move {
         let (tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
@@ -514,7 +514,7 @@ async fn tls_key_updates_and_fragmented_reads_preserve_record_boundaries() {
         transport.shutdown().await.unwrap();
         assert!(transport.write_all(b"after-close").await.is_err());
     });
-    let mut client: ClientTlsStream = connect_tls(port, ALPN_HTTP1).await.unwrap();
+    let mut client: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1).await.unwrap();
     let result: Result<(), Elapsed> = timeout(Duration::from_secs(5), async {
         for size in [63usize, 16384, 32769, 4097, 65537] {
             client.get_mut().1.refresh_traffic_keys().unwrap();

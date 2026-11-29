@@ -24,7 +24,7 @@ pub(crate) fn referer_macro(
             .iter()
             .map(|referer_value: &Expr| {
                 quote! {
-                    referer_header == #referer_value
+                    referer_header.as_str() == ::std::convert::AsRef::<str>::as_ref(&(#referer_value))
                 }
             })
             .collect();
@@ -34,8 +34,10 @@ pub(crate) fn referer_macro(
             quote! {
                 if #context
                     .get_request()
-                    .try_get_header_back(::hyperlane::REFERER)
-                    .map_or(true, |referer_header: ::hyperlane::RequestHeadersValueItem| {
+                    .get_headers()
+                    .get(::hyperlane::REFERER)
+                    .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                    .map_or(true, |referer_header: &::std::string::String| {
                         !(#(#checks)||*)
                     })
                 {
@@ -70,7 +72,7 @@ pub(crate) fn reject_referer_macro(
             .iter()
             .map(|referer_value: &Expr| {
                 quote! {
-                    referer_header == #referer_value
+                    referer_header.as_str() == ::std::convert::AsRef::<str>::as_ref(&(#referer_value))
                 }
             })
             .collect();
@@ -80,8 +82,10 @@ pub(crate) fn reject_referer_macro(
             quote! {
                 if #context
                     .get_request()
-                    .try_get_header_back(::hyperlane::REFERER)
-                    .map_or(false, |referer_header: ::hyperlane::RequestHeadersValueItem| {
+                    .get_headers()
+                    .get(::hyperlane::REFERER)
+                    .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                    .map_or(false, |referer_header: &::std::string::String| {
                         #(#checks)||*
                     })
                 {

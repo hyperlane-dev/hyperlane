@@ -1,4 +1,4 @@
-/// Context attribute key storing the verified [`WebhookEvent`] metadata.
+/// Context attribute key storing the verified [`WebhookEvent`](crate::WebhookEvent) metadata.
 pub const ATTR_WEBHOOK_EVENT: &str = "hyperlane_plugin_webhook_event";
 
 /// Default Stripe webhook signature header name.
@@ -114,6 +114,13 @@ pub(crate) const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
+/// Whether ARMv8 little-endian `sha2` hardware acceleration is available at compile time.
+pub(crate) const USE_AARCH64_SHA2: bool = cfg!(all(
+    target_arch = "aarch64",
+    target_feature = "sha2",
+    target_endian = "little"
+));
+
 /// Lowercase hexadecimal encoding table.
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -147,6 +154,78 @@ pub(crate) const REPLAY_SEPARATOR: &[u8] = &[0xFF];
 
 /// Default timestamp separator used in Stripe-style signed payloads (`"<t>.<body>"`).
 pub(crate) const STRIPE_TIMESTAMP_SEP: &[u8] = b".";
+
+/// Preformatted [`Context`] external attribute map key for [`ATTR_WEBHOOK_EVENT`].
+pub(crate) const ATTR_WEBHOOK_EVENT_MAP_KEY: &str = "External(\"hyperlane_plugin_webhook_event\")";
+
+/// Maximum Stripe signature candidates stored on the stack without heap allocation.
+pub(crate) const STRIPE_STACK_CANDIDATES: usize = 8;
+
+/// Outer HMAC-SHA256 total message bit length (`(64 + 32) * 8 = 768` bits).
+pub(crate) const HMAC_OUTER_BIT_LEN_BE: [u8; 8] = 768u64.to_be_bytes();
+
+/// Two-character lowercase hexadecimal lookup table for every byte `0x00..=0xFF`.
+pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
+    let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        table[i] = [HEX_DIGITS[i >> 4], HEX_DIGITS[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
+
+/// 256-entry ASCII hex nibble decode table (`0..=15` valid, `0xFF` invalid).
+pub(crate) const HEX_DECODE_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [0xFFu8; 256];
+    let mut c: usize = b'0' as usize;
+    while c <= b'9' as usize {
+        table[c] = (c - b'0' as usize) as u8;
+        c += 1;
+    }
+    let mut c: usize = b'a' as usize;
+    while c <= b'f' as usize {
+        table[c] = (c - b'a' as usize + 10) as u8;
+        c += 1;
+    }
+    let mut c: usize = b'A' as usize;
+    while c <= b'F' as usize {
+        table[c] = (c - b'A' as usize + 10) as u8;
+        c += 1;
+    }
+    table
+};
+
+/// 256-entry RFC 4648 base64 decode table supporting standard (`+/`) and URL-safe (`-_`) alphabets (`0xFF` invalid).
+pub(crate) const BASE64_DECODE_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [0xFFu8; 256];
+    let mut c: usize = b'A' as usize;
+    while c <= b'Z' as usize {
+        table[c] = (c - b'A' as usize) as u8;
+        c += 1;
+    }
+    let mut c: usize = b'a' as usize;
+    while c <= b'z' as usize {
+        table[c] = (c - b'a' as usize + 26) as u8;
+        c += 1;
+    }
+    let mut c: usize = b'0' as usize;
+    while c <= b'9' as usize {
+        table[c] = (c - b'0' as usize + 52) as u8;
+        c += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'-' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table[b'_' as usize] = 63;
+    table
+};
+
+/// ASCII equals sign padding byte for base64 encoding/decoding.
+pub(crate) const BYTE_EQ: u8 = b'=';
+
+/// ASCII forward slash byte for path prefix segment checks.
+pub(crate) const BYTE_SLASH: u8 = b'/';
 
 /// Stripe timestamp parameter key prefix (`"t="`).
 pub(crate) const STRIPE_TIME_KEY: &str = "t";

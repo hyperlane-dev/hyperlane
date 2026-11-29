@@ -191,7 +191,9 @@ pub(crate) fn prepare_h2_request(
         }
     }
     if deferred_error.is_none() {
-        request.get_mut_querys().clear();
+        if !request.get_querys().is_empty() {
+            request.get_mut_querys().clear();
+        }
         let (clean_path, clean_query): (&str, &str) = match raw_path.find(HASH) {
             Some(hash_index) => (&raw_path[..hash_index], EMPTY_STR),
             None => match raw_query {
@@ -240,25 +242,36 @@ pub(crate) fn insert_pooled_map_entry(
     key: &str,
     value: &str,
 ) {
-    if let Some(existing) = map.get_mut(key) {
-        existing.push_back(value.to_owned());
-        return;
-    }
     let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
         .pop()
         .unwrap_or_else(|| (String::new(), VecDeque::new()));
     pooled_key.clear();
     pooled_key.push_str(key);
-    while pooled_values.len() > 1 {
-        pooled_values.pop_back();
+    match map.entry(pooled_key) {
+        Entry::Occupied(mut occupied) => {
+            occupied.get_mut().push_back(value.to_owned());
+            if pool.len() < MAX_POOLED_PROTOCOL_HEADERS {
+                pool.push((String::new(), pooled_values));
+            }
+        }
+        Entry::Vacant(vacant) => {
+            if pooled_values.len() == 1 {
+                pooled_values[0].clear();
+                pooled_values[0].push_str(value);
+            } else {
+                while pooled_values.len() > 1 {
+                    pooled_values.pop_back();
+                }
+                if let Some(slot) = pooled_values.front_mut() {
+                    slot.clear();
+                    slot.push_str(value);
+                } else {
+                    pooled_values.push_back(value.to_owned());
+                }
+            }
+            vacant.insert(pooled_values);
+        }
     }
-    if let Some(slot) = pooled_values.front_mut() {
-        slot.clear();
-        slot.push_str(value);
-    } else {
-        pooled_values.push_back(value.to_owned());
-    }
-    map.insert(pooled_key, pooled_values);
 }
 
 /// Inserts a valueless key entry into a pooled request query map using an active pool borrow.
@@ -340,7 +353,7 @@ pub(crate) fn is_valid_authority_value(value: &str) -> bool {
         if inner.is_empty()
             || !inner
                 .bytes()
-                .all(|b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+                .all(|b: u8| b.is_ascii_hexdigit() || b == COLON_U8 || b == POINT_U8)
         {
             return false;
         }
@@ -392,7 +405,7 @@ fn is_forbidden_h2_header(name: &str, value: &[u8]) -> bool {
 ///
 /// # Arguments
 ///
-/// - `&ProtocolHeaders` - The protocol request headers.
+/// - `&HeaderMap` - The protocol request headers.
 /// - `&Uri` - The request target, carrying the authority.
 ///
 /// # Returns
@@ -400,7 +413,7 @@ fn is_forbidden_h2_header(name: &str, value: &[u8]) -> bool {
 /// - `Result<(), RequestError>` - `Ok(())` when the authority is unambiguous, or
 ///   `RequestError::InvalidUrlHost` when it is not.
 #[cfg(test)]
-pub fn check_request_authority(headers: &ProtocolHeaders, uri: &Uri) -> Result<(), RequestError> {
+pub fn check_request_authority(headers: &HeaderMap, uri: &Uri) -> Result<(), RequestError> {
     let host_count: usize = headers.get_all(HOST).iter().count();
     if host_count > 1 {
         return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
@@ -580,37 +593,37 @@ pub fn fill_request_querys(query: &str, querys: &mut RequestQuerys) {
 ///
 /// # Arguments
 ///
-/// - `ProtocolMethod` - The method decoded by the protocol library.
+/// - `http::Method` - The method decoded by the protocol library.
 ///
 /// # Returns
 ///
-/// - `RequestMethod` - The framework method.
-pub fn protocol_method(method: ProtocolMethod) -> RequestMethod {
-    if method == ProtocolMethod::GET {
+/// - `Method` - The framework method.
+pub fn protocol_method(method: http::Method) -> Method {
+    if method == http::Method::GET {
         return Method::Get;
     }
-    if method == ProtocolMethod::POST {
+    if method == http::Method::POST {
         return Method::Post;
     }
-    if method == ProtocolMethod::PUT {
+    if method == http::Method::PUT {
         return Method::Put;
     }
-    if method == ProtocolMethod::DELETE {
+    if method == http::Method::DELETE {
         return Method::Delete;
     }
-    if method == ProtocolMethod::PATCH {
+    if method == http::Method::PATCH {
         return Method::Patch;
     }
-    if method == ProtocolMethod::HEAD {
+    if method == http::Method::HEAD {
         return Method::Head;
     }
-    if method == ProtocolMethod::OPTIONS {
+    if method == http::Method::OPTIONS {
         return Method::Options;
     }
-    if method == ProtocolMethod::CONNECT {
+    if method == http::Method::CONNECT {
         return Method::Connect;
     }
-    if method == ProtocolMethod::TRACE {
+    if method == http::Method::TRACE {
         return Method::Trace;
     }
     Method::Unknown(method.as_str().to_owned())

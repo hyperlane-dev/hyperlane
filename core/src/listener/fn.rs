@@ -61,7 +61,7 @@ pub(crate) async fn bind_tcp_listeners(
         socket
             .listen(TCP_LISTEN_BACKLOG)
             .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
-        let std_listener: StdTcpListener = socket.into();
+        let std_listener: net::TcpListener = socket.into();
         let listener: TcpListener = TcpListener::from_std(std_listener)
             .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
         listeners.push(listener);
@@ -460,8 +460,8 @@ pub(crate) fn configure_socket(stream: &TcpStream, server: &Server) {
 ///
 /// # Returns
 ///
-/// - `H2ServerBuilder` - The configured HTTP/2 server handshake builder.
-fn h2_server_builder(request_config: &RequestConfig) -> H2ServerBuilder {
+/// - `Builder` - The configured HTTP/2 server handshake builder.
+fn h2_server_builder(request_config: &RequestConfig) -> Builder {
     let max_header_count: usize = request_config.get_max_header_count();
     let max_header_key_size: usize = request_config.get_max_header_key_size();
     let max_header_value_size: usize = request_config.get_max_header_value_size();
@@ -481,7 +481,7 @@ fn h2_server_builder(request_config: &RequestConfig) -> H2ServerBuilder {
             .unwrap_or(H2_MAX_HEADER_LIST_SIZE_CAP)
             .clamp(H2_MIN_MAX_HEADER_LIST_SIZE, H2_MAX_HEADER_LIST_SIZE_CAP)
     };
-    let mut builder: H2ServerBuilder = H2ServerBuilder::new();
+    let mut builder: Builder = Builder::new();
     builder
         .initial_window_size(H2_INITIAL_STREAM_WINDOW_SIZE)
         .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_SIZE)
@@ -518,8 +518,8 @@ pub(crate) async fn serve_plain_tcp(
             )
             .await
             .map_err(|_: Elapsed| H2_HANDSHAKE_TIMEOUT.to_owned())
-            .and_then(|connection: Result<_, H2Error>| {
-                connection.map_err(|error: H2Error| error.to_string())
+            .and_then(|connection: Result<_, h2::Error>| {
+                connection.map_err(|error: h2::Error| error.to_string())
             });
             serve_h2_connection(env, peers, handshake, shutdown_receiver).await;
         }
@@ -560,8 +560,8 @@ pub(crate) async fn serve_tls_stream(
             )
             .await
             .map_err(|_: Elapsed| H2_HANDSHAKE_TIMEOUT.to_owned())
-            .and_then(|connection: Result<_, H2Error>| {
-                connection.map_err(|error: H2Error| error.to_string())
+            .and_then(|connection: Result<_, h2::Error>| {
+                connection.map_err(|error: h2::Error| error.to_string())
             });
             serve_h2_connection(env, peers, handshake, shutdown_receiver).await;
         }

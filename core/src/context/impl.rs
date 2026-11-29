@@ -12,7 +12,7 @@ impl Default for Context {
         Self {
             request: Request::default(),
             response: Response::default(),
-            route_params: RouteParams::default(),
+            route_params: HashMapXxHash3_64::default(),
             original_target: None,
             original_head: None,
             attributes: ThreadSafeAttributeStore::default(),
@@ -54,10 +54,10 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The serialized response bytes.
+    /// - `Vec<u8>` - The serialized response bytes.
     #[inline(always)]
     #[must_use]
-    pub fn build_response(&mut self) -> ResponseData {
+    pub fn build_response(&mut self) -> Vec<u8> {
         let is_head: bool = self
             .try_get_original_head()
             .unwrap_or_else(|| self.get_request().get_method().is_head());
@@ -237,7 +237,7 @@ impl Context {
     /// - `&mut Self` - A mutable reference to self for chaining.
     #[inline(always)]
     pub(crate) fn clear_route_params(&mut self) -> &mut Self {
-        let params: &mut RouteParams = self.get_mut_route_params();
+        let params: &mut HashMapXxHash3_64<String, String> = self.get_mut_route_params();
         if !params.is_empty() {
             for pair in params.drain() {
                 return_route_param_entry(pair);
@@ -350,32 +350,43 @@ impl Context {
     #[inline(always)]
     fn is_plain_external_key(key: &str) -> bool {
         key.len() <= EXTERNAL_ATTR_STACK_LIMIT
-            && key
-                .bytes()
-                .all(|byte: u8| (0x20..0x7f).contains(&byte) && byte != b'"' && byte != b'\\')
+            && key.bytes().all(|byte: u8| {
+                (0x20..0x7f).contains(&byte)
+                    && byte != EXTERNAL_ATTR_QUOTE
+                    && byte != EXTERNAL_ATTR_BACKSLASH
+            })
     }
 
-    /// Formats a plain external attribute key into a caller-provided stack buffer.
+    /// Formats a plain external attribute key into a caller-provided uninitialized stack buffer.
     ///
     /// # Arguments
     ///
     /// - `&str` - Plain external attribute key verified by [`Self::is_plain_external_key`].
-    /// - `&'a mut [u8; 128]` - Stack buffer receiving `External("<key>")`.
+    /// - `&'a mut [MaybeUninit<u8>; 128]` - Uninitialized stack buffer receiving `External("<key>")`.
     ///
     /// # Returns
     ///
     /// - `&'a str` - Borrowed formatted attribute map key.
     #[inline(always)]
-    fn format_plain_external_key<'a>(key: &str, buf: &'a mut [u8; 128]) -> &'a str {
+    fn format_plain_external_key<'a>(key: &str, buf: &'a mut [MaybeUninit<u8>; 128]) -> &'a str {
         let prefix_len: usize = EXTERNAL_ATTR_PREFIX.len();
         let key_bytes: &[u8] = key.as_bytes();
+        let key_len: usize = key_bytes.len();
         let suffix_len: usize = EXTERNAL_ATTR_SUFFIX.len();
-        buf[..prefix_len].copy_from_slice(EXTERNAL_ATTR_PREFIX);
-        buf[prefix_len..prefix_len + key_bytes.len()].copy_from_slice(key_bytes);
-        let suffix_start: usize = prefix_len + key_bytes.len();
-        buf[suffix_start..suffix_start + suffix_len].copy_from_slice(EXTERNAL_ATTR_SUFFIX);
-        let total: usize = suffix_start + suffix_len;
-        from_utf8(&buf[..total]).unwrap_or_default()
+        let total: usize = prefix_len + key_len + suffix_len;
+        // SAFETY: `is_plain_external_key` guarantees `total <= 128` and every byte is printable
+        // ASCII (< 0x80), so copying all three parts initializes `0..total` as valid UTF-8.
+        unsafe {
+            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+            ptr::copy_nonoverlapping(EXTERNAL_ATTR_PREFIX.as_ptr(), dst, prefix_len);
+            ptr::copy_nonoverlapping(key_bytes.as_ptr(), dst.add(prefix_len), key_len);
+            ptr::copy_nonoverlapping(
+                EXTERNAL_ATTR_SUFFIX.as_ptr(),
+                dst.add(prefix_len + key_len),
+                suffix_len,
+            );
+            from_utf8_unchecked(slice::from_raw_parts(dst, total))
+        }
     }
 
     /// Returns the static map key for an internal framework attribute.
@@ -429,7 +440,7 @@ impl Context {
             };
         }
         if Self::is_plain_external_key(key) {
-            let mut stack_buf: [u8; 128] = [0; 128];
+            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
             let formatted: &str = Self::format_plain_external_key(key, &mut stack_buf);
             return self
                 .get_attributes()
@@ -482,13 +493,20 @@ impl Context {
         V: AnySendSyncClone,
     {
         let key_str: &str = key.as_ref();
-        let map_key: String = if Self::is_plain_external_key(key_str) {
-            let mut stack_buf: [u8; 128] = [0; 128];
-            Self::format_plain_external_key(key_str, &mut stack_buf).to_owned()
-        } else {
-            Attribute::External(key_str.to_owned()).to_string()
-        };
-        self.get_mut_attributes().insert(map_key, Arc::new(value));
+        let boxed: ArcAnySendSync = Arc::new(value);
+        if Self::is_plain_external_key(key_str) {
+            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+            let formatted: &str = Self::format_plain_external_key(key_str, &mut stack_buf);
+            let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
+            if let Some(existing) = attrs.get_mut(formatted) {
+                *existing = boxed;
+            } else {
+                attrs.insert(formatted.to_owned(), boxed);
+            }
+            return self;
+        }
+        let map_key: String = Attribute::External(key_str.to_owned()).to_string();
+        self.get_mut_attributes().insert(map_key, boxed);
         self
     }
 
@@ -508,7 +526,7 @@ impl Context {
     {
         let key_str: &str = key.as_ref();
         if Self::is_plain_external_key(key_str) {
-            let mut stack_buf: [u8; 128] = [0; 128];
+            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
             let formatted: &str = Self::format_plain_external_key(key_str, &mut stack_buf);
             self.get_mut_attributes().remove(formatted);
             return self;

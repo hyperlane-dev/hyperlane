@@ -19,13 +19,19 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 
-pub(crate) use {r#fn::*, r#static::*, r#type::PreparedBorrowedCall, r#type::PreparedRpcCall};
+pub(crate) use {
+    r#fn::*,
+    r#static::*,
+    r#type::{PreparedBorrowedCall, PreparedRpcCall, RpcMethodMap},
+};
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     error::Error,
     fmt::{self, Display, Formatter},
     future::{Future, poll_fn},
+    hash::{BuildHasherDefault, Hasher},
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{self, Poll},
@@ -33,10 +39,13 @@ use std::{
 
 use {
     hyperlane::{
-        APPLICATION_JSON, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, ResponseData,
-        ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        APPLICATION_JSON, CONTENT_TYPE, Context, HttpStatus, OK, Response, ResponseError,
+        ServerHook, Status, Stream,
     },
     lombok_macros::*,
-    serde::{Deserialize, Serialize, de::IgnoredAny},
+    serde::{
+        Deserialize, Deserializer, Serialize,
+        de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    },
     serde_json::{self, Value, from_slice, from_value, to_writer},
 };

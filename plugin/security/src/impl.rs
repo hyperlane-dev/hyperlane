@@ -85,38 +85,56 @@ impl SecurityHeadersConfig {
         }
     }
 
-    /// Prebuilds a flat `(header_name, value)` vector for zero-allocation hot-path injection.
+    /// Prebuilds a flat validated `(header_name, value)` vector for zero-overhead hot-path injection.
     ///
     /// # Returns
     ///
-    /// - `Vec<(&'static str, String)>` - Compiled static header pairs.
+    /// - `Vec<(&'static str, String)>` - Compiled validated static header pairs.
     pub(crate) fn compile(&self) -> Vec<(&'static str, String)> {
         let mut out: Vec<(&'static str, String)> = Vec::with_capacity(9);
-        if let Some(val) = self.get_hsts() {
+        if let Some(val) = self.get_hsts()
+            && is_valid_header_value(&val)
+        {
             out.push((STRICT_TRANSPORT_SECURITY, val));
         }
-        if let Some(val) = self.get_content_security_policy() {
+        if let Some(val) = self.get_content_security_policy()
+            && is_valid_header_value(&val)
+        {
             out.push((CONTENT_SECURITY_POLICY, val));
         }
-        if let Some(val) = self.get_x_frame_options() {
+        if let Some(val) = self.get_x_frame_options()
+            && is_valid_header_value(&val)
+        {
             out.push((X_FRAME_OPTIONS, val));
         }
-        if let Some(val) = self.get_x_content_type_options() {
+        if let Some(val) = self.get_x_content_type_options()
+            && is_valid_header_value(&val)
+        {
             out.push((X_CONTENT_TYPE_OPTIONS, val));
         }
-        if let Some(val) = self.get_referrer_policy() {
+        if let Some(val) = self.get_referrer_policy()
+            && is_valid_header_value(&val)
+        {
             out.push((REFERRER_POLICY, val));
         }
-        if let Some(val) = self.get_permissions_policy() {
+        if let Some(val) = self.get_permissions_policy()
+            && is_valid_header_value(&val)
+        {
             out.push((PERMISSIONS_POLICY, val));
         }
-        if let Some(val) = self.get_coop() {
+        if let Some(val) = self.get_coop()
+            && is_valid_header_value(&val)
+        {
             out.push((CROSS_ORIGIN_OPENER_POLICY, val));
         }
-        if let Some(val) = self.get_coep() {
+        if let Some(val) = self.get_coep()
+            && is_valid_header_value(&val)
+        {
             out.push((CROSS_ORIGIN_EMBEDDER_POLICY, val));
         }
-        if let Some(val) = self.get_corp() {
+        if let Some(val) = self.get_corp()
+            && is_valid_header_value(&val)
+        {
             out.push((CROSS_ORIGIN_RESOURCE_POLICY, val));
         }
         out
@@ -240,12 +258,12 @@ impl SecurityPlugin {
     /// # Arguments
     ///
     /// - `SecurityConfig` - Security headers, CSRF, and guard settings.
-    /// - `Vec<SharedSecurityRule>` - Additional custom security inspection rules.
+    /// - `Vec<Arc<dyn SecurityRule>>` - Additional custom security inspection rules.
     ///
     /// # Returns
     ///
     /// - `Self` - Compiled security engine.
-    pub fn new(config: SecurityConfig, rules: Vec<SharedSecurityRule>) -> Self {
+    pub fn new(config: SecurityConfig, rules: Vec<Arc<dyn SecurityRule>>) -> Self {
         let compiled_headers: Vec<(&'static str, String)> = config.get_headers().compile();
         let csrf_hmac_key: Option<HmacSha256Key> = if config.get_csrf().get_enabled() {
             Some(precompute_hmac_sha256_key(config.get_csrf().get_secret()))
@@ -253,12 +271,15 @@ impl SecurityPlugin {
             None
         };
         let csrf_header_lower: String = config.get_csrf().get_header_name().to_ascii_lowercase();
+        let csrf_cookie_name_valid: bool =
+            is_valid_cookie_name(config.get_csrf().get_cookie_name());
         Self {
             config,
             compiled_headers: Arc::new(compiled_headers),
             rules: Arc::new(rules),
             csrf_hmac_key,
             csrf_header_lower,
+            csrf_cookie_name_valid,
         }
     }
 
@@ -280,14 +301,14 @@ impl SecurityPlugin {
     /// # Arguments
     ///
     /// - `SecurityConfig` - Security hardening configuration.
-    /// - `Vec<SharedSecurityRule>` - Custom request security rules.
+    /// - `Vec<Arc<dyn SecurityRule>>` - Custom request security rules.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init_with_rules(
         config: SecurityConfig,
-        rules: Vec<SharedSecurityRule>,
+        rules: Vec<Arc<dyn SecurityRule>>,
     ) -> &'static Self {
         SECURITY_PLUGIN.get_or_init(|| Self::new(config, rules))
     }
@@ -307,7 +328,8 @@ impl SecurityPlugin {
     ///
     /// - `&SecurityConfig` - Active configuration.
     pub fn get_config(&self) -> &SecurityConfig {
-        &self.config
+        let Self { config, .. } = self;
+        config
     }
 
     /// Evaluates request guards, double-submit HMAC CSRF protection, and custom rules on `ctx`.
@@ -325,6 +347,7 @@ impl SecurityPlugin {
             rules,
             csrf_hmac_key,
             csrf_header_lower,
+            csrf_cookie_name_valid,
             ..
         } = self;
         let guard: &RequestGuardConfig = config.get_guard();
@@ -366,7 +389,9 @@ impl SecurityPlugin {
             let Some(raw_cookie) = get_request_header_back_ref(request, COOKIE) else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
-            let Some(cookie_token) = find_cookie_value(raw_cookie, csrf.get_cookie_name()) else {
+            let Some(cookie_token) =
+                find_cookie_value(raw_cookie, csrf.get_cookie_name(), *csrf_cookie_name_valid)
+            else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
             if !constant_time_eq(header_token.as_bytes(), cookie_token.as_bytes()) {
@@ -387,7 +412,7 @@ impl SecurityPlugin {
         Ok(())
     }
 
-    /// Applies prebuilt security headers onto `response` and optionally strips `X-Powered-By`.
+    /// Applies prebuilt validated security headers onto `response` and optionally strips `X-Powered-By`.
     ///
     /// # Arguments
     ///
@@ -400,19 +425,25 @@ impl SecurityPlugin {
             ..
         } = self;
         let headers_slice: &[(&'static str, String)] = compiled_headers.as_slice();
-        if response.get_headers().is_empty() {
+        let headers: &mut ResponseHeaders = response.get_mut_headers();
+        if headers.is_empty() {
+            headers.reserve(headers_slice.len());
             for (name, value) in headers_slice {
-                response.set_header(*name, value);
+                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                deque.push_back(value.clone());
+                headers.insert((*name).to_owned(), deque);
             }
             return;
         }
         for (name, value) in headers_slice {
-            if !response.has_header(*name) {
-                response.set_header(*name, value);
+            if !headers.contains_key(*name) {
+                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
+                deque.push_back(value.clone());
+                headers.insert((*name).to_owned(), deque);
             }
         }
         if config.get_headers().get_remove_powered_by() {
-            response.remove_header(X_POWERED_BY);
+            let _: Option<VecDeque<String>> = headers.remove(X_POWERED_BY);
         }
     }
 }
@@ -453,7 +484,7 @@ impl ServerHook for SecurityRequestHook {
             ctx.get_mut_response()
                 .set_status_code(violation.status_code())
                 .set_body(Vec::new());
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }

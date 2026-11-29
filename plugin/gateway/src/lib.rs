@@ -13,18 +13,17 @@ mod r#impl;
 mod r#static;
 mod r#struct;
 mod r#trait;
-mod r#type;
 
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
 
 pub(crate) use r#static::*;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
         Arc, OnceLock,
@@ -37,8 +36,8 @@ use {
     http_request::{HttpRequest, HttpResponse, RequestBuilder, RequestError},
     hyperlane::{
         CONNECTION, Context, HOST, HashMapXxHash3_64, HttpStatus, KEEP_ALIVE, PROXY_AUTHENTICATE,
-        PROXY_AUTHORIZATION, Request, RequestHeadersValue, Response, ResponseData, ResponseError,
-        ServerHook, Status, Stream, TE, TRANSFER_ENCODING, UPGRADE,
+        PROXY_AUTHORIZATION, Request, Response, ResponseError, ServerHook, Status, Stream, TE,
+        TRANSFER_ENCODING, UPGRADE,
     },
     lombok_macros::*,
 };

@@ -23,9 +23,10 @@ pub(crate) use {r#static::*, r#type::*};
 use std::{
     array::from_fn,
     borrow::Cow,
+    collections::{HashMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::{Metadata, canonicalize},
-    hash::Hasher,
+    hash::{BuildHasherDefault, Hasher},
     io,
     path::{Component, Path, PathBuf},
     str::{Split, from_utf8},
@@ -38,11 +39,13 @@ use std::{
 
 use {
     hyperlane::{
-        ACCEPT_ENCODING, ACCEPT_RANGES, APPLICATION_OCTET_STREAM, CACHE_CONTROL, CONTENT_ENCODING,
-        CONTENT_RANGE, CONTENT_TYPE, Context, EMPTY_STR, ETAG, FileExtension, HashMapXxHash3_64,
-        HttpStatus, IF_NONE_MATCH, RANGE, Request, RequestHeadersValue, Response, ResponseData,
-        ResponseError, ServerHook, Status, Stream, VARY, XxHash3_64, hash_map_xx_hash3_64,
-        tokio::fs,
+        ACCEPT_ENCODING, ACCEPT_RANGES, APPLICATION_JAVASCRIPT, APPLICATION_JSON,
+        APPLICATION_OCTET_STREAM, APPLICATION_PDF, APPLICATION_WASM, APPLICATION_XML, AUDIO_MPEG,
+        CACHE_CONTROL, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, Context, ETAG, FONT_OTF,
+        FONT_TTF, FONT_WOFF, FONT_WOFF2, FileExtension, HttpStatus, IF_NONE_MATCH, IMAGE_GIF,
+        IMAGE_JPEG, IMAGE_PNG, IMAGE_SVG_XML, IMAGE_WEBP, IMAGE_X_ICON, OK, RANGE, Request,
+        Response, ResponseError, ServerHook, Status, Stream, TEXT_CSS, TEXT_HTML, TEXT_PLAIN, VARY,
+        VIDEO_MP4, VIDEO_WEBM, tokio::fs,
     },
     lombok_macros::*,
 };

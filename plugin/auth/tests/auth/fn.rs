@@ -101,3 +101,70 @@ async fn test_auth_composite_jwt_apikey_and_basic_authenticators() {
         Err(AuthError::MissingCredentials)
     );
 }
+
+#[test]
+fn test_auth_sha256_hw_matches_sw_and_jwt_extra_claims_roundtrip() {
+    assert_eq!(
+        to_hex(&sha256(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        to_hex(&sha256(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    let mut payload: Vec<u8> = Vec::with_capacity(300);
+    for len in 0..=300usize {
+        payload.clear();
+        for i in 0..len {
+            payload.push(((i * 31 + 17) & 0xFF) as u8);
+        }
+        let fast_digest: [u8; 32] = sha256(&payload);
+        let sw_digest: [u8; 32] =
+            sha256_words_to_bytes(sha256_finish_words_sw(SHA256_INIT, 0, &payload));
+        assert_eq!(fast_digest, sw_digest, "sha256 mismatch at len={len}");
+    }
+    for key_len in [0usize, 4, 32, 64, 65, 131] {
+        let key: Vec<u8> = (0..key_len)
+            .map(|i: usize| (i as u8).wrapping_mul(7))
+            .collect();
+        let precomputed: HmacSha256Key = HmacSha256Key::new(&key);
+        for msg_len in [0usize, 1, 55, 56, 64, 128, 256] {
+            let msg: Vec<u8> = (0..msg_len)
+                .map(|i: usize| (i as u8).wrapping_mul(13))
+                .collect();
+            let oneshot: [u8; 32] = hmac_sha256(&key, &msg);
+            let keyed: [u8; 32] = precomputed.mac(&msg);
+            assert_eq!(oneshot, keyed, "hmac mismatch key={key_len} msg={msg_len}");
+        }
+    }
+    let codec: JwtCodec = JwtCodec::new(b"extra-claims-secret".to_vec());
+    let mut claims: JwtClaims = JwtClaims::new("bob", 600)
+        .with_roles(["viewer"])
+        .with_issuer("idp")
+        .with_audience("api");
+    claims
+        .get_mut_extra()
+        .insert("tenant".to_owned(), Value::String("acme".to_owned()));
+    claims
+        .get_mut_extra()
+        .insert("level".to_owned(), Value::from(7u64));
+    let token: String = codec.encode(&claims).unwrap();
+    let decoded: JwtClaims = codec.decode(&token).unwrap();
+    assert_eq!(decoded, claims);
+    assert!(from_slice::<JwtClaims>(br#"{"iss":"only"}"#).is_err());
+    assert!(from_slice::<JwtClaims>(br#"{"sub":"a","sub":"b"}"#).is_err());
+    assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","exp":null,"exp":9999999999}"#).is_err());
+    assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","iss":null,"iss":"idp"}"#).is_err());
+    assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","aud":null,"aud":"api"}"#).is_err());
+    assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","nbf":null,"nbf":0}"#).is_err());
+    assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","iat":null,"iat":0}"#).is_err());
+    assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","jti":null,"jti":"id"}"#).is_err());
+    let dup_payload_b64: String =
+        base64url_encode(br#"{"sub":"alice","exp":null,"exp":9999999999}"#);
+    let signing_input: String = format!("{DEFAULT_HS256_HEADER_B64}.{dup_payload_b64}");
+    let dup_sig: [u8; 32] = hmac_sha256(b"extra-claims-secret", signing_input.as_bytes());
+    let dup_token: String = format!("{signing_input}.{}", base64url_encode(&dup_sig));
+    assert_eq!(codec.decode(&dup_token), Err(AuthError::InvalidCredentials));
+}

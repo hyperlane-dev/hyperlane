@@ -39,23 +39,38 @@ pub(crate) fn build_client_config(ca_path: &str, alpn: &[u8]) -> Result<ClientCo
     Ok(config)
 }
 
-/// Builds the QUIC client configuration the HTTP/3 variant negotiates with.
+/// Opens a QUIC client endpoint and starts connecting for the HTTP/3 variant.
 ///
 /// # Arguments
 ///
 /// - `&str` - The path of the certificate authority.
+/// - `SocketAddr` - The resolved peer socket address.
 ///
 /// # Returns
 ///
-/// - `Result<QuicClientConfig, String>` - The configuration, or the reason it
-///   could not be built.
-pub(crate) fn build_quic_config(ca_path: &str) -> Result<QuicClientConfig, String> {
-    let crypto: QuicCryptoConfig =
-        match QuicCryptoConfig::try_from(build_client_config(ca_path, ALPN_HTTP3)?) {
+/// - `Result<(Endpoint, Connecting), String>` - The bound endpoint and pending
+///   connection, or the reason setup failed.
+pub(crate) fn open_quic_connecting(
+    ca_path: &str,
+    server: SocketAddr,
+) -> Result<(Endpoint, Connecting), String> {
+    let crypto: QuicClientConfig =
+        match QuicClientConfig::try_from(build_client_config(ca_path, ALPN_HTTP3)?) {
             Ok(crypto) => crypto,
             Err(error) => return Err(error.to_string()),
         };
-    Ok(QuicClientConfig::new(Arc::new(crypto)))
+    let bind: SocketAddr = QUIC_BIND_ADDRESS
+        .parse()
+        .map_err(|error: AddrParseError| error.to_string())?;
+    let endpoint: Endpoint = Endpoint::client(bind).map_err(|error: Error| error.to_string())?;
+    let connecting: Connecting = endpoint
+        .connect_with(
+            quinn::ClientConfig::new(Arc::new(crypto)),
+            server,
+            VERIFY_NAME,
+        )
+        .map_err(|error: ConnectError| error.to_string())?;
+    Ok((endpoint, connecting))
 }
 
 /// Opens a plain socket to the server under test.
@@ -209,7 +224,7 @@ pub(crate) async fn run_http2(run: Run) -> ConnStats {
         Err(_) => return stats,
     };
     let driver: JoinHandle<()> = spawn(async move {
-        let _: Result<(), H2Error> = connection.await;
+        let _: bool = connection.await.is_ok();
     });
     let scheme: &str = run.protocol.scheme();
     let _: BarrierWaitResult = run.barrier.wait().await;
@@ -290,25 +305,29 @@ pub(crate) async fn send_one_http2(
     ca_path: Option<&str>,
 ) -> Result<usize, String> {
     let transport: Box<dyn Transport> = open_transport(address, protocol, ca_path).await?;
-    let (mut sender, connection) = handshake(transport)
-        .await
-        .map_err(|error: H2Error| error.to_string())?;
+    let (mut sender, connection) = match handshake(transport).await {
+        Ok(pair) => pair,
+        Err(error) => return Err(error.to_string()),
+    };
     let driver: JoinHandle<()> = spawn(async move {
-        let _: Result<(), H2Error> = connection.await;
+        let _: bool = connection.await.is_ok();
     });
     let scheme: &str = protocol.scheme();
     let request: Request<()> = build_request(case, scheme, AUTHORITY);
-    let (response, mut send_body) = sender
-        .send_request(request, case.body.is_empty())
-        .map_err(|error: H2Error| error.to_string())?;
+    let (response, mut send_body) = match sender.send_request(request, case.body.is_empty()) {
+        Ok(pair) => pair,
+        Err(error) => return Err(error.to_string()),
+    };
     if !case.body.is_empty() {
         let body: Bytes = Bytes::copy_from_slice(case.body.as_slice());
-        send_body
-            .send_data(body, true)
-            .map_err(|error: H2Error| error.to_string())?;
+        if let Err(error) = send_body.send_data(body, true) {
+            return Err(error.to_string());
+        }
     }
-    let received: Response<RecvStream> =
-        response.await.map_err(|error: H2Error| error.to_string())?;
+    let received: Response<RecvStream> = match response.await {
+        Ok(received) => received,
+        Err(error) => return Err(error.to_string()),
+    };
     let length: usize = read_h2_body(received.into_body())
         .await
         .map_err(|error: String| error)?;
@@ -388,38 +407,25 @@ pub(crate) async fn run_http3(run: Run) -> ConnStats {
     let Some(ca_path) = run.ca_path.clone() else {
         return stats;
     };
-    let config: QuicClientConfig = match build_quic_config(&ca_path) {
-        Ok(config) => config,
-        Err(_) => return stats,
-    };
-    let bind: SocketAddr = match QUIC_BIND_ADDRESS.parse() {
-        Ok(bind) => bind,
-        Err(_) => return stats,
-    };
-    let endpoint: Endpoint = match Endpoint::client(bind) {
-        Ok(endpoint) => endpoint,
-        Err(_) => return stats,
-    };
     let server: SocketAddr = match resolve_address(&run.address).await {
         Ok(server) => server,
         Err(_) => return stats,
     };
-    let connecting: Connecting = match endpoint.connect_with(config, server, VERIFY_NAME) {
-        Ok(connecting) => connecting,
-        Err(_) => return stats,
-    };
-    let connection: QuicConnection = match connecting.await {
-        Ok(connection) => connection,
-        Err(_) => return stats,
-    };
-    let (client, mut sender) = match builder().build(Http3Transport::new(connection)).await {
-        Ok(pair) => pair,
+    let (endpoint, connecting): (Endpoint, Connecting) =
+        match open_quic_connecting(&ca_path, server) {
+            Ok(pair) => pair,
+            Err(_) => return stats,
+        };
+    let (client, mut sender) = match connecting.await {
+        Ok(connection) => match builder().build(h3_quinn::Connection::new(connection)).await {
+            Ok(pair) => pair,
+            Err(_) => return stats,
+        },
         Err(_) => return stats,
     };
     let driver: JoinHandle<()> = spawn(async move {
         let mut client: Http3Connection = client;
-        let _: Http3ConnectionError =
-            poll_fn(|context: &mut Context<'_>| client.poll_close(context)).await;
+        drop(poll_fn(|context: &mut Context<'_>| client.poll_close(context)).await);
     });
     let _: BarrierWaitResult = run.barrier.wait().await;
     let mut index: usize = 0;
@@ -507,26 +513,21 @@ pub(crate) async fn send_one_http3(
         Some(ca_path) => ca_path,
         None => return Err(ERROR_TLS_NEEDS_CA.to_owned()),
     };
-    let config: QuicClientConfig = build_quic_config(&ca_path)?;
-    let bind: SocketAddr = QUIC_BIND_ADDRESS
-        .parse()
-        .map_err(|error: AddrParseError| error.to_string())?;
-    let endpoint: Endpoint = Endpoint::client(bind).map_err(|error: Error| error.to_string())?;
     let server: SocketAddr = resolve_address(address).await?;
-    let connecting: Connecting = endpoint
-        .connect_with(config, server, VERIFY_NAME)
-        .map_err(|error: ConnectError| error.to_string())?;
-    let connection: QuicConnection = connecting
+    let (endpoint, connecting): (Endpoint, Connecting) = open_quic_connecting(&ca_path, server)?;
+    let (client, mut sender) = match connecting
         .await
-        .map_err(|error: ConnectionError| error.to_string())?;
-    let (client, mut sender) = builder()
-        .build(Http3Transport::new(connection))
-        .await
-        .map_err(|error: Http3ConnectionError| error.to_string())?;
+        .map_err(|error: ConnectionError| error.to_string())
+    {
+        Ok(connection) => match builder().build(h3_quinn::Connection::new(connection)).await {
+            Ok(pair) => pair,
+            Err(error) => return Err(error.to_string()),
+        },
+        Err(error) => return Err(error),
+    };
     let driver: JoinHandle<()> = spawn(async move {
         let mut client: Http3Connection = client;
-        let _: Http3ConnectionError =
-            poll_fn(|context: &mut Context<'_>| client.poll_close(context)).await;
+        drop(poll_fn(|context: &mut Context<'_>| client.poll_close(context)).await);
     });
     let request: Request<()> = build_request(case, SCHEME_SECURE, AUTHORITY);
     let mut stream: RequestStream<BidiStream<Bytes>, Bytes> = sender

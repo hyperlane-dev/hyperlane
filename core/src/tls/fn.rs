@@ -15,13 +15,13 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `Result<Arc<TlsServerConfig>, Box<ServerError>>` - The TLS configuration, or
+/// - `Result<Arc<rustls::ServerConfig>, Box<ServerError>>` - The TLS configuration, or
 ///   the first failure while reading the PEM material.
 pub fn build_server_tls_config(
     tls: &TlsConfig,
     alpn: &[u8],
     versions: &[&'static SupportedProtocolVersion],
-) -> Result<Arc<TlsServerConfig>, Box<ServerError>> {
+) -> Result<Arc<rustls::ServerConfig>, Box<ServerError>> {
     let certificate_chain: Vec<CertificateDer<'static>> =
         CertificateDer::pem_file_iter(tls.get_certificate_path())
             .map_err(|error: pem::Error| ServerError::Tls(tls_error_string(&error)))?
@@ -43,13 +43,13 @@ pub fn build_server_tls_config(
         TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     ];
     provider.cipher_suites = preferred_suites.to_vec();
-    let mut server_config: TlsServerConfig =
-        TlsServerConfig::builder_with_provider(Arc::new(provider))
+    let mut server_config: rustls::ServerConfig =
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(versions)
-            .map_err(|error: TlsError| Box::new(ServerError::Tls(error.to_string())))?
+            .map_err(|error: rustls::Error| Box::new(ServerError::Tls(error.to_string())))?
             .with_no_client_auth()
             .with_single_cert(certificate_chain, private_key)
-            .map_err(|error: TlsError| Box::new(ServerError::Tls(error.to_string())))?;
+            .map_err(|error: rustls::Error| Box::new(ServerError::Tls(error.to_string())))?;
     server_config.alpn_protocols = vec![alpn.to_vec()];
     server_config.ignore_client_order = true;
     server_config.session_storage = ServerSessionMemoryCache::new(8192);
@@ -68,12 +68,12 @@ pub fn build_server_tls_config(
 ///
 /// # Returns
 ///
-/// - `Result<Arc<TlsServerConfig>, Box<ServerError>>` - The TLS configuration, or
+/// - `Result<Arc<rustls::ServerConfig>, Box<ServerError>>` - The TLS configuration, or
 ///   the first failure while reading the PEM material.
 pub fn build_stream_tls_config(
     tls: &TlsConfig,
     protocol: &ServerProtocol,
-) -> Result<Arc<TlsServerConfig>, Box<ServerError>> {
+) -> Result<Arc<rustls::ServerConfig>, Box<ServerError>> {
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13, &TLS12];
     build_server_tls_config(tls, protocol.get_alpn_protocol(), versions)
 }
@@ -91,9 +91,11 @@ pub fn build_stream_tls_config(
 ///
 /// # Returns
 ///
-/// - `Result<Arc<TlsServerConfig>, Box<ServerError>>` - The TLS configuration, or
+/// - `Result<Arc<rustls::ServerConfig>, Box<ServerError>>` - The TLS configuration, or
 ///   the first failure while reading the PEM material.
-pub fn build_quic_tls_config(tls: &TlsConfig) -> Result<Arc<TlsServerConfig>, Box<ServerError>> {
+pub fn build_quic_tls_config(
+    tls: &TlsConfig,
+) -> Result<Arc<rustls::ServerConfig>, Box<ServerError>> {
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13];
     build_server_tls_config(tls, ServerProtocol::Http3.get_alpn_protocol(), versions)
 }

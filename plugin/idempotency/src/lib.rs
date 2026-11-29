@@ -25,9 +25,10 @@ pub(crate) use r#static::*;
 use std::{
     array::from_fn,
     collections::VecDeque,
-    future::Future,
-    hash::Hasher,
+    future::{Future, ready},
+    mem::take,
     pin::Pin,
+    str::from_utf8,
     sync::{
         Arc, OnceLock, RwLock, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -37,9 +38,10 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, Method, RETRY_AFTER, RequestHeaders,
-        Response, ResponseData, ResponseError, ServerHook, Status, Stream, XxHash3_64,
-        hash_map_xx_hash3_64,
+        CONNECT, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Context, DELETE, GET,
+        HEAD, HashMapXxHash3_64, HttpStatus, Method, OPTIONS, PATCH, POST, PUT, RETRY_AFTER,
+        Request, RequestHeaders, Response, ResponseError, ServerHook, Status, Stream,
+        TEXT_EVENT_STREAM, TRACE, TRANSFER_ENCODING, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };

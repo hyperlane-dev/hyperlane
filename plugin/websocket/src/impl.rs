@@ -81,6 +81,20 @@ impl BroadcastTypeTrait for &str {
 
 /// Allows `char` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for char {
+    /// Encodes this `char` directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_char_utf8_bytes(*self, buf)
+    }
+
     /// Writes this `char` directly without allocating.
     ///
     /// # Arguments
@@ -98,6 +112,20 @@ impl BroadcastTypeTrait for char {
 
 /// Allows `bool` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for bool {
+    /// Encodes this `bool` directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_bool_bytes(*self, buf)
+    }
+
     /// Writes this `bool` directly without allocating.
     ///
     /// # Arguments
@@ -115,6 +143,20 @@ impl BroadcastTypeTrait for bool {
 
 /// Allows `i8` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for i8 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(i64::from(*self), buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -132,6 +174,20 @@ impl BroadcastTypeTrait for i8 {
 
 /// Allows `i16` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for i16 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(i64::from(*self), buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -149,6 +205,20 @@ impl BroadcastTypeTrait for i16 {
 
 /// Allows `i32` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for i32 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(i64::from(*self), buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -166,6 +236,20 @@ impl BroadcastTypeTrait for i32 {
 
 /// Allows `i64` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for i64 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(*self, buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -183,6 +267,20 @@ impl BroadcastTypeTrait for i64 {
 
 /// Allows `i128` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for i128 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i128_decimal_bytes(*self, buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -200,6 +298,20 @@ impl BroadcastTypeTrait for i128 {
 
 /// Allows `isize` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for isize {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(*self as i64, buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -217,6 +329,20 @@ impl BroadcastTypeTrait for isize {
 
 /// Allows `u8` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for u8 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(u64::from(*self), buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -234,6 +360,20 @@ impl BroadcastTypeTrait for u8 {
 
 /// Allows `u16` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for u16 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(u64::from(*self), buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -251,6 +391,20 @@ impl BroadcastTypeTrait for u16 {
 
 /// Allows `u32` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for u32 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(u64::from(*self), buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -268,6 +422,20 @@ impl BroadcastTypeTrait for u32 {
 
 /// Allows `u64` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for u64 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(*self, buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -285,6 +453,20 @@ impl BroadcastTypeTrait for u64 {
 
 /// Allows `u128` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for u128 {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u128_decimal_bytes(*self, buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -302,6 +484,20 @@ impl BroadcastTypeTrait for u128 {
 
 /// Allows `usize` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for usize {
+    /// Formats this integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(*self as u64, buf)
+    }
+
     /// Writes this integer directly without allocating.
     ///
     /// # Arguments
@@ -421,6 +617,20 @@ impl BroadcastTypeTrait for SocketAddr {
 
 /// Allows `NonZeroU8` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroU8 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(u64::from(self.get()), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -438,6 +648,20 @@ impl BroadcastTypeTrait for NonZeroU8 {
 
 /// Allows `NonZeroU16` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroU16 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(u64::from(self.get()), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -455,6 +679,20 @@ impl BroadcastTypeTrait for NonZeroU16 {
 
 /// Allows `NonZeroU32` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroU32 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(u64::from(self.get()), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -472,6 +710,20 @@ impl BroadcastTypeTrait for NonZeroU32 {
 
 /// Allows `NonZeroU64` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroU64 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(self.get(), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -489,6 +741,20 @@ impl BroadcastTypeTrait for NonZeroU64 {
 
 /// Allows `NonZeroU128` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroU128 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u128_decimal_bytes(self.get(), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -506,6 +772,20 @@ impl BroadcastTypeTrait for NonZeroU128 {
 
 /// Allows `NonZeroUsize` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroUsize {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_u64_decimal_bytes(self.get() as u64, buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -523,6 +803,20 @@ impl BroadcastTypeTrait for NonZeroUsize {
 
 /// Allows `NonZeroI8` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroI8 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(i64::from(self.get()), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -540,6 +834,20 @@ impl BroadcastTypeTrait for NonZeroI8 {
 
 /// Allows `NonZeroI16` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroI16 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(i64::from(self.get()), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -557,6 +865,20 @@ impl BroadcastTypeTrait for NonZeroI16 {
 
 /// Allows `NonZeroI32` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroI32 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(i64::from(self.get()), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -574,6 +896,20 @@ impl BroadcastTypeTrait for NonZeroI32 {
 
 /// Allows `NonZeroI64` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroI64 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(self.get(), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -591,6 +927,20 @@ impl BroadcastTypeTrait for NonZeroI64 {
 
 /// Allows `NonZeroI128` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroI128 {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i128_decimal_bytes(self.get(), buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -608,6 +958,20 @@ impl BroadcastTypeTrait for NonZeroI128 {
 
 /// Allows `NonZeroIsize` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for NonZeroIsize {
+    /// Formats this non-zero integer directly into `buf` without `fmt::Write`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        write_i64_decimal_bytes(self.get() as i64, buf)
+    }
+
     /// Writes this non-zero integer directly without allocating.
     ///
     /// # Arguments
@@ -681,146 +1045,914 @@ impl BroadcastTypeTrait for &&str {
 }
 
 /// Allows references to `char` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &char {}
+impl BroadcastTypeTrait for &char {
+    /// Encodes the referenced `char` directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced `char` directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `bool` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &bool {}
+impl BroadcastTypeTrait for &bool {
+    /// Encodes the referenced `bool` directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced `bool` directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `i8` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &i8 {}
+impl BroadcastTypeTrait for &i8 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `i16` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &i16 {}
+impl BroadcastTypeTrait for &i16 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `i32` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &i32 {}
+impl BroadcastTypeTrait for &i32 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `i64` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &i64 {}
+impl BroadcastTypeTrait for &i64 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `i128` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &i128 {}
+impl BroadcastTypeTrait for &i128 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `isize` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &isize {}
+impl BroadcastTypeTrait for &isize {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `u8` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &u8 {}
+impl BroadcastTypeTrait for &u8 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `u16` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &u16 {}
+impl BroadcastTypeTrait for &u16 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Allows references to `u32` to be used as broadcast identifiers.
-impl BroadcastTypeTrait for &u32 {}
+impl BroadcastTypeTrait for &u32 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&u64`.
-///
-/// This allows references to `u64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &u64 {}
+impl BroadcastTypeTrait for &u64 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&u128`.
-///
-/// This allows references to `u128` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &u128 {}
+impl BroadcastTypeTrait for &u128 {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&usize`.
-///
-/// This allows references to `usize` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &usize {}
+impl BroadcastTypeTrait for &usize {
+    /// Formats the referenced integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&f32`.
-///
-/// This allows references to `f32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &f32 {}
+impl BroadcastTypeTrait for &f32 {
+    /// Writes the referenced float directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&f64`.
-///
-/// This allows references to `f64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &f64 {}
+impl BroadcastTypeTrait for &f64 {
+    /// Writes the referenced float directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&IpAddr`.
-///
-/// This allows references to `IpAddr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &IpAddr {}
+impl BroadcastTypeTrait for &IpAddr {
+    /// Writes the referenced IP address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&Ipv4Addr`.
-///
-/// This allows references to `Ipv4Addr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &Ipv4Addr {}
+impl BroadcastTypeTrait for &Ipv4Addr {
+    /// Writes the referenced IPv4 address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&Ipv6Addr`.
-///
-/// This allows references to `Ipv6Addr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &Ipv6Addr {}
+impl BroadcastTypeTrait for &Ipv6Addr {
+    /// Writes the referenced IPv6 address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&SocketAddr`.
-///
-/// This allows references to `SocketAddr` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &SocketAddr {}
+impl BroadcastTypeTrait for &SocketAddr {
+    /// Writes the referenced socket address directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroU8`.
-///
-/// This allows references to `NonZeroU8` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroU8 {}
+impl BroadcastTypeTrait for &NonZeroU8 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroU16`.
-///
-/// This allows references to `NonZeroU16` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroU16 {}
+impl BroadcastTypeTrait for &NonZeroU16 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroU32`.
-///
-/// This allows references to `NonZeroU32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroU32 {}
+impl BroadcastTypeTrait for &NonZeroU32 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroU64`.
-///
-/// This allows references to `NonZeroU64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroU64 {}
+impl BroadcastTypeTrait for &NonZeroU64 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroU128`.
-///
-/// This allows references to `NonZeroU128` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroU128 {}
+impl BroadcastTypeTrait for &NonZeroU128 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroUsize`.
-///
-/// This allows references to `NonZeroUsize` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroUsize {}
+impl BroadcastTypeTrait for &NonZeroUsize {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroI8`.
-///
-/// This allows references to `NonZeroI8` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroI8 {}
+impl BroadcastTypeTrait for &NonZeroI8 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroI16`.
-///
-/// This allows references to `NonZeroI16` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroI16 {}
+impl BroadcastTypeTrait for &NonZeroI16 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroI32`.
-///
-/// This allows references to `NonZeroI32` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroI32 {}
+impl BroadcastTypeTrait for &NonZeroI32 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroI64`.
-///
-/// This allows references to `NonZeroI64` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroI64 {}
+impl BroadcastTypeTrait for &NonZeroI64 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroI128`.
-///
-/// This allows references to `NonZeroI128` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroI128 {}
+impl BroadcastTypeTrait for &NonZeroI128 {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&NonZeroIsize`.
-///
-/// This allows references to `NonZeroIsize` to be used as a broadcast identifier.
-impl BroadcastTypeTrait for &NonZeroIsize {}
+impl BroadcastTypeTrait for &NonZeroIsize {
+    /// Formats the referenced non-zero integer directly into `buf` without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Destination UTF-8 byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Written byte count if it fits.
+    #[inline(always)]
+    fn write_broadcast_bytes(&self, buf: &mut [u8]) -> Option<usize> {
+        (**self).write_broadcast_bytes(buf)
+    }
+
+    /// Writes the referenced non-zero integer directly without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut dyn Write` - Destination formatting writer.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    #[inline]
+    fn write_broadcast_key(&self, f: &mut dyn Write) -> fmt::Result {
+        (**self).write_broadcast_key(f)
+    }
+}
 
 /// Implements `BroadcastTypeTrait` for `&Infallible`.
-///
-/// This allows references to `Infallible` to be used as a broadcast identifier.
 impl BroadcastTypeTrait for &Infallible {}
 
 /// Implements the `Default` trait for `BroadcastType`.
@@ -928,17 +2060,23 @@ where
     {
         match self {
             BroadcastType::PointToGroup(group_key) => {
+                let prefix: &[u8] = POINT_TO_GROUP_PREFIX.as_bytes();
+                let p_len: usize = prefix.len();
+                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
                 if let Some(group_str) = group_key.as_broadcast_str() {
-                    let prefix: &[u8] = POINT_TO_GROUP_PREFIX.as_bytes();
                     let group_bytes: &[u8] = group_str.as_bytes();
-                    let total: usize = prefix.len() + group_bytes.len();
+                    let total: usize = p_len + group_bytes.len();
                     if total <= STACK_KEY_BUF_LEN {
-                        let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
-                        stack[..prefix.len()].copy_from_slice(prefix);
-                        stack[prefix.len()..total].copy_from_slice(group_bytes);
+                        stack[..p_len].copy_from_slice(prefix);
+                        stack[p_len..total].copy_from_slice(group_bytes);
                         if let Ok(key) = from_utf8(&stack[..total]) {
                             return op(key);
                         }
+                    }
+                } else if let Some(written) = group_key.write_broadcast_bytes(&mut stack[p_len..]) {
+                    stack[..p_len].copy_from_slice(prefix);
+                    if let Ok(key) = from_utf8(&stack[..p_len + written]) {
+                        return op(key);
                     }
                 }
                 self.with_key_slow(op)
@@ -949,22 +2087,33 @@ where
                 } else {
                     (key2, key1)
                 };
+                let prefix: &[u8] = POINT_TO_POINT_PREFIX.as_bytes();
+                let p1: usize = prefix.len();
+                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
                 if let (Some(first_str), Some(second_str)) =
                     (first_key.as_broadcast_str(), second_key.as_broadcast_str())
                 {
-                    let prefix: &[u8] = POINT_TO_POINT_PREFIX.as_bytes();
                     let a: &[u8] = first_str.as_bytes();
                     let b: &[u8] = second_str.as_bytes();
-                    let total: usize = prefix.len() + a.len() + 1 + b.len();
+                    let total: usize = p1 + a.len() + 1 + b.len();
                     if total <= STACK_KEY_BUF_LEN {
-                        let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
-                        let p1: usize = prefix.len();
                         let p2: usize = p1 + a.len();
                         stack[..p1].copy_from_slice(prefix);
                         stack[p1..p2].copy_from_slice(a);
-                        stack[p2] = b'-';
+                        stack[p2] = BYTE_DASH;
                         stack[p2 + 1..total].copy_from_slice(b);
                         if let Ok(key) = from_utf8(&stack[..total]) {
+                            return op(key);
+                        }
+                    }
+                } else if let Some(w1) = first_key.write_broadcast_bytes(&mut stack[p1..]) {
+                    let p2: usize = p1 + w1;
+                    if p2 + 1 < STACK_KEY_BUF_LEN
+                        && let Some(w2) = second_key.write_broadcast_bytes(&mut stack[p2 + 1..])
+                    {
+                        stack[..p1].copy_from_slice(prefix);
+                        stack[p2] = BYTE_DASH;
+                        if let Ok(key) = from_utf8(&stack[..p2 + 1 + w2]) {
                             return op(key);
                         }
                     }
@@ -989,39 +2138,7 @@ where
     /// - `String` - The unique key string for the broadcast type.
     #[inline(always)]
     pub fn get_key(broadcast_type: BroadcastType<B>) -> String {
-        match &broadcast_type {
-            BroadcastType::PointToGroup(group_key) => {
-                if let Some(group_str) = group_key.as_broadcast_str() {
-                    let mut key: String =
-                        String::with_capacity(POINT_TO_GROUP_PREFIX.len() + group_str.len());
-                    key.push_str(POINT_TO_GROUP_PREFIX);
-                    key.push_str(group_str);
-                    return key;
-                }
-                broadcast_type.with_key_slow(|key: &str| key.to_owned())
-            }
-            BroadcastType::PointToPoint(key1, key2) => {
-                let (first_key, second_key): (&B, &B) = if key1 <= key2 {
-                    (key1, key2)
-                } else {
-                    (key2, key1)
-                };
-                if let (Some(first_str), Some(second_str)) =
-                    (first_key.as_broadcast_str(), second_key.as_broadcast_str())
-                {
-                    let mut key: String = String::with_capacity(
-                        POINT_TO_POINT_PREFIX.len() + first_str.len() + second_str.len() + 1,
-                    );
-                    key.push_str(POINT_TO_POINT_PREFIX);
-                    key.push_str(first_str);
-                    key.push('-');
-                    key.push_str(second_str);
-                    return key;
-                }
-                broadcast_type.with_key_slow(|key: &str| key.to_owned())
-            }
-            BroadcastType::Unknown => String::new(),
-        }
+        broadcast_type.with_key(str::to_owned)
     }
 }
 
@@ -1082,13 +2199,13 @@ where
     ///
     /// # Arguments
     ///
-    /// - `Capacity` - The desired capacity.
+    /// - `usize` - The desired capacity.
     ///
     /// # Returns
     ///
     /// - `WebSocketConfig<B>` - The modified WebSocket configuration instance.
     #[inline(always)]
-    pub fn set_capacity(mut self, capacity: Capacity) -> Self {
+    pub fn set_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
     }
@@ -1502,9 +2619,9 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `ReceiverCount` - The number of active receivers for the broadcast type, or 0 if not found.
+    /// - `usize` - The number of active receivers for the broadcast type, or 0 if not found.
     #[inline(always)]
-    pub fn receiver_count<B>(&self, broadcast_type: BroadcastType<B>) -> ReceiverCount
+    pub fn receiver_count<B>(&self, broadcast_type: BroadcastType<B>) -> usize
     where
         B: BroadcastTypeTrait,
     {
@@ -1526,17 +2643,14 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `ReceiverCount` - The receiver count after the connection is established.
+    /// - `usize` - The receiver count after the connection is established.
     #[inline(always)]
-    pub fn receiver_count_before_connected<B>(
-        &self,
-        broadcast_type: BroadcastType<B>,
-    ) -> ReceiverCount
+    pub fn receiver_count_before_connected<B>(&self, broadcast_type: BroadcastType<B>) -> usize
     where
         B: BroadcastTypeTrait,
     {
-        let count: ReceiverCount = self.receiver_count(broadcast_type);
-        count.clamp(0, ReceiverCount::MAX - 1) + 1
+        let count: usize = self.receiver_count(broadcast_type);
+        count.clamp(0, usize::MAX - 1) + 1
     }
 
     /// Calculates the receiver count after a connection is closed.
@@ -1553,14 +2667,14 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `ReceiverCount` - The receiver count after the connection is closed.
+    /// - `usize` - The receiver count after the connection is closed.
     #[inline(always)]
-    pub fn receiver_count_after_closed<B>(&self, broadcast_type: BroadcastType<B>) -> ReceiverCount
+    pub fn receiver_count_after_closed<B>(&self, broadcast_type: BroadcastType<B>) -> usize
     where
         B: BroadcastTypeTrait,
     {
-        let count: ReceiverCount = self.receiver_count(broadcast_type);
-        count.clamp(1, ReceiverCount::MAX) - 1
+        let count: usize = self.receiver_count(broadcast_type);
+        count.clamp(1, usize::MAX) - 1
     }
 
     /// Sends data to all active receivers for a given broadcast type.
@@ -1577,13 +2691,13 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<ReceiverCount>, SendError<Vec<u8>>>` - A result indicating the success or failure of the send operation.
+    /// - `Result<Option<usize>, SendError<Vec<u8>>>` - A result indicating the success or failure of the send operation.
     #[inline(always)]
     pub fn try_send<T, B>(
         &self,
         broadcast_type: BroadcastType<B>,
         data: T,
-    ) -> Result<Option<ReceiverCount>, SendError<Vec<u8>>>
+    ) -> Result<Option<usize>, SendError<Vec<u8>>>
     where
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
@@ -1607,13 +2721,13 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `Option<ReceiverCount>` - The receiver count if the send operation succeeds.
+    /// - `Option<usize>` - The receiver count if the send operation succeeds.
     ///
     /// # Panics
     ///
     /// Panics if the send operation fails.
     #[inline(always)]
-    pub fn send<T, B>(&self, broadcast_type: BroadcastType<B>, data: T) -> Option<ReceiverCount>
+    pub fn send<T, B>(&self, broadcast_type: BroadcastType<B>, data: T) -> Option<usize>
     where
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
@@ -1657,6 +2771,7 @@ impl WebSocket {
         let mut receiver: Receiver<Vec<u8>> =
             self.get_broadcast_map().subscribe_or_insert(&key, capacity);
         let mut closed_called: bool = false;
+        let mut frame_buf: Vec<u8> = Vec::new();
         if connected_hook(stream, ctx).await.is_continue() {
             loop {
                 tokio::select! {
@@ -1664,7 +2779,7 @@ impl WebSocket {
                         if let Ok(body) = request_res {
                             ctx.get_mut_request().set_body(body);
                             let is_reject: bool = request_hook(stream, ctx).await.is_reject();
-                            let body: ResponseBody = ctx.get_response().get_body().clone();
+                            let body: Vec<u8> = ctx.get_response().get_body().clone();
                             let is_err: bool = self.get_broadcast_map().try_send(&key, body).is_err();
                             if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
                                 break;
@@ -1674,8 +2789,8 @@ impl WebSocket {
                             ctx.get_mut_response().get_mut_body().clear();
                             closed_hook(stream, ctx).await;
                             if !ctx.get_response().get_body().is_empty() {
-                                let body: ResponseBody = ctx.get_response().get_body().clone();
-                                let _: Result<Option<ReceiverCount>, SendError<Vec<u8>>> =
+                                let body: Vec<u8> = ctx.get_response().get_body().clone();
+                                let _: Result<Option<usize>, SendError<Vec<u8>>> =
                                     self.get_broadcast_map().try_send(&key, body);
                                 let _: Status = sended_hook(stream, ctx).await;
                             }
@@ -1685,7 +2800,36 @@ impl WebSocket {
                     msg_res = receiver.recv() => {
                         match msg_res {
                             Ok(msg) => {
-                                if stream.try_send_list(&WebSocketFrame::create_frame_list(&msg)).await.is_ok() {
+                                frame_buf.clear();
+                                let queued: usize = receiver.len().min(WS_COALESCE_EST_MAX_MSGS);
+                                let est: usize = msg
+                                    .len()
+                                    .saturating_add(4)
+                                    .saturating_mul(queued + 1)
+                                    .min(WS_COALESCE_MAX_BYTES);
+                                if frame_buf.capacity() < est {
+                                    frame_buf.reserve_exact(est);
+                                }
+                                append_ws_server_frames(&msg, &mut frame_buf);
+                                let mut closed_after_send: bool = false;
+                                while frame_buf.len() < WS_COALESCE_MAX_BYTES {
+                                    match receiver.try_recv() {
+                                        Ok(next_msg) => {
+                                            append_ws_server_frames(&next_msg, &mut frame_buf);
+                                        }
+                                        Err(TryRecvError::Lagged(_)) => continue,
+                                        Err(TryRecvError::Empty) => break,
+                                        Err(TryRecvError::Closed) => {
+                                            closed_after_send = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let send_ok: bool = stream.try_send(&frame_buf).await.is_ok();
+                                if frame_buf.capacity() > WS_FRAME_BUF_MAX_RETAIN {
+                                    frame_buf = Vec::new();
+                                }
+                                if send_ok && !closed_after_send {
                                     continue;
                                 }
                                 break;
@@ -1701,8 +2845,8 @@ impl WebSocket {
             ctx.get_mut_response().get_mut_body().clear();
             closed_hook(stream, ctx).await;
             if !ctx.get_response().get_body().is_empty() {
-                let body: ResponseBody = take(ctx.get_mut_response().get_mut_body());
-                let _: Result<Option<ReceiverCount>, SendError<Vec<u8>>> =
+                let body: Vec<u8> = take(ctx.get_mut_response().get_mut_body());
+                let _: Result<Option<usize>, SendError<Vec<u8>>> =
                     self.get_broadcast_map().try_send(&key, body);
             }
         }

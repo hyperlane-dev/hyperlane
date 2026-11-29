@@ -1,4 +1,4 @@
-/// Signature header encoding and payload-framing scheme for an inbound [`WebhookEndpoint`].
+/// Signature header encoding and payload-framing scheme for an inbound [`WebhookEndpoint`](crate::WebhookEndpoint).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WebhookScheme {
     /// Hex-encoded 32-byte HMAC-SHA256 digest with an optional prefix (for example `Some("sha256=")` for GitHub).
@@ -18,7 +18,7 @@ pub enum WebhookScheme {
     },
 }
 
-/// Specific reason an inbound webhook request was rejected by [`WebhookVerifier`].
+/// Specific reason an inbound webhook request was rejected by [`WebhookVerifier`](crate::WebhookVerifier).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WebhookRejectReason {
     /// Request body exceeded the configured `max_body_bytes` cap (`413 Payload Too Large`).

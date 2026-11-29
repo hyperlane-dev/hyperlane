@@ -47,7 +47,7 @@ fn test_security_pr52_pr56_issue26_response_crlf_and_framing() {
         .set_status_code(200)
         .set_header("X-Inject", "ok\r\nSet-Cookie: evil=1")
         .set_body("hi");
-    let wire: ResponseData = resp.build();
+    let wire: Vec<u8> = resp.build();
     let wire_text: String = String::from_utf8_lossy(&wire).into_owned();
     assert!(!wire_text.contains("Set-Cookie: evil=1"));
     resp.reset();
@@ -87,7 +87,8 @@ fn test_security_websocket_frame_and_cookie_multipart_file_extension() {
     assert!(WebSocketFrame::decode_ws_frame_checked(&msb_set_64, 1024).is_err());
     let non_minimal_16: [u8; 4] = [0x82, 126, 0x00, 10];
     assert!(WebSocketFrame::decode_ws_frame_checked(&non_minimal_16, 1024).is_err());
-    let cookies: Cookies = Cookie::parse("sid=first; sid=second; theme=dark");
+    let cookies: HashMapXxHash3_64<String, String> =
+        Cookie::parse("sid=first; sid=second; theme=dark");
     assert_eq!(cookies.get("sid").map(String::as_str), Some("first"));
     assert_eq!(FileExtension::get_extension_name("/dir.v1/readme"), "");
     assert_eq!(

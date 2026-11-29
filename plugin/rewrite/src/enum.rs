@@ -1,3 +1,5 @@
+use super::*;
+
 /// Supported HTTP redirect status codes for short-circuit rewrite rules.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RedirectStatus {
@@ -62,4 +64,51 @@ pub enum RewriteError {
     },
     /// A configured canonical host or target contained forbidden CR/LF control characters.
     UnsafeLocation(String),
+}
+
+/// Character class validated by a regex-free single-capture matcher.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureKind {
+    /// Matches zero or more characters without newlines (`.*`).
+    Any,
+    /// Matches one or more characters without newlines (`.+`).
+    NonEmpty,
+    /// Matches one or more non-slash characters (`[^/]+`).
+    NonSlash,
+    /// Matches one or more ASCII decimal digits (`[0-9]+`).
+    Digits,
+}
+
+/// Compiled matcher for a regex rule, selecting regex-free fast paths when safe.
+#[derive(Clone, Debug)]
+pub(crate) enum CompiledRegexMatcher {
+    /// Exact anchored literal (`^literal$`) with static replacement containing no `$`.
+    ExactLiteral {
+        /// Exact path string to match.
+        needle: String,
+        /// Static replacement string.
+        replacement: String,
+    },
+    /// Anchored `^prefix(<cap>)suffix$` with a single `$1` or `${1}` capture substitution.
+    PrefixSuffixCapture {
+        /// Literal prefix before the capture group.
+        prefix: String,
+        /// Literal suffix after the capture group.
+        suffix: String,
+        /// Capture validation rule.
+        kind: CaptureKind,
+        /// Literal replacement text before `$1`.
+        repl_prefix: String,
+        /// Literal replacement text after `$1`.
+        repl_suffix: String,
+    },
+    /// General precompiled regular expression fallback.
+    General {
+        /// Precompiled regex engine.
+        regex: Regex,
+        /// Replacement template.
+        replacement: String,
+        /// Whether `replacement` contains `$` capture expansion syntax.
+        has_expand: bool,
+    },
 }
