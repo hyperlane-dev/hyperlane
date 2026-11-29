@@ -13,7 +13,7 @@ impl ServerHook for SlowRoute {
         ctx.get_mut_response()
             .set_status_code(HttpStatus::Ok.code())
             .set_body(b"ok");
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Continue
     }
@@ -31,7 +31,7 @@ impl ServerHook for EarlyRejectRoute {
         ctx.get_mut_response()
             .set_status_code(HttpStatus::BadRequest.code())
             .set_body(b"early-reject");
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

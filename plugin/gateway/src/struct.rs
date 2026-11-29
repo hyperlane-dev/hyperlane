@@ -140,7 +140,7 @@ pub struct GatewayRuntime {
     /// Compiled routes sorted from longest prefix to shortest prefix.
     pub(crate) routes: Arc<[CompiledRoute]>,
     /// Pluggable interceptors invoked around upstream forwarding.
-    pub(crate) interceptors: Arc<[SharedGatewayInterceptor]>,
+    pub(crate) interceptors: Arc<[Arc<dyn GatewayInterceptor>]>,
     /// `true` when at least one route carries a `Host` matcher.
     pub(crate) any_host_route: bool,
 }

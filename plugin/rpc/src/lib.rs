@@ -39,8 +39,8 @@ use std::{
 
 use {
     hyperlane::{
-        APPLICATION_JSON, CONTENT_TYPE, Context, HttpStatus, OK, Response, ResponseData,
-        ResponseError, ServerHook, Status, Stream,
+        APPLICATION_JSON, CONTENT_TYPE, Context, HttpStatus, OK, Response, ResponseError,
+        ServerHook, Status, Stream,
     },
     lombok_macros::*,
     serde::{

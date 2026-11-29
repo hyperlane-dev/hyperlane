@@ -162,7 +162,7 @@ fn test_websocket_frame_decode_close() {
 
 #[test]
 fn test_websocket_frame_create_frame_list_text() {
-    let frames: Vec<ResponseBody> = WebSocketFrame::create_frame_list("Hello");
+    let frames: Vec<Vec<u8>> = WebSocketFrame::create_frame_list("Hello");
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0][0], 0x81);
     assert_eq!(frames[0][1], 0x05);
@@ -172,7 +172,7 @@ fn test_websocket_frame_create_frame_list_text() {
 #[test]
 fn test_websocket_frame_create_frame_list_binary() {
     let binary_data: Vec<u8> = vec![0x00, 0x01, 0x02, 0x03];
-    let frames: Vec<ResponseBody> = WebSocketFrame::create_frame_list(&binary_data);
+    let frames: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(&binary_data);
     assert!(!frames.is_empty());
     assert_eq!(&frames[0][2..], &[0x00, 0x01, 0x02, 0x03]);
 }

@@ -1,27 +1,27 @@
 use super::*;
 
-/// Resolves a [`RequestMethod`] to a borrowed string slice without allocating.
+/// Resolves a [`Method`] to a borrowed string slice without allocating.
 ///
 /// # Arguments
 ///
-/// - `&RequestMethod` - Incoming HTTP request method.
+/// - `&Method` - Incoming HTTP request method.
 ///
 /// # Returns
 ///
 /// - `&str` - Canonical method string, or [`METHOD_UNKNOWN`] when empty.
 #[inline(always)]
-pub(crate) fn request_method_str(method: &RequestMethod) -> &str {
+pub(crate) fn request_method_str(method: &Method) -> &str {
     match method {
-        RequestMethod::Get => GET,
-        RequestMethod::Post => POST,
-        RequestMethod::Put => PUT,
-        RequestMethod::Delete => DELETE,
-        RequestMethod::Patch => PATCH,
-        RequestMethod::Head => HEAD,
-        RequestMethod::Options => OPTIONS,
-        RequestMethod::Connect => CONNECT,
-        RequestMethod::Trace => TRACE,
-        RequestMethod::Unknown(custom) => {
+        Method::Get => GET,
+        Method::Post => POST,
+        Method::Put => PUT,
+        Method::Delete => DELETE,
+        Method::Patch => PATCH,
+        Method::Head => HEAD,
+        Method::Options => OPTIONS,
+        Method::Connect => CONNECT,
+        Method::Trace => TRACE,
+        Method::Unknown(custom) => {
             if custom.is_empty() {
                 METHOD_UNKNOWN
             } else {

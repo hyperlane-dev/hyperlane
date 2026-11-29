@@ -49,7 +49,7 @@ pub struct SessionPlugin {
     /// Cookie, signing, and TTL configuration.
     pub(crate) config: SessionConfig,
     /// Backing session store.
-    pub(crate) store: SharedSessionStore,
+    pub(crate) store: Arc<dyn SessionStore>,
     /// Precompiled HMAC key and `Set-Cookie` templates.
     pub(crate) compiled: Arc<SessionCompiled>,
     /// Optional direct handle to the built-in [`InMemorySessionStore`] bypassing boxed async futures.
@@ -135,7 +135,7 @@ pub(crate) struct InMemorySessionStoreInner {
     /// Lock-free active session counter.
     pub(crate) count: AtomicUsize,
     /// 64-way cache-aligned lock-striped session tables.
-    pub(crate) shards: SessionShardArray,
+    pub(crate) shards: Box<[SessionShard; SESSION_SHARD_COUNT]>,
 }
 
 /// Precompiled cookie template and HMAC key states derived once from [`SessionConfig`].

@@ -6,16 +6,11 @@ impl H3DirectState {
     ///
     /// # Arguments
     ///
-    /// - `QuicSendStream` - The QUIC send half of the new request stream.
+    /// - `SendStream` - The QUIC send half of the new request stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     #[inline(always)]
-    pub(super) fn reinit(
-        &mut self,
-        send_stream: QuicSendStream,
-        peers: StreamPeers,
-        is_head: bool,
-    ) {
+    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
         self.set_send_stream(Some(send_stream));
         self.get_mut_pending_wire().clear();
         self.set_pending_wire_offset(0);
@@ -36,7 +31,7 @@ impl H3DirectState {
         if !self.get_finished() {
             self.reset();
         }
-        let _: Option<QuicSendStream> = self.get_mut_send_stream().take();
+        let _: Option<SendStream> = self.get_mut_send_stream().take();
         if self.get_pending_wire().capacity() > MAX_POOLED_BUFFER_CAPACITY {
             self.set_pending_wire(Vec::with_capacity(H3_READ_CHUNK_SIZE));
         } else {
@@ -164,7 +159,7 @@ impl H3DirectState {
             Poll::Ready(Ok(())) => {
                 if is_complete && !self.get_finished() {
                     self.set_finished(true);
-                    let _: Option<QuicSendStream> = self.get_mut_send_stream().take();
+                    let _: Option<SendStream> = self.get_mut_send_stream().take();
                 }
                 Poll::Ready(Ok(consumed))
             }
@@ -224,7 +219,7 @@ impl H3StreamGuard {
     ///
     /// # Arguments
     ///
-    /// - `QuicSendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `RequestConfig` - The active request limits for the stream.
     /// - `bool` - Whether the incoming request method was `HEAD`.
@@ -234,14 +229,14 @@ impl H3StreamGuard {
     /// - `Self` - Guard owning the ready `Stream` until dropped.
     #[inline(always)]
     pub(crate) fn take(
-        send_stream: QuicSendStream,
+        send_stream: SendStream,
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
     ) -> Self {
-        let pooled: Option<PooledH3Stream> =
+        let pooled: Option<(Stream, Arc<Mutex<H3DirectState>>)> =
             H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
-        let pair: PooledH3Stream = match pooled {
+        let pair: (Stream, Arc<Mutex<H3DirectState>>) = match pooled {
             Some((mut stream, state)) if *stream.get_request_config() == request_config => {
                 if let Ok(mut guard) = state.lock() {
                     guard.reinit(send_stream, peers, is_head);
@@ -283,7 +278,9 @@ impl H3StreamGuard {
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
         let Self { inner } = self;
-        inner.as_mut().map(|pair: &mut PooledH3Stream| &mut pair.0)
+        inner
+            .as_mut()
+            .map(|pair: &mut (Stream, Arc<Mutex<H3DirectState>>)| &mut pair.0)
     }
 
     /// Finalizes the QUIC send stream if not yet finished, then recycles the pooled `Stream`.
@@ -311,7 +308,7 @@ impl H3StreamGuard {
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<PooledH3Stream>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
                 pool.push((stream, state));
             }
@@ -334,7 +331,7 @@ impl Drop for H3StreamGuard {
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<PooledH3Stream>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
                 pool.push((stream, state));
             }
@@ -531,7 +528,7 @@ impl AsyncWrite for H3DirectTransport {
             Poll::Ready(Ok(())) => {
                 if is_complete && !state.finished {
                     state.finished = true;
-                    let _: Option<QuicSendStream> = state.send_stream.take();
+                    let _: Option<SendStream> = state.send_stream.take();
                 }
                 Poll::Ready(Ok(accepted))
             }
@@ -596,7 +593,7 @@ impl AsyncWrite for H3DirectTransport {
         }
         if !state.finished {
             state.finished = true;
-            let _: Option<QuicSendStream> = state.send_stream.take();
+            let _: Option<SendStream> = state.send_stream.take();
         }
         Poll::Ready(Ok(()))
     }

@@ -290,7 +290,7 @@ impl HealthRegistry {
             draining,
             cache,
         } = self;
-        let mut next: Vec<SharedHealthCheck> = checks.to_vec();
+        let mut next: Vec<Arc<dyn HealthCheck>> = checks.to_vec();
         next.push(Arc::new(check));
         Self {
             checks: Arc::from(next),
@@ -407,7 +407,7 @@ impl HealthRegistry {
     ///
     /// # Arguments
     ///
-    /// - `&[SharedHealthCheck]` - Registered dependency checks.
+    /// - `&[Arc<dyn HealthCheck>]` - Registered dependency checks.
     /// - `u64` - Per-probe timeout in milliseconds.
     ///
     /// # Returns
@@ -415,7 +415,7 @@ impl HealthRegistry {
     /// - `HealthReport` - Aggregate health report.
     async fn run_checks(
         &self,
-        checks: &[SharedHealthCheck],
+        checks: &[Arc<dyn HealthCheck>],
         check_timeout_ms: u64,
     ) -> HealthReport {
         if checks.is_empty() {
@@ -627,7 +627,7 @@ impl ServerHook for HealthHook {
                 .set_header(CONTENT_TYPE, APPLICATION_JSON)
                 .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
                 .set_body(body);
-            let wire: ResponseData = resp.build();
+            let wire: Vec<u8> = resp.build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -645,7 +645,7 @@ impl ServerHook for HealthHook {
                 .set_header(CONTENT_TYPE, APPLICATION_JSON)
                 .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
                 .set_body(body);
-            let wire: ResponseData = resp.build();
+            let wire: Vec<u8> = resp.build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -662,7 +662,7 @@ impl ServerHook for HealthHook {
                 .set_header(CONTENT_TYPE, APPLICATION_JSON)
                 .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
                 .set_body(body);
-            let wire: ResponseData = resp.build();
+            let wire: Vec<u8> = resp.build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -680,7 +680,7 @@ impl ServerHook for HealthHook {
             .set_header(CONTENT_TYPE, APPLICATION_JSON)
             .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
             .set_body(body);
-        let wire: ResponseData = resp.build();
+        let wire: Vec<u8> = resp.build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

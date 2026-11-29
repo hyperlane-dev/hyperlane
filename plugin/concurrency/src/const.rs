@@ -1,4 +1,4 @@
-/// Context attribute key storing the active RAII [`ConcurrencyPermit`].
+/// Context attribute key storing the active RAII [`ConcurrencyPermit`](crate::ConcurrencyPermit).
 pub const ATTR_CONCURRENCY_PERMIT: &str = "hyperlane_plugin_concurrency_permit";
 
 /// Default global maximum concurrent in-flight requests.

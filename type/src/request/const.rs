@@ -61,7 +61,7 @@ pub(crate) const ENTITY_TAG_LIST_PADDING: &[u8] = b" \t,";
 pub(crate) const HTTP_HEADER_CONTROL_LIMIT: u8 = 0x20;
 
 /// The request version that requires a Host field.
-pub(crate) const HTTP_HOST_REQUIRED_VERSION: RequestVersion = RequestVersion::Http1_1;
+pub(crate) const HTTP_HOST_REQUIRED_VERSION: HttpVersion = HttpVersion::Http1_1;
 
 /// The carriage return preceding a line feed.
 pub(crate) const HTTP_HEADER_CARRIAGE_RETURN: char = '\r';

@@ -42,14 +42,14 @@ pub(crate) fn return_tls_buffer(buf: Vec<u8>) {
 ///
 /// # Arguments
 ///
-/// - `Arc<TlsServerConfig>` - The validated TLS server configuration.
+/// - `Arc<rustls::ServerConfig>` - The validated TLS server configuration.
 /// - `T` - The accepted stream transport.
 ///
 /// # Returns
 ///
 /// - `Result<TlsTransport<T>, io::Error>` - The negotiated zero-allocation-write TLS transport.
 pub(crate) async fn accept_unbuffered_tls<T>(
-    config: Arc<TlsServerConfig>,
+    config: Arc<rustls::ServerConfig>,
     mut tcp: T,
 ) -> Result<TlsTransport<T>, io::Error>
 where

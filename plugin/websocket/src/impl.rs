@@ -2199,13 +2199,13 @@ where
     ///
     /// # Arguments
     ///
-    /// - `Capacity` - The desired capacity.
+    /// - `usize` - The desired capacity.
     ///
     /// # Returns
     ///
     /// - `WebSocketConfig<B>` - The modified WebSocket configuration instance.
     #[inline(always)]
-    pub fn set_capacity(mut self, capacity: Capacity) -> Self {
+    pub fn set_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
     }
@@ -2619,9 +2619,9 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `ReceiverCount` - The number of active receivers for the broadcast type, or 0 if not found.
+    /// - `usize` - The number of active receivers for the broadcast type, or 0 if not found.
     #[inline(always)]
-    pub fn receiver_count<B>(&self, broadcast_type: BroadcastType<B>) -> ReceiverCount
+    pub fn receiver_count<B>(&self, broadcast_type: BroadcastType<B>) -> usize
     where
         B: BroadcastTypeTrait,
     {
@@ -2643,17 +2643,14 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `ReceiverCount` - The receiver count after the connection is established.
+    /// - `usize` - The receiver count after the connection is established.
     #[inline(always)]
-    pub fn receiver_count_before_connected<B>(
-        &self,
-        broadcast_type: BroadcastType<B>,
-    ) -> ReceiverCount
+    pub fn receiver_count_before_connected<B>(&self, broadcast_type: BroadcastType<B>) -> usize
     where
         B: BroadcastTypeTrait,
     {
-        let count: ReceiverCount = self.receiver_count(broadcast_type);
-        count.clamp(0, ReceiverCount::MAX - 1) + 1
+        let count: usize = self.receiver_count(broadcast_type);
+        count.clamp(0, usize::MAX - 1) + 1
     }
 
     /// Calculates the receiver count after a connection is closed.
@@ -2670,14 +2667,14 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `ReceiverCount` - The receiver count after the connection is closed.
+    /// - `usize` - The receiver count after the connection is closed.
     #[inline(always)]
-    pub fn receiver_count_after_closed<B>(&self, broadcast_type: BroadcastType<B>) -> ReceiverCount
+    pub fn receiver_count_after_closed<B>(&self, broadcast_type: BroadcastType<B>) -> usize
     where
         B: BroadcastTypeTrait,
     {
-        let count: ReceiverCount = self.receiver_count(broadcast_type);
-        count.clamp(1, ReceiverCount::MAX) - 1
+        let count: usize = self.receiver_count(broadcast_type);
+        count.clamp(1, usize::MAX) - 1
     }
 
     /// Sends data to all active receivers for a given broadcast type.
@@ -2694,13 +2691,13 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<ReceiverCount>, SendError<Vec<u8>>>` - A result indicating the success or failure of the send operation.
+    /// - `Result<Option<usize>, SendError<Vec<u8>>>` - A result indicating the success or failure of the send operation.
     #[inline(always)]
     pub fn try_send<T, B>(
         &self,
         broadcast_type: BroadcastType<B>,
         data: T,
-    ) -> Result<Option<ReceiverCount>, SendError<Vec<u8>>>
+    ) -> Result<Option<usize>, SendError<Vec<u8>>>
     where
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
@@ -2724,13 +2721,13 @@ impl WebSocket {
     ///
     /// # Returns
     ///
-    /// - `Option<ReceiverCount>` - The receiver count if the send operation succeeds.
+    /// - `Option<usize>` - The receiver count if the send operation succeeds.
     ///
     /// # Panics
     ///
     /// Panics if the send operation fails.
     #[inline(always)]
-    pub fn send<T, B>(&self, broadcast_type: BroadcastType<B>, data: T) -> Option<ReceiverCount>
+    pub fn send<T, B>(&self, broadcast_type: BroadcastType<B>, data: T) -> Option<usize>
     where
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
@@ -2782,7 +2779,7 @@ impl WebSocket {
                         if let Ok(body) = request_res {
                             ctx.get_mut_request().set_body(body);
                             let is_reject: bool = request_hook(stream, ctx).await.is_reject();
-                            let body: ResponseBody = ctx.get_response().get_body().clone();
+                            let body: Vec<u8> = ctx.get_response().get_body().clone();
                             let is_err: bool = self.get_broadcast_map().try_send(&key, body).is_err();
                             if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
                                 break;
@@ -2792,8 +2789,8 @@ impl WebSocket {
                             ctx.get_mut_response().get_mut_body().clear();
                             closed_hook(stream, ctx).await;
                             if !ctx.get_response().get_body().is_empty() {
-                                let body: ResponseBody = ctx.get_response().get_body().clone();
-                                let _: Result<Option<ReceiverCount>, SendError<Vec<u8>>> =
+                                let body: Vec<u8> = ctx.get_response().get_body().clone();
+                                let _: Result<Option<usize>, SendError<Vec<u8>>> =
                                     self.get_broadcast_map().try_send(&key, body);
                                 let _: Status = sended_hook(stream, ctx).await;
                             }
@@ -2848,8 +2845,8 @@ impl WebSocket {
             ctx.get_mut_response().get_mut_body().clear();
             closed_hook(stream, ctx).await;
             if !ctx.get_response().get_body().is_empty() {
-                let body: ResponseBody = take(ctx.get_mut_response().get_mut_body());
-                let _: Result<Option<ReceiverCount>, SendError<Vec<u8>>> =
+                let body: Vec<u8> = take(ctx.get_mut_response().get_mut_body());
+                let _: Result<Option<usize>, SendError<Vec<u8>>> =
                     self.get_broadcast_map().try_send(&key, body);
             }
         }

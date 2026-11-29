@@ -441,12 +441,10 @@ impl ConditionalMiddleware {
         }
         headers
             .iter()
-            .find(|(key, _): &(&String, &ResponseHeadersValue)| {
+            .find(|(key, _): &(&String, &VecDeque<String>)| {
                 key.len() == ETAG.len() && key.eq_ignore_ascii_case(ETAG)
             })
-            .and_then(|(_, values): (&String, &ResponseHeadersValue)| {
-                values.back().map(String::as_str)
-            })
+            .and_then(|(_, values): (&String, &VecDeque<String>)| values.back().map(String::as_str))
     }
 }
 
@@ -483,11 +481,11 @@ impl ServerHook for ConditionalMiddleware {
     ///
     /// - `Status` - Whether the pipeline continues.
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let method: &RequestMethod = ctx.get_request().get_method();
+        let method: &Method = ctx.get_request().get_method();
         if !method.is_get() && !method.is_head() {
             return Status::Continue;
         }
-        let status_code: ResponseStatusCode = ctx.get_response().get_status_code();
+        let status_code: usize = ctx.get_response().get_status_code();
         if !(200..300).contains(&status_code) || has_no_body(status_code) {
             return Status::Continue;
         }

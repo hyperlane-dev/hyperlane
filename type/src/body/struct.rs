@@ -17,27 +17,27 @@ pub struct BodyPart {
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) name: BodyPartName,
+    pub(super) name: String,
     /// File name of an uploaded file, empty when the part is a plain field.
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) file_name: BodyPartFileName,
+    pub(super) file_name: String,
     /// Media type declared by the part `Content-Type` header.
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) content_type: BodyPartContentType,
+    pub(super) content_type: String,
     /// Headers carried by this part alone.
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) headers: BodyPartHeaders,
+    pub(super) headers: HashMapXxHash3_64<String, String>,
     /// Raw content of this part.
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) data: BodyPartData,
+    pub(super) data: Vec<u8>,
 }
 
 /// Parser for `multipart/form-data` bodies.

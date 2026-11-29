@@ -405,7 +405,7 @@ impl ConcurrencyLimiter {
             .set_header(RETRY_AFTER, config.get_retry_after_secs().to_string())
             .set_header(CONTENT_TYPE, config.get_reject_content_type())
             .set_body(config.get_reject_body().clone());
-        let prebuilt_reject_wire: ResponseData = reject_resp.build();
+        let prebuilt_reject_wire: Vec<u8> = reject_resp.build();
         Self {
             inner: Arc::new(ConcurrencyLimiterInner {
                 config,
@@ -442,9 +442,9 @@ impl ConcurrencyLimiter {
     ///
     /// # Returns
     ///
-    /// - `&ResponseData` - Pre-serialized wire bytes.
+    /// - `&Vec<u8>` - Pre-serialized wire bytes.
     #[inline(always)]
-    pub fn get_prebuilt_reject_wire(&self) -> &ResponseData {
+    pub fn get_prebuilt_reject_wire(&self) -> &Vec<u8> {
         let Self { inner } = self;
         &inner.prebuilt_reject_wire
     }

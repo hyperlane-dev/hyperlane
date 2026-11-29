@@ -12,7 +12,7 @@ impl Default for Context {
         Self {
             request: Request::default(),
             response: Response::default(),
-            route_params: RouteParams::default(),
+            route_params: HashMapXxHash3_64::default(),
             original_target: None,
             original_head: None,
             attributes: ThreadSafeAttributeStore::default(),
@@ -54,10 +54,10 @@ impl Context {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The serialized response bytes.
+    /// - `Vec<u8>` - The serialized response bytes.
     #[inline(always)]
     #[must_use]
-    pub fn build_response(&mut self) -> ResponseData {
+    pub fn build_response(&mut self) -> Vec<u8> {
         let is_head: bool = self
             .try_get_original_head()
             .unwrap_or_else(|| self.get_request().get_method().is_head());
@@ -237,7 +237,7 @@ impl Context {
     /// - `&mut Self` - A mutable reference to self for chaining.
     #[inline(always)]
     pub(crate) fn clear_route_params(&mut self) -> &mut Self {
-        let params: &mut RouteParams = self.get_mut_route_params();
+        let params: &mut HashMapXxHash3_64<String, String> = self.get_mut_route_params();
         if !params.is_empty() {
             for pair in params.drain() {
                 return_route_param_entry(pair);

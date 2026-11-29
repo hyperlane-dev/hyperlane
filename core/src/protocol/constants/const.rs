@@ -123,3 +123,31 @@ pub(crate) const STATIC_CONTENT_LENGTHS: [&str; 257] = [
     "241", "242", "243", "244", "245", "246", "247", "248", "249", "250", "251", "252", "253",
     "254", "255", "256",
 ];
+
+/// The bare line feed byte.
+pub(crate) const LF_U8: u8 = b'\n';
+
+/// The carriage return byte.
+pub(crate) const CR_U8: u8 = b'\r';
+
+/// The line separator used when splitting an HTTP/1.1 head into lines.
+pub(crate) const CRLF: &str = "\r\n";
+
+/// The prefix every HTTP version string carries in a status line.
+pub(crate) const HTTP_VERSION_PREFIX: &str = "HTTP/";
+
+/// The separator between the tokens of a comma separated header value.
+pub(crate) const COMMA_STR: &str = ",";
+
+/// The line feed character used when trimming a head line.
+pub(crate) const LF_CHAR: char = '\n';
+
+/// The reason returned when a response head carries no version line.
+pub(crate) const MISSING_RESPONSE_VERSION: &str = "response head has no version line";
+
+/// The reason returned when a response head carries no status code.
+pub(crate) const MISSING_RESPONSE_STATUS: &str = "response head has no status code";
+
+/// The reason returned when a collected body disagrees with its declared length.
+pub(crate) const CONTENT_LENGTH_MISMATCH: &str =
+    "request body length does not match its content-length";

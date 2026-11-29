@@ -72,7 +72,7 @@ pub struct TracingPlugin {
     /// Active tracing configuration.
     pub(crate) config: TracingConfig,
     /// Registered span exporters invoked upon response completion.
-    pub(crate) exporters: Arc<Vec<SharedSpanExporter>>,
+    pub(crate) exporters: Arc<Vec<Arc<dyn SpanExporter>>>,
 }
 
 /// Opt-in request middleware establishing [`TraceContext`] and setting correlation headers early.

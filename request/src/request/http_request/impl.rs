@@ -9,8 +9,8 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    pub fn send(&mut self) -> RequestResult {
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    pub fn send(&mut self) -> Result<HttpResponse, RequestError> {
         self.send_sync()
     }
 
@@ -18,8 +18,8 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    pub async fn send_async(&mut self) -> RequestResult {
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    pub async fn send_async(&mut self) -> Result<HttpResponse, RequestError> {
         self.send_async_impl().await
     }
 
@@ -527,8 +527,8 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    pub(crate) fn send_sync(&mut self) -> RequestResult {
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    pub(crate) fn send_sync(&mut self) -> Result<HttpResponse, RequestError> {
         let mut redirect_started: bool = false;
         loop {
             let mut owned_url: Option<HttpUrlComponents> = None;
@@ -657,7 +657,7 @@ impl HttpRequest {
         let sync_timeout_ms: u64 = self.get_config().get_timeout();
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (BoxReadWrite, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (Box<dyn ReadWrite>, bool) = if !disable_keep_alive
                 && !attempted_pooled
                 && let Some(cached) =
                     take_sync_h1_conn(is_https, host, port, proxy, roots, sync_timeout_ms)
@@ -710,8 +710,8 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `RequestResult` - The parsed HTTP response, or a `RequestError` on failure.
-    async fn send_async_impl(&mut self) -> RequestResult {
+    /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
+    async fn send_async_impl(&mut self) -> Result<HttpResponse, RequestError> {
         let mut redirect_started: bool = false;
         loop {
             let is_h2: bool = *self.get_config().get_http_version() == HttpVersion::Http2;
@@ -906,7 +906,7 @@ impl HttpRequest {
         let roots: &RootCertStore = self.get_tmp().get_root_cert();
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (BoxAsyncReadWrite, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (Box<dyn AsyncReadWrite>, bool) = if !disable_keep_alive
                 && !attempted_pooled
                 && let Some(cached) = take_async_h1_conn(is_https, host, port, proxy, roots)
             {
@@ -1055,13 +1055,13 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     fn open_sync_stream(
         &self,
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         if let Some(proxy) = &self.get_config().get_proxy() {
             return self.open_sync_proxy_stream(host, port, is_https, proxy);
         }
@@ -1081,7 +1081,7 @@ impl HttpRequest {
     ///
     /// # Arguments
     ///
-    /// - `&mut BoxReadWrite` - The connected stream to read the response from.
+    /// - `&mut Box<dyn ReadWrite>` - The connected stream to read the response from.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
@@ -1090,7 +1090,7 @@ impl HttpRequest {
     /// - `Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError>` - Response, optional redirect target, and pool reusability flag.
     fn read_response_once_sync(
         &self,
-        stream: &mut BoxReadWrite,
+        stream: &mut Box<dyn ReadWrite>,
         is_head: bool,
         disable_keep_alive: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
@@ -1192,13 +1192,13 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     async fn open_async_stream(
         &self,
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         if let Some(proxy) = &self.get_config().get_proxy() {
             return self
                 .open_async_proxy_stream(host, port, is_https, proxy, false)
@@ -1228,13 +1228,13 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - Connected transport ready for `h2::client::handshake`.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - Connected transport ready for `h2::client::handshake`.
     pub(crate) async fn open_async_stream_h2(
         &self,
         host: &str,
         port: u16,
         is_https: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         if let Some(proxy) = &self.get_config().get_proxy() {
             return self
                 .open_async_proxy_stream(host.to_owned(), port, is_https, proxy, true)
@@ -1261,7 +1261,7 @@ impl HttpRequest {
     ///
     /// # Arguments
     ///
-    /// - `&mut BoxAsyncReadWrite` - The connected stream to read the response from.
+    /// - `&mut Box<dyn AsyncReadWrite>` - The connected stream to read the response from.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
@@ -1270,7 +1270,7 @@ impl HttpRequest {
     /// - `Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError>` - Response, optional redirect target, and pool reusability flag.
     async fn read_response_once_async(
         &self,
-        stream: &mut BoxAsyncReadWrite,
+        stream: &mut Box<dyn AsyncReadWrite>,
         is_head: bool,
         disable_keep_alive: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
@@ -1374,14 +1374,14 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     fn open_sync_proxy_stream(
         &self,
         target_host: String,
         target_port: u16,
         is_https: bool,
         proxy: &Proxy,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         match *proxy.get_proxy_type() {
             ProxyType::Http | ProxyType::Https => {
                 self.open_sync_http_proxy(target_host, target_port, is_https, proxy)
@@ -1403,18 +1403,18 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     fn open_sync_http_proxy(
         &self,
         target_host: String,
         target_port: u16,
         is_https: bool,
         proxy: &Proxy,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         let connect_request: String =
             Self::build_connect_request(&target_host, target_port, proxy)?;
         let tcp: TcpStream = self.connect_sync_tcp(proxy.get_host(), proxy.get_port())?;
-        let mut proxy_stream: BoxReadWrite = if proxy.get_proxy_type() == &ProxyType::Https {
+        let mut proxy_stream: Box<dyn ReadWrite> = if proxy.get_proxy_type() == &ProxyType::Https {
             let tls_cfg: Arc<ClientConfig> = self.tls_client_config();
             let dns: ServerName<'static> = Self::server_name_for_host(proxy.get_host())?;
             let session: ClientConnection = ClientConnection::new(tls_cfg, dns)
@@ -1472,14 +1472,14 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     fn open_sync_socks5_proxy(
         &self,
         target_host: String,
         target_port: u16,
         is_https: bool,
         proxy: &Proxy,
-    ) -> Result<BoxReadWrite, RequestError> {
+    ) -> Result<Box<dyn ReadWrite>, RequestError> {
         let has_auth: bool = proxy.get_username().is_some() && proxy.get_password().is_some();
         if let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password())
             && (u.len() > usize::from(u8::MAX) || p.len() > usize::from(u8::MAX))
@@ -1573,7 +1573,7 @@ impl HttpRequest {
             let dns: ServerName<'static> = Self::server_name_for_host(&target_host)?;
             let session: ClientConnection = ClientConnection::new(tls_cfg, dns)
                 .map_err(|e: Error| RequestError::Request(e.to_string()))?;
-            let proxy_box: BoxReadWrite = Box::new(tcp);
+            let proxy_box: Box<dyn ReadWrite> = Box::new(tcp);
             let tunnel: SyncProxyTunnelStream = SyncProxyTunnelStream::new(proxy_box, Vec::new());
             return Ok(Box::new(StreamOwned::new(session, tunnel)));
         }
@@ -1592,7 +1592,7 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     async fn open_async_proxy_stream(
         &self,
         target_host: String,
@@ -1600,7 +1600,7 @@ impl HttpRequest {
         is_https: bool,
         proxy: &Proxy,
         enable_h2: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         match *proxy.get_proxy_type() {
             ProxyType::Http | ProxyType::Https => {
                 self.open_async_http_proxy(target_host, target_port, is_https, proxy, enable_h2)
@@ -1625,7 +1625,7 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     async fn open_async_http_proxy(
         &self,
         target_host: String,
@@ -1633,23 +1633,24 @@ impl HttpRequest {
         is_https: bool,
         proxy: &Proxy,
         enable_h2: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         let connect_request: String =
             Self::build_connect_request(&target_host, target_port, proxy)?;
         let tcp: tokio::net::TcpStream = self
             .connect_async_tcp(proxy.get_host(), proxy.get_port())
             .await?;
-        let mut proxy_stream: BoxAsyncReadWrite = if proxy.get_proxy_type() == &ProxyType::Https {
-            let connector: TlsConnector = TlsConnector::from(self.tls_client_config());
-            let dns: ServerName<'static> = Self::server_name_for_host(proxy.get_host())?;
-            let tls: TlsStream<tokio::net::TcpStream> = connector
-                .connect(dns, tcp)
-                .await
-                .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
-            Box::new(tls)
-        } else {
-            Box::new(tcp)
-        };
+        let mut proxy_stream: Box<dyn AsyncReadWrite> =
+            if proxy.get_proxy_type() == &ProxyType::Https {
+                let connector: TlsConnector = TlsConnector::from(self.tls_client_config());
+                let dns: ServerName<'static> = Self::server_name_for_host(proxy.get_host())?;
+                let tls: TlsStream<tokio::net::TcpStream> = connector
+                    .connect(dns, tcp)
+                    .await
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
+                Box::new(tls)
+            } else {
+                Box::new(tcp)
+            };
         proxy_stream
             .write_all(connect_request.as_bytes())
             .await
@@ -1714,7 +1715,7 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<BoxAsyncReadWrite, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
+    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The tunnelled stream, or a `RequestError` when the handshake fails.
     async fn open_async_socks5_proxy(
         &self,
         target_host: String,
@@ -1722,7 +1723,7 @@ impl HttpRequest {
         is_https: bool,
         proxy: &Proxy,
         enable_h2: bool,
-    ) -> Result<BoxAsyncReadWrite, RequestError> {
+    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
         let has_auth: bool = proxy.get_username().is_some() && proxy.get_password().is_some();
         if let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password())
             && (u.len() > usize::from(u8::MAX) || p.len() > usize::from(u8::MAX))
@@ -1831,7 +1832,7 @@ impl HttpRequest {
             };
             let connector: TlsConnector = TlsConnector::from(tls_cfg);
             let dns: ServerName<'static> = Self::server_name_for_host(&target_host)?;
-            let proxy_box: BoxAsyncReadWrite = Box::new(tcp);
+            let proxy_box: Box<dyn AsyncReadWrite> = Box::new(tcp);
             let tunnel: ProxyTunnelStream = ProxyTunnelStream::new(proxy_box, Vec::new());
             let tls: TlsStream<ProxyTunnelStream> = connector
                 .connect(dns, tunnel)

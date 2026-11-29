@@ -44,13 +44,13 @@ pub(crate) fn xxhash3_64_oneshot(data: &[u8]) -> u64 {
 ///
 /// # Arguments
 ///
-/// - `ResponseStatusCode` - The status code of the response.
+/// - `usize` - The status code of the response.
 ///
 /// # Returns
 ///
 /// - `bool` - Whether the status is bodyless.
 #[inline(always)]
-pub(crate) fn has_no_body(status_code: ResponseStatusCode) -> bool {
+pub(crate) fn has_no_body(status_code: usize) -> bool {
     matches!(status_code, 100..=199)
         || status_code == HttpStatus::NoContent.code()
         || status_code == HttpStatus::ResetContent.code()
@@ -189,13 +189,13 @@ pub(crate) fn parse_accept_encoding_fast(value: &str) -> Option<Compress> {
 ///
 /// # Arguments
 ///
-/// - `&RequestHeadersValue` - Values stored under the `accept-encoding` key.
+/// - `&VecDeque<String>` - Values stored under the `accept-encoding` key.
 ///
 /// # Returns
 ///
 /// - `Option<Compress>` - Best supported content coding, or `None`.
 #[inline]
-pub(crate) fn parse_accept_encoding_values(values: &RequestHeadersValue) -> Option<Compress> {
+pub(crate) fn parse_accept_encoding_values(values: &VecDeque<String>) -> Option<Compress> {
     if values.len() == 1 {
         return values
             .front()

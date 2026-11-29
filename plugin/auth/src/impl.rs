@@ -1221,12 +1221,12 @@ impl CompositeAuthenticator {
     ///
     /// # Arguments
     ///
-    /// - `Vec<SharedAuthenticator>` - Ordered list of authenticators.
+    /// - `Vec<Arc<dyn Authenticator>>` - Ordered list of authenticators.
     ///
     /// # Returns
     ///
     /// - `Self` - Composite authenticator.
-    pub fn new(chain: Vec<SharedAuthenticator>) -> Self {
+    pub fn new(chain: Vec<Arc<dyn Authenticator>>) -> Self {
         Self { chain }
     }
 }
@@ -1318,12 +1318,12 @@ impl AuthPlugin {
     /// # Arguments
     ///
     /// - `AuthConfig` - Path-exclusion and RBAC policy.
-    /// - `SharedAuthenticator` - Pluggable authenticator implementation.
+    /// - `Arc<dyn Authenticator>` - Pluggable authenticator implementation.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
-    pub fn init(config: AuthConfig, authenticator: SharedAuthenticator) -> &'static Self {
+    pub fn init(config: AuthConfig, authenticator: Arc<dyn Authenticator>) -> &'static Self {
         AUTH_PLUGIN.get_or_init(|| {
             let exempt_set: Option<HashSetXxHash3_64<String>> =
                 if config.get_exempt_paths().len() > EXEMPT_SET_THRESHOLD {
@@ -1340,12 +1340,12 @@ impl AuthPlugin {
                 .set_status_code(HttpStatus::Unauthorized.code())
                 .set_header(WWW_AUTHENTICATE, config.get_www_authenticate())
                 .set_body(Vec::new());
-            let prebuilt_401_wire: ResponseData = resp_401.build();
+            let prebuilt_401_wire: Vec<u8> = resp_401.build();
             let mut resp_403: Response = Response::default();
             resp_403
                 .set_status_code(HttpStatus::Forbidden.code())
                 .set_body(Vec::new());
-            let prebuilt_403_wire: ResponseData = resp_403.build();
+            let prebuilt_403_wire: Vec<u8> = resp_403.build();
             Self {
                 config,
                 authenticator,
@@ -1376,13 +1376,13 @@ impl AuthPlugin {
         &self.config
     }
 
-    /// Returns the active [`SharedAuthenticator`].
+    /// Returns the active [`Arc<dyn Authenticator>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedAuthenticator` - Active authenticator.
+    /// - `&Arc<dyn Authenticator>` - Active authenticator.
     #[inline(always)]
-    pub fn get_authenticator(&self) -> &SharedAuthenticator {
+    pub fn get_authenticator(&self) -> &Arc<dyn Authenticator> {
         &self.authenticator
     }
 

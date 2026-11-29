@@ -404,10 +404,12 @@ impl InMemoryBroker {
     ///
     /// - `Self` - Ready in-memory message broker.
     pub fn new(config: MqConfig) -> Self {
-        let topic_shards: TopicShardArray = Box::new(from_fn(|_: usize| TopicShard {
-            map: RwLock::new(FnvHashMap::with_hasher(BuildHasherDefault::default())),
-        }));
-        let fast_topics: FastTopicTable = Box::new(from_fn(|_: usize| OnceLock::new()));
+        let topic_shards: Box<[TopicShard; MQ_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| TopicShard {
+                map: RwLock::new(FnvHashMap::with_hasher(BuildHasherDefault::default())),
+            }));
+        let fast_topics: Box<[OnceLock<Arc<TopicBroker>>; MQ_FAST_TOPIC_SLOTS]> =
+            Box::new(from_fn(|_: usize| OnceLock::new()));
         Self {
             inner: Arc::new(InMemoryBrokerInner {
                 config,
@@ -1213,12 +1215,12 @@ impl MqPlugin {
     /// # Arguments
     ///
     /// - `MqConfig` - Message queue broker configuration.
-    /// - `SharedBroker` - Custom message broker implementation.
+    /// - `Arc<dyn MessageBroker>` - Custom message broker implementation.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin instance.
-    pub fn init_with_broker(config: MqConfig, broker: SharedBroker) -> &'static Self {
+    pub fn init_with_broker(config: MqConfig, broker: Arc<dyn MessageBroker>) -> &'static Self {
         MQ_PLUGIN.get_or_init(|| Self {
             broker: InMemoryBroker::new(config.clone()),
             config,
@@ -1258,13 +1260,13 @@ impl MqPlugin {
         broker
     }
 
-    /// Returns the custom pluggable [`SharedBroker`] backend when installed via [`MqPlugin::init_with_broker`].
+    /// Returns the custom pluggable [`Arc<dyn MessageBroker>`] backend when installed via [`MqPlugin::init_with_broker`].
     ///
     /// # Returns
     ///
-    /// - `Option<&SharedBroker>` - Active custom broker backend, or `None`.
+    /// - `Option<&Arc<dyn MessageBroker>>` - Active custom broker backend, or `None`.
     #[inline(always)]
-    pub fn get_custom_broker(&self) -> Option<&SharedBroker> {
+    pub fn get_custom_broker(&self) -> Option<&Arc<dyn MessageBroker>> {
         let Self { custom_broker, .. } = self;
         custom_broker.as_ref()
     }

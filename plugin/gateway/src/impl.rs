@@ -566,7 +566,7 @@ impl GatewayRuntime {
             interceptors,
             any_host_route,
         } = self;
-        let mut list: Vec<SharedGatewayInterceptor> = interceptors.to_vec();
+        let mut list: Vec<Arc<dyn GatewayInterceptor>> = interceptors.to_vec();
         list.push(Arc::new(interceptor));
         Self {
             config,
@@ -921,7 +921,7 @@ impl ServerHook for GatewayHook {
         runtime
             .forward_matched(compiled, ctx, peer_ip.as_deref())
             .await;
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

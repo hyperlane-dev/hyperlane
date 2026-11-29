@@ -1,4 +1,4 @@
-/// Context attribute key storing the verified [`WebhookEvent`] metadata.
+/// Context attribute key storing the verified [`WebhookEvent`](crate::WebhookEvent) metadata.
 pub const ATTR_WEBHOOK_EVENT: &str = "hyperlane_plugin_webhook_event";
 
 /// Default Stripe webhook signature header name.

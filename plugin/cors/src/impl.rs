@@ -932,7 +932,7 @@ impl ServerHook for CorsRequestHook {
             return Status::Reject;
         }
         if compiled.apply_request(ctx) {
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }

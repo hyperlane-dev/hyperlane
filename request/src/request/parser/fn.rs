@@ -827,7 +827,7 @@ pub(crate) fn finish_framed_response(
     framing: ResponseFraming,
 ) -> Result<HttpResponse, RequestError> {
     let payload: &[u8] = &bytes[head_end..];
-    let body: ResponseBody = match framing {
+    let body: Vec<u8> = match framing {
         ResponseFraming::Fixed(length) => payload
             .get(..length)
             .ok_or(RequestError::InvalidContentLength(HttpStatus::BadRequest))?

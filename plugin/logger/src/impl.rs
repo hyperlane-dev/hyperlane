@@ -222,12 +222,12 @@ impl LoggerConfig {
     ///
     /// # Arguments
     ///
-    /// - `Option<SharedLogSink>` - Optional custom sink implementation.
+    /// - `Option<Arc<dyn LogSink>>` - Optional custom sink implementation.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - Mutable reference for fluent chaining.
-    pub fn set_sink(&mut self, sink: Option<SharedLogSink>) -> &mut Self {
+    pub fn set_sink(&mut self, sink: Option<Arc<dyn LogSink>>) -> &mut Self {
         self.sink = sink;
         self
     }
@@ -309,12 +309,12 @@ impl LoggerConfig {
     ///
     /// # Arguments
     ///
-    /// - `SharedLogSink` - Custom sink implementation.
+    /// - `Arc<dyn LogSink>` - Custom sink implementation.
     ///
     /// # Returns
     ///
     /// - `Self` - Updated configuration.
-    pub fn with_sink(mut self, sink: SharedLogSink) -> Self {
+    pub fn with_sink(mut self, sink: Arc<dyn LogSink>) -> Self {
         self.set_sink(Some(sink));
         self
     }
@@ -352,7 +352,8 @@ impl log::Log for LoggerPlugin {
         }
         let format: LogFormat = config_opt.map_or(LogFormat::Plain, LoggerConfig::get_format);
         let console: bool = config_opt.is_none_or(LoggerConfig::get_console);
-        let sink: Option<&SharedLogSink> = config_opt.and_then(|c: &LoggerConfig| c.sink.as_ref());
+        let sink: Option<&Arc<dyn LogSink>> =
+            config_opt.and_then(|c: &LoggerConfig| c.sink.as_ref());
         let writer_tx: Option<&SyncSender<WriterCommand>> =
             if config_opt.is_some_and(|c: &LoggerConfig| c.get_file().is_some()) {
                 WRITER_TX.get().and_then(Option::as_ref)

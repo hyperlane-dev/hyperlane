@@ -10,7 +10,7 @@ impl ServerHook for RejectGuardMiddleware {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::Forbidden.code())
                 .set_body("denied");
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -86,7 +86,7 @@ impl ServerHook for SecuritySendMiddleware {
     }
 
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Continue
     }

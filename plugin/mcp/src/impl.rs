@@ -1314,9 +1314,10 @@ impl McpRegistry {
     ///
     /// - `Self` - Ready MCP registry.
     pub fn new() -> Self {
-        let shards: McpSessionShardArray = Arc::new(from_fn(|_: usize| McpSessionShard {
-            map: RwLock::new(hash_map_xx_hash3_64()),
-        }));
+        let shards: Arc<[McpSessionShard; MCP_SESSION_SHARD_COUNT]> =
+            Arc::new(from_fn(|_: usize| McpSessionShard {
+                map: RwLock::new(hash_map_xx_hash3_64()),
+            }));
         Self {
             tools: hash_map_xx_hash3_64(),
             resources: hash_map_xx_hash3_64(),
@@ -2016,7 +2017,7 @@ impl ServerHook for McpHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::Forbidden.code())
                 .set_body(&[] as &[u8]);
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -2032,7 +2033,7 @@ impl ServerHook for McpHook {
             ctx.get_mut_response()
                 .set_status_code(code)
                 .set_body(&[] as &[u8]);
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -2040,7 +2041,7 @@ impl ServerHook for McpHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(&[] as &[u8]);
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -2048,7 +2049,7 @@ impl ServerHook for McpHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
                 .set_body(&[] as &[u8]);
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -2091,7 +2092,7 @@ impl ServerHook for McpHook {
                     ));
             }
         }
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

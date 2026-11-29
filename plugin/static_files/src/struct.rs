@@ -83,7 +83,7 @@ pub(crate) struct StaticFilesRuntimeInner {
     /// Current cached byte usage across all 64 shards.
     pub(crate) cached_bytes: AtomicUsize,
     /// 64-way sharded hot-file memory cache.
-    pub(crate) cache_shards: StaticCacheShardArray,
+    pub(crate) cache_shards: Box<[StaticCacheShard; STATIC_CACHE_SHARDS]>,
 }
 
 /// Thread-safe static asset engine with 64-way sharded hot-file caching and security checks.

@@ -136,7 +136,7 @@ fn test_response_set_headers_replaces_map() {
     let mut response: HttpResponse = HttpResponse::from_bytes(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Empty:\r\n\r\nhello",
     );
-    let mut replacement: HttpResponseHeaders = new_response_headers();
+    let mut replacement: HashMapXxHash3_64<String, String> = new_response_headers();
     replacement.insert("x-only".to_string(), "1".to_string());
     response.set_headers(replacement);
     assert_eq!(response.headers.len(), 1usize);
@@ -180,7 +180,7 @@ fn test_response_text_replaces_invalid_utf8() {
 
 #[test]
 fn test_new_response_headers_starts_empty() {
-    let mut headers: HttpResponseHeaders = new_response_headers();
+    let mut headers: HashMapXxHash3_64<String, String> = new_response_headers();
     assert!(headers.is_empty());
     headers.insert("k".to_string(), "v".to_string());
     assert_eq!(headers.len(), 1usize);

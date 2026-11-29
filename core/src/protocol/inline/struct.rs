@@ -26,7 +26,7 @@ pub(crate) struct InlineHookCall<'a> {
 #[derive(Clone)]
 pub(crate) struct CompiledPipeline {
     /// Static exact-match routes.
-    pub(super) static_routes: CompiledHookMap,
+    pub(super) static_routes: HashMapXxHash3_64<String, CompiledHook>,
     /// Minimum byte length among registered static route paths (`usize::MAX` when empty).
     pub(super) min_static_len: usize,
     /// Maximum byte length among registered static route paths (`0` when empty).

@@ -32,8 +32,7 @@ use {
     http_compress::{Compress, XxHash3_64},
     hyperlane::{
         ACCEPT_ENCODING, CACHE_CONTROL, COMMA, CONTENT_ENCODING, CONTENT_TYPE, Context, ETAG,
-        HttpStatus, IF_NONE_MATCH, Request, RequestHeaders, RequestHeadersValue, RequestMethod,
-        Response, ResponseHeaders, ResponseHeadersValue, ResponseStatusCode, ServerHook, Status,
-        Stream, TEXT_EVENT_STREAM, VARY, VARY_ACCEPT_ENCODING,
+        HttpStatus, IF_NONE_MATCH, Method, Request, RequestHeaders, Response, ResponseHeaders,
+        ServerHook, Status, Stream, TEXT_EVENT_STREAM, VARY, VARY_ACCEPT_ENCODING,
     },
 };

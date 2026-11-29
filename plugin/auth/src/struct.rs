@@ -145,7 +145,7 @@ pub struct BasicAuthenticator {
 #[derive(Clone)]
 pub struct CompositeAuthenticator {
     /// Ordered authenticator chain.
-    pub(crate) chain: Vec<SharedAuthenticator>,
+    pub(crate) chain: Vec<Arc<dyn Authenticator>>,
 }
 
 /// Configuration policy for [`AuthPlugin`] and [`AuthHook`].
@@ -168,13 +168,13 @@ pub struct AuthPlugin {
     /// Authorization and path-exclusion configuration.
     pub(crate) config: AuthConfig,
     /// Active authenticator implementation.
-    pub(crate) authenticator: SharedAuthenticator,
+    pub(crate) authenticator: Arc<dyn Authenticator>,
     /// Optional `O(1)` lookup set compiled when `exempt_paths.len() > EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Pre-serialized `401 Unauthorized` wire response including configured `WWW-Authenticate`.
-    pub(crate) prebuilt_401_wire: ResponseData,
+    pub(crate) prebuilt_401_wire: Vec<u8>,
     /// Pre-serialized `403 Forbidden` wire response.
-    pub(crate) prebuilt_403_wire: ResponseData,
+    pub(crate) prebuilt_403_wire: Vec<u8>,
 }
 
 /// Opt-in [`ServerHook`] authenticating incoming requests and populating [`ATTR_AUTH_PRINCIPAL`].

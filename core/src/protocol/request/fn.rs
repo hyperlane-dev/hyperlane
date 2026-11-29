@@ -405,7 +405,7 @@ fn is_forbidden_h2_header(name: &str, value: &[u8]) -> bool {
 ///
 /// # Arguments
 ///
-/// - `&ProtocolHeaders` - The protocol request headers.
+/// - `&HeaderMap` - The protocol request headers.
 /// - `&Uri` - The request target, carrying the authority.
 ///
 /// # Returns
@@ -413,7 +413,7 @@ fn is_forbidden_h2_header(name: &str, value: &[u8]) -> bool {
 /// - `Result<(), RequestError>` - `Ok(())` when the authority is unambiguous, or
 ///   `RequestError::InvalidUrlHost` when it is not.
 #[cfg(test)]
-pub fn check_request_authority(headers: &ProtocolHeaders, uri: &Uri) -> Result<(), RequestError> {
+pub fn check_request_authority(headers: &HeaderMap, uri: &Uri) -> Result<(), RequestError> {
     let host_count: usize = headers.get_all(HOST).iter().count();
     if host_count > 1 {
         return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
@@ -593,37 +593,37 @@ pub fn fill_request_querys(query: &str, querys: &mut RequestQuerys) {
 ///
 /// # Arguments
 ///
-/// - `ProtocolMethod` - The method decoded by the protocol library.
+/// - `http::Method` - The method decoded by the protocol library.
 ///
 /// # Returns
 ///
-/// - `RequestMethod` - The framework method.
-pub fn protocol_method(method: ProtocolMethod) -> RequestMethod {
-    if method == ProtocolMethod::GET {
+/// - `Method` - The framework method.
+pub fn protocol_method(method: http::Method) -> Method {
+    if method == http::Method::GET {
         return Method::Get;
     }
-    if method == ProtocolMethod::POST {
+    if method == http::Method::POST {
         return Method::Post;
     }
-    if method == ProtocolMethod::PUT {
+    if method == http::Method::PUT {
         return Method::Put;
     }
-    if method == ProtocolMethod::DELETE {
+    if method == http::Method::DELETE {
         return Method::Delete;
     }
-    if method == ProtocolMethod::PATCH {
+    if method == http::Method::PATCH {
         return Method::Patch;
     }
-    if method == ProtocolMethod::HEAD {
+    if method == http::Method::HEAD {
         return Method::Head;
     }
-    if method == ProtocolMethod::OPTIONS {
+    if method == http::Method::OPTIONS {
         return Method::Options;
     }
-    if method == ProtocolMethod::CONNECT {
+    if method == http::Method::CONNECT {
         return Method::Connect;
     }
-    if method == ProtocolMethod::TRACE {
+    if method == http::Method::TRACE {
         return Method::Trace;
     }
     Method::Unknown(method.as_str().to_owned())

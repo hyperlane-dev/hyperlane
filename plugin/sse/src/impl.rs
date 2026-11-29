@@ -510,7 +510,7 @@ impl SseHub {
     ///
     /// - `Self` - Ready multi-topic SSE hub.
     pub fn new(config: SseConfig) -> Self {
-        let shards: SseShardArray = Box::new(from_fn(|_: usize| SseShard {
+        let shards: Box<[SseShard; SSE_SHARD_COUNT]> = Box::new(from_fn(|_: usize| SseShard {
             map: RwLock::new(HashMap::default()),
         }));
         Self {
@@ -909,18 +909,21 @@ impl Drop for SseSubscription {
         if state.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 {
             return;
         }
-        if state.replay.lock().is_ok_and(
-            |replay: MutexGuard<'_, VecDeque<(u64, Arc<SharedSseEvent>)>>| !replay.is_empty(),
-        ) {
+        if state
+            .replay
+            .lock()
+            .is_ok_and(|replay: MutexGuard<'_, SseReplayQueue>| !replay.is_empty())
+        {
             return;
         }
         let shard_idx: usize = sse_shard_index(topic);
         if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
             && let Some(current) = write_map.get(topic)
             && current.subscribers.load(Ordering::Acquire) == 0
-            && current.replay.lock().is_ok_and(
-                |replay: MutexGuard<'_, VecDeque<(u64, Arc<SharedSseEvent>)>>| replay.is_empty(),
-            )
+            && current
+                .replay
+                .lock()
+                .is_ok_and(|replay: MutexGuard<'_, SseReplayQueue>| replay.is_empty())
         {
             write_map.remove(topic);
             hub.active_topics.fetch_sub(1, Ordering::AcqRel);
@@ -1116,7 +1119,7 @@ impl SseStream {
         config: &SseConfig,
     ) -> Result<(), SseError> {
         Self::prepare(ctx);
-        let head: ResponseData = ctx.get_mut_response().build_head();
+        let head: Vec<u8> = ctx.get_mut_response().build_head();
         stream
             .try_send(&head)
             .await

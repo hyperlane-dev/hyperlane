@@ -12,6 +12,9 @@ pub(crate) const MAX_CHUNK_TRAILER_BYTES: usize = 64 * 1024;
 /// Error returned when chunk framing is malformed or incomplete.
 pub(crate) const INVALID_CHUNK: RequestError = RequestError::HttpRead(HttpStatus::BadRequest);
 
+/// ASCII double-quote delimiter for chunk extension quoted strings.
+pub(crate) const CHUNK_QUOTE_U8: u8 = b'"';
+
 /// Error returned when the chunk metadata exceeds its bounds.
 pub(crate) const CHUNK_METADATA_TOO_LARGE: RequestError =
     RequestError::HeaderLineTooLong(HttpStatus::RequestHeaderFieldsTooLarge);

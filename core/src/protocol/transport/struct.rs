@@ -42,7 +42,7 @@ pub(crate) struct ConnectionShared {
     /// The protocol served on this connection.
     pub(crate) protocol: ServerProtocol,
     /// Optional validated rustls server configuration for stream listeners.
-    pub(crate) tls_config: Option<Arc<TlsServerConfig>>,
+    pub(crate) tls_config: Option<Arc<rustls::ServerConfig>>,
 }
 
 /// The server, compiled pipeline, limits, and protocol owned by an accepted connection.

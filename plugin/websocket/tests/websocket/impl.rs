@@ -109,14 +109,14 @@ impl ServerHook for ConnectedHook {
     async fn new(_: &mut Stream, ctx: &mut Context) -> Self {
         let group_name: String = ctx.try_get_route_param("group_name").unwrap_or_default();
         let group_broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(group_name);
-        let group_receiver_count: ReceiverCount = BROADCAST_MAP
+        let group_receiver_count: usize = BROADCAST_MAP
             .get_or_init(WebSocket::new)
             .receiver_count(group_broadcast_type.clone());
         let my_name: String = ctx.try_get_route_param("my_name").unwrap_or_default();
         let your_name: String = ctx.try_get_route_param("your_name").unwrap_or_default();
         let private_broadcast_type: BroadcastType<String> =
             BroadcastType::PointToPoint(my_name, your_name);
-        let private_receiver_count: ReceiverCount = BROADCAST_MAP
+        let private_receiver_count: usize = BROADCAST_MAP
             .get_or_init(WebSocket::new)
             .receiver_count(private_broadcast_type.clone());
         let receiver_count: usize = if group_receiver_count > 0 {
@@ -177,10 +177,10 @@ impl ServerHook for GroupChatRequestHook {
     async fn new(_: &mut Stream, ctx: &mut Context) -> Self {
         let group_name: String = ctx.try_get_route_param("group_name").unwrap();
         let key: BroadcastType<String> = BroadcastType::PointToGroup(group_name);
-        let mut receiver_count: ReceiverCount = BROADCAST_MAP
+        let mut receiver_count: usize = BROADCAST_MAP
             .get_or_init(WebSocket::new)
             .receiver_count(key.clone());
-        let mut body: RequestBody = ctx.get_request().get_body().clone();
+        let mut body: Vec<u8> = ctx.get_request().get_body().clone();
         if body.is_empty() {
             receiver_count = BROADCAST_MAP
                 .get_or_init(WebSocket::new)
@@ -205,7 +205,7 @@ impl ServerHook for GroupClosedHook {
     async fn new(_: &mut Stream, ctx: &mut Context) -> Self {
         let group_name: String = ctx.try_get_route_param("group_name").unwrap();
         let key: BroadcastType<String> = BroadcastType::PointToGroup(group_name);
-        let receiver_count: ReceiverCount = BROADCAST_MAP
+        let receiver_count: usize = BROADCAST_MAP
             .get_or_init(WebSocket::new)
             .receiver_count_after_closed(key.clone());
         let body: String = format!("receiver_count => {receiver_count:?}");
@@ -248,10 +248,10 @@ impl ServerHook for PrivateChatRequestHook {
         let my_name: String = ctx.try_get_route_param("my_name").unwrap();
         let your_name: String = ctx.try_get_route_param("your_name").unwrap();
         let key: BroadcastType<String> = BroadcastType::PointToPoint(my_name, your_name);
-        let mut receiver_count: ReceiverCount = BROADCAST_MAP
+        let mut receiver_count: usize = BROADCAST_MAP
             .get_or_init(WebSocket::new)
             .receiver_count(key.clone());
-        let mut body: RequestBody = ctx.get_request().get_body().clone();
+        let mut body: Vec<u8> = ctx.get_request().get_body().clone();
         if body.is_empty() {
             receiver_count = BROADCAST_MAP
                 .get_or_init(WebSocket::new)
@@ -277,7 +277,7 @@ impl ServerHook for PrivateClosedHook {
         let my_name: String = ctx.try_get_route_param("my_name").unwrap();
         let your_name: String = ctx.try_get_route_param("your_name").unwrap();
         let key: BroadcastType<String> = BroadcastType::PointToPoint(my_name, your_name);
-        let receiver_count: ReceiverCount = BROADCAST_MAP
+        let receiver_count: usize = BROADCAST_MAP
             .get_or_init(WebSocket::new)
             .receiver_count_after_closed(key);
         let body: String = format!("receiver_count => {receiver_count:?}");

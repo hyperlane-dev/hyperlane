@@ -97,7 +97,7 @@ pub(crate) struct CompiledBreaker {
     /// Source rule parameters.
     pub(crate) rule: BreakerRule,
     /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
-    pub(crate) prebuilt_reject_wire: ResponseData,
+    pub(crate) prebuilt_reject_wire: Vec<u8>,
 }
 
 /// Interior RAII guard releasing a `HalfOpen` probe slot if the handler exits early or panics.

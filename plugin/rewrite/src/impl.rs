@@ -825,7 +825,7 @@ impl CompiledRewrite {
                     }
                 }
                 if matches!(self.apply(ctx), RewriteOutcome::Redirected { .. }) {
-                    let wire: ResponseData = ctx.get_mut_response().build();
+                    let wire: Vec<u8> = ctx.get_mut_response().build();
                     let _: Result<(), ResponseError> = stream.try_send(&wire).await;
                     return Status::Reject;
                 }
@@ -1012,7 +1012,7 @@ impl CompiledRewrite {
             .set_status_code(status_code)
             .set_header(LOCATION, &location)
             .set_body(Vec::new());
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

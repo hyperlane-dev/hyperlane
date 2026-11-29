@@ -541,15 +541,15 @@ pub(crate) async fn send_h2_exchange_async(
     let mut attempted_pooled: bool = false;
     let pool_enabled: bool = !request_disables_keep_alive(request);
     loop {
-        let sender_opt: Option<H2SendRequest> = if pool_enabled && !attempted_pooled {
+        let sender_opt: Option<SendRequest<Bytes>> = if pool_enabled && !attempted_pooled {
             get_h2_sender(&target.pool_key)
         } else {
             None
         };
-        let (sender, from_pool): (H2SendRequest, bool) = match sender_opt {
+        let (sender, from_pool): (SendRequest<Bytes>, bool) = match sender_opt {
             Some(existing) => (existing, true),
             None => {
-                let fresh: H2SendRequest =
+                let fresh: SendRequest<Bytes> =
                     establish_h2_sender(request, target.host, target.port, target.is_https).await?;
                 if pool_enabled {
                     put_h2_sender(target.pool_key.clone(), fresh.clone());
@@ -557,7 +557,7 @@ pub(crate) async fn send_h2_exchange_async(
                 (fresh, false)
             }
         };
-        let ready_res: Result<H2SendRequest, h2::Error> = sender.ready().await;
+        let ready_res: Result<SendRequest<Bytes>, h2::Error> = sender.ready().await;
         match ready_res {
             Ok(mut ready_sender) => {
                 let exchange: Result<(HttpResponse, Option<Vec<u8>>), RequestError> =
@@ -592,15 +592,16 @@ pub(crate) async fn send_h2_exchange_async(
 ///
 /// # Returns
 ///
-/// - `Result<H2SendRequest, RequestError>` - Ready multiplexed HTTP/2 request sender.
+/// - `Result<SendRequest<Bytes>, RequestError>` - Ready multiplexed HTTP/2 request sender.
 async fn establish_h2_sender(
     request: &HttpRequest,
     host: &str,
     port: u16,
     is_https: bool,
-) -> Result<H2SendRequest, RequestError> {
-    let stream: BoxAsyncReadWrite = request.open_async_stream_h2(host, port, is_https).await?;
-    let (sender, conn): (H2SendRequest, _) = h2::client::handshake(stream)
+) -> Result<SendRequest<Bytes>, RequestError> {
+    let stream: Box<dyn AsyncReadWrite> =
+        request.open_async_stream_h2(host, port, is_https).await?;
+    let (sender, conn): (SendRequest<Bytes>, _) = h2::client::handshake(stream)
         .await
         .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     tokio::spawn(async move {
@@ -609,11 +610,11 @@ async fn establish_h2_sender(
     Ok(sender)
 }
 
-/// Sends one HTTP/2 request over a ready [`H2SendRequest`] and collects the bounded response.
+/// Sends one HTTP/2 request over a ready [`SendRequest<Bytes>`] and collects the bounded response.
 ///
 /// # Arguments
 ///
-/// - `&mut H2SendRequest` - Ready HTTP/2 client sender.
+/// - `&mut SendRequest<Bytes>` - Ready HTTP/2 client sender.
 /// - `&HttpRequest` - Outgoing request.
 /// - `&H2ExchangeTarget<'_>` - Target metadata and parsed URL components.
 ///
@@ -621,7 +622,7 @@ async fn establish_h2_sender(
 ///
 /// - `Result<(HttpResponse, Option<Vec<u8>>), RequestError>` - Parsed response and optional redirect target.
 async fn run_h2_request_on_sender(
-    sender: &mut H2SendRequest,
+    sender: &mut SendRequest<Bytes>,
     request: &HttpRequest,
     target: &H2ExchangeTarget<'_>,
 ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
@@ -704,7 +705,7 @@ async fn run_h2_request_on_sender(
         .canonical_reason()
         .map(str::to_owned)
         .unwrap_or_else(|| HttpStatus::phrase_ref(status_code).to_owned());
-    let mut headers: HttpResponseHeaders = new_response_headers();
+    let mut headers: HashMapXxHash3_64<String, String> = new_response_headers();
     let mut redirect_url: Option<Vec<u8>> = None;
     for (name, value) in proto_resp.headers() {
         let key: String = name.as_str().to_owned();
@@ -717,7 +718,7 @@ async fn run_h2_request_on_sender(
         }
         headers.insert(key, val_str);
     }
-    let mut body: ResponseBody = ResponseBody::new();
+    let mut body: Vec<u8> = Vec::new();
     if !target.is_head {
         let mut recv_stream: RecvStream = proto_resp.into_body();
         while let Some(chunk_res) = recv_stream.data().await {

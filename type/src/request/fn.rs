@@ -4,13 +4,13 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `&RequestHeadersValue` - The values in wire order.
+/// - `&VecDeque<String>` - The values in wire order.
 /// # Returns
 ///
 /// - `Result<RequestFraming, RequestError>` - Chunked framing or the reason it cannot be decoded.
 #[cold]
 pub(super) fn parse_transfer_encoding(
-    values: &RequestHeadersValue,
+    values: &VecDeque<String>,
 ) -> Result<RequestFraming, RequestError> {
     let invalid: RequestError = RequestError::HttpRead(HttpStatus::BadRequest);
     let mut chunked: bool = false;

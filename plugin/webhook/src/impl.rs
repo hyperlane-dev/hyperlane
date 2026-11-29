@@ -569,9 +569,10 @@ impl ReplayNonceCache {
     ///
     /// - `Self` - Ready replay cache.
     pub fn new(max_entries: usize) -> Self {
-        let shards: ReplayShardArray = Box::new(from_fn(|_: usize| ReplayShard {
-            map: Mutex::new(HashMap::default()),
-        }));
+        let shards: Box<[ReplayShard; REPLAY_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| ReplayShard {
+                map: Mutex::new(HashMap::default()),
+            }));
         Self {
             inner: Arc::new(ReplayNonceCacheInner {
                 max_entries: max_entries.max(1),
@@ -917,11 +918,10 @@ impl WebhookVerifier {
             .collect();
         endpoints.sort_by_key(|ep: &CompiledEndpoint| Reverse(ep.prefix.len()));
         let replay_cache: ReplayNonceCache = ReplayNonceCache::new(config.get_replay_max_entries());
-        let prebuilt_unauthorized_wire: ResponseData =
+        let prebuilt_unauthorized_wire: Vec<u8> =
             build_reject_wire(HttpStatus::Unauthorized, BODY_UNAUTHORIZED);
-        let prebuilt_replay_wire: ResponseData =
-            build_reject_wire(HttpStatus::Conflict, BODY_REPLAY);
-        let prebuilt_too_large_wire: ResponseData =
+        let prebuilt_replay_wire: Vec<u8> = build_reject_wire(HttpStatus::Conflict, BODY_REPLAY);
+        let prebuilt_too_large_wire: Vec<u8> =
             build_reject_wire(HttpStatus::PayloadTooLarge, BODY_TOO_LARGE);
         Self {
             endpoints: Arc::new(endpoints),
@@ -968,9 +968,9 @@ impl WebhookVerifier {
     ///
     /// # Returns
     ///
-    /// - `&ResponseData` - Pre-serialized wire bytes.
+    /// - `&Vec<u8>` - Pre-serialized wire bytes.
     #[inline]
-    pub fn reject_wire(&self, reason: WebhookRejectReason) -> &ResponseData {
+    pub fn reject_wire(&self, reason: WebhookRejectReason) -> &Vec<u8> {
         let Self {
             prebuilt_unauthorized_wire,
             prebuilt_replay_wire,

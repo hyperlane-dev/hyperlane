@@ -412,7 +412,7 @@ fn test_builder_extended_methods_query_auth_cookie_form_and_multipart() {
     );
     assert!(err_resp.is_client_error());
     assert!(!err_resp.is_server_error());
-    let cookies: Cookies = err_resp.try_get_cookies().unwrap();
+    let cookies: HashMapXxHash3_64<String, String> = err_resp.try_get_cookies().unwrap();
     assert_eq!(cookies.get("sid").map(String::as_str), Some("xyz"));
 }
 
@@ -556,7 +556,7 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         let _: bool = async_listener.accept().await.is_ok();
         let _: bool = async_listener.accept().await.is_ok();
     });
-    let async_stream: BoxAsyncReadWrite = Box::new(
+    let async_stream: Box<dyn AsyncReadWrite> = Box::new(
         http_type::tokio::net::TcpStream::connect(async_addr)
             .await
             .unwrap(),
@@ -586,7 +586,7 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
             .unwrap()
             .contains_key(&async_port)
     );
-    let expired_async: BoxAsyncReadWrite = Box::new(
+    let expired_async: Box<dyn AsyncReadWrite> = Box::new(
         http_type::tokio::net::TcpStream::connect(async_addr)
             .await
             .unwrap(),
@@ -620,7 +620,7 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
     let sync_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sync_addr: SocketAddr = sync_listener.local_addr().unwrap();
     let sync_port: u16 = sync_addr.port();
-    let sync_stream: BoxReadWrite = Box::new(TcpStream::connect(sync_addr).unwrap());
+    let sync_stream: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
     put_sync_h1_conn(
         false,
         "drain-sync.invalid",
@@ -647,7 +647,7 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
             .unwrap()
             .contains_key(&sync_port)
     );
-    let expired_sync: BoxReadWrite = Box::new(TcpStream::connect(sync_addr).unwrap());
+    let expired_sync: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
     let expired_key_sync: PoolKey =
         make_pool_key(false, "expired-sync.invalid", sync_port, None, &roots, 500);
     {

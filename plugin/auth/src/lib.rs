@@ -34,7 +34,7 @@ use std::arch::{
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     future::Future,
@@ -48,8 +48,8 @@ use std::{
 use {
     hyperlane::{
         AUTHORIZATION, Context, HashMapXxHash3_64, HashSetXxHash3_64, HttpStatus, Request,
-        RequestHeadersValue, Response, ResponseData, ResponseError, ServerHook, Status, Stream,
-        WWW_AUTHENTICATE, X_API_KEY, hash_map_xx_hash3_64, hash_set_xx_hash3_64,
+        Response, ResponseError, ServerHook, Status, Stream, WWW_AUTHENTICATE, X_API_KEY,
+        hash_map_xx_hash3_64, hash_set_xx_hash3_64,
     },
     lombok_macros::*,
     serde::{

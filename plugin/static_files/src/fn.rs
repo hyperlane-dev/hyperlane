@@ -676,6 +676,6 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
     request
         .get_headers()
         .get(name)
-        .and_then(|values: &RequestHeadersValue| values.back())
+        .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
 }

@@ -32,8 +32,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, RETRY_AFTER, Response, ResponseData, ResponseError,
-        ServerHook, Status, Stream,
+        CONTENT_TYPE, Context, HttpStatus, RETRY_AFTER, Response, ResponseError, ServerHook,
+        Status, Stream,
     },
     lombok_macros::*,
 };

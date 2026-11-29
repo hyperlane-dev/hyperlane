@@ -6,7 +6,7 @@ fn with_uring_slot(check: impl FnOnce(&mut UringTcpTransport)) -> bool {
         eprintln!("io_uring unavailable; the missing-reactor regression remains active");
         return false;
     };
-    let listener: StdTcpListener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let listener: net::TcpListener = net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let client: net::TcpStream = net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, remote): (net::TcpStream, SocketAddr) = listener.accept().unwrap();
     server.set_nonblocking(true).unwrap();
@@ -445,7 +445,7 @@ fn uring_handle_cannot_access_another_workers_matching_slab_index() {
             owner_thread: transport.owner_thread,
             peers: transport.peers,
         };
-        let worker: ThreadJoinHandle<bool> = thread::spawn(move || {
+        let worker: thread::JoinHandle<bool> = thread::spawn(move || {
             with_uring_slot(|_: &mut UringTcpTransport| {
                 let mut context: task::Context<'_> = task::Context::from_waker(Waker::noop());
                 let outcome: Poll<io::Result<()>> = Pin::new(&mut moved).poll_flush(&mut context);

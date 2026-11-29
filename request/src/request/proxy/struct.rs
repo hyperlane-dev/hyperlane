@@ -44,7 +44,7 @@ pub struct ProxyTunnelStream {
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) inner: BoxAsyncReadWrite,
+    pub(super) inner: Box<dyn AsyncReadWrite>,
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
@@ -58,7 +58,7 @@ pub struct SyncProxyTunnelStream {
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) inner: BoxReadWrite,
+    pub(super) inner: Box<dyn ReadWrite>,
     #[get(pub(super))]
     #[get_mut(pub(super))]
     #[set(pub(super))]

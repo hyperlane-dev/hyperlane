@@ -251,7 +251,7 @@ async fn websocket_tls_upgrade_echoes_hostile_binary_frames() {
             .expect("the default http1 websocket server must start over tls");
     let bound: Duration = Duration::from_secs(WEBSOCKET_EXCHANGE_TIMEOUT_SECS);
     let outcome: io::Result<()> = match timeout(bound, async {
-        let mut stream: ClientTlsStream = connect_tls(port, ALPN_HTTP1).await?;
+        let mut stream: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1).await?;
         let alpn: Option<Vec<u8>> = negotiated_alpn(&stream);
         assert_eq!(
             alpn,

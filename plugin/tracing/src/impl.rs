@@ -64,12 +64,12 @@ impl TracingPlugin {
     /// # Arguments
     ///
     /// - `TracingConfig` - Header propagation and timing configuration.
-    /// - `Vec<SharedSpanExporter>` - Span exporters invoked after response handling.
+    /// - `Vec<Arc<dyn SpanExporter>>` - Span exporters invoked after response handling.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
-    pub fn init(config: TracingConfig, exporters: Vec<SharedSpanExporter>) -> &'static Self {
+    pub fn init(config: TracingConfig, exporters: Vec<Arc<dyn SpanExporter>>) -> &'static Self {
         TRACING_PLUGIN.get_or_init(|| Self {
             config,
             exporters: Arc::new(exporters),

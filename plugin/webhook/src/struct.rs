@@ -152,7 +152,7 @@ pub(crate) struct ReplayNonceCacheInner {
     /// Lock-free active entry count.
     pub(crate) count: AtomicUsize,
     /// 64-way lock-striped digest tables.
-    pub(crate) shards: ReplayShardArray,
+    pub(crate) shards: Box<[ReplayShard; REPLAY_SHARD_COUNT]>,
 }
 
 /// High-concurrency 64-way sharded bounded TTL replay-nonce cache.
@@ -170,11 +170,11 @@ pub struct WebhookVerifier {
     /// 64-shard bounded replay-nonce cache.
     pub(crate) replay_cache: ReplayNonceCache,
     /// Prebuilt `401 Unauthorized` wire bytes.
-    pub(crate) prebuilt_unauthorized_wire: ResponseData,
+    pub(crate) prebuilt_unauthorized_wire: Vec<u8>,
     /// Prebuilt `409 Conflict` wire bytes for detected replays.
-    pub(crate) prebuilt_replay_wire: ResponseData,
+    pub(crate) prebuilt_replay_wire: Vec<u8>,
     /// Prebuilt `413 Payload Too Large` wire bytes.
-    pub(crate) prebuilt_too_large_wire: ResponseData,
+    pub(crate) prebuilt_too_large_wire: Vec<u8>,
 }
 
 /// Process-wide [`WebhookPlugin`] singleton holding a [`WebhookVerifier`].

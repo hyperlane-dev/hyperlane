@@ -75,7 +75,7 @@ pub struct HealthConfig {
 /// Concurrent in-task future joining all [`HealthCheck`] probes with panic isolation and lazy timeout.
 pub(crate) struct HealthChecksJoin<'a> {
     /// Registered probes being evaluated.
-    pub(crate) checks: &'a [SharedHealthCheck],
+    pub(crate) checks: &'a [Arc<dyn HealthCheck>],
     /// Pending boxed probe futures (`None` once completed or panicked).
     pub(crate) pending: Vec<Option<HealthFuture<'a>>>,
     /// Collected per-check reports indexed to preserve registration order.
@@ -96,7 +96,7 @@ pub(crate) struct HealthChecksJoin<'a> {
 #[derive(Clone)]
 pub struct HealthRegistry {
     /// Registered dependency health checks executed concurrently.
-    pub(crate) checks: Arc<[SharedHealthCheck]>,
+    pub(crate) checks: Arc<[Arc<dyn HealthCheck>]>,
     /// Lock-free flag flipped during graceful shutdown to fail readiness probes immediately.
     pub(crate) draining: Arc<AtomicBool>,
     /// Pre-serialized cached readiness/health snapshot paired with capture timestamp.

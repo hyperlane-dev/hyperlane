@@ -68,7 +68,7 @@ pub(crate) struct TopicState {
     /// Live broadcast sender for this topic (zero-copy `Arc` fan-out).
     pub(crate) sender: Sender<Arc<SharedSseEvent>>,
     /// Bounded FIFO replay buffer storing `(sequence_id, shared_event)`.
-    pub(crate) replay: Mutex<VecDeque<(u64, Arc<SharedSseEvent>)>>,
+    pub(crate) replay: Mutex<SseReplayQueue>,
 }
 
 /// Shared sharded interior state of an [`SseHub`].
@@ -80,7 +80,7 @@ pub(crate) struct SseHubInner {
     /// Lock-free counter tracking total active topics across all shards.
     pub(crate) active_topics: AtomicUsize,
     /// 64-way lock-striped topic registry indexed by `XxHash3_64`.
-    pub(crate) shards: SseShardArray,
+    pub(crate) shards: Box<[SseShard; SSE_SHARD_COUNT]>,
 }
 
 /// Thread-safe sharded multi-topic Server-Sent Events pub/sub hub with `Last-Event-ID` replay.

@@ -11,7 +11,7 @@ pub struct StoredIdempotentResponse {
     /// Response payload bytes.
     pub(crate) body: Vec<u8>,
     /// Pre-serialized HTTP wire bytes including `Idempotent-Replayed: true` for zero-copy replay.
-    pub(crate) replayed_wire: ResponseData,
+    pub(crate) replayed_wire: Vec<u8>,
     /// Unix epoch timestamp in milliseconds when stored.
     #[get(type(copy))]
     pub(crate) stored_at_ms: u64,
@@ -80,7 +80,7 @@ pub(crate) struct InMemoryIdempotencyStoreInner {
     /// Lock-free approximate byte usage.
     pub(crate) total_bytes: AtomicUsize,
     /// 64-way lock-striped key tables.
-    pub(crate) shards: IdempotencyShardArray,
+    pub(crate) shards: Box<[IdempotencyShard; IDEMPOTENCY_SHARD_COUNT]>,
 }
 
 /// High-concurrency 64-way sharded bounded in-memory [`IdempotencyStore`].
@@ -99,7 +99,7 @@ pub(crate) struct IdempotencyInFlightGuardInner {
     /// Request `(method, path, body)` fingerprint.
     pub(crate) fingerprint: u64,
     /// Backing store notified on early abandonment.
-    pub(crate) store: SharedIdempotencyStore,
+    pub(crate) store: Arc<dyn IdempotencyStore>,
 }
 
 /// Leak-proof RAII guard stored in Hyperlane [`Context`] under [`ATTR_IDEMPOTENCY_GUARD`].
@@ -121,15 +121,15 @@ pub struct IdempotencyPlugin {
     /// Normalized prefixes requiring an explicit `Idempotency-Key`.
     pub(crate) require_prefixes: Box<[String]>,
     /// Pluggable backing store.
-    pub(crate) store: SharedIdempotencyStore,
+    pub(crate) store: Arc<dyn IdempotencyStore>,
     /// Direct zero-boxing handle when initialized with the built-in [`InMemoryIdempotencyStore`].
     pub(crate) local_store: Option<InMemoryIdempotencyStore>,
     /// Prebuilt `400 Bad Request` wire bytes for missing/invalid keys.
-    pub(crate) prebuilt_bad_key_wire: ResponseData,
+    pub(crate) prebuilt_bad_key_wire: Vec<u8>,
     /// Prebuilt `409 Conflict` + `Retry-After: 1` wire bytes for concurrent duplicates.
-    pub(crate) prebuilt_in_flight_wire: ResponseData,
+    pub(crate) prebuilt_in_flight_wire: Vec<u8>,
     /// Prebuilt `422 Unprocessable Entity` wire bytes for payload fingerprint mismatches.
-    pub(crate) prebuilt_mismatch_wire: ResponseData,
+    pub(crate) prebuilt_mismatch_wire: Vec<u8>,
 }
 
 /// Opt-in request middleware validating `Idempotency-Key`, checking fingerprints, and replaying cached responses.

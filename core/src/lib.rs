@@ -23,9 +23,19 @@ mod tls;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {config::*, context::*, error::*, hook::*, route::*, server::*};
+pub use {
+    config::{ServerConfig, *},
+    context::*,
+    error::*,
+    hook::*,
+    route::*,
+    server::*,
+};
 
-pub use {http_type::*, inventory};
+pub use {
+    http_type::{Method, Request, Response, *},
+    inventory,
+};
 
 pub(crate) use {listener::*, protocol::*, tls::*};
 
@@ -61,11 +71,11 @@ use {
     bytes::{Buf, Bytes},
     futures::{FutureExt, StreamExt, stream::FuturesUnordered},
     h2::{
-        Reason,
+        self, Reason,
         server::{Builder, SendResponse},
     },
     http::{
-        HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
+        self, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
         request::Parts,
         status::InvalidStatusCode,
         uri::{Authority, Scheme},
@@ -81,7 +91,7 @@ use {
     },
     regex::Regex,
     rustls::{
-        SupportedCipherSuite,
+        self, SupportedCipherSuite, SupportedProtocolVersion,
         crypto::{
             CryptoProvider, SecureRandom,
             ring::{

@@ -91,7 +91,7 @@ impl CachedFile {
         if include_body {
             resp.set_body(bytes.as_ref());
         }
-        let wire: ResponseData = resp.build();
+        let wire: Vec<u8> = resp.build();
         Arc::from(wire.into_boxed_slice())
     }
 
@@ -263,9 +263,10 @@ impl StaticFilesRuntime {
         } else {
             format!("/{}", trimmed.trim_end_matches('/'))
         };
-        let cache_shards: StaticCacheShardArray = Box::new(from_fn(|_: usize| StaticCacheShard {
-            map: RwLock::new(HashMap::default()),
-        }));
+        let cache_shards: Box<[StaticCacheShard; STATIC_CACHE_SHARDS]> =
+            Box::new(from_fn(|_: usize| StaticCacheShard {
+                map: RwLock::new(HashMap::default()),
+            }));
         Ok(Self {
             inner: Arc::new(StaticFilesRuntimeInner {
                 config,
@@ -695,7 +696,7 @@ impl StaticFilesRuntime {
             }
         }
         self.populate_response(ctx, &file, is_head);
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

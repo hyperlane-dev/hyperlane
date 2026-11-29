@@ -86,12 +86,13 @@ impl ShutdownCoordinator {
             drained_notify: Notify::new(),
             callbacks: Vec::new(),
         });
-        let shards: ShutdownShardArray = Box::new(from_fn(|_: usize| {
-            Arc::new(ShutdownShard {
-                state: AtomicUsize::new(0),
-                core: Arc::clone(&core),
-            })
-        }));
+        let shards: Box<[Arc<ShutdownShard>; SHUTDOWN_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| {
+                Arc::new(ShutdownShard {
+                    state: AtomicUsize::new(0),
+                    core: Arc::clone(&core),
+                })
+            }));
         Self {
             inner: Arc::new(ShutdownCoordinatorInner { core, shards }),
         }
@@ -112,7 +113,7 @@ impl ShutdownCoordinator {
     {
         let in_flight_count: usize = self.in_flight();
         let Self { inner } = self;
-        let mut callbacks: Vec<SharedShutdownCallback> = inner.core.callbacks.clone();
+        let mut callbacks: Vec<Arc<dyn ShutdownCallback>> = inner.core.callbacks.clone();
         callbacks.push(Arc::new(callback));
         let already_triggered: bool = inner.core.triggered.load(Ordering::Acquire);
         let core: Arc<ShutdownCore> = Arc::new(ShutdownCore {
@@ -124,17 +125,18 @@ impl ShutdownCoordinator {
             callbacks,
         });
         let base_bits: usize = if already_triggered { SHUTDOWN_BIT } else { 0 };
-        let shards: ShutdownShardArray = Box::new(from_fn(|idx: usize| {
-            let initial: usize = if idx == 0 {
-                base_bits | in_flight_count
-            } else {
-                base_bits
-            };
-            Arc::new(ShutdownShard {
-                state: AtomicUsize::new(initial),
-                core: Arc::clone(&core),
-            })
-        }));
+        let shards: Box<[Arc<ShutdownShard>; SHUTDOWN_SHARD_COUNT]> =
+            Box::new(from_fn(|idx: usize| {
+                let initial: usize = if idx == 0 {
+                    base_bits | in_flight_count
+                } else {
+                    base_bits
+                };
+                Arc::new(ShutdownShard {
+                    state: AtomicUsize::new(initial),
+                    core: Arc::clone(&core),
+                })
+            }));
         Self {
             inner: Arc::new(ShutdownCoordinatorInner { core, shards }),
         }

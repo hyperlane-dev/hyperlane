@@ -410,12 +410,12 @@ impl GrpcRouter {
     ///
     /// # Arguments
     ///
-    /// - `SharedGrpcInterceptor` - Interceptor implementation.
+    /// - `Arc<dyn GrpcInterceptor>` - Interceptor implementation.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - This router for fluent chaining.
-    pub fn add_interceptor(&mut self, interceptor: SharedGrpcInterceptor) -> &mut Self {
+    pub fn add_interceptor(&mut self, interceptor: Arc<dyn GrpcInterceptor>) -> &mut Self {
         let Self { interceptors, .. } = self;
         interceptors.push(interceptor);
         self
@@ -674,7 +674,7 @@ impl ServerHook for GrpcHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(&[] as &[u8]);
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -754,7 +754,7 @@ impl ServerHook for GrpcHook {
         if !matches!(config.get_compression(), Compress::Unknown) && status == GrpcStatus::Ok {
             response.set_header(GRPC_ENCODING_HEADER, config.get_compression().as_str());
         }
-        let wire: ResponseData = response.build();
+        let wire: Vec<u8> = response.build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

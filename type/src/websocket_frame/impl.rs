@@ -385,8 +385,8 @@ impl WebSocketFrame {
     ///
     /// # Returns
     ///
-    /// - `Vec<ResponseBody>` - A vector of `ResponseBody` (byte vectors), where each element represents a framed WebSocket message.
-    pub fn create_frame_list<D>(data: D) -> Vec<ResponseBody>
+    /// - `Vec<Vec<u8>>` - A vector of `Vec<u8>` (byte vectors), where each element represents a framed WebSocket message.
+    pub fn create_frame_list<D>(data: D) -> Vec<Vec<u8>>
     where
         D: AsRef<[u8]>,
     {
@@ -396,8 +396,7 @@ impl WebSocketFrame {
             return vec![vec![0x81, 0x00]];
         }
         let mut offset: usize = 0;
-        let mut frames_list: Vec<ResponseBody> =
-            Vec::with_capacity((total_len / MAX_FRAME_SIZE) + 1);
+        let mut frames_list: Vec<Vec<u8>> = Vec::with_capacity((total_len / MAX_FRAME_SIZE) + 1);
         let mut is_first_frame: bool = true;
         let is_valid_utf8: bool = from_utf8(data_ref).is_ok();
         let base_opcode: WebSocketOpcode = if is_valid_utf8 {
@@ -416,7 +415,7 @@ impl WebSocketFrame {
                     frame_size = remaining.min(MAX_FRAME_SIZE);
                 }
             }
-            let mut frame: ResponseBody = Vec::with_capacity(frame_size + 10);
+            let mut frame: Vec<u8> = Vec::with_capacity(frame_size + 10);
             let opcode: WebSocketOpcode = if is_first_frame {
                 base_opcode
             } else {

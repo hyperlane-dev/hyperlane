@@ -126,9 +126,10 @@ impl ShardedMemoryCache {
     ///
     /// - `Self` - Ready sharded cache.
     pub fn new(config: CacheConfig) -> Self {
-        let shards: CacheShardArray = Box::new(from_fn(|_: usize| CacheShard {
-            map: RwLock::new(hash_map_xx_hash3_64()),
-        }));
+        let shards: Box<[CacheShard; CACHE_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| CacheShard {
+                map: RwLock::new(hash_map_xx_hash3_64()),
+            }));
         let inflight: InFlightShardArray =
             Box::new(from_fn(|_: usize| Mutex::new(hash_map_xx_hash3_64())));
         Self {
@@ -578,7 +579,7 @@ impl CachePlugin {
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(config: CacheConfig) -> &'static Self {
         let local: ShardedMemoryCache = ShardedMemoryCache::new(config.clone());
-        let store: SharedCacheStore = Arc::new(local.clone());
+        let store: Arc<dyn CacheStore> = Arc::new(local.clone());
         CACHE_PLUGIN.get_or_init(|| Self {
             config,
             store,
@@ -591,12 +592,12 @@ impl CachePlugin {
     /// # Arguments
     ///
     /// - `CacheConfig` - HTTP cache policy.
-    /// - `SharedCacheStore` - Pluggable cache backend.
+    /// - `Arc<dyn CacheStore>` - Pluggable cache backend.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
-    pub fn init_with_store(config: CacheConfig, store: SharedCacheStore) -> &'static Self {
+    pub fn init_with_store(config: CacheConfig, store: Arc<dyn CacheStore>) -> &'static Self {
         CACHE_PLUGIN.get_or_init(|| Self {
             config,
             store,
@@ -624,13 +625,13 @@ impl CachePlugin {
         &self.config
     }
 
-    /// Returns the active [`SharedCacheStore`].
+    /// Returns the active [`Arc<dyn CacheStore>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedCacheStore` - Active backing store.
+    /// - `&Arc<dyn CacheStore>` - Active backing store.
     #[inline(always)]
-    pub fn get_store(&self) -> &SharedCacheStore {
+    pub fn get_store(&self) -> &Arc<dyn CacheStore> {
         &self.store
     }
 
@@ -771,7 +772,7 @@ impl ServerHook for CacheRequestHook {
                 } else {
                     resp.set_body(hit.get_body().as_slice());
                 }
-                let wire: ResponseData = resp.build();
+                let wire: Vec<u8> = resp.build();
                 let _: Result<(), ResponseError> = stream.try_send(&wire).await;
                 return Status::Reject;
             }
@@ -799,7 +800,7 @@ impl ServerHook for CacheRequestHook {
             } else {
                 resp.set_body(hit.get_body().as_slice());
             }
-            let wire: ResponseData = resp.build();
+            let wire: Vec<u8> = resp.build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }

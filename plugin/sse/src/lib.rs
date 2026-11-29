@@ -36,7 +36,7 @@ use std::{
 
 use {
     hyperlane::{
-        CACHE_CONTROL, CONTENT_TYPE, Context, ResponseData, ResponseError, Stream,
+        CACHE_CONTROL, CONTENT_TYPE, Context, ResponseError, Stream,
         tokio::{
             select,
             sync::broadcast::{

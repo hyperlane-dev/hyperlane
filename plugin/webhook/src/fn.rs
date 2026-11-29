@@ -702,8 +702,8 @@ pub(crate) fn store_webhook_event_attr(ctx: &mut Context, event: WebhookEvent) {
 ///
 /// # Returns
 ///
-/// - `ResponseData` - Pre-serialized wire bytes.
-pub(crate) fn build_reject_wire(status: HttpStatus, body: &[u8]) -> ResponseData {
+/// - `Vec<u8>` - Pre-serialized wire bytes.
+pub(crate) fn build_reject_wire(status: HttpStatus, body: &[u8]) -> Vec<u8> {
     let mut resp: Response = Response::default();
     resp.set_status_code(status.code())
         .set_header(CONTENT_TYPE, REJECT_CONTENT_TYPE)

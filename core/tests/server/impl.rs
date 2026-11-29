@@ -187,8 +187,8 @@ impl WebsocketRoute {
         ctx: &mut Context,
     ) -> Result<(), ResponseError> {
         let send_result: Result<(), ResponseError> = if ctx.get_request().is_ws_upgrade_type() {
-            let body: &ResponseBody = ctx.get_response().get_body();
-            let frame_list: Vec<ResponseBody> = WebSocketFrame::create_frame_list(body);
+            let body: &Vec<u8> = ctx.get_response().get_body();
+            let frame_list: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(body);
             stream.try_send_list(&frame_list).await
         } else {
             let body: &Vec<u8> = ctx.get_response().get_body();

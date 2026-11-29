@@ -27,7 +27,7 @@ pub fn auth_now_secs() -> u64 {
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
     req.get_headers()
         .get(lower_key)
-        .and_then(|values: &RequestHeadersValue| values.back())
+        .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
 }
 

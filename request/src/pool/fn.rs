@@ -134,14 +134,14 @@ fn pool_key_matches(
 ///
 /// # Returns
 ///
-/// - `Option<BoxAsyncReadWrite>` - A reusable keep-alive connection, or `None`.
+/// - `Option<Box<dyn AsyncReadWrite>>` - A reusable keep-alive connection, or `None`.
 pub(crate) fn take_async_h1_conn(
     is_https: bool,
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
     roots: &RootCertStore,
-) -> Option<BoxAsyncReadWrite> {
+) -> Option<Box<dyn AsyncReadWrite>> {
     let map_lock: &Mutex<AsyncH1PoolMap> = ASYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
         return None;
@@ -155,7 +155,7 @@ pub(crate) fn take_async_h1_conn(
         })?;
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
     let now: Instant = Instant::now();
-    let mut found: Option<BoxAsyncReadWrite> = None;
+    let mut found: Option<Box<dyn AsyncReadWrite>> = None;
     while let Some(conn) = bucket[pos].1.pop_back() {
         if now.saturating_duration_since(conn.idle_since) < ttl {
             found = Some(conn.stream);
@@ -180,14 +180,14 @@ pub(crate) fn take_async_h1_conn(
 /// - `u16` - Target TCP port.
 /// - `Option<&Proxy>` - Optional proxy configuration.
 /// - `&RootCertStore` - Configured TLS trust store.
-/// - `BoxAsyncReadWrite` - Idle keep-alive stream ready for the next request.
+/// - `Box<dyn AsyncReadWrite>` - Idle keep-alive stream ready for the next request.
 pub(crate) fn put_async_h1_conn(
     is_https: bool,
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
     roots: &RootCertStore,
-    stream: BoxAsyncReadWrite,
+    stream: Box<dyn AsyncReadWrite>,
 ) {
     let map_lock: &Mutex<AsyncH1PoolMap> = ASYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
@@ -261,7 +261,7 @@ pub(crate) fn put_async_h1_conn(
 ///
 /// # Returns
 ///
-/// - `Option<BoxReadWrite>` - A reusable keep-alive connection, or `None`.
+/// - `Option<Box<dyn ReadWrite>>` - A reusable keep-alive connection, or `None`.
 pub(crate) fn take_sync_h1_conn(
     is_https: bool,
     host: &str,
@@ -269,7 +269,7 @@ pub(crate) fn take_sync_h1_conn(
     proxy: Option<&Proxy>,
     roots: &RootCertStore,
     sync_timeout_ms: u64,
-) -> Option<BoxReadWrite> {
+) -> Option<Box<dyn ReadWrite>> {
     let map_lock: &Mutex<SyncH1PoolMap> = SYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
         return None;
@@ -283,7 +283,7 @@ pub(crate) fn take_sync_h1_conn(
         })?;
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
     let now: Instant = Instant::now();
-    let mut found: Option<BoxReadWrite> = None;
+    let mut found: Option<Box<dyn ReadWrite>> = None;
     while let Some(conn) = bucket[pos].1.pop_back() {
         if now.saturating_duration_since(conn.idle_since) < ttl {
             found = Some(conn.stream);
@@ -309,7 +309,7 @@ pub(crate) fn take_sync_h1_conn(
 /// - `Option<&Proxy>` - Optional proxy configuration.
 /// - `&RootCertStore` - Configured TLS trust store.
 /// - `u64` - Synchronous socket timeout in milliseconds.
-/// - `BoxReadWrite` - Idle keep-alive stream ready for the next request.
+/// - `Box<dyn ReadWrite>` - Idle keep-alive stream ready for the next request.
 pub(crate) fn put_sync_h1_conn(
     is_https: bool,
     host: &str,
@@ -317,7 +317,7 @@ pub(crate) fn put_sync_h1_conn(
     proxy: Option<&Proxy>,
     roots: &RootCertStore,
     sync_timeout_ms: u64,
-    stream: BoxReadWrite,
+    stream: Box<dyn ReadWrite>,
 ) {
     let map_lock: &Mutex<SyncH1PoolMap> = SYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
@@ -386,9 +386,10 @@ pub(crate) fn put_sync_h1_conn(
 ///
 /// # Returns
 ///
-/// - `Option<H2SendRequest>` - Cloned HTTP/2 request sender, or `None`.
-pub(crate) fn get_h2_sender(key: &PoolKey) -> Option<H2SendRequest> {
-    let map_lock: &Mutex<AsyncH2PoolMap> = ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+/// - `Option<SendRequest<Bytes>>` - Cloned HTTP/2 request sender, or `None`.
+pub(crate) fn get_h2_sender(key: &PoolKey) -> Option<SendRequest<Bytes>> {
+    let map_lock: &Mutex<HashMap<PoolKey, SendRequest<Bytes>>> =
+        ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(map) = map_lock.lock() else {
         return None;
     };
@@ -400,9 +401,10 @@ pub(crate) fn get_h2_sender(key: &PoolKey) -> Option<H2SendRequest> {
 /// # Arguments
 ///
 /// - `PoolKey` - Origin and proxy pool key.
-/// - `H2SendRequest` - Active HTTP/2 sender handle.
-pub(crate) fn put_h2_sender(key: PoolKey, sender: H2SendRequest) {
-    let map_lock: &Mutex<AsyncH2PoolMap> = ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+/// - `SendRequest<Bytes>` - Active HTTP/2 sender handle.
+pub(crate) fn put_h2_sender(key: PoolKey, sender: SendRequest<Bytes>) {
+    let map_lock: &Mutex<HashMap<PoolKey, SendRequest<Bytes>>> =
+        ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
         return;
     };
@@ -418,7 +420,8 @@ pub(crate) fn put_h2_sender(key: PoolKey, sender: H2SendRequest) {
 ///
 /// - `&PoolKey` - Origin and proxy pool key to evict.
 pub(crate) fn remove_h2_sender(key: &PoolKey) {
-    let map_lock: &Mutex<AsyncH2PoolMap> = ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let map_lock: &Mutex<HashMap<PoolKey, SendRequest<Bytes>>> =
+        ASYNC_H2_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut map) = map_lock.lock() {
         map.remove(key);
     }

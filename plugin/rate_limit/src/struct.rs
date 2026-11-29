@@ -103,7 +103,7 @@ pub(crate) struct ShardedRateLimiterInner {
     /// Lock-free count of tracked keys across all 64 shards.
     pub(crate) key_count: AtomicUsize,
     /// 64-way cache-aligned lock-striped key tables.
-    pub(crate) shards: RateLimitShardArray,
+    pub(crate) shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]>,
 }
 
 /// High-concurrency 64-way sharded lock-free in-memory [`RateLimitStore`].
@@ -153,7 +153,7 @@ pub struct RateLimitPlugin {
     /// Active rate-limiting policy.
     pub(crate) policy: RateLimitPolicy,
     /// Backend store evaluating quota decisions.
-    pub(crate) store: SharedRateLimitStore,
+    pub(crate) store: Arc<dyn RateLimitStore>,
     /// Optional direct [`ShardedRateLimiter`] handle bypassing `dyn RateLimitStore` virtual dispatch.
     pub(crate) fast_store: Option<ShardedRateLimiter>,
     /// Preformatted default `RateLimit-Limit` header value.
@@ -161,7 +161,7 @@ pub struct RateLimitPlugin {
     /// Expected limit value matching `preformatted_limit`.
     pub(crate) expected_limit: u64,
     /// Partition key extractor.
-    pub(crate) key_extractor: SharedKeyExtractor,
+    pub(crate) key_extractor: Arc<dyn KeyExtractor>,
     /// When `true`, uses the zero-allocation stack IP extraction fast path directly.
     pub(crate) use_default_ip_fast_path: bool,
 }

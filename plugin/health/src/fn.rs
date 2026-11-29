@@ -16,6 +16,6 @@ pub(crate) fn build_health_http11_wire(status_code: usize, json_body: &[u8]) -> 
         .set_header(CONTENT_TYPE, APPLICATION_JSON)
         .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
         .set_body(json_body);
-    let wire: ResponseData = resp.build();
+    let wire: Vec<u8> = resp.build();
     Arc::from(wire)
 }

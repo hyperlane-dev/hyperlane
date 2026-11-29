@@ -50,7 +50,7 @@ async fn http1_chunked_decodes_binary_and_preserves_the_next_request() {
 
     let next: Request = stream.try_get_http_request().await.unwrap();
     assert_eq!(next.get_path(), "/next");
-    assert_eq!(*next.get_method(), RequestMethod::Get);
+    assert_eq!(*next.get_method(), Method::Get);
     assert!(next.get_body().is_empty());
 }
 
@@ -508,7 +508,7 @@ async fn test_http_request_accepts_http_1_0_without_host() {
     let mut stream: Stream =
         Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
     let request: Request = stream.try_get_http_request().await.unwrap();
-    assert_eq!(*request.get_version(), RequestVersion::Http1_0);
+    assert_eq!(*request.get_version(), HttpVersion::Http1_0);
     assert_eq!(request.get_path(), "/legacy");
     assert!(request.get_host().is_empty());
 }
@@ -580,7 +580,7 @@ async fn test_http_request_requires_host_after_http_1_0_pipeline() {
         Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
     let mut request: Request = Request::default();
     stream.try_fill_http_request(&mut request).await.unwrap();
-    assert_eq!(*request.get_version(), RequestVersion::Http1_0);
+    assert_eq!(*request.get_version(), HttpVersion::Http1_0);
     assert!(matches!(
         stream.try_fill_http_request(&mut request).await,
         Err(RequestError::HttpRead(HttpStatus::BadRequest))
@@ -598,9 +598,9 @@ async fn test_http_request_allows_http_1_0_after_http_1_1_pipeline() {
         Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
     let mut request: Request = Request::default();
     stream.try_fill_http_request(&mut request).await.unwrap();
-    assert_eq!(*request.get_version(), RequestVersion::Http1_1);
+    assert_eq!(*request.get_version(), HttpVersion::Http1_1);
     stream.try_fill_http_request(&mut request).await.unwrap();
-    assert_eq!(*request.get_version(), RequestVersion::Http1_0);
+    assert_eq!(*request.get_version(), HttpVersion::Http1_0);
     assert!(request.get_host().is_empty());
 }
 
@@ -642,15 +642,15 @@ async fn test_http_request_rejects_unterminated_header_section() {
 
 #[test]
 fn test_socket_host_type_alias() {
-    let socket_host: SocketHost = "127.0.0.1".parse().unwrap();
+    let socket_host: IpAddr = "127.0.0.1".parse().unwrap();
     assert!(socket_host.is_ipv4());
-    let socket_host_v6: SocketHost = "::1".parse().unwrap();
+    let socket_host_v6: IpAddr = "::1".parse().unwrap();
     assert!(socket_host_v6.is_ipv6());
 }
 
 #[test]
 fn test_socket_port_type_alias() {
-    let socket_port: SocketPort = 8080;
+    let socket_port: u16 = 8080;
     assert_eq!(socket_port, 8080_u16);
 }
 
@@ -678,9 +678,9 @@ async fn test_from_transport_reads_http_request_over_duplex() {
     let config: RequestConfig = RequestConfig::default();
     let mut stream: Stream = Stream::from_transport(TestTransport::new(server), config, false);
     let request: Request = stream.try_get_http_request().await.unwrap();
-    assert_eq!(*request.get_method(), RequestMethod::Get);
+    assert_eq!(*request.get_method(), Method::Get);
     assert_eq!(*request.get_path(), "/trans");
-    assert_eq!(*request.get_version(), RequestVersion::Http1_1);
+    assert_eq!(*request.get_version(), HttpVersion::Http1_1);
     assert_eq!(*request.get_host(), "localhost");
     assert!(request.get_body().is_empty());
 }
@@ -750,7 +750,7 @@ async fn test_new_tcp_stream_parses_request_over_socket() {
     let config: RequestConfig = RequestConfig::default();
     let mut stream: Stream = Stream::new(server, config, false);
     let request: Request = stream.try_get_http_request().await.unwrap();
-    assert_eq!(*request.get_method(), RequestMethod::Post);
+    assert_eq!(*request.get_method(), Method::Post);
     assert_eq!(*request.get_path(), "/tcp");
     assert_eq!(request.get_body(), b"body");
     assert_eq!(stream.get_peer_addr().unwrap(), peer);
@@ -825,7 +825,7 @@ async fn test_pipeline_spans_small_buffers_and_preserves_binary_bodies() {
         stream.try_fill_http_request(&mut request).await.unwrap();
         assert_eq!(request.get_path(), &format!("/item/{index}"));
         assert_eq!(request.get_body(), &body);
-        assert_eq!(*request.get_method(), RequestMethod::Post);
+        assert_eq!(*request.get_method(), Method::Post);
     }
 }
 
@@ -1026,7 +1026,7 @@ async fn websocket_retains_partial_frame_when_read_is_cancelled() {
         Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
     let frame: Vec<u8> = WebSocketFrame::create_frame_list(b"partial-message").concat();
     client.write_all(&frame[..3]).await.unwrap();
-    let mut reading: Pin<Box<dyn Future<Output = Result<RequestBody, RequestError>> + '_>> =
+    let mut reading: Pin<Box<dyn Future<Output = Result<Vec<u8>, RequestError>> + '_>> =
         Box::pin(stream.try_get_websocket_request());
     let pending: bool =
         poll_fn(|cx: &mut Context<'_>| Poll::Ready(reading.as_mut().poll(cx).is_pending())).await;
@@ -1067,7 +1067,7 @@ async fn websocket_idle_read_returns_storage_to_pool() {
     let (_client, server): (DuplexStream, DuplexStream) = duplex(1024);
     let mut stream: Stream =
         Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
-    let mut reading: Pin<Box<dyn Future<Output = Result<RequestBody, RequestError>> + '_>> =
+    let mut reading: Pin<Box<dyn Future<Output = Result<Vec<u8>, RequestError>> + '_>> =
         Box::pin(stream.try_get_websocket_request());
     assert!(
         poll_fn(|cx: &mut Context<'_>| { Poll::Ready(reading.as_mut().poll(cx).is_pending()) })

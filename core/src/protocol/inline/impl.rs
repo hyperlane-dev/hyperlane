@@ -5,7 +5,7 @@ impl Drop for InlineHookGuard {
     /// Unregisters the associated handler address from the global inline registry.
     fn drop(&mut self) {
         let Self { key } = self;
-        let value: usize = key.load(AtomicOrdering::Relaxed);
+        let value: usize = key.load(sync::atomic::Ordering::Relaxed);
         unregister_inline_hook(value);
     }
 }
@@ -91,7 +91,7 @@ impl Future for InlineHookCall<'_> {
         match state {
             InlinePollState::Inline { poll_fn, drop_fn } => {
                 let poll_entry: InlinePollFn = *poll_fn;
-                let drop_entry: InlineDropFn = *drop_fn;
+                let drop_entry: unsafe fn(*mut u8) = *drop_fn;
                 let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
                 // SAFETY: `storage` holds the pinned concrete future initialized above.
                 match unsafe { poll_entry(ptr, cx) } {
@@ -152,7 +152,7 @@ impl CompiledPipeline {
     /// - `Self` - The compiled zero-lock dispatch table.
     pub(crate) fn from_server(server: &Server) -> Self {
         let matcher: &RouteMatcher = server.get_route_matcher();
-        let mut static_routes: CompiledHookMap = hash_map_xx_hash3_64();
+        let mut static_routes: HashMapXxHash3_64<String, CompiledHook> = hash_map_xx_hash3_64();
         let mut min_static_len: usize = usize::MAX;
         let mut max_static_len: usize = 0;
         for (path, handler) in matcher.get_static_route().iter() {
@@ -233,7 +233,7 @@ impl CompiledPipeline {
     ///
     /// # Arguments
     ///
-    /// - `&mut RouteParams` - The context route parameter map to fill.
+    /// - `&mut HashMapXxHash3_64<String, String>` - The context route parameter map to fill.
     /// - `&str` - The request path to match.
     ///
     /// # Returns
@@ -242,7 +242,7 @@ impl CompiledPipeline {
     #[inline(always)]
     pub(crate) fn resolve_route(
         &self,
-        params: &mut RouteParams,
+        params: &mut HashMapXxHash3_64<String, String>,
         path: &str,
     ) -> Option<&CompiledHook> {
         let Self {
@@ -376,7 +376,7 @@ impl CompiledPipeline {
             ..
         } = self;
         let keep_alive: bool = ctx.get_request().is_enable_keep_alive();
-        let version: RequestVersion = ctx.get_request().get_version().clone();
+        let version: HttpVersion = ctx.get_request().get_version().clone();
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
         ctx.get_mut_response().reset().set_version(version);
         ctx.clear_route_params();

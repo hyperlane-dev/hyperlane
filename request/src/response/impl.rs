@@ -12,7 +12,7 @@ impl Default for HttpResponse {
             status_code: HttpStatus::Unknown.code(),
             reason_phrase: HttpStatus::Unknown.to_string(),
             headers: new_response_headers(),
-            body: ResponseBody::new(),
+            body: Vec::new(),
         }
     }
 }
@@ -73,7 +73,7 @@ impl HttpResponse {
                 .and_then(|version_str: &str| version_str.parse::<HttpVersion>().ok())
                 .unwrap_or_default()
         };
-        let status_code: ResponseStatusCode = if code_bytes.is_empty() {
+        let status_code: usize = if code_bytes.is_empty() {
             HttpStatus::Unknown.code()
         } else {
             let mut parsed: usize = 0;
@@ -143,7 +143,7 @@ impl HttpResponse {
         } else {
             response.len()
         };
-        let mut headers: HttpResponseHeaders =
+        let mut headers: HashMapXxHash3_64<String, String> =
             if pos < response.len() && !response[pos..].starts_with(HTTP_BR_BYTES) {
                 HashMap::with_capacity_and_hasher(4, BuildHasherDefault::default())
             } else {
@@ -183,14 +183,14 @@ impl HttpResponse {
             }
             pos = next_pos;
         }
-        let body: ResponseBody = if body_start >= response.len() {
-            ResponseBody::new()
+        let body: Vec<u8> = if body_start >= response.len() {
+            Vec::new()
         } else {
             let body_slice: &[u8] = &response[body_start..];
             if find_crlf(body_slice, 0).is_none() {
                 body_slice.to_vec()
             } else {
-                let mut body_out: ResponseBody = ResponseBody::with_capacity(body_slice.len());
+                let mut body_out: Vec<u8> = Vec::with_capacity(body_slice.len());
                 let mut cursor: usize = 0;
                 while let Some(crlf_pos) = find_crlf(body_slice, cursor) {
                     body_out.extend_from_slice(&body_slice[cursor..crlf_pos]);
@@ -322,11 +322,11 @@ impl HttpResponse {
     ///
     /// # Returns
     ///
-    /// - `Option<Cookies>` - Parsed cookie map, or `None` when `Set-Cookie` is absent.
-    pub fn try_get_cookies(&self) -> Option<Cookies> {
+    /// - `Option<HashMapXxHash3_64<String, String>>` - Parsed cookie map, or `None` when `Set-Cookie` is absent.
+    pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
         let header: &str = self.get_header(SET_COOKIE)?;
         let parsed: CookieBuilder = CookieBuilder::parse(header);
-        let mut cookies: Cookies = hash_map_xx_hash3_64();
+        let mut cookies: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
         if !parsed.get_name().is_empty() {
             cookies.insert(parsed.get_name().clone(), parsed.get_value().clone());
         }
@@ -346,7 +346,7 @@ impl HttpResponse {
     /// - `HttpResponse` - A new response identical to this one except that its
     ///   body holds the decoded bytes.
     pub fn decode(&self, buffer_size: usize) -> HttpResponse {
-        let decoded: ResponseBody = Compress::from(self.get_headers())
+        let decoded: Vec<u8> = Compress::from(self.get_headers())
             .decode(self.get_body(), buffer_size)
             .into_owned();
         HttpResponse {
@@ -372,7 +372,7 @@ impl HttpResponse {
         if algo.is_unknown() {
             return;
         }
-        let decoded: ResponseBody = algo.decode(self.get_body(), buffer_size).into_owned();
+        let decoded: Vec<u8> = algo.decode(self.get_body(), buffer_size).into_owned();
         self.set_body(decoded);
     }
 }

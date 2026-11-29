@@ -516,9 +516,10 @@ impl ShardedRateLimiter {
         let emission_div: FastDiv64 = FastDiv64::new(emission_interval_ns);
         let window_div: FastDiv64 = FastDiv64::new(window_ns);
         let last_seen_step_ns: u64 = (window_ns >> 3).min(NANOS_PER_SEC);
-        let shards: RateLimitShardArray = Box::new(from_fn(|_: usize| RateLimitShard {
-            map: RwLock::new(HashMap::default()),
-        }));
+        let shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| RateLimitShard {
+                map: RwLock::new(HashMap::default()),
+            }));
         Self {
             inner: Arc::new(ShardedRateLimiterInner {
                 policy,
@@ -912,13 +913,13 @@ impl RateLimitPlugin {
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(policy: RateLimitPolicy) -> &'static Self {
         let limiter: ShardedRateLimiter = ShardedRateLimiter::new(policy.clone());
-        let store: SharedRateLimitStore = Arc::new(limiter.clone());
+        let store: Arc<dyn RateLimitStore> = Arc::new(limiter.clone());
         let expected_limit: u64 = match policy.get_algorithm() {
             RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
             RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
         };
         let preformatted_limit: String = expected_limit.to_string();
-        let key_extractor: SharedKeyExtractor = Arc::new(ClientIpKeyExtractor::new(false));
+        let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
         RATE_LIMIT_PLUGIN.get_or_init(|| Self {
             policy,
             store,
@@ -935,16 +936,16 @@ impl RateLimitPlugin {
     /// # Arguments
     ///
     /// - `RateLimitPolicy` - Quota header and exempt-path policy.
-    /// - `SharedRateLimitStore` - Custom or distributed backend store.
-    /// - `SharedKeyExtractor` - Custom partition key extractor.
+    /// - `Arc<dyn RateLimitStore>` - Custom or distributed backend store.
+    /// - `Arc<dyn KeyExtractor>` - Custom partition key extractor.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init_custom(
         policy: RateLimitPolicy,
-        store: SharedRateLimitStore,
-        key_extractor: SharedKeyExtractor,
+        store: Arc<dyn RateLimitStore>,
+        key_extractor: Arc<dyn KeyExtractor>,
     ) -> &'static Self {
         let expected_limit: u64 = match policy.get_algorithm() {
             RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
@@ -981,22 +982,22 @@ impl RateLimitPlugin {
         policy
     }
 
-    /// Returns the active [`SharedRateLimitStore`].
+    /// Returns the active [`Arc<dyn RateLimitStore>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedRateLimitStore` - Active backend store.
-    pub fn get_store(&self) -> &SharedRateLimitStore {
+    /// - `&Arc<dyn RateLimitStore>` - Active backend store.
+    pub fn get_store(&self) -> &Arc<dyn RateLimitStore> {
         let Self { store, .. } = self;
         store
     }
 
-    /// Returns the active [`SharedKeyExtractor`].
+    /// Returns the active [`Arc<dyn KeyExtractor>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedKeyExtractor` - Active key extractor.
-    pub fn get_key_extractor(&self) -> &SharedKeyExtractor {
+    /// - `&Arc<dyn KeyExtractor>` - Active key extractor.
+    pub fn get_key_extractor(&self) -> &Arc<dyn KeyExtractor> {
         let Self { key_extractor, .. } = self;
         key_extractor
     }
@@ -1121,7 +1122,7 @@ impl ServerHook for RateLimitHook {
         if decision.get_allowed() {
             return Status::Continue;
         }
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

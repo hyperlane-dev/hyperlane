@@ -16,13 +16,13 @@ pub struct HttpResponse {
     pub(crate) version: HttpVersion,
     /// 3-digit numeric status code (`200`, `404`, ...).
     #[get(type(copy))]
-    pub(crate) status_code: ResponseStatusCode,
+    pub(crate) status_code: usize,
     /// Reason phrase (`"OK"`, `"Not Found"`, ...).
     #[set(type(AsRef<str>))]
     pub(crate) reason_phrase: String,
     /// Response headers (single-value, lowercase keys).
-    pub(crate) headers: HttpResponseHeaders,
+    pub(crate) headers: HashMapXxHash3_64<String, String>,
     /// Raw response body bytes.
     #[set(type(AsRef<[u8]>))]
-    pub(crate) body: ResponseBody,
+    pub(crate) body: Vec<u8>,
 }

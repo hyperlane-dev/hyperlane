@@ -326,9 +326,10 @@ impl InMemorySessionStore {
     ///
     /// - `Self` - Ready sharded session store.
     pub fn new(max_sessions: usize) -> Self {
-        let shards: SessionShardArray = Box::new(from_fn(|_: usize| SessionShard {
-            map: RwLock::new(HashMap::with_hasher(SessionFxBuildHasher)),
-        }));
+        let shards: Box<[SessionShard; SESSION_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| SessionShard {
+                map: RwLock::new(HashMap::with_hasher(SessionFxBuildHasher)),
+            }));
         Self {
             inner: Arc::new(InMemorySessionStoreInner {
                 max_sessions: max_sessions.max(1),
@@ -674,7 +675,7 @@ impl SessionPlugin {
     /// # Arguments
     ///
     /// - `SessionConfig` - Session configuration.
-    /// - `SharedSessionStore` - Backing session store.
+    /// - `Arc<dyn SessionStore>` - Backing session store.
     /// - `Option<InMemorySessionStore>` - Optional built-in store handle for sync fast path.
     ///
     /// # Returns
@@ -682,7 +683,7 @@ impl SessionPlugin {
     /// - `Self` - Constructed session plugin instance.
     pub(crate) fn from_parts(
         config: SessionConfig,
-        store: SharedSessionStore,
+        store: Arc<dyn SessionStore>,
         fast_store: Option<InMemorySessionStore>,
     ) -> Self {
         let compiled: Arc<SessionCompiled> = Arc::new(SessionCompiled::from_config(&config));
@@ -705,7 +706,7 @@ impl SessionPlugin {
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(config: SessionConfig) -> &'static Self {
         let mem_store: InMemorySessionStore = InMemorySessionStore::new(config.get_max_sessions());
-        let store: SharedSessionStore = Arc::new(mem_store.clone());
+        let store: Arc<dyn SessionStore> = Arc::new(mem_store.clone());
         SESSION_PLUGIN.get_or_init(|| Self::from_parts(config, store, Some(mem_store)))
     }
 
@@ -714,12 +715,12 @@ impl SessionPlugin {
     /// # Arguments
     ///
     /// - `SessionConfig` - Cookie and session policy.
-    /// - `SharedSessionStore` - Pluggable session store backend.
+    /// - `Arc<dyn SessionStore>` - Pluggable session store backend.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
-    pub fn init_with_store(config: SessionConfig, store: SharedSessionStore) -> &'static Self {
+    pub fn init_with_store(config: SessionConfig, store: Arc<dyn SessionStore>) -> &'static Self {
         SESSION_PLUGIN.get_or_init(|| Self::from_parts(config, store, None))
     }
 
@@ -741,12 +742,12 @@ impl SessionPlugin {
         &self.config
     }
 
-    /// Returns the active [`SharedSessionStore`].
+    /// Returns the active [`Arc<dyn SessionStore>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedSessionStore` - Active backing store.
-    pub fn get_store(&self) -> &SharedSessionStore {
+    /// - `&Arc<dyn SessionStore>` - Active backing store.
+    pub fn get_store(&self) -> &Arc<dyn SessionStore> {
         &self.store
     }
 
@@ -942,7 +943,7 @@ impl SessionPlugin {
             .get_request()
             .get_headers()
             .get(COOKIE)
-            .and_then(|values: &RequestHeadersValue| values.back())
+            .and_then(|values: &VecDeque<String>| values.back())
             .map(String::as_str)
             && let Some(raw_val) = find_cookie_value_trusted(
                 raw_cookie,

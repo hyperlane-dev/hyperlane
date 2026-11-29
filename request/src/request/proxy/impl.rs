@@ -6,9 +6,9 @@ impl ProxyTunnelStream {
     ///
     /// # Arguments
     ///
-    /// - `BoxAsyncReadWrite` - The boxed inner stream carrying the tunneled bytes.
+    /// - `Box<dyn AsyncReadWrite>` - The boxed inner stream carrying the tunneled bytes.
     /// - `Vec<u8>` - The data already read from the proxy during the handshake.
-    pub(crate) fn new(stream: BoxAsyncReadWrite, pre_read_data: Vec<u8>) -> Self {
+    pub(crate) fn new(stream: Box<dyn AsyncReadWrite>, pre_read_data: Vec<u8>) -> Self {
         Self {
             inner: stream,
             pre_read_data,
@@ -106,9 +106,9 @@ impl SyncProxyTunnelStream {
     ///
     /// # Arguments
     ///
-    /// - `BoxReadWrite` - The boxed inner stream carrying the tunneled bytes.
+    /// - `Box<dyn ReadWrite>` - The boxed inner stream carrying the tunneled bytes.
     /// - `Vec<u8>` - The data already read from the proxy during the handshake.
-    pub(crate) fn new(stream: BoxReadWrite, pre_read_data: Vec<u8>) -> Self {
+    pub(crate) fn new(stream: Box<dyn ReadWrite>, pre_read_data: Vec<u8>) -> Self {
         Self {
             inner: stream,
             pre_read_data,

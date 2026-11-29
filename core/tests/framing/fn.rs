@@ -61,7 +61,7 @@ fn entity_length_and_body_suppression_preserve_head_and_304_semantics() {
 
 #[test]
 fn response_head_preserves_duplicate_headers_and_matching_lengths() {
-    let (status, headers): (usize, ProtocolHeaders) = parse_response_head(b"HTTP/2 200 OK\r\nSet-Cookie: one=1\r\nSet-Cookie: two=2\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n").unwrap();
+    let (status, headers): (usize, HeaderMap) = parse_response_head(b"HTTP/2 200 OK\r\nSet-Cookie: one=1\r\nSet-Cookie: two=2\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n").unwrap();
     assert_eq!(status, 200);
     assert_eq!(headers.get_all("set-cookie").iter().count(), 2);
     assert_eq!(parse_content_length(&headers).unwrap(), Some(7));
@@ -74,10 +74,10 @@ fn conflicting_and_malformed_response_lengths_are_rejected() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nContent-Length: 8\r\n\r\n".as_slice(),
         b"HTTP/1.1 200 OK\r\nContent-Length: +7\r\n\r\n".as_slice(),
     ] {
-        let (_, headers): (usize, ProtocolHeaders) = parse_response_head(head).unwrap();
+        let (_, headers): (usize, HeaderMap) = parse_response_head(head).unwrap();
         assert!(parse_content_length(&headers).is_err());
     }
-    let (_, headers): (usize, ProtocolHeaders) =
+    let (_, headers): (usize, HeaderMap) =
         parse_response_head(b"HTTP/3 204 No Content\r\n\r\n").unwrap();
     assert_eq!(parse_content_length(&headers).unwrap(), None);
 }
@@ -97,7 +97,7 @@ fn malformed_response_heads_are_not_silently_accepted() {
 
 #[test]
 fn connection_tokens_are_case_insensitive_and_transfer_encoding_is_detected() {
-    let (_, headers): (usize, ProtocolHeaders) = parse_response_head(b"HTTP/1.1 200 OK\r\nConnection: keep-alive, X-Private\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+    let (_, headers): (usize, HeaderMap) = parse_response_head(b"HTTP/1.1 200 OK\r\nConnection: keep-alive, X-Private\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
     assert!(connection_nominates(&headers, "x-private"));
     assert!(connection_nominates(&headers, "CONNECTION"));
     assert!(!connection_nominates(&headers, "x-public"));
@@ -129,8 +129,8 @@ fn request_target_distinguishes_absent_and_empty_queries() {
     assert_eq!(request_target("/path", None), "/path");
 }
 
-fn authority_headers(pairs: &[(&str, &str)]) -> ProtocolHeaders {
-    let mut headers: ProtocolHeaders = ProtocolHeaders::new();
+fn authority_headers(pairs: &[(&str, &str)]) -> HeaderMap {
+    let mut headers: HeaderMap = HeaderMap::new();
     for (name, value) in pairs {
         headers.append(
             http::HeaderName::try_from(*name).expect("the header name must be valid"),
@@ -146,7 +146,7 @@ fn authority_uri(authority: &str) -> Uri {
 
 #[test]
 fn an_authority_that_disagrees_with_the_host_header_is_rejected() {
-    let headers: ProtocolHeaders = authority_headers(&[("host", "other.example")]);
+    let headers: HeaderMap = authority_headers(&[("host", "other.example")]);
     let uri: Uri = authority_uri("authority.example");
     assert!(matches!(
         check_request_authority(&headers, &uri),
@@ -156,21 +156,21 @@ fn an_authority_that_disagrees_with_the_host_header_is_rejected() {
 
 #[test]
 fn an_authority_that_agrees_with_the_host_header_is_accepted() {
-    let headers: ProtocolHeaders = authority_headers(&[("host", "authority.example")]);
+    let headers: HeaderMap = authority_headers(&[("host", "authority.example")]);
     let uri: Uri = authority_uri("authority.example");
     assert!(check_request_authority(&headers, &uri).is_ok());
 }
 
 #[test]
 fn an_authority_that_differs_from_the_host_header_only_by_case_is_accepted() {
-    let headers: ProtocolHeaders = authority_headers(&[("host", "AUTHORITY.example")]);
+    let headers: HeaderMap = authority_headers(&[("host", "AUTHORITY.example")]);
     let uri: Uri = authority_uri("authority.example");
     assert!(check_request_authority(&headers, &uri).is_ok());
 }
 
 #[test]
 fn an_authority_and_a_host_header_that_name_different_ports_are_rejected() {
-    let headers: ProtocolHeaders = authority_headers(&[("host", "authority.example:8080")]);
+    let headers: HeaderMap = authority_headers(&[("host", "authority.example:8080")]);
     let uri: Uri = authority_uri("authority.example");
     assert!(matches!(
         check_request_authority(&headers, &uri),
@@ -180,7 +180,7 @@ fn an_authority_and_a_host_header_that_name_different_ports_are_rejected() {
 
 #[test]
 fn a_default_port_matches_an_authority_that_carries_no_port() {
-    let headers: ProtocolHeaders = authority_headers(&[("host", "authority.example:443")]);
+    let headers: HeaderMap = authority_headers(&[("host", "authority.example:443")]);
     let uri: Uri =
         http::Uri::try_from("https://authority.example/path").expect("the uri must build");
     assert!(check_request_authority(&headers, &uri).is_ok());
@@ -189,7 +189,7 @@ fn a_default_port_matches_an_authority_that_carries_no_port() {
 #[test]
 fn an_authority_that_carries_userinfo_is_rejected() {
     let uri: Uri = authority_uri("user@authority.example");
-    let headers: ProtocolHeaders = authority_headers(&[("host", "user@authority.example")]);
+    let headers: HeaderMap = authority_headers(&[("host", "user@authority.example")]);
     assert!(matches!(
         check_request_authority(&headers, &uri),
         Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest))
@@ -199,7 +199,7 @@ fn an_authority_that_carries_userinfo_is_rejected() {
 #[test]
 fn a_host_header_that_carries_userinfo_is_rejected() {
     let uri: Uri = authority_uri("authority.example");
-    let headers: ProtocolHeaders = authority_headers(&[("host", "user@authority.example")]);
+    let headers: HeaderMap = authority_headers(&[("host", "user@authority.example")]);
     assert!(matches!(
         check_request_authority(&headers, &uri),
         Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest))
@@ -209,7 +209,7 @@ fn a_host_header_that_carries_userinfo_is_rejected() {
 #[test]
 fn two_host_headers_are_rejected() {
     let uri: Uri = authority_uri("authority.example");
-    let headers: ProtocolHeaders =
+    let headers: HeaderMap =
         authority_headers(&[("host", "authority.example"), ("host", "authority.example")]);
     assert!(matches!(
         check_request_authority(&headers, &uri),
@@ -220,7 +220,7 @@ fn two_host_headers_are_rejected() {
 #[test]
 fn a_request_without_a_host_header_is_accepted() {
     let uri: Uri = authority_uri("authority.example");
-    let headers: ProtocolHeaders = ProtocolHeaders::new();
+    let headers: HeaderMap = HeaderMap::new();
     assert!(check_request_authority(&headers, &uri).is_ok());
 }
 

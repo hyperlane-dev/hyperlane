@@ -475,7 +475,8 @@ fn test_cookie_builder_parse_skips_an_attribute_that_carries_a_control_byte() {
 
 #[test]
 fn test_cookie_parse_skips_a_pair_that_carries_a_control_byte() {
-    let cookies: Cookies = Cookie::parse("session_id=abc123; bad=va\r\nlue");
+    let cookies: HashMapXxHash3_64<String, String> =
+        Cookie::parse("session_id=abc123; bad=va\r\nlue");
     assert_eq!(cookies.len(), 1);
     assert_eq!(cookies.get("session_id"), Some(&"abc123".to_string()));
     assert_eq!(cookies.get("bad"), None);
@@ -483,7 +484,7 @@ fn test_cookie_parse_skips_a_pair_that_carries_a_control_byte() {
 
 #[test]
 fn test_cookie_parse_skips_a_pair_whose_name_is_not_a_token() {
-    let cookies: Cookies = Cookie::parse("session id=abc123; ok=1");
+    let cookies: HashMapXxHash3_64<String, String> = Cookie::parse("session id=abc123; ok=1");
     assert_eq!(cookies.len(), 1);
     assert_eq!(cookies.get("ok"), Some(&"1".to_string()));
     assert_eq!(cookies.get("session id"), None);

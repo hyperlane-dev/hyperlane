@@ -8,7 +8,7 @@ pub(crate) struct TaskPanicHook {
 }
 
 pub(crate) struct RequestErrorHook {
-    pub(super) response_status_code: ResponseStatusCode,
+    pub(super) response_status_code: usize,
     pub(super) response_body: String,
 }
 
@@ -31,7 +31,7 @@ pub(crate) struct SseRoute;
 pub(crate) struct WebsocketRoute;
 
 pub(crate) struct DynamicRoute {
-    pub(super) params: RouteParams,
+    pub(super) params: HashMapXxHash3_64<String, String>,
 }
 
 pub(crate) struct GetAllRoutes;

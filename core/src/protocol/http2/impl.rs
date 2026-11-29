@@ -151,13 +151,13 @@ impl H2DirectState {
     ///
     /// # Arguments
     ///
-    /// - `H2SendResponse` - The response half of the new HTTP/2 stream.
+    /// - `SendResponse<H2BodyBuf>` - The response half of the new HTTP/2 stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     #[inline(always)]
     pub(super) fn reinit(
         &mut self,
-        send_response: H2SendResponse,
+        send_response: SendResponse<H2BodyBuf>,
         peers: StreamPeers,
         is_head: bool,
     ) {
@@ -182,8 +182,8 @@ impl H2DirectState {
         if !self.get_finished() {
             self.reset();
         }
-        let _: Option<H2SendResponse> = self.get_mut_send_response().take();
-        let _: Option<H2SendStream> = self.get_mut_send_stream().take();
+        let _: Option<SendResponse<H2BodyBuf>> = self.get_mut_send_response().take();
+        let _: Option<h2::SendStream<H2BodyBuf>> = self.get_mut_send_stream().take();
         if self.get_pending_head().capacity() > MAX_POOLED_BUFFER_CAPACITY {
             self.set_pending_head(Vec::new());
         } else {
@@ -243,7 +243,7 @@ impl H2DirectState {
                 return Poll::Ready(Ok(()));
             }
             let remaining: usize = self.get_pending_body().len() - self.get_pending_body_offset();
-            let capacity: Poll<Option<Result<usize, H2Error>>> = {
+            let capacity: Poll<Option<Result<usize, h2::Error>>> = {
                 let Some(send_stream) = self.get_mut_send_stream().as_mut() else {
                     return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
                 };
@@ -269,7 +269,8 @@ impl H2DirectState {
                     self.set_pending_body_offset(end);
                     if is_final {
                         self.set_finished(true);
-                        let _: Option<H2SendStream> = self.get_mut_send_stream().take();
+                        let _: Option<h2::SendStream<H2BodyBuf>> =
+                            self.get_mut_send_stream().take();
                     }
                 }
                 Poll::Ready(Some(Ok(_))) => continue,
@@ -330,7 +331,7 @@ impl H2DirectState {
             self.set_finished(true);
             return Ok(0);
         }
-        let mut send_stream: H2SendStream =
+        let mut send_stream: h2::SendStream<H2BodyBuf> =
             match send_response.send_response(parsed.response, false) {
                 Ok(stream) => stream,
                 Err(error) => return Err(self.fail(&error.to_string())),
@@ -414,7 +415,7 @@ impl H2StreamGuard {
     ///
     /// # Arguments
     ///
-    /// - `H2SendResponse` - The response half of the HTTP/2 stream.
+    /// - `SendResponse<H2BodyBuf>` - The response half of the HTTP/2 stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
     /// - `RequestConfig` - The active request limits for the stream.
     /// - `bool` - Whether the incoming request method was `HEAD`.
@@ -424,14 +425,14 @@ impl H2StreamGuard {
     /// - `Self` - Guard owning the ready `Stream` until dropped.
     #[inline(always)]
     pub(crate) fn take(
-        send_response: H2SendResponse,
+        send_response: SendResponse<H2BodyBuf>,
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
     ) -> Self {
-        let pooled: Option<PooledH2Stream> =
+        let pooled: Option<(Stream, Arc<Mutex<H2DirectState>>)> =
             H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
-        let pair: PooledH2Stream = match pooled {
+        let pair: (Stream, Arc<Mutex<H2DirectState>>) = match pooled {
             Some((mut stream, state)) if *stream.get_request_config() == request_config => {
                 if let Ok(mut guard) = state.lock() {
                     guard.reinit(send_response, peers, is_head);
@@ -474,7 +475,9 @@ impl H2StreamGuard {
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
         let Self { inner } = self;
-        inner.as_mut().map(|pair: &mut PooledH2Stream| &mut pair.0)
+        inner
+            .as_mut()
+            .map(|pair: &mut (Stream, Arc<Mutex<H2DirectState>>)| &mut pair.0)
     }
 
     /// Finalizes the HTTP/2 stream if end-of-stream was not yet emitted, then recycles it.
@@ -502,7 +505,7 @@ impl H2StreamGuard {
         }
         stream.set_closed(false);
         H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<PooledH2Stream>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H2DirectState>>)>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
                 pool.push((stream, state));
             }
@@ -525,7 +528,7 @@ impl Drop for H2StreamGuard {
         }
         stream.set_closed(false);
         H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<PooledH2Stream>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H2DirectState>>)>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
                 pool.push((stream, state));
             }
@@ -706,7 +709,7 @@ impl AsyncWrite for H2DirectTransport {
         let current_body_len: usize = state.body_len;
         let announced_len: Option<usize> = state.announced_len;
         loop {
-            let capacity: Poll<Option<Result<usize, H2Error>>> = {
+            let capacity: Poll<Option<Result<usize, h2::Error>>> = {
                 let Some(send_stream) = state.send_stream.as_mut() else {
                     return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
                 };
@@ -728,7 +731,7 @@ impl AsyncWrite for H2DirectTransport {
                     state.body_len = new_len;
                     if is_final {
                         state.finished = true;
-                        let _: Option<H2SendStream> = state.send_stream.take();
+                        let _: Option<h2::SendStream<H2BodyBuf>> = state.send_stream.take();
                     }
                     return Poll::Ready(Ok(take));
                 }

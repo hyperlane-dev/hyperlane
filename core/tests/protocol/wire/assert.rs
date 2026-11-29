@@ -36,7 +36,8 @@ async fn an_http1_listener_refuses_a_prior_knowledge_http2_client() {
         let _result: Result<(), Error> = connection.await;
     });
     let target: String = format!("http://{TLS_SERVER_NAME}:{port}{VERSION_ROUTE_PATH}");
-    let outcome: Result<H2Reply, String> = h2_request(&mut sender, "GET", &target, &[]).await;
+    let outcome: Result<(u16, Version, Vec<u8>), String> =
+        h2_request(&mut sender, "GET", &target, &[]).await;
     assert!(
         outcome.is_err(),
         "an http1 listener must not answer an http2 request on the wire, got: {outcome:?}"
@@ -153,7 +154,7 @@ async fn http2_refuses_a_response_announcing_a_chunked_transfer_encoding() {
     let driving: JoinHandle<()> = spawn(async move {
         let _result: Result<(), Error> = connection.await;
     });
-    let outcome: Result<H2Reply, String> = h2_request(
+    let outcome: Result<(u16, Version, Vec<u8>), String> = h2_request(
         &mut sender,
         "GET",
         &format!("http://{TLS_SERVER_NAME}:{port}{HOP_BY_HOP_ROUTE_PATH}"),

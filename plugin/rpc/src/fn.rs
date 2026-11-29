@@ -390,7 +390,7 @@ pub(crate) fn build_http11_json_wire_vec(payload: &[u8]) -> Vec<u8> {
 ///
 /// # Arguments
 ///
-/// - `&'static OnceLock<ResponseData>` - Static cache slot.
+/// - `&'static OnceLock<Vec<u8>>` - Static cache slot.
 /// - `HttpStatus` - Target HTTP status code.
 ///
 /// # Returns
@@ -398,7 +398,7 @@ pub(crate) fn build_http11_json_wire_vec(payload: &[u8]) -> Vec<u8> {
 /// - `&'static [u8]` - Pre-serialized HTTP/1.1 wire bytes.
 #[inline]
 pub(crate) fn get_prebuilt_empty_wire(
-    cache: &'static OnceLock<ResponseData>,
+    cache: &'static OnceLock<Vec<u8>>,
     status: HttpStatus,
 ) -> &'static [u8] {
     cache

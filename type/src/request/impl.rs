@@ -166,8 +166,8 @@ impl RequestError {
     ///
     /// # Returns
     ///
-    /// - `ResponseStatusCode` - The numeric HTTP status code.
-    pub fn get_http_status_code(&self) -> ResponseStatusCode {
+    /// - `usize` - The numeric HTTP status code.
+    pub fn get_http_status_code(&self) -> usize {
         self.get_http_status().code()
     }
 }
@@ -347,7 +347,7 @@ impl Request {
                 HttpStatus::BadRequest,
             ));
         }
-        let (method, path_start): (RequestMethod, usize) =
+        let (method, path_start): (Method, usize) =
             if len >= 4 && &bytes[..3] == WIRE_METHOD_GET && bytes[3] == SPACE_U8 {
                 (Method::Get, 4)
             } else if len >= 5 && &bytes[..4] == WIRE_METHOD_POST && bytes[4] == SPACE_U8 {
@@ -364,7 +364,7 @@ impl Request {
                         HttpStatus::BadRequest,
                     ));
                 }
-                let parsed_method: RequestMethod = match method_bytes {
+                let parsed_method: Method = match method_bytes {
                     WIRE_METHOD_PUT => Method::Put,
                     WIRE_METHOD_DELETE => Method::Delete,
                     WIRE_METHOD_HEAD => Method::Head,
@@ -413,7 +413,7 @@ impl Request {
         }
         let second_sp: usize = path_start + rel_second_sp;
         let version_bytes: &[u8] = &bytes[second_sp + 1..];
-        let version: RequestVersion = match version_bytes {
+        let version: HttpVersion = match version_bytes {
             WIRE_VERSION_1_1 => HttpVersion::Http1_1,
             WIRE_VERSION_1_0 => HttpVersion::Http1_0,
             _ => {
@@ -434,7 +434,7 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Result<(RequestMethod, &str, RequestVersion), RequestError>` - A tuple containing:
+    /// - `Result<(Method, &str, HttpVersion), RequestError>` - A tuple containing:
     ///   - The parsed HTTP method
     ///   - The full path string
     ///   - The parsed HTTP version
@@ -442,13 +442,13 @@ impl Request {
     #[inline(always)]
     pub(crate) fn get_http_first_line(
         line: &str,
-    ) -> Result<(RequestMethod, &str, RequestVersion), RequestError> {
+    ) -> Result<(Method, &str, HttpVersion), RequestError> {
         let (method, full_path, _, _, version): (
-            RequestMethod,
+            Method,
             &str,
             Option<usize>,
             Option<usize>,
-            RequestVersion,
+            HttpVersion,
         ) = Self::parse_http_first_line_fused(line)?;
         Ok((method, full_path, version))
     }
@@ -772,11 +772,11 @@ impl Request {
         line_buffer.clear();
         line_buffer.push_str(first_line);
         let (method, full_path, query_index, hash_index, version): (
-            RequestMethod,
+            Method,
             &str,
             Option<usize>,
             Option<usize>,
-            RequestVersion,
+            HttpVersion,
         ) = Self::parse_http_first_line_fused(first_line)?;
         let max_path_size: usize = config.get_max_path_size();
         Self::check_http_path_size(full_path, max_path_size)?;
@@ -926,7 +926,7 @@ impl Request {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
         if transfer_encoding_seen {
-            let values: &RequestHeadersValue = headers
+            let values: &VecDeque<String> = headers
                 .get(HTTP_HEADER_TRANSFER_ENCODING)
                 .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
             return Ok(Some((r#fn::parse_transfer_encoding(values)?, pos)));
@@ -1065,7 +1065,7 @@ impl Request {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
         if transfer_encoding_seen {
-            let values: &RequestHeadersValue = headers
+            let values: &VecDeque<String> = headers
                 .get(HTTP_HEADER_TRANSFER_ENCODING)
                 .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
             return r#fn::parse_transfer_encoding(values);
@@ -1195,7 +1195,7 @@ impl Request {
     /// # Arguments
     ///
     /// - `&mut R` - The buffered reader to read from, which requires the `AsyncRead + Unpin` bound.
-    /// - `&mut RequestBody` - The buffer to read the body bytes into.
+    /// - `&mut Vec<u8>` - The buffer to read the body bytes into.
     /// - `usize` - The expected content size.
     ///
     /// # Returns
@@ -1204,7 +1204,7 @@ impl Request {
     #[inline(always)]
     pub(crate) async fn fill_http_body<R>(
         reader: &mut R,
-        body: &mut RequestBody,
+        body: &mut Vec<u8>,
         content_size: usize,
     ) -> Result<(), RequestError>
     where
@@ -1244,9 +1244,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestQuerysValue>` - Every value of the parameter if it exists.
+    /// - `Option<VecDeque<String>>` - Every value of the parameter if it exists.
     #[inline(always)]
-    pub fn try_get_query<K>(&self, key: K) -> Option<RequestQuerysValue>
+    pub fn try_get_query<K>(&self, key: K) -> Option<VecDeque<String>>
     where
         K: AsRef<str>,
     {
@@ -1264,9 +1264,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestQuerysValueItem>` - The first parameter value if it exists.
+    /// - `Option<String>` - The first parameter value if it exists.
     #[inline(always)]
-    pub fn try_get_query_front<K>(&self, key: K) -> Option<RequestQuerysValueItem>
+    pub fn try_get_query_front<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -1283,9 +1283,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestQuerysValueItem>` - The last parameter value if it exists.
+    /// - `Option<String>` - The last parameter value if it exists.
     #[inline(always)]
-    pub fn try_get_query_back<K>(&self, key: K) -> Option<RequestQuerysValueItem>
+    pub fn try_get_query_back<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -1338,13 +1338,13 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `RequestQuerysValue` - Every value of the parameter.
+    /// - `VecDeque<String>` - Every value of the parameter.
     ///
     /// # Panics
     ///
     /// This function will panic if the query parameter key is not found.
     #[inline(always)]
-    pub fn get_query<K>(&self, key: K) -> RequestQuerysValue
+    pub fn get_query<K>(&self, key: K) -> VecDeque<String>
     where
         K: AsRef<str>,
     {
@@ -1359,13 +1359,13 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `RequestQuerysValueItem` - The first parameter value.
+    /// - `String` - The first parameter value.
     ///
     /// # Panics
     ///
     /// This function will panic if the query parameter key is not found.
     #[inline(always)]
-    pub fn get_query_front<K>(&self, key: K) -> RequestQuerysValueItem
+    pub fn get_query_front<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -1391,9 +1391,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<&RequestHeadersValue>` - Reference to the stored values, if present.
+    /// - `Option<&VecDeque<String>>` - Reference to the stored values, if present.
     #[inline(always)]
-    fn get_header_ref(&self, key: &str) -> Option<&RequestHeadersValue> {
+    fn get_header_ref(&self, key: &str) -> Option<&VecDeque<String>> {
         let bytes: &[u8] = key.as_bytes();
         if !bytes.iter().any(|byte: &u8| byte.is_ascii_uppercase()) {
             return self.get_headers().get(key);
@@ -1425,9 +1425,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestHeadersValue>` - The optional header values.
+    /// - `Option<VecDeque<String>>` - The optional header values.
     #[inline(always)]
-    pub fn try_get_header<K>(&self, key: K) -> Option<RequestHeadersValue>
+    pub fn try_get_header<K>(&self, key: K) -> Option<VecDeque<String>>
     where
         K: AsRef<str>,
     {
@@ -1442,13 +1442,13 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `RequestHeadersValue` - The optional header values.
+    /// - `VecDeque<String>` - The optional header values.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header<K>(&self, key: K) -> RequestHeadersValue
+    pub fn get_header<K>(&self, key: K) -> VecDeque<String>
     where
         K: AsRef<str>,
     {
@@ -1463,9 +1463,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestHeadersValueItem>` - The first header value if exists.
+    /// - `Option<String>` - The first header value if exists.
     #[inline(always)]
-    pub fn try_get_header_front<K>(&self, key: K) -> Option<RequestHeadersValueItem>
+    pub fn try_get_header_front<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -1481,13 +1481,13 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `RequestHeadersValueItem` - The first header value if exists.
+    /// - `String` - The first header value if exists.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header_front<K>(&self, key: K) -> RequestHeadersValueItem
+    pub fn get_header_front<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -1502,9 +1502,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestHeadersValueItem>` - The last header value if exists.
+    /// - `Option<String>` - The last header value if exists.
     #[inline(always)]
-    pub fn try_get_header_back<K>(&self, key: K) -> Option<RequestHeadersValueItem>
+    pub fn try_get_header_back<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -1520,13 +1520,13 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `RequestHeadersValueItem` - The last header value if exists.
+    /// - `String` - The last header value if exists.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header_back<K>(&self, key: K) -> RequestHeadersValueItem
+    pub fn get_header_back<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -1665,7 +1665,7 @@ impl Request {
             Some((opaque, [])) => opaque,
             _ => return false,
         };
-        let values: &RequestHeadersValue = match self.get_headers().get(IF_NONE_MATCH) {
+        let values: &VecDeque<String> = match self.get_headers().get(IF_NONE_MATCH) {
             Some(values) => values,
             None => return false,
         };
@@ -1723,16 +1723,16 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<Cookies>` - The parsed cookies if the header exists, otherwise `None`.
+    /// - `Option<HashMapXxHash3_64<String, String>>` - The parsed cookies if the header exists, otherwise `None`.
     #[inline(always)]
-    pub fn try_get_cookies(&self) -> Option<Cookies> {
-        let values: &RequestHeadersValue = self.get_header_ref(COOKIE)?;
+    pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
+        let values: &VecDeque<String> = self.get_header_ref(COOKIE)?;
         if values.is_empty() {
             return None;
         }
-        let mut merged: Cookies = hash_map_xx_hash3_64();
+        let mut merged: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
         for header_value in values {
-            let parsed: Cookies = Cookie::parse(header_value);
+            let parsed: HashMapXxHash3_64<String, String> = Cookie::parse(header_value);
             for (name, value) in parsed {
                 merged.entry(name).or_insert(value);
             }
@@ -1747,13 +1747,13 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Cookies` - The parsed cookies.
+    /// - `HashMapXxHash3_64<String, String>` - The parsed cookies.
     ///
     /// # Panics
     ///
     /// This function will panic if the `Cookie` header is not found.
     #[inline(always)]
-    pub fn get_cookies(&self) -> Cookies {
+    pub fn get_cookies(&self) -> HashMapXxHash3_64<String, String> {
         self.try_get_cookies().unwrap()
     }
 
@@ -1768,14 +1768,16 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<CookieValue>` - The cookie value if exists.
+    /// - `Option<String>` - The cookie value if exists.
     #[inline(always)]
-    pub fn try_get_cookie<K>(&self, key: K) -> Option<CookieValue>
+    pub fn try_get_cookie<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
         self.try_get_cookies()
-            .and_then(|cookies: Cookies| cookies.get(key.as_ref()).cloned())
+            .and_then(|cookies: HashMapXxHash3_64<String, String>| {
+                cookies.get(key.as_ref()).cloned()
+            })
     }
 
     /// Gets a cookie value by its key.
@@ -1789,14 +1791,14 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `CookieValue` - The cookie value.
+    /// - `String` - The cookie value.
     ///
     /// # Panics
     ///
     /// This function will panic if the `Cookie` header is not found
     /// or the cookie key does not exist.
     #[inline(always)]
-    pub fn get_cookie<K>(&self, key: K) -> CookieValue
+    pub fn get_cookie<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -1906,9 +1908,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestContentType>` - The media type, or `None` when the header is absent.
+    /// - `Option<String>` - The media type, or `None` when the header is absent.
     #[inline(always)]
-    pub fn try_get_content_type(&self) -> Option<RequestContentType> {
+    pub fn try_get_content_type(&self) -> Option<String> {
         self.try_get_header_front(CONTENT_TYPE)
             .map(|value: String| {
                 value
@@ -1931,18 +1933,18 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<RequestContentTypeParameter>` - The parameter value, or `None` when absent.
-    pub fn try_get_content_type_parameter<K>(&self, name: K) -> Option<RequestContentTypeParameter>
+    /// - `Option<String>` - The parameter value, or `None` when absent.
+    pub fn try_get_content_type_parameter<K>(&self, name: K) -> Option<String>
     where
         K: AsRef<str>,
     {
         let content_type: &str = self
             .get_headers()
             .get(CONTENT_TYPE)
-            .and_then(|values: &RequestHeadersValue| values.front())
+            .and_then(|values: &VecDeque<String>| values.front())
             .map(String::as_str)?;
         let name: &str = name.as_ref();
-        let mut matched: Option<RequestContentTypeParameter> = None;
+        let mut matched: Option<String> = None;
         MultipartFormData::for_each_header_parameter(
             content_type,
             |index: usize, parameter: &str| {
@@ -1978,10 +1980,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<MultipartFormDataParts>` - The decoded parts, or `None` when unavailable.
-    pub fn try_get_body_form_data(&self) -> Option<MultipartFormDataParts> {
-        let boundary: MultipartFormDataBoundary =
-            self.try_get_content_type_parameter(MULTIPART_BOUNDARY_PARAMETER)?;
+    /// - `Option<Vec<BodyPart>>` - The decoded parts, or `None` when unavailable.
+    pub fn try_get_body_form_data(&self) -> Option<Vec<BodyPart>> {
+        let boundary: String = self.try_get_content_type_parameter(MULTIPART_BOUNDARY_PARAMETER)?;
         MultipartFormData::parse(self.get_body(), &boundary)
     }
 
@@ -1989,9 +1990,9 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `BodyForm` - The decoded form fields.
+    /// - `HashMapXxHash3_64<String, String>` - The decoded form fields.
     #[inline(always)]
-    pub fn get_body_form(&self) -> BodyForm {
+    pub fn get_body_form(&self) -> HashMapXxHash3_64<String, String> {
         MultipartFormData::parse_url_encoded(self.get_body())
     }
 
@@ -2006,12 +2007,12 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Option<BodyFormValue>` - The field value, or `None` when absent or a file.
-    pub fn try_get_body_form_data_text<K>(&self, name: K) -> Option<BodyFormValue>
+    /// - `Option<String>` - The field value, or `None` when absent or a file.
+    pub fn try_get_body_form_data_text<K>(&self, name: K) -> Option<String>
     where
         K: AsRef<str>,
     {
-        let parts: MultipartFormDataParts = self.try_get_body_form_data()?;
+        let parts: Vec<BodyPart> = self.try_get_body_form_data()?;
         MultipartFormData::try_get_part_text(&parts, name)
     }
 

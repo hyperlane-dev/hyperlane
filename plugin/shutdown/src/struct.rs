@@ -68,7 +68,7 @@ pub(crate) struct ShutdownCore {
     /// Notifier woken when any shard's in-flight count transitions down to `0` during shutdown.
     pub(crate) drained_notify: Notify,
     /// Ordered list of cleanup callbacks (executed in reverse LIFO order).
-    pub(crate) callbacks: Vec<SharedShutdownCallback>,
+    pub(crate) callbacks: Vec<Arc<dyn ShutdownCallback>>,
 }
 
 /// Cache-line-isolated in-flight shard eliminating cross-core contention on both state and `Arc` refcount.
@@ -85,5 +85,5 @@ pub(crate) struct ShutdownCoordinatorInner {
     /// Shared cold metadata and notifiers.
     pub(crate) core: Arc<ShutdownCore>,
     /// 32-way cache-line-isolated in-flight shards.
-    pub(crate) shards: ShutdownShardArray,
+    pub(crate) shards: Box<[Arc<ShutdownShard>; SHUTDOWN_SHARD_COUNT]>,
 }

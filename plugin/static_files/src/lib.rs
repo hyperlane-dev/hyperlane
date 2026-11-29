@@ -23,7 +23,7 @@ pub(crate) use {r#static::*, r#type::*};
 use std::{
     array::from_fn,
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::{Metadata, canonicalize},
     hash::{BuildHasherDefault, Hasher},
@@ -44,8 +44,8 @@ use {
         CACHE_CONTROL, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, Context, ETAG, FONT_OTF,
         FONT_TTF, FONT_WOFF, FONT_WOFF2, FileExtension, HttpStatus, IF_NONE_MATCH, IMAGE_GIF,
         IMAGE_JPEG, IMAGE_PNG, IMAGE_SVG_XML, IMAGE_WEBP, IMAGE_X_ICON, OK, RANGE, Request,
-        RequestHeadersValue, Response, ResponseData, ResponseError, ServerHook, Status, Stream,
-        TEXT_CSS, TEXT_HTML, TEXT_PLAIN, VARY, VIDEO_MP4, VIDEO_WEBM, tokio::fs,
+        Response, ResponseError, ServerHook, Status, Stream, TEXT_CSS, TEXT_HTML, TEXT_PLAIN, VARY,
+        VIDEO_MP4, VIDEO_WEBM, tokio::fs,
     },
     lombok_macros::*,
 };

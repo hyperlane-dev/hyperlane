@@ -29,15 +29,18 @@ use bytes::{Buf, Bytes};
 use futures::future::poll_fn;
 use h2::{RecvStream, client::handshake};
 use h3::{
+    self,
     client::{RequestStream, builder},
     error::StreamError,
 };
-use h3_quinn::BidiStream;
+use h3_quinn::{self, BidiStream};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, Uri,
     header::{ACCEPT, HOST, HeaderName, USER_AGENT},
 };
-use quinn::{ConnectError, Connecting, ConnectionError, Endpoint};
+use quinn::{
+    self, ConnectError, Connecting, ConnectionError, Endpoint, crypto::rustls::QuicClientConfig,
+};
 use rustls::{
     ClientConfig, RootCertStore, SupportedProtocolVersion,
     crypto::ring::default_provider,
@@ -60,20 +63,8 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 #[cfg(test)]
 use tokio::net::TcpListener;
 
-/// The HTTP/2 error used by the protocol module.
-pub(crate) type H2Error = h2::Error;
-/// The QUIC client configuration, distinct from the TLS configuration.
-pub(crate) type QuicClientConfig = quinn::ClientConfig;
-/// The QUIC connection, distinct from the harness connection state.
-pub(crate) type QuicConnection = quinn::Connection;
-/// The QUIC TLS adapter, distinct from the endpoint configuration.
-pub(crate) type QuicCryptoConfig = quinn::crypto::rustls::QuicClientConfig;
-/// The HTTP/3 transport adapter, distinct from the connection state.
-pub(crate) type Http3Transport = h3_quinn::Connection;
 /// The HTTP/3 driver, distinct from the connection state.
-pub(crate) type Http3Connection = h3::client::Connection<Http3Transport, Bytes>;
-/// The HTTP/3 connection error, distinct from the QUIC connection error.
-pub(crate) type Http3ConnectionError = h3::error::ConnectionError;
+pub(crate) type Http3Connection = h3::client::Connection<h3_quinn::Connection, Bytes>;
 
 /// The configuration of one generator run.
 #[derive(Clone, Debug)]

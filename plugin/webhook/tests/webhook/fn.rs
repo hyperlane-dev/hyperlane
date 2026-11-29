@@ -22,7 +22,7 @@ impl ServerHook for WebhookEchoRoute {
         ctx.get_mut_response()
             .set_status_code(HttpStatus::Ok.code())
             .set_body(info.into_bytes());
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Continue
     }

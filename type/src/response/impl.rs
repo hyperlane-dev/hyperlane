@@ -133,9 +133,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<ResponseHeadersValue>` - The optional header values.
+    /// - `Option<VecDeque<String>>` - The optional header values.
     #[inline(always)]
-    pub fn try_get_header<K>(&self, key: K) -> Option<ResponseHeadersValue>
+    pub fn try_get_header<K>(&self, key: K) -> Option<VecDeque<String>>
     where
         K: AsRef<str>,
     {
@@ -150,13 +150,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseHeadersValue` - The optional header values.
+    /// - `VecDeque<String>` - The optional header values.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header<K>(&self, key: K) -> ResponseHeadersValue
+    pub fn get_header<K>(&self, key: K) -> VecDeque<String>
     where
         K: AsRef<str>,
     {
@@ -171,9 +171,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<ResponseHeadersValueItem>` - The first header value if exists.
+    /// - `Option<String>` - The first header value if exists.
     #[inline(always)]
-    pub fn try_get_header_front<K>(&self, key: K) -> Option<ResponseHeadersValueItem>
+    pub fn try_get_header_front<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -190,13 +190,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseHeadersValueItem` - The first header value if exists.
+    /// - `String` - The first header value if exists.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header_front<K>(&self, key: K) -> ResponseHeadersValueItem
+    pub fn get_header_front<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -211,9 +211,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<ResponseHeadersValueItem>` - The last header value if exists.
+    /// - `Option<String>` - The last header value if exists.
     #[inline(always)]
-    pub fn try_get_header_back<K>(&self, key: K) -> Option<ResponseHeadersValueItem>
+    pub fn try_get_header_back<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
@@ -230,13 +230,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseHeadersValueItem` - The last header value if exists.
+    /// - `String` - The last header value if exists.
     ///
     /// # Panics
     ///
     /// This function will panic if the header key is not found.
     #[inline(always)]
-    pub fn get_header_back<K>(&self, key: K) -> ResponseHeadersValueItem
+    pub fn get_header_back<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -670,7 +670,7 @@ impl Response {
         self.set_version(HttpVersion::Http1_1);
         self.set_status_code(http_status.code());
         let phrase: &'static str = HttpStatus::phrase_ref(http_status.code());
-        let stored: &mut ResponseReasonPhrase = self.get_mut_reason_phrase();
+        let stored: &mut String = self.get_mut_reason_phrase();
         if stored.as_str() != phrase {
             stored.clear();
             stored.push_str(phrase);
@@ -704,10 +704,10 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<Cookies>` - The parsed cookies if the `Set-Cookie` header exists, otherwise `None`.
+    /// - `Option<HashMapXxHash3_64<String, String>>` - The parsed cookies if the `Set-Cookie` header exists, otherwise `None`.
     #[inline(always)]
-    pub fn try_get_cookies(&self) -> Option<Cookies> {
-        let mut cookies: Cookies = hash_map_xx_hash3_64();
+    pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
+        let mut cookies: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
         let mut found_header: bool = false;
         for (name, values) in self.get_headers() {
             if !name.eq_ignore_ascii_case(SET_COOKIE) {
@@ -731,13 +731,13 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Cookies` - The parsed cookies.
+    /// - `HashMapXxHash3_64<String, String>` - The parsed cookies.
     ///
     /// # Panics
     ///
     /// This function will panic if the `Set-Cookie` header is not found.
     #[inline(always)]
-    pub fn get_cookies(&self) -> Cookies {
+    pub fn get_cookies(&self) -> HashMapXxHash3_64<String, String> {
         self.try_get_cookies().unwrap()
     }
 
@@ -752,14 +752,16 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `Option<CookieValue>` - The cookie value if exists.
+    /// - `Option<String>` - The cookie value if exists.
     #[inline(always)]
-    pub fn try_get_cookie<K>(&self, key: K) -> Option<CookieValue>
+    pub fn try_get_cookie<K>(&self, key: K) -> Option<String>
     where
         K: AsRef<str>,
     {
         self.try_get_cookies()
-            .and_then(|cookies: Cookies| cookies.get(key.as_ref()).cloned())
+            .and_then(|cookies: HashMapXxHash3_64<String, String>| {
+                cookies.get(key.as_ref()).cloned()
+            })
     }
 
     /// Gets a cookie value by its key from `Set-Cookie` headers.
@@ -773,14 +775,14 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `CookieValue` - The cookie value.
+    /// - `String` - The cookie value.
     ///
     /// # Panics
     ///
     /// This function will panic if the `Set-Cookie` header is not found
     /// or the cookie key does not exist.
     #[inline(always)]
-    pub fn get_cookie<K>(&self, key: K) -> CookieValue
+    pub fn get_cookie<K>(&self, key: K) -> String
     where
         K: AsRef<str>,
     {
@@ -791,7 +793,7 @@ impl Response {
     #[cold]
     fn clear_framing_headers(&mut self) {
         self.get_mut_headers()
-            .retain(|name: &String, _: &mut ResponseHeadersValue| {
+            .retain(|name: &String, _: &mut VecDeque<String>| {
                 !name.eq_ignore_ascii_case(CONTENT_LENGTH)
                     && !name.eq_ignore_ascii_case(TRANSFER_ENCODING)
             });
@@ -809,9 +811,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The complete HTTP response bytes.
+    /// - `Vec<u8>` - The complete HTTP response bytes.
     #[inline]
-    pub fn build(&mut self) -> ResponseData {
+    pub fn build(&mut self) -> Vec<u8> {
         Self::build_wire::<true>(self)
     }
 
@@ -823,9 +825,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The status line and headers ending at the header terminator.
+    /// - `Vec<u8>` - The status line and headers ending at the header terminator.
     #[must_use]
-    pub fn build_head(&mut self) -> ResponseData {
+    pub fn build_head(&mut self) -> Vec<u8> {
         Self::build_wire::<false>(self)
     }
 
@@ -833,9 +835,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// - `ResponseData` - The encoded HTTP response.
-    fn build_wire<const INCLUDE_BODY: bool>(&mut self) -> ResponseData {
-        let status_code: ResponseStatusCode = self.get_status_code();
+    /// - `Vec<u8>` - The encoded HTTP response.
+    fn build_wire<const INCLUDE_BODY: bool>(&mut self) -> Vec<u8> {
+        let status_code: usize = self.get_status_code();
         let is_default_ok: bool =
             status_code == HttpStatus::Ok.code() && self.get_reason_phrase().as_str() == OK;
         if !is_default_ok
@@ -848,7 +850,7 @@ impl Response {
             // over stops allocating for it.
             let phrase: &'static str = HttpStatus::phrase_ref(status_code);
             if self.get_reason_phrase().as_str() != phrase {
-                let stored: &mut ResponseReasonPhrase = self.get_mut_reason_phrase();
+                let stored: &mut String = self.get_mut_reason_phrase();
                 stored.clear();
                 stored.push_str(phrase);
             }
@@ -979,7 +981,7 @@ impl Response {
         if !has_connection {
             self.set_header_without_check(CONNECTION, KEEP_ALIVE);
         }
-        let compressed_body: Option<ResponseBody>;
+        let compressed_body: Option<Vec<u8>>;
         let body: &[u8] = match status_code {
             100..=199 | 204 | 205 | 304 => {
                 self.clear_framing_headers();
@@ -1002,15 +1004,14 @@ impl Response {
                         _ => None,
                     };
                     if has_transfer_encoding {
-                        self.get_mut_headers().retain(
-                            |name: &String, _: &mut ResponseHeadersValue| {
+                        self.get_mut_headers()
+                            .retain(|name: &String, _: &mut VecDeque<String>| {
                                 !name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                            },
-                        );
+                            });
                     } else if !is_event_stream {
                         if has_non_canonical_cl {
                             self.get_mut_headers().retain(
-                                |name: &String, _: &mut ResponseHeadersValue| {
+                                |name: &String, _: &mut VecDeque<String>| {
                                     name == CONTENT_LENGTH
                                         || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
                                 },

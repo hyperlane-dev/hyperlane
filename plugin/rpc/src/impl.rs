@@ -1013,12 +1013,12 @@ impl RpcRouter {
     ///
     /// # Arguments
     ///
-    /// - `SharedRpcInterceptor` - Interceptor implementation.
+    /// - `Arc<dyn RpcInterceptor>` - Interceptor implementation.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - This router for fluent chaining.
-    pub fn add_interceptor(&mut self, interceptor: SharedRpcInterceptor) -> &mut Self {
+    pub fn add_interceptor(&mut self, interceptor: Arc<dyn RpcInterceptor>) -> &mut Self {
         let Self { interceptors, .. } = self;
         interceptors.push(interceptor);
         self
@@ -1544,7 +1544,7 @@ impl ServerHook for RpcHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(Vec::new());
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -1559,7 +1559,7 @@ impl ServerHook for RpcHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
                 .set_body(Vec::new());
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }
@@ -1584,7 +1584,7 @@ impl ServerHook for RpcHook {
                     .clear();
             }
         }
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }

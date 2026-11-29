@@ -225,7 +225,7 @@ pub struct McpRegistry {
     /// Lazily cached pre-serialized `{"prompts":[...]}` JSON bytes (invalidated on `register_prompt`).
     pub(crate) prompts_list_cache: Arc<OnceLock<Box<[u8]>>>,
     /// Fixed-size 16-shard active session tables mapping session id to creation/activity timestamp.
-    pub(crate) session_shards: McpSessionShardArray,
+    pub(crate) session_shards: Arc<[McpSessionShard; MCP_SESSION_SHARD_COUNT]>,
     /// Lock-free active session count maintained across all shards.
     pub(crate) session_count: Arc<AtomicUsize>,
     /// Monotonic counter mixed with entropy to mint unpredictable session ids.

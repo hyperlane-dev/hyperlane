@@ -22,7 +22,7 @@ pub const DEFAULT_SSE_REPLAY_CAPACITY: usize = 64;
 /// Default broadcast channel capacity per topic.
 pub const DEFAULT_SSE_CHANNEL_CAPACITY: usize = 256;
 
-/// Default maximum number of active topics allowed in one [`SseHub`].
+/// Default maximum number of active topics allowed in one [`SseHub`](crate::SseHub).
 pub const DEFAULT_SSE_MAX_TOPICS: usize = 1024;
 
 /// Number of lock-striped topic shards inside [`crate::SseHub`].
@@ -52,7 +52,7 @@ pub(crate) const SSE_HEARTBEAT_FRAME: &[u8] = b": keep-alive\n\n";
 /// Maximum decimal digit length of an unsigned 64-bit integer.
 pub(crate) const U64_DECIMAL_BUF_LEN: usize = 20;
 
-/// Error display text when an [`SseHub`] reaches its topic limit.
+/// Error display text when an [`SseHub`](crate::SseHub) reaches its topic limit.
 pub(crate) const ERR_TOPIC_LIMIT: &str = "SSE topic limit reached";
 
 /// Error display text when a topic broadcast channel has closed.

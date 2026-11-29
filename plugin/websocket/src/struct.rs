@@ -51,7 +51,7 @@ pub struct WebSocketConfig<'a, B: BroadcastTypeTrait> {
     /// This is the capacity of the broadcast sender channel.
     #[get(type(copy))]
     #[set(skip)]
-    pub(crate) capacity: Capacity,
+    pub(crate) capacity: usize,
     /// The broadcast type.
     ///
     /// This defines the type of broadcast this WebSocket connection will participate in

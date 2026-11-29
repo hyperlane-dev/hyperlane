@@ -14,7 +14,7 @@ impl StoredIdempotentResponse {
     ///
     /// - `Self` - Cached idempotent response ready for zero-copy replay.
     pub fn from_parts(status_code: usize, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
-        let replayed_wire: ResponseData = build_replayed_wire(status_code, &headers, &body);
+        let replayed_wire: Vec<u8> = build_replayed_wire(status_code, &headers, &body);
         Self {
             status_code,
             headers,
@@ -226,9 +226,10 @@ impl InMemoryIdempotencyStore {
     ///
     /// - `Self` - Ready sharded store.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        let shards: IdempotencyShardArray = Box::new(from_fn(|_: usize| IdempotencyShard {
-            map: RwLock::new(hash_map_xx_hash3_64()),
-        }));
+        let shards: Box<[IdempotencyShard; IDEMPOTENCY_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| IdempotencyShard {
+                map: RwLock::new(hash_map_xx_hash3_64()),
+            }));
         Self {
             inner: Arc::new(InMemoryIdempotencyStoreInner {
                 max_entries: max_entries.max(1),
@@ -668,7 +669,7 @@ impl IdempotencyPlugin {
     pub fn init(config: IdempotencyConfig) -> &'static Self {
         let local: InMemoryIdempotencyStore =
             InMemoryIdempotencyStore::new(config.get_max_entries(), config.get_max_bytes());
-        let store: SharedIdempotencyStore = Arc::new(local.clone());
+        let store: Arc<dyn IdempotencyStore> = Arc::new(local.clone());
         IDEMPOTENCY_PLUGIN.get_or_init(|| Self::new_instance_with_local(config, store, Some(local)))
     }
 
@@ -677,14 +678,14 @@ impl IdempotencyPlugin {
     /// # Arguments
     ///
     /// - `IdempotencyConfig` - Idempotency policy.
-    /// - `SharedIdempotencyStore` - Custom or distributed backing store.
+    /// - `Arc<dyn IdempotencyStore>` - Custom or distributed backing store.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init_with_store(
         config: IdempotencyConfig,
-        store: SharedIdempotencyStore,
+        store: Arc<dyn IdempotencyStore>,
     ) -> &'static Self {
         IDEMPOTENCY_PLUGIN.get_or_init(|| Self::new_instance(config, store))
     }
@@ -694,12 +695,12 @@ impl IdempotencyPlugin {
     /// # Arguments
     ///
     /// - `IdempotencyConfig` - Idempotency policy.
-    /// - `SharedIdempotencyStore` - Backing store.
+    /// - `Arc<dyn IdempotencyStore>` - Backing store.
     ///
     /// # Returns
     ///
     /// - `Self` - Constructed plugin instance with prebuilt error wire buffers.
-    pub fn new_instance(config: IdempotencyConfig, store: SharedIdempotencyStore) -> Self {
+    pub fn new_instance(config: IdempotencyConfig, store: Arc<dyn IdempotencyStore>) -> Self {
         Self::new_instance_with_local(config, store, None)
     }
 
@@ -708,7 +709,7 @@ impl IdempotencyPlugin {
     /// # Arguments
     ///
     /// - `IdempotencyConfig` - Idempotency policy.
-    /// - `SharedIdempotencyStore` - Pluggable backing store.
+    /// - `Arc<dyn IdempotencyStore>` - Pluggable backing store.
     /// - `Option<InMemoryIdempotencyStore>` - Direct built-in store handle when available.
     ///
     /// # Returns
@@ -716,7 +717,7 @@ impl IdempotencyPlugin {
     /// - `Self` - Constructed plugin instance.
     pub(crate) fn new_instance_with_local(
         config: IdempotencyConfig,
-        store: SharedIdempotencyStore,
+        store: Arc<dyn IdempotencyStore>,
         local_store: Option<InMemoryIdempotencyStore>,
     ) -> Self {
         let mut guarded_method_mask: u16 = 0;
@@ -736,14 +737,14 @@ impl IdempotencyPlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
-        let prebuilt_bad_key_wire: ResponseData =
+        let prebuilt_bad_key_wire: Vec<u8> =
             build_static_error_wire(HttpStatus::BadRequest, BODY_BAD_KEY, None);
-        let prebuilt_in_flight_wire: ResponseData = build_static_error_wire(
+        let prebuilt_in_flight_wire: Vec<u8> = build_static_error_wire(
             HttpStatus::Conflict,
             BODY_IN_FLIGHT,
             Some(IN_FLIGHT_RETRY_AFTER),
         );
-        let prebuilt_mismatch_wire: ResponseData = build_static_error_wire(
+        let prebuilt_mismatch_wire: Vec<u8> = build_static_error_wire(
             HttpStatus::UnprocessableEntity,
             BODY_FINGERPRINT_MISMATCH,
             None,
@@ -782,13 +783,13 @@ impl IdempotencyPlugin {
         config
     }
 
-    /// Returns the active [`SharedIdempotencyStore`].
+    /// Returns the active [`Arc<dyn IdempotencyStore>`].
     ///
     /// # Returns
     ///
-    /// - `&SharedIdempotencyStore` - Active backing store.
+    /// - `&Arc<dyn IdempotencyStore>` - Active backing store.
     #[inline(always)]
-    pub fn get_store(&self) -> &SharedIdempotencyStore {
+    pub fn get_store(&self) -> &Arc<dyn IdempotencyStore> {
         let Self { store, .. } = self;
         store
     }

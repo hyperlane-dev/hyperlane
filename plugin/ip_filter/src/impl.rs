@@ -249,8 +249,8 @@ impl CidrTable {
                     items,
                 }
             } else {
-                let mut full_slash8: Slash8Mask = [0u64; 4];
-                let mut offsets: Slash8Offsets = Box::new([0u32; CIDR_OFFSET_LEN]);
+                let mut full_slash8: [u64; 4] = [0u64; 4];
+                let mut offsets: Box<[u32; CIDR_OFFSET_LEN]> = Box::new([0u32; CIDR_OFFSET_LEN]);
                 let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(v4_raw.len());
                 for &(lo, hi) in &v4_raw {
                     let first_b: usize = (lo >> 24) as usize;
@@ -295,8 +295,8 @@ impl CidrTable {
                     items,
                 }
             } else {
-                let mut full_slash8: Slash8Mask = [0u64; 4];
-                let mut offsets: Slash8Offsets = Box::new([0u32; CIDR_OFFSET_LEN]);
+                let mut full_slash8: [u64; 4] = [0u64; 4];
+                let mut offsets: Box<[u32; CIDR_OFFSET_LEN]> = Box::new([0u32; CIDR_OFFSET_LEN]);
                 let mut intervals: Vec<(u128, u128)> = Vec::with_capacity(v6_raw.len());
                 for &(lo, hi) in &v6_raw {
                     let first_b: usize = (lo >> 120) as usize;
@@ -704,7 +704,7 @@ impl CompiledIpFilter {
             .set_status_code(config.get_reject_status().code())
             .set_header(CONTENT_TYPE, config.get_reject_content_type())
             .set_body(config.get_reject_body().clone());
-        let prebuilt_reject_wire: ResponseData = reject_resp.build();
+        let prebuilt_reject_wire: Vec<u8> = reject_resp.build();
         Self {
             config,
             allowlist,
@@ -731,9 +731,9 @@ impl CompiledIpFilter {
     ///
     /// # Returns
     ///
-    /// - `&ResponseData` - Prebuilt wire response buffer.
+    /// - `&Vec<u8>` - Prebuilt wire response buffer.
     #[inline]
-    pub fn get_prebuilt_reject_wire(&self) -> &ResponseData {
+    pub fn get_prebuilt_reject_wire(&self) -> &Vec<u8> {
         let Self {
             prebuilt_reject_wire,
             ..

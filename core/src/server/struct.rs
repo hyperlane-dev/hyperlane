@@ -16,17 +16,17 @@ pub struct Server {
     /// A collection of request error handlers that are invoked when a request error occurs during HTTP request processing.
     #[debug(skip)]
     #[set(skip)]
-    pub(crate) request_error: ServerHookList,
+    pub(crate) request_error: Vec<ServerHookHandler>,
     /// A collection of task panic handlers that are invoked when a panic occurs during request processing.
     #[debug(skip)]
     #[set(skip)]
-    pub(crate) task_panic: ServerHookList,
+    pub(crate) task_panic: Vec<ServerHookHandler>,
     /// A collection of request middleware handlers.
     #[debug(skip)]
     #[set(skip)]
-    pub(crate) request_middleware: ServerHookList,
+    pub(crate) request_middleware: Vec<ServerHookHandler>,
     /// A collection of response middleware handlers.
     #[debug(skip)]
     #[set(skip)]
-    pub(crate) response_middleware: ServerHookList,
+    pub(crate) response_middleware: Vec<ServerHookHandler>,
 }

@@ -14,7 +14,7 @@ pub struct LoggerConfig {
     /// Bounded non-blocking channel capacity for background file writes.
     pub(crate) channel_capacity: usize,
     /// Optional custom extensible output sink invoked alongside built-in outputs.
-    pub(crate) sink: Option<SharedLogSink>,
+    pub(crate) sink: Option<Arc<dyn LogSink>>,
 }
 
 /// Streaming plain-text `fmt::Write` adapter sanitizing control bytes directly into a reusable buffer.

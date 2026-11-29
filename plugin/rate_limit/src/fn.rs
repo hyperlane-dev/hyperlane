@@ -87,7 +87,7 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
         return request
             .get_headers()
             .get(name)
-            .and_then(|values: &RequestHeadersValue| values.back())
+            .and_then(|values: &VecDeque<String>| values.back())
             .map(String::as_str);
     }
     if bytes.len() <= STACK_HEADER_NAME_LEN {
@@ -99,14 +99,14 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
             return request
                 .get_headers()
                 .get(lower)
-                .and_then(|values: &RequestHeadersValue| values.back())
+                .and_then(|values: &VecDeque<String>| values.back())
                 .map(String::as_str);
         }
     }
     request
         .get_headers()
         .get(&name.to_ascii_lowercase())
-        .and_then(|values: &RequestHeadersValue| values.back())
+        .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
 }
 
@@ -198,7 +198,7 @@ pub(crate) fn resolve_client_ip_ref<'a>(
         if let Some(xff) = request
             .get_headers()
             .get(X_FORWARDED_FOR)
-            .and_then(|values: &RequestHeadersValue| values.back())
+            .and_then(|values: &VecDeque<String>| values.back())
             && let Some(first) = xff.split(XFF_COMMA_DELIMITER).next()
         {
             let trimmed: &'a str = first.trim();
@@ -209,7 +209,7 @@ pub(crate) fn resolve_client_ip_ref<'a>(
         if let Some(real_ip) = request
             .get_headers()
             .get(X_REAL_IP)
-            .and_then(|values: &RequestHeadersValue| values.back())
+            .and_then(|values: &VecDeque<String>| values.back())
         {
             let trimmed: &'a str = real_ip.trim();
             if !trimmed.is_empty() {

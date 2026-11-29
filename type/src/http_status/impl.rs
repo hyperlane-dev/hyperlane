@@ -12,8 +12,8 @@ impl HttpStatus {
     ///
     /// # Returns
     ///
-    /// - `ResponseStatusCode` - The numeric status code.
-    pub fn code(&self) -> ResponseStatusCode {
+    /// - `usize` - The numeric status code.
+    pub fn code(&self) -> usize {
         match self {
             Self::Continue => 100,
             Self::SwitchingProtocols => 101,
@@ -87,12 +87,12 @@ impl HttpStatus {
     ///
     /// # Arguments
     ///
-    /// - `ResponseStatusCode` - The numeric HTTP status code.
+    /// - `usize` - The numeric HTTP status code.
     ///
     /// # Returns
     ///
     /// - `String` - The standard status text description.
-    pub fn phrase(code: ResponseStatusCode) -> String {
+    pub fn phrase(code: usize) -> String {
         Self::phrase_ref(code).to_owned()
     }
 
@@ -103,12 +103,12 @@ impl HttpStatus {
     ///
     /// # Arguments
     ///
-    /// - `ResponseStatusCode` - The numeric HTTP status code.
+    /// - `usize` - The numeric HTTP status code.
     ///
     /// # Returns
     ///
     /// - `&'static str` - The standard status text description.
-    pub fn phrase_ref(code: ResponseStatusCode) -> &'static str {
+    pub fn phrase_ref(code: usize) -> &'static str {
         match code {
             100 => CONTINUE,
             101 => SWITCHING_PROTOCOLS,
@@ -293,7 +293,7 @@ impl FromStr for HttpStatus {
     ///
     /// - `Result<Self, Self::Err>` - The parsed status or error.
     fn from_str(code_str: &str) -> Result<Self, Self::Err> {
-        if let Ok(code) = code_str.parse::<ResponseStatusCode>() {
+        if let Ok(code) = code_str.parse::<usize>() {
             match code {
                 100 => Ok(Self::Continue),
                 101 => Ok(Self::SwitchingProtocols),

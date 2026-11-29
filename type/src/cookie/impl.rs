@@ -423,8 +423,8 @@ impl Cookie {
     ///
     /// # Returns
     ///
-    /// A `Cookies` collection (a hash map) containing all parsed cookie key-value pairs.
-    pub fn parse<C>(cookie: C) -> Cookies
+    /// A `HashMapXxHash3_64<String, String>` collection (a hash map) containing all parsed cookie key-value pairs.
+    pub fn parse<C>(cookie: C) -> HashMapXxHash3_64<String, String>
     where
         C: AsRef<str>,
     {
@@ -438,7 +438,7 @@ impl Cookie {
             .filter(|byte: &&u8| **byte == SEMICOLON_U8)
             .count()
             + 1;
-        let mut cookies: Cookies =
+        let mut cookies: HashMapXxHash3_64<String, String> =
             HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
         for part in cookie_ref.split(SEMICOLON) {
             let part: &str = part.trim();

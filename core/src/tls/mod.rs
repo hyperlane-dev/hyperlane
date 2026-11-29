@@ -1,6 +1,5 @@
 mod r#fn;
-mod r#type;
 
-pub(crate) use {r#fn::*, r#type::*};
+pub(crate) use r#fn::*;
 
 use super::*;

@@ -458,7 +458,7 @@ impl Stream {
                                     let avail: usize = filled_len - consumed;
                                     if content_size <= avail {
                                         if content_size > 0 {
-                                            let body: &mut RequestBody = request.get_mut_body();
+                                            let body: &mut Vec<u8> = request.get_mut_body();
                                             body.clear();
                                             body.extend_from_slice(
                                                 &filled[consumed..consumed + content_size],
@@ -597,7 +597,7 @@ impl Stream {
                                 HttpStatus::BadRequest,
                             ));
                         }
-                        let (method, path, version): (RequestMethod, &str, RequestVersion) =
+                        let (method, path, version): (Method, &str, HttpVersion) =
                             Request::get_http_first_line(line_buffer)?;
                         Request::check_http_path_size(path, max_path_size)?;
                         let (query_index, hash_index): (Option<usize>, Option<usize>) =
@@ -632,7 +632,7 @@ impl Stream {
             RequestFraming::Fixed(content_size) => {
                 let buffered: usize = reader.get_end() - reader.get_start();
                 if content_size <= buffered {
-                    let body: &mut RequestBody = request.get_mut_body();
+                    let body: &mut Vec<u8> = request.get_mut_body();
                     body.clear();
                     let body_start: usize = reader.get_start();
                     body.extend_from_slice(
@@ -735,8 +735,8 @@ impl Stream {
     ///
     /// # Returns
     ///
-    /// - `Result<RequestBody, RequestError>` - The parsed WebSocket request or an error.
-    pub async fn try_get_websocket_request(&mut self) -> Result<RequestBody, RequestError> {
+    /// - `Result<Vec<u8>, RequestError>` - The parsed WebSocket request or an error.
+    pub async fn try_get_websocket_request(&mut self) -> Result<Vec<u8>, RequestError> {
         if self.get_closed() {
             return self.reset_websocket_state_on_error(Err(RequestError::ServerClosedConnection(
                 HttpStatus::BadRequest,
@@ -920,7 +920,7 @@ impl Stream {
                     full_frame.extend_from_slice(payload);
                     if frame.get_fin() {
                         *fragment_opcode = None;
-                        let body: RequestBody = mem::take(full_frame);
+                        let body: Vec<u8> = mem::take(full_frame);
                         if is_text && from_utf8(&body).is_err() {
                             return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
                         }

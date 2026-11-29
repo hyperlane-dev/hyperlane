@@ -414,7 +414,7 @@ impl CompiledBreaker {
             .set_header(RETRY_AFTER, rule.get_retry_after_secs().to_string())
             .set_header(CONTENT_TYPE, rule.get_reject_content_type())
             .set_body(rule.get_reject_body().clone());
-        let prebuilt_reject_wire: ResponseData = reject_resp.build();
+        let prebuilt_reject_wire: Vec<u8> = reject_resp.build();
         Self {
             state: AtomicU8::new(STATE_CLOSED),
             is_catch_all,
@@ -830,7 +830,7 @@ impl CircuitBreakerEngine {
     /// Checks whether a request for `path` is admitted by the matched circuit breaker.
     ///
     /// Returns `Ok(None)` when no rule matches `path`, `Ok(Some(permit))` when admitted, or
-    /// `Err(&ResponseData)` containing prebuilt `503` wire bytes when open/saturated.
+    /// `Err(&Vec<u8>)` containing prebuilt `503` wire bytes when open/saturated.
     ///
     /// # Arguments
     ///
@@ -838,9 +838,9 @@ impl CircuitBreakerEngine {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<BreakerPermit>, &ResponseData>` - Admitted permit or prebuilt rejection bytes.
+    /// - `Result<Option<BreakerPermit>, &Vec<u8>>` - Admitted permit or prebuilt rejection bytes.
     #[inline]
-    pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &ResponseData> {
+    pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &Vec<u8>> {
         let Self { breakers, .. } = self;
         let Some(slot_idx) = self.match_slot(path) else {
             return Ok(None);

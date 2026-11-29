@@ -517,7 +517,7 @@ fn run_uring_worker_thread(
                         reactor
                             .wake_state
                             .signaled
-                            .store(false, AtomicOrdering::SeqCst);
+                            .store(false, sync::atomic::Ordering::SeqCst);
                         let mut external: Vec<usize> = Vec::new();
                         if let Ok(mut ready_list) = reactor.wake_state.ready.lock() {
                             mem::swap(&mut *ready_list, &mut external);
@@ -525,7 +525,11 @@ fn run_uring_worker_thread(
                         for slot_id in external {
                             reactor.schedule_local(slot_id);
                         }
-                        if reactor.wake_state.shutdown.load(AtomicOrdering::SeqCst) {
+                        if reactor
+                            .wake_state
+                            .shutdown
+                            .load(sync::atomic::Ordering::SeqCst)
+                        {
                             shutdown_now = true;
                         } else {
                             arm_eventfd_poll(reactor);
@@ -535,7 +539,11 @@ fn run_uring_worker_thread(
                 }
             }
             if !shutdown_initiated
-                && (shutdown_now || reactor.wake_state.shutdown.load(AtomicOrdering::SeqCst))
+                && (shutdown_now
+                    || reactor
+                        .wake_state
+                        .shutdown
+                        .load(sync::atomic::Ordering::SeqCst))
             {
                 shutdown_initiated = true;
                 for (acc_idx, acc) in accept_slots.iter().enumerate() {
@@ -606,7 +614,7 @@ pub(crate) async fn try_serve_uring_tcp(
     let Ok(local_addr) = listener.local_addr() else {
         return Err(vec![listener]);
     };
-    let std_listener: StdTcpListener = match listener.into_std() {
+    let std_listener: net::TcpListener = match listener.into_std() {
         Ok(std_l) => std_l,
         Err(_) => return Ok(()),
     };
@@ -619,7 +627,7 @@ pub(crate) async fn try_serve_uring_tcp(
         URING_SINGLE_WORKER_ACCEPT_SLOTS
     };
     let mut wake_states: Vec<Arc<UringWakeState>> = Vec::with_capacity(worker_count);
-    let mut handles: Vec<ThreadJoinHandle<()>> = Vec::with_capacity(worker_count);
+    let mut handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
     for worker_idx in 0..worker_count {
         // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` creates a fresh owned eventfd.
         let efd: RawFd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
@@ -647,8 +655,8 @@ pub(crate) async fn try_serve_uring_tcp(
         let worker_tokio: Handle = tokio_handle.clone();
         let (ready_tx, ready_rx) = sync_channel::<bool>(1);
         let thread_name: String = format!("{URING_THREAD_NAME_PREFIX}{worker_idx}");
-        let spawned: io::Result<ThreadJoinHandle<()>> =
-            ThreadBuilder::new().name(thread_name).spawn(move || {
+        let spawned: io::Result<thread::JoinHandle<()>> =
+            thread::Builder::new().name(thread_name).spawn(move || {
                 run_uring_worker_thread(
                     worker_env,
                     listener_fd,

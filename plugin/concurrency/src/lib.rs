@@ -31,8 +31,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HashSetXxHash3_64, HttpStatus, RETRY_AFTER, Response, ResponseData,
-        ResponseError, ServerHook, Status, Stream, hash_set_xx_hash3_64,
+        CONTENT_TYPE, Context, HashSetXxHash3_64, HttpStatus, RETRY_AFTER, Response, ResponseError,
+        ServerHook, Status, Stream, hash_set_xx_hash3_64,
         tokio::{
             sync::{OwnedSemaphorePermit, Semaphore},
             time::timeout,

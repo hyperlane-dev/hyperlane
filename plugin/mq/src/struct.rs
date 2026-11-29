@@ -158,9 +158,9 @@ pub(crate) struct InMemoryBrokerInner {
     /// Monotonic dense topic identifier allocator.
     pub(crate) next_topic_id: AtomicU32,
     /// 64-way sharded topic table isolating contention per topic.
-    pub(crate) topic_shards: TopicShardArray,
+    pub(crate) topic_shards: Box<[TopicShard; MQ_SHARD_COUNT]>,
     /// Lock-free O(1) topic lookup table indexed by `topic_id` for `ack`/`nack`.
-    pub(crate) fast_topics: FastTopicTable,
+    pub(crate) fast_topics: Box<[OnceLock<Arc<TopicBroker>>; MQ_FAST_TOPIC_SLOTS]>,
     /// Overflow topic lookup vector for brokers exceeding [`MQ_FAST_TOPIC_SLOTS`] topics.
     pub(crate) overflow_topics: RwLock<Vec<Arc<TopicBroker>>>,
 }
@@ -180,5 +180,5 @@ pub struct MqPlugin {
     /// Shared process-wide in-memory broker.
     pub(crate) broker: InMemoryBroker,
     /// Optional custom pluggable broker backend installed via [`MqPlugin::init_with_broker`].
-    pub(crate) custom_broker: Option<SharedBroker>,
+    pub(crate) custom_broker: Option<Arc<dyn MessageBroker>>,
 }

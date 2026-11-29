@@ -151,7 +151,7 @@ fn response_buffer_growth_covers_each_capacity_branch() {
 
 #[test]
 fn response_header_parser_extracts_redirect_length_and_chunked_state() {
-    let fixed: Option<ResponseHeadFields> = parse_response_headers(
+    let fixed: Option<(ResponseFraming, Option<Vec<u8>>)> = parse_response_headers(
         b"HTTP/1.1 302 Found\r\nLocation:/next\r\nContent-Length: 4\r\n\r\n",
         false,
     )
@@ -160,7 +160,7 @@ fn response_header_parser_extracts_redirect_length_and_chunked_state() {
         fixed,
         Some((ResponseFraming::Fixed(4), Some(b"/next".to_vec())))
     );
-    let chunked: Option<ResponseHeadFields> = parse_response_headers(
+    let chunked: Option<(ResponseFraming, Option<Vec<u8>>)> = parse_response_headers(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
         false,
     )
@@ -322,7 +322,7 @@ fn chunked_body_requires_data_and_final_trailer_delimiters() {
 
 #[test]
 fn response_redirect_uses_exact_location_header() {
-    let head: Option<ResponseHeadFields> = parse_response_headers(b"HTTP/1.1 302 Found\r\nX-Location: http://evil.test/\r\nLocation: http://safe.test/\r\nContent-Length: 0\r\n\r\n", false).unwrap();
+    let head: Option<(ResponseFraming, Option<Vec<u8>>)> = parse_response_headers(b"HTTP/1.1 302 Found\r\nX-Location: http://evil.test/\r\nLocation: http://safe.test/\r\nContent-Length: 0\r\n\r\n", false).unwrap();
     assert_eq!(
         head,
         Some((

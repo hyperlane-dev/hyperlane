@@ -94,9 +94,10 @@ async fn http2_prior_knowledge_keeps_the_exact_request_target_bytes() {
     });
     for (name, target) in TARGET_CASES {
         let uri: String = format!("http://{TLS_SERVER_NAME}:{port}{target}");
-        let (status, version, body): H2Reply = h2_request(&mut sender, "GET", &uri, &[])
-            .await
-            .expect("the h2 target request must complete");
+        let (status, version, body): (u16, Version, Vec<u8>) =
+            h2_request(&mut sender, "GET", &uri, &[])
+                .await
+                .expect("the h2 target request must complete");
         assert_eq!(status, 200, "{name}: the h2 target request must succeed");
         assert_eq!(
             version,
@@ -127,7 +128,7 @@ async fn http2_prior_knowledge_preserves_a_trailing_question_mark() {
         let _result: Result<(), Error> = connection.await;
     });
     let uri: String = format!("http://{TLS_SERVER_NAME}:{port}{TRAILING_QUESTION_TARGET}");
-    let (status, headers, body): H2HeadReply =
+    let (status, headers, body): (u16, HeaderMap, Vec<u8>) =
         h2_request_with_headers(&mut sender, "GET", &uri, &[])
             .await
             .expect("the h2 target request must complete");
@@ -170,11 +171,11 @@ async fn http2_next_stream_replaces_the_previous_target() {
     });
     let first_uri: String = format!("http://{TLS_SERVER_NAME}:{port}{}", TARGET_CASES[0].1);
     let second_uri: String = format!("http://{TLS_SERVER_NAME}:{port}{}", TARGET_CASES[5].1);
-    let (first_status, _, first_body): H2HeadReply =
+    let (first_status, _, first_body): (u16, HeaderMap, Vec<u8>) =
         h2_request_with_headers(&mut sender, "GET", &first_uri, &[])
             .await
             .expect("the first h2 target request must complete");
-    let (second_status, _, second_body): H2HeadReply =
+    let (second_status, _, second_body): (u16, HeaderMap, Vec<u8>) =
         h2_request_with_headers(&mut sender, "GET", &second_uri, &[])
             .await
             .expect("the second h2 target request must complete");
@@ -203,9 +204,10 @@ async fn http3_over_quic_keeps_the_exact_request_target_bytes() {
             .expect("the http3 target server must start");
     for (name, target) in TARGET_CASES {
         let uri: String = format!("https://{TLS_SERVER_NAME}:{port}{target}");
-        let (status, version, body, alpn): H3Reply = h3_request(port, "GET", &uri, &[])
-            .await
-            .expect("the h3 target request must complete");
+        let (status, version, body, alpn): (u16, Version, Vec<u8>, Option<Vec<u8>>) =
+            h3_request(port, "GET", &uri, &[])
+                .await
+                .expect("the h3 target request must complete");
         assert_eq!(status, 200, "{name}: the h3 target request must succeed");
         assert_eq!(
             version,
@@ -233,7 +235,7 @@ async fn http3_over_quic_preserves_a_trailing_question_mark() {
             .await
             .expect("the http3 target server must start");
     let uri: String = format!("https://{TLS_SERVER_NAME}:{port}{TRAILING_QUESTION_TARGET}");
-    let (status, headers, body, _alpn): H3HeadReply =
+    let (status, headers, body, _alpn): (u16, HeaderMap, Vec<u8>, Option<Vec<u8>>) =
         h3_request_with_headers(port, "GET", &uri, &[])
             .await
             .expect("the h3 target request must complete");

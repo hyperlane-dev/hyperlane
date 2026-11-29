@@ -8,9 +8,9 @@ async fn http3_rejects_a_second_control_stream_before_the_first_closes() {
             .unwrap();
     let (_endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let mut first: QuicSendStream = connection.open_uni().await.unwrap();
+    let mut first: quinn::SendStream = connection.open_uni().await.unwrap();
     first.write_all(&[0, 4, 0]).await.unwrap();
-    let mut second: QuicSendStream = connection.open_uni().await.unwrap();
+    let mut second: quinn::SendStream = connection.open_uni().await.unwrap();
     second.write_all(&[0, 4, 0]).await.unwrap();
     let closed: Result<quinn::ConnectionError, Elapsed> =
         timeout(Duration::from_secs(2), connection.closed()).await;
@@ -35,7 +35,7 @@ async fn http3_rejects_eof_on_the_peer_control_stream() {
             .unwrap();
     let (_endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let mut stream: QuicSendStream = connection.open_uni().await.unwrap();
+    let mut stream: quinn::SendStream = connection.open_uni().await.unwrap();
     stream.write_all(&[0, 4, 0]).await.unwrap();
     stream.finish().unwrap();
     let closed: Result<quinn::ConnectionError, Elapsed> =
@@ -62,7 +62,7 @@ async fn http3_rejects_eof_on_qpack_critical_streams() {
                 .unwrap();
         let (_endpoint, connection): (Endpoint, quinn::Connection) =
             connect_quic(port, ALPN_HTTP3).await.unwrap();
-        let mut stream: QuicSendStream = connection.open_uni().await.unwrap();
+        let mut stream: quinn::SendStream = connection.open_uni().await.unwrap();
         stream.write_all(&[stream_type]).await.unwrap();
         stream.finish().unwrap();
         let closed: Result<quinn::ConnectionError, Elapsed> =
@@ -96,7 +96,7 @@ async fn http3_rejects_missing_or_duplicate_or_invalid_settings_on_control_strea
                 .unwrap();
         let (_endpoint, connection): (Endpoint, quinn::Connection) =
             connect_quic(port, ALPN_HTTP3).await.unwrap();
-        let mut stream: QuicSendStream = connection.open_uni().await.unwrap();
+        let mut stream: quinn::SendStream = connection.open_uni().await.unwrap();
         stream.write_all(bytes).await.unwrap();
         let closed: Result<quinn::ConnectionError, Elapsed> =
             timeout(Duration::from_secs(2), connection.closed()).await;
@@ -129,10 +129,10 @@ async fn http3_multi_worker_connection_migration_preserves_session() {
     });
     for migrated in [false, true] {
         if migrated {
-            let new_socket: StdUdpSocket = StdUdpSocket::bind((LOOPBACK_HOST, 0)).unwrap();
+            let new_socket: net::UdpSocket = net::UdpSocket::bind((LOOPBACK_HOST, 0)).unwrap();
             endpoint.rebind(new_socket).unwrap();
         }
-        let req: ProtocolRequest<()> = ProtocolRequest::builder()
+        let req: http::Request<()> = http::Request::builder()
             .method("GET")
             .uri(format!(
                 "https://{TLS_SERVER_NAME}:{port}{VERSION_ROUTE_PATH}"
@@ -142,7 +142,7 @@ async fn http3_multi_worker_connection_migration_preserves_session() {
         let mut stream: RequestStream<BidiStream<Bytes>, Bytes> =
             send_request.send_request(req).await.unwrap();
         stream.finish().await.unwrap();
-        let resp: ProtocolResponse<()> = stream.recv_response().await.unwrap();
+        let resp: http::Response<()> = stream.recv_response().await.unwrap();
         assert_eq!(resp.status(), 200);
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.recv_data().await.unwrap() {
@@ -214,15 +214,16 @@ async fn http3_over_quic_reports_the_real_local_and_peer_addresses_of_the_connec
         .local_addr()
         .expect("the client endpoint must report its own udp address");
     let target: String = format!("https://{TLS_SERVER_NAME}:{port}{SOCKET_METADATA_ROUTE_PATH}");
-    let (status, _headers, body, _alpn): H3HeadReply = h3_exchange_on(H3Exchange {
-        connection,
-        alpn: None,
-        method: "GET",
-        target: &target,
-        body: &[],
-    })
-    .await
-    .expect("h3 socket metadata request must complete");
+    let (status, _headers, body, _alpn): (u16, HeaderMap, Vec<u8>, Option<Vec<u8>>) =
+        h3_exchange_on(H3Exchange {
+            connection,
+            alpn: None,
+            method: "GET",
+            target: &target,
+            body: &[],
+        })
+        .await
+        .expect("h3 socket metadata request must complete");
     assert_eq!(status, 200);
     let text: String = String::from_utf8_lossy(&body).to_string();
     let (reported_local, reported_peer): (String, String) =
@@ -252,14 +253,15 @@ async fn http3_streams_a_body_that_never_announced_a_content_length() {
         start_protocol_server(ServerProtocol::Http3, Some(trusted_tls_config()))
             .await
             .expect("http3 quic server must start");
-    let (status, headers, body, _alpn): H3HeadReply = h3_request_with_headers(
-        port,
-        "GET",
-        &format!("https://{TLS_SERVER_NAME}:{port}{UNFRAMED_BODY_ROUTE_PATH}"),
-        &[],
-    )
-    .await
-    .expect("an unframed h3 body must be accepted");
+    let (status, headers, body, _alpn): (u16, HeaderMap, Vec<u8>, Option<Vec<u8>>) =
+        h3_request_with_headers(
+            port,
+            "GET",
+            &format!("https://{TLS_SERVER_NAME}:{port}{UNFRAMED_BODY_ROUTE_PATH}"),
+            &[],
+        )
+        .await
+        .expect("an unframed h3 body must be accepted");
     assert_eq!(status, 200);
     assert!(
         !headers.contains_key(CONTENT_LENGTH),
@@ -279,7 +281,7 @@ async fn http3_over_quic_negotiates_h3_alpn_and_tls13() {
         start_protocol_server(ServerProtocol::Http3, Some(trusted_tls_config()))
             .await
             .expect("http3 quic server must start");
-    let (status, version, body, alpn): H3Reply = h3_request(
+    let (status, version, body, alpn): (u16, Version, Vec<u8>, Option<Vec<u8>>) = h3_request(
         port,
         "GET",
         &format!("https://{TLS_SERVER_NAME}:{port}{VERSION_ROUTE_PATH}"),
@@ -315,9 +317,10 @@ async fn http3_over_quic_reads_path_query_and_header() {
         "https://{TLS_SERVER_NAME}:{port}{PROBE_PATH}?{}",
         PROBE_QUERY
     );
-    let (status, version, _body, _alpn): H3Reply = h3_request(port, "GET", &target, &[])
-        .await
-        .expect("h3 probe request must complete");
+    let (status, version, _body, _alpn): (u16, Version, Vec<u8>, Option<Vec<u8>>) =
+        h3_request(port, "GET", &target, &[])
+            .await
+            .expect("h3 probe request must complete");
     assert_eq!(status, 200);
     assert_eq!(version, http::Version::HTTP_3);
     control.shutdown().await;
@@ -330,7 +333,7 @@ async fn http3_over_quic_binary_post_round_trips_hostile_bytes() {
             .await
             .expect("http3 quic server must start");
     let payload: Vec<u8> = hostile_binary_payload();
-    let (status, version, body, _alpn): H3Reply = h3_request(
+    let (status, version, body, _alpn): (u16, Version, Vec<u8>, Option<Vec<u8>>) = h3_request(
         port,
         "POST",
         &format!("https://{TLS_SERVER_NAME}:{port}{BINARY_ROUTE_PATH}"),
@@ -354,7 +357,7 @@ async fn http3_over_quic_delivers_a_response_above_the_flow_control_window() {
             .await
             .expect("http3 quic server must start");
     let expected: Vec<u8> = large_binary_payload();
-    let (status, version, body, _alpn): H3Reply = h3_request(
+    let (status, version, body, _alpn): (u16, Version, Vec<u8>, Option<Vec<u8>>) = h3_request(
         port,
         "GET",
         &format!("https://{TLS_SERVER_NAME}:{port}{LARGE_ROUTE_PATH}"),
@@ -407,7 +410,7 @@ async fn h3_sse_chunk_reaches_the_client_before_the_handler_finishes() {
         start_protocol_server(ServerProtocol::Http3, Some(trusted_tls_config()))
             .await
             .expect("http3 quic server must start");
-    let _lease: GateLease = gate_lease(GateSlot::SseHttp3).await;
+    let _lease: MutexGuard<'static, ()> = gate_lease(GateSlot::SseHttp3).await;
     let target: String = format!("https://{TLS_SERVER_NAME}:{port}{SSE_ROUTE_PATH_HTTP3}");
     let reading: JoinHandle<(Vec<u8>, bool)> =
         spawn(async move { h3_stream_until(port, &target, SSE_FIRST_CHUNK).await });
@@ -438,7 +441,7 @@ async fn http3_one_connection_answers_a_fast_stream_while_a_slow_stream_is_block
         start_protocol_server(ServerProtocol::Http3, Some(trusted_tls_config()))
             .await
             .expect("http3 quic server must start");
-    let _lease: GateLease = gate_lease(GateSlot::SlowHttp3).await;
+    let _lease: MutexGuard<'static, ()> = gate_lease(GateSlot::SlowHttp3).await;
     let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let slow_order: Arc<Mutex<Vec<&'static str>>> = Arc::clone(&order);
     let slow: JoinHandle<Result<H3Reply, String>> = spawn(async move {
@@ -498,7 +501,8 @@ async fn http3_rejects_data_frame_before_headers_on_request_stream() {
             .expect("the HTTP/3 server must start");
     let (endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let (mut send, _recv): (QuicSendStream, QuicRecvStream) = connection.open_bi().await.unwrap();
+    let (mut send, _recv): (quinn::SendStream, quinn::RecvStream) =
+        connection.open_bi().await.unwrap();
     send.write_all(&[0x00, 0x02, b'h', b'i']).await.unwrap();
     let _: Result<(), _> = send.finish();
     let closed: Result<quinn::ConnectionError, Elapsed> =
@@ -523,7 +527,7 @@ async fn http3_rejects_reserved_http2_frame_on_control_stream() {
             .expect("the HTTP/3 server must start");
     let (endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let mut ctrl: QuicSendStream = connection.open_uni().await.unwrap();
+    let mut ctrl: quinn::SendStream = connection.open_uni().await.unwrap();
     ctrl.write_all(&[0x00, 0x04, 0x00, 0x02, 0x00])
         .await
         .unwrap();
@@ -549,7 +553,8 @@ async fn http3_rejects_data_frame_after_trailing_headers() {
             .expect("the HTTP/3 server must start");
     let (endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let (mut send, _recv): (QuicSendStream, QuicRecvStream) = connection.open_bi().await.unwrap();
+    let (mut send, _recv): (quinn::SendStream, quinn::RecvStream) =
+        connection.open_bi().await.unwrap();
     let mut qpack_get: Vec<u8> = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1, 0x50, 9];
     qpack_get.extend_from_slice(b"localhost");
     let mut frame: Vec<u8> = Vec::new();
@@ -582,7 +587,7 @@ async fn http3_rejects_dynamic_qpack_encoder_instruction_when_capacity_is_zero()
             .expect("the HTTP/3 server must start");
     let (endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let mut encoder: QuicSendStream = connection.open_uni().await.unwrap();
+    let mut encoder: quinn::SendStream = connection.open_uni().await.unwrap();
     encoder.write_all(&[0x02, 0x21]).await.unwrap();
     let closed: Result<quinn::ConnectionError, Elapsed> =
         timeout(Duration::from_secs(2), connection.closed()).await;
@@ -606,7 +611,7 @@ async fn http3_ignores_an_unknown_non_grease_frame_before_request_headers() {
             .unwrap();
     let (endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let (mut send, mut recv): (QuicSendStream, QuicRecvStream) =
+    let (mut send, mut recv): (quinn::SendStream, quinn::RecvStream) =
         connection.open_bi().await.unwrap();
     let mut block: Vec<u8> = vec![0, 0, 0xd1, 0xd7, 0x50, 9];
     block.extend_from_slice(b"localhost");
@@ -641,7 +646,7 @@ async fn http3_rejects_qpack_decoder_insert_count_increment_when_capacity_is_zer
             .expect("the HTTP/3 server must start");
     let (endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await.unwrap();
-    let mut decoder: QuicSendStream = connection.open_uni().await.unwrap();
+    let mut decoder: quinn::SendStream = connection.open_uni().await.unwrap();
     decoder.write_all(&[0x03, 0x01]).await.unwrap();
     let closed: Result<quinn::ConnectionError, Elapsed> =
         timeout(Duration::from_secs(2), connection.closed()).await;

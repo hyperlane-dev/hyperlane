@@ -258,12 +258,12 @@ impl SecurityPlugin {
     /// # Arguments
     ///
     /// - `SecurityConfig` - Security headers, CSRF, and guard settings.
-    /// - `Vec<SharedSecurityRule>` - Additional custom security inspection rules.
+    /// - `Vec<Arc<dyn SecurityRule>>` - Additional custom security inspection rules.
     ///
     /// # Returns
     ///
     /// - `Self` - Compiled security engine.
-    pub fn new(config: SecurityConfig, rules: Vec<SharedSecurityRule>) -> Self {
+    pub fn new(config: SecurityConfig, rules: Vec<Arc<dyn SecurityRule>>) -> Self {
         let compiled_headers: Vec<(&'static str, String)> = config.get_headers().compile();
         let csrf_hmac_key: Option<HmacSha256Key> = if config.get_csrf().get_enabled() {
             Some(precompute_hmac_sha256_key(config.get_csrf().get_secret()))
@@ -301,14 +301,14 @@ impl SecurityPlugin {
     /// # Arguments
     ///
     /// - `SecurityConfig` - Security hardening configuration.
-    /// - `Vec<SharedSecurityRule>` - Custom request security rules.
+    /// - `Vec<Arc<dyn SecurityRule>>` - Custom request security rules.
     ///
     /// # Returns
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init_with_rules(
         config: SecurityConfig,
-        rules: Vec<SharedSecurityRule>,
+        rules: Vec<Arc<dyn SecurityRule>>,
     ) -> &'static Self {
         SECURITY_PLUGIN.get_or_init(|| Self::new(config, rules))
     }
@@ -484,7 +484,7 @@ impl ServerHook for SecurityRequestHook {
             ctx.get_mut_response()
                 .set_status_code(violation.status_code())
                 .set_body(Vec::new());
-            let wire: ResponseData = ctx.get_mut_response().build();
+            let wire: Vec<u8> = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             return Status::Reject;
         }

@@ -45,7 +45,7 @@ pub(crate) struct QuicEndpointSet {
     /// Bound QUIC endpoint(s) served concurrently.
     pub(crate) endpoints: Vec<Endpoint>,
     /// Dedicated OS thread draining the single exclusive OS UDP socket without worker starvation.
-    pub(crate) dispatcher: Option<ThreadJoinHandle<()>>,
+    pub(crate) dispatcher: Option<thread::JoinHandle<()>>,
     /// Signal stopping the UDP receive demultiplexer after every endpoint drains.
     pub(crate) dispatcher_stop: Option<Sender<()>>,
 }

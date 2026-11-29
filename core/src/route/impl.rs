@@ -304,8 +304,8 @@ impl RoutePattern {
     ///
     /// # Returns
     ///
-    /// - `Result<RouteSegmentList, RouteError>` - Vector of RouteSegments on success, or RouteError on failure.
-    fn parse_route(route: &str) -> Result<RouteSegmentList, RouteError> {
+    /// - `Result<Vec<RouteSegment>, RouteError>` - Vector of RouteSegments on success, or RouteError on failure.
+    fn parse_route(route: &str) -> Result<Vec<RouteSegment>, RouteError> {
         if route.is_empty() {
             return Err(RouteError::EmptyPattern);
         }
@@ -314,7 +314,7 @@ impl RoutePattern {
             return Ok(Vec::new());
         }
         let estimated_segments: usize = route.matches(DEFAULT_HTTP_PATH).count() + 1;
-        let mut segments: RouteSegmentList = Vec::with_capacity(estimated_segments);
+        let mut segments: Vec<RouteSegment> = Vec::with_capacity(estimated_segments);
         for segment in route.split(DEFAULT_HTTP_PATH) {
             if segment.starts_with(LEFT_BRACKET) && segment.ends_with(RIGHT_BRACKET) {
                 let content: &str = &segment[1..segment.len() - 1];
@@ -347,12 +347,16 @@ impl RoutePattern {
     /// # Arguments
     ///
     /// - `&str` - The request path to match against.
-    /// - `&mut RouteParams` - The recycled parameter map to populate on match.
+    /// - `&mut HashMapXxHash3_64<String, String>` - The recycled parameter map to populate on match.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` if the pattern matched and `params` was populated.
-    pub(crate) fn try_match_path_into(&self, path: &str, params: &mut RouteParams) -> bool {
+    pub(crate) fn try_match_path_into(
+        &self,
+        path: &str,
+        params: &mut HashMapXxHash3_64<String, String>,
+    ) -> bool {
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
         let route_segments: &[RouteSegment] = self.get_0().as_slice();
         let route_segments_len: usize = route_segments.len();

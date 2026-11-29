@@ -58,7 +58,7 @@ use std::{
     hash::Hash,
     io::{self, ErrorKind},
     mem::{self, MaybeUninit},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     num::ParseIntError,
     pin::{Pin, pin},
     ptr,
@@ -90,7 +90,7 @@ use {
         net::TcpStream,
         runtime::Handle,
         sync::{
-            Mutex, Notify, RwLock, RwLockReadGuard, RwLockWriteGuard,
+            Mutex, Notify, RwLock,
             mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
         },
         task::{JoinError, LocalSet, spawn_blocking, spawn_local},

@@ -110,7 +110,7 @@ pub(crate) struct ConcurrencyLimiterInner {
     /// Exact exempt paths hash set compiled when `len > EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
-    pub(crate) prebuilt_reject_wire: ResponseData,
+    pub(crate) prebuilt_reject_wire: Vec<u8>,
 }
 
 /// High-performance lock-free concurrency limiter backing [`ConcurrencyPlugin`].

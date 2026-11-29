@@ -36,7 +36,7 @@ use std::{
 use {
     hyperlane::{
         APPLICATION_JSON, CACHE_CONTROL, CONTENT_TYPE, Context, HttpStatus, Request, Response,
-        ResponseData, ResponseError, ServerHook, Status, Stream,
+        ResponseError, ServerHook, Status, Stream,
         tokio::time::{Sleep, sleep},
     },
     lombok_macros::*,

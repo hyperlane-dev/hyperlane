@@ -45,11 +45,11 @@ pub struct ServerControlHook {
     /// the application exits.
     #[debug(skip)]
     #[set(pub(crate))]
-    pub(crate) wait_hook: ServerControlHookHandler<()>,
+    pub(crate) wait_hook: Arc<dyn FutureFn<()>>,
     /// A hook that, when called, initiates a graceful shutdown of the server.
     /// This will stop the server from accepting new connections and allow existing ones
     /// to complete.
     #[debug(skip)]
     #[set(pub(crate))]
-    pub(super) shutdown_hook: ServerControlHookHandler<()>,
+    pub(super) shutdown_hook: Arc<dyn FutureFn<()>>,
 }

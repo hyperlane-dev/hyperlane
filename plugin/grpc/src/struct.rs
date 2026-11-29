@@ -39,7 +39,7 @@ pub struct GrpcRouter {
     /// Registered unary handlers keyed by full gRPC path with `XxHash3_64`.
     pub(crate) methods: HashMapXxHash3_64<String, GrpcHandler>,
     /// Registered interceptors invoked before each gRPC call.
-    pub(crate) interceptors: Vec<SharedGrpcInterceptor>,
+    pub(crate) interceptors: Vec<Arc<dyn GrpcInterceptor>>,
 }
 
 /// Process-wide [`GrpcPlugin`] registry holding [`GrpcConfig`] and [`GrpcRouter`].

@@ -8,10 +8,10 @@ use super::*;
 pub struct CookieBuilder {
     /// Cookie name identifier.
     #[set(type(AsRef<str>))]
-    pub(crate) name: CookieKey,
+    pub(crate) name: String,
     /// Cookie value content.
     #[set(type(AsRef<str>))]
-    pub(crate) value: CookieValue,
+    pub(crate) value: String,
     /// Optional expiration date/time string.
     #[set(skip)]
     pub(crate) expires: Option<String>,

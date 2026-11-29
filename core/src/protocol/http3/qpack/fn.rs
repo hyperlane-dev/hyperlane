@@ -1146,7 +1146,7 @@ pub(crate) fn encode_h3_response_head(
     }
     let text: &str =
         from_utf8(head).map_err(|error: Utf8Error| ResponseError::Send(error.to_string()))?;
-    let mut lines: SplitLines<'_> = text.split(CRLF);
+    let mut lines: Split<'_, &'static str> = text.split(CRLF);
     let status_line: &str = lines
         .next()
         .ok_or_else(|| ResponseError::Send(MISSING_RESPONSE_VERSION.to_owned()))?;

@@ -306,12 +306,12 @@ pub(crate) fn is_wire_safe_header(name: &str, val: &str) -> bool {
 ///
 /// # Returns
 ///
-/// - `ResponseData` - Complete HTTP/1.1 wire buffer including `Idempotent-Replayed: true`.
+/// - `Vec<u8>` - Complete HTTP/1.1 wire buffer including `Idempotent-Replayed: true`.
 pub(crate) fn build_replayed_wire(
     status_code: usize,
     headers: &[(String, String)],
     body: &[u8],
-) -> ResponseData {
+) -> Vec<u8> {
     let mut has_connection: bool = false;
     let mut has_content_type: bool = false;
     let mut extra_headers_bytes: usize = 0;
@@ -545,12 +545,12 @@ pub(crate) fn estimate_response_bytes(key: &str, resp: &StoredIdempotentResponse
 ///
 /// # Returns
 ///
-/// - `ResponseData` - Pre-serialized HTTP wire bytes.
+/// - `Vec<u8>` - Pre-serialized HTTP wire bytes.
 pub(crate) fn build_static_error_wire(
     status: HttpStatus,
     body: &[u8],
     retry_after: Option<&str>,
-) -> ResponseData {
+) -> Vec<u8> {
     let mut resp: Response = Response::default();
     resp.set_status_code(status.code())
         .set_header(CONTENT_TYPE, ERROR_CONTENT_TYPE)

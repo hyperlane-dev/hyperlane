@@ -438,7 +438,7 @@ fn client_header_injection_is_rejected_without_opening_sync_or_async_connections
         request.get_mut_config().set_timeout(100u64).set_buffer_size(64usize);
         request.set_header("X-Foo", "bar\r\nX-Injected: evil");
         assert!(matches!(request.send(), Err(RequestError::Request(message)) if message == "Invalid HTTP request header"));
-        let result: RequestResult = http_type::tokio::time::timeout(Duration::from_millis(100), request.send_async()).await.unwrap();
+        let result: Result<HttpResponse, RequestError> = http_type::tokio::time::timeout(Duration::from_millis(100), request.send_async()).await.unwrap();
         assert!(matches!(result, Err(RequestError::Request(message)) if message == "Invalid HTTP request header"));
         assert!(http_type::tokio::time::timeout(Duration::from_millis(10), listener.accept()).await.is_err());
     });
@@ -448,7 +448,7 @@ fn exchange_client_response(
     response: &'static [u8],
     synchronous: bool,
     keep_open: bool,
-) -> RequestResult {
+) -> Result<HttpResponse, RequestError> {
     exchange_client_response_for_method(response, synchronous, keep_open, Method::Get)
 }
 
@@ -457,7 +457,7 @@ fn exchange_client_response_for_method(
     synchronous: bool,
     keep_open: bool,
     method: Method,
-) -> RequestResult {
+) -> Result<HttpResponse, RequestError> {
     let runtime: http_type::tokio::runtime::Runtime =
         http_type::tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -501,7 +501,7 @@ fn exchange_client_response_for_method(
             .set_decode(true);
         request.set_method(method);
         http_type::tokio::time::timeout(Duration::from_secs(2), async move {
-            let result: RequestResult = if synchronous {
+            let result: Result<HttpResponse, RequestError> = if synchronous {
                 http_type::tokio::task::spawn_blocking(move || request.send())
                     .await
                     .unwrap()

@@ -1,4 +1,4 @@
-/// Context attribute key storing the resolved [`ClientIp`] metadata.
+/// Context attribute key storing the resolved [`ClientIp`](crate::ClientIp) metadata.
 pub const ATTR_CLIENT_IP: &str = "hyperlane_plugin_client_ip";
 
 /// Default response body emitted when a request IP is rejected.

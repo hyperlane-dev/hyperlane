@@ -9,7 +9,7 @@ pub(crate) enum InlinePollState {
         /// Polls the in-place future stored at the storage base address.
         poll_fn: InlinePollFn,
         /// Drops the in-place future stored at the storage base address.
-        drop_fn: InlineDropFn,
+        drop_fn: unsafe fn(*mut u8),
     },
     /// The concrete future exceeded the inline slot size and was boxed.
     Boxed(FutureBox<Status>),

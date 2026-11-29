@@ -29,7 +29,7 @@ use std::arch::aarch64::{
 };
 use std::{
     array::from_fn,
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     future::Future,
     hash::{BuildHasher, Hasher},
     pin::Pin,
@@ -44,8 +44,7 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, COOKIE, Context, CookieBuilder, RequestHeadersValue, SET_COOKIE,
-        ServerHook, Status, Stream,
+        ArcAnySendSync, COOKIE, Context, CookieBuilder, SET_COOKIE, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

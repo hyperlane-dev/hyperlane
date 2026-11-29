@@ -53,7 +53,7 @@ pub(crate) async fn h3_request_with_headers(
     method: &str,
     target: &str,
     body: &[u8],
-) -> Result<H3HeadReply, String> {
+) -> Result<(u16, HeaderMap, Vec<u8>, Option<Vec<u8>>), String> {
     let (_endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await?;
     let alpn: Option<Vec<u8>> = negotiated_quic_alpn(&connection);
@@ -67,7 +67,9 @@ pub(crate) async fn h3_request_with_headers(
     .await
 }
 
-pub(crate) async fn h3_exchange_on(exchange: H3Exchange<'_>) -> Result<H3HeadReply, String> {
+pub(crate) async fn h3_exchange_on(
+    exchange: H3Exchange<'_>,
+) -> Result<(u16, HeaderMap, Vec<u8>, Option<Vec<u8>>), String> {
     let H3Exchange {
         connection,
         alpn,
@@ -190,7 +192,7 @@ pub(crate) async fn h3_request(
     method: &str,
     target: &str,
     body: &[u8],
-) -> Result<H3Reply, String> {
+) -> Result<(u16, Version, Vec<u8>, Option<Vec<u8>>), String> {
     let (_endpoint, connection): (Endpoint, quinn::Connection) =
         connect_quic(port, ALPN_HTTP3).await?;
     let alpn: Option<Vec<u8>> = negotiated_quic_alpn(&connection);

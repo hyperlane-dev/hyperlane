@@ -74,7 +74,7 @@ pub struct RpcRouter {
     /// Registered method handlers keyed by method name.
     pub(crate) methods: RpcMethodMap,
     /// Registered interceptors invoked before each method call.
-    pub(crate) interceptors: Vec<SharedRpcInterceptor>,
+    pub(crate) interceptors: Vec<Arc<dyn RpcInterceptor>>,
 }
 
 /// Process-wide [`RpcPlugin`] registry holding [`RpcConfig`] and an immutable [`RpcRouter`].

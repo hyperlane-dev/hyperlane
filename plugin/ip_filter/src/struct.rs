@@ -60,9 +60,9 @@ pub struct IpFilterConfig {
 #[derive(Clone, Debug)]
 pub(crate) struct V4CidrCsr {
     /// 256-bit bitmap marking IPv4 `/8` blocks fully covered (`O(1)` single bit test).
-    pub(crate) full_slash8: Slash8Mask,
+    pub(crate) full_slash8: [u64; 4],
     /// Bucket boundary offsets (`offsets[b]..offsets[b + 1]`).
-    pub(crate) offsets: Slash8Offsets,
+    pub(crate) offsets: Box<[u32; CIDR_OFFSET_LEN]>,
     /// Contiguous sorted disjoint IPv4 intervals across all `/8` buckets.
     pub(crate) intervals: Box<[(u32, u32)]>,
 }
@@ -71,9 +71,9 @@ pub(crate) struct V4CidrCsr {
 #[derive(Clone, Debug)]
 pub(crate) struct V6CidrCsr {
     /// 256-bit bitmap marking IPv6 `/8` blocks fully covered (`O(1)` single bit test).
-    pub(crate) full_slash8: Slash8Mask,
+    pub(crate) full_slash8: [u64; 4],
     /// Bucket boundary offsets (`offsets[b]..offsets[b + 1]`).
-    pub(crate) offsets: Slash8Offsets,
+    pub(crate) offsets: Box<[u32; CIDR_OFFSET_LEN]>,
     /// Contiguous sorted disjoint IPv6 intervals across all `/8` buckets.
     pub(crate) intervals: Box<[(u128, u128)]>,
 }
@@ -107,7 +107,7 @@ pub struct CompiledIpFilter {
     /// Normalized exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
     /// Pre-serialized HTTP rejection response wire bytes sent without allocating.
-    pub(crate) prebuilt_reject_wire: ResponseData,
+    pub(crate) prebuilt_reject_wire: Vec<u8>,
 }
 
 /// Process-wide [`IpFilterPlugin`] singleton holding a compiled [`CompiledIpFilter`].

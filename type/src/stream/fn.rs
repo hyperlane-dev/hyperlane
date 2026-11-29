@@ -41,7 +41,7 @@ pub(super) fn expects_http_continue(request: &Request) -> bool {
         && request
             .get_headers()
             .get(EXPECT)
-            .is_some_and(|values: &RequestHeadersValue| {
+            .is_some_and(|values: &VecDeque<String>| {
                 values
                     .iter()
                     .any(|value: &String| contains_continue_member(value))

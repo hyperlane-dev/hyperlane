@@ -64,7 +64,7 @@ pub(crate) fn methods_macro(
                 |_: &Ident, _: &Ident| {
                     quote! {
                         if {
-                            let __hyperlane_method: &::hyperlane::RequestMethod = #context.get_request().get_method();
+                            let __hyperlane_method: &::hyperlane::Method = #context.get_request().get_method();
                             !(#(#method_checks)||*)
                         } {
                             return ::hyperlane::Status::Continue;

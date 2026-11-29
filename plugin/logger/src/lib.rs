@@ -11,13 +11,12 @@ mod r#impl;
 mod r#static;
 mod r#struct;
 mod r#trait;
-mod r#type;
 
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 
 pub use log::LevelFilter;
 
@@ -40,8 +39,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONNECT, Context, DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, RequestMethod, ServerHook,
-        Status, Stream, TRACE,
+        CONNECT, Context, DELETE, GET, HEAD, Method, OPTIONS, PATCH, POST, PUT, ServerHook, Status,
+        Stream, TRACE,
     },
     log::{Level, Metadata, Record, SetLoggerError, log_enabled, set_logger, set_max_level},
 };

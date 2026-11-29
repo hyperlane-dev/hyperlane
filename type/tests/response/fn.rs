@@ -117,7 +117,7 @@ fn response_build_early_hints_omits_body_and_framing_headers() {
     response.set_header(TRANSFER_ENCODING, CHUNKED);
     response.set_body("discard me");
 
-    let data: ResponseData = response.build();
+    let data: Vec<u8> = response.build();
     let (head, body): (&str, &[u8]) = response_wire_parts(&data);
     let lengths: Vec<&str> = response_wire_header_values(head, CONTENT_LENGTH);
     let encodings: Vec<&str> = response_wire_header_values(head, TRANSFER_ENCODING);
@@ -140,7 +140,7 @@ fn response_build_no_content_omits_body_and_framing_headers() {
     response.set_header(TRANSFER_ENCODING, CHUNKED);
     response.set_body("discard me");
 
-    let data: ResponseData = response.build();
+    let data: Vec<u8> = response.build();
     let (head, body): (&str, &[u8]) = response_wire_parts(&data);
     let lengths: Vec<&str> = response_wire_header_values(head, CONTENT_LENGTH);
     let encodings: Vec<&str> = response_wire_header_values(head, TRANSFER_ENCODING);
@@ -161,7 +161,7 @@ fn response_build_reset_content_writes_zero_length_even_for_event_stream() {
     response.set_header(TRANSFER_ENCODING, CHUNKED);
     response.set_body("data: ignored\n\n");
 
-    let data: ResponseData = response.build();
+    let data: Vec<u8> = response.build();
     let (head, body): (&str, &[u8]) = response_wire_parts(&data);
     let lengths: Vec<&str> = response_wire_header_values(head, CONTENT_LENGTH);
     let encodings: Vec<&str> = response_wire_header_values(head, TRANSFER_ENCODING);
@@ -184,7 +184,7 @@ fn response_build_not_modified_preserves_etag_without_body_or_generated_length()
     response.set_header(ETAG, "\"revision-1\"");
     response.set_body("discard me");
 
-    let data: ResponseData = response.build();
+    let data: Vec<u8> = response.build();
     let (head, body): (&str, &[u8]) = response_wire_parts(&data);
     let lengths: Vec<&str> = response_wire_header_values(head, CONTENT_LENGTH);
     let etags: Vec<&str> = response_wire_header_values(head, ETAG);
@@ -204,9 +204,9 @@ fn response_build_not_modified_preserves_etag_without_body_or_generated_length()
 fn response_build_head_preserves_encoding_without_generating_a_length() {
     let mut response: Response = Response::default();
     response.set_body(b"representation");
-    let _: ResponseData = response.build();
+    let _: Vec<u8> = response.build();
     response.set_header(CONTENT_ENCODING, GZIP);
-    let data: ResponseData = response.build_head();
+    let data: Vec<u8> = response.build_head();
     let (head, body): (&str, &[u8]) = response_wire_parts(&data);
     assert!(body.is_empty());
     assert!(response_wire_header_values(head, CONTENT_LENGTH).is_empty());
@@ -216,7 +216,7 @@ fn response_build_head_preserves_encoding_without_generating_a_length() {
 
 #[test]
 fn response_build_head_omits_length_when_no_representation_was_provided() {
-    let data: ResponseData = Response::default().build_head();
+    let data: Vec<u8> = Response::default().build_head();
     let (head, body): (&str, &[u8]) = response_wire_parts(&data);
     assert!(body.is_empty());
     assert!(response_wire_header_values(head, CONTENT_LENGTH).is_empty());
@@ -361,7 +361,7 @@ fn response_body_json() {
 fn response_cookie_operations() {
     let mut response: Response = Response::default();
     response.set_header("set-cookie", "session_id=abc123");
-    let cookies: Cookies = response.get_cookies();
+    let cookies: HashMapXxHash3_64<String, String> = response.get_cookies();
     assert_eq!(cookies.len(), 1);
     assert_eq!(cookies.get("session_id"), Some(&"abc123".to_string()));
 }
@@ -372,9 +372,9 @@ fn response_try_get_cookies() {
     assert!(response.try_get_cookies().is_none());
     let mut response: Response = Response::default();
     response.set_header("set-cookie", "user_id=xyz789");
-    let cookies_opt: Option<Cookies> = response.try_get_cookies();
+    let cookies_opt: Option<HashMapXxHash3_64<String, String>> = response.try_get_cookies();
     assert!(cookies_opt.is_some());
-    let cookies: Cookies = cookies_opt.unwrap();
+    let cookies: HashMapXxHash3_64<String, String> = cookies_opt.unwrap();
     assert_eq!(cookies.get("user_id"), Some(&"xyz789".to_string()));
 }
 
@@ -400,14 +400,14 @@ fn response_get_cookie() {
 #[should_panic(expected = "called `Option::unwrap()` on a `None` value")]
 fn response_get_cookie_panic() {
     let response: Response = Response::default();
-    let _: CookieValue = response.get_cookie("not_exist");
+    let _: String = response.get_cookie("not_exist");
 }
 
 #[test]
 #[should_panic(expected = "called `Option::unwrap()` on a `None` value")]
 fn response_get_cookies_panic() {
     let response: Response = Response::default();
-    let _: Cookies = response.get_cookies();
+    let _: HashMapXxHash3_64<String, String> = response.get_cookies();
 }
 
 #[test]

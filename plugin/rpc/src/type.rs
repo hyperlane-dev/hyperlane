@@ -6,9 +6,6 @@ pub type RpcFuture = Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send
 /// Thread-safe async JSON-RPC 2.0 method handler callback.
 pub type RpcHandler = Arc<dyn Fn(Option<Value>) -> RpcFuture + Send + Sync>;
 
-/// Thread-safe shared reference to a custom [`RpcInterceptor`].
-pub type SharedRpcInterceptor = Arc<dyn RpcInterceptor>;
-
 /// Zero-allocation hash map storing registered JSON-RPC method handlers.
 pub(crate) type RpcMethodMap = HashMap<String, RpcHandler, BuildHasherDefault<FxHasher>>;
 

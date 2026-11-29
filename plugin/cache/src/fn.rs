@@ -27,7 +27,7 @@ pub(crate) fn cache_now_ms() -> u64 {
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
     req.get_headers()
         .get(lower_key)
-        .and_then(|values: &RequestHeadersValue| values.back())
+        .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
 pub(crate) fn response_header_back<'a>(resp: &'a Response, lower_key: &str) -> Option<&'a str> {
     resp.get_headers()
         .get(lower_key)
-        .and_then(|values: &ResponseHeadersValue| values.back())
+        .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
 }
 

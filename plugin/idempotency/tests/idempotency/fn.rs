@@ -33,7 +33,7 @@ impl ServerHook for SendResponseHook {
     }
 
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        let wire: ResponseData = ctx.get_mut_response().build();
+        let wire: Vec<u8> = ctx.get_mut_response().build();
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Continue
     }
@@ -118,7 +118,7 @@ fn test_idempotency_store_acquire_conflict_mismatch_replay_and_drop_cleanup() {
         store.acquire_sync("POST|/pay|k1", fp2, 5_000),
         IdempotencyLookup::FingerprintMismatch
     ));
-    let shared: SharedIdempotencyStore = Arc::new(store.clone());
+    let shared: Arc<dyn IdempotencyStore> = Arc::new(store.clone());
     assert!(matches!(
         store.acquire_sync("POST|/pay|k-drop", fp1, 5_000),
         IdempotencyLookup::Acquired

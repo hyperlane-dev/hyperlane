@@ -86,7 +86,7 @@ pub(crate) struct ShardedMemoryCacheInner {
     /// Lower bound on the earliest `expires_at_ms` across all live entries (`u64::MAX` when empty).
     pub(crate) min_expires_at_ms: AtomicU64,
     /// 64-way sharded entry tables.
-    pub(crate) shards: CacheShardArray,
+    pub(crate) shards: Box<[CacheShard; CACHE_SHARD_COUNT]>,
     /// 64-way sharded single-flight stampede-coalescing map.
     pub(crate) inflight: InFlightShardArray,
 }
@@ -104,7 +104,7 @@ pub struct CachePlugin {
     /// Active HTTP caching policy.
     pub(crate) config: CacheConfig,
     /// Backing cache store (default [`ShardedMemoryCache`] or custom distributed store).
-    pub(crate) store: SharedCacheStore,
+    pub(crate) store: Arc<dyn CacheStore>,
     /// Direct zero-boxing handle when initialized with the built-in [`ShardedMemoryCache`].
     pub(crate) local_store: Option<ShardedMemoryCache>,
 }

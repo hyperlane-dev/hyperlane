@@ -95,7 +95,7 @@ pub struct SecurityPlugin {
     /// Prebuilt `(header_name, header_value)` list applied without per-request allocation.
     pub(crate) compiled_headers: Arc<Vec<(&'static str, String)>>,
     /// Extensible custom security rules evaluated on each incoming request.
-    pub(crate) rules: Arc<Vec<SharedSecurityRule>>,
+    pub(crate) rules: Arc<Vec<Arc<dyn SecurityRule>>>,
     /// Precomputed HMAC-SHA256 key states when CSRF protection is enabled.
     pub(crate) csrf_hmac_key: Option<HmacSha256Key>,
     /// Lowercased CSRF request header name for O(1) borrowed map lookup.
