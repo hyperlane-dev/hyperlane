@@ -279,3 +279,145 @@ fn debug_renders_the_inner_broadcast_map_without_panicking() {
     assert!(populated.contains("ptg--room"));
     assert_ne!(empty, populated);
 }
+
+#[tokio::test]
+async fn sparse_websocket_run_delivers_broadcasts_echoes_and_cleans_up_empty_rooms() {
+    let ws: Arc<WebSocket> = Arc::new(WebSocket::new());
+    let (server_io, mut client_io): (DuplexStream, DuplexStream) = duplex(4096);
+    let ws_task: Arc<WebSocket> = Arc::clone(&ws);
+    let room: BroadcastType<String> = BroadcastType::PointToGroup(String::from("sparse-room"));
+    let task: JoinHandle<()> = spawn(async move {
+        let mut stream: Stream = Stream::from_transport(
+            TestWsTransport(server_io),
+            RequestConfig::low_security(),
+            false,
+        );
+        let mut ctx: Context = Context::default();
+        let cfg: WebSocketConfig<'_, String> = WebSocketConfig::new(&mut stream, &mut ctx)
+            .set_broadcast_type(BroadcastType::PointToGroup(String::from("sparse-room")))
+            .set_connected_hook::<TestWsContinueHook>()
+            .set_request_hook::<TestWsEchoHook>()
+            .set_sended_hook::<TestWsContinueHook>()
+            .set_closed_hook::<TestWsContinueHook>();
+        ws_task.run(cfg).await;
+    });
+    while ws.receiver_count(room.clone()) == 0 {
+        yield_now().await;
+    }
+    assert_eq!(ws.receiver_count(room.clone()), 1usize);
+    assert_eq!(
+        ws.get_broadcast_map().receiver_count("ptg--sparse-room"),
+        None
+    );
+    assert_eq!(ws.try_send(room.clone(), "push-one").unwrap(), Some(1));
+    assert_eq!(ws.try_send(room.clone(), "push-two").unwrap(), Some(1));
+    let expected_first: Vec<u8> = WebSocketFrame::create_frame_list("push-one").concat();
+    let expected_second: Vec<u8> = WebSocketFrame::create_frame_list("push-two").concat();
+    let expected_len: usize = expected_first.len() + expected_second.len();
+    let mut received: Vec<u8> = Vec::new();
+    let mut buf: [u8; 256] = [0u8; 256];
+    while received.len() < expected_len {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        received.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(received, [expected_first, expected_second].concat());
+    let echo_frame: Vec<u8> = WebSocketFrame::create_frame_list("ping-echo").concat();
+    client_io.write_all(&echo_frame).await.unwrap();
+    let mut echoed: Vec<u8> = Vec::new();
+    while echoed.len() < echo_frame.len() {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        echoed.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(echoed, echo_frame);
+    drop(client_io);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ws.receiver_count(room), 0usize);
+}
+
+#[tokio::test]
+async fn sparse_websocket_run_interoperates_with_preexisting_legacy_broadcast_channel() {
+    let ws: Arc<WebSocket> = Arc::new(WebSocket::new());
+    let room: BroadcastType<String> = BroadcastType::PointToGroup(String::from("hybrid"));
+    let key: String = BroadcastType::get_key(room.clone());
+    let mut external_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 16);
+    let (server_io, mut client_io): (DuplexStream, DuplexStream) = duplex(4096);
+    let ws_task: Arc<WebSocket> = Arc::clone(&ws);
+    let task: JoinHandle<()> = spawn(async move {
+        let mut stream: Stream = Stream::from_transport(
+            TestWsTransport(server_io),
+            RequestConfig::low_security(),
+            false,
+        );
+        let mut ctx: Context = Context::default();
+        let cfg: WebSocketConfig<'_, String> = WebSocketConfig::new(&mut stream, &mut ctx)
+            .set_broadcast_type(BroadcastType::PointToGroup(String::from("hybrid")))
+            .set_connected_hook::<TestWsContinueHook>()
+            .set_request_hook::<TestWsEchoHook>()
+            .set_sended_hook::<TestWsContinueHook>()
+            .set_closed_hook::<TestWsContinueHook>();
+        ws_task.run(cfg).await;
+    });
+    while ws.receiver_count(room.clone()) < 2 {
+        yield_now().await;
+    }
+    assert_eq!(ws.receiver_count(room.clone()), 2usize);
+    assert_eq!(ws.try_send(room.clone(), "via-api").unwrap(), Some(2));
+    let expected_api: Vec<u8> = WebSocketFrame::create_frame_list("via-api").concat();
+    let mut got_api: Vec<u8> = Vec::new();
+    let mut buf: [u8; 128] = [0u8; 128];
+    while got_api.len() < expected_api.len() {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        got_api.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got_api, expected_api);
+    assert_eq!(
+        timeout(Duration::from_secs(1), external_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        b"via-api"
+    );
+    let _: Option<usize> = ws
+        .get_broadcast_map()
+        .try_send(&key, b"via-legacy".to_vec())
+        .unwrap();
+    let expected: Vec<u8> = WebSocketFrame::create_frame_list("via-legacy").concat();
+    let mut got: Vec<u8> = Vec::new();
+    while got.len() < expected.len() {
+        let n: usize = timeout(Duration::from_secs(2), client_io.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, expected);
+    assert_eq!(
+        timeout(Duration::from_secs(1), external_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        b"via-legacy"
+    );
+    drop(client_io);
+    drop(external_rx);
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}

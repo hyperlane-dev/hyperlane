@@ -36,14 +36,14 @@ pub(crate) struct UringConnSlot {
     pub(crate) fd: RawFd,
     /// Unique connection identity retained independently of the reusable slab index.
     pub(crate) connection_id: u64,
-    /// Fixed-address receive buffer passed to `opcode::Recv` (never reallocated while in flight).
-    pub(crate) read_buf: Box<[u8]>,
+    /// Lazily allocated receive buffer passed to `opcode::Recv` (recycled when idle/drained).
+    pub(crate) read_buf: Option<Box<[u8]>>,
     /// Offset of the first unread byte in `read_buf`.
     pub(crate) read_pos: usize,
     /// Offset one past the last valid byte in `read_buf`.
     pub(crate) read_len: usize,
-    /// Fixed-address transmit buffer passed to `opcode::Send` (never reallocated while in flight).
-    pub(crate) write_buf: Box<[u8]>,
+    /// Lazily allocated transmit buffer passed to `opcode::Send` (recycled immediately once flushed).
+    pub(crate) write_buf: Option<Box<[u8]>>,
     /// Offset of the first unsent byte in `write_buf`.
     pub(crate) write_pos: usize,
     /// Offset one past the last valid byte in `write_buf`.

@@ -171,6 +171,12 @@ where
         return_tls_buffer(out_buf);
         return Err(error);
     }
+    if in_len == 0 {
+        return_tls_buffer(mem::take(&mut in_buf));
+    }
+    if out_len == 0 {
+        return_tls_buffer(mem::take(&mut out_buf));
+    }
     Ok(TlsTransport {
         tcp,
         conn,

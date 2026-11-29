@@ -421,8 +421,6 @@ fn run_uring_worker_thread(
                                         id
                                     }
                                 };
-                                let read_buf: Box<[u8]> = reactor.take_buf();
-                                let write_buf: Box<[u8]> = reactor.take_buf();
                                 let waker: Waker = reactor.waker_cache[slot_id]
                                     .get_or_insert_with(|| {
                                         Waker::from(Arc::new(UringSlotWaker {
@@ -445,10 +443,10 @@ fn run_uring_worker_thread(
                                 reactor.slots[slot_id] = Some(UringConnSlot {
                                     fd,
                                     connection_id,
-                                    read_buf,
+                                    read_buf: None,
                                     read_pos: 0,
                                     read_len: 0,
-                                    write_buf,
+                                    write_buf: None,
                                     write_pos: 0,
                                     write_len: 0,
                                     pending_write: Vec::new(),
@@ -482,17 +480,26 @@ fn run_uring_worker_thread(
                     }
                     URING_TAG_RECV => {
                         let mut should_close: bool = false;
+                        let mut recycled_read: Option<Box<[u8]>> = None;
                         if let Some(Some(slot)) = reactor.slots.get_mut(idx) {
                             slot.recv_inflight = false;
                             if res > 0 {
                                 slot.read_pos = 0;
                                 slot.read_len = res as usize;
-                            } else if res == 0 {
-                                slot.eof = true;
-                            } else if res != -ECANCELED {
-                                slot.read_err = Some(-res);
+                            } else {
+                                if res == 0 {
+                                    slot.eof = true;
+                                } else if res != -ECANCELED {
+                                    slot.read_err = Some(-res);
+                                }
+                                if slot.read_pos >= slot.read_len {
+                                    recycled_read = slot.read_buf.take();
+                                }
                             }
                             should_close = slot.closing;
+                        }
+                        if let Some(buf) = recycled_read {
+                            reactor.return_buf(buf);
                         }
                         if should_close {
                             reactor.advance_close(idx);

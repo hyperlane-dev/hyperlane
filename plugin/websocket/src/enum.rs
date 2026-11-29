@@ -23,3 +23,13 @@ pub enum BroadcastType<T: BroadcastTypeTrait> {
     /// This variant is used as a default or fallback for unhandled cases.
     Unknown,
 }
+
+/// Outcome of polling one entry from a sparse WebSocket room ring.
+pub(crate) enum WsRoomRecv {
+    /// One pre-framed RFC 6455 wire message ready to send zero-copy.
+    Frame(Arc<[u8]>),
+    /// Subscriber lagged behind the bounded ring and advanced to the head.
+    Lagged,
+    /// The room was closed and no further messages will arrive.
+    Closed,
+}

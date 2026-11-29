@@ -2,4 +2,18 @@ mod sse;
 
 use super::*;
 
-use hyperlane::tokio;
+use std::{
+    io,
+    net::SocketAddr,
+    task::{self, Poll},
+};
+
+use hyperlane::{
+    RequestConfig, Transport,
+    tokio::{
+        self,
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex},
+        task::JoinError,
+        time::timeout,
+    },
+};

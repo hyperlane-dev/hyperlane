@@ -1,5 +1,8 @@
 use super::*;
 
+/// Runtime-scoped registry of shared staggered WebSocket heartbeat wheels keyed by `(runtime_id, interval_ms)`.
+pub(crate) static WS_HEARTBEAT_WHEELS: OnceLock<WsHeartbeatRegistry> = OnceLock::new();
+
 thread_local! {
     /// Thread-local pool of reusable read buffers for `PooledReader`.
     pub(crate) static READ_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };

@@ -31,14 +31,23 @@ pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 80818283848586878889\
 90919293949596979899";
 
-/// Maximum queued message count considered when pre-sizing the reusable frame buffer on first burst.
-pub(crate) const WS_COALESCE_EST_MAX_MSGS: usize = 64;
-
 /// Maximum coalesced broadcast frame bytes accumulated per single stream write.
 pub(crate) const WS_COALESCE_MAX_BYTES: usize = 64 * 1024;
 
-/// Maximum reusable heap buffer capacity retained after an oversized broadcast frame.
-pub(crate) const WS_FRAME_BUF_MAX_RETAIN: usize = 128 * 1024;
+/// Maximum reusable heap buffer capacity retained in the worker-local coalesce scratch pool.
+pub(crate) const WS_FRAME_BUF_MAX_RETAIN: usize = 64 * 1024;
+
+/// Maximum number of reusable frame coalesce buffers cached per worker thread.
+pub(crate) const WS_MAX_POOLED_COALESCE_BUFS: usize = 16;
+
+/// Stack buffer capacity in bytes for single-allocation server WebSocket frame encoding.
+pub(crate) const WS_FRAME_STACK_CAP: usize = 512;
+
+/// Number of cache-line-aligned room shards in [`SparseWsHub`].
+pub(crate) const WS_SHARD_COUNT: usize = 64;
+
+/// Multiplicative 64-bit mixing constant for zero-allocation [`WsKeyHasher`].
+pub(crate) const WS_FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Prebuilt RFC 6455 empty final text frame (`FIN=1, opcode=Text, len=0`).
 pub(crate) const WS_EMPTY_TEXT_FRAME: [u8; 2] = [0x81, 0x00];
@@ -54,3 +63,30 @@ pub(crate) const WS_OPCODE_TEXT: u8 = 0x01;
 
 /// RFC 6455 binary frame opcode (`0x02`).
 pub(crate) const WS_OPCODE_BINARY: u8 = 0x02;
+
+/// RFC 6455 UTF-8 continuation byte mask (`0xC0`).
+pub(crate) const WS_UTF8_CONT_MASK: u8 = 0xC0;
+
+/// RFC 6455 UTF-8 continuation byte prefix (`0x80`).
+pub(crate) const WS_UTF8_CONT_PREFIX: u8 = 0x80;
+
+/// RFC 6455 extended 16-bit payload length marker (`126`).
+pub(crate) const WS_LEN_EXT16: u8 = 126;
+
+/// RFC 6455 extended 64-bit payload length marker (`127`).
+pub(crate) const WS_LEN_EXT64: u8 = 127;
+
+/// Maximum single-byte RFC 6455 payload length threshold (`126`).
+pub(crate) const WS_LEN_SHORT_LIMIT: usize = 126;
+
+/// RFC 6455 non-final frame flag (`0x00`).
+pub(crate) const WS_NON_FIN_BIT: u8 = 0x00;
+
+/// Field label rendered by `Debug` for [`WebSocket::broadcast_map`].
+pub(crate) const WS_DEBUG_STRUCT_NAME: &str = "WebSocket";
+
+/// Field name rendered by `Debug` for [`WebSocket::broadcast_map`].
+pub(crate) const WS_DEBUG_BROADCAST_FIELD: &str = "broadcast_map";
+
+/// Field name rendered by `Debug` for active sparse WebSocket rooms.
+pub(crate) const WS_DEBUG_SPARSE_ROOMS_FIELD: &str = "sparse_rooms";

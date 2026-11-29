@@ -15,6 +15,11 @@ pub struct Stream {
     #[get(type(copy))]
     #[get_mut(pub(super))]
     pub(super) closed: bool,
+    /// Whether a WebSocket peer frame has arrived since the last idle ping probe (stored in struct padding).
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) ws_client_response: bool,
     /// Bytes read ahead of the current request, already consumed from the
     /// transport but not yet parsed into a request.
     ///
@@ -47,16 +52,26 @@ pub struct Stream {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) header_line_buffer: String,
-    /// Lazily allocated WebSocket parsing state retained across cancelled reads.
+    /// Lazily allocated WebSocket parsing state retained only across partial/fragmented/pipelined frames.
     #[get(pub(super), type(ref))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) websocket_state: Option<Box<WebSocketReadState>>,
-    /// Reusable read-timeout sleep timer kept armed across keep-alive requests.
+    /// Reusable read-timeout sleep timer or shared WebSocket heartbeat receiver.
     #[get(skip)]
     #[get_mut(skip)]
     #[set(skip)]
-    pub(super) read_timer: Option<Pin<Box<Sleep>>>,
+    pub(super) read_timer: StreamTimer,
+}
+
+/// Shared staggered multi-bucket heartbeat wheel driving idle WebSocket ping timeouts from one timer.
+pub(crate) struct WsHeartbeatWheel {
+    /// Staggered watch channels notified one bucket per step to prevent thundering-herd pings.
+    pub(crate) buckets: Box<[Sender<u64>]>,
+    /// Rotating phase cursor advanced once per step by the shared background ticker task.
+    pub(crate) phase: AtomicUsize,
+    /// Indicates whether the background ticker task is still running.
+    pub(crate) alive: AtomicBool,
 }
 
 /// Partial WebSocket input that must survive selection of an outbound message.
@@ -82,11 +97,6 @@ pub(super) struct WebSocketReadState {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) fragment_opcode: Option<WebSocketOpcode>,
-    /// Whether a peer response has arrived since the last heartbeat.
-    #[get(pub(super), type(copy))]
-    #[get_mut(pub(super))]
-    #[set(pub(super))]
-    pub(super) is_client_response: bool,
 }
 
 /// A buffered reader over a transport with a reusable read buffer.

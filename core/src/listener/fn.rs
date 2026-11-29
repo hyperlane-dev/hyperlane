@@ -82,6 +82,8 @@ async fn tcp_accept_loop(
     mut shutdown_receiver: Receiver<()>,
 ) {
     let local: Option<SocketAddr> = tcp_listener.local_addr().ok();
+    let is_h2: bool = env.shared.protocol == ServerProtocol::Http2;
+    let has_tls: bool = env.shared.tls_config.is_some();
     loop {
         let accepted: Option<io::Result<(TcpStream, SocketAddr)>> = tokio::select! {
             biased;
@@ -107,12 +109,51 @@ async fn tcp_accept_loop(
             }
         };
         let env: ConnectionEnv = env.clone();
-        let conn_shutdown: Receiver<()> = shutdown_receiver.clone();
-        spawn(async move {
-            serve_tcp_connection(env, stream, local, remote, conn_shutdown).await;
-        });
+        if !is_h2 {
+            if has_tls {
+                spawn(async move {
+                    serve_h1_tls_connection(env, stream).await;
+                });
+            } else {
+                spawn(async move {
+                    configure_socket(&stream, &env.shared.server);
+                    serve_h1_connection(env, stream).await;
+                });
+            }
+        } else {
+            let conn_shutdown: Receiver<()> = shutdown_receiver.clone();
+            spawn(async move {
+                serve_tcp_connection(env, stream, local, remote, conn_shutdown).await;
+            });
+        }
     }
     drop(tcp_listener);
+}
+
+/// Serves one accepted HTTP/1.1 TLS connection without reserving HTTP/2 or handshake state across idle waits.
+///
+/// # Arguments
+///
+/// - `ConnectionEnv` - Shared server state, TLS configuration, compiled pipeline, and request limits.
+/// - `TcpStream` - Accepted client TCP socket.
+async fn serve_h1_tls_connection(env: ConnectionEnv, stream: TcpStream) {
+    configure_socket(&stream, &env.shared.server);
+    let Some(tls_config) = env.shared.tls_config.as_ref() else {
+        serve_h1_connection(env, stream).await;
+        return;
+    };
+    let handshake: Result<Result<TlsTransport, io::Error>, Elapsed> = Box::pin(bounded_handshake(
+        env.shared.request_config,
+        accept_unbuffered_tls(Arc::clone(tls_config), stream),
+    ))
+    .await;
+    let Ok(Ok(transport)) = handshake else {
+        return;
+    };
+    if !negotiated_protocol_matches(&transport, &env.shared.protocol) {
+        return;
+    }
+    serve_h1_transport(env, transport).await;
 }
 
 /// Runs one QUIC accept shard until shutdown, then closes and drains its endpoint.

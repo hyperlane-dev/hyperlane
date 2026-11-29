@@ -83,17 +83,33 @@ impl Wake for UringSlotWaker {
 
 /// Inherent reactor helpers for [`UringReactor`].
 impl UringReactor {
-    /// Pops a recycled 16 KiB buffer or allocates a fresh zeroed fixed-address slice.
+    /// Pops a recycled 16 KiB buffer or allocates a fresh zeroed fixed-address slice from `buf_pool`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<Box<[u8]>>` - Worker-local buffer pool.
     ///
     /// # Returns
     ///
     /// - `Box<[u8]>` - A fixed-address heap buffer safe to pass to `io_uring`.
     #[inline(always)]
-    pub(crate) fn take_buf(&mut self) -> Box<[u8]> {
-        let Self { buf_pool, .. } = self;
+    pub(crate) fn take_buf_from(buf_pool: &mut Vec<Box<[u8]>>) -> Box<[u8]> {
         buf_pool
             .pop()
             .unwrap_or_else(|| vec![0u8; URING_IO_BUF_SIZE].into_boxed_slice())
+    }
+
+    /// Recycles a 16 KiB fixed-address buffer into `buf_pool`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<Box<[u8]>>` - Worker-local buffer pool.
+    /// - `Box<[u8]>` - The buffer to recycle once no SQE references it.
+    #[inline(always)]
+    pub(crate) fn return_buf_to(buf_pool: &mut Vec<Box<[u8]>>, buf: Box<[u8]>) {
+        if buf.len() == URING_IO_BUF_SIZE && buf_pool.len() < URING_MAX_POOLED_BUFS {
+            buf_pool.push(buf);
+        }
     }
 
     /// Recycles a 16 KiB fixed-address buffer into the worker's local pool.
@@ -104,9 +120,7 @@ impl UringReactor {
     #[inline(always)]
     pub(crate) fn return_buf(&mut self, buf: Box<[u8]>) {
         let Self { buf_pool, .. } = self;
-        if buf.len() == URING_IO_BUF_SIZE && buf_pool.len() < URING_MAX_POOLED_BUFS {
-            buf_pool.push(buf);
-        }
+        Self::return_buf_to(buf_pool, buf);
     }
 
     /// Enqueues an operation without dropping it when the kernel SQ is full.
@@ -216,13 +230,16 @@ impl UringReactor {
                 if len == 0 {
                     return;
                 }
+                let Some(write_buf) = slot.write_buf.as_ref() else {
+                    return;
+                };
                 let can_link_close: bool = link_close
                     && !slot.recv_inflight
                     && slot.pending_write.is_empty()
                     && len <= URING_LINKED_SEND_LIMIT;
                 slot.send_inflight = true;
                 // SAFETY: The initialized unsent interval is write_pos..write_len.
-                let data: *const u8 = unsafe { slot.write_buf.as_ptr().add(slot.write_pos) };
+                let data: *const u8 = unsafe { write_buf.as_ptr().add(slot.write_pos) };
                 let mut send_op: opcode::Send =
                     opcode::Send::new(types::Fd(slot.fd), data, len as u32);
                 if can_link_close {
@@ -262,7 +279,9 @@ impl UringReactor {
         let mut staged: bool = false;
         let mut wake: bool = false;
         {
-            let Self { slots, .. } = self;
+            let Self {
+                slots, buf_pool, ..
+            } = self;
             let Some(Some(slot)) = slots.get_mut(slot_id) else {
                 return;
             };
@@ -275,9 +294,18 @@ impl UringReactor {
                 slot.write_len = 0;
                 slot.pending_write.clear();
                 slot.send_staged = false;
+                if let Some(buf) = slot.write_buf.take() {
+                    Self::return_buf_to(buf_pool, buf);
+                }
                 wake = true;
             }
             if slot.close_inflight || slot.shutdown_inflight {
+                if slot.write_pos >= slot.write_len
+                    && slot.pending_write.is_empty()
+                    && let Some(buf) = slot.write_buf.take()
+                {
+                    Self::return_buf_to(buf_pool, buf);
+                }
                 return;
             }
             closing = slot.closing;
@@ -289,14 +317,20 @@ impl UringReactor {
                     slot.write_pos = 0;
                     slot.write_len = 0;
                     if !slot.pending_write.is_empty() {
-                        let count: usize = slot.pending_write.len().min(slot.write_buf.len());
-                        slot.write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
+                        let write_buf: &mut Box<[u8]> = slot
+                            .write_buf
+                            .get_or_insert_with(|| Self::take_buf_from(buf_pool));
+                        let count: usize = slot.pending_write.len().min(write_buf.len());
+                        write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
                         slot.pending_write.drain(..count);
                         slot.write_len = count;
                         slot.send_staged = true;
                         staged = true;
                         wake = true;
                     } else {
+                        if let Some(buf) = slot.write_buf.take() {
+                            Self::return_buf_to(buf_pool, buf);
+                        }
                         wake |= slot.flush_pending || slot.write_shutdown;
                     }
                 }
@@ -430,12 +464,15 @@ impl UringReactor {
                 if len == 0 {
                     return;
                 }
+                let Some(write_buf) = slot.write_buf.as_ref() else {
+                    return;
+                };
                 let can_link_shutdown: bool = !slot.shutdown_done
                     && slot.pending_write.is_empty()
                     && len <= URING_LINKED_SEND_LIMIT;
                 slot.send_inflight = true;
                 // SAFETY: The initialized unsent interval is write_pos..write_len.
-                let data: *const u8 = unsafe { slot.write_buf.as_ptr().add(slot.write_pos) };
+                let data: *const u8 = unsafe { write_buf.as_ptr().add(slot.write_pos) };
                 let mut send_op: opcode::Send =
                     opcode::Send::new(types::Fd(slot.fd), data, len as u32);
                 if can_link_shutdown {
@@ -473,7 +510,9 @@ impl UringReactor {
         let mut staged: bool = false;
         let mut recycle: bool = false;
         {
-            let Self { slots, .. } = self;
+            let Self {
+                slots, buf_pool, ..
+            } = self;
             if let Some(Some(slot)) = slots.get_mut(slot_id) {
                 let active_close: bool = slot.close_inflight || slot.shutdown_inflight;
                 if active_close || slot.send_inflight {
@@ -483,8 +522,11 @@ impl UringReactor {
                     slot.send_staged = true;
                     staged = true;
                 } else if slot.write_err.is_none() && !slot.pending_write.is_empty() {
-                    let count: usize = slot.pending_write.len().min(slot.write_buf.len());
-                    slot.write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
+                    let write_buf: &mut Box<[u8]> = slot
+                        .write_buf
+                        .get_or_insert_with(|| Self::take_buf_from(buf_pool));
+                    let count: usize = slot.pending_write.len().min(write_buf.len());
+                    write_buf[..count].copy_from_slice(&slot.pending_write[..count]);
                     slot.pending_write.drain(..count);
                     slot.write_pos = 0;
                     slot.write_len = count;
@@ -549,8 +591,12 @@ impl UringReactor {
             }
         };
         if let Some(slot) = taken {
-            self.return_buf(slot.read_buf);
-            self.return_buf(slot.write_buf);
+            if let Some(buf) = slot.read_buf {
+                self.return_buf(buf);
+            }
+            if let Some(buf) = slot.write_buf {
+                self.return_buf(buf);
+            }
         }
     }
 }
@@ -616,42 +662,63 @@ impl AsyncRead for UringTcpTransport {
             if reactor.owner_thread != owner_thread {
                 return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
             }
-            let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
-                return Poll::Ready(Ok(()));
-            };
-            if slot.connection_id != connection_id {
-                return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
-            }
-            if slot.read_pos < slot.read_len {
-                let avail: usize = slot.read_len - slot.read_pos;
-                let take: usize = avail.min(output.remaining());
-                output.put_slice(&slot.read_buf[slot.read_pos..slot.read_pos + take]);
-                slot.read_pos += take;
-                if slot.read_pos == slot.read_len {
-                    slot.read_pos = 0;
-                    slot.read_len = 0;
+            let mut recv_entry: Option<squeue::Entry> = None;
+            let result: Poll<io::Result<()>> = {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
+                    return Poll::Ready(Ok(()));
+                };
+                if slot.connection_id != connection_id {
+                    return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 }
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(errno) = slot.read_err.take() {
-                return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
-            }
-            let closed_or_eof: bool = slot.eof || slot.fd < 0;
-            if closed_or_eof || slot.closing {
-                return Poll::Ready(Ok(()));
-            }
-            if !slot.recv_inflight {
-                slot.recv_inflight = true;
-                let entry: squeue::Entry = opcode::Recv::new(
-                    types::Fd(slot.fd),
-                    slot.read_buf.as_mut_ptr(),
-                    slot.read_buf.len() as u32,
-                )
-                .build()
-                .user_data(encode_uring_user_data(URING_TAG_RECV, slot_id));
+                if slot.read_pos < slot.read_len {
+                    let avail: usize = slot.read_len - slot.read_pos;
+                    let take: usize = avail.min(output.remaining());
+                    if let Some(read_buf) = slot.read_buf.as_ref() {
+                        output.put_slice(&read_buf[slot.read_pos..slot.read_pos + take]);
+                    }
+                    slot.read_pos += take;
+                    if slot.read_pos == slot.read_len {
+                        slot.read_pos = 0;
+                        slot.read_len = 0;
+                        if !slot.recv_inflight
+                            && let Some(buf) = slot.read_buf.take()
+                        {
+                            UringReactor::return_buf_to(buf_pool, buf);
+                        }
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(errno) = slot.read_err.take() {
+                    return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
+                }
+                let closed_or_eof: bool = slot.eof || slot.fd < 0;
+                if closed_or_eof || slot.closing {
+                    return Poll::Ready(Ok(()));
+                }
+                if !slot.recv_inflight {
+                    let read_buf: &mut Box<[u8]> = slot
+                        .read_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
+                    slot.recv_inflight = true;
+                    recv_entry = Some(
+                        opcode::Recv::new(
+                            types::Fd(slot.fd),
+                            read_buf.as_mut_ptr(),
+                            read_buf.len() as u32,
+                        )
+                        .build()
+                        .user_data(encode_uring_user_data(URING_TAG_RECV, slot_id)),
+                    );
+                }
+                Poll::Pending
+            };
+            if let Some(entry) = recv_entry {
                 reactor.push_sqe(entry);
             }
-            Poll::Pending
+            result
         })
     }
 }
@@ -696,7 +763,10 @@ impl AsyncWrite for UringTcpTransport {
             }
             let mut flush_entry: Option<squeue::Entry> = None;
             let result: Poll<io::Result<usize>> = {
-                let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 };
                 if slot.connection_id != connection_id {
@@ -710,10 +780,13 @@ impl AsyncWrite for UringTcpTransport {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 }
                 if !slot.send_inflight {
-                    let space: usize = slot.write_buf.len().saturating_sub(slot.write_len);
+                    let write_buf: &mut Box<[u8]> = slot
+                        .write_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
+                    let space: usize = write_buf.len().saturating_sub(slot.write_len);
                     if space > 0 {
                         let take: usize = bytes.len().min(space);
-                        slot.write_buf[slot.write_len..slot.write_len + take]
+                        write_buf[slot.write_len..slot.write_len + take]
                             .copy_from_slice(&bytes[..take]);
                         slot.write_len += take;
                         slot.send_staged = true;
@@ -723,7 +796,7 @@ impl AsyncWrite for UringTcpTransport {
                     slot.send_staged = false;
                     slot.send_inflight = true;
                     flush_entry = Some(
-                        opcode::Send::new(types::Fd(slot.fd), slot.write_buf.as_ptr(), len as u32)
+                        opcode::Send::new(types::Fd(slot.fd), write_buf.as_ptr(), len as u32)
                             .build()
                             .user_data(encode_uring_user_data(URING_TAG_SEND, slot_id)),
                     );
@@ -784,7 +857,10 @@ impl AsyncWrite for UringTcpTransport {
             }
             let mut flush_entry: Option<squeue::Entry> = None;
             let result: Poll<io::Result<usize>> = {
-                let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 };
                 if slot.connection_id != connection_id {
@@ -798,7 +874,10 @@ impl AsyncWrite for UringTcpTransport {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 }
                 if !slot.send_inflight {
-                    let cap: usize = slot.write_buf.len();
+                    let write_buf: &mut Box<[u8]> = slot
+                        .write_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
+                    let cap: usize = write_buf.len();
                     let mut copied: usize = 0;
                     for slice_item in slices {
                         let data: &[u8] = slice_item.as_ref();
@@ -810,7 +889,7 @@ impl AsyncWrite for UringTcpTransport {
                         if take == 0 {
                             break;
                         }
-                        slot.write_buf[slot.write_len..slot.write_len + take]
+                        write_buf[slot.write_len..slot.write_len + take]
                             .copy_from_slice(&data[..take]);
                         slot.write_len += take;
                         copied += take;
@@ -826,7 +905,7 @@ impl AsyncWrite for UringTcpTransport {
                     slot.send_staged = false;
                     slot.send_inflight = true;
                     flush_entry = Some(
-                        opcode::Send::new(types::Fd(slot.fd), slot.write_buf.as_ptr(), len as u32)
+                        opcode::Send::new(types::Fd(slot.fd), write_buf.as_ptr(), len as u32)
                             .build()
                             .user_data(encode_uring_user_data(URING_TAG_SEND, slot_id)),
                     );
@@ -901,7 +980,10 @@ impl AsyncWrite for UringTcpTransport {
             }
             let mut read_ahead: Option<squeue::Entry> = None;
             let pending: bool = {
-                let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
+                let UringReactor {
+                    slots, buf_pool, ..
+                } = reactor;
+                let Some(Some(slot)) = slots.get_mut(slot_id) else {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 };
                 if slot.connection_id != connection_id {
@@ -926,12 +1008,15 @@ impl AsyncWrite for UringTcpTransport {
                     && slot.read_err.is_none()
                     && slot.read_pos == slot.read_len
                 {
+                    let read_buf: &mut Box<[u8]> = slot
+                        .read_buf
+                        .get_or_insert_with(|| UringReactor::take_buf_from(buf_pool));
                     slot.recv_inflight = true;
                     read_ahead = Some(
                         opcode::Recv::new(
                             types::Fd(slot.fd),
-                            slot.read_buf.as_mut_ptr(),
-                            slot.read_buf.len() as u32,
+                            read_buf.as_mut_ptr(),
+                            read_buf.len() as u32,
                         )
                         .build()
                         .user_data(encode_uring_user_data(URING_TAG_RECV, slot_id)),
