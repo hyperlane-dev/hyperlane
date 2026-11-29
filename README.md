@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://ltpp.vip/github/pages/docs-pages/pages/img/hyperlane.png" alt="Hyperlane logo" height="140">
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="Hyperlane logo" height="140">
 
 # Hyperlane
 
