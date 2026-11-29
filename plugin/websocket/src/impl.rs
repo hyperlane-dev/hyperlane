@@ -2593,6 +2593,627 @@ where
     }
 }
 
+/// Implements [`Hasher`] for [`WsKeyHasher`] with zero allocations and 8-byte word mixing.
+impl Hasher for WsKeyHasher {
+    /// Finalizes the 64-bit hash digest.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Finalized 64-bit hash value.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+
+    /// Mixes `bytes` into the hash state 8 bytes at a time without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input room key bytes.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(WS_FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(WS_FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(WS_FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(WS_FX_HASH_K);
+        }
+        *state = h;
+    }
+
+    /// Mixes a single byte directly into the hash state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Input byte.
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        let Self { state } = self;
+        *state = (state.rotate_left(5) ^ u64::from(i)).wrapping_mul(WS_FX_HASH_K);
+    }
+}
+
+/// Recycles the borrowed WebSocket coalesce buffer back to the worker pool on drop.
+impl Drop for WsScratchBuf {
+    /// Returns the owned scratch buffer to the worker-local pool.
+    fn drop(&mut self) {
+        let Self { buf } = self;
+        return_ws_coalesce_buf(take(buf));
+    }
+}
+
+/// Inherent implementation of [`WsRoomRing`].
+impl WsRoomRing {
+    /// Creates an empty, zero-allocation bounded frame ring capped at `capacity`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum unread frames retained before evicting oldest entries.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty room ring retaining zero heap bytes while idle.
+    #[inline]
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            head_seq: 0,
+            next_seq: 0,
+            subscribers: 0,
+            capacity: capacity.max(1),
+            closed: false,
+        }
+    }
+
+    /// Reclaims leading frames consumed by every subscriber and releases empty backing storage.
+    #[inline]
+    fn reclaim_consumed_front(&mut self) {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            ..
+        } = self;
+        while entries
+            .front()
+            .is_some_and(|entry: &WsRoomEntry| entry.unread == 0)
+        {
+            let _: Option<WsRoomEntry> = entries.pop_front();
+        }
+        *head_seq = entries
+            .front()
+            .map_or(*next_seq, |entry: &WsRoomEntry| entry.seq);
+        if entries.is_empty() && entries.capacity() > 0 {
+            *entries = VecDeque::new();
+        }
+    }
+
+    /// Registers a new connection positioned at the current room tail.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Initial delivery cursor for future room broadcasts.
+    #[inline]
+    pub(crate) fn subscribe(&mut self) -> u64 {
+        let Self {
+            subscribers,
+            next_seq,
+            ..
+        } = self;
+        *subscribers += 1;
+        *next_seq
+    }
+
+    /// Appends one pre-framed RFC 6455 message when active subscribers exist and returns receiver count.
+    ///
+    /// # Arguments
+    ///
+    /// - `Arc<[u8]>` - Shared pre-framed RFC 6455 wire message.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of active subscribers enqueued for delivery (`0` when closed or empty).
+    #[inline]
+    pub(crate) fn push(&mut self, frame: Arc<[u8]>) -> usize {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            subscribers,
+            capacity,
+            closed,
+        } = self;
+        if *subscribers == 0 || *closed {
+            return 0;
+        }
+        if entries.len() >= *capacity {
+            let _: Option<WsRoomEntry> = entries.pop_front();
+            *head_seq = entries
+                .front()
+                .map_or(*next_seq, |entry: &WsRoomEntry| entry.seq);
+        }
+        let seq: u64 = *next_seq;
+        if entries.is_empty() {
+            *head_seq = seq;
+        }
+        let receiver_count: usize = *subscribers;
+        entries.push_back(WsRoomEntry {
+            seq,
+            frame,
+            unread: receiver_count,
+        });
+        *next_seq = seq + 1;
+        receiver_count
+    }
+
+    /// Pops the next pre-framed message for `cursor`, reporting lag or closure when applicable.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut u64` - Subscriber delivery cursor advanced on read or lag recovery.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<WsRoomRecv>` - Ready frame/event, or `None` when caught up.
+    #[inline]
+    pub(crate) fn try_pop(&mut self, cursor: &mut u64) -> Option<WsRoomRecv> {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            closed,
+            ..
+        } = self;
+        if *cursor < *head_seq {
+            *cursor = *head_seq;
+            return Some(WsRoomRecv::Lagged);
+        }
+        if *cursor >= *next_seq {
+            if *closed {
+                return Some(WsRoomRecv::Closed);
+            }
+            return None;
+        }
+        let offset: usize = (*cursor - *head_seq) as usize;
+        let frame: Arc<[u8]> = Arc::clone(&entries[offset].frame);
+        entries[offset].unread = entries[offset].unread.saturating_sub(1);
+        *cursor += 1;
+        if offset == 0 && entries[0].unread == 0 {
+            self.reclaim_consumed_front();
+        }
+        Some(WsRoomRecv::Frame(frame))
+    }
+
+    /// Unregisters a disconnecting subscriber and releases unread references it will never read.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Subscriber's last unconsumed delivery cursor.
+    #[inline]
+    pub(crate) fn unsubscribe(&mut self, cursor: u64) {
+        let Self {
+            entries,
+            head_seq,
+            next_seq,
+            subscribers,
+            ..
+        } = self;
+        *subscribers = subscribers.saturating_sub(1);
+        let start_seq: u64 = cursor.max(*head_seq);
+        if start_seq < *next_seq {
+            let start_idx: usize = (start_seq - *head_seq) as usize;
+            for entry in entries.iter_mut().skip(start_idx) {
+                entry.unread = entry.unread.saturating_sub(1);
+            }
+            self.reclaim_consumed_front();
+        }
+    }
+}
+
+/// Inherent implementation of [`SparseWsHubInner`].
+impl SparseWsHubInner {
+    /// Creates an empty 64-shard sparse WebSocket room registry.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Ready sharded sparse room registry.
+    pub(crate) fn new() -> Self {
+        let shards: Box<[WsShard; WS_SHARD_COUNT]> = Box::new(from_fn(|_: usize| WsShard {
+            map: RwLock::new(HashMap::default()),
+        }));
+        Self { shards }
+    }
+
+    /// Clones a point-in-time snapshot of existing room handles matching [`BroadcastMap`] clone semantics.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Independent shard map sharing existing rooms but isolating later insertions.
+    pub(crate) fn clone_snapshot(&self) -> Self {
+        let Self { shards } = self;
+        let cloned: Box<[WsShard; WS_SHARD_COUNT]> = Box::new(from_fn(|idx: usize| {
+            let entries: WsShardMap = shards[idx]
+                .map
+                .read()
+                .map(|guard: RwLockReadGuard<'_, WsShardMap>| guard.clone())
+                .unwrap_or_default();
+            WsShard {
+                map: RwLock::new(entries),
+            }
+        }));
+        Self { shards: cloned }
+    }
+
+    /// Subscribes a connection to `key`, creating a zero-ring room on demand.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Arc<Self>` - Shared sparse hub interior.
+    /// - `&str` - Room key.
+    /// - `usize` - Maximum unread message capacity for newly created rooms.
+    ///
+    /// # Returns
+    ///
+    /// - `SparseWsSubscription` - Active subscription handle.
+    pub(crate) fn subscribe(self: &Arc<Self>, key: &str, capacity: usize) -> SparseWsSubscription {
+        let Self { shards } = self.as_ref();
+        let shard_idx: usize = ws_shard_index(key);
+        let shard: &RwLock<WsShardMap> = &shards[shard_idx].map;
+        let (room_key, room): (Arc<str>, Arc<WsRoom>) = if let Ok(read_map) = shard.read()
+            && let Some((existing_key, existing_room)) = read_map.get_key_value(key)
+        {
+            (Arc::clone(existing_key), Arc::clone(existing_room))
+        } else if let Ok(mut write_map) = shard.write() {
+            if let Some((existing_key, existing_room)) = write_map.get_key_value(key) {
+                (Arc::clone(existing_key), Arc::clone(existing_room))
+            } else {
+                let created_key: Arc<str> = Arc::from(key);
+                let created_room: Arc<WsRoom> = Arc::new(WsRoom {
+                    subscribers: AtomicUsize::new(0),
+                    notify: Notify::new(),
+                    ring: Mutex::new(WsRoomRing::new(capacity)),
+                });
+                let _: Option<Arc<WsRoom>> =
+                    write_map.insert(Arc::clone(&created_key), Arc::clone(&created_room));
+                (created_key, created_room)
+            }
+        } else {
+            let created_key: Arc<str> = Arc::from(key);
+            let created_room: Arc<WsRoom> = Arc::new(WsRoom {
+                subscribers: AtomicUsize::new(0),
+                notify: Notify::new(),
+                ring: Mutex::new(WsRoomRing::new(capacity)),
+            });
+            (created_key, created_room)
+        };
+        let cursor: u64 = room
+            .ring
+            .lock()
+            .map(|mut ring: MutexGuard<'_, WsRoomRing>| ring.subscribe())
+            .unwrap_or(0);
+        room.subscribers.fetch_add(1, Ordering::Release);
+        SparseWsSubscription {
+            key: room_key,
+            room,
+            hub: Arc::clone(self),
+            cursor,
+        }
+    }
+
+    /// Returns the number of active sparse-hub connections in `key`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Room key to inspect.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active connection count (`0` when room does not exist).
+    #[inline]
+    pub(crate) fn receiver_count(&self, key: &str) -> usize {
+        let Self { shards } = self;
+        let shard_idx: usize = ws_shard_index(key);
+        shards[shard_idx]
+            .map
+            .read()
+            .ok()
+            .and_then(|map: RwLockReadGuard<'_, WsShardMap>| {
+                map.get(key)
+                    .map(|room: &Arc<WsRoom>| room.subscribers.load(Ordering::Acquire))
+            })
+            .unwrap_or(0)
+    }
+
+    /// Encodes `payload` once into RFC 6455 wire frames and fans out zero-copy to `key` if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Target room key.
+    /// - `&[u8]` - Raw payload bytes to frame once and broadcast.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - `Some(receiver_count)` when delivered, or `None` if no active room exists.
+    #[inline]
+    pub(crate) fn try_send_payload(&self, key: &str, payload: &[u8]) -> Option<usize> {
+        let Self { shards } = self;
+        let shard_idx: usize = ws_shard_index(key);
+        let room: Arc<WsRoom> = shards[shard_idx]
+            .map
+            .read()
+            .ok()
+            .and_then(|map: RwLockReadGuard<'_, WsShardMap>| map.get(key).cloned())?;
+        if room.subscribers.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let frame: Arc<[u8]> = build_ws_server_frames(payload);
+        let delivered: usize = room
+            .ring
+            .lock()
+            .map(|mut ring: MutexGuard<'_, WsRoomRing>| ring.push(frame))
+            .unwrap_or(0);
+        if delivered > 0 {
+            room.notify.notify_waiters();
+            return Some(delivered);
+        }
+        None
+    }
+
+    /// Counts total active rooms across all shards for diagnostics.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of active sparse rooms.
+    pub(crate) fn room_count(&self) -> usize {
+        let Self { shards } = self;
+        let mut total: usize = 0;
+        for shard in shards.iter() {
+            if let Ok(map) = shard.map.read() {
+                total += map.len();
+            }
+        }
+        total
+    }
+}
+
+/// Snapshot-cloning implementation for [`SparseWsHub`].
+impl Clone for SparseWsHub {
+    /// Clones existing room entries while keeping future insertions independent.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Snapshot clone of this sparse hub.
+    fn clone(&self) -> Self {
+        let Self { inner } = self;
+        let next: OnceLock<Arc<SparseWsHubInner>> = OnceLock::new();
+        if let Some(existing) = inner.get() {
+            let _: Result<(), Arc<SparseWsHubInner>> =
+                next.set(Arc::new(existing.clone_snapshot()));
+        }
+        Self { inner: next }
+    }
+}
+
+/// Inherent implementation of [`SparseWsHub`].
+impl SparseWsHub {
+    /// Subscribes to `key`, lazily initializing the 64-shard hub on first use.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Room key.
+    /// - `usize` - Bounded unread capacity for newly created rooms.
+    ///
+    /// # Returns
+    ///
+    /// - `SparseWsSubscription` - Active sparse subscription handle.
+    #[inline]
+    pub(crate) fn subscribe(&self, key: &str, capacity: usize) -> SparseWsSubscription {
+        let Self { inner } = self;
+        let hub: &Arc<SparseWsHubInner> = inner.get_or_init(|| Arc::new(SparseWsHubInner::new()));
+        hub.subscribe(key, capacity)
+    }
+
+    /// Returns active connection count in `key` without initializing the hub if unused.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Room key.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active connection count.
+    #[inline]
+    pub(crate) fn receiver_count(&self, key: &str) -> usize {
+        let Self { inner } = self;
+        inner
+            .get()
+            .map_or(0, |hub: &Arc<SparseWsHubInner>| hub.receiver_count(key))
+    }
+
+    /// Broadcasts `payload` to `key` if the sparse hub has active subscribers for that room.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Target room key.
+    /// - `&[u8]` - Raw payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Delivered receiver count, or `None` when absent.
+    #[inline]
+    pub(crate) fn try_send_payload(&self, key: &str, payload: &[u8]) -> Option<usize> {
+        let Self { inner } = self;
+        inner
+            .get()
+            .and_then(|hub: &Arc<SparseWsHubInner>| hub.try_send_payload(key, payload))
+    }
+
+    /// Returns total active sparse rooms for debug formatting.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Active sparse room count.
+    pub(crate) fn room_count(&self) -> usize {
+        let Self { inner } = self;
+        inner
+            .get()
+            .map_or(0, |hub: &Arc<SparseWsHubInner>| hub.room_count())
+    }
+}
+
+/// Inherent implementation of [`SparseWsSubscription`].
+impl SparseWsSubscription {
+    /// Attempts to receive one ready pre-framed message without awaiting.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<WsRoomRecv>` - Next frame/event, or `None` when caught up.
+    #[inline]
+    pub(crate) fn try_recv(&mut self) -> Option<WsRoomRecv> {
+        let Self { room, cursor, .. } = self;
+        match room.ring.lock() {
+            Ok(mut ring) => ring.try_pop(cursor),
+            Err(_) => Some(WsRoomRecv::Closed),
+        }
+    }
+
+    /// Awaits the next pre-framed message using zero-lost-wakeup notification.
+    ///
+    /// # Returns
+    ///
+    /// - `WsRoomRecv` - Next pre-framed message, lag marker, or closure.
+    pub(crate) async fn recv(&mut self) -> WsRoomRecv {
+        loop {
+            if let Some(item) = self.try_recv() {
+                return item;
+            }
+            let Self { room, cursor, .. } = self;
+            let notified: Notified<'_> = room.notify.notified();
+            let mut pinned: Pin<&mut Notified<'_>> = pin!(notified);
+            pinned.as_mut().enable();
+            if let Some(item) = match room.ring.lock() {
+                Ok(mut ring) => ring.try_pop(cursor),
+                Err(_) => Some(WsRoomRecv::Closed),
+            } {
+                return item;
+            }
+            pinned.await;
+        }
+    }
+
+    /// Drains additional ready pre-framed messages into `out` under one ring lock up to `max_bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination coalesced wire buffer.
+    /// - `usize` - Maximum total bytes to accumulate in `out`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if the room closed after draining, `false` otherwise.
+    #[inline]
+    pub(crate) fn drain_queued_into(&mut self, out: &mut Vec<u8>, max_bytes: usize) -> bool {
+        let Self { room, cursor, .. } = self;
+        let Ok(mut ring) = room.ring.lock() else {
+            return true;
+        };
+        while out.len() < max_bytes {
+            match ring.try_pop(cursor) {
+                Some(WsRoomRecv::Frame(frame)) => out.extend_from_slice(&frame),
+                Some(WsRoomRecv::Lagged) => continue,
+                Some(WsRoomRecv::Closed) => return true,
+                None => break,
+            }
+        }
+        false
+    }
+}
+
+/// Releases unread ring entries and evicts empty rooms when the last subscriber disconnects.
+impl Drop for SparseWsSubscription {
+    /// Decrements room occupancy and removes empty rooms from the shard map.
+    fn drop(&mut self) {
+        let Self {
+            key,
+            room,
+            hub,
+            cursor,
+        } = self;
+        if let Ok(mut ring) = room.ring.lock() {
+            ring.unsubscribe(*cursor);
+        }
+        if room.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        let shard_idx: usize = ws_shard_index(key);
+        if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
+            && let Some(current) = write_map.get(key.as_ref())
+            && Arc::ptr_eq(current, room)
+            && current.subscribers.load(Ordering::Acquire) == 0
+        {
+            let _: Option<Arc<WsRoom>> = write_map.remove(key.as_ref());
+        }
+    }
+}
+
+/// Snapshot-cloning implementation for [`WebSocket`].
+impl Clone for WebSocket {
+    /// Clones both the legacy broadcast map and sparse room hub snapshots.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Snapshot clone preserving existing rooms while isolating future insertions.
+    fn clone(&self) -> Self {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        Self {
+            broadcast_map: broadcast_map.clone(),
+            sparse_hub: sparse_hub.clone(),
+        }
+    }
+}
+
+/// Debug formatting for [`WebSocket`].
+impl Debug for WebSocket {
+    /// Formats the inner broadcast map and active sparse room count.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        formatter
+            .debug_struct(WS_DEBUG_STRUCT_NAME)
+            .field(WS_DEBUG_BROADCAST_FIELD, broadcast_map)
+            .field(WS_DEBUG_SPARSE_ROOMS_FIELD, &sparse_hub.room_count())
+            .finish()
+    }
+}
+
 /// Inherent implementation of [`WebSocket`].
 impl WebSocket {
     /// Creates a new WebSocket instance.
@@ -2625,8 +3246,15 @@ impl WebSocket {
     where
         B: BroadcastTypeTrait,
     {
-        broadcast_type
-            .with_key(|key: &str| self.get_broadcast_map().receiver_count(key).unwrap_or(0))
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        broadcast_type.with_key(|key: &str| {
+            sparse_hub
+                .receiver_count(key)
+                .saturating_add(broadcast_map.receiver_count(key).unwrap_or(0))
+        })
     }
 
     /// Calculates the receiver count before a connection is established.
@@ -2677,6 +3305,71 @@ impl WebSocket {
         count.clamp(1, usize::MAX) - 1
     }
 
+    /// Sends raw owned bytes to both the sparse room hub and legacy broadcast map for `key`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Pre-formatted room key.
+    /// - `Vec<u8>` - Owned payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<usize>, SendError<Vec<u8>>>` - Delivered receiver count, `None`, or `SendError`.
+    #[inline]
+    fn try_send_by_key(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+    ) -> Result<Option<usize>, SendError<Vec<u8>>> {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        let sparse_sent: Option<usize> = sparse_hub.try_send_payload(key, &data);
+        let legacy_exists: bool = broadcast_map.receiver_count(key).is_some();
+        if !legacy_exists {
+            return Ok(sparse_sent);
+        }
+        match broadcast_map.try_send(key, data) {
+            Ok(Some(legacy_count)) => Ok(Some(sparse_sent.unwrap_or(0) + legacy_count)),
+            Ok(None) => Ok(sparse_sent),
+            Err(err) => match sparse_sent {
+                Some(sparse_count) => Ok(Some(sparse_count)),
+                None => Err(err),
+            },
+        }
+    }
+
+    /// Sends a borrowed payload slice to `key` without cloning when no legacy broadcast channel exists.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Pre-formatted room key.
+    /// - `&[u8]` - Borrowed payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<usize>, SendError<Vec<u8>>>` - Delivered receiver count, `None`, or `SendError`.
+    #[inline]
+    fn try_send_slice(&self, key: &str, data: &[u8]) -> Result<Option<usize>, SendError<Vec<u8>>> {
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        let sparse_sent: Option<usize> = sparse_hub.try_send_payload(key, data);
+        if broadcast_map.receiver_count(key).is_none() {
+            return Ok(sparse_sent);
+        }
+        match broadcast_map.try_send(key, data.to_vec()) {
+            Ok(Some(legacy_count)) => Ok(Some(sparse_sent.unwrap_or(0) + legacy_count)),
+            Ok(None) => Ok(sparse_sent),
+            Err(err) => match sparse_sent {
+                Some(sparse_count) => Ok(Some(sparse_count)),
+                None => Err(err),
+            },
+        }
+    }
+
     /// Sends data to all active receivers for a given broadcast type.
     ///
     /// # Type Parameters
@@ -2702,7 +3395,7 @@ impl WebSocket {
         T: Into<Vec<u8>>,
         B: BroadcastTypeTrait,
     {
-        broadcast_type.with_key(|key: &str| self.get_broadcast_map().try_send(key, data.into()))
+        broadcast_type.with_key(|key: &str| self.try_send_by_key(key, data.into()))
     }
 
     /// Sends data to all active receivers for a given broadcast type.
@@ -2733,6 +3426,154 @@ impl WebSocket {
         B: BroadcastTypeTrait,
     {
         self.try_send(broadcast_type, data).unwrap()
+    }
+
+    /// Runs the legacy broadcast-map loop when an external caller pre-created the room in `broadcast_map`.
+    ///
+    /// Kept cold and boxed out of [`Self::run`] so normal sparse connections never reserve space for
+    /// `tokio::sync::broadcast::Receiver` inside their idle task future, and without double-registering
+    /// the connection in `sparse_hub`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active WebSocket client stream.
+    /// - `&mut Context` - Active connection context.
+    /// - `String` - Room key owned for cleanup after the receiver drops.
+    /// - `Receiver<Vec<u8>>` - Pre-existing legacy broadcast receiver.
+    /// - `ServerHookHandler` - Connected hook handler.
+    /// - `(ServerHookHandler, ServerHookHandler, ServerHookHandler)` - Request, sended, and closed hooks.
+    #[cold]
+    async fn run_legacy_connection(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        key: String,
+        mut legacy_rx: Receiver<Vec<u8>>,
+        connected_hook: ServerHookHandler,
+        hooks: (ServerHookHandler, ServerHookHandler, ServerHookHandler),
+    ) {
+        let (request_hook, sended_hook, closed_hook): (
+            ServerHookHandler,
+            ServerHookHandler,
+            ServerHookHandler,
+        ) = hooks;
+        let Self { broadcast_map, .. } = self;
+        let mut closed_called: bool = false;
+        let connected: bool = connected_hook(stream, ctx).await.is_continue();
+        drop(connected_hook);
+        if connected {
+            loop {
+                tokio::select! {
+                    request_res = stream.try_get_websocket_request() => {
+                        if let Ok(body) = request_res {
+                            ctx.get_mut_request().set_body(body);
+                            let is_reject: bool = request_hook(stream, ctx).await.is_reject();
+                            let is_err: bool =
+                                self.try_send_slice(&key, ctx.get_response().get_body()).is_err();
+                            if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
+                                break;
+                            }
+                        } else {
+                            closed_called = true;
+                            ctx.get_mut_response().get_mut_body().clear();
+                            closed_hook(stream, ctx).await;
+                            if !ctx.get_response().get_body().is_empty() {
+                                let _: Result<Option<usize>, SendError<Vec<u8>>> =
+                                    self.try_send_slice(&key, ctx.get_response().get_body());
+                                let _: Status = sended_hook(stream, ctx).await;
+                            }
+                            break;
+                        }
+                    },
+                    msg_res = legacy_rx.recv() => {
+                        match msg_res {
+                            Ok(raw) => {
+                                if !send_legacy_ws_frames(stream, &mut legacy_rx, raw).await {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        }
+        if !closed_called {
+            ctx.get_mut_response().get_mut_body().clear();
+            closed_hook(stream, ctx).await;
+            if !ctx.get_response().get_body().is_empty() {
+                let body: Vec<u8> = take(ctx.get_mut_response().get_mut_body());
+                let _: Result<Option<usize>, SendError<Vec<u8>>> = self.try_send_by_key(&key, body);
+            }
+        }
+        drop(legacy_rx);
+        if broadcast_map.receiver_count(&key) == Some(0) {
+            let _: Option<Broadcast<Vec<u8>>> = broadcast_map.unsubscribe(&key);
+        }
+        stream.set_closed(true);
+    }
+
+    /// Runs the primary zero-idle-ring WebSocket loop without retaining legacy broadcast channel state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active WebSocket client stream.
+    /// - `&mut Context` - Active connection context.
+    /// - `&mut SparseWsSubscription` - Sparse room subscription.
+    /// - `(&ServerHookHandler, &ServerHookHandler, &ServerHookHandler)` - Request, sended, and closed hooks.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `closed_hook` was already invoked inside the loop.
+    async fn run_sparse_loop(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        sub: &mut SparseWsSubscription,
+        hooks: (&ServerHookHandler, &ServerHookHandler, &ServerHookHandler),
+    ) -> bool {
+        let (request_hook, sended_hook, closed_hook): (
+            &ServerHookHandler,
+            &ServerHookHandler,
+            &ServerHookHandler,
+        ) = hooks;
+        loop {
+            tokio::select! {
+                request_res = stream.try_get_websocket_request() => {
+                    if let Ok(body) = request_res {
+                        ctx.get_mut_request().set_body(body);
+                        let is_reject: bool = request_hook(stream, ctx).await.is_reject();
+                        let is_err: bool = self
+                            .try_send_slice(&sub.key, ctx.get_response().get_body())
+                            .is_err();
+                        if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
+                            return false;
+                        }
+                    } else {
+                        ctx.get_mut_response().get_mut_body().clear();
+                        closed_hook(stream, ctx).await;
+                        if !ctx.get_response().get_body().is_empty() {
+                            let _: Result<Option<usize>, SendError<Vec<u8>>> =
+                                self.try_send_slice(&sub.key, ctx.get_response().get_body());
+                            let _: Status = sended_hook(stream, ctx).await;
+                        }
+                        return true;
+                    }
+                },
+                recv_step = sub.recv() => {
+                    match recv_step {
+                        WsRoomRecv::Frame(frame) => {
+                            if !send_sparse_ws_frame(stream, sub, frame).await {
+                                return false;
+                            }
+                        }
+                        WsRoomRecv::Lagged => continue,
+                        WsRoomRecv::Closed => return false,
+                    }
+                }
+            }
+        }
     }
 
     /// Runs the WebSocket connection, handling incoming requests and outgoing messages.
@@ -2767,79 +3608,44 @@ impl WebSocket {
             stream.set_closed(true);
             return;
         }
-        let key: String = BroadcastType::get_key(broadcast_type);
-        let mut receiver: Receiver<Vec<u8>> =
-            self.get_broadcast_map().subscribe_or_insert(&key, capacity);
+        let Self {
+            broadcast_map,
+            sparse_hub,
+        } = self;
+        let legacy_choice: Option<(String, Receiver<Vec<u8>>)> =
+            broadcast_type.with_key(|key: &str| {
+                broadcast_map
+                    .subscribe(key)
+                    .map(|rx: Receiver<Vec<u8>>| (key.to_owned(), rx))
+            });
+        if let Some((legacy_key, legacy_rx)) = legacy_choice {
+            drop(broadcast_type);
+            Box::pin(self.run_legacy_connection(
+                stream,
+                ctx,
+                legacy_key,
+                legacy_rx,
+                connected_hook,
+                (request_hook, sended_hook, closed_hook),
+            ))
+            .await;
+            return;
+        }
+        let mut sub: SparseWsSubscription =
+            broadcast_type.with_key(|key: &str| sparse_hub.subscribe(key, capacity));
+        drop(broadcast_type);
         let mut closed_called: bool = false;
-        let mut frame_buf: Vec<u8> = Vec::new();
-        if connected_hook(stream, ctx).await.is_continue() {
-            loop {
-                tokio::select! {
-                    request_res = stream.try_get_websocket_request() => {
-                        if let Ok(body) = request_res {
-                            ctx.get_mut_request().set_body(body);
-                            let is_reject: bool = request_hook(stream, ctx).await.is_reject();
-                            let body: Vec<u8> = ctx.get_response().get_body().clone();
-                            let is_err: bool = self.get_broadcast_map().try_send(&key, body).is_err();
-                            if is_err || sended_hook(stream, ctx).await.is_reject() || is_reject {
-                                break;
-                            }
-                        } else {
-                            closed_called = true;
-                            ctx.get_mut_response().get_mut_body().clear();
-                            closed_hook(stream, ctx).await;
-                            if !ctx.get_response().get_body().is_empty() {
-                                let body: Vec<u8> = ctx.get_response().get_body().clone();
-                                let _: Result<Option<usize>, SendError<Vec<u8>>> =
-                                    self.get_broadcast_map().try_send(&key, body);
-                                let _: Status = sended_hook(stream, ctx).await;
-                            }
-                            break;
-                        }
-                    },
-                    msg_res = receiver.recv() => {
-                        match msg_res {
-                            Ok(msg) => {
-                                frame_buf.clear();
-                                let queued: usize = receiver.len().min(WS_COALESCE_EST_MAX_MSGS);
-                                let est: usize = msg
-                                    .len()
-                                    .saturating_add(4)
-                                    .saturating_mul(queued + 1)
-                                    .min(WS_COALESCE_MAX_BYTES);
-                                if frame_buf.capacity() < est {
-                                    frame_buf.reserve_exact(est);
-                                }
-                                append_ws_server_frames(&msg, &mut frame_buf);
-                                let mut closed_after_send: bool = false;
-                                while frame_buf.len() < WS_COALESCE_MAX_BYTES {
-                                    match receiver.try_recv() {
-                                        Ok(next_msg) => {
-                                            append_ws_server_frames(&next_msg, &mut frame_buf);
-                                        }
-                                        Err(TryRecvError::Lagged(_)) => continue,
-                                        Err(TryRecvError::Empty) => break,
-                                        Err(TryRecvError::Closed) => {
-                                            closed_after_send = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                let send_ok: bool = stream.try_send(&frame_buf).await.is_ok();
-                                if frame_buf.capacity() > WS_FRAME_BUF_MAX_RETAIN {
-                                    frame_buf = Vec::new();
-                                }
-                                if send_ok && !closed_after_send {
-                                    continue;
-                                }
-                                break;
-                            }
-                            Err(RecvError::Lagged(_)) => continue,
-                            Err(RecvError::Closed) => break,
-                        }
-                    }
-                }
-            }
+        let connected: bool = connected_hook(stream, ctx).await.is_continue();
+        drop(connected_hook);
+        if connected {
+            closed_called = self
+                .run_sparse_loop(
+                    stream,
+                    ctx,
+                    &mut sub,
+                    (&request_hook, &sended_hook, &closed_hook),
+                )
+                .await;
         }
         if !closed_called {
             ctx.get_mut_response().get_mut_body().clear();
@@ -2847,12 +3653,13 @@ impl WebSocket {
             if !ctx.get_response().get_body().is_empty() {
                 let body: Vec<u8> = take(ctx.get_mut_response().get_mut_body());
                 let _: Result<Option<usize>, SendError<Vec<u8>>> =
-                    self.get_broadcast_map().try_send(&key, body);
+                    self.try_send_by_key(&sub.key, body);
             }
         }
-        drop(receiver);
-        if self.get_broadcast_map().receiver_count(&key) == Some(0) {
-            let _: Option<Broadcast<Vec<u8>>> = self.get_broadcast_map().unsubscribe(&key);
+        let key: Arc<str> = Arc::clone(&sub.key);
+        drop(sub);
+        if broadcast_map.receiver_count(key.as_ref()) == Some(0) {
+            let _: Option<Broadcast<Vec<u8>>> = broadcast_map.unsubscribe(key.as_ref());
         }
         stream.set_closed(true);
     }

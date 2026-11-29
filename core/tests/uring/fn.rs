@@ -23,10 +23,10 @@ fn with_uring_slot(check: impl FnOnce(&mut UringTcpTransport)) -> bool {
     let slot: UringConnSlot = UringConnSlot {
         fd: server.as_raw_fd(),
         connection_id: 1,
-        read_buf: vec![0; URING_IO_BUF_SIZE].into_boxed_slice(),
+        read_buf: Some(vec![0; URING_IO_BUF_SIZE].into_boxed_slice()),
         read_pos: 0,
         read_len: 0,
-        write_buf: vec![0; URING_IO_BUF_SIZE].into_boxed_slice(),
+        write_buf: Some(vec![0; URING_IO_BUF_SIZE].into_boxed_slice()),
         write_pos: 0,
         write_len: 0,
         pending_write: Vec::new(),
@@ -145,7 +145,7 @@ fn uring_linked_close_retains_the_fd_until_completion() {
             let reactor: &mut UringReactor = guard.as_mut().unwrap();
             let slot: &mut UringConnSlot = reactor.slots[0].as_mut().unwrap();
             let fd: RawFd = slot.fd;
-            slot.write_buf[..4].copy_from_slice(b"test");
+            slot.write_buf.as_mut().unwrap()[..4].copy_from_slice(b"test");
             slot.write_len = 4;
             slot.send_staged = true;
             slot.closing = true;
@@ -167,7 +167,7 @@ fn uring_partial_linked_send_survives_a_cancelled_close() {
             let reactor: &mut UringReactor = guard.as_mut().unwrap();
             let slot: &mut UringConnSlot = reactor.slots[0].as_mut().unwrap();
             let fd: RawFd = slot.fd;
-            slot.write_buf[..8].copy_from_slice(b"abcdefgh");
+            slot.write_buf.as_mut().unwrap()[..8].copy_from_slice(b"abcdefgh");
             slot.write_len = 8;
             slot.send_inflight = true;
             slot.close_inflight = true;
@@ -293,7 +293,7 @@ fn uring_flush_prefetches_receive_without_reporting_early_success() {
         URING_REACTOR.with(|cell: &RefCell<Option<UringReactor>>| {
             let mut guard: RefMut<'_, Option<UringReactor>> = cell.borrow_mut();
             let slot: &mut UringConnSlot = guard.as_mut().unwrap().slots[0].as_mut().unwrap();
-            slot.write_buf[..4].copy_from_slice(b"test");
+            slot.write_buf.as_mut().unwrap()[..4].copy_from_slice(b"test");
             slot.write_len = 4;
             slot.send_staged = true;
         });
@@ -389,7 +389,7 @@ fn uring_reused_slot_rejects_a_retained_connection_identity() {
         URING_REACTOR.with(|cell: &RefCell<Option<UringReactor>>| {
             let mut guard: RefMut<'_, Option<UringReactor>> = cell.borrow_mut();
             let slot: &mut UringConnSlot = guard.as_mut().unwrap().slots[0].as_mut().unwrap();
-            slot.read_buf[..4].copy_from_slice(b"hide");
+            slot.read_buf.as_mut().unwrap()[..4].copy_from_slice(b"hide");
             slot.read_len = 4;
         });
         let mut stale: UringTcpTransport = UringTcpTransport {

@@ -583,3 +583,58 @@ async fn a_second_server_cannot_join_an_existing_tcp_or_quic_listener() {
         );
     }
 }
+
+#[tokio::test]
+async fn tls_idle_transport_reclaims_record_buffers_between_messages() {
+    let std_listener: TcpListener = TcpListener::bind((LOOPBACK_HOST, 0)).unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let port: u16 = std_listener.local_addr().unwrap().port();
+    let config: Arc<rustls::ServerConfig> =
+        build_stream_tls_config(&trusted_tls_config(), &ServerProtocol::Http1).unwrap();
+    let (idle_tx, idle_rx): (Sender<[usize; 3]>, Receiver<[usize; 3]>) =
+        tokio::sync::oneshot::channel();
+    let serving: JoinHandle<()> = spawn(async move {
+        let (tcp, _): (TcpStream, SocketAddr) = tokio::net::TcpListener::from_std(std_listener)
+            .unwrap()
+            .accept()
+            .await
+            .unwrap();
+        let mut transport: TlsTransport = accept_unbuffered_tls(config, tcp).await.unwrap();
+        let mut first: [u8; 5] = [0; 5];
+        transport.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"hello");
+        transport.write_all(b"world").await.unwrap();
+        transport.flush().await.unwrap();
+        let mut probe_buf: [u8; 16] = [0; 16];
+        let is_pending: bool = poll_fn(|cx: &mut task::Context<'_>| {
+            let mut rb: ReadBuf<'_> = ReadBuf::new(&mut probe_buf);
+            Poll::Ready(Pin::new(&mut transport).poll_read(cx, &mut rb).is_pending())
+        })
+        .await;
+        assert!(is_pending);
+        let caps: [usize; 3] = transport.retained_buffer_capacities();
+        idle_tx.send(caps).unwrap();
+        let mut second: [u8; 5] = [0; 5];
+        transport.read_exact(&mut second).await.unwrap();
+        assert_eq!(&second, b"again");
+        transport.write_all(b"ok!").await.unwrap();
+        transport.shutdown().await.unwrap();
+    });
+    let mut client: TlsStream<TcpStream> = connect_tls(port, ALPN_HTTP1).await.unwrap();
+    client.write_all(b"hello").await.unwrap();
+    client.flush().await.unwrap();
+    let mut reply: [u8; 5] = [0; 5];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"world");
+    let caps: [usize; 3] = timeout(Duration::from_secs(2), idle_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(caps, [0, 0, 0]);
+    client.write_all(b"again").await.unwrap();
+    client.flush().await.unwrap();
+    let mut final_reply: [u8; 3] = [0; 3];
+    client.read_exact(&mut final_reply).await.unwrap();
+    assert_eq!(&final_reply, b"ok!");
+    serving.await.unwrap();
+}

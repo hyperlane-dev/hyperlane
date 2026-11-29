@@ -1,13 +1,31 @@
 use super::*;
 
-/// Result of inspecting buffered WebSocket wire bytes.
+/// Result of inspecting buffered or freshly read WebSocket wire bytes.
 pub(crate) enum WebSocketParseStep {
     /// More bytes must be read from the transport before a frame completes.
     NeedMore,
+    /// Peer closed the transport cleanly with zero bytes read.
+    Eof,
     /// A complete data message payload was reassembled and validated.
     Message(Vec<u8>),
     /// A control ping frame arrived and requires a matching pong reply.
     Ping(Vec<u8>),
+}
+
+/// Reusable connection-scoped timeout slot shared between HTTP/1.1 and WebSocket idle waits.
+#[derive(Debug)]
+pub(super) enum StreamTimer {
+    /// No active timer allocated.
+    None,
+    /// Reusable Tokio `Sleep` timer used by HTTP/1.1 keep-alive and short sub-second timeouts.
+    Sleep(Pin<Box<Sleep>>),
+    /// Shared staggered heartbeat receiver used by long-lived idle WebSocket connections.
+    WsHeartbeat {
+        /// Shared phase-bucketed watch receiver firing once per adjusted timeout interval.
+        rx: Receiver<u64>,
+        /// Interval in milliseconds for which `rx` was subscribed.
+        interval_ms: u64,
+    },
 }
 
 /// Outcome of the zero-pool stack-buffer HTTP/1.1 read fast path.

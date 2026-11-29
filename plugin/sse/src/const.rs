@@ -94,6 +94,24 @@ pub(crate) const SSE_RETRY_HINT_STACK_CAP: usize = 64;
 /// Maximum bytes coalesced per single wire send in [`SseStream::serve_subscription`].
 pub(crate) const SSE_COALESCE_MAX_BYTES: usize = 32 * 1024;
 
+/// Maximum heap capacity retained when returning a scratch coalesce buffer to the worker pool.
+pub(crate) const SSE_COALESCE_MAX_RETAIN: usize = 64 * 1024;
+
+/// Maximum number of reusable coalesce buffers cached per worker thread.
+pub(crate) const SSE_MAX_POOLED_COALESCE_BUFS: usize = 16;
+
+/// Number of staggered phase buckets in a shared [`SseHeartbeatWheel`] preventing thundering herds.
+pub(crate) const SSE_HEARTBEAT_BUCKETS: usize = 16;
+
+/// Minimum heartbeat interval in milliseconds that enables multi-bucket phase staggering.
+pub(crate) const SSE_HEARTBEAT_MULTI_BUCKET_MIN_MS: u64 = 256;
+
+/// Microseconds per millisecond for exact multi-bucket heartbeat step calculation.
+pub(crate) const SSE_MICROS_PER_MS: u64 = 1_000;
+
+/// Minimum step duration in microseconds for a shared heartbeat timer.
+pub(crate) const SSE_HEARTBEAT_MIN_STEP_MICROS: u64 = 1_000;
+
 /// Two-digit ASCII decimal lookup pairs for `00..=99`.
 pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 10111213141516171819\

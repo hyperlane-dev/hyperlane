@@ -44,17 +44,17 @@ pub struct RequestConfig {
 #[derive(Clone, Data, Debug, Deserialize, DisplayDebug, Eq, PartialEq, Serialize)]
 pub struct Request {
     /// HTTP request method.
-    pub(crate) method: Method,
+    pub(crate) method: RequestMethod,
     /// Request host.
-    pub(crate) host: String,
+    pub(crate) host: RequestHost,
     /// HTTP protocol version.
-    pub(crate) version: HttpVersion,
+    pub(crate) version: RequestVersion,
     /// Request path.
-    pub(crate) path: String,
+    pub(crate) path: RequestPath,
     /// URL query parameters.
     pub(crate) querys: RequestQuerys,
     /// HTTP headers collection.
     pub(crate) headers: RequestHeaders,
     /// Request body content.
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: RequestBody,
 }

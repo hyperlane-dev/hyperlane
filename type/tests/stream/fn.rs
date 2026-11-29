@@ -1117,3 +1117,56 @@ async fn websocket_rejects_half_closed_partial_frame_without_hanging() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn websocket_keeps_parser_state_unallocated_when_idle_and_replies_to_ping() {
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut stream: Stream = Stream::from_transport(
+        TestTransport::new(server),
+        RequestConfig::low_security(),
+        false,
+    );
+    let mut idle_read: Pin<Box<dyn Future<Output = Result<Vec<u8>, RequestError>> + '_>> =
+        Box::pin(stream.try_get_websocket_request());
+    assert!(
+        poll_fn(|cx: &mut Context<'_>| Poll::Ready(idle_read.as_mut().poll(cx).is_pending())).await
+    );
+    drop(idle_read);
+    assert!(!stream.has_websocket_state());
+    let mut wire: Vec<u8> = vec![0x89, 0x04, b'p', b'i', b'n', b'g'];
+    wire.extend(WebSocketFrame::create_frame_list(b"hello").concat());
+    client.write_all(&wire).await.unwrap();
+    let msg: Vec<u8> = timeout(Duration::from_secs(1), stream.try_get_websocket_request())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg, b"hello");
+    assert!(!stream.has_websocket_state());
+    let mut pong: [u8; 6] = [0u8; 6];
+    let n: usize = timeout(Duration::from_secs(1), client.read_exact(&mut pong))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 6);
+    assert_eq!(pong, [0x8A, 0x04, b'p', b'i', b'n', b'g']);
+}
+
+#[tokio::test]
+async fn websocket_short_read_timeout_emits_ping_then_times_out() {
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut cfg: RequestConfig = RequestConfig::default();
+    cfg.set_read_timeout_ms(60);
+    let mut stream: Stream = Stream::from_transport(TestTransport::new(server), cfg, false);
+    let read_res: Result<Vec<u8>, RequestError> =
+        timeout(Duration::from_secs(1), stream.try_get_websocket_request())
+            .await
+            .unwrap();
+    assert!(matches!(read_res, Err(RequestError::ReadTimeout(_))));
+    let mut ping: [u8; 2] = [0u8; 2];
+    let n: usize = timeout(Duration::from_secs(1), client.read_exact(&mut ping))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(ping, PING_FRAME);
+}

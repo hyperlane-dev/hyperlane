@@ -267,9 +267,65 @@ impl AsyncBufRead for PooledReader<'_> {
     }
 }
 
+/// Inherent implementation of [`WsHeartbeatWheel`].
+impl WsHeartbeatWheel {
+    /// Creates a new staggered heartbeat wheel with `bucket_count` watch channels.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of phase buckets.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized active heartbeat wheel.
+    pub(crate) fn new(bucket_count: usize) -> Self {
+        let mut buckets: Vec<Sender<u64>> = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            let (tx, _): (Sender<u64>, Receiver<u64>) = watch::channel(0u64);
+            buckets.push(tx);
+        }
+        Self {
+            buckets: buckets.into_boxed_slice(),
+            phase: AtomicUsize::new(0),
+            alive: AtomicBool::new(true),
+        }
+    }
+
+    /// Subscribes to the phase bucket farthest from the next tick.
+    ///
+    /// # Returns
+    ///
+    /// - `Receiver<u64>` - Watch receiver positioned on the most recently ticked phase bucket.
+    #[inline]
+    pub(crate) fn subscribe_staggered(&self) -> Receiver<u64> {
+        let Self { buckets, phase, .. } = self;
+        let len: usize = buckets.len();
+        let cur: usize = phase.load(Ordering::Acquire);
+        let bucket_idx: usize = (cur.wrapping_add(len - 1)) % len;
+        let mut rx: Receiver<u64> = buckets[bucket_idx].subscribe();
+        let _: u64 = *rx.borrow_and_update();
+        rx
+    }
+
+    /// Counts active WebSocket heartbeat receivers across all phase buckets.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total live receivers subscribed to this wheel.
+    #[inline]
+    pub(crate) fn total_receivers(&self) -> usize {
+        let Self { buckets, .. } = self;
+        let mut total: usize = 0;
+        for bucket in buckets.iter() {
+            total += bucket.receiver_count();
+        }
+        total
+    }
+}
+
 /// Default construction for [`WebSocketReadState`].
 impl Default for WebSocketReadState {
-    /// Initializes WebSocket parsing state with an active heartbeat window.
+    /// Initializes empty WebSocket parsing state.
     ///
     /// # Returns
     ///
@@ -281,7 +337,6 @@ impl Default for WebSocketReadState {
             cursor: 0,
             full_frame: Vec::new(),
             fragment_opcode: None,
-            is_client_response: true,
         }
     }
 }
@@ -313,13 +368,14 @@ impl Stream {
             stream: Box::new(transport),
             request_config,
             closed,
+            ws_client_response: true,
             leftover: Vec::new(),
             leftover_start: 0,
             leftover_end: 0,
             line_buffer: String::new(),
             header_line_buffer: String::new(),
             websocket_state: None,
-            read_timer: None,
+            read_timer: StreamTimer::None,
         }
     }
 
@@ -700,14 +756,20 @@ impl Stream {
         let duration: Duration = Duration::from_millis(timeout_ms);
         let mut timer_slot: Option<Pin<Box<Sleep>>> = {
             let Stream { read_timer, .. } = self;
-            read_timer.take()
+            match mem::replace(read_timer, StreamTimer::None) {
+                StreamTimer::Sleep(sleep) => Some(sleep),
+                StreamTimer::None | StreamTimer::WsHeartbeat { .. } => None,
+            }
         };
         let outcome: Option<Result<(), RequestError>> = {
             let mut reading: Pin<&mut _> = pin!(self.fill_http_from_stream(request));
             poll_with_timeout(reading.as_mut(), &mut timer_slot, duration).await
         };
         let Stream { read_timer, .. } = self;
-        *read_timer = timer_slot;
+        *read_timer = match timer_slot {
+            Some(sleep) => StreamTimer::Sleep(sleep),
+            None => StreamTimer::None,
+        };
         match outcome {
             Some(result) => result,
             None => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
@@ -728,10 +790,31 @@ impl Stream {
         Ok(request)
     }
 
+    /// Sends an RFC 6455 Pong frame using a zero-allocation stack buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Unmasked Ping payload bytes (`<= 125` bytes per RFC 6455).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), RequestError>` - `Ok(())` on write and flush, or transport error.
+    #[cold]
+    async fn send_ws_pong(&mut self, payload: &[u8]) -> Result<(), RequestError> {
+        let len: usize = payload.len();
+        let mut pong: [u8; WS_PONG_STACK_CAP] = [0u8; WS_PONG_STACK_CAP];
+        pong[0] = WS_PONG_FIRST_BYTE;
+        pong[1] = len as u8;
+        pong[2..2 + len].copy_from_slice(payload);
+        self.try_send(&pong[..2 + len]).await?;
+        self.try_flush().await?;
+        Ok(())
+    }
+
     /// Parses a WebSocket request from a TCP stream.
     ///
-    /// Wraps the stream in a buffered reader and delegates to `ws_from_reader`.
-    /// If the timeout is DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS, no timeout is applied.
+    /// Uses a zero-idle-buffer pooled read fast path and a runtime-shared staggered heartbeat wheel
+    /// for long-lived idle connections while preserving RFC 6455 framing, ping/pong, and timeouts.
     ///
     /// # Returns
     ///
@@ -742,52 +825,72 @@ impl Stream {
                 HttpStatus::BadRequest,
             )));
         }
-        let config: RequestConfig = *self.get_request_config();
-        let read_timeout_ms: u64 = config.get_read_timeout_ms();
-        if self.get_mut_websocket_state().is_none() {
-            let mut buffer: Vec<u8> = mem::take(self.get_mut_leftover());
-            buffer.truncate(self.get_leftover_end());
-            buffer.drain(..self.get_leftover_start());
+        if self.get_line_buffer().capacity() > 0 {
+            self.set_line_buffer(String::new());
+        }
+        if self.get_header_line_buffer().capacity() > 0 {
+            self.set_header_line_buffer(String::new());
+        }
+        let leftover_start: usize = self.get_leftover_start();
+        let leftover_end: usize = self.get_leftover_end();
+        if leftover_start < leftover_end {
+            let leftover: Vec<u8> = mem::take(self.get_mut_leftover());
             self.set_leftover_start(0);
             self.set_leftover_end(0);
+            let unread: Vec<u8> = leftover[leftover_start..leftover_end].to_vec();
+            return_read_buffer(leftover);
             self.set_websocket_state(Some(Box::new(WebSocketReadState {
-                buffer,
+                buffer: unread,
                 ..WebSocketReadState::default()
             })));
+        } else if !self.get_leftover().is_empty() {
+            let leftover: Vec<u8> = mem::take(self.get_mut_leftover());
+            self.set_leftover_start(0);
+            self.set_leftover_end(0);
+            return_read_buffer(leftover);
         }
-        let duration_opt: Option<Duration> =
+        let read_timeout_ms: u64 = self.get_request_config().get_read_timeout_ms();
+        let adjusted_timeout_opt: Option<u64> =
             if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
                 None
             } else {
-                let adjusted_timeout_ms: u64 = (read_timeout_ms >> 1) + (read_timeout_ms & 1);
-                Some(Duration::from_millis(adjusted_timeout_ms))
+                Some((read_timeout_ms >> 1) + (read_timeout_ms & 1))
             };
         loop {
-            let parsed: Result<WebSocketParseStep, RequestError> =
-                self.try_parse_websocket_request();
-            match self.reset_websocket_state_on_error(parsed)? {
+            if self.try_get_websocket_state().is_some() {
+                let parsed: Result<WebSocketParseStep, RequestError> =
+                    self.try_parse_websocket_request();
+                match self.reset_websocket_state_on_error(parsed)? {
+                    WebSocketParseStep::Message(body) => return Ok(body),
+                    WebSocketParseStep::Ping(payload) => {
+                        let send_res: Result<(), RequestError> =
+                            Box::pin(self.send_ws_pong(&payload)).await;
+                        self.reset_websocket_state_on_error(send_res)?;
+                        continue;
+                    }
+                    WebSocketParseStep::NeedMore => {}
+                    WebSocketParseStep::Eof => {
+                        return self.reset_websocket_state_on_error(Err(
+                            RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
+                        ));
+                    }
+                }
+            }
+            let step: Result<WebSocketParseStep, RequestError> =
+                self.read_next_websocket_step(adjusted_timeout_opt).await;
+            match self.reset_websocket_state_on_error(step)? {
                 WebSocketParseStep::Message(body) => return Ok(body),
                 WebSocketParseStep::Ping(payload) => {
-                    let mut pong: Vec<u8> = Vec::with_capacity(2 + payload.len());
-                    pong.push(0x8A);
-                    pong.push(payload.len() as u8);
-                    pong.extend_from_slice(&payload);
-                    let send_result: Result<(), RequestError> =
-                        self.try_send(&pong).await.map_err(Into::into);
-                    self.reset_websocket_state_on_error(send_result)?;
-                    let flush_result: Result<(), RequestError> =
-                        self.try_flush().await.map_err(Into::into);
-                    self.reset_websocket_state_on_error(flush_result)?;
-                    continue;
+                    let send_res: Result<(), RequestError> =
+                        Box::pin(self.send_ws_pong(&payload)).await;
+                    self.reset_websocket_state_on_error(send_res)?;
                 }
                 WebSocketParseStep::NeedMore => {}
-            }
-            let read: Result<Option<usize>, RequestError> =
-                self.get_websocket_from_stream(duration_opt).await;
-            if matches!(self.reset_websocket_state_on_error(read)?, Some(0)) {
-                return self.reset_websocket_state_on_error(Err(
-                    RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
-                ));
+                WebSocketParseStep::Eof => {
+                    return self.reset_websocket_state_on_error(Err(
+                        RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
+                    ));
+                }
             }
         }
     }
@@ -807,7 +910,13 @@ impl Stream {
         result: Result<T, RequestError>,
     ) -> Result<T, RequestError> {
         if result.is_err() {
-            drop(self.get_mut_websocket_state().take());
+            let Stream {
+                websocket_state,
+                ws_client_response,
+                ..
+            } = self;
+            drop(websocket_state.take());
+            *ws_client_response = true;
         }
         result
     }
@@ -822,227 +931,193 @@ impl Stream {
     /// - `Result<WebSocketParseStep, RequestError>` - A complete message, a ping requiring pong, pending input, or a protocol error.
     fn try_parse_websocket_request(&mut self) -> Result<WebSocketParseStep, RequestError> {
         let max_body_size: usize = self.get_request_config().get_max_body_size();
-        let state: &mut WebSocketReadState = self.get_mut_websocket_state().as_deref_mut().ok_or(
-            RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
-        )?;
-        let WebSocketReadState {
-            buffer,
-            cursor,
-            full_frame,
-            fragment_opcode,
-            is_client_response,
-        }: &mut WebSocketReadState = state;
-        while let Some((frame, consumed)) =
-            WebSocketFrame::decode_ws_frame_checked(&buffer[*cursor..], max_body_size)?
-        {
-            *is_client_response = true;
-            *cursor += consumed;
-            if *cursor >= buffer.len() {
-                *cursor = 0;
-                let mut recycled: Vec<u8> = mem::take(buffer);
-                recycled.resize(recycled.capacity().min(MAX_POOLED_READ_BUFFER_SIZE), 0);
-                return_read_buffer(recycled);
-            } else if *cursor >= MAX_POOLED_READ_BUFFER_SIZE {
-                buffer.drain(..*cursor);
-                *cursor = 0;
-            }
-            match frame.get_opcode() {
-                WebSocketOpcode::Close => {
-                    let payload: &[u8] = frame.get_payload_data();
-                    if payload.len() == 1 {
-                        return Err(RequestError::WebSocketInvalidCloseCode(
-                            HttpStatus::BadRequest,
-                        ));
-                    }
-                    if payload.len() >= 2 {
-                        let code: u16 = u16::from_be_bytes([payload[0], payload[1]]);
-                        let is_std_close: bool =
-                            (1000..=1003).contains(&code) || (1007..=1011).contains(&code);
-                        let valid_code: bool = is_std_close || (3000..=4999).contains(&code);
-                        if !valid_code {
-                            return Err(RequestError::WebSocketInvalidCloseCode(
-                                HttpStatus::BadRequest,
-                            ));
+        let Stream {
+            websocket_state,
+            ws_client_response,
+            ..
+        } = self;
+        loop {
+            let next_frame: Option<WebSocketFrame> = {
+                let Some(state) = websocket_state.as_deref_mut() else {
+                    return Ok(WebSocketParseStep::NeedMore);
+                };
+                let WebSocketReadState { buffer, cursor, .. }: &mut WebSocketReadState = state;
+                match WebSocketFrame::decode_ws_frame_checked(&buffer[*cursor..], max_body_size)? {
+                    Some((frame, consumed)) => {
+                        *ws_client_response = true;
+                        *cursor += consumed;
+                        if *cursor >= buffer.len() {
+                            *cursor = 0;
+                            *buffer = Vec::new();
+                        } else if *cursor >= MAX_POOLED_READ_BUFFER_SIZE {
+                            buffer.drain(..*cursor);
+                            *cursor = 0;
                         }
-                        if from_utf8(&payload[2..]).is_err() {
-                            return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
-                        }
+                        Some(frame)
                     }
-                    return Err(RequestError::ClientClosedConnection(HttpStatus::BadRequest));
+                    None => None,
                 }
-                WebSocketOpcode::Ping => {
-                    let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
-                    return Ok(WebSocketParseStep::Ping(payload_data));
-                }
-                WebSocketOpcode::Pong => continue,
-                WebSocketOpcode::Text | WebSocketOpcode::Binary => {
-                    if fragment_opcode.is_some() {
-                        return Err(RequestError::WebSocketPayloadCorrupted(
-                            HttpStatus::BadRequest,
-                        ));
-                    }
-                    let is_text: bool = frame.is_text_opcode();
-                    if frame.get_fin() {
-                        let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
-                        if is_text && from_utf8(&payload_data).is_err() {
-                            return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
-                        }
-                        return Ok(WebSocketParseStep::Message(payload_data));
-                    }
-                    let opcode: WebSocketOpcode = *frame.get_opcode();
-                    let payload: &[u8] = frame.get_payload_data();
-                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                        && payload.len() > max_body_size
-                    {
-                        return Err(RequestError::WebSocketFrameTooLarge(
-                            HttpStatus::PayloadTooLarge,
-                        ));
-                    }
-                    full_frame.clear();
-                    full_frame.extend_from_slice(payload);
-                    *fragment_opcode = Some(opcode);
-                }
-                WebSocketOpcode::Continuation => {
-                    let Some(active_opcode) = fragment_opcode.as_ref() else {
-                        return Err(RequestError::WebSocketPayloadCorrupted(
-                            HttpStatus::BadRequest,
-                        ));
-                    };
-                    let is_text: bool = active_opcode.is_text();
-                    let payload: &[u8] = frame.get_payload_data();
-                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                        && payload.len() > max_body_size.saturating_sub(full_frame.len())
-                    {
-                        return Err(RequestError::WebSocketFrameTooLarge(
-                            HttpStatus::PayloadTooLarge,
-                        ));
-                    }
-                    full_frame.extend_from_slice(payload);
-                    if frame.get_fin() {
-                        *fragment_opcode = None;
-                        let body: Vec<u8> = mem::take(full_frame);
-                        if is_text && from_utf8(&body).is_err() {
-                            return Err(RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest));
-                        }
-                        return Ok(WebSocketParseStep::Message(body));
-                    }
-                }
-                WebSocketOpcode::Reserved(_) => {
-                    return Err(RequestError::WebSocketOpcodeUnsupported(
-                        HttpStatus::NotImplemented,
-                    ));
-                }
+            };
+            let Some(frame) = next_frame else {
+                release_empty_ws_state(websocket_state);
+                return Ok(WebSocketParseStep::NeedMore);
+            };
+            if let Some(step) = process_ws_frame(frame, max_body_size, websocket_state)? {
+                release_empty_ws_state(websocket_state);
+                return Ok(step);
             }
         }
+    }
+
+    /// Handles a short sub-second WebSocket read timeout using a connection-scoped `Sleep` timer.
+    ///
+    /// Kept cold and boxed out of the primary future so idle WebSocket tasks do not reserve inline `Sleep` space.
+    ///
+    /// # Arguments
+    ///
+    /// - `Duration` - Adjusted short timeout interval (`< 1000` ms).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<WebSocketParseStep, RequestError>` - Parsed step, heartbeat probe, or timeout error.
+    #[cold]
+    async fn read_ws_step_short_timeout(
+        &mut self,
+        duration: Duration,
+    ) -> Result<WebSocketParseStep, RequestError> {
+        let mut timer_slot: Option<Pin<Box<Sleep>>> = {
+            let Stream { read_timer, .. } = self;
+            match mem::replace(read_timer, StreamTimer::None) {
+                StreamTimer::Sleep(sleep) => Some(sleep),
+                StreamTimer::None | StreamTimer::WsHeartbeat { .. } => None,
+            }
+        };
+        let outcome: Option<Result<WebSocketParseStep, RequestError>> = {
+            let Stream {
+                stream,
+                request_config,
+                websocket_state,
+                ws_client_response,
+                ..
+            } = self;
+            let mut reading: Pin<&mut _> = pin!(future::poll_fn(|cx: &mut Context<'_>| {
+                poll_websocket_transport_step(
+                    stream,
+                    request_config,
+                    websocket_state,
+                    ws_client_response,
+                    cx,
+                )
+            }));
+            poll_with_timeout(reading.as_mut(), &mut timer_slot, duration).await
+        };
+        let Stream { read_timer, .. } = self;
+        *read_timer = match timer_slot {
+            Some(sleep) => StreamTimer::Sleep(sleep),
+            None => StreamTimer::None,
+        };
+        match outcome {
+            Some(result) => result,
+            None => self.handle_ws_heartbeat_tick().await,
+        }
+    }
+
+    /// Sends an RFC 6455 Ping probe on idle timeout, or fails with [`RequestError::ReadTimeout`].
+    ///
+    /// Kept cold and boxed out of the primary read future to minimize idle WebSocket future size.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<WebSocketParseStep, RequestError>` - `NeedMore` after ping, or `ReadTimeout`.
+    #[cold]
+    async fn handle_ws_heartbeat_tick(&mut self) -> Result<WebSocketParseStep, RequestError> {
+        let Stream {
+            ws_client_response, ..
+        } = self;
+        if !*ws_client_response {
+            return Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout));
+        }
+        *ws_client_response = false;
+        self.try_send(&PING_FRAME).await?;
         Ok(WebSocketParseStep::NeedMore)
     }
 
-    /// Polls a WebSocket read using a buffer retained only while data is ready.
+    /// Reads the next WebSocket step with optional shared-wheel or short-timeout heartbeat handling.
     ///
     /// # Arguments
     ///
-    /// - `&mut Context<'_>` - The registered task context.
+    /// - `Option<u64>` - Adjusted ping timeout interval in milliseconds, or `None` when disabled.
     ///
     /// # Returns
     ///
-    /// - `Poll<io::Result<usize>>` - The bytes appended to persistent parsing state.
-    fn poll_websocket_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let capacity: usize = self.get_request_config().get_buffer_size();
-        let max_body_size: usize = self.get_request_config().get_max_body_size();
-        if let Some(state) = self.try_get_websocket_state().as_deref() {
-            let unread: usize = state.get_buffer().len().saturating_sub(state.get_cursor());
-            if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                && unread > max_body_size.saturating_add(14)
-            {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    WEBSOCKET_FRAME_TOO_LARGE_ERROR,
-                )));
-            }
-        }
-        let mut temporary: Vec<u8> = take_read_buffer(capacity);
-        let mut read_buffer: ReadBuf<'_> = ReadBuf::new(&mut temporary[..capacity]);
-        match Pin::new(&mut **self.get_mut_stream()).poll_read(cx, &mut read_buffer) {
-            Poll::Ready(Ok(())) => {
-                let len: usize = read_buffer.filled().len();
-                temporary.truncate(len);
-                let state: &mut WebSocketReadState =
-                    match self.get_mut_websocket_state().as_deref_mut() {
-                        Some(state) => state,
-                        None => {
-                            return_read_buffer(temporary);
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                WEBSOCKET_STATE_ERROR,
-                            )));
-                        }
-                    };
-                let cursor: usize = state.get_cursor();
-                if cursor >= state.get_buffer().len() {
-                    state.set_cursor(0);
-                    state.get_mut_buffer().clear();
-                } else if cursor > 0 {
-                    state.get_mut_buffer().drain(..cursor);
-                    state.set_cursor(0);
-                }
-                if state.get_buffer().is_empty() {
-                    mem::swap(state.get_mut_buffer(), &mut temporary);
-                } else {
-                    state.get_mut_buffer().extend_from_slice(&temporary);
-                }
-                return_read_buffer(temporary);
-                Poll::Ready(Ok(len))
-            }
-            Poll::Ready(Err(error)) => {
-                return_read_buffer(temporary);
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => {
-                return_read_buffer(temporary);
-                Poll::Pending
-            }
-        }
-    }
-
-    /// Reads data from the stream with optional timeout handling.
-    ///
-    /// # Arguments
-    ///
-    /// - `Option<Duration>` - The timeout interval, or no timeout.
-    ///
-    /// # Returns
-    ///
-    /// - `Result<Option<usize>, RequestError>` - Bytes read, a heartbeat, or an error.
-    pub(crate) async fn get_websocket_from_stream(
+    /// - `Result<WebSocketParseStep, RequestError>` - Parsed step, heartbeat probe, EOF, or error.
+    async fn read_next_websocket_step(
         &mut self,
-        duration_opt: Option<Duration>,
-    ) -> Result<Option<usize>, RequestError> {
-        if let Some(duration) = duration_opt {
-            return match timeout(
-                duration,
-                future::poll_fn(|cx: &mut Context<'_>| self.poll_websocket_read(cx)),
-            )
-            .await
-            {
-                Ok(result) => result.map(Some).map_err(Into::into),
-                Err(error) => {
-                    let state: &mut WebSocketReadState =
-                        self.get_mut_websocket_state().as_deref_mut().ok_or(
-                            RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
-                        )?;
-                    if !state.get_is_client_response() {
-                        return Err(error.into());
+        adjusted_timeout_opt: Option<u64>,
+    ) -> Result<WebSocketParseStep, RequestError> {
+        if let Some(timeout_ms) = adjusted_timeout_opt
+            && timeout_ms < WS_HEARTBEAT_MIN_WHEEL_MS
+        {
+            return Box::pin(self.read_ws_step_short_timeout(Duration::from_millis(timeout_ms)))
+                .await;
+        }
+        let timed_out: bool = {
+            let Stream {
+                stream,
+                request_config,
+                websocket_state,
+                ws_client_response,
+                read_timer,
+                ..
+            } = self;
+            let hb_rx: Option<&mut Receiver<u64>> = match adjusted_timeout_opt {
+                None => {
+                    if !matches!(read_timer, StreamTimer::None) {
+                        *read_timer = StreamTimer::None;
                     }
-                    state.set_is_client_response(false);
-                    self.try_send(&PING_FRAME).await?;
-                    Ok(None)
+                    None
+                }
+                Some(timeout_ms) => {
+                    let needs_subscribe: bool = !matches!(
+                        read_timer,
+                        StreamTimer::WsHeartbeat { interval_ms, .. } if *interval_ms == timeout_ms
+                    );
+                    if needs_subscribe {
+                        *read_timer = StreamTimer::WsHeartbeat {
+                            rx: subscribe_ws_heartbeat(timeout_ms),
+                            interval_ms: timeout_ms,
+                        };
+                    }
+                    match read_timer {
+                        StreamTimer::WsHeartbeat { rx, .. } => Some(rx),
+                        StreamTimer::None | StreamTimer::Sleep(_) => None,
+                    }
                 }
             };
+            let mut reading: Pin<&mut _> = pin!(future::poll_fn(|cx: &mut Context<'_>| {
+                poll_websocket_transport_step(
+                    stream,
+                    request_config,
+                    websocket_state,
+                    ws_client_response,
+                    cx,
+                )
+            }));
+            match hb_rx {
+                None => return reading.await,
+                Some(rx) => {
+                    select! {
+                        biased;
+                        step = reading.as_mut() => return step,
+                        tick = rx.changed() => tick.is_ok(),
+                    }
+                }
+            }
+        };
+        if timed_out {
+            return Box::pin(self.handle_ws_heartbeat_tick()).await;
         }
-        future::poll_fn(|cx: &mut Context<'_>| self.poll_websocket_read(cx))
-            .await
-            .map(Some)
-            .map_err(Into::into)
+        Ok(WebSocketParseStep::NeedMore)
     }
 
     /// Sends data over the stream.
@@ -1142,5 +1217,11 @@ impl Stream {
     /// Panics if the flush operation fails.
     pub async fn flush(&mut self) {
         self.try_flush().await.unwrap();
+    }
+
+    /// Returns whether lazy WebSocket frame-parser state is currently allocated.
+    #[cfg(test)]
+    pub(crate) fn has_websocket_state(&self) -> bool {
+        self.websocket_state.is_some()
     }
 }

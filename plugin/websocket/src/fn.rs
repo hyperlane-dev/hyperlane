@@ -199,13 +199,13 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         WS_OPCODE_BINARY
     };
     if total_len <= MAX_FRAME_SIZE {
-        let hdr_len: usize = if total_len < 126 { 2 } else { 4 };
+        let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
         out.reserve(hdr_len + total_len);
         out.push(WS_FIN_BIT | base_opcode);
-        if total_len < 126 {
+        if total_len < WS_LEN_SHORT_LIMIT {
             out.push(total_len as u8);
         } else {
-            out.push(126);
+            out.push(WS_LEN_EXT16);
             out.extend_from_slice(&(total_len as u16).to_be_bytes());
         }
         out.extend_from_slice(data);
@@ -219,7 +219,9 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         let remaining: usize = total_len - offset;
         let mut frame_size: usize = remaining.min(MAX_FRAME_SIZE);
         if is_valid_utf8 && frame_size < remaining {
-            while frame_size > 0 && (data[offset + frame_size] & 0xC0) == 0x80 {
+            while frame_size > 0
+                && (data[offset + frame_size] & WS_UTF8_CONT_MASK) == WS_UTF8_CONT_PREFIX
+            {
                 frame_size -= 1;
             }
             if frame_size == 0 {
@@ -232,18 +234,18 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
             WS_OPCODE_CONTINUATION
         };
         let fin: u8 = if remaining > frame_size {
-            0x00
+            WS_NON_FIN_BIT
         } else {
             WS_FIN_BIT
         };
         out.push(fin | opcode);
-        if frame_size < 126 {
+        if frame_size < WS_LEN_SHORT_LIMIT {
             out.push(frame_size as u8);
         } else if frame_size <= usize::from(u16::MAX) {
-            out.push(126);
+            out.push(WS_LEN_EXT16);
             out.extend_from_slice(&(frame_size as u16).to_be_bytes());
         } else {
-            out.push(127);
+            out.push(WS_LEN_EXT64);
             out.extend_from_slice(&(frame_size as u64).to_be_bytes());
         }
         let end: usize = offset + frame_size;
@@ -251,4 +253,210 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         offset = end;
         is_first_frame = false;
     }
+}
+
+/// Computes the shard index for a WebSocket room key with zero allocations.
+///
+/// # Arguments
+///
+/// - `&str` - Room key to hash.
+///
+/// # Returns
+///
+/// - `usize` - Shard index in `0..WS_SHARD_COUNT`.
+#[inline(always)]
+pub(crate) fn ws_shard_index(key: &str) -> usize {
+    let mut hasher: WsKeyHasher = WsKeyHasher::default();
+    hasher.write(key.as_bytes());
+    let h: u64 = hasher.finish();
+    (((h >> 32) ^ h) as usize) & (WS_SHARD_COUNT - 1)
+}
+
+/// Takes a pooled scratch byte buffer for multi-frame WebSocket coalescing or large frame encoding.
+///
+/// # Returns
+///
+/// - `WsScratchBuf` - Empty scratch buffer returned to the worker pool on drop.
+#[inline]
+pub(crate) fn take_ws_coalesce_buf() -> WsScratchBuf {
+    let buf: Vec<u8> = WS_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        match guard.pop() {
+            Some(mut existing) => {
+                existing.clear();
+                existing
+            }
+            None => Vec::new(),
+        }
+    });
+    WsScratchBuf { buf }
+}
+
+/// Returns a WebSocket scratch buffer to the worker pool when within retention bounds.
+///
+/// # Arguments
+///
+/// - `Vec<u8>` - Scratch buffer to recycle.
+#[inline]
+pub(crate) fn return_ws_coalesce_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > WS_FRAME_BUF_MAX_RETAIN {
+        return;
+    }
+    buf.clear();
+    WS_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if guard.len() < WS_MAX_POOLED_COALESCE_BUFS {
+            guard.push(buf);
+        }
+    });
+}
+
+/// Encodes `data` into pre-framed RFC 6455 server wire bytes inside a single shared [`Arc`].
+///
+/// Small payloads (`<= 508` bytes) encode directly on the stack into one single `Arc<[u8]>`
+/// allocation without intermediate `Vec` allocations, while larger payloads reuse the worker pool.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw broadcast payload bytes.
+///
+/// # Returns
+///
+/// - `Arc<[u8]>` - Shared pre-framed RFC 6455 server wire bytes.
+#[inline]
+pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
+    let total_len: usize = data.len();
+    if total_len == 0 {
+        return Arc::from(WS_EMPTY_TEXT_FRAME.as_slice());
+    }
+    let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
+    if total_len <= MAX_FRAME_SIZE && hdr_len + total_len <= WS_FRAME_STACK_CAP {
+        let opcode: u8 = if from_utf8(data).is_ok() {
+            WS_OPCODE_TEXT
+        } else {
+            WS_OPCODE_BINARY
+        };
+        let mut stack: [u8; WS_FRAME_STACK_CAP] = [0u8; WS_FRAME_STACK_CAP];
+        stack[0] = WS_FIN_BIT | opcode;
+        if total_len < WS_LEN_SHORT_LIMIT {
+            stack[1] = total_len as u8;
+        } else {
+            let len_bytes: [u8; 2] = (total_len as u16).to_be_bytes();
+            stack[1] = WS_LEN_EXT16;
+            stack[2] = len_bytes[0];
+            stack[3] = len_bytes[1];
+        }
+        let end: usize = hdr_len + total_len;
+        stack[hdr_len..end].copy_from_slice(data);
+        return Arc::from(&stack[..end]);
+    }
+    let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
+    append_ws_server_frames(data, &mut scratch.buf);
+    Arc::from(scratch.buf.as_slice())
+}
+
+/// Coalesces two or more ready pre-framed WebSocket messages into a pooled scratch buffer and writes them.
+///
+/// # Arguments
+///
+/// - `&mut Stream` - Active client WebSocket stream.
+/// - `&mut SparseWsSubscription` - Sparse room subscription for single-lock burst draining.
+/// - `Arc<[u8]>` - First pre-framed message.
+/// - `Arc<[u8]>` - Second already-ready pre-framed message.
+///
+/// # Returns
+///
+/// - `bool` - `true` to keep serving the connection, `false` when the stream errored or room closed.
+#[cold]
+async fn send_sparse_ws_burst(
+    stream: &mut Stream,
+    sub: &mut SparseWsSubscription,
+    first_frame: Arc<[u8]>,
+    second_frame: Arc<[u8]>,
+) -> bool {
+    let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
+    scratch.buf.extend_from_slice(&first_frame);
+    drop(first_frame);
+    scratch.buf.extend_from_slice(&second_frame);
+    drop(second_frame);
+    let closed_after: bool = sub.drain_queued_into(&mut scratch.buf, WS_COALESCE_MAX_BYTES);
+    let send_ok: bool = stream.try_send(&scratch.buf).await.is_ok();
+    send_ok && !closed_after
+}
+
+/// Writes one pre-framed sparse WebSocket message plus any additional ready frames via a pooled buffer.
+///
+/// # Arguments
+///
+/// - `&mut Stream` - Active client WebSocket stream.
+/// - `&mut SparseWsSubscription` - Sparse room subscription for single-lock burst draining.
+/// - `Arc<[u8]>` - First received pre-framed RFC 6455 message.
+///
+/// # Returns
+///
+/// - `bool` - `true` to keep serving the connection, `false` when the stream errored or room closed.
+pub(crate) async fn send_sparse_ws_frame(
+    stream: &mut Stream,
+    sub: &mut SparseWsSubscription,
+    first_frame: Arc<[u8]>,
+) -> bool {
+    let mut closed_after: bool = false;
+    let mut second_frame: Option<Arc<[u8]>> = None;
+    if first_frame.len() < WS_COALESCE_MAX_BYTES {
+        loop {
+            match sub.try_recv() {
+                Some(WsRoomRecv::Frame(frame)) => {
+                    second_frame = Some(frame);
+                    break;
+                }
+                Some(WsRoomRecv::Lagged) => continue,
+                Some(WsRoomRecv::Closed) => {
+                    closed_after = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    let Some(second) = second_frame else {
+        let send_ok: bool = stream.try_send(&*first_frame).await.is_ok();
+        return send_ok && !closed_after;
+    };
+    Box::pin(send_sparse_ws_burst(stream, sub, first_frame, second)).await
+}
+
+/// Writes one raw legacy broadcast message plus queued messages coalesced via a pooled buffer.
+///
+/// # Arguments
+///
+/// - `&mut Stream` - Active client WebSocket stream.
+/// - `&mut Receiver<Vec<u8>>` - Legacy [`BroadcastMap`] receiver.
+/// - `Vec<u8>` - First raw payload received.
+///
+/// # Returns
+///
+/// - `bool` - `true` to keep serving the connection, `false` when the stream errored or channel closed.
+#[cold]
+pub(crate) async fn send_legacy_ws_frames(
+    stream: &mut Stream,
+    legacy_rx: &mut Receiver<Vec<u8>>,
+    first_raw: Vec<u8>,
+) -> bool {
+    let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
+    append_ws_server_frames(&first_raw, &mut scratch.buf);
+    drop(first_raw);
+    let mut closed_after: bool = false;
+    while scratch.buf.len() < WS_COALESCE_MAX_BYTES {
+        match legacy_rx.try_recv() {
+            Ok(next_raw) => append_ws_server_frames(&next_raw, &mut scratch.buf),
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Closed) => {
+                closed_after = true;
+                break;
+            }
+        }
+    }
+    let send_ok: bool = stream.try_send(&scratch.buf).await.is_ok();
+    send_ok && !closed_after
 }

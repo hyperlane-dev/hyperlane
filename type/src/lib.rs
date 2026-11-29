@@ -68,8 +68,8 @@ use std::{
     str::{FromStr, Split, from_utf8, from_utf8_unchecked},
     string::FromUtf8Error,
     sync::{
-        Arc,
-        atomic::{self, AtomicBool, AtomicUsize},
+        self, Arc, OnceLock,
+        atomic::{self, AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     thread_local,
@@ -88,13 +88,20 @@ use {
             ReadBuf,
         },
         net::TcpStream,
-        runtime::Handle,
+        runtime::{Handle, Id},
+        select, spawn,
         sync::{
-            Mutex, Notify, RwLock,
+            Mutex, Notify, RwLock, RwLockReadGuard, RwLockWriteGuard,
             mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+            watch::{self, Receiver, Sender},
         },
-        task::{JoinError, LocalSet, spawn_blocking, spawn_local},
-        time::{Instant, Sleep, error::Elapsed, sleep_until, timeout},
+        task::{JoinError, JoinHandle, LocalSet, spawn_blocking, spawn_local},
+        time::{
+            Instant, Interval, MissedTickBehavior, Sleep, error::Elapsed, interval, sleep_until,
+        },
     },
     url::{ParseError, Url},
 };
+
+#[cfg(test)]
+use tokio::time::timeout;

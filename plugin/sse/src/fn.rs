@@ -255,3 +255,158 @@ pub(crate) fn format_u64_string(value: u64) -> String {
 pub(crate) fn parse_last_event_id(raw: Option<&str>) -> Option<u64> {
     raw.and_then(|text: &str| text.trim().parse::<u64>().ok())
 }
+
+/// Takes a pooled scratch byte buffer for multi-event SSE wire coalescing.
+///
+/// # Returns
+///
+/// - `SseScratchBuf` - An empty scratch buffer returned to the worker pool on drop.
+#[inline]
+pub(crate) fn take_sse_coalesce_buf() -> SseScratchBuf {
+    let buf: Vec<u8> = SSE_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        match guard.pop() {
+            Some(mut existing) => {
+                existing.clear();
+                existing
+            }
+            None => Vec::new(),
+        }
+    });
+    SseScratchBuf { buf }
+}
+
+/// Returns a coalesce scratch buffer to the worker pool when within retention bounds.
+///
+/// # Arguments
+///
+/// - `Vec<u8>` - Scratch buffer to recycle.
+#[inline]
+pub(crate) fn return_sse_coalesce_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > SSE_COALESCE_MAX_RETAIN {
+        return;
+    }
+    buf.clear();
+    SSE_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if guard.len() < SSE_MAX_POOLED_COALESCE_BUFS {
+            guard.push(buf);
+        }
+    });
+}
+
+/// Prepares SSE response headers and builds the initial response head plus optional retry hint.
+///
+/// Combining the HTTP head and initial reconnect comment into one buffer halves setup writes
+/// and avoids retaining stack retry arrays across the long-lived streaming future.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `u64` - Optional reconnect retry hint in milliseconds (`0` omits the hint).
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Complete initial wire bytes ready for a single stream write.
+pub(crate) fn build_initial_sse_head(ctx: &mut Context, retry_ms: u64) -> Vec<u8> {
+    SseStream::prepare(ctx);
+    let mut head: Vec<u8> = ctx.get_mut_response().build_head();
+    if retry_ms > 0 {
+        head.reserve(SSE_RETRY_HINT_STACK_CAP);
+        head.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
+        head.extend_from_slice(SSE_HEARTBEAT_COMMENT.as_bytes());
+        head.push(BYTE_LF);
+        head.extend_from_slice(SSE_FIELD_RETRY.as_bytes());
+        write_u64_decimal(retry_ms, &mut head);
+        head.push(BYTE_LF);
+        head.push(BYTE_LF);
+    }
+    head
+}
+
+/// Awaits the next SSE streaming action using biased event-first polling over the shared heartbeat wheel.
+///
+/// # Arguments
+///
+/// - `&mut SseSubscription` - Active SSE topic subscription.
+/// - `&mut Option<Receiver<u64>>` - Optional shared staggered heartbeat receiver.
+///
+/// # Returns
+///
+/// - `Result<SseLoopAction, SseError>` - Next event, heartbeat tick, clean closure, or error.
+pub(crate) async fn next_sse_action(
+    subscription: &mut SseSubscription,
+    heartbeat: &mut Option<Receiver<u64>>,
+) -> Result<SseLoopAction, SseError> {
+    loop {
+        match heartbeat {
+            None => match subscription.recv_shared().await {
+                Ok(shared) => return Ok(SseLoopAction::Event(shared)),
+                Err(SseError::Lagged(_)) => continue,
+                Err(SseError::ChannelClosed) => return Ok(SseLoopAction::Closed),
+                Err(err) => return Err(err),
+            },
+            Some(hb_rx) => {
+                select! {
+                    biased;
+                    next = subscription.recv_shared() => match next {
+                        Ok(shared) => return Ok(SseLoopAction::Event(shared)),
+                        Err(SseError::Lagged(_)) => continue,
+                        Err(SseError::ChannelClosed) => return Ok(SseLoopAction::Closed),
+                        Err(err) => return Err(err),
+                    },
+                    tick = hb_rx.changed() => {
+                        if tick.is_ok() {
+                            return Ok(SseLoopAction::Heartbeat);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drives one shared staggered heartbeat wheel until every subscribed SSE stream disconnects.
+///
+/// # Arguments
+///
+/// - `Weak<SseHubInner>` - Weak handle to the owning SSE hub for automatic registry eviction.
+/// - `(Id, u64)` - Runtime-scoped `(runtime_id, heartbeat_ms)` registry key.
+/// - `Arc<SseHeartbeatWheel>` - Shared bucketed heartbeat wheel to advance.
+/// - `Duration` - Step period between consecutive bucket notifications.
+pub(crate) async fn drive_sse_heartbeat_wheel(
+    hub: Weak<SseHubInner>,
+    key: (Id, u64),
+    wheel: Arc<SseHeartbeatWheel>,
+    step: Duration,
+) {
+    let mut ticker: Interval = interval(step);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let _: Instant = ticker.tick().await;
+    let bucket_count: usize = wheel.buckets.len();
+    loop {
+        let _: Instant = ticker.tick().await;
+        if wheel.total_receivers() == 0 {
+            let Some(hub_arc) = hub.upgrade() else {
+                wheel.alive.store(false, Ordering::Release);
+                return;
+            };
+            if let Ok(mut map) = hub_arc.heartbeats.lock()
+                && wheel.total_receivers() == 0
+            {
+                wheel.alive.store(false, Ordering::Release);
+                if map
+                    .get(&key)
+                    .is_some_and(|cur: &Arc<SseHeartbeatWheel>| Arc::ptr_eq(cur, &wheel))
+                {
+                    let _: Option<Arc<SseHeartbeatWheel>> = map.remove(&key);
+                }
+                return;
+            }
+        }
+        let step_idx: usize = wheel.phase.fetch_add(1, Ordering::AcqRel) % bucket_count;
+        wheel.buckets[step_idx].send_modify(|tick: &mut u64| {
+            *tick = tick.wrapping_add(1);
+        });
+    }
+}

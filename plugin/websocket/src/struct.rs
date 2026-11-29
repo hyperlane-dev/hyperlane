@@ -8,16 +8,102 @@ pub(crate) struct StackKeyWriter<'a> {
     pub(crate) len: usize,
 }
 
+/// Zero-allocation multiplicative 64-bit hasher for sparse WebSocket room shards.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WsKeyHasher {
+    /// Running 64-bit hash state.
+    pub(crate) state: u64,
+}
+
+/// One pre-framed RFC 6455 server message awaiting delivery to active room subscribers.
+pub(crate) struct WsRoomEntry {
+    /// Strictly monotonic per-room delivery sequence number.
+    pub(crate) seq: u64,
+    /// Pre-encoded RFC 6455 server wire bytes shared zero-copy across all room subscribers.
+    pub(crate) frame: Arc<[u8]>,
+    /// Exact number of live subscribers with cursor `<= seq` that have not consumed this frame.
+    pub(crate) unread: usize,
+}
+
+/// Lazily allocated, auto-reclaiming bounded delivery ring for one sparse WebSocket room.
+pub(crate) struct WsRoomRing {
+    /// Unread pre-framed messages (`VecDeque::new()` — zero heap bytes when idle or drained).
+    pub(crate) entries: VecDeque<WsRoomEntry>,
+    /// Sequence number of `entries.front()`, or `next_seq` when empty.
+    pub(crate) head_seq: u64,
+    /// Next sequence number assigned on broadcast.
+    pub(crate) next_seq: u64,
+    /// Active subscriber count synchronized with `unread` entry counters.
+    pub(crate) subscribers: usize,
+    /// Maximum unread messages retained before evicting oldest frames.
+    pub(crate) capacity: usize,
+    /// Whether this room was explicitly closed.
+    pub(crate) closed: bool,
+}
+
+/// Per-room zero-idle-ring WebSocket broadcast state.
+pub(crate) struct WsRoom {
+    /// Lock-free active subscriber count avoiding lock probes when empty.
+    pub(crate) subscribers: AtomicUsize,
+    /// Zero-allocation intrusive waiter list waking idle subscribers on broadcast.
+    pub(crate) notify: Notify,
+    /// Lazily allocated, auto-reclaiming bounded frame delivery ring.
+    pub(crate) ring: Mutex<WsRoomRing>,
+}
+
+/// Cache-line-aligned WebSocket room shard preventing cross-thread false sharing.
+#[repr(align(64))]
+pub(crate) struct WsShard {
+    /// Per-shard read-write lock guarding active room handles.
+    pub(crate) map: RwLock<WsShardMap>,
+}
+
+/// Shared 64-way sharded storage backing [`SparseWsHub`].
+pub(crate) struct SparseWsHubInner {
+    /// 64-way lock-striped room registry indexed by [`WsKeyHasher`].
+    pub(crate) shards: Box<[WsShard; WS_SHARD_COUNT]>,
+}
+
+/// Lazily initialized sparse-connection WebSocket room hub holding zero ring bytes for idle rooms.
+#[derive(Default)]
+pub(crate) struct SparseWsHub {
+    /// Lazily initialized sharded hub storage (zero allocation until the first `WebSocket::run` call).
+    pub(crate) inner: OnceLock<Arc<SparseWsHubInner>>,
+}
+
+/// Active sparse-hub room subscription owned by one [`WebSocket::run`] task.
+pub(crate) struct SparseWsSubscription {
+    /// Shared room key for automatic empty-room cleanup on drop.
+    pub(crate) key: Arc<str>,
+    /// Cached room state avoiding shard lookups on receive and drop.
+    pub(crate) room: Arc<WsRoom>,
+    /// Owning sparse hub for automatic empty-room eviction on drop.
+    pub(crate) hub: Arc<SparseWsHubInner>,
+    /// Next per-room delivery sequence number expected by this connection.
+    pub(crate) cursor: u64,
+}
+
+/// RAII guard returning a worker-local WebSocket coalesce scratch buffer on drop.
+pub(crate) struct WsScratchBuf {
+    /// Borrowed scratch byte buffer.
+    pub(crate) buf: Vec<u8>,
+}
+
 /// Represents a WebSocket instance.
 ///
 /// This struct manages broadcast capabilities and holds the internal broadcast map
 /// responsible for handling message distribution to various WebSocket connections.
-#[derive(Clone, Data, Debug, Default)]
+#[derive(Data, Default)]
 pub struct WebSocket {
     /// The internal broadcast map.
     ///
     /// This map is used for managing WebSocket message distribution.
     pub(crate) broadcast_map: BroadcastMap<Vec<u8>>,
+    /// Zero-idle-ring sparse room hub serving `WebSocket::run` connections at high scale.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) sparse_hub: SparseWsHub,
 }
 
 /// Process-wide [`WebSocketPlugin`] singleton holding a shared [`WebSocket`] room hub.
