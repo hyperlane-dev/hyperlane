@@ -15,3 +15,9 @@ pub(crate) const EXTERNAL_ATTR_SUFFIX: &[u8] = b"\")";
 
 /// Maximum unescaped external attribute key length formatted on the stack.
 pub(crate) const EXTERNAL_ATTR_STACK_LIMIT: usize = 110;
+
+/// Double-quote byte requiring escaping inside an `Attribute::External` debug key.
+pub(crate) const EXTERNAL_ATTR_QUOTE: u8 = b'"';
+
+/// Backslash byte requiring escaping inside an `Attribute::External` debug key.
+pub(crate) const EXTERNAL_ATTR_BACKSLASH: u8 = b'\\';

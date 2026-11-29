@@ -149,18 +149,14 @@ fn is_context_type(ty: &Type) -> bool {
         && let Type::Path(type_path) = &*type_ref.elem
     {
         let path: &Path = &type_path.path;
-        if path.segments.len() >= 2 {
-            let segments: Vec<&PathSegment> = path.segments.iter().collect();
-            if segments.len() >= 2 {
-                let last_two: &[&PathSegment] = &segments[segments.len() - 2..];
-                if last_two[0].ident == HYPERLANE_CRATE_NAME
-                    && last_two[1].ident == CONTEXT_TYPE_NAME
-                {
-                    return true;
-                }
-            }
+        let len: usize = path.segments.len();
+        if len >= 2
+            && path.segments[len - 2].ident == HYPERLANE_CRATE_NAME
+            && path.segments[len - 1].ident == CONTEXT_TYPE_NAME
+        {
+            return true;
         }
-        if path.segments.len() == 1 && path.segments[0].ident == CONTEXT_TYPE_NAME {
+        if len == 1 && path.segments[0].ident == CONTEXT_TYPE_NAME {
             return true;
         }
     }
@@ -183,18 +179,14 @@ fn is_stream_type(ty: &Type) -> bool {
         && let Type::Path(type_path) = &*type_ref.elem
     {
         let path: &Path = &type_path.path;
-        if path.segments.len() >= 2 {
-            let segments: Vec<&PathSegment> = path.segments.iter().collect();
-            if segments.len() >= 2 {
-                let last_two: &[&PathSegment] = &segments[segments.len() - 2..];
-                if last_two[0].ident == HYPERLANE_CRATE_NAME
-                    && last_two[1].ident == STREAM_TYPE_NAME
-                {
-                    return true;
-                }
-            }
+        let len: usize = path.segments.len();
+        if len >= 2
+            && path.segments[len - 2].ident == HYPERLANE_CRATE_NAME
+            && path.segments[len - 1].ident == STREAM_TYPE_NAME
+        {
+            return true;
         }
-        if path.segments.len() == 1 && path.segments[0].ident == STREAM_TYPE_NAME {
+        if len == 1 && path.segments[0].ident == STREAM_TYPE_NAME {
             return true;
         }
     }

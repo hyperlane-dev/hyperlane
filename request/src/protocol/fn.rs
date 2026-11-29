@@ -50,34 +50,34 @@ pub(crate) fn encode_multipart_parts(parts: &[BodyPart]) -> (String, Vec<u8>) {
     let mut body: Vec<u8> = Vec::with_capacity(estimated);
     for part in parts {
         let name: &str = part.try_get_name().map_or("", String::as_str);
-        body.extend_from_slice(b"--");
+        body.extend_from_slice(MULTIPART_DASH_BYTES);
         body.extend_from_slice(boundary.as_bytes());
         body.extend_from_slice(HTTP_BR_BYTES);
-        body.extend_from_slice(b"Content-Disposition: form-data; name=\"");
+        body.extend_from_slice(MULTIPART_DISPOSITION_PREFIX);
         for byte in name.bytes() {
-            if byte == b'"' || byte == b'\r' || byte == b'\n' {
-                body.push(b'_');
+            if byte == QUOTE_U8 || byte == b'\r' || byte == b'\n' {
+                body.push(UNDERSCORE_U8);
             } else {
                 body.push(byte);
             }
         }
-        body.push(b'"');
+        body.push(QUOTE_U8);
         if let Some(filename) = part.try_get_file_name() {
-            body.extend_from_slice(b"; filename=\"");
+            body.extend_from_slice(MULTIPART_FILENAME_PREFIX);
             for byte in filename.bytes() {
-                if byte == b'"' || byte == b'\r' || byte == b'\n' {
-                    body.push(b'_');
+                if byte == QUOTE_U8 || byte == b'\r' || byte == b'\n' {
+                    body.push(UNDERSCORE_U8);
                 } else {
                     body.push(byte);
                 }
             }
-            body.push(b'"');
+            body.push(QUOTE_U8);
         }
         body.extend_from_slice(HTTP_BR_BYTES);
         if let Some(content_type) = part.try_get_content_type()
             && is_valid_header_value(content_type.as_bytes())
         {
-            body.extend_from_slice(b"Content-Type: ");
+            body.extend_from_slice(MULTIPART_CONTENT_TYPE_PREFIX);
             body.extend_from_slice(content_type.as_bytes());
             body.extend_from_slice(HTTP_BR_BYTES);
         }
@@ -87,43 +87,179 @@ pub(crate) fn encode_multipart_parts(parts: &[BodyPart]) -> (String, Vec<u8>) {
         }
         body.extend_from_slice(HTTP_BR_BYTES);
     }
-    body.extend_from_slice(b"--");
+    body.extend_from_slice(MULTIPART_DASH_BYTES);
     body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"--");
+    body.extend_from_slice(MULTIPART_DASH_BYTES);
     body.extend_from_slice(HTTP_BR_BYTES);
     let content_type: String = format!("multipart/form-data; boundary={boundary}");
     (content_type, body)
 }
 
-/// Serializes an HTTP/1 request directly into one pre-sized wire buffer without redundant cloning.
+/// Parses standard lowercase ASCII `http://` or `https://` URLs directly into borrowed slices.
+///
+/// Falls back to `None` for IPv6 literals, userinfo, uppercase/IDNA hosts, dot-segments,
+/// non-ASCII characters, or malformed inputs so `HttpUrlComponents::parse` handles every edge case.
+///
+/// # Arguments
+///
+/// - `&str` - Raw request URL string.
+///
+/// # Returns
+///
+/// - `Option<FastUrlParts<'_>>` - Borrowed URL components when the fast path applies.
+pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
+    let (scheme, remainder): (&str, &str) = url.split_once(SCHEME_SEPARATOR)?;
+    let is_https: bool = if scheme.eq_ignore_ascii_case(HTTP_SCHEME) {
+        false
+    } else if scheme.eq_ignore_ascii_case(HTTPS_LOWERCASE) {
+        true
+    } else {
+        return None;
+    };
+    let auth_end: usize = remainder
+        .find([URL_SLASH, URL_QUERY, URL_FRAGMENT])
+        .unwrap_or(remainder.len());
+    let authority: &str = &remainder[..auth_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port): (&str, u16) = if let Some(colon) = authority.find(':') {
+        let host_part: &str = &authority[..colon];
+        let port_part: &str = &authority[colon + 1..];
+        if port_part.is_empty() || !port_part.bytes().all(|b: u8| b.is_ascii_digit()) {
+            return None;
+        }
+        let parsed_port: u16 = port_part.parse::<u16>().ok()?;
+        if parsed_port == 0 {
+            return None;
+        }
+        (host_part, parsed_port)
+    } else {
+        let default_port: u16 = if is_https {
+            HTTPS_DEFAULT_PORT
+        } else {
+            HTTP_DEFAULT_PORT
+        };
+        (authority, default_port)
+    };
+    let host_bytes: &[u8] = host.as_bytes();
+    if host_bytes.is_empty()
+        || host_bytes[0] == POINT_U8
+        || host_bytes[host_bytes.len() - 1] == POINT_U8
+        || host_bytes[0] == HYPHEN_U8
+        || host_bytes[host_bytes.len() - 1] == HYPHEN_U8
+    {
+        return None;
+    }
+    let mut prev: u8 = 0;
+    let mut all_numeric_or_dot: bool = true;
+    let mut last_label_start: usize = 0;
+    for (idx, &byte) in host_bytes.iter().enumerate() {
+        let ok: bool = byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || byte == POINT_U8
+            || byte == HYPHEN_U8;
+        if !ok {
+            return None;
+        }
+        if byte == POINT_U8 {
+            if prev == POINT_U8 || prev == HYPHEN_U8 {
+                return None;
+            }
+            last_label_start = idx + 1;
+        }
+        if byte == HYPHEN_U8 && prev == POINT_U8 {
+            return None;
+        }
+        if !byte.is_ascii_digit() && byte != POINT_U8 {
+            all_numeric_or_dot = false;
+        }
+        prev = byte;
+    }
+    if all_numeric_or_dot {
+        if host.parse::<Ipv4Addr>().is_err() {
+            return None;
+        }
+        for octet in host.split('.') {
+            if octet.len() > 1 && octet.starts_with('0') {
+                return None;
+            }
+        }
+    } else if host_bytes[last_label_start].is_ascii_digit()
+        || host
+            .split('.')
+            .any(|label: &str| label.starts_with(PUNYCODE_PREFIX))
+    {
+        return None;
+    }
+    let target: &str = remainder[auth_end..]
+        .split(URL_FRAGMENT)
+        .next()
+        .unwrap_or_default();
+    let (raw_path, query): (&str, &str) = target.split_once(URL_QUERY).unwrap_or((target, ""));
+    let path: &str = if raw_path.is_empty() {
+        DEFAULT_HTTP_PATH
+    } else {
+        if raw_path.as_bytes()[0] != ROOT_PATH_U8 {
+            return None;
+        }
+        let mut prev_p: u8 = 0;
+        for &byte in raw_path.as_bytes() {
+            if !(0x21..=0x7e).contains(&byte) || FAST_URL_PATH_FORBIDDEN.contains(&byte) {
+                return None;
+            }
+            if prev_p == ROOT_PATH_U8 && (byte == POINT_U8 || byte == PERCENT_U8) {
+                return None;
+            }
+            prev_p = byte;
+        }
+        raw_path
+    };
+    for &byte in query.as_bytes() {
+        if !(0x21..=0x7e).contains(&byte) || FAST_URL_QUERY_FORBIDDEN.contains(&byte) {
+            return None;
+        }
+    }
+    Some(FastUrlParts {
+        is_https,
+        host,
+        port,
+        path,
+        query,
+    })
+}
+
+/// Serializes an HTTP/1 request directly into `out` from borrowed URL slices without extra allocations.
 ///
 /// # Arguments
 ///
 /// - `&HttpRequest` - Outgoing request with validated headers and body.
-/// - `&HttpUrlComponents` - Already-parsed URL components for this hop.
+/// - `&FastUrlParts<'_>` - Borrowed URL components for the target origin and request path.
 /// - `&str` - Validated HTTP method token.
 /// - `bool` - Whether the method is `HEAD`.
 /// - `&str` - Validated HTTP version token.
+/// - `&mut Vec<u8>` - Destination wire buffer (cleared before writing).
 ///
 /// # Returns
 ///
-/// - `Result<Vec<u8>, RequestError>` - Serialized HTTP/1 request bytes.
-pub(crate) fn build_wire_request_direct(
+/// - `Result<(), RequestError>` - `Ok(())` on success, or an error on invalid Host header.
+pub(crate) fn build_wire_request_parts_into(
     request: &HttpRequest,
-    url_obj: &HttpUrlComponents,
+    target: &FastUrlParts<'_>,
     method_token: &str,
     is_head: bool,
     version: &str,
-) -> Result<Vec<u8>, RequestError> {
+    out: &mut Vec<u8>,
+) -> Result<(), RequestError> {
+    let host_value: &str = target.host;
+    let path: &str = target.path;
+    let query: &str = target.query;
     let headers: &HashMap<String, String> = request.get_headers();
     let body_slice: &[u8] = if is_head {
         &[]
     } else {
         request.get_body().as_slice()
     };
-    let path: String = url_obj.get_path().unwrap_or_default();
-    let query: String = url_obj.get_query().unwrap_or_default();
-    let host_value: String = url_obj.get_host().unwrap_or_default();
     let mut has_host: bool = false;
     let mut has_content_length: bool = false;
     let mut has_accept: bool = false;
@@ -156,12 +292,15 @@ pub(crate) fn build_wire_request_direct(
         + host_value.len()
         + 2
         + body_slice.len();
-    let mut out: Vec<u8> = Vec::with_capacity(total_cap);
+    out.clear();
+    if out.capacity() < total_cap {
+        out.reserve(total_cap - out.capacity());
+    }
     out.extend_from_slice(method_token.as_bytes());
     out.push(SPACE_U8);
     out.extend_from_slice(path.as_bytes());
     if !query.is_empty() {
-        out.push(b'?');
+        out.push(QUERY_U8);
         out.extend_from_slice(query.as_bytes());
     }
     out.push(SPACE_U8);
@@ -190,11 +329,11 @@ pub(crate) fn build_wire_request_direct(
         let mut idx: usize = digits.len();
         if n == 0 {
             idx -= 1;
-            digits[idx] = b'0';
+            digits[idx] = ZERO_STR_U8;
         } else {
             while n > 0 {
                 idx -= 1;
-                digits[idx] = b'0' + (n % 10) as u8;
+                digits[idx] = ZERO_STR_U8 + (n % 10) as u8;
                 n /= 10;
             }
         }
@@ -223,7 +362,7 @@ pub(crate) fn build_wire_request_direct(
     if !body_slice.is_empty() {
         out.extend_from_slice(body_slice);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Reports whether an HTTP/1 connection is clean and eligible for keep-alive pool reuse.
@@ -265,7 +404,7 @@ pub(crate) fn response_allows_pool_reuse(
             let name: &[u8] = &line[..sep];
             if name.eq_ignore_ascii_case(CONNECTION.as_bytes()) {
                 let raw_val: &[u8] = &line[sep + 1..];
-                for token in raw_val.split(|b: &u8| *b == b',') {
+                for token in raw_val.split(|b: &u8| *b == COMMA_U8) {
                     let trimmed: &[u8] = token.trim_ascii();
                     if trimmed.eq_ignore_ascii_case(CLOSE.as_bytes()) {
                         return false;

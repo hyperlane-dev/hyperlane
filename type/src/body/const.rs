@@ -60,3 +60,9 @@ pub(crate) const HEX_DIGIT_UPPER_A: u8 = b'A';
 
 /// The last byte of the uppercase hexadecimal range in a percent escape.
 pub(crate) const HEX_DIGIT_UPPER_F: u8 = b'F';
+
+/// Double-quote byte toggling quoted-string state in header parameters.
+pub(crate) const HEADER_PARAM_QUOTE: u8 = b'"';
+
+/// Backslash byte escaping the next character inside a quoted header parameter.
+pub(crate) const HEADER_PARAM_BACKSLASH: u8 = b'\\';

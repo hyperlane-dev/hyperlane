@@ -71,61 +71,172 @@ pub(crate) fn make_pool_key(
     }
 }
 
-/// Takes one non-expired asynchronous HTTP/1.1 connection from the pool if available.
+/// Checks whether a cached [`PoolKey`] matches borrowed origin and proxy parameters without allocating.
 ///
 /// # Arguments
 ///
-/// - `&PoolKey` - Origin and proxy pool key.
+/// - `&PoolKey` - Cached key stored in the pool bucket.
+/// - `bool` - Whether the request targets HTTPS.
+/// - `&str` - Target hostname or IP literal.
+/// - `u16` - Effective target TCP port.
+/// - `Option<&Proxy>` - Optional proxy configuration.
+/// - `u64` - Precomputed TLS root certificate fingerprint.
+/// - `u64` - Synchronous socket timeout in milliseconds (`0` for async pools).
+///
+/// # Returns
+///
+/// - `bool` - `true` when all origin, proxy, TLS trust, and timeout fields match.
+#[inline(always)]
+fn pool_key_matches(
+    key: &PoolKey,
+    is_https: bool,
+    host: &str,
+    port: u16,
+    proxy: Option<&Proxy>,
+    root_fp: u64,
+    sync_timeout_ms: u64,
+) -> bool {
+    if key.is_https != is_https
+        || key.port != port
+        || key.root_cert_fingerprint != root_fp
+        || key.sync_timeout_ms != sync_timeout_ms
+        || !key.host.eq_ignore_ascii_case(host)
+    {
+        return false;
+    }
+    match (&key.proxy, proxy) {
+        (None, None) => true,
+        (Some(pk), Some(p)) => {
+            let tag: u8 = match *p.get_proxy_type() {
+                ProxyType::Http => 0,
+                ProxyType::Https => 1,
+                ProxyType::Socks5 => 2,
+            };
+            pk.proxy_type_tag == tag
+                && pk.port == p.get_port()
+                && pk.host.eq_ignore_ascii_case(p.get_host())
+                && pk.username == p.get_username()
+                && pk.password == p.get_password()
+        }
+        _ => false,
+    }
+}
+
+/// Takes one non-expired asynchronous HTTP/1.1 connection from the pool without allocating a lookup key.
+///
+/// # Arguments
+///
+/// - `bool` - Whether the target uses HTTPS.
+/// - `&str` - Target host or IP literal.
+/// - `u16` - Target TCP port.
+/// - `Option<&Proxy>` - Optional proxy configuration.
+/// - `&RootCertStore` - Configured TLS trust store.
 ///
 /// # Returns
 ///
 /// - `Option<BoxAsyncReadWrite>` - A reusable keep-alive connection, or `None`.
-pub(crate) fn take_async_h1_conn(key: &PoolKey) -> Option<BoxAsyncReadWrite> {
+pub(crate) fn take_async_h1_conn(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    proxy: Option<&Proxy>,
+    roots: &RootCertStore,
+) -> Option<BoxAsyncReadWrite> {
     let map_lock: &Mutex<AsyncH1PoolMap> = ASYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
         return None;
     };
-    let queue: &mut VecDeque<PooledAsyncConn> = map.get_mut(key)?;
+    let root_fp: u64 = root_cert_fingerprint(roots);
+    let bucket: &mut Vec<(PoolKey, VecDeque<PooledAsyncConn>)> = map.get_mut(&port)?;
+    let pos: usize = bucket
+        .iter()
+        .position(|(k, _): &(PoolKey, VecDeque<PooledAsyncConn>)| {
+            pool_key_matches(k, is_https, host, port, proxy, root_fp, 0)
+        })?;
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
     let now: Instant = Instant::now();
-    while let Some(conn) = queue.pop_back() {
+    let mut found: Option<BoxAsyncReadWrite> = None;
+    while let Some(conn) = bucket[pos].1.pop_back() {
         if now.saturating_duration_since(conn.idle_since) < ttl {
-            if queue.is_empty() {
-                map.remove(key);
-            }
-            return Some(conn.stream);
+            found = Some(conn.stream);
+            break;
         }
     }
-    map.remove(key);
-    None
+    if bucket[pos].1.is_empty() {
+        let _: (PoolKey, VecDeque<PooledAsyncConn>) = bucket.swap_remove(pos);
+        if bucket.is_empty() {
+            let _: Option<Vec<(PoolKey, VecDeque<PooledAsyncConn>)>> = map.remove(&port);
+        }
+    }
+    found
 }
 
 /// Returns a clean asynchronous HTTP/1.1 connection to the idle pool within capacity caps.
 ///
 /// # Arguments
 ///
-/// - `PoolKey` - Origin and proxy pool key.
+/// - `bool` - Whether the target uses HTTPS.
+/// - `&str` - Target host or IP literal.
+/// - `u16` - Target TCP port.
+/// - `Option<&Proxy>` - Optional proxy configuration.
+/// - `&RootCertStore` - Configured TLS trust store.
 /// - `BoxAsyncReadWrite` - Idle keep-alive stream ready for the next request.
-pub(crate) fn put_async_h1_conn(key: PoolKey, stream: BoxAsyncReadWrite) {
+pub(crate) fn put_async_h1_conn(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    proxy: Option<&Proxy>,
+    roots: &RootCertStore,
+    stream: BoxAsyncReadWrite,
+) {
     let map_lock: &Mutex<AsyncH1PoolMap> = ASYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
         return;
     };
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
     let now: Instant = Instant::now();
-    let mut total: usize = map.values().map(VecDeque::len).sum();
+    let mut total: usize = map
+        .values()
+        .map(|bucket: &Vec<(PoolKey, VecDeque<PooledAsyncConn>)>| {
+            bucket
+                .iter()
+                .map(|(_, q): &(PoolKey, VecDeque<PooledAsyncConn>)| q.len())
+                .sum::<usize>()
+        })
+        .sum();
     if total >= POOL_MAX_IDLE_TOTAL {
         total = 0;
-        map.retain(|_: &PoolKey, q: &mut VecDeque<PooledAsyncConn>| {
-            q.retain(|item: &PooledAsyncConn| now.saturating_duration_since(item.idle_since) < ttl);
-            total += q.len();
-            !q.is_empty()
-        });
+        map.retain(
+            |_: &u16, bucket: &mut Vec<(PoolKey, VecDeque<PooledAsyncConn>)>| {
+                bucket.retain_mut(|(_, q): &mut (PoolKey, VecDeque<PooledAsyncConn>)| {
+                    q.retain(|item: &PooledAsyncConn| {
+                        now.saturating_duration_since(item.idle_since) < ttl
+                    });
+                    total += q.len();
+                    !q.is_empty()
+                });
+                !bucket.is_empty()
+            },
+        );
         if total >= POOL_MAX_IDLE_TOTAL {
             return;
         }
     }
-    let queue: &mut VecDeque<PooledAsyncConn> = map.entry(key).or_default();
+    let root_fp: u64 = root_cert_fingerprint(roots);
+    let bucket: &mut Vec<(PoolKey, VecDeque<PooledAsyncConn>)> = map.entry(port).or_default();
+    let queue: &mut VecDeque<PooledAsyncConn> = if let Some(pos) =
+        bucket
+            .iter()
+            .position(|(k, _): &(PoolKey, VecDeque<PooledAsyncConn>)| {
+                pool_key_matches(k, is_https, host, port, proxy, root_fp, 0)
+            }) {
+        &mut bucket[pos].1
+    } else {
+        let key: PoolKey = make_pool_key(is_https, host, port, proxy, roots, 0);
+        bucket.push((key, VecDeque::with_capacity(4)));
+        let last: usize = bucket.len() - 1;
+        &mut bucket[last].1
+    };
     if queue.len() >= POOL_MAX_IDLE_PER_HOST {
         queue.retain(|item: &PooledAsyncConn| now.saturating_duration_since(item.idle_since) < ttl);
     }
@@ -137,61 +248,125 @@ pub(crate) fn put_async_h1_conn(key: PoolKey, stream: BoxAsyncReadWrite) {
     }
 }
 
-/// Takes one non-expired synchronous HTTP/1.1 connection from the pool if available.
+/// Takes one non-expired synchronous HTTP/1.1 connection from the pool without allocating a lookup key.
 ///
 /// # Arguments
 ///
-/// - `&PoolKey` - Origin and proxy pool key.
+/// - `bool` - Whether the target uses HTTPS.
+/// - `&str` - Target host or IP literal.
+/// - `u16` - Target TCP port.
+/// - `Option<&Proxy>` - Optional proxy configuration.
+/// - `&RootCertStore` - Configured TLS trust store.
+/// - `u64` - Synchronous socket timeout in milliseconds.
 ///
 /// # Returns
 ///
 /// - `Option<BoxReadWrite>` - A reusable keep-alive connection, or `None`.
-pub(crate) fn take_sync_h1_conn(key: &PoolKey) -> Option<BoxReadWrite> {
+pub(crate) fn take_sync_h1_conn(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    proxy: Option<&Proxy>,
+    roots: &RootCertStore,
+    sync_timeout_ms: u64,
+) -> Option<BoxReadWrite> {
     let map_lock: &Mutex<SyncH1PoolMap> = SYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
         return None;
     };
-    let queue: &mut VecDeque<PooledSyncConn> = map.get_mut(key)?;
+    let root_fp: u64 = root_cert_fingerprint(roots);
+    let bucket: &mut Vec<(PoolKey, VecDeque<PooledSyncConn>)> = map.get_mut(&port)?;
+    let pos: usize = bucket
+        .iter()
+        .position(|(k, _): &(PoolKey, VecDeque<PooledSyncConn>)| {
+            pool_key_matches(k, is_https, host, port, proxy, root_fp, sync_timeout_ms)
+        })?;
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
     let now: Instant = Instant::now();
-    while let Some(conn) = queue.pop_back() {
+    let mut found: Option<BoxReadWrite> = None;
+    while let Some(conn) = bucket[pos].1.pop_back() {
         if now.saturating_duration_since(conn.idle_since) < ttl {
-            if queue.is_empty() {
-                map.remove(key);
-            }
-            return Some(conn.stream);
+            found = Some(conn.stream);
+            break;
         }
     }
-    map.remove(key);
-    None
+    if bucket[pos].1.is_empty() {
+        let _: (PoolKey, VecDeque<PooledSyncConn>) = bucket.swap_remove(pos);
+        if bucket.is_empty() {
+            let _: Option<Vec<(PoolKey, VecDeque<PooledSyncConn>)>> = map.remove(&port);
+        }
+    }
+    found
 }
 
 /// Returns a clean synchronous HTTP/1.1 connection to the idle pool within capacity caps.
 ///
 /// # Arguments
 ///
-/// - `PoolKey` - Origin and proxy pool key.
+/// - `bool` - Whether the target uses HTTPS.
+/// - `&str` - Target host or IP literal.
+/// - `u16` - Target TCP port.
+/// - `Option<&Proxy>` - Optional proxy configuration.
+/// - `&RootCertStore` - Configured TLS trust store.
+/// - `u64` - Synchronous socket timeout in milliseconds.
 /// - `BoxReadWrite` - Idle keep-alive stream ready for the next request.
-pub(crate) fn put_sync_h1_conn(key: PoolKey, stream: BoxReadWrite) {
+pub(crate) fn put_sync_h1_conn(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    proxy: Option<&Proxy>,
+    roots: &RootCertStore,
+    sync_timeout_ms: u64,
+    stream: BoxReadWrite,
+) {
     let map_lock: &Mutex<SyncH1PoolMap> = SYNC_H1_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = map_lock.lock() else {
         return;
     };
     let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
     let now: Instant = Instant::now();
-    let mut total: usize = map.values().map(VecDeque::len).sum();
+    let mut total: usize = map
+        .values()
+        .map(|bucket: &Vec<(PoolKey, VecDeque<PooledSyncConn>)>| {
+            bucket
+                .iter()
+                .map(|(_, q): &(PoolKey, VecDeque<PooledSyncConn>)| q.len())
+                .sum::<usize>()
+        })
+        .sum();
     if total >= POOL_MAX_IDLE_TOTAL {
         total = 0;
-        map.retain(|_: &PoolKey, q: &mut VecDeque<PooledSyncConn>| {
-            q.retain(|item: &PooledSyncConn| now.saturating_duration_since(item.idle_since) < ttl);
-            total += q.len();
-            !q.is_empty()
-        });
+        map.retain(
+            |_: &u16, bucket: &mut Vec<(PoolKey, VecDeque<PooledSyncConn>)>| {
+                bucket.retain_mut(|(_, q): &mut (PoolKey, VecDeque<PooledSyncConn>)| {
+                    q.retain(|item: &PooledSyncConn| {
+                        now.saturating_duration_since(item.idle_since) < ttl
+                    });
+                    total += q.len();
+                    !q.is_empty()
+                });
+                !bucket.is_empty()
+            },
+        );
         if total >= POOL_MAX_IDLE_TOTAL {
             return;
         }
     }
-    let queue: &mut VecDeque<PooledSyncConn> = map.entry(key).or_default();
+    let root_fp: u64 = root_cert_fingerprint(roots);
+    let bucket: &mut Vec<(PoolKey, VecDeque<PooledSyncConn>)> = map.entry(port).or_default();
+    let queue: &mut VecDeque<PooledSyncConn> = if let Some(pos) =
+        bucket
+            .iter()
+            .position(|(k, _): &(PoolKey, VecDeque<PooledSyncConn>)| {
+                pool_key_matches(k, is_https, host, port, proxy, root_fp, sync_timeout_ms)
+            }) {
+        &mut bucket[pos].1
+    } else {
+        let key: PoolKey = make_pool_key(is_https, host, port, proxy, roots, sync_timeout_ms);
+        bucket.push((key, VecDeque::with_capacity(4)));
+        let last: usize = bucket.len() - 1;
+        &mut bucket[last].1
+    };
     if queue.len() >= POOL_MAX_IDLE_PER_HOST {
         queue.retain(|item: &PooledSyncConn| now.saturating_duration_since(item.idle_since) < ttl);
     }

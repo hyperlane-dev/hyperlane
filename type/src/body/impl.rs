@@ -20,55 +20,60 @@ impl MultipartFormData {
     where
         C: AsRef<str>,
     {
-        for parameter in Self::split_header_parameters(content_type.as_ref())
-            .into_iter()
-            .skip(1)
-        {
+        let mut boundary: Option<MultipartFormDataBoundary> = None;
+        Self::for_each_header_parameter(content_type.as_ref(), |index: usize, parameter: &str| {
+            if index == 0 {
+                return false;
+            }
             let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
-                continue;
+                return false;
             };
             if !key
                 .trim()
                 .eq_ignore_ascii_case(MULTIPART_BOUNDARY_PARAMETER)
             {
-                continue;
+                return false;
             }
             let value: &str = Self::unquote(value.trim());
             if !value.is_empty() {
-                return Some(value.to_string());
+                boundary = Some(value.to_string());
+                return true;
             }
-        }
-        None
+            false
+        });
+        boundary
     }
 
-    /// Splits a header value on semicolons that appear outside quoted strings.
+    /// Visits each semicolon-delimited header parameter outside quoted strings without allocating.
     ///
     /// # Arguments
     ///
-    /// - `&str` - The header value to split into parameter segments.
-    ///
-    /// # Returns
-    ///
-    /// - `Vec<&str>` - The unquoted-semicolon-delimited segments.
-    pub(crate) fn split_header_parameters(input: &str) -> Vec<&str> {
-        let mut segments: Vec<&str> = Vec::new();
+    /// - `&str` - The header value to scan for unquoted-semicolon-delimited segments.
+    /// - `F` - Callback invoked with `(segment_index, segment_str)`; returning `true` stops early.
+    pub(crate) fn for_each_header_parameter<F>(input: &str, mut visitor: F)
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
         let mut start: usize = 0;
+        let mut index: usize = 0;
         let mut quoted: bool = false;
         let mut escaped: bool = false;
         for (offset, byte) in input.bytes().enumerate() {
             match byte {
                 _ if escaped => escaped = false,
-                b'\\' if quoted => escaped = true,
-                b'"' => quoted = !quoted,
-                b';' if !quoted => {
-                    segments.push(&input[start..offset]);
+                HEADER_PARAM_BACKSLASH if quoted => escaped = true,
+                HEADER_PARAM_QUOTE => quoted = !quoted,
+                SEMICOLON_U8 if !quoted => {
+                    if visitor(index, &input[start..offset]) {
+                        return;
+                    }
+                    index += 1;
                     start = offset + 1;
                 }
                 _ => {}
             }
         }
-        segments.push(&input[start..]);
-        segments
+        let _: bool = visitor(index, &input[start..]);
     }
 
     /// Checks whether a content type declares a `multipart/form-data` body.
@@ -119,13 +124,27 @@ impl MultipartFormData {
     /// # Returns
     ///
     /// - `Option<usize>` - The offset of the first occurrence, or `None` when absent.
+    #[inline]
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        if needle.is_empty() || needle.len() > haystack.len() {
+        let needle_len: usize = needle.len();
+        if needle_len == 0 || needle_len > haystack.len() {
             return None;
         }
-        haystack
-            .windows(needle.len())
-            .position(|window: &[u8]| window == needle)
+        let first: u8 = needle[0];
+        let rest: &[u8] = &needle[1..];
+        let last_start: usize = haystack.len() - needle_len;
+        let mut pos: usize = 0;
+        while pos <= last_start {
+            let rel: usize = haystack[pos..=last_start]
+                .iter()
+                .position(|byte: &u8| *byte == first)?;
+            let cand: usize = pos + rel;
+            if &haystack[cand + 1..cand + needle_len] == rest {
+                return Some(cand);
+            }
+            pos = cand + 1;
+        }
+        None
     }
 
     /// Builds the byte delimiter that marks a boundary line in the body.
@@ -306,18 +325,19 @@ impl MultipartFormData {
     /// - `Option<BodyPartHeaders>` - The decoded headers, or `None` when not valid text.
     fn parse_part_headers(header_block: &[u8]) -> Option<BodyPartHeaders> {
         let header_text: &str = from_utf8(header_block).ok()?;
-        let mut headers: BodyPartHeaders = hash_map_xx_hash3_64();
+        let mut headers: BodyPartHeaders =
+            HashMap::with_capacity_and_hasher(2, BuildHasherDefault::default());
         for raw_line in header_text.split('\n') {
             let line: &str = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
             let (key, value) = line.split_once(COLON)?;
-            let key: String = key.trim().to_ascii_lowercase();
+            let key: &str = key.trim();
             if key.is_empty() {
                 continue;
             }
-            headers.insert(key, value.trim().to_string());
+            headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
         }
         Some(headers)
     }
@@ -334,20 +354,21 @@ impl MultipartFormData {
     fn parse_part_disposition(disposition: &str) -> (BodyPartName, BodyPartFileName) {
         let mut name: BodyPartName = String::new();
         let mut file_name: BodyPartFileName = String::new();
-        for parameter in Self::split_header_parameters(disposition)
-            .into_iter()
-            .skip(1)
-        {
-            let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
-                continue;
-            };
-            let value: &str = Self::unquote(value.trim());
-            match key.trim().to_ascii_lowercase().as_str() {
-                MULTIPART_NAME_PARAMETER => name = value.to_string(),
-                FILENAME => file_name = value.to_string(),
-                _ => {}
+        Self::for_each_header_parameter(disposition, |index: usize, parameter: &str| {
+            if index == 0 {
+                return false;
             }
-        }
+            let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
+                return false;
+            };
+            let key: &str = key.trim();
+            if key.eq_ignore_ascii_case(MULTIPART_NAME_PARAMETER) {
+                name = Self::unquote(value.trim()).to_owned();
+            } else if key.eq_ignore_ascii_case(FILENAME) {
+                file_name = Self::unquote(value.trim()).to_owned();
+            }
+            false
+        });
         (name, file_name)
     }
 
@@ -376,11 +397,11 @@ impl MultipartFormData {
             }
             let (header_block, data) = Self::split_part(segment);
             let headers: BodyPartHeaders = Self::parse_part_headers(header_block)?;
-            let disposition: String = headers
+            let disposition: &str = headers
                 .get(MULTIPART_CONTENT_DISPOSITION)
-                .cloned()
-                .unwrap_or_default();
-            let (name, file_name) = Self::parse_part_disposition(&disposition);
+                .map(String::as_str)
+                .unwrap_or(EMPTY_STR);
+            let (name, file_name) = Self::parse_part_disposition(disposition);
             if name.is_empty() || parts.len() >= MULTIPART_MAX_PARTS {
                 return None;
             }
@@ -454,8 +475,14 @@ impl MultipartFormData {
     where
         B: AsRef<[u8]>,
     {
-        let decoded: String = String::from_utf8_lossy(body.as_ref()).into_owned();
-        let mut form: BodyForm = hash_map_xx_hash3_64();
+        let raw_bytes: &[u8] = body.as_ref();
+        if raw_bytes.is_empty() {
+            return hash_map_xx_hash3_64();
+        }
+        let decoded: Cow<'_, str> = String::from_utf8_lossy(raw_bytes);
+        let estimated: usize = raw_bytes.iter().filter(|byte: &&u8| **byte == b'&').count() + 1;
+        let mut form: BodyForm =
+            HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
         for pair in decoded.split(AND) {
             if pair.is_empty() {
                 continue;
@@ -483,7 +510,13 @@ impl MultipartFormData {
     ///
     /// - `String` - The decoded component.
     fn decode_form_component(component: &str) -> String {
-        let bytes: Vec<u8> = component.bytes().collect();
+        let bytes: &[u8] = component.as_bytes();
+        if !bytes
+            .iter()
+            .any(|byte: &u8| *byte == URL_ENCODED_PLUS || *byte == URL_ENCODED_PERCENT)
+        {
+            return component.to_owned();
+        }
         let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut index: usize = 0;
         while index < bytes.len() {
@@ -511,7 +544,9 @@ impl MultipartFormData {
                 }
             }
         }
-        String::from_utf8_lossy(&decoded).into_owned()
+        String::from_utf8(decoded).unwrap_or_else(|err: FromUtf8Error| {
+            String::from_utf8_lossy(err.as_bytes()).into_owned()
+        })
     }
 
     /// Reads the two hexadecimal digits of a percent escape.
@@ -600,12 +635,24 @@ impl BodyPart {
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        if !key_ref
-            .as_bytes()
-            .iter()
-            .any(|byte: &u8| byte.is_ascii_uppercase())
-        {
+        let bytes: &[u8] = key_ref.as_bytes();
+        if !bytes.iter().any(|byte: &u8| byte.is_ascii_uppercase()) {
             return self.get_headers().get(key_ref);
+        }
+        if bytes.len() <= 64 {
+            let mut stack_buf: [MaybeUninit<u8>; 64] = [const { MaybeUninit::uninit() }; 64];
+            for (idx, &byte) in bytes.iter().enumerate() {
+                stack_buf[idx].write(byte.to_ascii_lowercase());
+            }
+            // SAFETY: Replacing ASCII uppercase bytes with ASCII lowercase preserves UTF-8 validity,
+            // and `0..bytes.len()` were all initialized above.
+            let lower: &str = unsafe {
+                from_utf8_unchecked(slice::from_raw_parts(
+                    stack_buf.as_ptr().cast::<u8>(),
+                    bytes.len(),
+                ))
+            };
+            return self.get_headers().get(lower);
         }
         self.get_headers().get(&key_ref.to_ascii_lowercase())
     }

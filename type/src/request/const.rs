@@ -140,6 +140,37 @@ pub(crate) const HTTP_HEADER_VALUE_VALID_TABLE: [bool; 256] = {
     table
 };
 
+/// Compile-time lookup table of bytes allowed inside an HTTP `Host` reg-name (RFC 9110 §7.2).
+pub(crate) const HTTP_HOST_REG_NAME_TABLE: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let byte: u8 = idx as u8;
+        let is_alnum: bool = byte.is_ascii_alphanumeric();
+        let is_sub_delim: bool = matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        );
+        table[idx] = is_alnum || is_sub_delim;
+        idx += 1;
+    }
+    table
+};
+
 /// Broadcast `0x01` byte pattern used for 8-byte SWAR zero-byte detection.
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 

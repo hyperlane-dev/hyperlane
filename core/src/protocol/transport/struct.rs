@@ -7,9 +7,11 @@ pub(crate) struct TlsTransport<T = TcpStream> {
     pub(super) tcp: T,
     /// Unbuffered rustls server state machine.
     pub(super) conn: UnbufferedServerConnection,
-    /// Incoming encrypted TLS record buffer (`0..in_len` valid).
+    /// Incoming encrypted TLS record buffer (`in_pos..in_len` valid).
     pub(super) in_buf: Vec<u8>,
-    /// Number of unread ciphertext bytes stored in `in_buf`.
+    /// Cursor of the first unread ciphertext byte in `in_buf`.
+    pub(super) in_pos: usize,
+    /// Total valid ciphertext bytes stored in `in_buf`.
     pub(super) in_len: usize,
     /// Decrypted plaintext bytes awaiting consumption by `poll_read`.
     pub(super) plain_buf: Vec<u8>,

@@ -219,4 +219,42 @@ pub(crate) const HUFFMAN_INVALID: u16 = 0xFFFF;
 pub(crate) const HUFFMAN_BRANCH_FLAG: u16 = 0x8000;
 
 /// Lookup table of valid lowercase RFC 9114 HTTP/3 header token bytes.
-pub(crate) const H3_LOWER_TOKEN_BYTES: &[u8] = b"!#$%&'*+-.^_`|~";
+pub(crate) const H3_LOWER_TOKEN_TABLE: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let byte: u8 = idx as u8;
+        let is_lower_or_digit: bool = byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        let is_punct: bool = matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        );
+        table[idx] = is_lower_or_digit || is_punct;
+        idx += 1;
+    }
+    table
+};
+
+/// Lookup table of valid RFC 9110 HTTP token bytes (case-insensitive ASCII).
+pub(crate) const H3_TOKEN_TABLE: [bool; 256] = {
+    let mut table: [bool; 256] = H3_LOWER_TOKEN_TABLE;
+    let mut idx: usize = b'A' as usize;
+    while idx <= b'Z' as usize {
+        table[idx] = true;
+        idx += 1;
+    }
+    table
+};

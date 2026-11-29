@@ -57,8 +57,12 @@ pub use lombok_macros::*;
 pub(crate) use {pool::*, protocol::*, tls::*};
 
 use std::{
+    borrow::Cow,
     cell::{RefCell, RefMut},
+    mem::MaybeUninit,
     net::{SocketAddr, ToSocketAddrs},
+    slice,
+    str::from_utf8_unchecked,
     sync::{Mutex, OnceLock},
     thread,
     time::Instant,
@@ -66,10 +70,14 @@ use std::{
 
 use {
     bytes::Bytes,
+    core::hash::BuildHasherDefault,
     h2::{RecvStream, client::SendRequest},
     http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri, request::Builder},
     http_type::{
-        BodyPart, CLOSE, CONNECTION, COOKIE, CookieBuilder, Cookies, KEEP_ALIVE, SET_COOKIE, tokio,
+        BodyPart, CLOSE, COMMA_U8, CONNECT, CONNECTION, COOKIE, CookieBuilder, Cookies,
+        DEFAULT_HTTP_PATH, DELETE, GET, HEAD, HTTP_VERSION_1_0, HTTP_VERSION_1_1, HTTP_VERSION_2,
+        KEEP_ALIVE, OPTIONS, PATCH, POINT_U8, POST, PUT, QUERY_U8, ROOT_PATH_U8, SET_COOKIE, TRACE,
+        ZERO_STR_U8, tokio,
     },
     rustls::client::Resumption,
     rustls_pki_types::{CertificateDer, pem::PemObject},

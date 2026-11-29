@@ -127,16 +127,23 @@ impl Compress {
             let Some((coding, quality)) = Self::split_accept_item(item) else {
                 continue;
             };
-            if coding == ACCEPT_ENCODING_WILDCARD {
-                wildcard = Some(quality);
-            } else if coding.eq_ignore_ascii_case(CONTENT_ENCODING_BROTLI) {
-                brotli = Some(quality);
-            } else if coding.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP)
-                || coding.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP)
-            {
-                gzip = Some(quality);
-            } else if coding.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) {
-                deflate = Some(quality);
+            match coding.len() {
+                1 if coding == ACCEPT_ENCODING_WILDCARD => {
+                    wildcard = Some(quality);
+                }
+                2 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_BROTLI) => {
+                    brotli = Some(quality);
+                }
+                4 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP) => {
+                    gzip = Some(quality);
+                }
+                6 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP) => {
+                    gzip = Some(quality);
+                }
+                7 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) => {
+                    deflate = Some(quality);
+                }
+                _ => {}
             }
         }
         let candidates: [(Self, Option<u16>); 3] = [
@@ -175,7 +182,7 @@ impl Compress {
             Some((coding, parameters)) => (coding, parameters),
             None => (item, EMPTY_STR),
         };
-        let coding: &str = coding.trim();
+        let coding: &str = coding.trim_ascii();
         if coding.is_empty() {
             return None;
         }
@@ -186,10 +193,13 @@ impl Compress {
             let Some((name, value)) = parameter.split_once(PARAMETER_ASSIGN) else {
                 continue;
             };
-            if !name.trim().eq_ignore_ascii_case(ACCEPT_ENCODING_QUALITY) {
+            if !name
+                .trim_ascii()
+                .eq_ignore_ascii_case(ACCEPT_ENCODING_QUALITY)
+            {
                 continue;
             }
-            let quality: u16 = Self::parse_qvalue(value.trim())?;
+            let quality: u16 = Self::parse_qvalue(value.trim_ascii())?;
             return Some((coding, quality));
         }
         Some((coding, DEFAULT_QUALITY_MILLI))
@@ -208,20 +218,31 @@ impl Compress {
     fn parse_qvalue(value: &str) -> Option<u16> {
         let bytes: &[u8] = value.as_bytes();
         match bytes {
-            [b'0'] => Some(0),
-            [b'1'] => Some(1000),
-            [b'0', b'.'] => Some(0),
-            [b'0', b'.', d1] if d1.is_ascii_digit() => Some(u16::from(d1 - b'0') * 100),
-            [b'0', b'.', d1, d2] if d1.is_ascii_digit() && d2.is_ascii_digit() => {
-                Some(u16::from(d1 - b'0') * 100 + u16::from(d2 - b'0') * 10)
+            [QVALUE_DIGIT_ZERO] => Some(0),
+            [QVALUE_DIGIT_ONE] => Some(1000),
+            [QVALUE_DIGIT_ZERO, QVALUE_DECIMAL_POINT] => Some(0),
+            [QVALUE_DIGIT_ZERO, QVALUE_DECIMAL_POINT, d1] if d1.is_ascii_digit() => {
+                Some(u16::from(d1 - QVALUE_DIGIT_ZERO) * 100)
             }
-            [b'0', b'.', d1, d2, d3]
+            [QVALUE_DIGIT_ZERO, QVALUE_DECIMAL_POINT, d1, d2]
+                if d1.is_ascii_digit() && d2.is_ascii_digit() =>
+            {
+                Some(
+                    u16::from(d1 - QVALUE_DIGIT_ZERO) * 100
+                        + u16::from(d2 - QVALUE_DIGIT_ZERO) * 10,
+                )
+            }
+            [QVALUE_DIGIT_ZERO, QVALUE_DECIMAL_POINT, d1, d2, d3]
                 if d1.is_ascii_digit() && d2.is_ascii_digit() && d3.is_ascii_digit() =>
             {
-                Some(u16::from(d1 - b'0') * 100 + u16::from(d2 - b'0') * 10 + u16::from(d3 - b'0'))
+                Some(
+                    u16::from(d1 - QVALUE_DIGIT_ZERO) * 100
+                        + u16::from(d2 - QVALUE_DIGIT_ZERO) * 10
+                        + u16::from(d3 - QVALUE_DIGIT_ZERO),
+                )
             }
-            [b'1', b'.', frac @ ..]
-                if frac.len() <= 3 && frac.iter().all(|byte: &u8| *byte == b'0') =>
+            [QVALUE_DIGIT_ONE, QVALUE_DECIMAL_POINT, frac @ ..]
+                if frac.len() <= 3 && frac.iter().all(|byte: &u8| *byte == QVALUE_DIGIT_ZERO) =>
             {
                 Some(1000)
             }

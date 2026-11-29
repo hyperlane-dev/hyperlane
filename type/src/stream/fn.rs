@@ -124,6 +124,7 @@ pub(crate) fn return_header_entry(entry: (String, VecDeque<String>)) {
 /// # Arguments
 ///
 /// - `I` - An iterator yielding header or query entries to recycle.
+#[inline(always)]
 pub(crate) fn return_header_entries<I>(entries: I)
 where
     I: IntoIterator<Item = (String, VecDeque<String>)>,
@@ -139,11 +140,15 @@ where
             {
                 continue;
             }
-            if entry
-                .1
-                .iter()
-                .any(|value: &String| value.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY)
-            {
+            let values_ok: bool = if entry.1.len() == 1 {
+                entry.1[0].capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
+            } else {
+                !entry
+                    .1
+                    .iter()
+                    .any(|value: &String| value.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY)
+            };
+            if !values_ok {
                 continue;
             }
             pool.push(entry);

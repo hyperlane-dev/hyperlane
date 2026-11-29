@@ -26,12 +26,13 @@ where
         if count == 0 {
             return;
         }
-        let Self { in_buf, in_len, .. } = self;
-        if count >= *in_len {
+        let Self { in_pos, in_len, .. } = self;
+        let next_pos: usize = in_pos.saturating_add(count);
+        if next_pos >= *in_len {
+            *in_pos = 0;
             *in_len = 0;
         } else {
-            in_buf.copy_within(count..*in_len, 0);
-            *in_len -= count;
+            *in_pos = next_pos;
         }
     }
 
@@ -363,17 +364,19 @@ where
         loop {
             let should_process: bool = {
                 let Self {
+                    in_pos,
                     in_len,
                     needs_process,
                     ..
                 } = this;
-                *in_len > 0 || *needs_process
+                *in_pos < *in_len || *needs_process
             };
             if should_process {
                 let (discard, action): (usize, Result<u8, io::Error>) = {
                     let Self {
                         conn,
                         in_buf,
+                        in_pos,
                         in_len,
                         plain_buf,
                         out_buf,
@@ -382,7 +385,7 @@ where
                         ..
                     } = this;
                     let UnbufferedStatus { discard, state } =
-                        conn.process_tls_records(&mut in_buf[..*in_len]);
+                        conn.process_tls_records(&mut in_buf[*in_pos..*in_len]);
                     let step: Result<u8, io::Error> = match state {
                         Ok(ConnectionState::ReadTraffic(mut rt)) => {
                             let mut err: Option<io::Error> = None;
@@ -472,11 +475,12 @@ where
                 match action {
                     Ok(1) => {
                         let Self {
+                            in_pos,
                             in_len,
                             needs_process,
                             ..
                         } = this;
-                        if *in_len == 0 {
+                        if *in_pos >= *in_len {
                             *needs_process = false;
                         }
                         if buffer.filled().len() > initial_filled {
@@ -493,11 +497,12 @@ where
                     Ok(4) => return Poll::Ready(Ok(())),
                     Ok(_) => {
                         let Self {
+                            in_pos,
                             in_len,
                             needs_process,
                             ..
                         } = this;
-                        if *in_len == 0 {
+                        if *in_pos >= *in_len {
                             *needs_process = false;
                         }
                     }
@@ -507,16 +512,25 @@ where
             let Self {
                 tcp,
                 in_buf,
+                in_pos,
                 in_len,
                 needs_process,
                 ..
             } = this;
             if *in_len == in_buf.len() {
-                if in_buf.len() >= TLS_MAX_INCOMING_BUFFER {
-                    return Poll::Ready(Err(io::Error::other("tls incoming record exceeds limit")));
+                if *in_pos > 0 {
+                    in_buf.copy_within(*in_pos..*in_len, 0);
+                    *in_len -= *in_pos;
+                    *in_pos = 0;
+                } else {
+                    if in_buf.len() >= TLS_MAX_INCOMING_BUFFER {
+                        return Poll::Ready(Err(io::Error::other(
+                            "tls incoming record exceeds limit",
+                        )));
+                    }
+                    let next_len: usize = (in_buf.len() * 2).min(TLS_MAX_INCOMING_BUFFER);
+                    in_buf.resize(next_len, 0);
                 }
-                let next_len: usize = (in_buf.len() * 2).min(TLS_MAX_INCOMING_BUFFER);
-                in_buf.resize(next_len, 0);
             }
             let mut tcp_buf: ReadBuf<'_> = ReadBuf::new(&mut in_buf[*in_len..]);
             match Pin::new(&mut *tcp).poll_read(context, &mut tcp_buf) {

@@ -49,10 +49,11 @@ pub(crate) use chunked::fill_chunked_body;
 
 use std::{
     any::Any,
+    borrow::Cow,
     cell::{RefCell, RefMut},
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
-    fmt::{self, Debug, Display, Formatter},
+    fmt::{self, Debug, Display, Formatter, Write},
     future::{self, Future},
     hash::Hash,
     io::{self, ErrorKind},
@@ -60,9 +61,12 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::ParseIntError,
     pin::{Pin, pin},
+    ptr,
     rc::Rc,
     result::Result,
-    str::{FromStr, from_utf8, from_utf8_unchecked},
+    slice,
+    str::{FromStr, Split, from_utf8, from_utf8_unchecked},
+    string::FromUtf8Error,
     sync::{
         Arc,
         atomic::{self, AtomicBool, AtomicUsize},

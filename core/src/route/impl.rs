@@ -341,65 +341,6 @@ impl RoutePattern {
         Ok(segments)
     }
 
-    /// Fast-path matcher for purely static route patterns.
-    ///
-    /// Walks the request path bytes once, comparing each segment against the
-    /// expected static literal in the pattern. Performs **no Vec allocation**
-    /// and returns an empty `RouteParams` on success.
-    ///
-    /// The caller must guarantee `self.is_purely_static()` is `true` and that
-    /// `path` is non-empty after the leading `/` has been trimmed.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - The request path (already trimmed of the leading slash).
-    ///
-    /// # Returns
-    ///
-    /// - `Option<RouteParams>` - `Some` with an empty params map on match, `None` otherwise.
-    fn try_match_static_path(&self, path: &str) -> Option<RouteParams> {
-        let route_segments_len: usize = self.get_0().len();
-        let path_bytes: &[u8] = path.as_bytes();
-        let path_separator_byte: u8 = DEFAULT_HTTP_PATH_BYTES[0];
-        let mut segment_start: usize = 0;
-        let mut matched_segments: usize = 0;
-        let mut saw_content: bool = false;
-        for (byte_index, &current_byte) in path_bytes.iter().enumerate() {
-            if current_byte == path_separator_byte {
-                saw_content = true;
-                let expected: &str = match self.get_0().get(matched_segments) {
-                    Some(RouteSegment::Static(s)) => s.as_str(),
-                    Some(_) => return None,
-                    None => return None,
-                };
-                if &path[segment_start..byte_index] != expected {
-                    return None;
-                }
-                matched_segments += 1;
-                segment_start = byte_index + 1;
-            }
-        }
-        if segment_start < path.len() {
-            saw_content = true;
-            let expected: &str = match self.get_0().get(matched_segments) {
-                Some(RouteSegment::Static(s)) => s.as_str(),
-                Some(_) => return None,
-                None => return None,
-            };
-            if &path[segment_start..] != expected {
-                return None;
-            }
-            matched_segments += 1;
-        }
-        let all_matched: bool = matched_segments == route_segments_len;
-        let empty_single_match: bool = !saw_content && route_segments_len == 1 && path.is_empty();
-        if all_matched || empty_single_match {
-            Some(hash_map_xx_hash3_64())
-        } else {
-            None
-        }
-    }
-
     /// Matches this route pattern against a request path and populates `params`
     /// in place without allocating an intermediate segment vector.
     ///
@@ -417,9 +358,6 @@ impl RoutePattern {
         let route_segments_len: usize = route_segments.len();
         if trimmed.is_empty() {
             return route_segments_len == 0;
-        }
-        if self.is_static() {
-            return self.try_match_static_path(trimmed).is_some();
         }
         let is_tail_regex: bool = matches!(route_segments.last(), Some(RouteSegment::Regex(_, _)));
         if !is_tail_regex {
@@ -493,90 +431,99 @@ impl RoutePattern {
             }
             return true;
         }
-        match self.try_match_path(path) {
-            Some(matched) => {
-                *params = matched;
-                true
+        let prefix_len: usize = route_segments_len - 1;
+        let mut captured: [MaybeUninit<(&str, &str)>; 16] = [const { MaybeUninit::uninit() }; 16];
+        let mut captured_len: usize = 0;
+        let mut overflow: Option<Vec<(&str, &str)>> = None;
+        let sep_byte: u8 = DEFAULT_HTTP_PATH_BYTES[0];
+        let trimmed_bytes: &[u8] = trimmed.as_bytes();
+        let mut offset: usize = 0;
+        for expected in &route_segments[..prefix_len] {
+            if offset >= trimmed_bytes.len() {
+                return false;
             }
-            None => false,
-        }
-    }
-
-    /// Matches this route pattern against a request path.
-    ///
-    /// If the pattern matches, extracts any dynamic or regex parameters.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - The request path to match against.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<RouteParams>` - Some with parameters if matched, None otherwise.
-    pub(crate) fn try_match_path(&self, path: &str) -> Option<RouteParams> {
-        let path: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
-        let route_segments_len: usize = self.get_0().len();
-        let is_tail_regex: bool = matches!(self.get_0().last(), Some(RouteSegment::Regex(_, _)));
-        if path.is_empty() {
-            if route_segments_len == 0 {
-                return Some(hash_map_xx_hash3_64());
+            let rel_end: usize = trimmed_bytes[offset..]
+                .iter()
+                .position(|byte: &u8| *byte == sep_byte)
+                .unwrap_or(trimmed_bytes.len() - offset);
+            let seg_end: usize = offset + rel_end;
+            let part: &str = &trimmed[offset..seg_end];
+            if part.is_empty() {
+                return false;
             }
-            return None;
-        }
-        if self.is_static() {
-            return self.try_match_static_path(path);
-        }
-        let mut path_segments: PathComponentList = Vec::with_capacity(route_segments_len);
-        for segment in path.split(DEFAULT_HTTP_PATH) {
-            if segment.is_empty() {
-                if !is_tail_regex {
-                    return None;
-                }
-                if path_segments.len() < route_segments_len - 1 {
-                    return None;
-                }
-            }
-            path_segments.push(segment);
-        }
-        let path_segments_len: usize = path_segments.len();
-        if (!is_tail_regex && path_segments_len != route_segments_len)
-            || (is_tail_regex && path_segments_len < route_segments_len - 1)
-        {
-            return None;
-        }
-        let mut params: RouteParams = hash_map_xx_hash3_64();
-        for (idx, segment) in self.get_0().iter().enumerate() {
-            match segment {
-                RouteSegment::Static(expected_path) => {
-                    if path_segments.get(idx).copied() != Some(expected_path.as_str()) {
-                        return None;
+            match expected {
+                RouteSegment::Static(literal) => {
+                    if part != literal.as_str() {
+                        return false;
                     }
                 }
                 RouteSegment::Dynamic(param_name) => {
-                    let val: &str = path_segments.get(idx)?;
-                    if val.is_empty() {
-                        return None;
+                    if captured_len < captured.len() {
+                        captured[captured_len].write((param_name.as_str(), part));
+                        captured_len += 1;
+                    } else {
+                        overflow
+                            .get_or_insert_with(Vec::new)
+                            .push((param_name.as_str(), part));
                     }
-                    params.insert(param_name.clone(), val.to_string());
                 }
                 RouteSegment::Regex(param_name, regex) => {
-                    if idx == route_segments_len - 1 {
-                        let segment_value: String = path_segments[idx..].join(DEFAULT_HTTP_PATH);
-                        if !regex.is_match(&segment_value) {
-                            return None;
-                        }
-                        params.insert(param_name.clone(), segment_value);
-                        return Some(params);
+                    if !regex.is_match(part) {
+                        return false;
                     }
-                    let val: &str = path_segments.get(idx)?;
-                    if !regex.is_match(val) {
-                        return None;
+                    if captured_len < captured.len() {
+                        captured[captured_len].write((param_name.as_str(), part));
+                        captured_len += 1;
+                    } else {
+                        overflow
+                            .get_or_insert_with(Vec::new)
+                            .push((param_name.as_str(), part));
                     }
-                    params.insert(param_name.clone(), val.to_string());
                 }
             }
+            offset = if seg_end < trimmed_bytes.len() {
+                seg_end + 1
+            } else {
+                trimmed_bytes.len()
+            };
         }
-        Some(params)
+        let tail_slice: &str = if offset <= trimmed.len() {
+            &trimmed[offset..]
+        } else {
+            EMPTY_STR
+        };
+        let Some(RouteSegment::Regex(tail_name, tail_regex)) = route_segments.last() else {
+            return false;
+        };
+        if !tail_regex.is_match(tail_slice) {
+            return false;
+        }
+        if !params.is_empty() {
+            for pair in params.drain() {
+                return_route_param_entry(pair);
+            }
+        }
+        for slot in &captured[..captured_len] {
+            // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+            let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+            let (mut key, mut val): (String, String) = take_route_param_entry();
+            key.push_str(param_name);
+            val.push_str(part);
+            params.insert(key, val);
+        }
+        if let Some(extra) = overflow {
+            for (param_name, part) in extra {
+                let (mut key, mut val): (String, String) = take_route_param_entry();
+                key.push_str(param_name);
+                val.push_str(part);
+                params.insert(key, val);
+            }
+        }
+        let (mut tail_key, mut tail_val): (String, String) = take_route_param_entry();
+        tail_key.push_str(tail_name.as_str());
+        tail_val.push_str(tail_slice);
+        params.insert(tail_key, tail_val);
+        true
     }
 
     /// Checks if the route pattern is static.

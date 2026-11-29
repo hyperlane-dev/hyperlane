@@ -23,13 +23,13 @@ pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 5;
 pub(crate) const BROTLI_DEFAULT_WINDOW_BITS: u32 = 22;
 
 /// The comma that separates two codings of an `Accept-Encoding` field value.
-pub(crate) const ACCEPT_ENCODING_SEPARATOR: &str = ",";
+pub(crate) const ACCEPT_ENCODING_SEPARATOR: char = ',';
 
 /// The semicolon that introduces a parameter of a coding.
-pub(crate) const PARAMETER_SEPARATOR: &str = ";";
+pub(crate) const PARAMETER_SEPARATOR: char = ';';
 
 /// The equal sign that joins a parameter name to its value.
-pub(crate) const PARAMETER_ASSIGN: &str = "=";
+pub(crate) const PARAMETER_ASSIGN: char = '=';
 
 /// The wildcard coding that stands for every coding a field does not name.
 pub(crate) const ACCEPT_ENCODING_WILDCARD: &str = "*";
@@ -42,3 +42,12 @@ pub(crate) const DEFAULT_QUALITY_MILLI: u16 = 1000;
 
 /// Maximum decompressed output size permitted per decode call to defend against decompression bombs.
 pub(crate) const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// ASCII digit `'0'` byte used when parsing RFC 9110 `Accept-Encoding` quality values.
+pub(crate) const QVALUE_DIGIT_ZERO: u8 = b'0';
+
+/// ASCII digit `'1'` byte used when parsing RFC 9110 `Accept-Encoding` quality values.
+pub(crate) const QVALUE_DIGIT_ONE: u8 = b'1';
+
+/// ASCII decimal point `'.'` byte used when parsing RFC 9110 `Accept-Encoding` quality values.
+pub(crate) const QVALUE_DECIMAL_POINT: u8 = b'.';

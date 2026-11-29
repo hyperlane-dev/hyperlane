@@ -12,6 +12,7 @@ use super::*;
 /// # Returns
 ///
 /// - `Vec<&'a [u8]>`: The delimiter-separated slices, including any trailing remainder.
+#[cfg(test)]
 pub(crate) fn split_multi_byte<'a>(data: &'a [u8], delimiter: &'a [u8]) -> Vec<&'a [u8]> {
     if delimiter.is_empty() {
         return vec![data];
@@ -41,6 +42,7 @@ pub(crate) fn split_multi_byte<'a>(data: &'a [u8], delimiter: &'a [u8]) -> Vec<&
 /// # Returns
 ///
 /// - `Vec<&[u8]>`: The non-empty whitespace-separated slices.
+#[cfg(test)]
 pub(crate) fn split_whitespace(input: &[u8]) -> Vec<&[u8]> {
     let mut parts: Vec<&[u8]> = Vec::new();
     let mut start: usize = 0;
@@ -111,10 +113,10 @@ pub(crate) fn build_http_request(
 ///
 /// - `Result<Vec<u8>, RequestError>` - The complete decoded payload, or invalid or incomplete framing.
 pub(crate) fn parse_chunked_body(body_bytes: &[u8]) -> Result<Vec<u8>, RequestError> {
-    let body_end: usize = chunked_body_end(body_bytes)?.ok_or(
+    let (body_end, total_decoded): (usize, usize) = chunked_body_end_with_len(body_bytes)?.ok_or(
         RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
     )?;
-    let mut result: Vec<u8> = Vec::new();
+    let mut result: Vec<u8> = Vec::with_capacity(total_decoded);
     let mut pos: usize = 0;
     while pos < body_end {
         let line_end: usize = find_crlf(body_bytes, pos).ok_or(
@@ -170,7 +172,7 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
     Ok(size)
 }
 
-/// Validate chunk boundaries and locate the complete terminating trailer section.
+/// Validate chunk boundaries and locate the terminating trailer section along with total decoded bytes.
 ///
 /// # Arguments
 ///
@@ -178,8 +180,10 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
 ///
 /// # Returns
 ///
-/// - `Result<Option<usize>, RequestError>` - The completed body end, incomplete input, or invalid framing.
-pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, RequestError> {
+/// - `Result<Option<(usize, usize)>, RequestError>` - `(end_offset, decoded_len)`, incomplete input, or invalid framing.
+pub(crate) fn chunked_body_end_with_len(
+    body_bytes: &[u8],
+) -> Result<Option<(usize, usize)>, RequestError> {
     let mut pos: usize = 0;
     let mut total_decoded: usize = 0;
     while pos < body_bytes.len() {
@@ -190,13 +194,13 @@ pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, Reque
         let data_start: usize = line_end + HTTP_BR_BYTES.len();
         if chunk_size == 0 {
             if body_bytes[data_start..].starts_with(HTTP_CARRIAGE_RETURN_LINE_FEED) {
-                return Ok(Some(data_start + HTTP_BR_BYTES.len()));
+                return Ok(Some((data_start + HTTP_BR_BYTES.len(), total_decoded)));
             }
             if let Some(trailer_end) = find_double_crlf(body_bytes, data_start) {
                 let end: usize = trailer_end + HTTP_BR_BYTES.len() * 2;
                 let _: Option<&[u8]> =
                     validate_header_block(&body_bytes[data_start..end], &[], false)?;
-                return Ok(Some(end));
+                return Ok(Some((end, total_decoded)));
             }
             if body_bytes.len().saturating_sub(data_start) > MAX_RESPONSE_HEAD_BYTES {
                 return Err(RequestError::Request(RESPONSE_TOO_LARGE.to_owned()));
@@ -224,6 +228,20 @@ pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, Reque
         pos = next;
     }
     Ok(None)
+}
+
+/// Validate chunk boundaries and locate the complete terminating trailer section.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The chunked bytes received so far.
+///
+/// # Returns
+///
+/// - `Result<Option<usize>, RequestError>` - The completed body end, incomplete input, or invalid framing.
+#[inline(always)]
+pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, RequestError> {
+    Ok(chunked_body_end_with_len(body_bytes)?.map(|(end, _): (usize, usize)| end))
 }
 
 /// Finds the next `\n` byte offset inside `bytes` using 8-byte SWAR scanning.
@@ -438,11 +456,12 @@ pub(crate) fn parse_decimal_bytes(bytes: &[u8]) -> Result<usize, RequestError> {
 /// # Returns
 ///
 /// - `bool` - Whether every byte is an allowed token character.
+#[inline(always)]
 pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name
             .iter()
-            .all(|byte: &u8| byte.is_ascii_alphanumeric() || FIELD_NAME_PUNCTUATION.contains(byte))
+            .all(|byte: &u8| HEADER_NAME_TOKEN_TABLE[usize::from(*byte)])
 }
 
 /// Check a field value for forbidden control bytes, permitting horizontal tabs.

@@ -28,8 +28,34 @@ pub(crate) const HTTP_STATUS_PREFIX: &[u8] = b"HTTP/";
 /// The status code offset after the HTTP-version token and its space.
 pub(crate) const HTTP_STATUS_CODE_OFFSET: usize = 9;
 
-/// The non-alphanumeric bytes allowed in an HTTP field name.
-pub(crate) const FIELD_NAME_PUNCTUATION: &[u8] = b"!#$%&'*+-.^_`|~";
+/// 256-byte lookup table marking valid RFC 9110 HTTP field-name token bytes.
+pub(crate) const HEADER_NAME_TOKEN_TABLE: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let b: u8 = i as u8;
+        table[i] = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        i += 1;
+    }
+    table
+};
 
 /// The error for a malformed outgoing header.
 pub(crate) const INVALID_REQUEST_HEADER: &str = "Invalid HTTP request header";

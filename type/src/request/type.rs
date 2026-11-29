@@ -51,3 +51,12 @@ pub type RwLockReadGuardRequest<'a> = RwLockReadGuard<'a, Request>;
 
 /// An alias for `RwLockWriteGuard<'a, Request>`, representing a write guard for a `Request` wrapped in a `RwLock`.
 pub type RwLockWriteGuardRequest<'a> = RwLockWriteGuard<'a, Request>;
+
+/// Parsed components of an HTTP request line: method, raw target, optional `?`/`#` offsets, and version.
+pub(super) type ParsedHttpFirstLine<'a> = (
+    RequestMethod,
+    &'a str,
+    Option<usize>,
+    Option<usize>,
+    RequestVersion,
+);

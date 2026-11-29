@@ -324,6 +324,108 @@ impl Request {
         return_header_entries(headers.drain());
     }
 
+    /// Parses the HTTP request line into method, target, separator indices, and version in one scan.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The first line string of the HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<ParsedHttpFirstLine<'_>, RequestError>` - Parsed method, raw target, optional `?`
+    ///   and `#` offsets inside the target, and HTTP version.
+    #[inline(always)]
+    fn parse_http_first_line_fused(line: &str) -> Result<ParsedHttpFirstLine<'_>, RequestError> {
+        let trimmed_lf: &str = line.strip_suffix(HTTP_HEADER_LINE_FEED).unwrap_or(line);
+        let raw: &str = trimmed_lf
+            .strip_suffix(HTTP_HEADER_CARRIAGE_RETURN)
+            .unwrap_or(trimmed_lf);
+        let bytes: &[u8] = raw.as_bytes();
+        let len: usize = bytes.len();
+        if (len < 14 || bytes[0] == SPACE_U8) && (len == 0 || bytes[0] == SPACE_U8) {
+            return Err(RequestError::HttpRequestPartsInsufficient(
+                HttpStatus::BadRequest,
+            ));
+        }
+        let (method, path_start): (RequestMethod, usize) =
+            if len >= 4 && &bytes[..3] == WIRE_METHOD_GET && bytes[3] == SPACE_U8 {
+                (Method::Get, 4)
+            } else if len >= 5 && &bytes[..4] == WIRE_METHOD_POST && bytes[4] == SPACE_U8 {
+                (Method::Post, 5)
+            } else {
+                let Some(first_sp) = bytes.iter().position(|byte: &u8| *byte == SPACE_U8) else {
+                    return Err(RequestError::HttpRequestPartsInsufficient(
+                        HttpStatus::BadRequest,
+                    ));
+                };
+                let method_bytes: &[u8] = &bytes[..first_sp];
+                if method_bytes.is_empty() {
+                    return Err(RequestError::HttpRequestPartsInsufficient(
+                        HttpStatus::BadRequest,
+                    ));
+                }
+                let parsed_method: RequestMethod = match method_bytes {
+                    WIRE_METHOD_PUT => Method::Put,
+                    WIRE_METHOD_DELETE => Method::Delete,
+                    WIRE_METHOD_HEAD => Method::Head,
+                    WIRE_METHOD_OPTIONS => Method::Options,
+                    WIRE_METHOD_PATCH => Method::Patch,
+                    WIRE_METHOD_CONNECT => Method::Connect,
+                    WIRE_METHOD_TRACE => Method::Trace,
+                    _ => {
+                        if !method_bytes
+                            .iter()
+                            .all(|byte: &u8| HTTP_HEADER_TOKEN_TABLE[*byte as usize])
+                        {
+                            return Err(RequestError::HttpRequestPartsInsufficient(
+                                HttpStatus::BadRequest,
+                            ));
+                        }
+                        Method::Unknown(raw[..first_sp].to_owned())
+                    }
+                };
+                (parsed_method, first_sp + 1)
+            };
+        let rest: &[u8] = &bytes[path_start..];
+        let mut rel_second_sp: usize = rest.len();
+        let mut query_index: Option<usize> = None;
+        let mut hash_index: Option<usize> = None;
+        for (idx, &byte) in rest.iter().enumerate() {
+            if byte == SPACE_U8 {
+                rel_second_sp = idx;
+                break;
+            }
+            if byte < SPACE_U8 || byte == HTTP_HEADER_DELETE {
+                return Err(RequestError::HttpRequestPartsInsufficient(
+                    HttpStatus::BadRequest,
+                ));
+            }
+            if byte == QUERY_U8 && query_index.is_none() && hash_index.is_none() {
+                query_index = Some(idx);
+            } else if byte == HASH_U8 && hash_index.is_none() {
+                hash_index = Some(idx);
+            }
+        }
+        if rel_second_sp == 0 || rel_second_sp == rest.len() {
+            return Err(RequestError::HttpRequestPartsInsufficient(
+                HttpStatus::BadRequest,
+            ));
+        }
+        let second_sp: usize = path_start + rel_second_sp;
+        let version_bytes: &[u8] = &bytes[second_sp + 1..];
+        let version: RequestVersion = match version_bytes {
+            WIRE_VERSION_1_1 => HttpVersion::Http1_1,
+            WIRE_VERSION_1_0 => HttpVersion::Http1_0,
+            _ => {
+                return Err(RequestError::HttpRequestPartsInsufficient(
+                    HttpStatus::BadRequest,
+                ));
+            }
+        };
+        let full_path: &str = &raw[path_start..second_sp];
+        Ok((method, full_path, query_index, hash_index, version))
+    }
+
     /// Parses the first line of HTTP request into method, path, and version components.
     ///
     /// # Arguments
@@ -341,84 +443,13 @@ impl Request {
     pub(crate) fn get_http_first_line(
         line: &str,
     ) -> Result<(RequestMethod, &str, RequestVersion), RequestError> {
-        let trimmed_lf: &str = line.strip_suffix(HTTP_HEADER_LINE_FEED).unwrap_or(line);
-        let raw: &str = trimmed_lf
-            .strip_suffix(HTTP_HEADER_CARRIAGE_RETURN)
-            .unwrap_or(trimmed_lf);
-        let bytes: &[u8] = raw.as_bytes();
-        if bytes.is_empty() || bytes[0] == SPACE_U8 {
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
-            ));
-        }
-        let Some(first_sp) = bytes.iter().position(|byte: &u8| *byte == SPACE_U8) else {
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
-            ));
-        };
-        let rest_after_method: &[u8] = &bytes[first_sp + 1..];
-        let Some(rel_second_sp) = rest_after_method
-            .iter()
-            .position(|byte: &u8| *byte == SPACE_U8)
-        else {
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
-            ));
-        };
-        let second_sp: usize = first_sp + 1 + rel_second_sp;
-        let method_bytes: &[u8] = &bytes[..first_sp];
-        let path_bytes: &[u8] = &bytes[first_sp + 1..second_sp];
-        let version_bytes: &[u8] = &bytes[second_sp + 1..];
-        if method_bytes.is_empty()
-            || path_bytes.is_empty()
-            || version_bytes.is_empty()
-            || version_bytes.contains(&SPACE_U8)
-        {
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
-            ));
-        }
-        if path_bytes
-            .iter()
-            .any(|byte: &u8| *byte <= SPACE_U8 || *byte == HTTP_HEADER_DELETE)
-        {
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
-            ));
-        }
-        let method_str: &str = &raw[..first_sp];
-        let full_path: &str = &raw[first_sp + 1..second_sp];
-        let method: RequestMethod = match method_bytes {
-            WIRE_METHOD_GET => Method::Get,
-            WIRE_METHOD_POST => Method::Post,
-            WIRE_METHOD_PUT => Method::Put,
-            WIRE_METHOD_DELETE => Method::Delete,
-            WIRE_METHOD_HEAD => Method::Head,
-            WIRE_METHOD_OPTIONS => Method::Options,
-            WIRE_METHOD_PATCH => Method::Patch,
-            WIRE_METHOD_CONNECT => Method::Connect,
-            WIRE_METHOD_TRACE => Method::Trace,
-            _ => {
-                if !method_bytes
-                    .iter()
-                    .all(|byte: &u8| HTTP_HEADER_TOKEN_TABLE[*byte as usize])
-                {
-                    return Err(RequestError::HttpRequestPartsInsufficient(
-                        HttpStatus::BadRequest,
-                    ));
-                }
-                Method::Unknown(method_str.to_owned())
-            }
-        };
-        let version: RequestVersion = match version_bytes {
-            WIRE_VERSION_1_1 => HttpVersion::Http1_1,
-            WIRE_VERSION_1_0 => HttpVersion::Http1_0,
-            _ => {
-                return Err(RequestError::HttpRequestPartsInsufficient(
-                    HttpStatus::BadRequest,
-                ));
-            }
-        };
+        let (method, full_path, _, _, version): (
+            RequestMethod,
+            &str,
+            Option<usize>,
+            Option<usize>,
+            RequestVersion,
+        ) = Self::parse_http_first_line_fused(line)?;
         Ok((method, full_path, version))
     }
 
@@ -436,9 +467,9 @@ impl Request {
         let mut query_index: Option<usize> = None;
         let mut hash_index: Option<usize> = None;
         for (idx, byte) in path.bytes().enumerate() {
-            if byte == b'?' && query_index.is_none() && hash_index.is_none() {
+            if byte == QUERY_U8 && query_index.is_none() && hash_index.is_none() {
                 query_index = Some(idx);
-            } else if byte == b'#' {
+            } else if byte == HASH_U8 {
                 hash_index = Some(idx);
                 break;
             }
@@ -553,26 +584,42 @@ impl Request {
                     if count > max_count {
                         return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
                     }
-                    if let Some(existing) = querys.get_mut(key) {
-                        existing.push_back(value.to_owned());
-                    } else {
-                        let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
-                            take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
-                        pooled_key.clear();
-                        pooled_key.push_str(key);
-                        while pooled_values.len() > 1 {
-                            pooled_values.pop_back();
+                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
+                        take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
+                    pooled_key.clear();
+                    pooled_key.push_str(key);
+                    match querys.entry(pooled_key) {
+                        Entry::Occupied(mut occupied) => {
+                            let mut val_slot: String =
+                                pooled_values.pop_front().unwrap_or_default();
+                            val_slot.clear();
+                            val_slot.push_str(value);
+                            occupied.get_mut().push_back(val_slot);
                         }
-                        if let Some(slot) = pooled_values.front_mut() {
-                            slot.clear();
-                            slot.push_str(value);
-                        } else {
-                            pooled_values.push_back(value.to_owned());
+                        Entry::Vacant(vacant) => {
+                            if pooled_values.len() == 1 {
+                                let slot: &mut String = &mut pooled_values[0];
+                                slot.clear();
+                                slot.push_str(value);
+                            } else {
+                                while pooled_values.len() > 1 {
+                                    pooled_values.pop_back();
+                                }
+                                if let Some(slot) = pooled_values.front_mut() {
+                                    slot.clear();
+                                    slot.push_str(value);
+                                } else {
+                                    pooled_values.push_back(value.to_owned());
+                                }
+                            }
+                            vacant.insert(pooled_values);
                         }
-                        querys.insert(pooled_key, pooled_values);
                     }
                 }
-            } else if !pair.is_empty() && !querys.contains_key(pair) {
+            } else if !pair.is_empty() {
+                if !querys.is_empty() && querys.contains_key(pair) {
+                    continue;
+                }
                 count += 1;
                 if count > max_count {
                     return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
@@ -724,12 +771,15 @@ impl Request {
         };
         line_buffer.clear();
         line_buffer.push_str(first_line);
-        let (method, full_path, version): (RequestMethod, &str, RequestVersion) =
-            Self::get_http_first_line(first_line)?;
+        let (method, full_path, query_index, hash_index, version): (
+            RequestMethod,
+            &str,
+            Option<usize>,
+            Option<usize>,
+            RequestVersion,
+        ) = Self::parse_http_first_line_fused(first_line)?;
         let max_path_size: usize = config.get_max_path_size();
         Self::check_http_path_size(full_path, max_path_size)?;
-        let (query_index, hash_index): (Option<usize>, Option<usize>) =
-            Self::find_path_separators(full_path);
         let query: &str = Self::get_http_query(full_path, query_index, hash_index);
         let max_query_count: usize = if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
             usize::MAX
@@ -785,9 +835,7 @@ impl Request {
                     Self::check_http_header_count(header_count, max_header_count)?;
                     let mut colon_pos: usize = raw_line.len();
                     let mut has_upper: bool = false;
-                    let mut scan_idx: usize = 0;
-                    while scan_idx < raw_line.len() {
-                        let byte: u8 = raw_line[scan_idx];
+                    for (scan_idx, &byte) in raw_line.iter().enumerate() {
                         if byte == COLON_U8 {
                             colon_pos = scan_idx;
                             break;
@@ -798,7 +846,6 @@ impl Request {
                         if byte.is_ascii_uppercase() {
                             has_upper = true;
                         }
-                        scan_idx += 1;
                     }
                     if colon_pos == 0 || colon_pos == raw_line.len() {
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
@@ -1058,9 +1105,16 @@ impl Request {
             .pop()
             .unwrap_or_else(|| (String::new(), VecDeque::new()));
         name.clear();
-        name.push_str(key);
         if has_upper {
-            name.make_ascii_lowercase();
+            // SAFETY: `key` passed `HTTP_HEADER_TOKEN_TABLE`, so every byte is ASCII (< 0x80)
+            // and `to_ascii_lowercase()` keeps every byte ASCII, preserving valid UTF-8.
+            let dst: &mut Vec<u8> = unsafe { name.as_mut_vec() };
+            dst.reserve(key.len());
+            for &byte in key.as_bytes() {
+                dst.push(byte.to_ascii_lowercase());
+            }
+        } else {
+            name.push_str(key);
         }
         match headers.entry(name) {
             Entry::Occupied(mut occupied) => {
@@ -1072,14 +1126,19 @@ impl Request {
                 }
             }
             Entry::Vacant(vacant) => {
-                while values.len() > 1 {
-                    values.pop_back();
-                }
-                if let Some(slot) = values.front_mut() {
-                    slot.clear();
-                    slot.push_str(value);
+                if values.len() == 1 {
+                    values[0].clear();
+                    values[0].push_str(value);
                 } else {
-                    values.push_back(value.to_owned());
+                    while values.len() > 1 {
+                        values.pop_back();
+                    }
+                    if let Some(slot) = values.front_mut() {
+                        slot.clear();
+                        slot.push_str(value);
+                    } else {
+                        values.push_back(value.to_owned());
+                    }
                 }
                 vacant.insert(values);
             }
@@ -1877,28 +1936,38 @@ impl Request {
     where
         K: AsRef<str>,
     {
-        let content_type: String = self.try_get_header_front(CONTENT_TYPE)?;
+        let content_type: &str = self
+            .get_headers()
+            .get(CONTENT_TYPE)
+            .and_then(|values: &RequestHeadersValue| values.front())
+            .map(String::as_str)?;
         let name: &str = name.as_ref();
-        for parameter in MultipartFormData::split_header_parameters(&content_type)
-            .into_iter()
-            .skip(1)
-        {
-            let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
-                continue;
-            };
-            if !key.trim().eq_ignore_ascii_case(name) {
-                continue;
-            }
-            let value: &str = value.trim();
-            let value: &str = value
-                .strip_prefix(MULTIPART_PARAMETER_QUOTE)
-                .and_then(|value: &str| value.strip_suffix(MULTIPART_PARAMETER_QUOTE))
-                .unwrap_or(value);
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-        None
+        let mut matched: Option<RequestContentTypeParameter> = None;
+        MultipartFormData::for_each_header_parameter(
+            content_type,
+            |index: usize, parameter: &str| {
+                if index == 0 {
+                    return false;
+                }
+                let Some((key, value)) = parameter.trim().split_once(EQUAL) else {
+                    return false;
+                };
+                if !key.trim().eq_ignore_ascii_case(name) {
+                    return false;
+                }
+                let value: &str = value.trim();
+                let value: &str = value
+                    .strip_prefix(MULTIPART_PARAMETER_QUOTE)
+                    .and_then(|value: &str| value.strip_suffix(MULTIPART_PARAMETER_QUOTE))
+                    .unwrap_or(value);
+                if !value.is_empty() {
+                    matched = Some(value.to_string());
+                    return true;
+                }
+                false
+            },
+        );
+        matched
     }
 
     /// Tries to decode a `multipart/form-data` body into its parts.
@@ -1993,9 +2062,13 @@ impl Request {
     /// - `bool` - Whether keep-alive should be enabled.
     #[inline(always)]
     pub fn is_enable_keep_alive(&self) -> bool {
-        if let Some(values) = self.get_header_ref(CONNECTION) {
+        if let Some(values) = self.get_headers().get(CONNECTION) {
             let mut has_keep_alive: bool = false;
             for header_value in values {
+                if header_value == KEEP_ALIVE {
+                    has_keep_alive = true;
+                    continue;
+                }
                 for token in header_value.split(COMMA) {
                     let token: &str = token.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
                     if token.eq_ignore_ascii_case(CLOSE) {

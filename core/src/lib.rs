@@ -33,7 +33,7 @@ use std::{
     any::Any,
     cell::{RefCell, RefMut},
     cmp::Ordering,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
     fmt,
     future::{Future, poll_fn},
@@ -47,7 +47,7 @@ use std::{
     pin::{Pin, pin},
     process::abort,
     ptr, slice,
-    str::{Split, SplitWhitespace, Utf8Error, from_utf8},
+    str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
         self, Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicUsize},

@@ -287,28 +287,24 @@ impl H2DirectState {
         Poll::Ready(Ok(()))
     }
 
-    /// Parses and emits the response head, optionally forwarding inline body bytes.
+    /// Emits an already-parsed response head, optionally forwarding inline body bytes.
     ///
     /// # Arguments
     ///
     /// - `&mut task::Context<'_>` - The task context for flow-control backpressure.
-    /// - `&[u8]` - The serialized head bytes up to and including the blank line.
+    /// - `ParsedProtocolHead` - The parsed and validated protocol response head.
     /// - `&[u8]` - Any body bytes already present in the same write.
     ///
     /// # Returns
     ///
     /// - `io::Result<usize>` - Number of inline body bytes consumed directly.
-    pub(super) fn emit_head_and_inline_body(
+    #[inline(always)]
+    pub(super) fn emit_parsed_head_and_inline_body(
         &mut self,
         context: &mut task::Context<'_>,
-        head_bytes: &[u8],
+        parsed: ParsedProtocolHead,
         body_bytes: &[u8],
     ) -> io::Result<usize> {
-        let parsed: ParsedProtocolHead =
-            match parse_protocol_response_head(head_bytes, self.get_is_head()) {
-                Ok(parsed) => parsed,
-                Err(error) => return Err(self.fail(&error.to_string())),
-            };
         self.set_announced_len(parsed.announced_len);
         self.set_suppress_body(parsed.suppress_body);
         let Some(mut send_response) = self.get_mut_send_response().take() else {
@@ -368,6 +364,31 @@ impl H2DirectState {
             Poll::Ready(Some(Err(error))) => Err(self.fail(&error.to_string())),
             Poll::Ready(None) => Err(self.fail(MISSING_SEND_CAPACITY)),
         }
+    }
+
+    /// Parses and emits the response head, optionally forwarding inline body bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context for flow-control backpressure.
+    /// - `&[u8]` - The serialized head bytes up to and including the blank line.
+    /// - `&[u8]` - Any body bytes already present in the same write.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<usize>` - Number of inline body bytes consumed directly.
+    pub(super) fn emit_head_and_inline_body(
+        &mut self,
+        context: &mut task::Context<'_>,
+        head_bytes: &[u8],
+        body_bytes: &[u8],
+    ) -> io::Result<usize> {
+        let parsed: ParsedProtocolHead =
+            match parse_protocol_response_head(head_bytes, self.get_is_head()) {
+                Ok(parsed) => parsed,
+                Err(error) => return Err(self.fail(&error.to_string())),
+            };
+        self.emit_parsed_head_and_inline_body(context, parsed, body_bytes)
     }
 }
 
@@ -610,6 +631,19 @@ impl AsyncWrite for H2DirectTransport {
         }
         if !state.head_sent {
             if state.pending_head.is_empty() {
+                if let Some((parsed, body_start)) =
+                    try_parse_fast_200_wire(bytes, state.get_is_head())
+                {
+                    let consumed_body: usize = match state.emit_parsed_head_and_inline_body(
+                        context,
+                        parsed,
+                        &bytes[body_start..],
+                    ) {
+                        Ok(consumed) => consumed,
+                        Err(error) => return Poll::Ready(Err(error)),
+                    };
+                    return Poll::Ready(Ok(body_start + consumed_body));
+                }
                 if let Some(body_start) = find_head_end(bytes) {
                     if body_start > RESPONSE_HEAD_MAX {
                         return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));

@@ -287,3 +287,57 @@ async fn http3_next_stream_on_one_connection_replaces_the_previous_target() {
     );
     control.shutdown().await;
 }
+
+#[tokio::test]
+async fn http1_plaintext_keeps_target_for_short_custom_methods() {
+    let mut server: Server = Server::default();
+    server.server_config(protocol_config(
+        PLACEHOLDER_ADDRESS,
+        ServerProtocol::Http1,
+        None,
+    ));
+    register_probe_hooks(&mut server);
+    server.route::<TargetEchoRoute>(DEFAULT_HTTP_PATH);
+    server.route::<TargetEchoRoute>(TARGET_ROUTE_PATH);
+    let (control, port): (ServerControlHook, u16) = run_on_reserved_port(&mut server)
+        .await
+        .expect("the http1 short-method server must start");
+    drop(server);
+    sleep(Duration::from_millis(SERVER_BOOT_MILLIS)).await;
+    let cases: [(&str, &str); 4] = [
+        ("A", DEFAULT_HTTP_PATH),
+        ("AB", DEFAULT_HTTP_PATH),
+        ("A", "/target?short=1"),
+        ("AB", "/target?short=2"),
+    ];
+    for (method, target) in cases {
+        let mut head_str: String = format!("{method} {target} HTTP/1.1{HTTP_BR}");
+        head_str.push_str(&format!("Host: {TLS_SERVER_NAME}{HTTP_BR}"));
+        head_str.push_str(&format!(
+            "{}: {}{}",
+            TARGET_SPOOF_HEADER, TARGET_SPOOF_VALUE, HTTP_BR
+        ));
+        head_str.push_str(&format!("Content-Length: 0{HTTP_BR}"));
+        head_str.push_str(&format!("{CONNECTION}: close{HTTP_BR}"));
+        head_str.push_str(HTTP_BR);
+        let raw: Vec<u8> = raw_http1_exchange(port, head_str.as_bytes())
+            .await
+            .expect("short-method http1 exchange must complete");
+        let (head, body): (String, Vec<u8>) = response_head_and_body(&raw);
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "{method} {target}: expected 200 OK, got: {head}"
+        );
+        assert_eq!(
+            response_header_value(&head, TARGET_ECHO_HEADER),
+            target,
+            "{method} {target}: echoed target header must match original target"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            target,
+            "{method} {target}: echoed body must match original target"
+        );
+    }
+    control.shutdown().await;
+}

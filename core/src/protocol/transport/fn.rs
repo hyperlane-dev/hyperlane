@@ -175,6 +175,7 @@ where
         tcp,
         conn,
         in_buf,
+        in_pos: 0,
         in_len,
         plain_buf,
         plain_pos: 0,

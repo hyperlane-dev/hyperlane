@@ -116,32 +116,26 @@ impl H3DirectState {
         Poll::Ready(Ok(()))
     }
 
-    /// Encodes the HTTP/3 `HEADERS` frame plus optional coalesced `DATA` frame and writes once.
+    /// Finishes framing and transmitting an already-encoded HTTP/3 `HEADERS` frame plus optional inline body.
     ///
     /// # Arguments
     ///
     /// - `&mut task::Context<'_>` - The task context.
-    /// - `&[u8]` - Serialized HTTP/1.1 head bytes up to and including `\r\n\r\n`.
+    /// - `H3EncodedResponseMeta` - Extracted framing metadata for the encoded head.
     /// - `&[u8]` - Optional trailing body bytes already present in the same write.
-    /// - `usize` - Caller byte count corresponding to `head_bytes` + `body_bytes`.
+    /// - `usize` - Caller byte count corresponding to head + `body_bytes`.
     ///
     /// # Returns
     ///
     /// - `Poll<io::Result<usize>>` - Number of caller bytes accepted, or framing error.
-    pub(super) fn poll_emit_head(
+    #[inline(always)]
+    pub(super) fn poll_emit_encoded_head(
         &mut self,
         context: &mut task::Context<'_>,
-        head_bytes: &[u8],
+        meta: H3EncodedResponseMeta,
         body_bytes: &[u8],
         caller_len: usize,
     ) -> Poll<io::Result<usize>> {
-        let is_head: bool = self.get_is_head();
-        let wire: &mut Vec<u8> = self.get_mut_pending_wire();
-        wire.clear();
-        let meta: H3EncodedResponseMeta = match encode_h3_response_head(head_bytes, is_head, wire) {
-            Ok(meta) => meta,
-            Err(error) => return Poll::Ready(Err(self.fail(&error.to_string()))),
-        };
         self.set_announced_len(meta.announced_len);
         self.set_suppress_body(meta.suppress_body);
         self.set_head_sent(true);
@@ -176,6 +170,35 @@ impl H3DirectState {
             }
             Poll::Pending => Poll::Ready(Ok(consumed)),
         }
+    }
+
+    /// Encodes the HTTP/3 `HEADERS` frame plus optional coalesced `DATA` frame and writes once.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    /// - `&[u8]` - Serialized HTTP/1.1 head bytes up to and including `\r\n\r\n`.
+    /// - `&[u8]` - Optional trailing body bytes already present in the same write.
+    /// - `usize` - Caller byte count corresponding to `head_bytes` + `body_bytes`.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - Number of caller bytes accepted, or framing error.
+    pub(super) fn poll_emit_head(
+        &mut self,
+        context: &mut task::Context<'_>,
+        head_bytes: &[u8],
+        body_bytes: &[u8],
+        caller_len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let is_head: bool = self.get_is_head();
+        let wire: &mut Vec<u8> = self.get_mut_pending_wire();
+        wire.clear();
+        let meta: H3EncodedResponseMeta = match encode_h3_response_head(head_bytes, is_head, wire) {
+            Ok(meta) => meta,
+            Err(error) => return Poll::Ready(Err(self.fail(&error.to_string()))),
+        };
+        self.poll_emit_encoded_head(context, meta, body_bytes, caller_len)
     }
 }
 
@@ -435,6 +458,18 @@ impl AsyncWrite for H3DirectTransport {
         }
         if !state.head_sent {
             if state.pending_head.is_empty() {
+                let is_head: bool = state.get_is_head();
+                let wire: &mut Vec<u8> = state.get_mut_pending_wire();
+                wire.clear();
+                if let Some((meta, body_start)) = try_encode_fast_h3_200_wire(bytes, is_head, wire)
+                {
+                    return state.poll_emit_encoded_head(
+                        context,
+                        meta,
+                        &bytes[body_start..],
+                        bytes.len(),
+                    );
+                }
                 if let Some(body_start) = find_head_end(bytes) {
                     if body_start > RESPONSE_HEAD_MAX {
                         return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));

@@ -27,10 +27,20 @@ pub(crate) struct InlineHookCall<'a> {
 pub(crate) struct CompiledPipeline {
     /// Static exact-match routes.
     pub(super) static_routes: CompiledHookMap,
-    /// Dynamic parameter routes grouped by segment count.
-    pub(super) dynamic_routes: CompiledPatternRoutes,
-    /// Regex routes grouped by segment count.
-    pub(super) regex_routes: CompiledPatternRoutes,
+    /// Minimum byte length among registered static route paths (`usize::MAX` when empty).
+    pub(super) min_static_len: usize,
+    /// Maximum byte length among registered static route paths (`0` when empty).
+    pub(super) max_static_len: usize,
+    /// Dynamic parameter routes indexed directly by segment count.
+    pub(super) dynamic_routes: CompiledPatternBuckets,
+    /// Whether any dynamic routes are registered.
+    pub(super) has_dynamic: bool,
+    /// Regex routes indexed directly by segment count.
+    pub(super) regex_routes: CompiledPatternBuckets,
+    /// Tail-regex routes that can match paths with equal or more segments.
+    pub(super) regex_tail_routes: CompiledTailRegexRoutes,
+    /// Whether any regex routes are registered.
+    pub(super) has_regex: bool,
     /// Request middleware chain in registration order.
     pub(super) request_middleware: Vec<CompiledHook>,
     /// Response middleware chain in registration order.

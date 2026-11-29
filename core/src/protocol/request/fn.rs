@@ -191,7 +191,9 @@ pub(crate) fn prepare_h2_request(
         }
     }
     if deferred_error.is_none() {
-        request.get_mut_querys().clear();
+        if !request.get_querys().is_empty() {
+            request.get_mut_querys().clear();
+        }
         let (clean_path, clean_query): (&str, &str) = match raw_path.find(HASH) {
             Some(hash_index) => (&raw_path[..hash_index], EMPTY_STR),
             None => match raw_query {
@@ -240,25 +242,36 @@ pub(crate) fn insert_pooled_map_entry(
     key: &str,
     value: &str,
 ) {
-    if let Some(existing) = map.get_mut(key) {
-        existing.push_back(value.to_owned());
-        return;
-    }
     let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
         .pop()
         .unwrap_or_else(|| (String::new(), VecDeque::new()));
     pooled_key.clear();
     pooled_key.push_str(key);
-    while pooled_values.len() > 1 {
-        pooled_values.pop_back();
+    match map.entry(pooled_key) {
+        Entry::Occupied(mut occupied) => {
+            occupied.get_mut().push_back(value.to_owned());
+            if pool.len() < MAX_POOLED_PROTOCOL_HEADERS {
+                pool.push((String::new(), pooled_values));
+            }
+        }
+        Entry::Vacant(vacant) => {
+            if pooled_values.len() == 1 {
+                pooled_values[0].clear();
+                pooled_values[0].push_str(value);
+            } else {
+                while pooled_values.len() > 1 {
+                    pooled_values.pop_back();
+                }
+                if let Some(slot) = pooled_values.front_mut() {
+                    slot.clear();
+                    slot.push_str(value);
+                } else {
+                    pooled_values.push_back(value.to_owned());
+                }
+            }
+            vacant.insert(pooled_values);
+        }
     }
-    if let Some(slot) = pooled_values.front_mut() {
-        slot.clear();
-        slot.push_str(value);
-    } else {
-        pooled_values.push_back(value.to_owned());
-    }
-    map.insert(pooled_key, pooled_values);
 }
 
 /// Inserts a valueless key entry into a pooled request query map using an active pool borrow.
@@ -340,7 +353,7 @@ pub(crate) fn is_valid_authority_value(value: &str) -> bool {
         if inner.is_empty()
             || !inner
                 .bytes()
-                .all(|b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+                .all(|b: u8| b.is_ascii_hexdigit() || b == COLON_U8 || b == POINT_U8)
         {
             return false;
         }
