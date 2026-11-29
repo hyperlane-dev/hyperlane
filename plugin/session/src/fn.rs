@@ -1,5 +1,73 @@
 use super::*;
 
+/// Generates an unpredictable 128-bit lowercase hexadecimal session identifier.
+///
+/// # Returns
+///
+/// - `String` - 32-character hexadecimal session identifier.
+#[inline]
+pub fn generate_session_id() -> String {
+    let buf: [u8; 32] = generate_session_id_bytes();
+    from_utf8(&buf).unwrap_or_default().to_owned()
+}
+
+/// Signs `session_id` with `secret` into `"<session_id>.<hex_hmac>"`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw session identifier.
+/// - `&[u8]` - HMAC-SHA256 signing secret.
+///
+/// # Returns
+///
+/// - `String` - Signed cookie value.
+pub fn sign_session_cookie(session_id: &str, secret: &[u8]) -> String {
+    let mac: [u8; 32] = hmac_sha256(secret, session_id.as_bytes());
+    let hex: [u8; 64] = encode_hex_32_stack(&mac);
+    let mut out: String = String::with_capacity(session_id.len() + 1 + hex.len());
+    out.push_str(session_id);
+    out.push(COOKIE_SIG_DELIMITER);
+    if let Ok(sig) = from_utf8(&hex) {
+        out.push_str(sig);
+    }
+    out
+}
+
+/// Verifies a signed session cookie value in constant time and returns the underlying session ID.
+///
+/// # Arguments
+///
+/// - `&str` - Raw cookie value (`"<id>.<hex_hmac>"`).
+/// - `&[u8]` - HMAC-SHA256 signing secret.
+///
+/// # Returns
+///
+/// - `Option<String>` - Verified session identifier, or `None` if tampered or malformed.
+#[inline]
+pub fn verify_session_cookie(cookie_value: &str, secret: &[u8]) -> Option<String> {
+    let (id, provided_sig): (&str, &str) = cookie_value.split_once(COOKIE_SIG_DELIMITER)?;
+    if id.is_empty() || provided_sig.len() != 64 {
+        return None;
+    }
+    let expected_mac: [u8; 32] = hmac_sha256(secret, id.as_bytes());
+    let expected_sig: [u8; 64] = encode_hex_32_stack(&expected_mac);
+    if constant_time_eq(provided_sig.as_bytes(), &expected_sig) {
+        Some(id.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Returns the shared immutable empty session attribute map.
+///
+/// # Returns
+///
+/// - `&'static Arc<HashMap<String, String>>` - Shared empty attribute map.
+#[inline(always)]
+pub(crate) fn empty_session_values() -> &'static Arc<HashMap<String, String>> {
+    EMPTY_SESSION_VALUES.get_or_init(|| Arc::new(HashMap::new()))
+}
+
 /// Returns the current Unix epoch timestamp in seconds.
 ///
 /// # Returns
@@ -13,7 +81,35 @@ pub(crate) fn session_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Computes the shard index for `session_id` using `XxHash3_64`.
+/// Computes a fast 64-bit FxHash over `bytes` processing 8-byte chunks at a time.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+///
+/// # Returns
+///
+/// - `u64` - 64-bit hash digest.
+#[inline(always)]
+pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0;
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        hash = (hash.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+    }
+    let mut tail: u64 = 0;
+    let mut shift: u32 = 0;
+    for &b in rem {
+        tail |= (b as u64) << shift;
+        shift += 8;
+    }
+    if !rem.is_empty() {
+        hash = (hash.rotate_left(5) ^ tail).wrapping_mul(FX_HASH_K);
+    }
+    hash
+}
+
+/// Computes the shard index for `session_id` using zero-allocation 8-byte-word FxHash.
 ///
 /// # Arguments
 ///
@@ -22,11 +118,10 @@ pub(crate) fn session_now_secs() -> u64 {
 /// # Returns
 ///
 /// - `usize` - Shard index in `0..SESSION_SHARD_COUNT`.
-#[inline]
+#[inline(always)]
 pub(crate) fn session_shard_index(session_id: &str) -> usize {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(session_id.as_bytes());
-    (hasher.finish() as usize) & (SESSION_SHARD_COUNT - 1)
+    let h: u64 = fx_hash_bytes(session_id.as_bytes());
+    ((h ^ (h >> 32)) as usize) & (SESSION_SHARD_COUNT - 1)
 }
 
 /// Applies one SplitMix64 mixing round.
@@ -38,36 +133,55 @@ pub(crate) fn session_shard_index(session_id: &str) -> usize {
 /// # Returns
 ///
 /// - `u64` - Mixed 64-bit output.
-#[inline]
+#[inline(always)]
 pub(crate) fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(SPLITMIX_MUL1);
     x = (x ^ (x >> 27)).wrapping_mul(SPLITMIX_MUL2);
     x ^ (x >> 31)
 }
 
-/// Writes a 64-bit integer as 16 lowercase hexadecimal ASCII bytes into `dst`.
+/// Writes a 64-bit integer as 16 lowercase hexadecimal ASCII bytes into `dst` using a 2-byte LUT.
 ///
 /// # Arguments
 ///
 /// - `u64` - Input 64-bit word.
 /// - `&mut [u8]` - Destination slice of at least 16 bytes.
-#[inline]
+#[inline(always)]
 pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8]) {
-    let mut idx: usize = 0;
-    while idx < 16 {
-        let shift: usize = (15 - idx) * 4;
-        dst[idx] = HEX_DIGITS[((word >> shift) & 0x0F) as usize];
-        idx += 1;
-    }
+    let bytes: [u8; 8] = word.to_be_bytes();
+    let p0: [u8; 2] = HEX_ENCODE_PAIRS[bytes[0] as usize];
+    let p1: [u8; 2] = HEX_ENCODE_PAIRS[bytes[1] as usize];
+    let p2: [u8; 2] = HEX_ENCODE_PAIRS[bytes[2] as usize];
+    let p3: [u8; 2] = HEX_ENCODE_PAIRS[bytes[3] as usize];
+    let p4: [u8; 2] = HEX_ENCODE_PAIRS[bytes[4] as usize];
+    let p5: [u8; 2] = HEX_ENCODE_PAIRS[bytes[5] as usize];
+    let p6: [u8; 2] = HEX_ENCODE_PAIRS[bytes[6] as usize];
+    let p7: [u8; 2] = HEX_ENCODE_PAIRS[bytes[7] as usize];
+    dst[0] = p0[0];
+    dst[1] = p0[1];
+    dst[2] = p1[0];
+    dst[3] = p1[1];
+    dst[4] = p2[0];
+    dst[5] = p2[1];
+    dst[6] = p3[0];
+    dst[7] = p3[1];
+    dst[8] = p4[0];
+    dst[9] = p4[1];
+    dst[10] = p5[0];
+    dst[11] = p5[1];
+    dst[12] = p6[0];
+    dst[13] = p6[1];
+    dst[14] = p7[0];
+    dst[15] = p7[1];
 }
 
-/// Generates an unpredictable 128-bit lowercase hexadecimal session identifier.
+/// Generates an unpredictable 128-bit lowercase hexadecimal session identifier onto a 32-byte stack buffer.
 ///
 /// # Returns
 ///
-/// - `String` - 32-character hexadecimal session identifier.
+/// - `[u8; 32]` - 32 ASCII lowercase hexadecimal bytes.
 #[inline]
-pub fn generate_session_id() -> String {
+pub(crate) fn generate_session_id_bytes() -> [u8; 32] {
     let seed: u64 = *SESSION_SEED.get_or_init(|| {
         let nanos: u128 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -83,7 +197,7 @@ pub fn generate_session_id() -> String {
     let mut buf: [u8; 32] = [0u8; 32];
     write_hex_u64(hi, &mut buf[0..16]);
     write_hex_u64(lo, &mut buf[16..32]);
-    from_utf8(&buf).unwrap_or_default().to_owned()
+    buf
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest of `data`.
@@ -98,6 +212,29 @@ pub fn generate_session_id() -> String {
 #[inline]
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     sha256_finalize_from_state(SHA256_INIT, data, 0)
+}
+
+/// Converts eight SHA-256 state words into a 32-byte big-endian digest array.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Final SHA-256 state words.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 256-bit digest.
+#[inline(always)]
+pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    out[0..4].copy_from_slice(&state[0].to_be_bytes());
+    out[4..8].copy_from_slice(&state[1].to_be_bytes());
+    out[8..12].copy_from_slice(&state[2].to_be_bytes());
+    out[12..16].copy_from_slice(&state[3].to_be_bytes());
+    out[16..20].copy_from_slice(&state[4].to_be_bytes());
+    out[20..24].copy_from_slice(&state[5].to_be_bytes());
+    out[24..28].copy_from_slice(&state[6].to_be_bytes());
+    out[28..32].copy_from_slice(&state[7].to_be_bytes());
+    out
 }
 
 /// Completes a SHA-256 digest starting from an existing midstate after `prefix_bytes`.
@@ -118,6 +255,14 @@ pub(crate) fn sha256_finalize_from_state(
     prefix_bytes: u64,
 ) -> [u8; 32] {
     let bit_len: u64 = prefix_bytes.wrapping_add(data.len() as u64).wrapping_mul(8);
+    if data.len() < 56 {
+        let mut block: [u8; 64] = [0u8; 64];
+        block[..data.len()].copy_from_slice(data);
+        block[data.len()] = 0x80;
+        block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut state, &block);
+        return sha256_state_to_bytes(&state);
+    }
     let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
     for block in blocks {
         sha256_compress(&mut state, block);
@@ -135,11 +280,7 @@ pub(crate) fn sha256_finalize_from_state(
         last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &last_block);
     }
-    let mut out: [u8; 32] = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    sha256_state_to_bytes(&state)
 }
 
 /// Finalizes a SHA-256 digest over a fixed 32-byte inner digest starting from an existing midstate.
@@ -153,7 +294,7 @@ pub(crate) fn sha256_finalize_from_state(
 /// # Returns
 ///
 /// - `[u8; 32]` - Final 256-bit SHA-256 digest.
-#[inline]
+#[inline(always)]
 pub(crate) fn sha256_finalize_32(
     mut state: [u32; 8],
     digest: &[u8; 32],
@@ -165,46 +306,83 @@ pub(crate) fn sha256_finalize_32(
     block[32] = 0x80;
     block[56..64].copy_from_slice(&bit_len.to_be_bytes());
     sha256_compress(&mut state, &block);
-    let mut out: [u8; 32] = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    sha256_state_to_bytes(&state)
 }
 
-/// Executes a single SHA-256 compression round updating `d` and `h` in place.
-///
-/// # Arguments
-///
-/// - `&mut [u32; 8]` - Eight working state words `[a, b, c, d, e, f, g, h]` indexed cyclically by `base`.
-/// - `usize` - Rotation offset in `0..8`.
-/// - `u32` - Pre-summed round constant plus schedule word (`K[i].wrapping_add(W[i])`).
-#[inline(always)]
-fn sha256_round_at(s: &mut [u32; 8], base: usize, kw: u32) {
-    let a: u32 = s[base & 7];
-    let b: u32 = s[(base + 1) & 7];
-    let c: u32 = s[(base + 2) & 7];
-    let d: u32 = s[(base + 3) & 7];
-    let e: u32 = s[(base + 4) & 7];
-    let f: u32 = s[(base + 5) & 7];
-    let g: u32 = s[(base + 6) & 7];
-    let h: u32 = s[(base + 7) & 7];
-    let s1: u32 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-    let ch: u32 = (e & f) ^ ((!e) & g);
-    let temp1: u32 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(kw);
-    let s0: u32 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-    let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
-    s[(base + 3) & 7] = d.wrapping_add(temp1);
-    s[(base + 7) & 7] = temp1.wrapping_add(s0.wrapping_add(maj));
-}
-
-/// Compresses one 64-byte SHA-256 block into `state`.
+/// Compresses one 64-byte SHA-256 block into `state` using ARMv8 `sha2` SIMD instructions.
 ///
 /// # Arguments
 ///
 /// - `&mut [u32; 8]` - Running hash state.
 /// - `&[u8; 64]` - Input 512-bit message block array.
-pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = block.as_ptr();
+        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
+        let mut m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+/// Compresses one 64-byte SHA-256 block into `state` using an unrolled scalar fallback.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running hash state.
+/// - `&[u8; 64]` - Input 512-bit message block array.
+pub(crate) fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w: [u32; 64] = [0u32; 64];
     let (words, _): (&[[u8; 4]], &[u8]) = block.as_chunks::<4>();
     for (slot, word) in w[..16].iter_mut().zip(words.iter()) {
@@ -235,6 +413,24 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     }
     for (dst, &delta) in state.iter_mut().zip(s.iter()) {
         *dst = dst.wrapping_add(delta);
+    }
+}
+
+/// Compresses one 64-byte SHA-256 block into `state`, dispatching to ARMv8 `sha2` SIMD when available.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running hash state.
+/// - `&[u8; 64]` - Input 512-bit message block array.
+#[inline]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    if USE_AARCH64_SHA2 {
+        #[cfg(target_arch = "aarch64")]
+        #[cfg(target_feature = "sha2")]
+        #[cfg(target_endian = "little")]
+        sha256_compress_aarch64(state, block);
+    } else {
+        sha256_compress_scalar(state, block);
     }
 }
 
@@ -305,7 +501,7 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac_sha256_with_key(&pre, data)
 }
 
-/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array.
+/// Encodes a 32-byte digest into a 64-byte stack ASCII lowercase hexadecimal array using a 2-byte LUT.
 ///
 /// # Arguments
 ///
@@ -317,14 +513,14 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 #[inline]
 pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
     let mut out: [u8; 64] = [0u8; 64];
-    for (idx, &byte) in bytes.iter().enumerate() {
-        out[idx * 2] = HEX_DIGITS[(byte >> 4) as usize];
-        out[idx * 2 + 1] = HEX_DIGITS[(byte & 0x0F) as usize];
+    let (pairs, _): (&mut [[u8; 2]], &mut [u8]) = out.as_chunks_mut::<2>();
+    for (slot, &byte) in pairs.iter_mut().zip(bytes.iter()) {
+        *slot = HEX_ENCODE_PAIRS[byte as usize];
     }
     out
 }
 
-/// Compares two byte slices in constant time with respect to their contents.
+/// Compares two byte slices in constant time using 8-byte `u64` chunks.
 ///
 /// # Arguments
 ///
@@ -339,14 +535,19 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
+    let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+    let mut diff: u64 = 0;
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        diff |= u64::from_ne_bytes(*ac) ^ u64::from_ne_bytes(*bc);
+    }
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        diff |= (x ^ y) as u64;
     }
     diff == 0
 }
 
-/// Reports whether `name` is a valid RFC 6265 cookie token.
+/// Reports whether `name` is a valid RFC 6265 cookie token via a 256-entry lookup table.
 ///
 /// # Arguments
 ///
@@ -357,25 +558,27 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// - `bool` - `true` when non-empty and every byte is a valid token byte.
 #[inline]
 pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b: u8| b.is_ascii_alphanumeric() || COOKIE_TOKEN_PUNCTUATION.contains(&b))
+    !name.is_empty() && name.bytes().all(|b: u8| COOKIE_TOKEN_LUT[b as usize])
 }
 
-/// Extracts the first valid cookie value matching `target_name` directly from `raw_cookie` without allocating.
+/// Extracts the first valid cookie value matching `target_name` with pre-validated name status.
 ///
 /// # Arguments
 ///
 /// - `&'a str` - Raw `Cookie` request header value.
 /// - `&str` - Cookie name to match.
+/// - `bool` - Whether `target_name` has already been validated as an RFC 6265 token.
 ///
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed cookie value if present and valid.
 #[inline]
-pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> Option<&'a str> {
-    if raw_cookie.trim().is_empty() {
+pub(crate) fn find_cookie_value_trusted<'a>(
+    raw_cookie: &'a str,
+    target_name: &str,
+    valid_target_name: bool,
+) -> Option<&'a str> {
+    if !valid_target_name || raw_cookie.is_empty() {
         return None;
     }
     for part in raw_cookie.split(COOKIE_PAIR_DELIMITER) {
@@ -389,7 +592,7 @@ pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> O
                 continue;
             }
             let value: &'a str = value.trim();
-            if is_valid_cookie_name(name) && !value.bytes().any(|b: u8| b <= 0x1F || b == 0x7F) {
+            if !value.bytes().any(|b: u8| b <= 0x1F || b == 0x7F) {
                 return Some(value);
             }
         }
@@ -410,29 +613,7 @@ pub(crate) fn find_cookie_value<'a>(raw_cookie: &'a str, target_name: &str) -> O
 pub(crate) fn is_valid_set_cookie_value(value: &str) -> bool {
     !value
         .bytes()
-        .any(|b: u8| b <= 0x1F || b == 0x7F || b == b'"' || b == b',' || b == b';' || b == b'\\')
-}
-
-/// Signs `session_id` with `secret` into `"<session_id>.<hex_hmac>"`.
-///
-/// # Arguments
-///
-/// - `&str` - Raw session identifier.
-/// - `&[u8]` - HMAC-SHA256 signing secret.
-///
-/// # Returns
-///
-/// - `String` - Signed cookie value.
-pub fn sign_session_cookie(session_id: &str, secret: &[u8]) -> String {
-    let mac: [u8; 32] = hmac_sha256(secret, session_id.as_bytes());
-    let hex: [u8; 64] = encode_hex_32_stack(&mac);
-    let mut out: String = String::with_capacity(session_id.len() + 1 + hex.len());
-    out.push_str(session_id);
-    out.push('.');
-    if let Ok(sig) = from_utf8(&hex) {
-        out.push_str(sig);
-    }
-    out
+        .any(|b: u8| SET_COOKIE_VALUE_BAD_LUT[b as usize])
 }
 
 /// Verifies a signed session cookie in constant time using a precomputed key without allocating.
@@ -450,7 +631,7 @@ pub(crate) fn verify_session_cookie_with_key<'a>(
     cookie_value: &'a str,
     pre: &HmacSha256Key,
 ) -> Option<&'a str> {
-    let (id, provided_sig): (&'a str, &'a str) = cookie_value.split_once('.')?;
+    let (id, provided_sig): (&'a str, &'a str) = cookie_value.split_once(COOKIE_SIG_DELIMITER)?;
     if id.is_empty() || provided_sig.len() != 64 {
         return None;
     }
@@ -463,27 +644,28 @@ pub(crate) fn verify_session_cookie_with_key<'a>(
     }
 }
 
-/// Verifies a signed session cookie value in constant time and returns the underlying session ID.
+/// Executes a single SHA-256 compression round updating `d` and `h` in place.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw cookie value (`"<id>.<hex_hmac>"`).
-/// - `&[u8]` - HMAC-SHA256 signing secret.
-///
-/// # Returns
-///
-/// - `Option<String>` - Verified session identifier, or `None` if tampered or malformed.
-#[inline]
-pub fn verify_session_cookie(cookie_value: &str, secret: &[u8]) -> Option<String> {
-    let (id, provided_sig): (&str, &str) = cookie_value.split_once('.')?;
-    if id.is_empty() || provided_sig.len() != 64 {
-        return None;
-    }
-    let expected_mac: [u8; 32] = hmac_sha256(secret, id.as_bytes());
-    let expected_sig: [u8; 64] = encode_hex_32_stack(&expected_mac);
-    if constant_time_eq(provided_sig.as_bytes(), &expected_sig) {
-        Some(id.to_owned())
-    } else {
-        None
-    }
+/// - `&mut [u32; 8]` - Eight working state words `[a, b, c, d, e, f, g, h]` indexed cyclically by `base`.
+/// - `usize` - Rotation offset in `0..8`.
+/// - `u32` - Pre-summed round constant plus schedule word (`K[i].wrapping_add(W[i])`).
+#[inline(always)]
+fn sha256_round_at(s: &mut [u32; 8], base: usize, kw: u32) {
+    let a: u32 = s[base & 7];
+    let b: u32 = s[(base + 1) & 7];
+    let c: u32 = s[(base + 2) & 7];
+    let d: u32 = s[(base + 3) & 7];
+    let e: u32 = s[(base + 4) & 7];
+    let f: u32 = s[(base + 5) & 7];
+    let g: u32 = s[(base + 6) & 7];
+    let h: u32 = s[(base + 7) & 7];
+    let s1: u32 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let ch: u32 = (e & f) ^ ((!e) & g);
+    let temp1: u32 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(kw);
+    let s0: u32 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+    s[(base + 3) & 7] = d.wrapping_add(temp1);
+    s[(base + 7) & 7] = temp1.wrapping_add(s0.wrapping_add(maj));
 }

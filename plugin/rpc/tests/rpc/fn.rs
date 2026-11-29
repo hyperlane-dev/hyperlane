@@ -62,4 +62,20 @@ async fn test_rpc_router_single_batch_notification_and_dos_bounds() {
         empty_batch_resp.get_error().map(|e: RpcError| e.get_code()),
         Some(RPC_INVALID_REQUEST)
     );
+    let null_ver_raw: &[u8] = br#"{"jsonrpc":null,"method":"add","id":7}"#;
+    let null_ver_out: Vec<u8> = router.dispatch_bytes(null_ver_raw, &cfg).await.unwrap();
+    let null_ver_resp: RpcResponse = from_slice(&null_ver_out).unwrap();
+    assert_eq!(
+        null_ver_resp.get_error().map(|e: RpcError| e.get_code()),
+        Some(RPC_INVALID_REQUEST)
+    );
+    assert_eq!(null_ver_resp.get_id(), &RpcId::Number(7));
+    let dup_id_raw: &[u8] = br#"{"jsonrpc":"2.0","method":"add","params":[1,2],"id":null,"id":1}"#;
+    let dup_id_out: Vec<u8> = router.dispatch_bytes(dup_id_raw, &cfg).await.unwrap();
+    let dup_id_resp: RpcResponse = from_slice(&dup_id_out).unwrap();
+    assert_eq!(
+        dup_id_resp.get_error().map(|e: RpcError| e.get_code()),
+        Some(RPC_INVALID_REQUEST)
+    );
+    assert_eq!(dup_id_resp.get_id(), &RpcId::Null);
 }

@@ -1,5 +1,60 @@
 use super::*;
 
+/// Implements [`Hasher`] for [`FxHasher`] with zero heap allocations and 8-byte word mixing.
+impl Hasher for FxHasher {
+    /// Finalizes the 64-bit hash state.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Finalized 64-bit hash.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+
+    /// Mixes `bytes` into the hash state 8 bytes at a time without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
+        }
+        *state = h;
+    }
+
+    /// Mixes a single `u8` byte directly into the hash state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Input byte.
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        let Self { state } = self;
+        *state = (state.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_HASH_K);
+    }
+}
+
 /// Formatting / debug-printing for [`SseError`].
 impl Display for SseError {
     /// Formats the [`SseError`] via the supplied formatter.
@@ -205,11 +260,12 @@ impl SseEvent {
         self
     }
 
-    /// Encodes this event directly into `out` with zero intermediate heap allocations.
+    /// Encodes this event directly into `out` using SWAR line-break scanning with zero intermediate allocations.
     ///
     /// # Arguments
     ///
     /// - `&mut Vec<u8>` - Reusable wire buffer (cleared before writing).
+    #[inline]
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         let Self {
             id,
@@ -219,56 +275,182 @@ impl SseEvent {
             comment,
         } = self;
         out.clear();
-        out.reserve(data.len() + 64);
+        let est: usize = data.len()
+            + id.as_ref().map_or(0, |s: &String| s.len() + 6)
+            + event.as_ref().map_or(0, |s: &String| s.len() + 8)
+            + comment.as_ref().map_or(0, |s: &String| s.len() + 4)
+            + if retry.is_some() { 28 } else { 0 }
+            + 16;
+        out.reserve(est);
         if let Some(comment_text) = comment.as_deref() {
             out.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
             write_sanitized_sse_bytes(comment_text, out);
-            out.push(b'\n');
+            out.push(BYTE_LF);
         }
         if let Some(id_text) = id.as_deref() {
             out.extend_from_slice(SSE_FIELD_ID.as_bytes());
             write_sanitized_sse_bytes(id_text, out);
-            out.push(b'\n');
+            out.push(BYTE_LF);
         }
         if let Some(event_text) = event.as_deref() {
             out.extend_from_slice(SSE_FIELD_EVENT.as_bytes());
             write_sanitized_sse_bytes(event_text, out);
-            out.push(b'\n');
+            out.push(BYTE_LF);
         }
         if let Some(retry_ms) = *retry {
             out.extend_from_slice(SSE_FIELD_RETRY.as_bytes());
             write_u64_decimal(retry_ms, out);
-            out.push(b'\n');
+            out.push(BYTE_LF);
         }
         let has_data: bool = !data.is_empty() || comment.is_none();
         if has_data {
-            let bytes: &[u8] = data.as_bytes();
-            let has_line_break: bool = bytes.iter().any(|b: &u8| *b == b'\r' || *b == b'\n');
-            if !has_line_break {
-                out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
-                out.extend_from_slice(bytes);
-                out.push(b'\n');
-            } else {
-                let mut start: usize = 0;
-                let mut idx: usize = 0;
-                while idx < bytes.len() {
-                    if bytes[idx] == b'\r' || bytes[idx] == b'\n' {
-                        out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
-                        out.extend_from_slice(&bytes[start..idx]);
-                        out.push(b'\n');
-                        if bytes[idx] == b'\r' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
-                            idx += 1;
-                        }
-                        start = idx + 1;
+            let mut rest: &[u8] = data.as_bytes();
+            let data_prefix: &[u8] = SSE_FIELD_DATA.as_bytes();
+            loop {
+                match find_line_break(rest) {
+                    None => {
+                        out.extend_from_slice(data_prefix);
+                        out.extend_from_slice(rest);
+                        out.push(BYTE_LF);
+                        break;
                     }
-                    idx += 1;
+                    Some(pos) => {
+                        out.extend_from_slice(data_prefix);
+                        out.extend_from_slice(&rest[..pos]);
+                        out.push(BYTE_LF);
+                        let advance: usize = if rest[pos] == BYTE_CR
+                            && pos + 1 < rest.len()
+                            && rest[pos + 1] == BYTE_LF
+                        {
+                            pos + 2
+                        } else {
+                            pos + 1
+                        };
+                        rest = &rest[advance..];
+                    }
                 }
-                out.extend_from_slice(SSE_FIELD_DATA.as_bytes());
-                out.extend_from_slice(&bytes[start..]);
-                out.push(b'\n');
             }
         }
-        out.push(b'\n');
+        out.push(BYTE_LF);
+    }
+
+    /// Encodes this event directly into fixed stack buffer `buf` with zero heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8; SSE_EVENT_STACK_CAP]` - Stack wire output buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Total wire bytes written when the frame fits in `buf`.
+    #[inline]
+    pub(crate) fn encode_into_stack(&self, buf: &mut [u8; SSE_EVENT_STACK_CAP]) -> Option<usize> {
+        let Self {
+            id,
+            event,
+            data,
+            retry,
+            comment,
+        } = self;
+        let mut pos: usize = 0;
+        if let Some(comment_text) = comment.as_deref() {
+            let pfx: &[u8] = SSE_COMMENT_PREFIX.as_bytes();
+            if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            pos = write_sanitized_sse_slice(comment_text, buf, pos + pfx.len())?;
+            if pos >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos] = BYTE_LF;
+            pos += 1;
+        }
+        if let Some(id_text) = id.as_deref() {
+            let pfx: &[u8] = SSE_FIELD_ID.as_bytes();
+            if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            pos = write_sanitized_sse_slice(id_text, buf, pos + pfx.len())?;
+            if pos >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos] = BYTE_LF;
+            pos += 1;
+        }
+        if let Some(event_text) = event.as_deref() {
+            let pfx: &[u8] = SSE_FIELD_EVENT.as_bytes();
+            if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            pos = write_sanitized_sse_slice(event_text, buf, pos + pfx.len())?;
+            if pos >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos] = BYTE_LF;
+            pos += 1;
+        }
+        if let Some(retry_ms) = *retry {
+            let pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
+            if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            pos = write_u64_decimal_slice(retry_ms, buf, pos + pfx.len())?;
+            if pos >= SSE_EVENT_STACK_CAP {
+                return None;
+            }
+            buf[pos] = BYTE_LF;
+            pos += 1;
+        }
+        let has_data: bool = !data.is_empty() || comment.is_none();
+        if has_data {
+            let mut rest: &[u8] = data.as_bytes();
+            let pfx: &[u8] = SSE_FIELD_DATA.as_bytes();
+            loop {
+                match find_line_break(rest) {
+                    None => {
+                        let next: usize = pos + pfx.len() + rest.len() + 1;
+                        if next >= SSE_EVENT_STACK_CAP {
+                            return None;
+                        }
+                        buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+                        let d_start: usize = pos + pfx.len();
+                        buf[d_start..d_start + rest.len()].copy_from_slice(rest);
+                        buf[next - 1] = BYTE_LF;
+                        pos = next;
+                        break;
+                    }
+                    Some(lb) => {
+                        let next: usize = pos + pfx.len() + lb + 1;
+                        if next >= SSE_EVENT_STACK_CAP {
+                            return None;
+                        }
+                        buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+                        let d_start: usize = pos + pfx.len();
+                        buf[d_start..d_start + lb].copy_from_slice(&rest[..lb]);
+                        buf[next - 1] = BYTE_LF;
+                        pos = next;
+                        let advance: usize = if rest[lb] == BYTE_CR
+                            && lb + 1 < rest.len()
+                            && rest[lb + 1] == BYTE_LF
+                        {
+                            lb + 2
+                        } else {
+                            lb + 1
+                        };
+                        rest = &rest[advance..];
+                    }
+                }
+            }
+        }
+        if pos >= SSE_EVENT_STACK_CAP {
+            return None;
+        }
+        buf[pos] = BYTE_LF;
+        Some(pos + 1)
     }
 
     /// Encodes this event into WHATWG EventSource wire bytes with CRLF injection sanitization.
@@ -328,8 +510,9 @@ impl SseHub {
     ///
     /// - `Self` - Ready multi-topic SSE hub.
     pub fn new(config: SseConfig) -> Self {
-        let shards: SseShardArray =
-            Box::new(from_fn(|_: usize| RwLock::new(hash_map_xx_hash3_64())));
+        let shards: SseShardArray = Box::new(from_fn(|_: usize| SseShard {
+            map: RwLock::new(HashMap::default()),
+        }));
         Self {
             inner: Arc::new(SseHubInner {
                 config,
@@ -346,7 +529,8 @@ impl SseHub {
     ///
     /// - `&SseConfig` - Active hub configuration.
     pub fn get_config(&self) -> &SseConfig {
-        &self.inner.config
+        let Self { inner } = self;
+        &inner.config
     }
 
     /// Looks up or inserts the [`TopicState`] for `topic_name` using read-fast sharding.
@@ -358,10 +542,11 @@ impl SseHub {
     /// # Returns
     ///
     /// - `Result<Arc<TopicState>, SseError>` - Shared topic state or [`SseError::TopicLimitReached`].
+    #[inline]
     fn get_or_create_topic(&self, topic_name: &str) -> Result<Arc<TopicState>, SseError> {
         let Self { inner } = self;
         let shard_idx: usize = sse_shard_index(topic_name);
-        let shard: &RwLock<HashMapXxHash3_64<String, Arc<TopicState>>> = &inner.shards[shard_idx];
+        let shard: &RwLock<SseShardMap> = &inner.shards[shard_idx].map;
         if let Ok(read_map) = shard.read()
             && let Some(existing) = read_map.get(topic_name)
         {
@@ -430,15 +615,23 @@ impl SseHub {
             *id = Some(format_u64_string(seq));
         }
         let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
-        if replay_cap > 0
-            && let Ok(mut replay) = state.replay.lock()
-        {
-            if replay.len() >= replay_cap {
-                let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
+        if replay_cap > 0 {
+            if has_subs {
+                if let Ok(mut replay) = state.replay.lock() {
+                    if replay.len() >= replay_cap {
+                        let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
+                    }
+                    replay.push_back((seq, Arc::clone(&shared)));
+                }
+                let _: Result<usize, broadcast::error::SendError<Arc<SharedSseEvent>>> =
+                    state.sender.send(shared);
+            } else if let Ok(mut replay) = state.replay.lock() {
+                if replay.len() >= replay_cap {
+                    let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
+                }
+                replay.push_back((seq, shared));
             }
-            replay.push_back((seq, Arc::clone(&shared)));
-        }
-        if has_subs {
+        } else {
             let _: Result<usize, broadcast::error::SendError<Arc<SharedSseEvent>>> =
                 state.sender.send(shared);
         }
@@ -496,15 +689,20 @@ impl SseHub {
                     *id = Some(format_u64_string(seq));
                 }
                 let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
-                if let Some(replay) = replay_guard.as_mut() {
+                if has_subs {
+                    if let Some(replay) = replay_guard.as_mut() {
+                        if replay.len() >= replay_cap {
+                            let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
+                        }
+                        replay.push_back((seq, Arc::clone(&shared)));
+                    }
+                    let _: Result<usize, broadcast::error::SendError<Arc<SharedSseEvent>>> =
+                        state.sender.send(shared);
+                } else if let Some(replay) = replay_guard.as_mut() {
                     if replay.len() >= replay_cap {
                         let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
                     }
-                    replay.push_back((seq, Arc::clone(&shared)));
-                }
-                if has_subs {
-                    let _: Result<usize, broadcast::error::SendError<Arc<SharedSseEvent>>> =
-                        state.sender.send(shared);
+                    replay.push_back((seq, shared));
                 }
             }
             current = iter.next();
@@ -512,7 +710,7 @@ impl SseHub {
         Ok(Some(last_seq))
     }
 
-    /// Subscribes to `topic`, replaying retained events newer than `last_event_id` when supplied.
+    /// Subscribes to `topic`, replaying retained events newer than `last_event_id` via binary search.
     ///
     /// # Arguments
     ///
@@ -540,8 +738,12 @@ impl SseHub {
         if let Some(cursor) = after_seq
             && let Ok(replay) = state.replay.lock()
         {
-            for (seq, ev) in replay.iter() {
-                if *seq > cursor {
+            let start_idx: usize =
+                replay.partition_point(|(seq, _): &(u64, Arc<SharedSseEvent>)| *seq <= cursor);
+            let count: usize = replay.len().saturating_sub(start_idx);
+            if count > 0 {
+                replayed.reserve(count);
+                for (_, ev) in replay.range(start_idx..) {
                     replayed.push_back(Arc::clone(ev));
                 }
             }
@@ -567,7 +769,7 @@ impl SseHub {
     pub fn remove_topic(&self, topic: &str) -> bool {
         let Self { inner } = self;
         let shard_idx: usize = sse_shard_index(topic);
-        if let Ok(mut write_map) = inner.shards[shard_idx].write()
+        if let Ok(mut write_map) = inner.shards[shard_idx].map.write()
             && write_map.remove(topic).is_some()
         {
             inner.active_topics.fetch_sub(1, Ordering::AcqRel);
@@ -585,7 +787,7 @@ impl SseHub {
         let Self { inner } = self;
         let mut names: Vec<String> = Vec::with_capacity(self.topic_count());
         for shard in inner.shards.iter() {
-            if let Ok(read_map) = shard.read() {
+            if let Ok(read_map) = shard.map.read() {
                 names.extend(read_map.keys().cloned());
             }
         }
@@ -615,14 +817,13 @@ impl SseHub {
         let Self { inner } = self;
         let shard_idx: usize = sse_shard_index(topic);
         inner.shards[shard_idx]
+            .map
             .read()
             .ok()
-            .and_then(
-                |map: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<TopicState>>>| {
-                    map.get(topic)
-                        .map(|state: &Arc<TopicState>| state.subscribers.load(Ordering::Acquire))
-                },
-            )
+            .and_then(|map: RwLockReadGuard<'_, SseShardMap>| {
+                map.get(topic)
+                    .map(|state: &Arc<TopicState>| state.subscribers.load(Ordering::Acquire))
+            })
             .unwrap_or(0)
     }
 }
@@ -666,6 +867,27 @@ impl SseSubscription {
         }
     }
 
+    /// Attempts to receive an already-queued shared event without awaiting for wire batch coalescing.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<Arc<SharedSseEvent>, SseError>>` - Ready event/error, or `None` if empty.
+    #[inline]
+    pub(crate) fn try_recv_shared(&mut self) -> Option<Result<Arc<SharedSseEvent>, SseError>> {
+        let Self {
+            replayed, receiver, ..
+        } = self;
+        if let Some(shared) = replayed.pop_front() {
+            return Some(Ok(shared));
+        }
+        match receiver.try_recv() {
+            Ok(shared) => Some(Ok(shared)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Lagged(skipped)) => Some(Err(SseError::Lagged(skipped))),
+            Err(TryRecvError::Closed) => Some(Err(SseError::ChannelClosed)),
+        }
+    }
+
     /// Receives the next event (draining `Last-Event-ID` replay entries before live broadcasts).
     ///
     /// # Returns
@@ -693,7 +915,7 @@ impl Drop for SseSubscription {
             return;
         }
         let shard_idx: usize = sse_shard_index(topic);
-        if let Ok(mut write_map) = hub.shards[shard_idx].write()
+        if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
             && let Some(current) = write_map.get(topic)
             && current.subscribers.load(Ordering::Acquire) == 0
             && current.replay.lock().is_ok_and(
@@ -720,7 +942,7 @@ impl SseStream {
             .set_header(SSE_ACCEL_BUFFERING_HEADER, SSE_ACCEL_BUFFERING_VALUE);
     }
 
-    /// Writes one [`SseEvent`] frame directly onto `stream`.
+    /// Writes one [`SseEvent`] frame directly onto `stream`, using a zero-allocation stack buffer for frames `<= 512` bytes.
     ///
     /// # Arguments
     ///
@@ -730,7 +952,15 @@ impl SseStream {
     /// # Returns
     ///
     /// - `Result<(), SseError>` - `Ok(())` on successful write, or [`SseError::Transport`].
+    #[inline]
     pub async fn send_event(stream: &mut Stream, event: &SseEvent) -> Result<(), SseError> {
+        let mut stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
+        if let Some(len) = event.encode_into_stack(&mut stack) {
+            return stream
+                .try_send(&stack[..len])
+                .await
+                .map_err(|err: ResponseError| SseError::Transport(err.to_string()));
+        }
         let bytes: Vec<u8> = event.encode();
         stream
             .try_send(&bytes)
@@ -761,7 +991,7 @@ impl SseStream {
             .map_err(|err: ResponseError| SseError::Transport(err.to_string()))
     }
 
-    /// Writes a single SSE comment / heartbeat line directly onto `stream`.
+    /// Writes a single SSE comment / heartbeat line directly onto `stream` with zero heap allocations when `<= 252` bytes.
     ///
     /// # Arguments
     ///
@@ -771,16 +1001,100 @@ impl SseStream {
     /// # Returns
     ///
     /// - `Result<(), SseError>` - `Ok(())` on successful write, or [`SseError::Transport`].
+    #[inline]
     pub async fn send_comment(stream: &mut Stream, comment: &str) -> Result<(), SseError> {
+        let pfx: &[u8] = SSE_COMMENT_PREFIX.as_bytes();
+        if pfx.len() + comment.len() + 2 <= SSE_COMMENT_STACK_CAP {
+            let mut stack: [u8; SSE_COMMENT_STACK_CAP] = [0u8; SSE_COMMENT_STACK_CAP];
+            stack[..pfx.len()].copy_from_slice(pfx);
+            if let Some(pos) = write_sanitized_sse_slice(comment, &mut stack, pfx.len())
+                && pos + 2 <= SSE_COMMENT_STACK_CAP
+            {
+                stack[pos] = BYTE_LF;
+                stack[pos + 1] = BYTE_LF;
+                return stream
+                    .try_send(&stack[..pos + 2])
+                    .await
+                    .map_err(|err: ResponseError| SseError::Transport(err.to_string()));
+            }
+        }
         let mut buf: Vec<u8> = Vec::with_capacity(comment.len() + 4);
-        buf.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
+        buf.extend_from_slice(pfx);
         write_sanitized_sse_bytes(comment, &mut buf);
-        buf.push(b'\n');
-        buf.push(b'\n');
+        buf.push(BYTE_LF);
+        buf.push(BYTE_LF);
         stream
             .try_send(&buf)
             .await
             .map_err(|err: ResponseError| SseError::Transport(err.to_string()))
+    }
+
+    /// Sends one already-received shared event plus any queued events coalesced into a single write.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane client stream.
+    /// - `&mut SseSubscription` - Active topic subscription.
+    /// - `Arc<SharedSseEvent>` - First received event.
+    /// - `&mut Vec<u8>` - Reusable batch coalescing buffer (only allocated when coalescing `>= 2` events).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, SseError>` - `Ok(true)` if the channel closed after draining, `Ok(false)` to keep streaming.
+    #[inline]
+    async fn send_coalesced_events(
+        stream: &mut Stream,
+        subscription: &mut SseSubscription,
+        first: Arc<SharedSseEvent>,
+        coalesce_buf: &mut Vec<u8>,
+    ) -> Result<bool, SseError> {
+        let first_bytes: &[u8] = first.encoded_bytes();
+        let mut closed_after: bool = false;
+        let mut next_ready: Option<Arc<SharedSseEvent>> = None;
+        if first_bytes.len() < SSE_COALESCE_MAX_BYTES {
+            loop {
+                match subscription.try_recv_shared() {
+                    Some(Ok(ev)) => {
+                        next_ready = Some(ev);
+                        break;
+                    }
+                    Some(Err(SseError::Lagged(_))) => continue,
+                    Some(Err(SseError::ChannelClosed)) => {
+                        closed_after = true;
+                        break;
+                    }
+                    Some(Err(err)) => return Err(err),
+                    None => break,
+                }
+            }
+        }
+        let Some(second) = next_ready else {
+            stream
+                .try_send(first_bytes)
+                .await
+                .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+            return Ok(closed_after);
+        };
+        coalesce_buf.clear();
+        coalesce_buf.extend_from_slice(first_bytes);
+        coalesce_buf.extend_from_slice(second.encoded_bytes());
+        while coalesce_buf.len() < SSE_COALESCE_MAX_BYTES {
+            match subscription.try_recv_shared() {
+                Some(Ok(ev)) => coalesce_buf.extend_from_slice(ev.encoded_bytes()),
+                Some(Err(SseError::Lagged(_))) => continue,
+                Some(Err(SseError::ChannelClosed)) => {
+                    closed_after = true;
+                    break;
+                }
+                Some(Err(err)) => return Err(err),
+                None => break,
+            }
+        }
+        stream
+            .try_send(coalesce_buf)
+            .await
+            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+        Ok(closed_after)
     }
 
     /// Prepares headers, sends the HTTP head, and pumps `subscription` with heartbeats until disconnect.
@@ -808,20 +1122,48 @@ impl SseStream {
             .await
             .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
         if config.get_retry_ms() > 0 {
-            let mut scratch: Vec<u8> = Vec::with_capacity(64);
-            let hint: SseEvent =
-                SseEvent::comment_only(SSE_HEARTBEAT_COMMENT).with_retry(config.get_retry_ms());
-            Self::send_event_buffered(stream, &hint, &mut scratch).await?;
+            let mut stack: [u8; SSE_RETRY_HINT_STACK_CAP] = [0u8; SSE_RETRY_HINT_STACK_CAP];
+            let c_pfx: &[u8] = SSE_COMMENT_PREFIX.as_bytes();
+            let c_txt: &[u8] = SSE_HEARTBEAT_COMMENT.as_bytes();
+            let r_pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
+            let mut pos: usize = 0;
+            stack[pos..pos + c_pfx.len()].copy_from_slice(c_pfx);
+            pos += c_pfx.len();
+            stack[pos..pos + c_txt.len()].copy_from_slice(c_txt);
+            pos += c_txt.len();
+            stack[pos] = BYTE_LF;
+            pos += 1;
+            stack[pos..pos + r_pfx.len()].copy_from_slice(r_pfx);
+            pos += r_pfx.len();
+            if let Some(end_digits) =
+                write_u64_decimal_slice(config.get_retry_ms(), &mut stack, pos)
+                && end_digits + 2 <= SSE_RETRY_HINT_STACK_CAP
+            {
+                stack[end_digits] = BYTE_LF;
+                stack[end_digits + 1] = BYTE_LF;
+                stream
+                    .try_send(&stack[..end_digits + 2])
+                    .await
+                    .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+            }
         }
+        let mut coalesce_buf: Vec<u8> = Vec::new();
         let heartbeat_ms: u64 = config.get_heartbeat_ms();
         if heartbeat_ms == 0 {
             loop {
                 match subscription.recv_shared().await {
                     Ok(shared) => {
-                        stream
-                            .try_send(shared.encoded_bytes())
-                            .await
-                            .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+                        if Self::send_coalesced_events(
+                            stream,
+                            &mut subscription,
+                            shared,
+                            &mut coalesce_buf,
+                        )
+                        .await?
+                        {
+                            stream.set_closed(true);
+                            return Ok(());
+                        }
                     }
                     Err(SseError::Lagged(_)) => continue,
                     Err(SseError::ChannelClosed) => {
@@ -846,10 +1188,17 @@ impl SseStream {
                 next = subscription.recv_shared() => {
                     match next {
                         Ok(shared) => {
-                            stream
-                                .try_send(shared.encoded_bytes())
-                                .await
-                                .map_err(|err: ResponseError| SseError::Transport(err.to_string()))?;
+                            if Self::send_coalesced_events(
+                                stream,
+                                &mut subscription,
+                                shared,
+                                &mut coalesce_buf,
+                            )
+                            .await?
+                            {
+                                stream.set_closed(true);
+                                return Ok(());
+                            }
                         }
                         Err(SseError::Lagged(_)) => continue,
                         Err(SseError::ChannelClosed) => {
@@ -897,7 +1246,8 @@ impl SsePlugin {
     ///
     /// - `&SseConfig` - Active configuration.
     pub fn get_config(&self) -> &SseConfig {
-        &self.config
+        let Self { config, .. } = self;
+        config
     }
 
     /// Returns the plugin's shared [`SseHub`].
@@ -906,6 +1256,7 @@ impl SsePlugin {
     ///
     /// - `&SseHub` - Process-wide SSE topic hub.
     pub fn get_hub(&self) -> &SseHub {
-        &self.hub
+        let Self { hub, .. } = self;
+        hub
     }
 }

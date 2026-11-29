@@ -24,18 +24,17 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
-    future::Future,
+    future::{Future, ready},
     hash::{BuildHasherDefault, Hasher},
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use lombok_macros::*;

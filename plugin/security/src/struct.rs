@@ -100,6 +100,8 @@ pub struct SecurityPlugin {
     pub(crate) csrf_hmac_key: Option<HmacSha256Key>,
     /// Lowercased CSRF request header name for O(1) borrowed map lookup.
     pub(crate) csrf_header_lower: String,
+    /// Pre-validated RFC 6265 validity of the configured CSRF cookie name.
+    pub(crate) csrf_cookie_name_valid: bool,
 }
 
 /// Opt-in request middleware enforcing guards, CSRF checks, custom rules, and applying security headers.

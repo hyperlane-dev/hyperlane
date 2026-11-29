@@ -35,20 +35,6 @@ pub struct ShutdownReport {
     pub(crate) elapsed_ms: u64,
 }
 
-/// Shared lock-free interior state of [`ShutdownCoordinator`].
-pub(crate) struct ShutdownCoordinatorInner {
-    /// Packed atomic state: high bit = `SHUTDOWN_BIT`, low bits = active in-flight guard count.
-    pub(crate) state: AtomicUsize,
-    /// Active timeout and signal configuration.
-    pub(crate) config: ShutdownConfig,
-    /// Notifier woken whenever shutdown is triggered.
-    pub(crate) shutdown_notify: Notify,
-    /// Notifier woken when `in_flight` transitions down to `0` during shutdown.
-    pub(crate) drained_notify: Notify,
-    /// Ordered list of cleanup callbacks (executed in reverse LIFO order).
-    pub(crate) callbacks: Vec<SharedShutdownCallback>,
-}
-
 /// Thread-safe lock-free graceful shutdown and request-drain coordinator.
 #[derive(Clone)]
 pub struct ShutdownCoordinator {
@@ -58,8 +44,8 @@ pub struct ShutdownCoordinator {
 
 /// RAII guard representing one active unit of in-flight work tracked by [`ShutdownCoordinator`].
 pub struct ShutdownGuard {
-    /// Reference to coordinator state decremented on drop.
-    pub(crate) inner: Arc<ShutdownCoordinatorInner>,
+    /// Reference to the owning cache-line-isolated shard decremented on drop.
+    pub(crate) shard: Arc<ShutdownShard>,
 }
 
 /// Process-wide [`ShutdownPlugin`] singleton wrapping [`ShutdownCoordinator`].
@@ -67,4 +53,37 @@ pub struct ShutdownGuard {
 pub struct ShutdownPlugin {
     /// Shared process-wide shutdown coordinator.
     pub(crate) coordinator: ShutdownCoordinator,
+}
+
+/// Cold coordinator metadata, notifiers, and shutdown callbacks shared across all shards.
+pub(crate) struct ShutdownCore {
+    /// Active timeout and signal configuration.
+    pub(crate) config: ShutdownConfig,
+    /// `true` once [`ShutdownCoordinator::trigger`] has armed shutdown notifications.
+    pub(crate) triggered: AtomicBool,
+    /// `true` once `SHUTDOWN_BIT` has been propagated across all shards.
+    pub(crate) shards_armed: AtomicBool,
+    /// Notifier woken whenever shutdown is triggered.
+    pub(crate) shutdown_notify: Notify,
+    /// Notifier woken when any shard's in-flight count transitions down to `0` during shutdown.
+    pub(crate) drained_notify: Notify,
+    /// Ordered list of cleanup callbacks (executed in reverse LIFO order).
+    pub(crate) callbacks: Vec<SharedShutdownCallback>,
+}
+
+/// Cache-line-isolated in-flight shard eliminating cross-core contention on both state and `Arc` refcount.
+#[repr(align(128))]
+pub(crate) struct ShutdownShard {
+    /// Packed atomic state: high bit = `SHUTDOWN_BIT`, low bits = local active in-flight guard count.
+    pub(crate) state: AtomicUsize,
+    /// Shared cold coordinator core holding `drained_notify`.
+    pub(crate) core: Arc<ShutdownCore>,
+}
+
+/// Shared lock-free interior state of [`ShutdownCoordinator`].
+pub(crate) struct ShutdownCoordinatorInner {
+    /// Shared cold metadata and notifiers.
+    pub(crate) core: Arc<ShutdownCore>,
+    /// 32-way cache-line-isolated in-flight shards.
+    pub(crate) shards: ShutdownShardArray,
 }

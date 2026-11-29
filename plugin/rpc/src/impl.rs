@@ -1,5 +1,732 @@
 use super::*;
 
+/// Implements [`Hasher`] for [`FxHasher`] with zero heap allocations and 8-byte word mixing.
+impl Hasher for FxHasher {
+    /// Finalizes the 64-bit hash state.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Finalized 64-bit hash.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+
+    /// Mixes `bytes` into the hash state 8 bytes at a time without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        let mut h: u64 = *state;
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
+        }
+        *state = h;
+    }
+
+    /// Mixes a single `u8` byte directly into the hash state.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Input byte.
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        let Self { state } = self;
+        *state = (state.rotate_left(5) ^ u64::from(i)).wrapping_mul(FX_HASH_K);
+    }
+}
+
+/// Implements [`Visitor`] for [`RpcFieldKeyVisitor`] without string allocation.
+impl<'de> Visitor<'de> for RpcFieldKeyVisitor {
+    type Value = RpcFieldKey;
+
+    /// Describes the expected JSON-RPC field key for diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(EXPECT_FIELD_KEY)
+    }
+
+    /// Maps a field name slice directly to [`RpcFieldKey`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Field key string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Matched field key variant.
+    #[inline(always)]
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(match v {
+            FIELD_JSONRPC => RpcFieldKey::Jsonrpc,
+            FIELD_METHOD => RpcFieldKey::Method,
+            FIELD_PARAMS => RpcFieldKey::Params,
+            FIELD_ID => RpcFieldKey::Id,
+            _ => RpcFieldKey::Other,
+        })
+    }
+}
+
+/// Zero-copy [`Deserialize`] implementation for [`RpcFieldKey`].
+impl<'de> Deserialize<'de> for RpcFieldKey {
+    /// Deserializes an object key identifier directly via [`RpcFieldKeyVisitor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Parsed key variant.
+    #[inline(always)]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_identifier(RpcFieldKeyVisitor)
+    }
+}
+
+/// Implements [`Visitor`] for [`LenientStrVisitor`], borrowing escape-free strings and discarding mismatched JSON types.
+impl<'de> Visitor<'de> for LenientStrVisitor {
+    type Value = LenientStr<'de>;
+
+    /// Describes the expected JSON value for diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(EXPECT_LENIENT_STR)
+    }
+
+    /// Borrows an unescaped JSON string directly from the input buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'de str` - Borrowed string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid borrowed string.
+    #[inline(always)]
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Valid(Cow::Borrowed(v)))
+    }
+
+    /// Clones a transient string slice when escaping required decoding.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Decoded string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid owned string.
+    #[inline]
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Valid(Cow::Owned(v.to_owned())))
+    }
+
+    /// Takes ownership of an already-allocated string.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Decoded owned string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid owned string.
+    #[inline]
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Valid(Cow::Owned(v)))
+    }
+
+    /// Marks boolean field values invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Ignored boolean.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Invalid)
+    }
+
+    /// Marks signed integer field values invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Ignored integer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Invalid)
+    }
+
+    /// Marks unsigned integer field values invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Ignored integer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Invalid)
+    }
+
+    /// Marks floating-point field values invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `f64` - Ignored float.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Invalid)
+    }
+
+    /// Accepts JSON `null` matching `Option<Cow<'de, str>>` semantics while preserving correlation `id`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Null`.
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientStr::Null)
+    }
+
+    /// Drains an unexpected JSON array and marks the field invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Sequence access.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Always `Invalid`.
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LenientStr::Invalid)
+    }
+
+    /// Drains an unexpected JSON object and marks the field invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Map access.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Always `Invalid`.
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(LenientStr::Invalid)
+    }
+}
+
+/// Streaming [`Deserialize`] implementation for [`LenientStr`].
+impl<'de> Deserialize<'de> for LenientStr<'de> {
+    /// Deserializes a JSON string or discards a wrong JSON type in one pass.
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Parsed lenient string outcome.
+    #[inline(always)]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LenientStrVisitor)
+    }
+}
+
+/// Implements [`Visitor`] for [`LenientIdVisitor`] without `#[serde(untagged)]` content buffering.
+impl<'de> Visitor<'de> for LenientIdVisitor {
+    type Value = LenientId;
+
+    /// Describes the expected JSON-RPC correlation id for diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(EXPECT_RPC_ID)
+    }
+
+    /// Accepts a signed integer correlation id directly.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Signed integer id.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid numeric id.
+    #[inline(always)]
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientId::Valid(Some(RpcId::Number(v))))
+    }
+
+    /// Accepts an unsigned integer correlation id when representable as `i64`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Unsigned integer id.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid numeric id or `Invalid` on overflow.
+    #[inline(always)]
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(match i64::try_from(v) {
+            Ok(n) => LenientId::Valid(Some(RpcId::Number(n))),
+            Err(_) => LenientId::Invalid,
+        })
+    }
+
+    /// Accepts a string correlation id.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - String id slice.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid text id.
+    #[inline]
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientId::Valid(Some(RpcId::Text(v.to_owned()))))
+    }
+
+    /// Accepts an owned string correlation id without re-cloning.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Owned string id.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Valid text id.
+    #[inline]
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientId::Valid(Some(RpcId::Text(v))))
+    }
+
+    /// Accepts explicit JSON `null` matching `Option<RpcId>` notification semantics.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - `Valid(None)`.
+    #[inline(always)]
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientId::Valid(None))
+    }
+
+    /// Marks boolean ids invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Ignored boolean.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientId::Invalid)
+    }
+
+    /// Marks floating-point ids invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `f64` - Ignored float.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(LenientId::Invalid)
+    }
+
+    /// Drains an unexpected JSON array id and marks it invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Sequence access.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Always `Invalid`.
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LenientId::Invalid)
+    }
+
+    /// Drains an unexpected JSON object id and marks it invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Map access.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Always `Invalid`.
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(LenientId::Invalid)
+    }
+}
+
+/// Streaming [`Deserialize`] implementation for [`LenientId`].
+impl<'de> Deserialize<'de> for LenientId {
+    /// Deserializes a JSON-RPC correlation id directly via [`LenientIdVisitor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Parsed lenient id outcome.
+    #[inline(always)]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LenientIdVisitor)
+    }
+}
+
+/// Implements single-pass streaming [`Visitor`] for [`BorrowedBatchItemVisitor`].
+impl<'de> Visitor<'de> for BorrowedBatchItemVisitor {
+    type Value = BorrowedBatchItem<'de>;
+
+    /// Describes the expected JSON-RPC request item for diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(EXPECT_BATCH_ITEM)
+    }
+
+    /// Streams a JSON object directly into [`BorrowedRpcRequest`] without intermediate buffering.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Serde map access.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Parsed request or `Invalid` on field type mismatch.
+    #[inline]
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut jsonrpc: Option<Cow<'de, str>> = None;
+        let mut method: Option<Cow<'de, str>> = None;
+        let mut params: Option<Value> = None;
+        let mut id: Option<RpcId> = None;
+        let mut seen: u8 = 0;
+        let mut bad: bool = false;
+        while let Some(key) = map.next_key::<RpcFieldKey>()? {
+            match key {
+                RpcFieldKey::Jsonrpc => {
+                    if (seen & 0x01) != 0 {
+                        bad = true;
+                    }
+                    seen |= 0x01;
+                    match map.next_value::<LenientStr<'de>>()? {
+                        LenientStr::Valid(s) => jsonrpc = Some(s),
+                        LenientStr::Null => jsonrpc = None,
+                        LenientStr::Invalid => bad = true,
+                    }
+                }
+                RpcFieldKey::Method => {
+                    if (seen & 0x02) != 0 {
+                        bad = true;
+                    }
+                    seen |= 0x02;
+                    match map.next_value::<LenientStr<'de>>()? {
+                        LenientStr::Valid(s) => method = Some(s),
+                        LenientStr::Null => method = None,
+                        LenientStr::Invalid => bad = true,
+                    }
+                }
+                RpcFieldKey::Params => {
+                    if (seen & 0x04) != 0 {
+                        bad = true;
+                    }
+                    seen |= 0x04;
+                    params = map.next_value::<Option<Value>>()?;
+                }
+                RpcFieldKey::Id => {
+                    if (seen & 0x08) != 0 {
+                        bad = true;
+                    }
+                    seen |= 0x08;
+                    match map.next_value::<LenientId>()? {
+                        LenientId::Valid(parsed) => id = parsed,
+                        LenientId::Invalid => bad = true,
+                    }
+                }
+                RpcFieldKey::Other => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        if bad {
+            return Ok(BorrowedBatchItem::Invalid);
+        }
+        Ok(BorrowedBatchItem::Request(BorrowedRpcRequest {
+            jsonrpc,
+            method,
+            params,
+            id,
+        }))
+    }
+
+    /// Marks boolean JSON elements invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Ignored boolean.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(BorrowedBatchItem::Invalid)
+    }
+
+    /// Marks signed integer JSON elements invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `i64` - Ignored integer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(BorrowedBatchItem::Invalid)
+    }
+
+    /// Marks unsigned integer JSON elements invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Ignored integer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(BorrowedBatchItem::Invalid)
+    }
+
+    /// Marks floating-point JSON elements invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `f64` - Ignored float.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(BorrowedBatchItem::Invalid)
+    }
+
+    /// Marks string JSON elements invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Ignored string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(BorrowedBatchItem::Invalid)
+    }
+
+    /// Marks JSON `null` elements invalid.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Always `Invalid`.
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(BorrowedBatchItem::Invalid)
+    }
+
+    /// Drains nested JSON array elements and marks them invalid.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Sequence access.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Always `Invalid`.
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(BorrowedBatchItem::Invalid)
+    }
+}
+
+/// Zero-copy streaming [`Deserialize`] implementation for [`BorrowedBatchItem`].
+impl<'de> Deserialize<'de> for BorrowedBatchItem<'de> {
+    /// Parses a JSON-RPC object or invalid JSON element in a single pass with zero content buffering.
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Parsed batch/single item.
+    #[inline(always)]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(BorrowedBatchItemVisitor)
+    }
+}
+
 /// Formatting / debug-printing for [`RpcError`].
 impl Display for RpcError {
     /// Formats the [`RpcError`] via the supplied formatter.
@@ -208,7 +935,7 @@ impl Default for RpcRouter {
     /// Constructs an empty [`RpcRouter`].
     fn default() -> Self {
         Self {
-            methods: hash_map_xx_hash3_64(),
+            methods: HashMap::default(),
             interceptors: Vec::new(),
         }
     }
@@ -226,16 +953,15 @@ impl CompactRpcResponse {
     /// # Returns
     ///
     /// - `Self` - Success response envelope.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn success(id: RpcId, result: Value) -> Self {
         Self {
-            result: Some(result),
-            error: None,
+            body: CompactRpcBody::Result(result),
             id,
         }
     }
 
-    /// Builds a compact error envelope serialized directly with static framing.
+    /// Builds a compact dynamic error envelope serialized directly with static framing.
     ///
     /// # Arguments
     ///
@@ -245,11 +971,28 @@ impl CompactRpcResponse {
     /// # Returns
     ///
     /// - `Self` - Error response envelope.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn failure(id: RpcId, error: RpcError) -> Self {
         Self {
-            result: None,
-            error: Some(error),
+            body: CompactRpcBody::Error(error),
+            id,
+        }
+    }
+
+    /// Builds a zero-allocation compact error envelope referencing a pre-serialized error fragment.
+    ///
+    /// # Arguments
+    ///
+    /// - `RpcId` - Correlation identifier.
+    /// - `&'static [u8]` - Pre-serialized JSON error object bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Static error response envelope.
+    #[inline(always)]
+    pub(crate) fn static_error(id: RpcId, raw_error: &'static [u8]) -> Self {
+        Self {
+            body: CompactRpcBody::StaticError(raw_error),
             id,
         }
     }
@@ -375,7 +1118,7 @@ impl RpcRouter {
         Ok((Arc::clone(handler), params, id))
     }
 
-    /// Resolves one zero-copy [`BorrowedRpcRequest`] into an immediate compact reply or an async handler call.
+    /// Resolves one zero-copy [`BorrowedRpcRequest`] into an immediate compact reply or a borrowed handler call.
     ///
     /// # Arguments
     ///
@@ -383,9 +1126,9 @@ impl RpcRouter {
     ///
     /// # Returns
     ///
-    /// - `PreparedBorrowedCall` - Ready call or short-circuit reply.
+    /// - `PreparedBorrowedCall<'_>` - Ready call or unboxed short-circuit reply.
     #[inline]
-    fn prepare_borrowed_call(&self, req: BorrowedRpcRequest<'_>) -> PreparedBorrowedCall {
+    fn prepare_borrowed_call(&self, req: BorrowedRpcRequest<'_>) -> PreparedBorrowedCall<'_> {
         let Self {
             methods,
             interceptors,
@@ -396,37 +1139,71 @@ impl RpcRouter {
             params,
             id,
         }: BorrowedRpcRequest<'_> = req;
-        let Some(BorrowedStr(method_name)) = method else {
-            return Err(Some(Box::new(CompactRpcResponse::failure(
+        let Some(method_name) = method else {
+            return Err(Some(CompactRpcResponse::static_error(
                 id.unwrap_or(RpcId::Null),
-                RpcError::invalid_request(),
-            ))));
+                STATIC_ERR_INVALID_REQUEST,
+            )));
         };
         let version_ok: bool = matches!(
-            jsonrpc,
-            Some(BorrowedStr(ref ver)) if ver.as_ref() == JSONRPC_VERSION
+            jsonrpc.as_deref(),
+            Some(ver) if ver == JSONRPC_VERSION
         );
         if !version_ok || method_name.is_empty() {
-            return Err(Some(Box::new(CompactRpcResponse::failure(
+            return Err(Some(CompactRpcResponse::static_error(
                 id.unwrap_or(RpcId::Null),
-                RpcError::invalid_request(),
-            ))));
+                STATIC_ERR_INVALID_REQUEST,
+            )));
         }
         let method_str: &str = method_name.as_ref();
         for interceptor in interceptors {
             if let Err(err) = interceptor.before_call(method_str, &params) {
-                return Err(id.map(|corr: RpcId| Box::new(CompactRpcResponse::failure(corr, err))));
+                return Err(id.map(|corr: RpcId| CompactRpcResponse::failure(corr, err)));
             }
         }
         let Some(handler) = methods.get(method_str) else {
             return Err(id.map(|corr: RpcId| {
-                Box::new(CompactRpcResponse::failure(
-                    corr,
-                    RpcError::method_not_found(),
-                ))
+                CompactRpcResponse::static_error(corr, STATIC_ERR_METHOD_NOT_FOUND)
             }));
         };
-        Ok((Arc::clone(handler), params, id))
+        Ok((handler, params, id))
+    }
+
+    /// Evaluates one single JSON-RPC object payload (`first_byte == '{'`) into a [`CompactRpcResponse`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw single-object JSON payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<CompactRpcResponse>, &'static [u8]>` - Compact response (`None` for notification) or prebuilt static error bytes.
+    #[inline]
+    async fn dispatch_single_object(
+        &self,
+        raw: &[u8],
+    ) -> Result<Option<CompactRpcResponse>, &'static [u8]> {
+        let item: BorrowedBatchItem<'_> = match from_slice(raw) {
+            Ok(parsed) => parsed,
+            Err(_) => return Err(PREBUILT_PARSE_ERROR),
+        };
+        let BorrowedBatchItem::Request(req) = item else {
+            return Err(PREBUILT_INVALID_REQUEST);
+        };
+        match self.prepare_borrowed_call(req) {
+            Ok((handler, params, id_opt)) => {
+                let outcome: Result<Value, RpcError> = handler(params).await;
+                let Some(id) = id_opt else {
+                    return Ok(None);
+                };
+                let compact: CompactRpcResponse = match outcome {
+                    Ok(value) => CompactRpcResponse::success(id, value),
+                    Err(err) => CompactRpcResponse::failure(id, err),
+                };
+                Ok(Some(compact))
+            }
+            Err(immediate) => Ok(immediate),
+        }
     }
 
     /// Dispatches one parsed JSON value representing a single JSON-RPC 2.0 call or notification.
@@ -466,35 +1243,14 @@ impl RpcRouter {
         let Some(first_byte) = first_non_ws_byte(raw) else {
             return Some(PREBUILT_PARSE_ERROR.to_vec());
         };
-        if first_byte == b'{' {
-            let req: BorrowedRpcRequest<'_> = match from_slice(raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    if err.is_syntax() || err.is_eof() {
-                        return Some(PREBUILT_PARSE_ERROR.to_vec());
-                    }
-                    if from_slice::<IgnoredAny>(raw).is_ok() {
-                        return Some(PREBUILT_INVALID_REQUEST.to_vec());
-                    }
-                    return Some(PREBUILT_PARSE_ERROR.to_vec());
-                }
-            };
-            return match self.prepare_borrowed_call(req) {
-                Ok((handler, params, id_opt)) => {
-                    let outcome: Result<Value, RpcError> = handler(params).await;
-                    let id: RpcId = id_opt?;
-                    let compact: CompactRpcResponse = match outcome {
-                        Ok(value) => CompactRpcResponse::success(id, value),
-                        Err(err) => CompactRpcResponse::failure(id, err),
-                    };
-                    Some(encode_compact_response(&compact))
-                }
-                Err(immediate) => {
-                    immediate.map(|resp: Box<CompactRpcResponse>| encode_compact_response(&resp))
-                }
+        if first_byte == BYTE_LBRACE {
+            return match self.dispatch_single_object(raw).await {
+                Ok(Some(compact)) => Some(encode_compact_response(&compact)),
+                Ok(None) => None,
+                Err(static_err) => Some(static_err.to_vec()),
             };
         }
-        if first_byte == b'[' {
+        if first_byte == BYTE_LBRACKET {
             let items: Vec<BorrowedBatchItem<'_>> = match from_slice(raw) {
                 Ok(parsed) => parsed,
                 Err(_) => return Some(PREBUILT_PARSE_ERROR.to_vec()),
@@ -506,35 +1262,49 @@ impl RpcRouter {
                 return Some(PREBUILT_BATCH_TOO_LARGE.to_vec());
             }
             let mut slots: Vec<Option<BatchDispatchSlot>> = Vec::with_capacity(items.len());
-            let mut pending_count: usize = 0;
+            let mut stack_active: [usize; DEFAULT_RPC_MAX_BATCH_SIZE] =
+                [0usize; DEFAULT_RPC_MAX_BATCH_SIZE];
+            let mut stack_active_len: usize = 0;
+            let mut heap_active: Vec<usize> = Vec::new();
             for item in items {
                 match item {
                     BorrowedBatchItem::Request(req) => match self.prepare_borrowed_call(req) {
                         Ok((handler, params, id)) => {
-                            pending_count += 1;
+                            let idx: usize = slots.len();
+                            if stack_active_len < DEFAULT_RPC_MAX_BATCH_SIZE {
+                                stack_active[stack_active_len] = idx;
+                                stack_active_len += 1;
+                            } else {
+                                if heap_active.is_empty() {
+                                    heap_active.extend_from_slice(&stack_active);
+                                }
+                                heap_active.push(idx);
+                            }
                             slots.push(Some(BatchDispatchSlot::Pending {
                                 future: handler(params),
                                 id,
                             }));
                         }
                         Err(immediate) => {
-                            slots.push(immediate.map(|resp: Box<CompactRpcResponse>| {
-                                BatchDispatchSlot::Ready(*resp)
-                            }));
+                            slots.push(immediate.map(BatchDispatchSlot::Ready));
                         }
                     },
-                    BorrowedBatchItem::Invalid(_) => {
-                        slots.push(Some(BatchDispatchSlot::Ready(CompactRpcResponse::failure(
-                            RpcId::Null,
-                            RpcError::invalid_request(),
-                        ))));
+                    BorrowedBatchItem::Invalid => {
+                        slots.push(Some(BatchDispatchSlot::Ready(
+                            CompactRpcResponse::static_error(
+                                RpcId::Null,
+                                STATIC_ERR_INVALID_REQUEST,
+                            ),
+                        )));
                     }
                 }
             }
-            if pending_count > 0 {
-                let mut remaining: usize = pending_count;
+            if !heap_active.is_empty() {
                 poll_fn(|cx: &mut task::Context<'_>| {
-                    for slot_opt in slots.iter_mut() {
+                    let mut i: usize = 0;
+                    while i < heap_active.len() {
+                        let slot_idx: usize = heap_active[i];
+                        let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
                         if let Some(BatchDispatchSlot::Pending { future, .. }) = slot_opt
                             && let Poll::Ready(outcome) = future.as_mut().poll(cx)
                         {
@@ -549,10 +1319,45 @@ impl RpcRouter {
                                 _ => None,
                             };
                             *slot_opt = ready_slot;
-                            remaining -= 1;
+                            let _: usize = heap_active.swap_remove(i);
+                        } else {
+                            i += 1;
                         }
                     }
-                    if remaining == 0 {
+                    if heap_active.is_empty() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            } else if stack_active_len > 0 {
+                poll_fn(|cx: &mut task::Context<'_>| {
+                    let mut i: usize = 0;
+                    while i < stack_active_len {
+                        let slot_idx: usize = stack_active[i];
+                        let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
+                        if let Some(BatchDispatchSlot::Pending { future, .. }) = slot_opt
+                            && let Poll::Ready(outcome) = future.as_mut().poll(cx)
+                        {
+                            let ready_slot: Option<BatchDispatchSlot> = match slot_opt.take() {
+                                Some(BatchDispatchSlot::Pending { id: Some(corr), .. }) => {
+                                    let compact: CompactRpcResponse = match outcome {
+                                        Ok(value) => CompactRpcResponse::success(corr, value),
+                                        Err(err) => CompactRpcResponse::failure(corr, err),
+                                    };
+                                    Some(BatchDispatchSlot::Ready(compact))
+                                }
+                                _ => None,
+                            };
+                            *slot_opt = ready_slot;
+                            stack_active_len -= 1;
+                            stack_active[i] = stack_active[stack_active_len];
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if stack_active_len == 0 {
                         Poll::Ready(())
                     } else {
                         Poll::Pending
@@ -566,6 +1371,79 @@ impl RpcRouter {
             Some(PREBUILT_INVALID_REQUEST.to_vec())
         } else {
             Some(PREBUILT_PARSE_ERROR.to_vec())
+        }
+    }
+
+    /// Dispatches `raw` and writes the HTTP/1.1 JSON response directly onto `stream` with zero header-map overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client connection stream.
+    /// - `&[u8]` - Raw HTTP request body bytes.
+    /// - `&RpcConfig` - Batch and payload safety bounds.
+    #[inline]
+    pub(crate) async fn dispatch_and_send_http11(
+        &self,
+        stream: &mut Stream,
+        raw: &[u8],
+        config: &RpcConfig,
+    ) {
+        let Some(first_byte) = first_non_ws_byte(raw) else {
+            let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
+            if let Some(len) = format_http11_json_wire_stack(PREBUILT_PARSE_ERROR, &mut wire_stack)
+            {
+                let _: Result<(), ResponseError> = stream.try_send(&wire_stack[..len]).await;
+            }
+            return;
+        };
+        if first_byte == BYTE_LBRACE {
+            match self.dispatch_single_object(raw).await {
+                Ok(Some(compact)) => {
+                    let mut payload_stack: [u8; RPC_PAYLOAD_STACK_CAP] =
+                        [0u8; RPC_PAYLOAD_STACK_CAP];
+                    if let Some(plen) = write_compact_response_stack(&compact, &mut payload_stack) {
+                        let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
+                        if let Some(wlen) =
+                            format_http11_json_wire_stack(&payload_stack[..plen], &mut wire_stack)
+                        {
+                            let _: Result<(), ResponseError> =
+                                stream.try_send(&wire_stack[..wlen]).await;
+                            return;
+                        }
+                    }
+                    let payload: Vec<u8> = encode_compact_response(&compact);
+                    let wire: Vec<u8> = build_http11_json_wire_vec(&payload);
+                    let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                }
+                Ok(None) => {
+                    let wire: &[u8] =
+                        get_prebuilt_empty_wire(&WIRE_204_CACHE, HttpStatus::NoContent);
+                    let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                }
+                Err(static_err) => {
+                    let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
+                    if let Some(wlen) = format_http11_json_wire_stack(static_err, &mut wire_stack) {
+                        let _: Result<(), ResponseError> =
+                            stream.try_send(&wire_stack[..wlen]).await;
+                    }
+                }
+            }
+            return;
+        }
+        match self.dispatch_bytes(raw, config).await {
+            Some(payload) => {
+                let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
+                if let Some(wlen) = format_http11_json_wire_stack(&payload, &mut wire_stack) {
+                    let _: Result<(), ResponseError> = stream.try_send(&wire_stack[..wlen]).await;
+                } else {
+                    let wire: Vec<u8> = build_http11_json_wire_vec(&payload);
+                    let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                }
+            }
+            None => {
+                let wire: &[u8] = get_prebuilt_empty_wire(&WIRE_204_CACHE, HttpStatus::NoContent);
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            }
         }
     }
 }
@@ -601,7 +1479,8 @@ impl RpcPlugin {
     ///
     /// - `&RpcConfig` - Active configuration.
     pub fn get_config(&self) -> &RpcConfig {
-        &self.config
+        let Self { config, .. } = self;
+        config
     }
 
     /// Returns the active [`RpcRouter`].
@@ -610,7 +1489,8 @@ impl RpcPlugin {
     ///
     /// - `&RpcRouter` - Registered method router.
     pub fn get_router(&self) -> &RpcRouter {
-        &self.router
+        let Self { router, .. } = self;
+        router
     }
 }
 
@@ -649,7 +1529,18 @@ impl ServerHook for RpcHook {
         if ctx.get_request().get_path() != config.get_endpoint() {
             return Status::Continue;
         }
+        let resp: &Response = ctx.get_response();
+        let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
+            && resp.get_version().is_http1_1()
+            && resp.get_headers().is_empty()
+            && (resp.get_reason_phrase().is_empty() || resp.get_reason_phrase().as_str() == OK);
         if !ctx.get_request().get_method().is_post() {
+            if can_fast_wire {
+                let wire: &[u8] =
+                    get_prebuilt_empty_wire(&WIRE_405_CACHE, HttpStatus::MethodNotAllowed);
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                return Status::Reject;
+            }
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(Vec::new());
@@ -659,11 +1550,24 @@ impl ServerHook for RpcHook {
         }
         let body: &[u8] = ctx.get_request().get_body();
         if body.len() > config.get_max_body_size() {
+            if can_fast_wire {
+                let wire: &[u8] =
+                    get_prebuilt_empty_wire(&WIRE_413_CACHE, HttpStatus::PayloadTooLarge);
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                return Status::Reject;
+            }
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
                 .set_body(Vec::new());
             let wire: ResponseData = ctx.get_mut_response().build();
             let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            return Status::Reject;
+        }
+        if can_fast_wire {
+            plugin
+                .get_router()
+                .dispatch_and_send_http11(stream, body, config)
+                .await;
             return Status::Reject;
         }
         match plugin.get_router().dispatch_bytes(body, config).await {

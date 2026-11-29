@@ -530,3 +530,53 @@ async fn test_security_conditional_never_turns_error_status_into_304_and_honors_
     let _: Status = comp.handle(&mut stream, &mut nt_ctx).await;
     assert!(!nt_ctx.get_response().has_header(CONTENT_ENCODING));
 }
+
+#[test]
+fn test_xxhash3_64_oneshot_matches_streaming_across_boundaries() {
+    let lengths: [usize; 18] = [
+        0, 1, 16, 128, 129, 136, 160, 239, 240, 241, 256, 512, 1023, 1024, 1025, 2048, 4096, 8192,
+    ];
+    for len in lengths {
+        let mut data: Vec<u8> = Vec::with_capacity(len);
+        for idx in 0..len {
+            data.push(((idx.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8);
+        }
+        let mut streaming: XxHash3_64 = XxHash3_64::default();
+        streaming.write(&data);
+        let expected: u64 = streaming.finish();
+        let actual: u64 = xxhash3_64_oneshot(&data);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn test_matches_if_none_match_fast_matches_request_on_malformed_etags_and_ows() {
+    let malformed_etags: [&str; 5] = [
+        "",
+        "not-quoted",
+        "\"unclosed",
+        "\"bad\nquote\"",
+        "\"a\" \"b\"",
+    ];
+    let headers: [&str; 4] = ["*", "not-quoted", "\r*\n", "\"a\" \"b\""];
+    for etag in malformed_etags {
+        for hdr in headers {
+            let mut req: Request = Request::default();
+            req.get_mut_headers()
+                .insert(IF_NONE_MATCH.to_owned(), VecDeque::from([hdr.to_owned()]));
+            assert_eq!(
+                matches_if_none_match_fast(&req, etag),
+                req.matches_if_none_match(etag)
+            );
+        }
+    }
+    let mut valid_req: Request = Request::default();
+    valid_req.get_mut_headers().insert(
+        IF_NONE_MATCH.to_owned(),
+        VecDeque::from(["\n\"abc\"".to_owned()]),
+    );
+    assert_eq!(
+        matches_if_none_match_fast(&valid_req, "\"abc\""),
+        valid_req.matches_if_none_match("\"abc\"")
+    );
+}

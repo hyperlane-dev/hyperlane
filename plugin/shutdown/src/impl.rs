@@ -46,14 +46,14 @@ impl ShutdownConfig {
 
 /// Drop implementation for [`ShutdownGuard`].
 impl Drop for ShutdownGuard {
-    /// Decrements the lock-free in-flight counter and wakes drain waiters upon reaching zero.
+    /// Decrements the owning shard's lock-free in-flight counter and wakes drain waiters upon reaching zero.
     #[inline]
     fn drop(&mut self) {
-        let Self { inner } = self;
-        let prev: usize = inner.state.fetch_sub(1, Ordering::Release);
+        let Self { shard } = self;
+        let prev: usize = shard.state.fetch_sub(1, Ordering::Release);
         if prev == (SHUTDOWN_BIT | 1) {
-            fence(Ordering::Acquire);
-            inner.drained_notify.notify_waiters();
+            fence(Ordering::SeqCst);
+            shard.core.drained_notify.notify_waiters();
         }
     }
 }
@@ -78,14 +78,22 @@ impl ShutdownCoordinator {
     ///
     /// - `Self` - Ready shutdown coordinator.
     pub fn new(config: ShutdownConfig) -> Self {
-        Self {
-            inner: Arc::new(ShutdownCoordinatorInner {
+        let core: Arc<ShutdownCore> = Arc::new(ShutdownCore {
+            config,
+            triggered: AtomicBool::new(false),
+            shards_armed: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
+            drained_notify: Notify::new(),
+            callbacks: Vec::new(),
+        });
+        let shards: ShutdownShardArray = Box::new(from_fn(|_: usize| {
+            Arc::new(ShutdownShard {
                 state: AtomicUsize::new(0),
-                config,
-                shutdown_notify: Notify::new(),
-                drained_notify: Notify::new(),
-                callbacks: Vec::new(),
-            }),
+                core: Arc::clone(&core),
+            })
+        }));
+        Self {
+            inner: Arc::new(ShutdownCoordinatorInner { core, shards }),
         }
     }
 
@@ -102,17 +110,33 @@ impl ShutdownCoordinator {
     where
         C: ShutdownCallback,
     {
+        let in_flight_count: usize = self.in_flight();
         let Self { inner } = self;
-        let mut callbacks: Vec<SharedShutdownCallback> = inner.callbacks.clone();
+        let mut callbacks: Vec<SharedShutdownCallback> = inner.core.callbacks.clone();
         callbacks.push(Arc::new(callback));
+        let already_triggered: bool = inner.core.triggered.load(Ordering::Acquire);
+        let core: Arc<ShutdownCore> = Arc::new(ShutdownCore {
+            config: inner.core.config.clone(),
+            triggered: AtomicBool::new(already_triggered),
+            shards_armed: AtomicBool::new(already_triggered),
+            shutdown_notify: Notify::new(),
+            drained_notify: Notify::new(),
+            callbacks,
+        });
+        let base_bits: usize = if already_triggered { SHUTDOWN_BIT } else { 0 };
+        let shards: ShutdownShardArray = Box::new(from_fn(|idx: usize| {
+            let initial: usize = if idx == 0 {
+                base_bits | in_flight_count
+            } else {
+                base_bits
+            };
+            Arc::new(ShutdownShard {
+                state: AtomicUsize::new(initial),
+                core: Arc::clone(&core),
+            })
+        }));
         Self {
-            inner: Arc::new(ShutdownCoordinatorInner {
-                state: AtomicUsize::new(inner.state.load(Ordering::Acquire)),
-                config: inner.config.clone(),
-                shutdown_notify: Notify::new(),
-                drained_notify: Notify::new(),
-                callbacks,
-            }),
+            inner: Arc::new(ShutdownCoordinatorInner { core, shards }),
         }
     }
 
@@ -124,7 +148,7 @@ impl ShutdownCoordinator {
     #[inline]
     pub fn get_config(&self) -> &ShutdownConfig {
         let Self { inner } = self;
-        &inner.config
+        &inner.core.config
     }
 
     /// Reports whether shutdown has been triggered.
@@ -135,10 +159,10 @@ impl ShutdownCoordinator {
     #[inline]
     pub fn is_shutting_down(&self) -> bool {
         let Self { inner } = self;
-        (inner.state.load(Ordering::Acquire) & SHUTDOWN_BIT) != 0
+        inner.core.shards_armed.load(Ordering::Acquire)
     }
 
-    /// Returns the current number of active [`ShutdownGuard`] instances.
+    /// Returns the current number of active [`ShutdownGuard`] instances across all shards.
     ///
     /// # Returns
     ///
@@ -146,10 +170,14 @@ impl ShutdownCoordinator {
     #[inline]
     pub fn in_flight(&self) -> usize {
         let Self { inner } = self;
-        inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK
+        let mut total: usize = 0;
+        for shard in inner.shards.iter() {
+            total = total.saturating_add(shard.state.load(Ordering::Acquire) & IN_FLIGHT_MASK);
+        }
+        total
     }
 
-    /// Acquires a lock-free RAII [`ShutdownGuard`] if shutdown has not yet started.
+    /// Acquires a lock-free RAII [`ShutdownGuard`] on the caller's thread-affine shard if shutdown has not yet started.
     ///
     /// # Returns
     ///
@@ -157,41 +185,53 @@ impl ShutdownCoordinator {
     #[inline]
     pub fn enter(&self) -> Option<ShutdownGuard> {
         let Self { inner } = self;
-        let prev: usize = inner.state.fetch_add(1, Ordering::Acquire);
+        let shard: &Arc<ShutdownShard> = &inner.shards[shutdown_shard_index()];
+        if (shard.state.load(Ordering::Relaxed) & SHUTDOWN_BIT) != 0 {
+            return None;
+        }
+        let prev: usize = shard.state.fetch_add(1, Ordering::Acquire);
         if (prev & SHUTDOWN_BIT) != 0 {
-            let undo: usize = inner.state.fetch_sub(1, Ordering::Release);
+            let undo: usize = shard.state.fetch_sub(1, Ordering::Release);
             if undo == (SHUTDOWN_BIT | 1) {
-                fence(Ordering::Acquire);
-                inner.drained_notify.notify_waiters();
+                fence(Ordering::SeqCst);
+                shard.core.drained_notify.notify_waiters();
             }
             return None;
         }
         Some(ShutdownGuard {
-            inner: Arc::clone(inner),
+            shard: Arc::clone(shard),
         })
     }
 
-    /// Triggers shutdown immediately and wakes all tasks awaiting [`ShutdownCoordinator::wait_triggered`].
+    /// Triggers shutdown immediately across all shards and wakes all tasks awaiting [`ShutdownCoordinator::wait_triggered`].
     pub fn trigger(&self) {
         let Self { inner } = self;
-        let prev: usize = inner.state.fetch_or(SHUTDOWN_BIT, Ordering::AcqRel);
-        if (prev & SHUTDOWN_BIT) == 0 {
-            inner.shutdown_notify.notify_waiters();
-            if prev == 0 {
-                inner.drained_notify.notify_waiters();
-            }
+        if inner.core.shards_armed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut total_in_flight: usize = 0;
+        for shard in inner.shards.iter() {
+            let prev: usize = shard.state.fetch_or(SHUTDOWN_BIT, Ordering::AcqRel);
+            total_in_flight = total_in_flight.saturating_add(prev & IN_FLIGHT_MASK);
+        }
+        inner.core.shards_armed.store(true, Ordering::Release);
+        if !inner.core.triggered.swap(true, Ordering::AcqRel) {
+            inner.core.shutdown_notify.notify_waiters();
+        }
+        if total_in_flight == 0 {
+            inner.core.drained_notify.notify_waiters();
         }
     }
 
     /// Waits asynchronously until [`ShutdownCoordinator::trigger`] is invoked.
     pub async fn wait_triggered(&self) {
         let Self { inner } = self;
-        if (inner.state.load(Ordering::Acquire) & SHUTDOWN_BIT) != 0 {
+        if inner.core.triggered.load(Ordering::Acquire) {
             return;
         }
-        let mut notified: Pin<&mut Notified<'_>> = pin!(inner.shutdown_notify.notified());
+        let mut notified: Pin<&mut Notified<'_>> = pin!(inner.core.shutdown_notify.notified());
         notified.as_mut().enable();
-        if (inner.state.load(Ordering::Acquire) & SHUTDOWN_BIT) != 0 {
+        if inner.core.triggered.load(Ordering::Acquire) {
             return;
         }
         notified.await;
@@ -210,16 +250,18 @@ impl ShutdownCoordinator {
         let Self { inner } = self;
         let started: Instant = Instant::now();
         self.trigger();
-        let drain_budget: Duration = Duration::from_millis(inner.config.get_drain_timeout_ms());
-        let drained_cleanly: bool = if (inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) == 0 {
+        let drain_budget: Duration =
+            Duration::from_millis(inner.core.config.get_drain_timeout_ms());
+        let drained_cleanly: bool = if self.in_flight() == 0 {
             true
         } else {
             timeout(drain_budget, async {
                 loop {
                     let mut notified: Pin<&mut Notified<'_>> =
-                        pin!(inner.drained_notify.notified());
+                        pin!(inner.core.drained_notify.notified());
                     notified.as_mut().enable();
-                    if (inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK) == 0 {
+                    fence(Ordering::SeqCst);
+                    if self.in_flight() == 0 {
                         break;
                     }
                     notified.await;
@@ -228,12 +270,12 @@ impl ShutdownCoordinator {
             .await
             .is_ok()
         };
-        let remaining_in_flight: usize = inner.state.load(Ordering::Acquire) & IN_FLIGHT_MASK;
+        let remaining_in_flight: usize = self.in_flight();
         let cb_budget: Duration =
-            Duration::from_millis(inner.config.get_callback_timeout_ms().max(1));
-        let mut completed_callbacks: Vec<String> = Vec::with_capacity(inner.callbacks.len());
+            Duration::from_millis(inner.core.config.get_callback_timeout_ms().max(1));
+        let mut completed_callbacks: Vec<String> = Vec::with_capacity(inner.core.callbacks.len());
         let mut timed_out_callbacks: Vec<String> = Vec::new();
-        for callback in inner.callbacks.iter().rev() {
+        for callback in inner.core.callbacks.iter().rev() {
             let name: String = callback.name().to_owned();
             if timeout(cb_budget, callback.on_shutdown()).await.is_ok() {
                 completed_callbacks.push(name);

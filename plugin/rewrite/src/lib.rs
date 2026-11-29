@@ -11,6 +11,7 @@ mod r#fn;
 mod r#impl;
 mod r#static;
 mod r#struct;
+mod r#type;
 
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
@@ -18,23 +19,24 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#struct::*};
 
-pub(crate) use {r#fn::*, r#static::*};
+pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     borrow::Cow,
     cmp::Reverse,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error,
     fmt::{self, Display, Formatter},
-    sync::OnceLock,
+    hash::{BuildHasherDefault, Hasher},
+    mem,
+    sync::{Arc, OnceLock},
 };
 
 use {
     hyperlane::{
-        Context, FORWARDED, HOST, HashMapXxHash3_64, HttpStatus, LOCATION, RequestHeaders,
-        RequestQuerys, Response, ResponseData, ResponseError, ServerHook, Status, Stream,
-        X_FORWARDED_PROTO, hash_map_xx_hash3_64,
+        Context, FORWARDED, HOST, HttpStatus, LOCATION, OK, RequestHeaders, RequestQuerys,
+        Response, ResponseData, ResponseError, ServerHook, Status, Stream, X_FORWARDED_PROTO,
     },
     lombok_macros::*,
-    regex::{Error, Regex},
+    regex::{Error, NoExpand, Regex, RegexSet},
 };

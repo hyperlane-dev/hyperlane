@@ -1,5 +1,45 @@
 use super::*;
 
+/// Implements [`Hasher`] for [`DigestIdentityHasher`] reading 8 uniform entropy bytes directly from SHA-256 digests.
+impl Hasher for DigestIdentityHasher {
+    /// Returns the extracted 64-bit digest word.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Uniform 64-bit hash key.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { state } = *self;
+        state
+    }
+
+    /// Reads bytes `8..16` from a 32-byte SHA-256 digest without hashing overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Digest byte slice.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { state } = self;
+        if bytes.len() >= 16 {
+            *state = u64::from_ne_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+        } else if bytes.len() >= 8 {
+            *state = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+        } else {
+            let mut acc: u64 = 0;
+            for &b in bytes {
+                acc = (acc << 8) | u64::from(b);
+            }
+            *state = acc;
+        }
+    }
+}
+
 /// Default construction for [`Sha256State`].
 impl Default for Sha256State {
     /// Initializes a fresh FIPS 180-4 SHA-256 streaming state.
@@ -48,7 +88,7 @@ impl Sha256State {
         }
     }
 
-    /// Feeds `data` into the streaming SHA-256 state.
+    /// Feeds `data` into the streaming SHA-256 state compressing aligned chunks directly without copy.
     ///
     /// # Arguments
     ///
@@ -62,33 +102,30 @@ impl Sha256State {
             total_bytes,
         } = self;
         *total_bytes = total_bytes.wrapping_add(data.len() as u64);
-        let mut offset: usize = 0;
+        let mut slice: &[u8] = data;
         if *buf_len > 0 {
             let need: usize = 64 - *buf_len;
-            if data.len() < need {
-                buf[*buf_len..*buf_len + data.len()].copy_from_slice(data);
-                *buf_len += data.len();
+            if slice.len() < need {
+                buf[*buf_len..*buf_len + slice.len()].copy_from_slice(slice);
+                *buf_len += slice.len();
                 return;
             }
-            buf[*buf_len..64].copy_from_slice(&data[..need]);
+            buf[*buf_len..64].copy_from_slice(&slice[..need]);
             sha256_compress(state, buf);
             *buf_len = 0;
-            offset = need;
+            slice = &slice[need..];
         }
-        while data.len() - offset >= 64 {
-            let mut block: [u8; 64] = [0u8; 64];
-            block.copy_from_slice(&data[offset..offset + 64]);
-            sha256_compress(state, &block);
-            offset += 64;
+        let (blocks, rem): (&[[u8; 64]], &[u8]) = slice.as_chunks::<64>();
+        for block in blocks {
+            sha256_compress(state, block);
         }
-        let rem: usize = data.len() - offset;
-        if rem > 0 {
-            buf[..rem].copy_from_slice(&data[offset..]);
-            *buf_len = rem;
+        if !rem.is_empty() {
+            buf[..rem.len()].copy_from_slice(rem);
+            *buf_len = rem.len();
         }
     }
 
-    /// Pads and finalizes the SHA-256 state into a 32-byte digest.
+    /// Pads and finalizes the SHA-256 state in-place into a 32-byte digest.
     ///
     /// # Returns
     ///
@@ -97,29 +134,23 @@ impl Sha256State {
     pub fn finalize(mut self) -> [u8; 32] {
         let Self {
             ref mut state,
-            ref buf,
+            ref mut buf,
             buf_len,
             total_bytes,
         } = self;
         let bit_len: u64 = total_bytes.wrapping_mul(8);
-        let mut tail: [u8; 128] = [0u8; 128];
-        tail[..buf_len].copy_from_slice(&buf[..buf_len]);
-        tail[buf_len] = 0x80;
-        let total_tail: usize = if buf_len < 56 { 64 } else { 128 };
-        tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
-        let mut b0: [u8; 64] = [0u8; 64];
-        b0.copy_from_slice(&tail[..64]);
-        sha256_compress(state, &b0);
-        if total_tail == 128 {
-            let mut b1: [u8; 64] = [0u8; 64];
-            b1.copy_from_slice(&tail[64..128]);
-            sha256_compress(state, &b1);
+        buf[buf_len] = 0x80;
+        buf[buf_len + 1..64].fill(0);
+        if buf_len < 56 {
+            buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress(state, buf);
+        } else {
+            sha256_compress(state, buf);
+            let mut tail1: [u8; 64] = [0u8; 64];
+            tail1[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress(state, &tail1);
         }
-        let mut out: [u8; 32] = [0u8; 32];
-        for (i, word) in state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
+        sha256_state_to_bytes(state)
     }
 }
 
@@ -187,7 +218,12 @@ impl HmacSha256Key {
     /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
     #[inline]
     pub fn sign(&self, data: &[u8]) -> [u8; 32] {
-        self.sign_parts(&[data])
+        let Self {
+            ipad_state,
+            opad_state,
+        } = self;
+        let inner_digest: [u8; 32] = sha256_finish_from(*ipad_state, 64, data);
+        hmac_finish_outer(*opad_state, &inner_digest)
     }
 
     /// Computes HMAC-SHA256 over multiple non-contiguous message slices with zero heap allocations.
@@ -210,9 +246,7 @@ impl HmacSha256Key {
             inner.update(part);
         }
         let inner_digest: [u8; 32] = inner.finalize();
-        let mut outer: Sha256State = Sha256State::from_block_midstate(*opad_state);
-        outer.update(&inner_digest);
-        outer.finalize()
+        hmac_finish_outer(*opad_state, &inner_digest)
     }
 }
 
@@ -535,8 +569,9 @@ impl ReplayNonceCache {
     ///
     /// - `Self` - Ready replay cache.
     pub fn new(max_entries: usize) -> Self {
-        let shards: ReplayShardArray =
-            Box::new(from_fn(|_: usize| RwLock::new(hash_map_xx_hash3_64())));
+        let shards: ReplayShardArray = Box::new(from_fn(|_: usize| ReplayShard {
+            map: Mutex::new(HashMap::default()),
+        }));
         Self {
             inner: Arc::new(ReplayNonceCacheInner {
                 max_entries: max_entries.max(1),
@@ -578,53 +613,61 @@ impl ReplayNonceCache {
     /// # Returns
     ///
     /// - `bool` - `true` if fresh (inserted); `false` if replayed within TTL.
+    #[inline]
     pub fn check_and_insert(&self, digest: [u8; 32], now_secs: u64, ttl_secs: u64) -> bool {
         if ttl_secs == 0 {
             return true;
         }
         let Self { inner } = self;
         let shard_idx: usize = (digest[0] as usize) & (REPLAY_SHARD_COUNT - 1);
-        let Ok(mut map): Result<RwLockWriteGuard<'_, HashMapXxHash3_64<[u8; 32], u64>>, _> =
-            inner.shards[shard_idx].write()
+        let Ok(mut map): Result<MutexGuard<'_, ReplayShardMap>, _> =
+            inner.shards[shard_idx].map.lock()
         else {
             return true;
         };
-        if let Some(&expires_at) = map.get(&digest) {
-            if now_secs < expires_at {
-                return false;
+        let expires_next: u64 = now_secs.saturating_add(ttl_secs);
+        match map.entry(digest) {
+            Entry::Occupied(mut occ) => {
+                if now_secs < *occ.get() {
+                    return false;
+                }
+                *occ.get_mut() = expires_next;
+                return true;
             }
-            if map.remove(&digest).is_some() {
+            Entry::Vacant(vac) => {
+                if inner.count.load(Ordering::Relaxed) < inner.max_entries {
+                    vac.insert(expires_next);
+                    inner.count.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+        let mut purged: usize = 0;
+        map.retain(|_: &[u8; 32], exp: &mut u64| {
+            if now_secs >= *exp {
+                purged += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if purged > 0 {
+            inner.count.fetch_sub(purged, Ordering::Relaxed);
+        }
+        while inner.count.load(Ordering::Relaxed) >= inner.max_entries && !map.is_empty() {
+            let oldest: Option<[u8; 32]> = map
+                .iter()
+                .min_by_key(|(_, exp): &(&[u8; 32], &u64)| **exp)
+                .map(|(k, _): (&[u8; 32], &u64)| *k);
+            if let Some(evict) = oldest
+                && map.remove(&evict).is_some()
+            {
                 inner.count.fetch_sub(1, Ordering::Relaxed);
+            } else {
+                break;
             }
         }
-        if inner.count.load(Ordering::Relaxed) >= inner.max_entries {
-            let mut purged: usize = 0;
-            map.retain(|_: &[u8; 32], exp: &mut u64| {
-                if now_secs >= *exp {
-                    purged += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            if purged > 0 {
-                inner.count.fetch_sub(purged, Ordering::Relaxed);
-            }
-            while inner.count.load(Ordering::Relaxed) >= inner.max_entries && !map.is_empty() {
-                let oldest: Option<[u8; 32]> = map
-                    .iter()
-                    .min_by_key(|(_, exp): &(&[u8; 32], &u64)| **exp)
-                    .map(|(k, _): (&[u8; 32], &u64)| *k);
-                if let Some(evict) = oldest
-                    && map.remove(&evict).is_some()
-                {
-                    inner.count.fetch_sub(1, Ordering::Relaxed);
-                } else {
-                    break;
-                }
-            }
-        }
-        map.insert(digest, now_secs.saturating_add(ttl_secs));
+        map.insert(digest, expires_next);
         inner.count.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -662,6 +705,8 @@ impl CompiledEndpoint {
             tolerance_secs,
             replay_ttl_secs,
             max_body_bytes,
+            replay_prefix_state,
+            ..
         } = self;
         if body.len() > *max_body_bytes {
             return Err(WebhookRejectReason::BodyTooLarge);
@@ -679,15 +724,31 @@ impl CompiledEndpoint {
                 WebhookScheme::StripeTimestamped { version } => {
                     let mut ts_str: Option<&str> = None;
                     let mut parsed_ts: Option<u64> = None;
+                    let mut stack_cands: [[u8; 32]; STRIPE_STACK_CANDIDATES] =
+                        [[0u8; 32]; STRIPE_STACK_CANDIDATES];
+                    let mut stack_len: usize = 0;
+                    let mut extra_cands: Vec<[u8; 32]> = Vec::new();
+                    let version_str: &str = version.as_str();
                     for segment in raw_sig_header.split(',') {
                         let trimmed: &str = segment.trim();
-                        if let Some((k, v)) = trimmed.split_once('=')
-                            && k.trim() == STRIPE_TIME_KEY
-                        {
-                            let val: &str = v.trim();
-                            ts_str = Some(val);
-                            parsed_ts = val.parse::<u64>().ok();
-                            break;
+                        if let Some((k, v)) = trimmed.split_once('=') {
+                            let key: &str = k.trim();
+                            if key == STRIPE_TIME_KEY {
+                                if ts_str.is_none() {
+                                    let val: &str = v.trim();
+                                    ts_str = Some(val);
+                                    parsed_ts = val.parse::<u64>().ok();
+                                }
+                            } else if key == version_str
+                                && let Some(provided) = decode_hex_32(v)
+                            {
+                                if stack_len < STRIPE_STACK_CANDIDATES {
+                                    stack_cands[stack_len] = provided;
+                                    stack_len += 1;
+                                } else {
+                                    extra_cands.push(provided);
+                                }
+                            }
                         }
                     }
                     let (Some(raw_ts), Some(ts_val)) = (ts_str, parsed_ts) else {
@@ -698,33 +759,28 @@ impl CompiledEndpoint {
                     {
                         return Err(WebhookRejectReason::TimestampOutOfRange);
                     }
-                    let mut saw_candidate: bool = false;
+                    if stack_len == 0 {
+                        return Err(WebhookRejectReason::MalformedSignature);
+                    }
                     let mut matched: Option<(&str, [u8; 32])> = None;
                     for secret in secrets {
                         let expected: [u8; 32] =
                             secret
                                 .key
                                 .sign_parts(&[raw_ts.as_bytes(), STRIPE_TIMESTAMP_SEP, body]);
-                        for segment in raw_sig_header.split(',') {
-                            let trimmed: &str = segment.trim();
-                            if let Some((k, v)) = trimmed.split_once('=')
-                                && k.trim() == version.as_str()
-                                && let Some(provided) = decode_hex_32(v)
-                            {
-                                saw_candidate = true;
-                                if constant_time_eq(&expected, &provided) && matched.is_none() {
-                                    matched = Some((secret.id.as_str(), expected));
-                                }
+                        for cand in &stack_cands[..stack_len] {
+                            if constant_time_eq(&expected, cand) && matched.is_none() {
+                                matched = Some((secret.id.as_str(), expected));
+                            }
+                        }
+                        for cand in &extra_cands {
+                            if constant_time_eq(&expected, cand) && matched.is_none() {
+                                matched = Some((secret.id.as_str(), expected));
                             }
                         }
                     }
-                    let (secret_id, digest): (&str, [u8; 32]) = match matched {
-                        Some(pair) => pair,
-                        None if !saw_candidate => {
-                            return Err(WebhookRejectReason::MalformedSignature);
-                        }
-                        None => return Err(WebhookRejectReason::InvalidSignature),
-                    };
+                    let (secret_id, digest): (&str, [u8; 32]) =
+                        matched.ok_or(WebhookRejectReason::InvalidSignature)?;
                     (secret_id, Some(ts_val), digest)
                 }
                 WebhookScheme::Hex { prefix: sig_prefix }
@@ -788,7 +844,9 @@ impl CompiledEndpoint {
                 Some(id) => id.as_bytes(),
                 None => &verified_digest,
             };
-            let replay_key: [u8; 32] = compute_replay_digest(prefix, nonce_bytes);
+            let mut hasher: Sha256State = replay_prefix_state.clone();
+            hasher.update(nonce_bytes);
+            let replay_key: [u8; 32] = hasher.finalize();
             if !replay_cache.check_and_insert(replay_key, now_secs, *replay_ttl_secs) {
                 return Err(WebhookRejectReason::ReplayDetected);
             }
@@ -829,17 +887,31 @@ impl WebhookVerifier {
                         key: HmacSha256Key::new(s.get_secret()),
                     })
                     .collect();
+                let prefix: String = normalize_prefix(ep.get_path_prefix());
+                let mut replay_prefix_state: Sha256State = Sha256State::new();
+                replay_prefix_state.update(prefix.as_bytes());
+                replay_prefix_state.update(REPLAY_SEPARATOR);
+                let scheme: WebhookScheme = ep.get_scheme().clone();
+                let timestamp_header: Option<String> = ep.try_get_timestamp_header();
+                let tolerance_secs: u64 = ep.get_tolerance_secs();
+                let replay_ttl_secs: u64 = ep.get_replay_ttl_secs();
+                let needs_now: bool = replay_ttl_secs > 0
+                    || (tolerance_secs > 0
+                        && (matches!(scheme, WebhookScheme::StripeTimestamped { .. })
+                            || timestamp_header.is_some()));
                 CompiledEndpoint {
-                    prefix: normalize_prefix(ep.get_path_prefix()),
+                    prefix,
                     signature_header: ep.get_signature_header().to_ascii_lowercase(),
-                    scheme: ep.get_scheme().clone(),
+                    scheme,
                     secrets,
-                    timestamp_header: ep.try_get_timestamp_header(),
+                    timestamp_header,
                     timestamp_payload_separator: ep.try_get_timestamp_payload_separator(),
                     id_header: ep.try_get_id_header(),
-                    tolerance_secs: ep.get_tolerance_secs(),
-                    replay_ttl_secs: ep.get_replay_ttl_secs(),
+                    tolerance_secs,
+                    replay_ttl_secs,
                     max_body_bytes: ep.get_max_body_bytes(),
+                    replay_prefix_state,
+                    needs_now,
                 }
             })
             .collect();
@@ -944,11 +1016,11 @@ impl WebhookVerifier {
             now_secs,
             replay_cache,
         )?;
-        ctx.set_attribute(ATTR_WEBHOOK_EVENT, event.clone());
+        store_webhook_event_attr(ctx, event.clone());
         Ok(Some(event))
     }
 
-    /// Verifies a request context using [`webhook_now_secs`] and injects [`WebhookEvent`] on success.
+    /// Verifies a request context using [`webhook_now_secs`] lazily after endpoint matching.
     ///
     /// # Arguments
     ///
@@ -962,7 +1034,55 @@ impl WebhookVerifier {
         &self,
         ctx: &mut Context,
     ) -> Result<Option<WebhookEvent>, WebhookRejectReason> {
-        self.verify_context_at(ctx, webhook_now_secs())
+        let Self { replay_cache, .. } = self;
+        let path: &str = ctx.get_request().get_path();
+        let Some(endpoint) = self.match_endpoint(path) else {
+            return Ok(None);
+        };
+        let now_secs: u64 = if endpoint.needs_now {
+            webhook_now_secs()
+        } else {
+            0
+        };
+        let event: WebhookEvent = endpoint.verify_at(
+            ctx.get_request().get_headers(),
+            ctx.get_request().get_body(),
+            now_secs,
+            replay_cache,
+        )?;
+        store_webhook_event_attr(ctx, event.clone());
+        Ok(Some(event))
+    }
+
+    /// Verifies a request context for [`WebhookHook`] without cloning [`WebhookEvent`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), WebhookRejectReason>` - `Ok(())` when unmatched or verified; rejection reason otherwise.
+    #[inline]
+    pub(crate) fn verify_context_hook(&self, ctx: &mut Context) -> Result<(), WebhookRejectReason> {
+        let Self { replay_cache, .. } = self;
+        let path: &str = ctx.get_request().get_path();
+        let Some(endpoint) = self.match_endpoint(path) else {
+            return Ok(());
+        };
+        let now_secs: u64 = if endpoint.needs_now {
+            webhook_now_secs()
+        } else {
+            0
+        };
+        let event: WebhookEvent = endpoint.verify_at(
+            ctx.get_request().get_headers(),
+            ctx.get_request().get_body(),
+            now_secs,
+            replay_cache,
+        )?;
+        store_webhook_event_attr(ctx, event);
+        Ok(())
     }
 }
 
@@ -1037,8 +1157,8 @@ impl ServerHook for WebhookHook {
             return Status::Continue;
         };
         let verifier: &WebhookVerifier = plugin.get_verifier();
-        match verifier.verify_context(ctx) {
-            Ok(_) => Status::Continue,
+        match verifier.verify_context_hook(ctx) {
+            Ok(()) => Status::Continue,
             Err(reason) => {
                 let _: Result<(), ResponseError> =
                     stream.try_send(verifier.reject_wire(reason)).await;

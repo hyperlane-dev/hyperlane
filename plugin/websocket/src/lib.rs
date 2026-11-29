@@ -6,6 +6,7 @@
 
 mod r#const;
 mod r#enum;
+mod r#fn;
 mod r#impl;
 mod r#static;
 mod r#struct;
@@ -17,7 +18,7 @@ mod tests;
 
 pub use {r#enum::*, r#struct::*, r#trait::*};
 
-pub(crate) use {r#const::*, r#static::*};
+pub(crate) use {r#const::*, r#fn::*, r#static::*};
 
 use std::{
     convert::Infallible,
@@ -36,7 +37,7 @@ use {
     hyperlane::{
         tokio::sync::broadcast::{
             Receiver,
-            error::{RecvError, SendError},
+            error::{RecvError, SendError, TryRecvError},
         },
         *,
     },

@@ -39,6 +39,20 @@ pub struct SseConfig {
     pub(crate) max_topics: usize,
 }
 
+/// Zero-allocation multiplicative 64-bit hasher for SSE topic shard lookup.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxHasher {
+    /// Running 64-bit hash accumulator.
+    pub(crate) state: u64,
+}
+
+/// Cache-line-aligned SSE topic shard avoiding cross-thread false sharing.
+#[repr(align(64))]
+pub(crate) struct SseShard {
+    /// Per-shard read-write lock guarding active topic states.
+    pub(crate) map: RwLock<SseShardMap>,
+}
+
 /// Shared SSE event carrying lazily pre-encoded wire bytes reused zero-copy across subscribers.
 pub(crate) struct SharedSseEvent {
     /// Logical SSE event payload.

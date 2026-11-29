@@ -22,12 +22,13 @@ pub use {r#const::*, r#struct::*, r#trait::*, r#type::*};
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
+    array::from_fn,
     future::{Future, pending},
     io,
     pin::{Pin, pin},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering, fence},
+        atomic::{AtomicBool, AtomicUsize, Ordering, fence},
     },
     time::{Duration, Instant},
 };

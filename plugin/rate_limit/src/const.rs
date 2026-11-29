@@ -45,3 +45,30 @@ pub(crate) const KEY_PATH_IP_SEPARATOR: char = '|';
 
 /// Comma delimiter separating addresses in `X-Forwarded-For` headers.
 pub(crate) const XFF_COMMA_DELIMITER: char = ',';
+
+/// Multiplicative 64-bit mixing constant for zero-allocation [`FxHasher`].
+pub(crate) const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// ASCII zero digit byte.
+pub(crate) const BYTE_ZERO: u8 = b'0';
+
+/// ASCII dot byte used in IPv4 formatting.
+pub(crate) const BYTE_DOT: u8 = b'.';
+
+/// Two-digit ASCII decimal lookup pairs for `00..=99`.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+/// Bit shift separating the 32-bit window id from the 32-bit counter in packed fixed-window mode.
+pub(crate) const FIXED_WIN_PACK_SHIFT: u32 = 32;
+
+/// Bitmask extracting the 32-bit request count in packed fixed-window mode.
+pub(crate) const FIXED_WIN_COUNT_MASK: u64 = 0xFFFF_FFFF;

@@ -1,5 +1,57 @@
 use super::*;
 
+/// Implements [`Hasher`] for [`SessionFxHasher`].
+impl Hasher for SessionFxHasher {
+    /// Returns the accumulated 64-bit hash digest.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Finalized hash value.
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let Self { hash } = self;
+        *hash
+    }
+
+    /// Absorbs `bytes` into the hash state using 8-byte word mixing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let Self { hash } = self;
+        let word: u64 = fx_hash_bytes(bytes);
+        *hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_HASH_K);
+    }
+
+    /// Absorbs a single `usize` word directly.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Input integer.
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        let Self { hash } = self;
+        *hash = (hash.rotate_left(5) ^ (i as u64)).wrapping_mul(FX_HASH_K);
+    }
+}
+
+/// Implements [`BuildHasher`] for [`SessionFxBuildHasher`].
+impl BuildHasher for SessionFxBuildHasher {
+    type Hasher = SessionFxHasher;
+
+    /// Constructs a fresh [`SessionFxHasher`] with zero state.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::Hasher` - Zero-initialized hasher.
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        SessionFxHasher { hash: 0 }
+    }
+}
+
 /// Default construction for [`SessionConfig`].
 impl Default for SessionConfig {
     /// Constructs a secure default [`SessionConfig`] (`HttpOnly`, `SameSite=Lax`, 1 hour TTL).
@@ -211,7 +263,7 @@ impl SessionHandle {
     pub fn destroy(&self) {
         let Self { inner } = self;
         if let Ok(mut guard) = inner.state.lock() {
-            guard.values = Arc::new(HashMap::new());
+            guard.values = Arc::clone(empty_session_values());
             guard.destroyed = true;
             guard.dirty = true;
             inner.dirty.store(true, Ordering::Release);
@@ -264,7 +316,7 @@ impl Default for InMemorySessionStore {
 
 /// Inherent implementation of [`InMemorySessionStore`].
 impl InMemorySessionStore {
-    /// Creates a 64-way sharded bounded [`InMemorySessionStore`] capped at `max_sessions`.
+    /// Creates a 64-way cache-aligned sharded bounded [`InMemorySessionStore`] capped at `max_sessions`.
     ///
     /// # Arguments
     ///
@@ -274,8 +326,9 @@ impl InMemorySessionStore {
     ///
     /// - `Self` - Ready sharded session store.
     pub fn new(max_sessions: usize) -> Self {
-        let shards: SessionShardArray =
-            Box::new(from_fn(|_: usize| RwLock::new(hash_map_xx_hash3_64())));
+        let shards: SessionShardArray = Box::new(from_fn(|_: usize| SessionShard {
+            map: RwLock::new(HashMap::with_hasher(SessionFxBuildHasher)),
+        }));
         Self {
             inner: Arc::new(InMemorySessionStoreInner {
                 max_sessions: max_sessions.max(1),
@@ -322,19 +375,17 @@ impl InMemorySessionStore {
     ) -> Option<Arc<HashMap<String, String>>> {
         let Self { inner } = self;
         let idx: usize = session_shard_index(session_id);
-        let now: u64 = session_now_secs();
         let mut expired: bool = false;
-        if let Ok(map) = inner.shards[idx].read() {
-            match map.get(session_id) {
-                Some(entry) if now < entry.expires_at_secs => {
-                    return Some(Arc::clone(&entry.values));
-                }
-                Some(_) => expired = true,
-                None => return None,
+        if let Ok(map) = inner.shards[idx].map.read() {
+            let entry: &StoredSession = map.get(session_id)?;
+            let now: u64 = session_now_secs();
+            if now < entry.expires_at_secs {
+                return Some(Arc::clone(&entry.values));
             }
+            expired = true;
         }
         if expired
-            && let Ok(mut map) = inner.shards[idx].write()
+            && let Ok(mut map) = inner.shards[idx].map.write()
             && map.remove(session_id).is_some()
         {
             inner.count.fetch_sub(1, Ordering::Relaxed);
@@ -342,15 +393,53 @@ impl InMemorySessionStore {
         None
     }
 
-    /// Saves a shared session snapshot synchronously into its owning shard while enforcing `max_sessions`.
+    /// Saves a shared session snapshot synchronously by borrowed ID, updating existing keys in place without cloning.
     ///
     /// # Arguments
     ///
-    /// - `String` - Session identifier.
+    /// - `&str` - Session identifier.
     /// - `Arc<HashMap<String, String>>` - Shared session attributes.
     /// - `u64` - TTL in seconds.
     #[inline]
     pub(crate) fn save_sync_shared(
+        &self,
+        session_id: &str,
+        values: Arc<HashMap<String, String>>,
+        ttl_secs: u64,
+    ) {
+        let Self { inner } = self;
+        let now: u64 = session_now_secs();
+        if inner.count.load(Ordering::Relaxed) >= inner.max_sessions {
+            let _: usize = self.purge_expired();
+        }
+        let idx: usize = session_shard_index(session_id);
+        let expires_at_secs: u64 = now.saturating_add(ttl_secs.max(1));
+        if let Ok(mut map) = inner.shards[idx].map.write() {
+            if let Some(existing) = map.get_mut(session_id) {
+                existing.values = values;
+                existing.expires_at_secs = expires_at_secs;
+            } else if inner.count.load(Ordering::Relaxed) < inner.max_sessions {
+                map.insert(
+                    session_id.to_owned(),
+                    StoredSession {
+                        values,
+                        expires_at_secs,
+                    },
+                );
+                inner.count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Saves an owned session ID synchronously into its owning shard via a single entry lookup.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Owned session identifier.
+    /// - `Arc<HashMap<String, String>>` - Shared session attributes.
+    /// - `u64` - TTL in seconds.
+    #[inline]
+    pub(crate) fn save_sync_owned(
         &self,
         session_id: String,
         values: Arc<HashMap<String, String>>,
@@ -362,18 +451,23 @@ impl InMemorySessionStore {
             let _: usize = self.purge_expired();
         }
         let idx: usize = session_shard_index(&session_id);
-        if let Ok(mut map) = inner.shards[idx].write() {
-            let existed: bool = map.contains_key(&session_id);
-            if existed || inner.count.load(Ordering::Relaxed) < inner.max_sessions {
-                map.insert(
-                    session_id,
-                    StoredSession {
+        let expires_at_secs: u64 = now.saturating_add(ttl_secs.max(1));
+        if let Ok(mut map) = inner.shards[idx].map.write() {
+            match map.entry(session_id) {
+                Entry::Occupied(mut occupied) => {
+                    occupied.insert(StoredSession {
                         values,
-                        expires_at_secs: now.saturating_add(ttl_secs.max(1)),
-                    },
-                );
-                if !existed {
-                    inner.count.fetch_add(1, Ordering::Relaxed);
+                        expires_at_secs,
+                    });
+                }
+                Entry::Vacant(vacant) => {
+                    if inner.count.load(Ordering::Relaxed) < inner.max_sessions {
+                        vacant.insert(StoredSession {
+                            values,
+                            expires_at_secs,
+                        });
+                        inner.count.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -393,10 +487,11 @@ impl InMemorySessionStore {
         let Self { inner } = self;
         let idx: usize = session_shard_index(session_id);
         let removed: bool = inner.shards[idx]
+            .map
             .write()
             .ok()
             .and_then(
-                |mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, StoredSession>>| {
+                |mut map: RwLockWriteGuard<'_, SessionFxHashMap<String, StoredSession>>| {
                     map.remove(session_id)
                 },
             )
@@ -447,7 +542,7 @@ impl SessionStore for InMemorySessionStore {
         values: HashMap<String, String>,
         ttl_secs: u64,
     ) -> SessionFuture<'_, ()> {
-        self.save_sync_shared(session_id, Arc::new(values), ttl_secs);
+        self.save_sync_owned(session_id, Arc::new(values), ttl_secs);
         Box::pin(async {})
     }
 
@@ -477,9 +572,10 @@ impl SessionStore for InMemorySessionStore {
         let mut evicted: usize = 0;
         for shard in inner.shards.iter() {
             let non_empty: bool = shard
+                .map
                 .read()
                 .map(
-                    |map: RwLockReadGuard<'_, HashMapXxHash3_64<String, StoredSession>>| {
+                    |map: RwLockReadGuard<'_, SessionFxHashMap<String, StoredSession>>| {
                         !map.is_empty()
                     },
                 )
@@ -487,7 +583,7 @@ impl SessionStore for InMemorySessionStore {
             if !non_empty {
                 continue;
             }
-            if let Ok(mut map) = shard.write() {
+            if let Ok(mut map) = shard.map.write() {
                 let before: usize = map.len();
                 map.retain(|_: &String, entry: &mut StoredSession| now < entry.expires_at_secs);
                 evicted += before.saturating_sub(map.len());
@@ -512,6 +608,7 @@ impl SessionCompiled {
     ///
     /// - `Self` - Precompiled cookie and signing templates.
     pub(crate) fn from_config(config: &SessionConfig) -> Self {
+        let valid_cookie_name: bool = is_valid_cookie_name(config.get_cookie_name());
         let hmac_key: Option<HmacSha256Key> = config
             .get_signing_secret()
             .map(|secret: Vec<u8>| precompute_hmac_sha256_key(&secret));
@@ -555,6 +652,7 @@ impl SessionCompiled {
                 cookie_suffix: live_sample[sentinel_end..].to_owned(),
                 clear_cookie,
                 valid_cookie_config: true,
+                valid_cookie_name,
             }
         } else {
             Self {
@@ -563,6 +661,7 @@ impl SessionCompiled {
                 cookie_suffix: String::new(),
                 clear_cookie,
                 valid_cookie_config: false,
+                valid_cookie_name,
             }
         }
     }
@@ -700,7 +799,7 @@ impl SessionPlugin {
         buf[pos..pos + sid_bytes.len()].copy_from_slice(sid_bytes);
         pos += sid_bytes.len();
         if let Some(key) = &compiled.hmac_key {
-            buf[pos] = b'.';
+            buf[pos] = BYTE_DOT;
             pos += 1;
             let mac: [u8; 32] = hmac_sha256_with_key(key, sid_bytes);
             let hex: [u8; 64] = encode_hex_32_stack(&mac);
@@ -746,13 +845,77 @@ impl SessionPlugin {
         if let Some(key) = &compiled.hmac_key {
             let mac: [u8; 32] = hmac_sha256_with_key(key, session_id.as_bytes());
             let hex: [u8; 64] = encode_hex_32_stack(&mac);
-            out.push('.');
+            out.push(COOKIE_SIG_DELIMITER);
             if let Ok(sig) = from_utf8(&hex) {
                 out.push_str(sig);
             }
         }
         out.push_str(&compiled.cookie_suffix);
         out
+    }
+
+    /// Installs or resets the per-request [`SessionHandle`] in `ctx`, reusing unique attribute slots without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Request context.
+    /// - `&str` - Session identifier slice.
+    /// - `Option<String>` - Optional already-owned session identifier for overflow fallback.
+    /// - `Arc<HashMap<String, String>>` - Loaded or shared empty session attributes.
+    /// - `bool` - Whether the session already existed in the store.
+    ///
+    /// # Returns
+    ///
+    /// - `SessionHandle` - Active handle installed on `ctx`.
+    #[inline]
+    fn install_handle(
+        ctx: &mut Context,
+        sid: &str,
+        owned_sid: Option<String>,
+        values: Arc<HashMap<String, String>>,
+        existed: bool,
+    ) -> SessionHandle {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_SESSION_HANDLE_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<SessionHandle>()
+            {
+                if let Some(inner_mut) = Arc::get_mut(&mut existing.inner)
+                    && let Ok(state) = inner_mut.state.get_mut()
+                {
+                    if let Some(id_owned) = owned_sid {
+                        state.id = id_owned;
+                    } else {
+                        state.id.clear();
+                        state.id.push_str(sid);
+                    }
+                    state.previous_id = None;
+                    state.values = values;
+                    state.existed = existed;
+                    state.dirty = false;
+                    state.destroyed = false;
+                    *inner_mut.dirty.get_mut() = false;
+                    return existing.clone();
+                }
+                let id_string: String = owned_sid.unwrap_or_else(|| sid.to_owned());
+                let handle: SessionHandle = SessionHandle::new(id_string, values, existed);
+                *existing = handle.clone();
+                return handle;
+            }
+            let id_string: String = owned_sid.unwrap_or_else(|| sid.to_owned());
+            let handle: SessionHandle = SessionHandle::new(id_string, values, existed);
+            *slot = Arc::new(handle.clone());
+            return handle;
+        }
+        let id_string: String = owned_sid.unwrap_or_else(|| sid.to_owned());
+        let handle: SessionHandle = SessionHandle::new(id_string, values, existed);
+        ctx.get_mut_attributes().insert(
+            ATTR_SESSION_HANDLE_MAP_KEY.to_owned(),
+            Arc::new(handle.clone()),
+        );
+        handle
     }
 
     /// Loads or initializes the [`SessionHandle`] on `ctx` from the incoming `Cookie` header.
@@ -771,13 +934,21 @@ impl SessionPlugin {
             compiled,
             fast_store,
         } = self;
-        let loaded_pair: Option<(String, Arc<HashMap<String, String>>)> = if let Some(raw_cookie) =
-            ctx.get_request()
-                .get_headers()
-                .get(COOKIE)
-                .and_then(|values: &RequestHeadersValue| values.back())
-                .map(String::as_str)
-            && let Some(raw_val) = find_cookie_value(raw_cookie, config.get_cookie_name())
+        let mut sid_stack: [u8; SID_STACK_CAP] = [0u8; SID_STACK_CAP];
+        let mut sid_len: usize = 0;
+        let mut owned_sid: Option<String> = None;
+        let mut loaded_values: Option<Arc<HashMap<String, String>>> = None;
+        if let Some(raw_cookie) = ctx
+            .get_request()
+            .get_headers()
+            .get(COOKIE)
+            .and_then(|values: &RequestHeadersValue| values.back())
+            .map(String::as_str)
+            && let Some(raw_val) = find_cookie_value_trusted(
+                raw_cookie,
+                config.get_cookie_name(),
+                compiled.valid_cookie_name,
+            )
         {
             let verified_sid: Option<&str> = match &compiled.hmac_key {
                 Some(key) => verify_session_cookie_with_key(raw_val, key),
@@ -796,29 +967,31 @@ impl SessionPlugin {
                     } else {
                         store.load(sid).await.map(Arc::new)
                     };
-                maybe_values.map(|values: Arc<HashMap<String, String>>| (sid.to_owned(), values))
-            } else {
-                None
+                if let Some(values) = maybe_values {
+                    let sid_bytes: &[u8] = sid.as_bytes();
+                    if sid_bytes.len() <= SID_STACK_CAP {
+                        sid_stack[..sid_bytes.len()].copy_from_slice(sid_bytes);
+                        sid_len = sid_bytes.len();
+                    } else {
+                        owned_sid = Some(sid.to_owned());
+                    }
+                    loaded_values = Some(values);
+                }
             }
-        } else {
-            None
-        };
-        let handle: SessionHandle = match loaded_pair {
-            Some((sid, values)) => SessionHandle::new(sid, values, true),
-            None => SessionHandle::new(generate_session_id(), Arc::new(HashMap::new()), false),
-        };
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_SESSION_HANDLE_MAP_KEY)
-        {
-            *slot = Arc::new(handle.clone());
-        } else {
-            ctx.get_mut_attributes().insert(
-                ATTR_SESSION_HANDLE_MAP_KEY.to_owned(),
-                Arc::new(handle.clone()),
-            );
         }
-        handle
+        if let Some(values) = loaded_values {
+            let sid_ref: &str = from_utf8(&sid_stack[..sid_len]).unwrap_or_default();
+            return Self::install_handle(ctx, sid_ref, owned_sid, values, true);
+        }
+        let fresh_id: [u8; 32] = generate_session_id_bytes();
+        let fresh_str: &str = from_utf8(&fresh_id).unwrap_or_default();
+        Self::install_handle(
+            ctx,
+            fresh_str,
+            None,
+            Arc::clone(empty_session_values()),
+            false,
+        )
     }
 
     /// Persists dirty, regenerated, or destroyed session state and emits `Set-Cookie` on `ctx`.
@@ -833,6 +1006,61 @@ impl SessionPlugin {
             compiled,
             fast_store,
         } = self;
+        if let Some(mem_store) = fast_store {
+            let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
+            let mut cookie_len: Option<usize> = None;
+            let mut cookie_fallback: Option<String> = None;
+            let mut emit_clear: bool = false;
+            {
+                let Some(handle) = ctx
+                    .get_attributes()
+                    .get(ATTR_SESSION_HANDLE_MAP_KEY)
+                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SessionHandle>())
+                else {
+                    return;
+                };
+                if !handle.inner.dirty.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(guard) = handle.inner.state.lock() else {
+                    return;
+                };
+                if !guard.dirty {
+                    return;
+                }
+                if let Some(old_id) = guard.previous_id.as_deref() {
+                    let _: bool = mem_store.delete_sync(old_id);
+                }
+                if guard.destroyed {
+                    let _: bool = mem_store.delete_sync(&guard.id);
+                    emit_clear = compiled.valid_cookie_config;
+                } else {
+                    mem_store.save_sync_shared(
+                        &guard.id,
+                        Arc::clone(&guard.values),
+                        config.get_ttl_secs(),
+                    );
+                    if let Some(cookie_str) =
+                        self.format_live_set_cookie_stack(&guard.id, &mut cookie_buf)
+                    {
+                        cookie_len = Some(cookie_str.len());
+                    } else {
+                        cookie_fallback = Some(self.build_set_cookie(&guard.id, false));
+                    }
+                }
+            }
+            if emit_clear {
+                ctx.get_mut_response()
+                    .add_header(SET_COOKIE, &compiled.clear_cookie);
+            } else if let Some(len) = cookie_len {
+                if let Ok(cookie_str) = from_utf8(&cookie_buf[..len]) {
+                    ctx.get_mut_response().add_header(SET_COOKIE, cookie_str);
+                }
+            } else if let Some(set_cookie) = cookie_fallback {
+                ctx.get_mut_response().add_header(SET_COOKIE, set_cookie);
+            }
+            return;
+        }
         let Some(state) = ctx
             .get_attributes()
             .get(ATTR_SESSION_HANDLE_MAP_KEY)
@@ -842,38 +1070,35 @@ impl SessionPlugin {
             return;
         };
         if let Some(old_id) = state.previous_id {
-            if let Some(mem_store) = fast_store {
-                let _: bool = mem_store.delete_sync(&old_id);
-            } else {
-                let _: bool = store.delete(&old_id).await;
-            }
+            let _: bool = store.delete(&old_id).await;
         }
         if state.destroyed {
-            if let Some(mem_store) = fast_store {
-                let _: bool = mem_store.delete_sync(&state.id);
-            } else {
-                let _: bool = store.delete(&state.id).await;
-            }
+            let _: bool = store.delete(&state.id).await;
             if compiled.valid_cookie_config {
                 ctx.get_mut_response()
                     .add_header(SET_COOKIE, &compiled.clear_cookie);
             }
             return;
         }
-        if let Some(mem_store) = fast_store {
-            mem_store.save_sync_shared(state.id.clone(), state.values, config.get_ttl_secs());
-        } else {
-            let owned_values: HashMap<String, String> = Arc::try_unwrap(state.values)
-                .unwrap_or_else(|shared: Arc<HashMap<String, String>>| (*shared).clone());
-            store
-                .save(state.id.clone(), owned_values, config.get_ttl_secs())
-                .await;
-        }
         let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
-        if let Some(cookie_str) = self.format_live_set_cookie_stack(&state.id, &mut cookie_buf) {
-            ctx.get_mut_response().add_header(SET_COOKIE, cookie_str);
+        let stack_len: Option<usize> = self
+            .format_live_set_cookie_stack(&state.id, &mut cookie_buf)
+            .map(str::len);
+        let fallback: Option<String> = if stack_len.is_none() {
+            Some(self.build_set_cookie(&state.id, false))
         } else {
-            let set_cookie: String = self.build_set_cookie(&state.id, false);
+            None
+        };
+        let owned_values: HashMap<String, String> = Arc::try_unwrap(state.values)
+            .unwrap_or_else(|shared: Arc<HashMap<String, String>>| (*shared).clone());
+        store
+            .save(state.id, owned_values, config.get_ttl_secs())
+            .await;
+        if let Some(len) = stack_len {
+            if let Ok(cookie_str) = from_utf8(&cookie_buf[..len]) {
+                ctx.get_mut_response().add_header(SET_COOKIE, cookie_str);
+            }
+        } else if let Some(set_cookie) = fallback {
             ctx.get_mut_response().add_header(SET_COOKIE, set_cookie);
         }
     }

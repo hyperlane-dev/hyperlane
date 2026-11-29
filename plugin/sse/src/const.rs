@@ -57,3 +57,54 @@ pub(crate) const ERR_TOPIC_LIMIT: &str = "SSE topic limit reached";
 
 /// Error display text when a topic broadcast channel has closed.
 pub(crate) const ERR_CHANNEL_CLOSED: &str = "SSE topic channel closed";
+
+/// Multiplicative 64-bit mixing constant for zero-allocation [`FxHasher`].
+pub(crate) const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// SWAR per-byte low-bit mask (`0x01` replicated across 8 bytes).
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR per-byte high-bit mask (`0x80` replicated across 8 bytes).
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR replicated `\r` byte (`0x0D`) across 8 lanes.
+pub(crate) const SWAR_CR_MASK: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+
+/// SWAR replicated `\n` byte (`0x0A`) across 8 lanes.
+pub(crate) const SWAR_LF_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+
+/// ASCII line-feed byte (`\n`).
+pub(crate) const BYTE_LF: u8 = b'\n';
+
+/// ASCII carriage-return byte (`\r`).
+pub(crate) const BYTE_CR: u8 = b'\r';
+
+/// ASCII zero digit byte (`'0'`).
+pub(crate) const BYTE_ZERO: u8 = b'0';
+
+/// Stack buffer capacity in bytes for zero-allocation [`SseStream::send_event`].
+pub(crate) const SSE_EVENT_STACK_CAP: usize = 512;
+
+/// Stack buffer capacity in bytes for zero-allocation [`SseStream::send_comment`].
+pub(crate) const SSE_COMMENT_STACK_CAP: usize = 256;
+
+/// Stack buffer capacity in bytes for the initial SSE reconnect retry hint frame.
+pub(crate) const SSE_RETRY_HINT_STACK_CAP: usize = 64;
+
+/// Maximum bytes coalesced per single wire send in [`SseStream::serve_subscription`].
+pub(crate) const SSE_COALESCE_MAX_BYTES: usize = 32 * 1024;
+
+/// Two-digit ASCII decimal lookup pairs for `00..=99`.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+/// Static zero string for decimal formatting fast path.
+pub(crate) const ZERO_STR: &str = "0";

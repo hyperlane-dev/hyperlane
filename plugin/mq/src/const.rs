@@ -28,11 +28,11 @@ pub(crate) const MQ_RECEIPT_SEQ_BITS: u32 = 40;
 /// Bitmask extracting the 40-bit sequence component of a `receipt_id`.
 pub(crate) const MQ_RECEIPT_SEQ_MASK: u64 = (1u64 << MQ_RECEIPT_SEQ_BITS) - 1;
 
-/// 64-bit FNV-1a offset basis used for zero-dependency hashing.
-pub(crate) const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// Multiplicative 64-bit mixing constant for fast word-at-a-time hashing.
+pub(crate) const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 
-/// 64-bit FNV-1a prime multiplier.
-pub(crate) const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Fibonacci golden-ratio multiplier for 64-bit integer key hashing.
+pub(crate) const FIB_HASH_K: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Error text returned when a consumer group queue reaches capacity.
 pub(crate) const ERR_MQ_QUEUE_FULL: &str = "Message queue capacity exceeded";

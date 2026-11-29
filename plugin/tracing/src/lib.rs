@@ -21,6 +21,7 @@ pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
 pub(crate) use r#static::*;
 
 use std::{
+    collections::VecDeque,
     process,
     str::from_utf8,
     sync::{
@@ -32,8 +33,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, Context, Request, RequestHeadersValue, SERVER_TIMING, ServerHook, Status,
-        Stream, X_REQUEST_ID,
+        ArcAnySendSync, Context, Request, RequestHeadersValue, ResponseHeaders, SERVER_TIMING,
+        ServerHook, Status, Stream, X_REQUEST_ID,
     },
     lombok_macros::*,
 };
