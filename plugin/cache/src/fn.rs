@@ -64,18 +64,18 @@ pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; AGE_STACK_BUF_LEN]
     let mut pos: usize = AGE_STACK_BUF_LEN;
     if value == 0 {
         pos -= 1;
-        buf[pos] = b'0';
+        buf[pos] = ASCII_ZERO;
     } else {
         while value > 0 {
             pos -= 1;
-            buf[pos] = b'0' + (value % 10) as u8;
+            buf[pos] = ASCII_ZERO + (value % 10) as u8;
             value /= 10;
         }
     }
     from_utf8(&buf[pos..]).unwrap_or_default()
 }
 
-/// Computes the shard index for `key` using fast inline 64-bit FNV-1a hashing.
+/// Computes the shard index for `key` using fast inline 8-byte word mixing.
 ///
 /// # Arguments
 ///
@@ -86,10 +86,18 @@ pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; AGE_STACK_BUF_LEN]
 /// - `usize` - Shard index in `0..CACHE_SHARD_COUNT`.
 #[inline(always)]
 pub(crate) fn cache_shard_index(key: &str) -> usize {
-    let mut hash: u64 = CACHE_FNV1A_OFFSET_BASIS;
-    for &b in key.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(CACHE_FNV1A_PRIME);
+    let bytes: &[u8] = key.as_bytes();
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    let mut hash: u64 = CACHE_FNV1A_OFFSET_BASIS ^ (bytes.len() as u64);
+    for chunk in chunks {
+        hash = (hash ^ u64::from_ne_bytes(*chunk)).wrapping_mul(CACHE_SHARD_MUL1);
+    }
+    if !rem.is_empty() {
+        let mut tail: u64 = 0;
+        for &b in rem {
+            tail = (tail << 8) | u64::from(b);
+        }
+        hash = (hash ^ tail).wrapping_mul(CACHE_SHARD_MUL2);
     }
     ((hash ^ (hash >> 32)) as usize) & (CACHE_SHARD_COUNT - 1)
 }
@@ -205,7 +213,7 @@ pub(crate) fn parse_u64_ascii(raw: &str) -> Option<u64> {
         if !b.is_ascii_digit() {
             return None;
         }
-        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+        acc = acc.checked_mul(10)?.checked_add((b - ASCII_ZERO) as u64)?;
     }
     Some(acc)
 }

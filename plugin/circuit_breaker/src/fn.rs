@@ -22,25 +22,29 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
     }
 }
 
-/// Reports whether `path` matches normalized `prefix` on a segment boundary.
+/// Reports whether `path` matches a non-root normalized `prefix` on a segment boundary.
 ///
 /// # Arguments
 ///
-/// - `&str` - Incoming request path.
-/// - `&str` - Normalized rule prefix.
+/// - `&[u8]` - Incoming request path bytes.
+/// - `&[u8]` - Non-root normalized rule prefix bytes (`len >= 1`, not `"/"`).
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when `path` equals `prefix` or starts with `prefix` followed by `'/'`.
-#[inline]
-pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
-        return true;
-    }
-    let Some(rest) = path.strip_prefix(prefix) else {
+#[inline(always)]
+pub(crate) fn path_matches_non_root_prefix(path: &[u8], prefix: &[u8]) -> bool {
+    let plen: usize = prefix.len();
+    if path.len() < plen {
         return false;
-    };
-    rest.is_empty() || rest.starts_with('/')
+    }
+    if path.len() > plen && path[plen] != ASCII_SLASH {
+        return false;
+    }
+    if path[plen - 1] != prefix[plen - 1] {
+        return false;
+    }
+    &path[..plen] == prefix
 }
 
 /// Maps an atomic `u8` state tag back to [`CircuitState`].

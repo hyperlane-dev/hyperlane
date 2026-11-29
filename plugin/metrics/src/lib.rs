@@ -24,7 +24,7 @@ use std::{
     str::from_utf8,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };

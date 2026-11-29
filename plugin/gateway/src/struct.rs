@@ -93,6 +93,21 @@ pub(crate) struct TokenBucket {
     pub(crate) tat_ns: AtomicU64,
 }
 
+/// Precomputed divisor state for division-free `n % divisor` remainder calculation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastModU64 {
+    /// Divisor (`>= 1`).
+    pub(crate) divisor: u64,
+    /// Power-of-two bitmask (`divisor - 1`) when `is_pow2` is true.
+    pub(crate) pow2_mask: u64,
+    /// Granlund-Montgomery reciprocal multiplier (`ceil(2^(64 + shift) / divisor) - 2^64`).
+    pub(crate) mult: u64,
+    /// Post-multiply right shift (`ceil(log2(divisor)) - 1`).
+    pub(crate) shift: u32,
+    /// `true` when `divisor` is a power of two (enables single-instruction bitmask).
+    pub(crate) is_pow2: bool,
+}
+
 /// Compiled route entry carrying live upstream nodes, selector cursor, and optional limiter.
 pub(crate) struct CompiledRoute {
     /// Original route definition.
@@ -101,10 +116,16 @@ pub(crate) struct CompiledRoute {
     pub(crate) normalized_prefix: String,
     /// Pre-trimmed optional `Host` matcher stored for zero-allocation matching.
     pub(crate) normalized_host: Option<String>,
-    /// Live upstream runtime nodes.
-    pub(crate) upstreams: Vec<Arc<UpstreamRuntime>>,
+    /// Contiguous inline live upstream runtime nodes (no per-upstream `Arc` indirection).
+    pub(crate) upstreams: Box<[UpstreamRuntime]>,
+    /// Division-free modulo helper for `upstreams.len()`.
+    pub(crate) upstreams_mod: FastModU64,
+    /// Division-free modulo helper for `(upstreams.len() - 1).max(1)` used by P2C.
+    pub(crate) upstreams_minus1_mod: FastModU64,
     /// Precomputed `O(1)` weighted selection ring when total weight is bounded.
-    pub(crate) weighted_ring: Vec<usize>,
+    pub(crate) weighted_ring: Box<[u16]>,
+    /// Division-free modulo helper for `weighted_ring.len()`.
+    pub(crate) weighted_ring_mod: FastModU64,
     /// Round-robin / weighted selection cursor.
     pub(crate) cursor: AtomicUsize,
     /// Optional compiled lock-free GCRA limiter.
@@ -117,9 +138,9 @@ pub struct GatewayRuntime {
     /// Top-level limits and circuit-breaker thresholds.
     pub(crate) config: GatewayConfig,
     /// Compiled routes sorted from longest prefix to shortest prefix.
-    pub(crate) routes: Arc<Vec<CompiledRoute>>,
+    pub(crate) routes: Arc<[CompiledRoute]>,
     /// Pluggable interceptors invoked around upstream forwarding.
-    pub(crate) interceptors: Arc<Vec<SharedGatewayInterceptor>>,
+    pub(crate) interceptors: Arc<[SharedGatewayInterceptor]>,
     /// `true` when at least one route carries a `Host` matcher.
     pub(crate) any_host_route: bool,
 }

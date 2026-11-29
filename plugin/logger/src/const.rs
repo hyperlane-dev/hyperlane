@@ -64,14 +64,59 @@ pub(crate) const ESCAPED_BACKSLASH: &str = "\\\\";
 /// Replacement sequence emitted for tabs in JSON log records.
 pub(crate) const ESCAPED_TAB: &str = "\\t";
 
-/// JSON record prefix before the log level field.
-pub(crate) const JSON_PREFIX_LEVEL: &str = "{\"level\":\"";
+/// Prebuilt JSON record prefixes combining `{"level":"<LEVEL>","target":"` for each log level.
+pub(crate) const JSON_PREFIX_ERROR: &str = "{\"level\":\"ERROR\",\"target\":\"";
 
-/// JSON record separator between level and target fields.
-pub(crate) const JSON_SEP_TARGET: &str = "\",\"target\":\"";
+/// Prebuilt JSON record prefix for `WARN` records.
+pub(crate) const JSON_PREFIX_WARN: &str = "{\"level\":\"WARN\",\"target\":\"";
+
+/// Prebuilt JSON record prefix for `INFO` records.
+pub(crate) const JSON_PREFIX_INFO: &str = "{\"level\":\"INFO\",\"target\":\"";
+
+/// Prebuilt JSON record prefix for `DEBUG` records.
+pub(crate) const JSON_PREFIX_DEBUG: &str = "{\"level\":\"DEBUG\",\"target\":\"";
+
+/// Prebuilt JSON record prefix for `TRACE` records.
+pub(crate) const JSON_PREFIX_TRACE: &str = "{\"level\":\"TRACE\",\"target\":\"";
+
+/// Prebuilt plain-text record prefix for `ERROR` records.
+pub(crate) const PLAIN_PREFIX_ERROR: &str = "ERROR ";
+
+/// Prebuilt plain-text record prefix for `WARN` records.
+pub(crate) const PLAIN_PREFIX_WARN: &str = "WARN ";
+
+/// Prebuilt plain-text record prefix for `INFO` records.
+pub(crate) const PLAIN_PREFIX_INFO: &str = "INFO ";
+
+/// Prebuilt plain-text record prefix for `DEBUG` records.
+pub(crate) const PLAIN_PREFIX_DEBUG: &str = "DEBUG ";
+
+/// Prebuilt plain-text record prefix for `TRACE` records.
+pub(crate) const PLAIN_PREFIX_TRACE: &str = "TRACE ";
 
 /// JSON record separator between target and message fields.
 pub(crate) const JSON_SEP_MESSAGE: &str = "\",\"message\":\"";
 
 /// JSON record closing suffix.
 pub(crate) const JSON_SUFFIX: &str = "\"}";
+
+/// SWAR high-bit mask for 8-byte parallel ASCII classification.
+pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of `0x20` for `< 0x20` control byte detection.
+pub(crate) const SWAR_SPACE_BROADCAST: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast of `0x01` for exact byte and `0x7f` detection.
+pub(crate) const SWAR_ONES_BROADCAST: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast of `b'"'` (`0x22`) for JSON quote detection.
+pub(crate) const SWAR_QUOTE_BROADCAST: u64 = 0x2222_2222_2222_2222;
+
+/// SWAR broadcast of `b'\\'` (`0x5c`) for JSON backslash detection.
+pub(crate) const SWAR_BACKSLASH_BROADCAST: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+/// ASCII double quote byte (`"`).
+pub(crate) const ASCII_QUOTE: u8 = b'"';
+
+/// ASCII backslash byte (`\`).
+pub(crate) const ASCII_BACKSLASH: u8 = b'\\';

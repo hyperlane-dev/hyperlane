@@ -96,115 +96,55 @@ pub struct McpPrompt {
     pub(crate) arguments: Vec<McpPromptArgument>,
 }
 
+/// Zero-allocation borrowed-or-owned string helper for Serde `deserialize_str`.
+pub(crate) struct McpBorrowStr<'a>(pub(crate) Cow<'a, str>);
+
+/// Serde [`Visitor`] for [`McpBorrowStr`].
+pub(crate) struct McpBorrowStrVisitor;
+
+/// Permissive zero-allocation string helper returning `None` for non-string JSON values without failing deserialization.
+pub(crate) struct McpOptBorrowStr<'a>(pub(crate) Option<Cow<'a, str>>);
+
+/// Serde [`Visitor`] for [`McpOptBorrowStr`].
+pub(crate) struct McpOptBorrowStrVisitor;
+
+/// Serde [`Visitor`] for [`McpRpcField`].
+pub(crate) struct McpRpcFieldVisitor;
+
+/// Serde [`Visitor`] for [`McpRpcId`].
+pub(crate) struct McpRpcIdVisitor;
+
+/// Serde [`Visitor`] for [`McpRpcRequest`].
+pub(crate) struct McpRpcRequestVisitor;
+
+/// Serde [`Visitor`] for [`McpNamedParamsField`].
+pub(crate) struct McpNamedParamsFieldVisitor;
+
+/// Serde [`Visitor`] for [`McpUriParamsField`].
+pub(crate) struct McpUriParamsFieldVisitor;
+
+/// Wrapper deserializing `tools/call` and `prompts/get` params directly into [`McpParsedParams`].
+pub(crate) struct McpNamedParamsSeed<'a>(pub(crate) McpParsedParams<'a>);
+
+/// Serde [`Visitor`] for [`McpNamedParamsSeed`].
+pub(crate) struct McpNamedParamsVisitor;
+
+/// Wrapper deserializing `resources/read` params directly into [`McpParsedParams`].
+pub(crate) struct McpUriParamsSeed<'a>(pub(crate) McpParsedParams<'a>);
+
+/// Serde [`Visitor`] for [`McpUriParamsSeed`].
+pub(crate) struct McpUriParamsVisitor;
+
 /// Zero-copy typed JSON-RPC 2.0 request envelope decoded directly from raw request bytes.
-#[derive(Deserialize)]
 pub(crate) struct McpRpcRequest<'a> {
     /// JSON-RPC version string (`"2.0"`).
-    #[serde(borrow, default)]
     pub(crate) jsonrpc: Option<Cow<'a, str>>,
     /// MCP method name.
-    #[serde(borrow, default)]
     pub(crate) method: Option<Cow<'a, str>>,
     /// Optional correlation id (`None` for notifications).
-    #[serde(default)]
-    pub(crate) id: Option<Value>,
-    /// Optional parameters object.
-    #[serde(default)]
-    pub(crate) params: Option<Value>,
-}
-
-/// Typed JSON-RPC 2.0 success envelope serialized directly without intermediate `Value` trees.
-#[derive(Serialize)]
-pub(crate) struct McpRpcSuccess<'a, T> {
-    /// Protocol version (`"2.0"`).
-    pub(crate) jsonrpc: &'static str,
-    /// Correlation identifier.
-    pub(crate) id: &'a Value,
-    /// Typed result payload.
-    pub(crate) result: T,
-}
-
-/// Typed JSON-RPC 2.0 error body.
-#[derive(Serialize)]
-pub(crate) struct McpRpcErrorBody<'a> {
-    /// JSON-RPC error code.
-    pub(crate) code: i64,
-    /// Error description.
-    pub(crate) message: &'a str,
-}
-
-/// Typed JSON-RPC 2.0 error envelope serialized directly without intermediate `Value` trees.
-#[derive(Serialize)]
-pub(crate) struct McpRpcError<'a> {
-    /// Protocol version (`"2.0"`).
-    pub(crate) jsonrpc: &'static str,
-    /// Correlation identifier.
-    pub(crate) id: &'a Value,
-    /// Error detail object.
-    pub(crate) error: McpRpcErrorBody<'a>,
-}
-
-/// Empty JSON object `{}` serialized without heap allocations.
-#[derive(Serialize)]
-pub(crate) struct McpEmptyObject {}
-
-/// Typed `tools` capability flags advertised in `initialize`.
-#[derive(Serialize)]
-pub(crate) struct McpToolsCap {
-    /// Whether `tools/list_changed` notifications are supported.
-    #[serde(rename = "listChanged")]
-    pub(crate) list_changed: bool,
-}
-
-/// Typed `resources` capability flags advertised in `initialize`.
-#[derive(Serialize)]
-pub(crate) struct McpResourcesCap {
-    /// Whether resource subscriptions are supported.
-    pub(crate) subscribe: bool,
-    /// Whether `resources/list_changed` notifications are supported.
-    #[serde(rename = "listChanged")]
-    pub(crate) list_changed: bool,
-}
-
-/// Typed `prompts` capability flags advertised in `initialize`.
-#[derive(Serialize)]
-pub(crate) struct McpPromptsCap {
-    /// Whether `prompts/list_changed` notifications are supported.
-    #[serde(rename = "listChanged")]
-    pub(crate) list_changed: bool,
-}
-
-/// Typed server capabilities block advertised in `initialize`.
-#[derive(Serialize)]
-pub(crate) struct McpCapabilities {
-    /// Tool capability flags.
-    pub(crate) tools: McpToolsCap,
-    /// Resource capability flags.
-    pub(crate) resources: McpResourcesCap,
-    /// Prompt capability flags.
-    pub(crate) prompts: McpPromptsCap,
-}
-
-/// Typed `serverInfo` block advertised in `initialize`.
-#[derive(Serialize)]
-pub(crate) struct McpServerInfo<'a> {
-    /// Server implementation name.
-    pub(crate) name: &'a str,
-    /// Server implementation version.
-    pub(crate) version: &'a str,
-}
-
-/// Typed `initialize` result payload serialized directly without allocating `serde_json::Map`.
-#[derive(Serialize)]
-pub(crate) struct McpInitResult<'a> {
-    /// Negotiated protocol version.
-    #[serde(rename = "protocolVersion")]
-    pub(crate) protocol_version: &'a str,
-    /// Supported capabilities.
-    pub(crate) capabilities: McpCapabilities,
-    /// Server name and version metadata.
-    #[serde(rename = "serverInfo")]
-    pub(crate) server_info: McpServerInfo<'a>,
+    pub(crate) id: Option<McpRpcId<'a>>,
+    /// Method-aware parsed parameters.
+    pub(crate) params: McpParsedParams<'a>,
 }
 
 /// Typed `tools/list` result wrapper.
@@ -233,6 +173,13 @@ pub(crate) struct McpPromptsListResult<'a> {
 pub(crate) struct McpResourceReadResult<'a> {
     /// Single-element contents list.
     pub(crate) contents: [&'a McpResourceContent; 1],
+}
+
+/// Cache-line padded session shard preventing false sharing across concurrent sessions.
+#[repr(align(64))]
+pub(crate) struct McpSessionShard {
+    /// Read-write guarded per-shard map of active 128-bit session tokens to creation timestamps.
+    pub(crate) map: RwLock<HashMapXxHash3_64<u128, Instant>>,
 }
 
 /// Registered tool descriptor paired with its async handler.
@@ -271,6 +218,12 @@ pub struct McpRegistry {
     pub(crate) resources: HashMapXxHash3_64<String, RegisteredResource>,
     /// Registered prompts keyed by prompt name (`XxHash3_64`).
     pub(crate) prompts: HashMapXxHash3_64<String, RegisteredPrompt>,
+    /// Lazily cached pre-serialized `{"tools":[...]}` JSON bytes (invalidated on `register_tool`).
+    pub(crate) tools_list_cache: Arc<OnceLock<Box<[u8]>>>,
+    /// Lazily cached pre-serialized `{"resources":[...]}` JSON bytes (invalidated on `register_resource`).
+    pub(crate) resources_list_cache: Arc<OnceLock<Box<[u8]>>>,
+    /// Lazily cached pre-serialized `{"prompts":[...]}` JSON bytes (invalidated on `register_prompt`).
+    pub(crate) prompts_list_cache: Arc<OnceLock<Box<[u8]>>>,
     /// Fixed-size 16-shard active session tables mapping session id to creation/activity timestamp.
     pub(crate) session_shards: McpSessionShardArray,
     /// Lock-free active session count maintained across all shards.
@@ -279,6 +232,8 @@ pub struct McpRegistry {
     pub(crate) next_session_seq: Arc<AtomicU64>,
     /// Per-registry entropy seed used when minting session identifiers.
     pub(crate) session_seed: u64,
+    /// Monotonic creation epoch used to mix session entropy without extra `SystemTime::now()` syscalls.
+    pub(crate) epoch: Instant,
 }
 
 /// Process-wide [`McpPlugin`] registry holding [`McpServerConfig`] and [`McpRegistry`].

@@ -253,28 +253,30 @@ impl ConcurrencyConfig {
 /// Releases the underlying concurrency slots atomically at most once.
 impl ConcurrencyPermitInner {
     /// Atomically decrements in-flight counters, updates adaptive EWMA, and drops queued semaphore permits.
+    #[inline]
     pub(crate) fn release_once(&self) {
         let Self {
             released,
             limiter,
             prefix_slot,
-            acquired_at,
+            acquired_at_us_plus_one,
             sem_permits,
         } = self;
-        if released.swap(true, Ordering::AcqRel) {
+        if released.swap(true, Ordering::Relaxed) {
             return;
         }
-        if let Some(slot_idx) = *prefix_slot
-            && let Some(rule) = limiter.prefixes.get(slot_idx)
+        let slot: u32 = *prefix_slot;
+        if slot != NO_PREFIX_SLOT
+            && let Some(rule) = limiter.prefixes.get(slot as usize)
         {
-            rule.in_flight.fetch_sub(1, Ordering::Release);
+            rule.in_flight.fetch_sub(1, Ordering::Relaxed);
         }
-        limiter.global_in_flight.fetch_sub(1, Ordering::Release);
-        if let Some(started) = *acquired_at
-            && let Some(adaptive) = limiter.config.try_get_adaptive()
-        {
-            let elapsed_us: u64 = started.elapsed().as_micros() as u64;
-            record_adaptive_sample(limiter, adaptive, elapsed_us);
+        limiter.global_in_flight.fetch_sub(1, Ordering::Relaxed);
+        let started_plus_one: u64 = *acquired_at_us_plus_one;
+        if started_plus_one != 0 {
+            let now_us: u64 = elapsed_micros_u64(limiter.epoch);
+            let elapsed_us: u64 = now_us.saturating_sub(started_plus_one - 1);
+            record_adaptive_sample(limiter, limiter.adaptive_cfg, elapsed_us);
         }
         if let Some(mutex) = sem_permits
             && let Ok(mut guard) = mutex.lock()
@@ -289,15 +291,19 @@ impl ConcurrencyPermitInner {
 /// Guarantees automatic permit release when dropped on early reject, panic, or connection drop.
 impl Drop for ConcurrencyPermitInner {
     /// Releases the permit if it has not already been explicitly released.
+    #[inline]
     fn drop(&mut self) {
-        self.release_once();
+        let Self { released, .. } = self;
+        if !*released.get_mut() {
+            self.release_once();
+        }
     }
 }
 
 /// Inherent release and inspection helpers for [`ConcurrencyPermit`].
 impl ConcurrencyPermit {
     /// Explicitly releases the concurrency permit immediately (idempotent).
-    #[inline]
+    #[inline(always)]
     pub fn release(&self) {
         let Self { inner } = self;
         inner.release_once();
@@ -308,7 +314,7 @@ impl ConcurrencyPermit {
     /// # Returns
     ///
     /// - `bool` - `true` when already released.
-    #[inline]
+    #[inline(always)]
     pub fn is_released(&self) -> bool {
         let Self { inner } = self;
         inner.released.load(Ordering::Acquire)
@@ -341,12 +347,17 @@ impl ConcurrencyLimiter {
     /// - `Self` - Ready concurrency limiter.
     pub fn new(config: ConcurrencyConfig) -> Self {
         let max_in_flight: usize = config.get_max_in_flight().max(1);
+        let (is_adaptive, adaptive_cfg): (bool, AdaptiveShedConfig) =
+            match config.try_get_adaptive() {
+                Some(cfg) => (true, cfg),
+                None => (false, AdaptiveShedConfig::default()),
+            };
         let global_semaphore: Option<Arc<Semaphore>> = if config.get_wait_timeout_ms() > 0 {
             Some(Arc::new(Semaphore::new(max_in_flight)))
         } else {
             None
         };
-        let mut prefixes: Vec<CompiledPrefixLimit> = config
+        let mut prefixes_vec: Vec<CompiledPrefixLimit> = config
             .get_prefix_limits()
             .iter()
             .filter(|r: &&PrefixConcurrencyLimit| !r.get_prefix().trim().is_empty())
@@ -366,13 +377,28 @@ impl ConcurrencyLimiter {
                 }
             })
             .collect();
-        prefixes.sort_by_key(|rule: &CompiledPrefixLimit| Reverse(rule.prefix.len()));
-        let mut exempt_exact: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
-        for path in config.get_exempt_paths() {
-            if !path.is_empty() {
-                exempt_exact.insert(path.clone());
-            }
-        }
+        prefixes_vec.sort_by_key(|rule: &CompiledPrefixLimit| Reverse(rule.prefix.len()));
+        let has_wait_queue: bool = global_semaphore.is_some()
+            || prefixes_vec
+                .iter()
+                .any(|rule: &CompiledPrefixLimit| rule.semaphore.is_some());
+        let prefixes: Box<[CompiledPrefixLimit]> = prefixes_vec.into_boxed_slice();
+        let non_empty_exempt: Vec<String> = config
+            .get_exempt_paths()
+            .iter()
+            .filter(|p: &&String| !p.is_empty())
+            .cloned()
+            .collect();
+        let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
+            if non_empty_exempt.len() > EXEMPT_SET_THRESHOLD {
+                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                for path in non_empty_exempt {
+                    set.insert(path);
+                }
+                (Box::new([]), Some(set))
+            } else {
+                (non_empty_exempt.into_boxed_slice(), None)
+            };
         let mut reject_resp: Response = Response::default();
         reject_resp
             .set_status_code(HttpStatus::ServiceUnavailable.code())
@@ -383,6 +409,11 @@ impl ConcurrencyLimiter {
         Self {
             inner: Arc::new(ConcurrencyLimiterInner {
                 config,
+                max_in_flight,
+                is_adaptive,
+                adaptive_cfg,
+                has_wait_queue,
+                epoch: Instant::now(),
                 global_in_flight: AtomicUsize::new(0),
                 effective_limit: AtomicUsize::new(max_in_flight),
                 ewma_latency_us: AtomicU64::new(0),
@@ -390,7 +421,8 @@ impl ConcurrencyLimiter {
                 total_shed: AtomicU64::new(0),
                 global_semaphore,
                 prefixes,
-                exempt_exact,
+                exempt_small,
+                exempt_set,
                 prebuilt_reject_wire,
             }),
         }
@@ -411,10 +443,21 @@ impl ConcurrencyLimiter {
     /// # Returns
     ///
     /// - `&ResponseData` - Pre-serialized wire bytes.
-    #[inline]
+    #[inline(always)]
     pub fn get_prebuilt_reject_wire(&self) -> &ResponseData {
         let Self { inner } = self;
         &inner.prebuilt_reject_wire
+    }
+
+    /// Reports whether any global or per-prefix bounded wait queue is configured.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when semaphore waiting may be needed.
+    #[inline(always)]
+    pub(crate) fn has_wait_queue(&self) -> bool {
+        let Self { inner } = self;
+        inner.has_wait_queue
     }
 
     /// Reports whether `path` is exempted from concurrency enforcement.
@@ -426,10 +469,25 @@ impl ConcurrencyLimiter {
     /// # Returns
     ///
     /// - `bool` - `true` when exempt.
-    #[inline]
+    #[inline(always)]
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self { inner } = self;
-        !inner.exempt_exact.is_empty() && inner.exempt_exact.contains(path)
+        if let Some(ref set) = inner.exempt_set {
+            return set.contains(path);
+        }
+        let small: &[String] = &inner.exempt_small;
+        if small.is_empty() {
+            return false;
+        }
+        let path_bytes: &[u8] = path.as_bytes();
+        let path_len: usize = path_bytes.len();
+        for item in small {
+            let item_bytes: &[u8] = item.as_bytes();
+            if item_bytes.len() == path_len && item_bytes == path_bytes {
+                return true;
+            }
+        }
+        false
     }
 
     /// Finds the index of the longest matching per-prefix rule for `path`.
@@ -440,16 +498,21 @@ impl ConcurrencyLimiter {
     ///
     /// # Returns
     ///
-    /// - `Option<usize>` - Index into compiled prefix limits.
-    #[inline]
-    pub(crate) fn match_prefix_slot(&self, path: &str) -> Option<usize> {
+    /// - `u32` - Index into compiled prefix limits, or [`NO_PREFIX_SLOT`] if unmatched.
+    #[inline(always)]
+    pub(crate) fn match_prefix_slot(&self, path: &str) -> u32 {
         let Self { inner } = self;
-        for (idx, rule) in inner.prefixes.iter().enumerate() {
-            if path_matches_prefix(path, &rule.prefix) {
-                return Some(idx);
+        let prefixes: &[CompiledPrefixLimit] = &inner.prefixes;
+        if prefixes.is_empty() {
+            return NO_PREFIX_SLOT;
+        }
+        let path_bytes: &[u8] = path.as_bytes();
+        for (idx, rule) in prefixes.iter().enumerate() {
+            if path_matches_prefix_bytes(path_bytes, rule.prefix.as_bytes()) {
+                return idx as u32;
             }
         }
-        None
+        NO_PREFIX_SLOT
     }
 
     /// Fast synchronous lock-free attempt to acquire a permit without waiting.
@@ -464,7 +527,11 @@ impl ConcurrencyLimiter {
     #[inline]
     pub fn try_acquire(&self, path: &str) -> Result<ConcurrencyPermit, ShedReason> {
         let Self { inner } = self;
-        let effective: usize = inner.effective_limit.load(Ordering::Relaxed);
+        let effective: usize = if inner.is_adaptive {
+            inner.effective_limit.load(Ordering::Relaxed)
+        } else {
+            inner.max_in_flight
+        };
         let global_sem_permit: Option<OwnedSemaphorePermit> = match &inner.global_semaphore {
             Some(sem) => {
                 let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
@@ -486,23 +553,23 @@ impl ConcurrencyLimiter {
                 None
             }
         };
-        let prefix_slot: Option<usize> = self.match_prefix_slot(path);
-        let prefix_sem_permit: Option<OwnedSemaphorePermit> = if let Some(slot_idx) = prefix_slot {
-            let rule: &CompiledPrefixLimit = &inner.prefixes[slot_idx];
+        let prefix_slot: u32 = self.match_prefix_slot(path);
+        let prefix_sem_permit: Option<OwnedSemaphorePermit> = if prefix_slot != NO_PREFIX_SLOT {
+            let rule: &CompiledPrefixLimit = &inner.prefixes[prefix_slot as usize];
             match &rule.semaphore {
                 Some(sem) => {
                     let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
-                        inner.global_in_flight.fetch_sub(1, Ordering::Release);
+                        inner.global_in_flight.fetch_sub(1, Ordering::Relaxed);
                         drop(global_sem_permit);
                         inner.total_shed.fetch_add(1, Ordering::Relaxed);
                         return Err(ShedReason::PrefixLimitExceeded);
                     };
-                    rule.in_flight.fetch_add(1, Ordering::AcqRel);
+                    rule.in_flight.fetch_add(1, Ordering::Relaxed);
                     Some(permit)
                 }
                 None => {
                     if !try_increment_bounded(&rule.in_flight, rule.max_in_flight) {
-                        inner.global_in_flight.fetch_sub(1, Ordering::Release);
+                        inner.global_in_flight.fetch_sub(1, Ordering::Relaxed);
                         drop(global_sem_permit);
                         inner.total_shed.fetch_add(1, Ordering::Relaxed);
                         return Err(ShedReason::PrefixLimitExceeded);
@@ -514,26 +581,27 @@ impl ConcurrencyLimiter {
             None
         };
         inner.total_admitted.fetch_add(1, Ordering::Relaxed);
-        let sem_permits: Option<Mutex<Option<HeldSemaphorePermits>>> =
+        let sem_permits: Option<Box<Mutex<Option<HeldSemaphorePermits>>>> =
             if global_sem_permit.is_some() || prefix_sem_permit.is_some() {
-                Some(Mutex::new(Some(HeldSemaphorePermits {
+                Some(Box::new(Mutex::new(Some(HeldSemaphorePermits {
                     global: global_sem_permit,
                     prefix: prefix_sem_permit,
-                })))
+                }))))
             } else {
                 None
             };
-        let acquired_at: Option<Instant> = inner
-            .config
-            .try_get_adaptive()
-            .map(|_: AdaptiveShedConfig| Instant::now());
+        let acquired_at_us_plus_one: u64 = if inner.is_adaptive {
+            elapsed_micros_u64(inner.epoch).wrapping_add(1)
+        } else {
+            0
+        };
         Ok(ConcurrencyPermit {
             inner: Arc::new(ConcurrencyPermitInner {
-                released: AtomicBool::new(false),
                 limiter: Arc::clone(inner),
-                prefix_slot,
-                acquired_at,
                 sem_permits,
+                acquired_at_us_plus_one,
+                prefix_slot,
+                released: AtomicBool::new(false),
             }),
         })
     }
@@ -547,13 +615,34 @@ impl ConcurrencyLimiter {
     /// # Returns
     ///
     /// - `Result<ConcurrencyPermit, ShedReason>` - Acquired RAII permit or shed reason.
+    #[inline]
     pub async fn acquire(&self, path: &str) -> Result<ConcurrencyPermit, ShedReason> {
         let Self { inner } = self;
-        let prefix_slot: Option<usize> = self.match_prefix_slot(path);
+        if !inner.has_wait_queue {
+            return self.try_acquire(path);
+        }
+        self.acquire_with_wait_queue(path).await
+    }
+
+    /// Cold async path handling bounded Tokio semaphore queuing when wait timeouts are configured.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<ConcurrencyPermit, ShedReason>` - Acquired RAII permit or shed reason.
+    #[cold]
+    async fn acquire_with_wait_queue(&self, path: &str) -> Result<ConcurrencyPermit, ShedReason> {
+        let Self { inner } = self;
+        let prefix_slot: u32 = self.match_prefix_slot(path);
         let has_global_wait: bool = inner.global_semaphore.is_some();
-        let has_prefix_wait: bool = prefix_slot
-            .and_then(|idx: usize| inner.prefixes.get(idx))
-            .is_some_and(|r: &CompiledPrefixLimit| r.semaphore.is_some());
+        let has_prefix_wait: bool = prefix_slot != NO_PREFIX_SLOT
+            && inner
+                .prefixes
+                .get(prefix_slot as usize)
+                .is_some_and(|r: &CompiledPrefixLimit| r.semaphore.is_some());
         if !has_global_wait && !has_prefix_wait {
             return self.try_acquire(path);
         }
@@ -574,7 +663,11 @@ impl ConcurrencyLimiter {
                         }
                     }
                 };
-                let effective: usize = inner.effective_limit.load(Ordering::Relaxed);
+                let effective: usize = if inner.is_adaptive {
+                    inner.effective_limit.load(Ordering::Relaxed)
+                } else {
+                    inner.max_in_flight
+                };
                 if !try_increment_bounded(&inner.global_in_flight, effective) {
                     drop(owned);
                     inner.total_shed.fetch_add(1, Ordering::Relaxed);
@@ -583,7 +676,11 @@ impl ConcurrencyLimiter {
                 Some(owned)
             }
             None => {
-                let effective: usize = inner.effective_limit.load(Ordering::Relaxed);
+                let effective: usize = if inner.is_adaptive {
+                    inner.effective_limit.load(Ordering::Relaxed)
+                } else {
+                    inner.max_in_flight
+                };
                 if !try_increment_bounded(&inner.global_in_flight, effective) {
                     inner.total_shed.fetch_add(1, Ordering::Relaxed);
                     return Err(ShedReason::GlobalLimitExceeded);
@@ -591,8 +688,8 @@ impl ConcurrencyLimiter {
                 None
             }
         };
-        let prefix_sem_permit: Option<OwnedSemaphorePermit> = if let Some(slot_idx) = prefix_slot {
-            let rule: &CompiledPrefixLimit = &inner.prefixes[slot_idx];
+        let prefix_sem_permit: Option<OwnedSemaphorePermit> = if prefix_slot != NO_PREFIX_SLOT {
+            let rule: &CompiledPrefixLimit = &inner.prefixes[prefix_slot as usize];
             match &rule.semaphore {
                 Some(sem) => {
                     let fast: Option<OwnedSemaphorePermit> =
@@ -604,7 +701,7 @@ impl ConcurrencyLimiter {
                             match timeout(dur, Arc::clone(sem).acquire_owned()).await {
                                 Ok(Ok(p)) => p,
                                 _ => {
-                                    inner.global_in_flight.fetch_sub(1, Ordering::Release);
+                                    inner.global_in_flight.fetch_sub(1, Ordering::Relaxed);
                                     drop(global_sem_permit);
                                     inner.total_shed.fetch_add(1, Ordering::Relaxed);
                                     return Err(ShedReason::WaitTimedOut);
@@ -612,12 +709,12 @@ impl ConcurrencyLimiter {
                             }
                         }
                     };
-                    rule.in_flight.fetch_add(1, Ordering::AcqRel);
+                    rule.in_flight.fetch_add(1, Ordering::Relaxed);
                     Some(owned)
                 }
                 None => {
                     if !try_increment_bounded(&rule.in_flight, rule.max_in_flight) {
-                        inner.global_in_flight.fetch_sub(1, Ordering::Release);
+                        inner.global_in_flight.fetch_sub(1, Ordering::Relaxed);
                         drop(global_sem_permit);
                         inner.total_shed.fetch_add(1, Ordering::Relaxed);
                         return Err(ShedReason::PrefixLimitExceeded);
@@ -629,20 +726,21 @@ impl ConcurrencyLimiter {
             None
         };
         inner.total_admitted.fetch_add(1, Ordering::Relaxed);
-        let acquired_at: Option<Instant> = inner
-            .config
-            .try_get_adaptive()
-            .map(|_: AdaptiveShedConfig| Instant::now());
+        let acquired_at_us_plus_one: u64 = if inner.is_adaptive {
+            elapsed_micros_u64(inner.epoch).wrapping_add(1)
+        } else {
+            0
+        };
         Ok(ConcurrencyPermit {
             inner: Arc::new(ConcurrencyPermitInner {
-                released: AtomicBool::new(false),
                 limiter: Arc::clone(inner),
-                prefix_slot,
-                acquired_at,
-                sem_permits: Some(Mutex::new(Some(HeldSemaphorePermits {
+                sem_permits: Some(Box::new(Mutex::new(Some(HeldSemaphorePermits {
                     global: global_sem_permit,
                     prefix: prefix_sem_permit,
-                }))),
+                })))),
+                acquired_at_us_plus_one,
+                prefix_slot,
+                released: AtomicBool::new(false),
             }),
         })
     }
@@ -770,7 +868,12 @@ impl ServerHook for ConcurrencyRequestHook {
         if limiter.is_path_exempt(path) {
             return Status::Continue;
         }
-        match limiter.acquire(path).await {
+        let acquire_res: Result<ConcurrencyPermit, ShedReason> = if limiter.has_wait_queue() {
+            limiter.acquire(path).await
+        } else {
+            limiter.try_acquire(path)
+        };
+        match acquire_res {
             Ok(permit) => {
                 ctx.set_attribute(ATTR_CONCURRENCY_PERMIT, permit);
                 Status::Continue

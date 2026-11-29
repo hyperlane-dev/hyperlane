@@ -27,7 +27,6 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     future::Future,
-    hash::Hasher,
     pin::Pin,
     process,
     str::from_utf8,
@@ -41,10 +40,13 @@ use std::{
 use {
     hyperlane::{
         APPLICATION_JSON, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, ORIGIN, Request,
-        RequestHeadersValue, ResponseData, ResponseError, ServerHook, Status, Stream, XxHash3_64,
+        RequestHeadersValue, ResponseData, ResponseError, ServerHook, Status, Stream,
         hash_map_xx_hash3_64,
     },
     lombok_macros::*,
-    serde::{Deserialize, Serialize},
-    serde_json::{Map, Value, from_slice, to_vec},
+    serde::{
+        Deserialize, Deserializer, Serialize,
+        de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    },
+    serde_json::{Map, Number, Value, from_slice, to_vec, to_writer},
 };

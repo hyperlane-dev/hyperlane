@@ -18,11 +18,11 @@ pub struct Gauge {
 #[derive(Debug)]
 pub struct Histogram {
     /// Sorted finite upper bucket bounds.
-    pub(crate) bounds: Vec<f64>,
+    pub(crate) bounds: Box<[f64]>,
     /// Pre-formatted bound text slices matching `bounds` for fast Prometheus rendering.
-    pub(crate) bound_labels: Vec<String>,
+    pub(crate) bound_labels: Box<[String]>,
     /// Per-bucket observation counts (`bounds.len() + 1` including `+Inf`).
-    pub(crate) bucket_counts: Vec<AtomicU64>,
+    pub(crate) bucket_counts: Box<[AtomicU64]>,
     /// Total count of all observations.
     pub(crate) total_count: AtomicU64,
     /// IEEE-754 `f64::to_bits` cumulative sum of observed values.
@@ -45,10 +45,18 @@ pub(crate) struct RegisteredGauge {
     pub(crate) metric: Arc<Gauge>,
 }
 
-/// Registered custom histogram entry with Prometheus help text.
+/// Registered custom histogram entry with pre-formatted Prometheus line prefixes.
 pub(crate) struct RegisteredHistogram {
-    /// Human-readable `# HELP` string.
-    pub(crate) help: String,
+    /// Pre-formatted `# HELP ... # TYPE ... histogram\n` header.
+    pub(crate) prom_header: String,
+    /// Pre-formatted `<name>_bucket{le="<bound>"} ` prefix for each finite bucket.
+    pub(crate) prom_bucket_prefixes: Box<[String]>,
+    /// Pre-formatted `<name>_bucket{le="+Inf"} ` prefix.
+    pub(crate) prom_inf_prefix: String,
+    /// Pre-formatted `<name>_sum ` prefix.
+    pub(crate) prom_sum_prefix: String,
+    /// Pre-formatted `<name>_count ` prefix.
+    pub(crate) prom_count_prefix: String,
     /// Lock-free atomic histogram handle.
     pub(crate) metric: Arc<Histogram>,
 }
@@ -67,6 +75,8 @@ pub struct MetricsConfig {
 
 /// Shared interior state of [`MetricsRegistry`].
 pub(crate) struct MetricsRegistryInner {
+    /// Precomputed byte capacity estimate covering all built-in Prometheus lines.
+    pub(crate) builtin_est_bytes: usize,
     /// Pre-formatted `# HELP` + `# TYPE` header for built-in HTTP request counter.
     pub(crate) prom_req_header: String,
     /// Pre-formatted line prefixes for each of the 6 status class counters.
@@ -78,7 +88,7 @@ pub(crate) struct MetricsRegistryInner {
     /// Pre-formatted `# HELP` + `# TYPE` header for built-in latency histogram.
     pub(crate) prom_dur_header: String,
     /// Pre-formatted bucket line prefixes for each built-in latency bucket.
-    pub(crate) prom_dur_bucket_prefixes: Vec<String>,
+    pub(crate) prom_dur_bucket_prefixes: Box<[String]>,
     /// Pre-formatted `+Inf` bucket line prefix for built-in latency histogram.
     pub(crate) prom_dur_inf_prefix: String,
     /// Pre-formatted `_sum ` prefix for built-in latency histogram.
@@ -93,6 +103,14 @@ pub(crate) struct MetricsRegistryInner {
     pub(crate) response_bytes_total: Counter,
     /// Lock-free HTTP request latency histogram in seconds.
     pub(crate) duration_seconds: Histogram,
+    /// Lock-free count of registered custom counters (skips read lock when zero).
+    pub(crate) custom_counter_count: AtomicUsize,
+    /// Lock-free count of registered custom gauges (skips read lock when zero).
+    pub(crate) custom_gauge_count: AtomicUsize,
+    /// Lock-free count of registered custom histograms (skips read lock when zero).
+    pub(crate) custom_histogram_count: AtomicUsize,
+    /// Lock-free estimated output bytes for all registered custom metrics (eliminates reallocations).
+    pub(crate) custom_est_bytes: AtomicUsize,
     /// Custom user-registered counters.
     pub(crate) custom_counters: RwLock<HashMapXxHash3_64<String, RegisteredCounter>>,
     /// Custom user-registered gauges.

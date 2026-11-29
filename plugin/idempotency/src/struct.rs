@@ -62,6 +62,13 @@ pub(crate) struct IdempotencySlot {
     pub(crate) footprint_bytes: usize,
 }
 
+/// Cache-line-padded lock-striped shard preventing false sharing between adjacent shards.
+#[repr(align(64))]
+pub(crate) struct IdempotencyShard {
+    /// Per-shard read-write locked hash table.
+    pub(crate) map: RwLock<HashMapXxHash3_64<String, IdempotencySlot>>,
+}
+
 /// Shared interior state of [`InMemoryIdempotencyStore`].
 pub(crate) struct InMemoryIdempotencyStoreInner {
     /// Maximum tracked keys across all 64 shards.
@@ -107,10 +114,16 @@ pub struct IdempotencyInFlightGuard {
 pub struct IdempotencyPlugin {
     /// Active idempotency configuration.
     pub(crate) config: IdempotencyConfig,
+    /// Precomputed bitmask of guarded standard HTTP methods for `O(1)` dispatch.
+    pub(crate) guarded_method_mask: u16,
+    /// `true` when `config.methods` contains at least one `Method::Unknown` variant.
+    pub(crate) has_unknown_method: bool,
     /// Normalized prefixes requiring an explicit `Idempotency-Key`.
-    pub(crate) require_prefixes: Vec<String>,
+    pub(crate) require_prefixes: Box<[String]>,
     /// Pluggable backing store.
     pub(crate) store: SharedIdempotencyStore,
+    /// Direct zero-boxing handle when initialized with the built-in [`InMemoryIdempotencyStore`].
+    pub(crate) local_store: Option<InMemoryIdempotencyStore>,
     /// Prebuilt `400 Bad Request` wire bytes for missing/invalid keys.
     pub(crate) prebuilt_bad_key_wire: ResponseData,
     /// Prebuilt `409 Conflict` + `Retry-After: 1` wire bytes for concurrent duplicates.

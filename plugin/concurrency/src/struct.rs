@@ -81,6 +81,16 @@ pub(crate) struct HeldSemaphorePermits {
 pub(crate) struct ConcurrencyLimiterInner {
     /// Source configuration retained for inspection.
     pub(crate) config: ConcurrencyConfig,
+    /// Cached global maximum in-flight ceiling (`>= 1`).
+    pub(crate) max_in_flight: usize,
+    /// `true` when latency-driven AIMD adaptive load shedding is enabled.
+    pub(crate) is_adaptive: bool,
+    /// Cached adaptive configuration used when `is_adaptive` is `true`.
+    pub(crate) adaptive_cfg: AdaptiveShedConfig,
+    /// `true` when global or any prefix rule has bounded wait queuing enabled.
+    pub(crate) has_wait_queue: bool,
+    /// Monotonic time origin for compact 64-bit microsecond latency timestamps.
+    pub(crate) epoch: Instant,
     /// Current active global in-flight requests.
     pub(crate) global_in_flight: AtomicUsize,
     /// Effective global concurrency ceiling (updated dynamically when adaptive shedding is active).
@@ -94,9 +104,11 @@ pub(crate) struct ConcurrencyLimiterInner {
     /// Optional global Tokio semaphore created only when `wait_timeout_ms > 0`.
     pub(crate) global_semaphore: Option<Arc<Semaphore>>,
     /// Compiled prefix rules sorted from longest prefix to shortest prefix.
-    pub(crate) prefixes: Vec<CompiledPrefixLimit>,
-    /// Exact exempt paths stored in an `O(1)` `XxHash3_64` hash set.
-    pub(crate) exempt_exact: HashSetXxHash3_64<String>,
+    pub(crate) prefixes: Box<[CompiledPrefixLimit]>,
+    /// Small inline exempt path list used when `len <= EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_small: Box<[String]>,
+    /// Exact exempt paths hash set compiled when `len > EXEMPT_SET_THRESHOLD`.
+    pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: ResponseData,
 }
@@ -110,16 +122,16 @@ pub struct ConcurrencyLimiter {
 
 /// Interior state of an RAII [`ConcurrencyPermit`] guaranteeing single-release semantics.
 pub(crate) struct ConcurrencyPermitInner {
-    /// Atomic single-release guard preventing double decrements across explicit release and `Drop`.
-    pub(crate) released: AtomicBool,
     /// Owning limiter state.
     pub(crate) limiter: Arc<ConcurrencyLimiterInner>,
-    /// Matched prefix rule slot index, if any.
-    pub(crate) prefix_slot: Option<usize>,
-    /// Start timestamp recorded only when adaptive load shedding is enabled.
-    pub(crate) acquired_at: Option<Instant>,
-    /// Optional semaphore permits (present only when wait queuing was used).
-    pub(crate) sem_permits: Option<Mutex<Option<HeldSemaphorePermits>>>,
+    /// Optional boxed semaphore permits (allocated only when wait queuing was used).
+    pub(crate) sem_permits: Option<Box<Mutex<Option<HeldSemaphorePermits>>>>,
+    /// Acquisition timestamp (`elapsed_us + 1`) when adaptive shedding is enabled, or `0` otherwise.
+    pub(crate) acquired_at_us_plus_one: u64,
+    /// Matched prefix rule slot index, or [`NO_PREFIX_SLOT`] when none matched.
+    pub(crate) prefix_slot: u32,
+    /// Atomic single-release guard preventing double decrements across explicit release and `Drop`.
+    pub(crate) released: AtomicBool,
 }
 
 /// Leak-proof RAII concurrency permit stored in Hyperlane [`Context`] under [`ATTR_CONCURRENCY_PERMIT`].

@@ -45,6 +45,17 @@ pub struct CircuitBreakerConfig {
     pub(crate) rules: Vec<BreakerRule>,
 }
 
+/// Precomputed unsigned 64-bit invariant-divisor multiplier avoiding hardware `udiv` on hot paths.
+#[derive(Clone, Copy)]
+pub(crate) struct FastDiv64 {
+    /// Original divisor (`>= 1`).
+    pub(crate) divisor: u64,
+    /// Precomputed 64-bit reciprocal multiplier (`0` when `divisor` is a power of two or `>= 2^62`).
+    pub(crate) magic: u64,
+    /// Right-shift amount applied after `mulhi` (or direct right-shift for power-of-two divisors).
+    pub(crate) shift: u32,
+}
+
 /// One lock-free time-slice bucket inside a circuit breaker's sliding-window ring.
 pub(crate) struct WindowBucket {
     /// Monotonic time-slice identifier (`(now_ms / bucket_ms) + 1`, `0` = empty).
@@ -57,16 +68,18 @@ pub(crate) struct WindowBucket {
 
 /// Lock-free runtime state for one compiled route-prefix circuit breaker.
 pub(crate) struct CompiledBreaker {
-    /// Normalized prefix string (without trailing slash except `"/"`).
-    pub(crate) prefix: String,
-    /// Source rule parameters.
-    pub(crate) rule: BreakerRule,
-    /// Duration of one ring bucket in milliseconds (`>= 1`).
-    pub(crate) bucket_ms: u64,
-    /// Monotonic time origin for lock-free millisecond timestamps.
-    pub(crate) epoch: Instant,
     /// Atomic state machine (`STATE_CLOSED` / `STATE_OPEN` / `STATE_HALF_OPEN`).
     pub(crate) state: AtomicU8,
+    /// `true` when this rule is the `"/"` catch-all prefix.
+    pub(crate) is_catch_all: bool,
+    /// `true` when `bucket_ms == 1000` so `elapsed.as_secs()` yields the slot without division.
+    pub(crate) is_one_sec_bucket: bool,
+    /// Precomputed fast divider for `now_ms / bucket_ms`.
+    pub(crate) bucket_ms_div: FastDiv64,
+    /// Precomputed fast divider for `current_slot % buckets.len()`.
+    pub(crate) bucket_len_div: FastDiv64,
+    /// Monotonic time origin for lock-free millisecond timestamps.
+    pub(crate) epoch: Instant,
     /// Monotonic timestamp (ms since `epoch`) when the breaker last opened.
     pub(crate) opened_at_ms: AtomicU64,
     /// Currently active in-flight probe requests in `HalfOpen`.
@@ -78,7 +91,11 @@ pub(crate) struct CompiledBreaker {
     /// Cumulative count of transitions into `Open`.
     pub(crate) tripped_count: AtomicU64,
     /// Lock-free atomic ring buffer of sliding-window buckets.
-    pub(crate) buckets: Vec<WindowBucket>,
+    pub(crate) buckets: Box<[WindowBucket]>,
+    /// Normalized prefix string (without trailing slash except `"/"`).
+    pub(crate) prefix: String,
+    /// Source rule parameters.
+    pub(crate) rule: BreakerRule,
     /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: ResponseData,
 }
@@ -87,8 +104,8 @@ pub(crate) struct CompiledBreaker {
 pub(crate) struct HalfOpenProbeGuardInner {
     /// Single-release atomic guard preventing double decrements.
     pub(crate) completed: AtomicBool,
-    /// Owning compiled breaker reference.
-    pub(crate) breaker: Arc<CompiledBreaker>,
+    /// Owning compiled breaker array reference.
+    pub(crate) breakers: Arc<[CompiledBreaker]>,
     /// Index of this breaker in [`CircuitBreakerEngine`].
     pub(crate) slot_idx: usize,
 }
@@ -126,8 +143,10 @@ pub struct BreakerSnapshot {
 /// Compiled thread-safe HTTP circuit breaker engine backing [`CircuitBreakerPlugin`].
 #[derive(Clone)]
 pub struct CircuitBreakerEngine {
-    /// Compiled route breakers sorted from longest prefix to shortest prefix.
-    pub(crate) breakers: Arc<Vec<Arc<CompiledBreaker>>>,
+    /// Compiled route breakers sorted from longest prefix to shortest prefix in a single allocation.
+    pub(crate) breakers: Arc<[CompiledBreaker]>,
+    /// Fast flag set when the engine contains a single `"/"` catch-all breaker at slot `0`.
+    pub(crate) single_catch_all: bool,
 }
 
 /// Process-wide [`CircuitBreakerPlugin`] singleton holding a [`CircuitBreakerEngine`].

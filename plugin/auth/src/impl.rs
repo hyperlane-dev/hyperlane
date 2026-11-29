@@ -53,23 +53,32 @@ impl HmacSha256Key {
             inner_state,
             outer_state,
         } = *self;
-        let inner_hash: [u8; 32] = sha256_finish_from(inner_state, 64, data);
-        let mut outer_block: [u8; 64] = [0u8; 64];
-        outer_block[..32].copy_from_slice(&inner_hash);
-        outer_block[32] = 0x80;
-        outer_block[62] = 0x03;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if has_aarch64_sha2() {
+            return unsafe { hmac_sha256_mac_aarch64(inner_state, outer_state, data) };
+        }
+        let inner_words: [u32; 8] = sha256_finish_words_sw(inner_state, 64, data);
+        let outer_w: [u32; 16] = [
+            inner_words[0],
+            inner_words[1],
+            inner_words[2],
+            inner_words[3],
+            inner_words[4],
+            inner_words[5],
+            inner_words[6],
+            inner_words[7],
+            HMAC_OUTER_PAD_M2[0],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            HMAC_OUTER_PAD_M3[3],
+        ];
         let mut state: [u32; 8] = outer_state;
-        sha256_compress(&mut state, &outer_block);
-        let mut out: [u8; 32] = [0u8; 32];
-        out[0..4].copy_from_slice(&state[0].to_be_bytes());
-        out[4..8].copy_from_slice(&state[1].to_be_bytes());
-        out[8..12].copy_from_slice(&state[2].to_be_bytes());
-        out[12..16].copy_from_slice(&state[3].to_be_bytes());
-        out[16..20].copy_from_slice(&state[4].to_be_bytes());
-        out[20..24].copy_from_slice(&state[5].to_be_bytes());
-        out[24..28].copy_from_slice(&state[6].to_be_bytes());
-        out[28..32].copy_from_slice(&state[7].to_be_bytes());
-        out
+        sha256_compress_words_sw(&mut state, outer_w);
+        sha256_words_to_bytes(state)
     }
 }
 
@@ -83,9 +92,56 @@ impl StackJsonBuf {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            stack: [0u8; JWT_STACK_PAYLOAD_CAP],
+            stack: [0u8; JWT_STACK_ENCODE_CAP],
             len: 0,
             heap: None,
+        }
+    }
+
+    /// Appends a single byte into stack storage or spills seamlessly to the heap.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Byte to append.
+    #[inline(always)]
+    pub(crate) fn push_byte(&mut self, byte: u8) {
+        let Self { stack, len, heap } = self;
+        if let Some(vec) = heap {
+            vec.push(byte);
+            return;
+        }
+        if *len < stack.len() {
+            stack[*len] = byte;
+            *len += 1;
+        } else {
+            let mut vec: Vec<u8> = Vec::with_capacity(*len + 64);
+            vec.extend_from_slice(&stack[..*len]);
+            vec.push(byte);
+            *heap = Some(vec);
+        }
+    }
+
+    /// Appends a byte slice into stack storage or spills seamlessly to the heap.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Source byte slice.
+    #[inline(always)]
+    pub(crate) fn push_slice(&mut self, buf: &[u8]) {
+        let Self { stack, len, heap } = self;
+        if let Some(vec) = heap {
+            vec.extend_from_slice(buf);
+            return;
+        }
+        let next_len: usize = len.saturating_add(buf.len());
+        if next_len <= stack.len() {
+            stack[*len..next_len].copy_from_slice(buf);
+            *len = next_len;
+        } else {
+            let mut vec: Vec<u8> = Vec::with_capacity(next_len + 64);
+            vec.extend_from_slice(&stack[..*len]);
+            vec.extend_from_slice(buf);
+            *heap = Some(vec);
         }
     }
 
@@ -172,6 +228,314 @@ impl Display for AuthError {
 
 /// Implements [`Error`] for [`AuthError`].
 impl Error for AuthError {}
+
+/// Single-pass Serde serialization for [`JwtClaims`] without `#[serde(flatten)]` overhead.
+impl Serialize for JwtClaims {
+    /// Serializes standard claims and flattened `extra` entries directly into a JSON map.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Serde serializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<S::Ok, S::Error>` - Serialized representation or error.
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let Self {
+            sub,
+            iss,
+            aud,
+            exp,
+            nbf,
+            iat,
+            jti,
+            roles,
+            extra,
+        } = self;
+        let mut field_count: usize = 1 + extra.len();
+        if iss.is_some() {
+            field_count += 1;
+        }
+        if aud.is_some() {
+            field_count += 1;
+        }
+        if exp.is_some() {
+            field_count += 1;
+        }
+        if nbf.is_some() {
+            field_count += 1;
+        }
+        if iat.is_some() {
+            field_count += 1;
+        }
+        if jti.is_some() {
+            field_count += 1;
+        }
+        if !roles.is_empty() {
+            field_count += 1;
+        }
+        let mut map: S::SerializeMap = serializer.serialize_map(Some(field_count))?;
+        map.serialize_entry(CLAIM_SUB, sub)?;
+        if let Some(val) = iss {
+            map.serialize_entry(CLAIM_ISS, val)?;
+        }
+        if let Some(val) = aud {
+            map.serialize_entry(CLAIM_AUD, val)?;
+        }
+        if let Some(val) = exp {
+            map.serialize_entry(CLAIM_EXP, val)?;
+        }
+        if let Some(val) = nbf {
+            map.serialize_entry(CLAIM_NBF, val)?;
+        }
+        if let Some(val) = iat {
+            map.serialize_entry(CLAIM_IAT, val)?;
+        }
+        if let Some(val) = jti {
+            map.serialize_entry(CLAIM_JTI, val)?;
+        }
+        if !roles.is_empty() {
+            map.serialize_entry(CLAIM_ROLES, roles)?;
+        }
+        for (k, v) in extra {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+/// Zero-allocation Serde [`Visitor`] implementation for [`JwtClaimField`].
+impl<'de> Visitor<'de> for JwtClaimFieldVisitor {
+    type Value = JwtClaimField;
+
+    /// Describes the expected JSON object key for error diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(EXPECTING_JWT_FIELD)
+    }
+
+    /// Matches borrowed JSON object keys against standard JWT claims without allocating.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Decoded JSON key string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Matched field variant.
+    #[inline]
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(match value {
+            CLAIM_SUB => JwtClaimField::Sub,
+            CLAIM_ISS => JwtClaimField::Iss,
+            CLAIM_AUD => JwtClaimField::Aud,
+            CLAIM_EXP => JwtClaimField::Exp,
+            CLAIM_NBF => JwtClaimField::Nbf,
+            CLAIM_IAT => JwtClaimField::Iat,
+            CLAIM_JTI => JwtClaimField::Jti,
+            CLAIM_ROLES => JwtClaimField::Roles,
+            _ => JwtClaimField::Extra(value.to_owned()),
+        })
+    }
+
+    /// Matches owned JSON object keys without re-allocating when storing into `extra`.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Owned decoded JSON key string.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, E>` - Matched field variant.
+    #[inline]
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(match value.as_str() {
+            CLAIM_SUB => JwtClaimField::Sub,
+            CLAIM_ISS => JwtClaimField::Iss,
+            CLAIM_AUD => JwtClaimField::Aud,
+            CLAIM_EXP => JwtClaimField::Exp,
+            CLAIM_NBF => JwtClaimField::Nbf,
+            CLAIM_IAT => JwtClaimField::Iat,
+            CLAIM_JTI => JwtClaimField::Jti,
+            CLAIM_ROLES => JwtClaimField::Roles,
+            _ => JwtClaimField::Extra(value),
+        })
+    }
+}
+
+/// Implements [`Deserialize`] for [`JwtClaimField`] using `deserialize_identifier`.
+impl<'de> Deserialize<'de> for JwtClaimField {
+    /// Deserializes a JSON claim field name with zero heap allocation for standard claims.
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Parsed claim field discriminator.
+    #[inline]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_identifier(JwtClaimFieldVisitor)
+    }
+}
+
+/// Zero-buffering Serde [`Visitor`] implementation for [`JwtClaims`].
+impl<'de> Visitor<'de> for JwtClaimsVisitor {
+    type Value = JwtClaims;
+
+    /// Describes the expected input structure for Serde error diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(EXPECTING_JWT_CLAIMS)
+    }
+
+    /// Streams map entries directly into [`JwtClaims`] without buffering into `Content` trees.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Serde map access iterator.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Deserialized [`JwtClaims`] or error.
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen: u8 = 0;
+        let mut sub: Option<String> = None;
+        let mut iss: Option<String> = None;
+        let mut aud: Option<String> = None;
+        let mut exp: Option<u64> = None;
+        let mut nbf: Option<u64> = None;
+        let mut iat: Option<u64> = None;
+        let mut jti: Option<String> = None;
+        let mut roles: Option<Vec<String>> = None;
+        let mut extra: HashMap<String, Value> = HashMap::new();
+        while let Some(field) = map.next_key::<JwtClaimField>()? {
+            match field {
+                JwtClaimField::Sub => {
+                    if (seen & CLAIM_BIT_SUB) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_SUB));
+                    }
+                    seen |= CLAIM_BIT_SUB;
+                    sub = Some(map.next_value()?);
+                }
+                JwtClaimField::Iss => {
+                    if (seen & CLAIM_BIT_ISS) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_ISS));
+                    }
+                    seen |= CLAIM_BIT_ISS;
+                    iss = map.next_value()?;
+                }
+                JwtClaimField::Aud => {
+                    if (seen & CLAIM_BIT_AUD) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_AUD));
+                    }
+                    seen |= CLAIM_BIT_AUD;
+                    aud = map.next_value()?;
+                }
+                JwtClaimField::Exp => {
+                    if (seen & CLAIM_BIT_EXP) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_EXP));
+                    }
+                    seen |= CLAIM_BIT_EXP;
+                    exp = map.next_value()?;
+                }
+                JwtClaimField::Nbf => {
+                    if (seen & CLAIM_BIT_NBF) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_NBF));
+                    }
+                    seen |= CLAIM_BIT_NBF;
+                    nbf = map.next_value()?;
+                }
+                JwtClaimField::Iat => {
+                    if (seen & CLAIM_BIT_IAT) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_IAT));
+                    }
+                    seen |= CLAIM_BIT_IAT;
+                    iat = map.next_value()?;
+                }
+                JwtClaimField::Jti => {
+                    if (seen & CLAIM_BIT_JTI) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_JTI));
+                    }
+                    seen |= CLAIM_BIT_JTI;
+                    jti = map.next_value()?;
+                }
+                JwtClaimField::Roles => {
+                    if (seen & CLAIM_BIT_ROLES) != 0 {
+                        return Err(<A::Error as de::Error>::duplicate_field(CLAIM_ROLES));
+                    }
+                    seen |= CLAIM_BIT_ROLES;
+                    roles = Some(map.next_value()?);
+                }
+                JwtClaimField::Extra(key) => {
+                    let value: Value = map.next_value()?;
+                    extra.insert(key, value);
+                }
+            }
+        }
+        let sub: String = sub.ok_or_else(|| <A::Error as de::Error>::missing_field(CLAIM_SUB))?;
+        Ok(JwtClaims {
+            sub,
+            iss,
+            aud,
+            exp,
+            nbf,
+            iat,
+            jti,
+            roles: roles.unwrap_or_default(),
+            extra,
+        })
+    }
+}
+
+/// Single-pass Serde deserialization for [`JwtClaims`] without `#[serde(flatten)]` buffering.
+impl<'de> Deserialize<'de> for JwtClaims {
+    /// Deserializes a JSON claims object directly via [`JwtClaimsVisitor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, D::Error>` - Deserialized [`JwtClaims`] or error.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(JwtClaimsVisitor)
+    }
+}
 
 /// Inherent implementation of [`JwtClaims`].
 impl JwtClaims {
@@ -421,20 +785,20 @@ impl JwtCodec {
             ..
         } = self;
         let mut claims_buf: StackJsonBuf = StackJsonBuf::new();
-        to_writer(&mut claims_buf, claims).map_err(|_| AuthError::InvalidCredentials)?;
+        write_jwt_claims_json(claims, &mut claims_buf)?;
         let claims_json: &[u8] = claims_buf.as_slice();
         let claims_b64_len: usize = (claims_json.len() * 4).div_ceil(3);
         let total_len: usize = default_header_b64.len() + 1 + claims_b64_len + 1 + HMAC_SIG_B64_LEN;
         let mut token_bytes: Vec<u8> = Vec::with_capacity(total_len);
         token_bytes.extend_from_slice(default_header_b64.as_bytes());
-        token_bytes.push(b'.');
+        token_bytes.push(ASCII_DOT);
         base64url_encode_into(claims_json, &mut token_bytes);
         let hmac_key: &HmacSha256Key = match default_kid {
             Some(kid) => keyring_hmac.get(kid).unwrap_or(default_hmac),
             None => default_hmac,
         };
         let mac: [u8; 32] = hmac_key.mac(&token_bytes);
-        token_bytes.push(b'.');
+        token_bytes.push(ASCII_DOT);
         base64url_encode_into(&mac, &mut token_bytes);
         String::from_utf8(token_bytes).map_err(|_| AuthError::InvalidCredentials)
     }
@@ -511,19 +875,24 @@ impl JwtCodec {
         }
         let trimmed_payload: &[u8] = payload_b64.trim_end_matches('=').as_bytes();
         let decoded_payload_len: usize = (trimmed_payload.len() * 3) / 4;
-        let mut payload_stack: [u8; JWT_STACK_PAYLOAD_CAP] = [0u8; JWT_STACK_PAYLOAD_CAP];
-        let payload_heap: Vec<u8>;
-        let payload_slice: &[u8] = if decoded_payload_len <= JWT_STACK_PAYLOAD_CAP {
+        let claims: JwtClaims = if decoded_payload_len <= JWT_STACK_FAST_PAYLOAD_CAP {
+            let mut fast_stack: [u8; JWT_STACK_FAST_PAYLOAD_CAP] =
+                [0u8; JWT_STACK_FAST_PAYLOAD_CAP];
+            let written: usize =
+                decode_base64_into(trimmed_payload, &BASE64URL_DECODE_TABLE, &mut fast_stack)
+                    .ok_or(AuthError::InvalidCredentials)?;
+            from_slice(&fast_stack[..written]).map_err(|_| AuthError::InvalidCredentials)?
+        } else if decoded_payload_len <= JWT_STACK_PAYLOAD_CAP {
+            let mut payload_stack: [u8; JWT_STACK_PAYLOAD_CAP] = [0u8; JWT_STACK_PAYLOAD_CAP];
             let written: usize =
                 decode_base64_into(trimmed_payload, &BASE64URL_DECODE_TABLE, &mut payload_stack)
                     .ok_or(AuthError::InvalidCredentials)?;
-            &payload_stack[..written]
+            from_slice(&payload_stack[..written]).map_err(|_| AuthError::InvalidCredentials)?
         } else {
-            payload_heap = base64url_decode(payload_b64).ok_or(AuthError::InvalidCredentials)?;
-            &payload_heap
+            let payload_heap: Vec<u8> =
+                base64url_decode(payload_b64).ok_or(AuthError::InvalidCredentials)?;
+            from_slice(&payload_heap).map_err(|_| AuthError::InvalidCredentials)?
         };
-        let claims: JwtClaims =
-            from_slice(payload_slice).map_err(|_| AuthError::InvalidCredentials)?;
         let JwtClaims {
             iss, aud, exp, nbf, ..
         } = &claims;
@@ -966,10 +1335,23 @@ impl AuthPlugin {
                 } else {
                     None
                 };
+            let mut resp_401: Response = Response::default();
+            resp_401
+                .set_status_code(HttpStatus::Unauthorized.code())
+                .set_header(WWW_AUTHENTICATE, config.get_www_authenticate())
+                .set_body(Vec::new());
+            let prebuilt_401_wire: ResponseData = resp_401.build();
+            let mut resp_403: Response = Response::default();
+            resp_403
+                .set_status_code(HttpStatus::Forbidden.code())
+                .set_body(Vec::new());
+            let prebuilt_403_wire: ResponseData = resp_403.build();
             Self {
                 config,
                 authenticator,
                 exempt_set,
+                prebuilt_401_wire,
+                prebuilt_403_wire,
             }
         })
     }
@@ -1106,31 +1488,19 @@ impl ServerHook for AuthHook {
         match plugin.get_authenticator().authenticate(ctx).await {
             Ok(principal) => {
                 if !plugin.is_authorized(&principal) {
-                    ctx.get_mut_response()
-                        .set_status_code(HttpStatus::Forbidden.code())
-                        .set_body(Vec::new());
-                    let wire: ResponseData = ctx.get_mut_response().build();
-                    let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                    let _: Result<(), ResponseError> =
+                        stream.try_send(&plugin.prebuilt_403_wire).await;
                     return Status::Reject;
                 }
                 ctx.set_attribute(ATTR_AUTH_PRINCIPAL, principal);
                 Status::Continue
             }
             Err(AuthError::Forbidden) => {
-                ctx.get_mut_response()
-                    .set_status_code(HttpStatus::Forbidden.code())
-                    .set_body(Vec::new());
-                let wire: ResponseData = ctx.get_mut_response().build();
-                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_403_wire).await;
                 Status::Reject
             }
             Err(_) => {
-                ctx.get_mut_response()
-                    .set_status_code(HttpStatus::Unauthorized.code())
-                    .set_header(WWW_AUTHENTICATE, plugin.get_config().get_www_authenticate())
-                    .set_body(Vec::new());
-                let wire: ResponseData = ctx.get_mut_response().build();
-                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_401_wire).await;
                 Status::Reject
             }
         }

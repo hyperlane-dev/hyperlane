@@ -15,6 +15,25 @@ pub const DEFAULT_LATENCY_BUCKETS: [f64; 12] = [
 /// Stack buffer length for fast decimal formatting of signed and unsigned 64-bit integers.
 pub(crate) const INT_STACK_BUF_LEN: usize = 24;
 
+/// Two-digit ASCII decimal lookup table for branch-light integer formatting.
+pub(crate) const PROM_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// Pre-formatted `"0\n"`..=`"99\n"` strings avoiding division and UTF-8 validation on common small counts.
+pub(crate) const PROM_DEC_0_99_NL: [&str; 100] = [
+    "0\n", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n",
+    "13\n", "14\n", "15\n", "16\n", "17\n", "18\n", "19\n", "20\n", "21\n", "22\n", "23\n", "24\n",
+    "25\n", "26\n", "27\n", "28\n", "29\n", "30\n", "31\n", "32\n", "33\n", "34\n", "35\n", "36\n",
+    "37\n", "38\n", "39\n", "40\n", "41\n", "42\n", "43\n", "44\n", "45\n", "46\n", "47\n", "48\n",
+    "49\n", "50\n", "51\n", "52\n", "53\n", "54\n", "55\n", "56\n", "57\n", "58\n", "59\n", "60\n",
+    "61\n", "62\n", "63\n", "64\n", "65\n", "66\n", "67\n", "68\n", "69\n", "70\n", "71\n", "72\n",
+    "73\n", "74\n", "75\n", "76\n", "77\n", "78\n", "79\n", "80\n", "81\n", "82\n", "83\n", "84\n",
+    "85\n", "86\n", "87\n", "88\n", "89\n", "90\n", "91\n", "92\n", "93\n", "94\n", "95\n", "96\n",
+    "97\n", "98\n", "99\n",
+];
+
+/// Estimated digit bytes reserved per metric line when pre-sizing the Prometheus output buffer.
+pub(crate) const PROM_EST_DIGITS_PER_LINE: usize = 16;
+
 /// Maximum bucket count eligible for branchless linear scan in [`crate::Histogram::observe`].
 pub(crate) const LINEAR_SCAN_BUCKET_LIMIT: usize = 16;
 
@@ -30,29 +49,8 @@ pub(crate) const CACHE_CONTROL_NO_STORE: &str = "no-store";
 /// Lowercase `bearer ` prefix for optional `/metrics` scrape authentication.
 pub(crate) const PREFIX_BEARER: &str = "bearer ";
 
-/// Prometheus `# HELP ` line prefix.
-pub(crate) const PROM_HELP_PREFIX: &str = "# HELP ";
-
-/// Prometheus `# TYPE ` line prefix.
-pub(crate) const PROM_TYPE_PREFIX: &str = "# TYPE ";
-
-/// Prometheus ` histogram\n` type suffix.
-pub(crate) const PROM_TYPE_HISTOGRAM_NL: &str = " histogram\n";
-
-/// Prometheus `_bucket{le="` suffix.
-pub(crate) const PROM_BUCKET_LE_OPEN: &str = "_bucket{le=\"";
-
-/// Prometheus `"} ` suffix.
-pub(crate) const PROM_BUCKET_LE_CLOSE: &str = "\"} ";
-
-/// Prometheus `_bucket{le="+Inf"} ` suffix.
-pub(crate) const PROM_BUCKET_INF: &str = "_bucket{le=\"+Inf\"} ";
-
-/// Prometheus `_sum ` suffix.
-pub(crate) const PROM_SUM_SUFFIX: &str = "_sum ";
-
-/// Prometheus `_count ` suffix.
-pub(crate) const PROM_COUNT_SUFFIX: &str = "_count ";
-
 /// Default help text for built-in HTTP duration histogram.
 pub(crate) const HELP_HTTP_DURATION: &str = "HTTP request latency distribution in seconds.";
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';

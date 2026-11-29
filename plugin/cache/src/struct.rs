@@ -68,6 +68,13 @@ pub struct CacheConfig {
     pub(crate) emit_diagnostic_headers: bool,
 }
 
+/// Cache-line padded shard container preventing false sharing between adjacent shard locks.
+#[repr(align(64))]
+pub(crate) struct CacheShard {
+    /// Read-write guarded per-shard map of cached entries.
+    pub(crate) map: RwLock<HashMapXxHash3_64<String, Arc<CacheEntry>>>,
+}
+
 /// Shared interior state of [`ShardedMemoryCache`].
 pub(crate) struct ShardedMemoryCacheInner {
     /// Cache capacity and TTL configuration.
@@ -76,6 +83,8 @@ pub(crate) struct ShardedMemoryCacheInner {
     pub(crate) entry_count: AtomicUsize,
     /// Lock-free estimated total byte usage across all shards.
     pub(crate) total_bytes: AtomicUsize,
+    /// Lower bound on the earliest `expires_at_ms` across all live entries (`u64::MAX` when empty).
+    pub(crate) min_expires_at_ms: AtomicU64,
     /// 64-way sharded entry tables.
     pub(crate) shards: CacheShardArray,
     /// 64-way sharded single-flight stampede-coalescing map.

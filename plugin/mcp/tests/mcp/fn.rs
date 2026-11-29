@@ -137,3 +137,40 @@ async fn test_mcp_initialize_tools_resources_prompts_sessions_and_origin_guard()
     assert!(registry.close_session(&session_id));
     assert_eq!(registry.session_count(), 0usize);
 }
+
+#[tokio::test]
+async fn test_mcp_non_string_params_preserve_id_and_invalid_params_code() {
+    let registry: McpRegistry = McpRegistry::new();
+    let cfg: McpServerConfig = McpServerConfig::default();
+    let cases: [(&[u8], Value); 4] = [
+        (
+            br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":123}}"#,
+            json!(7),
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":123}}"#,
+            json!(8),
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":"req-9","method":"prompts/get","params":{"name":["bad"]}}"#,
+            json!("req-9"),
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":{"nested":true}}}"#,
+            json!(10),
+        ),
+    ];
+    for (payload, expected_id) in cases {
+        let McpDispatchOutcome::Response {
+            body,
+            new_session_id,
+        } = registry.handle_json_bytes(payload, None, &cfg).await
+        else {
+            panic!("expected error response");
+        };
+        assert_eq!(new_session_id, None);
+        let parsed: Value = from_slice(&body).unwrap();
+        assert_eq!(parsed["id"], expected_id);
+        assert_eq!(parsed["error"]["code"], MCP_ERR_INVALID_PARAMS);
+    }
+}

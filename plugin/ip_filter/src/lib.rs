@@ -22,12 +22,11 @@ pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
 pub(crate) use {r#static::*, r#type::*};
 
 use std::{
-    array::from_fn,
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    str::FromStr,
+    str::{FromStr, from_utf8},
     sync::OnceLock,
 };
 

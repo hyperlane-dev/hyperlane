@@ -354,7 +354,11 @@ impl log::Log for LoggerPlugin {
         let console: bool = config_opt.is_none_or(LoggerConfig::get_console);
         let sink: Option<&SharedLogSink> = config_opt.and_then(|c: &LoggerConfig| c.sink.as_ref());
         let writer_tx: Option<&SyncSender<WriterCommand>> =
-            WRITER_TX.get().and_then(Option::as_ref);
+            if config_opt.is_some_and(|c: &LoggerConfig| c.get_file().is_some()) {
+                WRITER_TX.get().and_then(Option::as_ref)
+            } else {
+                None
+            };
         if !console && sink.is_none() && writer_tx.is_none() {
             return;
         }
@@ -442,14 +446,11 @@ impl LoggerPlugin {
     /// - `String` - Single-line sanitized log text.
     #[inline]
     pub fn sanitize_log_text(input: &str) -> String {
-        let needs_escape: bool = input
-            .bytes()
-            .any(|b: u8| (b < 0x20 && b != b'\t') || b == 0x7f);
-        if !needs_escape {
+        let Some(start) = find_first_plain_unsafe(input.as_bytes()) else {
             return input.to_owned();
-        }
+        };
         let mut out: String = String::with_capacity(input.len() + 16);
-        push_sanitized_plain(input, &mut out);
+        push_sanitized_plain_from(input, start, &mut out);
         out
     }
 

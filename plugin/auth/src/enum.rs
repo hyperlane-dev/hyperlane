@@ -30,3 +30,25 @@ pub enum AuthError {
     /// Authenticated principal lacks one or more required roles.
     Forbidden,
 }
+
+/// Zero-allocation field discriminator used when deserializing [`crate::JwtClaims`] JSON keys.
+pub(crate) enum JwtClaimField {
+    /// Standard `"sub"` claim.
+    Sub,
+    /// Standard `"iss"` claim.
+    Iss,
+    /// Standard `"aud"` claim.
+    Aud,
+    /// Standard `"exp"` claim.
+    Exp,
+    /// Standard `"nbf"` claim.
+    Nbf,
+    /// Standard `"iat"` claim.
+    Iat,
+    /// Standard `"jti"` claim.
+    Jti,
+    /// Standard `"roles"` claim.
+    Roles,
+    /// Custom additional claim stored in `extra`.
+    Extra(String),
+}

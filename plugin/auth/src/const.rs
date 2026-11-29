@@ -25,8 +25,77 @@ pub(crate) const DEFAULT_HS256_HEADER_B64: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6I
 /// Stack decode buffer capacity for JWT headers.
 pub(crate) const JWT_STACK_HEADER_CAP: usize = 256;
 
-/// Stack decode/serialize buffer capacity for JWT payloads.
+/// Fast-path stack decode buffer capacity for typical compact JWT payloads.
+pub(crate) const JWT_STACK_FAST_PAYLOAD_CAP: usize = 256;
+
+/// Stack decode/serialize buffer capacity for larger JWT payloads.
 pub(crate) const JWT_STACK_PAYLOAD_CAP: usize = 1024;
+
+/// Stack serialization buffer capacity for outgoing JWT claims JSON.
+pub(crate) const JWT_STACK_ENCODE_CAP: usize = 384;
+
+/// JSON field name for JWT subject claim (`sub`).
+pub(crate) const CLAIM_SUB: &str = "sub";
+
+/// JSON field name for JWT issuer claim (`iss`).
+pub(crate) const CLAIM_ISS: &str = "iss";
+
+/// JSON field name for JWT audience claim (`aud`).
+pub(crate) const CLAIM_AUD: &str = "aud";
+
+/// JSON field name for JWT expiration claim (`exp`).
+pub(crate) const CLAIM_EXP: &str = "exp";
+
+/// JSON field name for JWT not-before claim (`nbf`).
+pub(crate) const CLAIM_NBF: &str = "nbf";
+
+/// JSON field name for JWT issued-at claim (`iat`).
+pub(crate) const CLAIM_IAT: &str = "iat";
+
+/// JSON field name for JWT identifier claim (`jti`).
+pub(crate) const CLAIM_JTI: &str = "jti";
+
+/// JSON field name for JWT RBAC roles claim (`roles`).
+pub(crate) const CLAIM_ROLES: &str = "roles";
+
+/// Serde visitor expectation message for [`crate::JwtClaims`].
+pub(crate) const EXPECTING_JWT_CLAIMS: &str = "a JWT claims JSON object";
+
+/// Serde visitor expectation message for JWT claim object field names.
+pub(crate) const EXPECTING_JWT_FIELD: &str = "a JWT claim field name";
+
+/// Prebuilt JSON prefix for the leading `"sub"` claim.
+pub(crate) const JSON_SUB_PREFIX: &[u8] = br#"{"sub":"#;
+
+/// Prebuilt JSON key prefix for the `"iss"` claim.
+pub(crate) const JSON_ISS_PREFIX: &[u8] = br#","iss":"#;
+
+/// Prebuilt JSON key prefix for the `"aud"` claim.
+pub(crate) const JSON_AUD_PREFIX: &[u8] = br#","aud":"#;
+
+/// Prebuilt JSON key prefix for the `"exp"` claim.
+pub(crate) const JSON_EXP_PREFIX: &[u8] = br#","exp":"#;
+
+/// Prebuilt JSON key prefix for the `"nbf"` claim.
+pub(crate) const JSON_NBF_PREFIX: &[u8] = br#","nbf":"#;
+
+/// Prebuilt JSON key prefix for the `"iat"` claim.
+pub(crate) const JSON_IAT_PREFIX: &[u8] = br#","iat":"#;
+
+/// Prebuilt JSON key prefix for the `"jti"` claim.
+pub(crate) const JSON_JTI_PREFIX: &[u8] = br#","jti":"#;
+
+/// Prebuilt JSON key prefix for the `"roles"` claim array.
+pub(crate) const JSON_ROLES_PREFIX: &[u8] = br#","roles":["#;
+
+/// Two-digit ASCII decimal lookup table for branch-light `u64` serialization.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// SHA-256 HMAC outer-block padding words (`0x80` followed by 768-bit total length).
+pub(crate) const HMAC_OUTER_PAD_M2: [u32; 4] = [0x8000_0000, 0, 0, 0];
+
+/// SHA-256 HMAC outer-block length trailer words (`(64 + 32) * 8 = 768` bits).
+pub(crate) const HMAC_OUTER_PAD_M3: [u32; 4] = [0, 0, 0, 0x0000_0300];
 
 /// Stack decode buffer capacity for HTTP Basic credentials.
 pub(crate) const BASIC_STACK_CAP: usize = 256;
@@ -102,6 +171,54 @@ pub(crate) const MSG_AUTH_CLAIM_MISMATCH: &str = "JWT issuer or audience mismatc
 
 /// Error description when principal lacks required roles.
 pub(crate) const MSG_AUTH_FORBIDDEN: &str = "insufficient permissions";
+
+/// ASCII double quote byte (`"`).
+pub(crate) const ASCII_QUOTE: u8 = b'"';
+
+/// ASCII backslash byte (`\`).
+pub(crate) const ASCII_BACKSLASH: u8 = b'\\';
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII comma byte (`,`).
+pub(crate) const ASCII_COMMA: u8 = b',';
+
+/// ASCII closing bracket byte (`]`).
+pub(crate) const ASCII_RBRACKET: u8 = b']';
+
+/// ASCII colon byte (`:`).
+pub(crate) const ASCII_COLON: u8 = b':';
+
+/// ASCII closing brace byte (`}`).
+pub(crate) const ASCII_RBRACE: u8 = b'}';
+
+/// ASCII dot byte (`.`).
+pub(crate) const ASCII_DOT: u8 = b'.';
+
+/// Bitmask bit tracking presence of standard `sub` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_SUB: u8 = 1 << 0;
+
+/// Bitmask bit tracking presence of standard `iss` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_ISS: u8 = 1 << 1;
+
+/// Bitmask bit tracking presence of standard `aud` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_AUD: u8 = 1 << 2;
+
+/// Bitmask bit tracking presence of standard `exp` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_EXP: u8 = 1 << 3;
+
+/// Bitmask bit tracking presence of standard `nbf` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_NBF: u8 = 1 << 4;
+
+/// Bitmask bit tracking presence of standard `iat` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_IAT: u8 = 1 << 5;
+
+/// Bitmask bit tracking presence of standard `jti` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_JTI: u8 = 1 << 6;
+
+/// Bitmask bit tracking presence of standard `roles` JWT claim during deserialization.
+pub(crate) const CLAIM_BIT_ROLES: u8 = 1 << 7;
 
 /// SHA-256 initial hash values `H0..H7` per FIPS 180-4.
 pub(crate) const SHA256_INIT: [u32; 8] = [

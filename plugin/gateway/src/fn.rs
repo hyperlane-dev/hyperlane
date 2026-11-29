@@ -67,13 +67,22 @@ pub(crate) fn normalize_prefix(prefix: &str) -> String {
 /// - `bool` - `true` when `path` falls under `prefix`.
 #[inline(always)]
 pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
+    let p_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = p_bytes.len();
+    if plen == 1 && p_bytes[0] == ASCII_SLASH {
         return true;
     }
-    let Some(rest) = path.strip_prefix(prefix) else {
+    let path_bytes: &[u8] = path.as_bytes();
+    if path_bytes.len() < plen {
         return false;
-    };
-    rest.is_empty() || rest.as_bytes()[0] == b'/'
+    }
+    if path_bytes.len() > plen && path_bytes[plen] != ASCII_SLASH {
+        return false;
+    }
+    if plen > 0 && path_bytes[plen - 1] != p_bytes[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == p_bytes
 }
 
 /// Rewrites an incoming path + optional query string onto `base_url`.

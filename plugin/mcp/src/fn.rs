@@ -18,20 +18,68 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         .map(String::as_str)
 }
 
-/// Computes the shard index for an MCP session identifier using `XxHash3_64`.
+/// Decodes a minted MCP session identifier (`"mcp-sess-"` + 32 lowercase hex digits) into its 128-bit key.
 ///
 /// # Arguments
 ///
-/// - `&str` - Session identifier.
+/// - `&str` - Candidate session identifier from the `Mcp-Session-Id` header.
+///
+/// # Returns
+///
+/// - `Option<u128>` - Decoded 128-bit session key, or `None` if malformed.
+#[inline(always)]
+pub(crate) fn parse_mcp_session_key(session_id: &str) -> Option<u128> {
+    let bytes: &[u8] = session_id.as_bytes();
+    if bytes.len() != MCP_SESSION_ID_LEN || !bytes.starts_with(MCP_SESSION_PREFIX.as_bytes()) {
+        return None;
+    }
+    let hex: &[u8] = &bytes[MCP_SESSION_PREFIX.len()..];
+    let (chunks, _): (&[[u8; 4]], &[u8]) = hex.as_chunks::<4>();
+    let mut hi: u64 = 0;
+    let mut lo: u64 = 0;
+    let mut err: u8 = 0;
+    for chunk in &chunks[..4] {
+        let a: u8 = MCP_HEX_DECODE_LUT[chunk[0] as usize];
+        let b: u8 = MCP_HEX_DECODE_LUT[chunk[1] as usize];
+        let c: u8 = MCP_HEX_DECODE_LUT[chunk[2] as usize];
+        let d: u8 = MCP_HEX_DECODE_LUT[chunk[3] as usize];
+        err |= (a | b) | (c | d);
+        hi = (hi << 16)
+            | (u64::from(a & 0x0F) << 12)
+            | (u64::from(b & 0x0F) << 8)
+            | (u64::from(c & 0x0F) << 4)
+            | u64::from(d & 0x0F);
+    }
+    for chunk in &chunks[4..8] {
+        let a: u8 = MCP_HEX_DECODE_LUT[chunk[0] as usize];
+        let b: u8 = MCP_HEX_DECODE_LUT[chunk[1] as usize];
+        let c: u8 = MCP_HEX_DECODE_LUT[chunk[2] as usize];
+        let d: u8 = MCP_HEX_DECODE_LUT[chunk[3] as usize];
+        err |= (a | b) | (c | d);
+        lo = (lo << 16)
+            | (u64::from(a & 0x0F) << 12)
+            | (u64::from(b & 0x0F) << 8)
+            | (u64::from(c & 0x0F) << 4)
+            | u64::from(d & 0x0F);
+    }
+    if (err & 0xF0) != 0 {
+        return None;
+    }
+    Some((u128::from(hi) << 64) | u128::from(lo))
+}
+
+/// Computes the shard index for a decoded 128-bit MCP session key in O(1) time.
+///
+/// # Arguments
+///
+/// - `u128` - Decoded 128-bit session key.
 ///
 /// # Returns
 ///
 /// - `usize` - Shard index in `0..MCP_SESSION_SHARD_COUNT`.
 #[inline(always)]
-pub(crate) fn mcp_session_shard_index(session_id: &str) -> usize {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(session_id.as_bytes());
-    (hasher.finish() as usize) & (MCP_SESSION_SHARD_COUNT - 1)
+pub(crate) fn mcp_session_shard_index(session_key: u128) -> usize {
+    (((session_key as u64) ^ ((session_key >> 64) as u64)) as usize) & (MCP_SESSION_SHARD_COUNT - 1)
 }
 
 /// Applies one SplitMix64 avalanche step to `x`.
@@ -67,39 +115,126 @@ pub(crate) fn mcp_random_seed() -> u64 {
     mix_splitmix64(mixed.wrapping_add(SPLITMIX_GAMMA))
 }
 
-/// Mints an unpredictable 128-bit hexadecimal MCP session identifier using stack hex formatting.
+/// Mints an unpredictable 128-bit session key and formatted string identifier via stack hex encoding.
 ///
 /// # Arguments
 ///
 /// - `u64` - Registry entropy seed.
 /// - `u64` - Monotonic sequence number.
+/// - `u64` - Monotonic nanosecond entropy sample.
 ///
 /// # Returns
 ///
-/// - `String` - Session identifier prefixed with [`MCP_SESSION_PREFIX`].
+/// - `(u128, String)` - Compact 128-bit session key paired with its formatted header string.
 #[inline]
-pub(crate) fn mint_mcp_session_id(seed: u64, seq: u64) -> String {
-    let nanos: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_nanos() as u64)
-        .unwrap_or(0);
+pub(crate) fn mint_mcp_session_id(seed: u64, seq: u64, nanos: u64) -> (u128, String) {
     let hi: u64 =
         mix_splitmix64(seed.wrapping_add(seq.wrapping_mul(SPLITMIX_GAMMA)) ^ nanos.rotate_left(13));
     let lo: u64 = mix_splitmix64(hi.wrapping_add(SPLITMIX_GAMMA) ^ seq.rotate_left(29));
+    let key: u128 = (u128::from(hi) << 64) | u128::from(lo);
     let prefix: &[u8] = MCP_SESSION_PREFIX.as_bytes();
-    let mut stack: [u8; 41] = [0u8; 41];
+    let mut stack: [u8; MCP_SESSION_ID_LEN] = [0u8; MCP_SESSION_ID_LEN];
     stack[..prefix.len()].copy_from_slice(prefix);
     let mut pos: usize = prefix.len();
-    for word in [hi, lo] {
-        let mut shift: u32 = 64;
-        while shift > 0 {
-            shift -= 4;
-            let nibble: usize = ((word >> shift) & 0x0F) as usize;
-            stack[pos] = MCP_HEX_DIGITS[nibble];
-            pos += 1;
+    for byte in hi.to_be_bytes() {
+        stack[pos] = MCP_HEX_DIGITS[(byte >> 4) as usize];
+        stack[pos + 1] = MCP_HEX_DIGITS[(byte & 0x0F) as usize];
+        pos += 2;
+    }
+    for byte in lo.to_be_bytes() {
+        stack[pos] = MCP_HEX_DIGITS[(byte >> 4) as usize];
+        stack[pos + 1] = MCP_HEX_DIGITS[(byte & 0x0F) as usize];
+        pos += 2;
+    }
+    let id: String = from_utf8(&stack).unwrap_or_default().to_owned();
+    (key, id)
+}
+
+/// Appends an unsigned 64-bit integer in ASCII decimal directly into `out`.
+///
+/// # Arguments
+///
+/// - `u64` - Non-negative integer to format.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+#[inline]
+pub(crate) fn push_u64_json(mut val: u64, out: &mut Vec<u8>) {
+    let mut digits: [u8; 20] = [0u8; 20];
+    let mut pos: usize = 20;
+    while val >= 100 {
+        let pair: usize = ((val % 100) as usize) * 2;
+        val /= 100;
+        pos -= 2;
+        digits[pos] = MCP_DEC_DIGITS_LUT[pair];
+        digits[pos + 1] = MCP_DEC_DIGITS_LUT[pair + 1];
+    }
+    if val < 10 {
+        pos -= 1;
+        digits[pos] = ASCII_ZERO + (val as u8);
+    } else {
+        let pair: usize = (val as usize) * 2;
+        pos -= 2;
+        digits[pos] = MCP_DEC_DIGITS_LUT[pair];
+        digits[pos + 1] = MCP_DEC_DIGITS_LUT[pair + 1];
+    }
+    out.extend_from_slice(&digits[pos..]);
+}
+
+/// Appends a signed 64-bit integer in ASCII decimal directly into `out`.
+///
+/// # Arguments
+///
+/// - `i64` - Signed integer to format.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+#[inline]
+pub(crate) fn push_i64_json(val: i64, out: &mut Vec<u8>) {
+    if val < 0 {
+        out.push(ASCII_MINUS);
+    }
+    push_u64_json(val.unsigned_abs(), out);
+}
+
+/// Appends a JSON-quoted string directly into `out`, falling back to `serde_json` only when escaping is needed.
+///
+/// # Arguments
+///
+/// - `&str` - String value to serialize.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+#[inline]
+pub(crate) fn push_json_str_fast(s: &str, out: &mut Vec<u8>) {
+    let bytes: &[u8] = s.as_bytes();
+    if !bytes
+        .iter()
+        .any(|&b: &u8| b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH)
+    {
+        out.push(ASCII_QUOTE);
+        out.extend_from_slice(bytes);
+        out.push(ASCII_QUOTE);
+        return;
+    }
+    if to_writer(&mut *out, s).is_err() {
+        out.extend_from_slice(MCP_JSON_NULL);
+    }
+}
+
+/// Appends the serialized JSON representation of [`McpRpcId`] directly into `out`.
+///
+/// # Arguments
+///
+/// - `&McpRpcId<'_>` - Request correlation identifier.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+#[inline]
+pub(crate) fn push_mcp_id_json(id: &McpRpcId<'_>, out: &mut Vec<u8>) {
+    match id {
+        McpRpcId::Null => out.extend_from_slice(MCP_JSON_NULL),
+        McpRpcId::U64(n) => push_u64_json(*n, out),
+        McpRpcId::I64(n) => push_i64_json(*n, out),
+        McpRpcId::Str(s) => push_json_str_fast(s.as_ref(), out),
+        McpRpcId::Other(v) => {
+            if to_writer(&mut *out, v).is_err() {
+                out.extend_from_slice(MCP_JSON_NULL);
+            }
         }
     }
-    from_utf8(&stack[..pos]).unwrap_or_default().to_owned()
 }
 
 /// Builds a standard MCP text content block `{"type": "text", "text": text}`.
@@ -119,11 +254,11 @@ pub(crate) fn mcp_text_content(text: String) -> Value {
     Value::Object(map)
 }
 
-/// Formats a JSON-RPC 2.0 error envelope directly into UTF-8 JSON bytes without intermediate maps.
+/// Formats a JSON-RPC 2.0 error envelope directly into a single exact-sized `Vec<u8>`.
 ///
 /// # Arguments
 ///
-/// - `&Value` - Request correlation identifier (`Value::Null` if unavailable).
+/// - `&McpRpcId<'_>` - Request correlation identifier (`McpRpcId::Null` if unavailable).
 /// - `i64` - JSON-RPC error code.
 /// - `&str` - Human-readable error message.
 ///
@@ -131,36 +266,120 @@ pub(crate) fn mcp_text_content(text: String) -> Value {
 ///
 /// - `Vec<u8>` - Serialized JSON-RPC error response.
 #[inline]
-pub(crate) fn mcp_json_error(id: &Value, code: i64, message: &str) -> Vec<u8> {
-    let envelope: McpRpcError<'_> = McpRpcError {
-        jsonrpc: MCP_JSONRPC_VERSION,
-        id,
-        error: McpRpcErrorBody { code, message },
-    };
-    to_vec(&envelope).unwrap_or_default()
+pub(crate) fn mcp_json_error(id: &McpRpcId<'_>, code: i64, message: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(64 + message.len());
+    out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
+    push_mcp_id_json(id, &mut out);
+    out.extend_from_slice(MCP_WIRE_ERROR_CODE_SEP);
+    push_i64_json(code, &mut out);
+    out.extend_from_slice(MCP_WIRE_ERROR_MSG_SEP);
+    push_json_str_fast(message, &mut out);
+    out.extend_from_slice(MCP_WIRE_ERROR_SUFFIX);
+    out
 }
 
-/// Formats a JSON-RPC 2.0 success envelope directly into UTF-8 JSON bytes without intermediate maps.
+/// Formats a JSON-RPC 2.0 `ping` success envelope `{"jsonrpc":"2.0","id":<id>,"result":{}}` in one allocation.
 ///
 /// # Arguments
 ///
-/// - `&Value` - Request correlation identifier.
+/// - `&McpRpcId<'_>` - Request correlation identifier.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Serialized JSON-RPC ping response.
+#[inline]
+pub(crate) fn mcp_json_ping(id: &McpRpcId<'_>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(48);
+    out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
+    push_mcp_id_json(id, &mut out);
+    out.extend_from_slice(MCP_WIRE_PING_SUFFIX);
+    out
+}
+
+/// Formats a JSON-RPC 2.0 success envelope wrapping pre-serialized `result_json` bytes in one allocation.
+///
+/// # Arguments
+///
+/// - `&McpRpcId<'_>` - Request correlation identifier.
+/// - `&[u8]` - Pre-serialized JSON bytes for the `"result"` value.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Serialized JSON-RPC success response.
+#[inline]
+pub(crate) fn mcp_json_raw_result(id: &McpRpcId<'_>, result_json: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(44 + result_json.len());
+    out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
+    push_mcp_id_json(id, &mut out);
+    out.extend_from_slice(MCP_WIRE_RESULT_SEP);
+    out.extend_from_slice(result_json);
+    out.push(ASCII_RBRACE);
+    out
+}
+
+/// Formats a JSON-RPC 2.0 `initialize` success response directly into one pre-sized `Vec<u8>`.
+///
+/// # Arguments
+///
+/// - `&McpRpcId<'_>` - Request correlation identifier.
+/// - `&McpServerConfig` - Server metadata configuration.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Serialized JSON-RPC `initialize` response.
+#[inline]
+pub(crate) fn mcp_json_initialize(id: &McpRpcId<'_>, config: &McpServerConfig) -> Vec<u8> {
+    let proto: &str = config.get_protocol_version().as_str();
+    let name: &str = config.get_name().as_str();
+    let version: &str = config.get_version().as_str();
+    let cap: usize = MCP_WIRE_ENVELOPE_PREFIX.len()
+        + MCP_WIRE_RESULT_SEP.len()
+        + MCP_WIRE_INIT_PROTO.len()
+        + MCP_WIRE_INIT_CAPS_NAME.len()
+        + MCP_WIRE_INIT_VERSION.len()
+        + MCP_WIRE_INIT_SUFFIX.len()
+        + 32
+        + proto.len()
+        + name.len()
+        + version.len();
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
+    push_mcp_id_json(id, &mut out);
+    out.extend_from_slice(MCP_WIRE_RESULT_SEP);
+    out.extend_from_slice(MCP_WIRE_INIT_PROTO);
+    push_json_str_fast(proto, &mut out);
+    out.extend_from_slice(MCP_WIRE_INIT_CAPS_NAME);
+    push_json_str_fast(name, &mut out);
+    out.extend_from_slice(MCP_WIRE_INIT_VERSION);
+    push_json_str_fast(version, &mut out);
+    out.extend_from_slice(MCP_WIRE_INIT_SUFFIX);
+    out
+}
+
+/// Formats a JSON-RPC 2.0 success envelope for any serializable `result` directly into one `Vec<u8>`.
+///
+/// # Arguments
+///
+/// - `&McpRpcId<'_>` - Request correlation identifier.
 /// - `T` - Typed serializable result payload.
 ///
 /// # Returns
 ///
 /// - `Vec<u8>` - Serialized JSON-RPC success response.
 #[inline]
-pub(crate) fn mcp_json_success<T>(id: &Value, result: T) -> Vec<u8>
+pub(crate) fn mcp_json_success<T>(id: &McpRpcId<'_>, result: T) -> Vec<u8>
 where
     T: Serialize,
 {
-    let envelope: McpRpcSuccess<'_, T> = McpRpcSuccess {
-        jsonrpc: MCP_JSONRPC_VERSION,
-        id,
-        result,
-    };
-    to_vec(&envelope).unwrap_or_default()
+    let mut out: Vec<u8> = Vec::with_capacity(128);
+    out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
+    push_mcp_id_json(id, &mut out);
+    out.extend_from_slice(MCP_WIRE_RESULT_SEP);
+    if to_writer(&mut out, &result).is_err() {
+        out.extend_from_slice(MCP_JSON_NULL);
+    }
+    out.push(ASCII_RBRACE);
+    out
 }
 
 /// Validates an incoming `Origin` header against `allowed_origins` to mitigate DNS rebinding.

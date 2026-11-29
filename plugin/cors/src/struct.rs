@@ -27,14 +27,22 @@ pub struct CorsConfig {
 pub struct CompiledCors {
     /// Original configuration retained for inspection and origin matching.
     pub(crate) config: CorsConfig,
-    /// Pre-joined `Access-Control-Allow-Methods` value.
+    /// Small flat slice of lowercased exact origins scanned linearly when `AllowOrigin::Exact` has `<= 8` entries.
+    pub(crate) exact_small: Option<Box<[String]>>,
+    /// `true` when `AllowOrigin::Any` and `!allow_credentials` (always emits `"*"`).
+    pub(crate) is_any_wildcard: bool,
+    /// Pre-joined `Access-Control-Allow-Methods` value (pre-validated for HTTP field-value safety).
     pub(crate) methods_header: String,
-    /// Pre-joined `Access-Control-Allow-Headers` value (`None` means mirror requested headers).
+    /// `true` when preflight `Access-Control-Allow-Headers` mirrors incoming `Access-Control-Request-Headers`.
+    pub(crate) mirror_headers: bool,
+    /// Pre-joined `Access-Control-Allow-Headers` value when configured and valid (`None` otherwise).
     pub(crate) headers_header: Option<String>,
-    /// Pre-joined `Access-Control-Expose-Headers` value.
+    /// Pre-joined `Access-Control-Expose-Headers` value (pre-validated).
     pub(crate) expose_header: Option<String>,
     /// Pre-formatted `Access-Control-Max-Age` value.
     pub(crate) max_age_header: Option<String>,
+    /// Pre-formatted static preflight HTTP/1.1 header lines (credentials, methods, fixed headers, max-age, vary).
+    pub(crate) preflight_static_lines: Box<[u8]>,
     /// `true` when `Access-Control-Allow-Origin` varies by request `Origin`.
     pub(crate) vary_origin: bool,
 }

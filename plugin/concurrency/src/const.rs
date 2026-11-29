@@ -21,3 +21,15 @@ pub(crate) const EWMA_SHIFT: u32 = 3;
 
 /// Microseconds per millisecond conversion factor.
 pub(crate) const MICROS_PER_MS: u64 = 1_000;
+
+/// Microseconds per second conversion factor for fast 64-bit elapsed latency calculation.
+pub(crate) const MICROS_PER_SECOND: u64 = 1_000_000;
+
+/// Threshold above which exact exempt-path checks switch from linear slice scan to hash set.
+pub(crate) const EXEMPT_SET_THRESHOLD: usize = 4;
+
+/// Sentinel stored in compact `u32` permit slots when no prefix concurrency rule matched.
+pub(crate) const NO_PREFIX_SLOT: u32 = u32::MAX;
+
+/// ASCII forward-slash byte (`/`).
+pub(crate) const ASCII_SLASH: u8 = b'/';

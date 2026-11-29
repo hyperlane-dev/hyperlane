@@ -1,3 +1,5 @@
+use super::*;
+
 /// Canonicalized IPv4 or IPv6 CIDR network block.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IpNet {
@@ -43,4 +45,40 @@ pub enum IpFilterError {
     InvalidPrefix(String),
     /// Prefix length exceeded 32 (IPv4) or 128 (IPv6).
     PrefixOutOfRange(u8),
+}
+
+/// Compact inline-or-radix IPv4 CIDR lookup index inside [`CidrTable`].
+#[derive(Clone, Debug)]
+pub(crate) enum V4CidrIndex {
+    /// No IPv4 CIDR entries.
+    Empty,
+    /// Covers all IPv4 addresses (`0.0.0.0/0` or merged equivalent).
+    Any,
+    /// Up to [`CIDR_INLINE_LIMIT`] sorted disjoint intervals stored inline without heap indirection.
+    Inline {
+        /// Number of valid intervals in `items`.
+        len: u8,
+        /// Inline sorted disjoint `(start, end)` intervals.
+        items: [(u32, u32); CIDR_INLINE_LIMIT],
+    },
+    /// Large table indexed by 256-bit `/8` full-block bitmap and CSR `/8` radix buckets.
+    Radix(Box<V4CidrCsr>),
+}
+
+/// Compact inline-or-radix IPv6 CIDR lookup index inside [`CidrTable`].
+#[derive(Clone, Debug)]
+pub(crate) enum V6CidrIndex {
+    /// No IPv6 CIDR entries.
+    Empty,
+    /// Covers all IPv6 addresses (`::/0` or merged equivalent).
+    Any,
+    /// Up to [`CIDR_INLINE_LIMIT`] sorted disjoint intervals stored inline without heap indirection.
+    Inline {
+        /// Number of valid intervals in `items`.
+        len: u8,
+        /// Inline sorted disjoint `(start, end)` intervals.
+        items: [(u128, u128); CIDR_INLINE_LIMIT],
+    },
+    /// Large table indexed by 256-bit `/8` full-block bitmap and CSR `/8` radix buckets.
+    Radix(Box<V6CidrCsr>),
 }

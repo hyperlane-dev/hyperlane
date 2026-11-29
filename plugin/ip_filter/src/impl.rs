@@ -204,12 +204,8 @@ impl CidrTable {
     pub fn from_nets(nets: &[IpNet]) -> Self {
         let mut v4_any: bool = false;
         let mut v6_any: bool = false;
-        let mut v4_short: Vec<(u32, u32)> = Vec::new();
-        let mut v6_short: Vec<(u128, u128)> = Vec::new();
-        let mut v4_exact: V4ExactBuckets = Box::new(from_fn(|_: usize| Vec::new()));
-        let mut v4_prefix: V4PrefixBuckets = Box::new(from_fn(|_: usize| Vec::new()));
-        let mut v6_exact: V6ExactBuckets = Box::new(from_fn(|_: usize| Vec::new()));
-        let mut v6_prefix: V6PrefixBuckets = Box::new(from_fn(|_: usize| Vec::new()));
+        let mut v4_raw: Vec<(u32, u32)> = Vec::new();
+        let mut v6_raw: Vec<(u128, u128)> = Vec::new();
         for net in nets {
             match *net {
                 IpNet::V4 {
@@ -219,15 +215,8 @@ impl CidrTable {
                 } => {
                     if prefix_len == 0 {
                         v4_any = true;
-                    } else if prefix_len < RADIX_PREFIX_BITS {
-                        v4_short.push((network, mask));
-                    } else {
-                        let bucket: usize = (network >> 24) as usize;
-                        if prefix_len == IPV4_MAX_PREFIX {
-                            v4_exact[bucket].push(network);
-                        } else {
-                            v4_prefix[bucket].push((network, mask));
-                        }
+                    } else if !v4_any {
+                        v4_raw.push((network, network | !mask));
                     }
                 }
                 IpNet::V6 {
@@ -237,48 +226,107 @@ impl CidrTable {
                 } => {
                     if prefix_len == 0 {
                         v6_any = true;
-                    } else if prefix_len < RADIX_PREFIX_BITS {
-                        v6_short.push((network, mask));
-                    } else {
-                        let bucket: usize = (network >> 120) as usize;
-                        if prefix_len == IPV6_MAX_PREFIX {
-                            v6_exact[bucket].push(network);
-                        } else {
-                            v6_prefix[bucket].push((network, mask));
-                        }
+                    } else if !v6_any {
+                        v6_raw.push((network, network | !mask));
                     }
                 }
             }
         }
-        v4_short.sort_unstable();
-        v4_short.dedup();
-        v6_short.sort_unstable();
-        v6_short.dedup();
-        for bucket in v4_exact.iter_mut() {
-            bucket.sort_unstable();
-            bucket.dedup();
-        }
-        for bucket in v4_prefix.iter_mut() {
-            bucket.sort_unstable();
-            bucket.dedup();
-        }
-        for bucket in v6_exact.iter_mut() {
-            bucket.sort_unstable();
-            bucket.dedup();
-        }
-        for bucket in v6_prefix.iter_mut() {
-            bucket.sort_unstable();
-            bucket.dedup();
-        }
+        let v4: V4CidrIndex = if v4_any {
+            V4CidrIndex::Any
+        } else if v4_raw.is_empty() {
+            V4CidrIndex::Empty
+        } else {
+            merge_v4_intervals(&mut v4_raw);
+            if v4_raw.len() == 1 && v4_raw[0] == (0, u32::MAX) {
+                V4CidrIndex::Any
+            } else if v4_raw.len() <= CIDR_INLINE_LIMIT {
+                let mut items: [(u32, u32); CIDR_INLINE_LIMIT] = [(0, 0); CIDR_INLINE_LIMIT];
+                let count: usize = v4_raw.len();
+                items[..count].copy_from_slice(&v4_raw);
+                V4CidrIndex::Inline {
+                    len: count as u8,
+                    items,
+                }
+            } else {
+                let mut full_slash8: Slash8Mask = [0u64; 4];
+                let mut offsets: Slash8Offsets = Box::new([0u32; CIDR_OFFSET_LEN]);
+                let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(v4_raw.len());
+                for &(lo, hi) in &v4_raw {
+                    let first_b: usize = (lo >> 24) as usize;
+                    let last_b: usize = (hi >> 24) as usize;
+                    for b in first_b..=last_b {
+                        let b_lo: u32 = (b as u32) << 24;
+                        let b_hi: u32 = b_lo | IPV4_SLASH8_HOST_MASK;
+                        let c_lo: u32 = lo.max(b_lo);
+                        let c_hi: u32 = hi.min(b_hi);
+                        if c_lo == b_lo && c_hi == b_hi {
+                            full_slash8[b >> 6] |= 1u64 << (b & 63);
+                        } else {
+                            offsets[b + 1] += 1;
+                            intervals.push((c_lo, c_hi));
+                        }
+                    }
+                }
+                for i in 1..CIDR_OFFSET_LEN {
+                    offsets[i] += offsets[i - 1];
+                }
+                V4CidrIndex::Radix(Box::new(V4CidrCsr {
+                    full_slash8,
+                    offsets,
+                    intervals: intervals.into_boxed_slice(),
+                }))
+            }
+        };
+        let v6: V6CidrIndex = if v6_any {
+            V6CidrIndex::Any
+        } else if v6_raw.is_empty() {
+            V6CidrIndex::Empty
+        } else {
+            merge_v6_intervals(&mut v6_raw);
+            if v6_raw.len() == 1 && v6_raw[0] == (0, u128::MAX) {
+                V6CidrIndex::Any
+            } else if v6_raw.len() <= CIDR_INLINE_LIMIT {
+                let mut items: [(u128, u128); CIDR_INLINE_LIMIT] = [(0, 0); CIDR_INLINE_LIMIT];
+                let count: usize = v6_raw.len();
+                items[..count].copy_from_slice(&v6_raw);
+                V6CidrIndex::Inline {
+                    len: count as u8,
+                    items,
+                }
+            } else {
+                let mut full_slash8: Slash8Mask = [0u64; 4];
+                let mut offsets: Slash8Offsets = Box::new([0u32; CIDR_OFFSET_LEN]);
+                let mut intervals: Vec<(u128, u128)> = Vec::with_capacity(v6_raw.len());
+                for &(lo, hi) in &v6_raw {
+                    let first_b: usize = (lo >> 120) as usize;
+                    let last_b: usize = (hi >> 120) as usize;
+                    for b in first_b..=last_b {
+                        let b_lo: u128 = (b as u128) << 120;
+                        let b_hi: u128 = b_lo | IPV6_SLASH8_HOST_MASK;
+                        let c_lo: u128 = lo.max(b_lo);
+                        let c_hi: u128 = hi.min(b_hi);
+                        if c_lo == b_lo && c_hi == b_hi {
+                            full_slash8[b >> 6] |= 1u64 << (b & 63);
+                        } else {
+                            offsets[b + 1] += 1;
+                            intervals.push((c_lo, c_hi));
+                        }
+                    }
+                }
+                for i in 1..CIDR_OFFSET_LEN {
+                    offsets[i] += offsets[i - 1];
+                }
+                V6CidrIndex::Radix(Box::new(V6CidrCsr {
+                    full_slash8,
+                    offsets,
+                    intervals: intervals.into_boxed_slice(),
+                }))
+            }
+        };
         Self {
-            v4_any,
-            v6_any,
-            v4_short,
-            v6_short,
-            v4_exact,
-            v4_prefix,
-            v6_exact,
-            v6_prefix,
+            v4,
+            v6,
             entry_count: nets.len(),
         }
     }
@@ -338,33 +386,37 @@ impl CidrTable {
     /// - `bool` - `true` when matched.
     #[inline]
     pub fn contains_v4(&self, ip: Ipv4Addr) -> bool {
-        let Self {
-            v4_any,
-            v4_short,
-            v4_exact,
-            v4_prefix,
-            ..
-        } = self;
-        if *v4_any {
-            return true;
-        }
-        let bits: u32 = u32::from(ip);
-        let bucket: usize = (bits >> 24) as usize;
-        let exact: &[u32] = &v4_exact[bucket];
-        if !exact.is_empty() && exact.binary_search(&bits).is_ok() {
-            return true;
-        }
-        for &(network, mask) in &v4_prefix[bucket] {
-            if (bits & mask) == network {
-                return true;
+        let Self { v4, .. } = self;
+        match v4 {
+            V4CidrIndex::Empty => false,
+            V4CidrIndex::Any => true,
+            V4CidrIndex::Inline { len, items } => {
+                let bits: u32 = u32::from(ip);
+                let count: usize = *len as usize;
+                let mut i: usize = 0;
+                while i < count {
+                    let (lo, hi): (u32, u32) = items[i];
+                    if bits.wrapping_sub(lo) <= hi - lo {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            V4CidrIndex::Radix(csr) => {
+                let bits: u32 = u32::from(ip);
+                let bucket: usize = (bits >> 24) as usize;
+                if (csr.full_slash8[bucket >> 6] & (1u64 << (bucket & 63))) != 0 {
+                    return true;
+                }
+                let start: usize = csr.offsets[bucket] as usize;
+                let end: usize = csr.offsets[bucket + 1] as usize;
+                if start == end {
+                    return false;
+                }
+                intervals_contain_v4(&csr.intervals[start..end], bits)
             }
         }
-        for &(network, mask) in v4_short {
-            if (bits & mask) == network {
-                return true;
-            }
-        }
-        false
     }
 
     /// Zero-allocation IPv6 lookup using `/8` radix indexing and binary search.
@@ -378,33 +430,37 @@ impl CidrTable {
     /// - `bool` - `true` when matched.
     #[inline]
     pub fn contains_v6(&self, ip: Ipv6Addr) -> bool {
-        let Self {
-            v6_any,
-            v6_short,
-            v6_exact,
-            v6_prefix,
-            ..
-        } = self;
-        if *v6_any {
-            return true;
-        }
-        let bits: u128 = u128::from(ip);
-        let bucket: usize = (bits >> 120) as usize;
-        let exact: &[u128] = &v6_exact[bucket];
-        if !exact.is_empty() && exact.binary_search(&bits).is_ok() {
-            return true;
-        }
-        for &(network, mask) in &v6_prefix[bucket] {
-            if (bits & mask) == network {
-                return true;
+        let Self { v6, .. } = self;
+        match v6 {
+            V6CidrIndex::Empty => false,
+            V6CidrIndex::Any => true,
+            V6CidrIndex::Inline { len, items } => {
+                let bits: u128 = u128::from(ip);
+                let count: usize = *len as usize;
+                let mut i: usize = 0;
+                while i < count {
+                    let (lo, hi): (u128, u128) = items[i];
+                    if bits.wrapping_sub(lo) <= hi - lo {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            V6CidrIndex::Radix(csr) => {
+                let bits: u128 = u128::from(ip);
+                let bucket: usize = (bits >> 120) as usize;
+                if (csr.full_slash8[bucket >> 6] & (1u64 << (bucket & 63))) != 0 {
+                    return true;
+                }
+                let start: usize = csr.offsets[bucket] as usize;
+                let end: usize = csr.offsets[bucket + 1] as usize;
+                if start == end {
+                    return false;
+                }
+                intervals_contain_v6(&csr.intervals[start..end], bits)
             }
         }
-        for &(network, mask) in v6_short {
-            if (bits & mask) == network {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -618,18 +674,31 @@ impl CompiledIpFilter {
         let allowlist: CidrTable = CidrTable::from_nets(config.get_allowlist());
         let denylist: CidrTable = CidrTable::from_nets(config.get_denylist());
         let trusted_proxies: CidrTable = CidrTable::from_nets(config.get_trusted_proxies());
-        let mut exempt_exact: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
-        for path in config.get_exempt_paths() {
-            if !path.is_empty() {
-                exempt_exact.insert(path.clone());
-            }
-        }
-        let exempt_prefixes: Vec<String> = config
+        let mut unique_exempt: Vec<String> = config
+            .get_exempt_paths()
+            .iter()
+            .filter(|p: &&String| !p.is_empty())
+            .cloned()
+            .collect();
+        unique_exempt.sort_unstable();
+        unique_exempt.dedup();
+        let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
+            if unique_exempt.len() <= EXEMPT_SET_THRESHOLD {
+                (unique_exempt.into_boxed_slice(), None)
+            } else {
+                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                for path in unique_exempt {
+                    set.insert(path);
+                }
+                (Box::new([]), Some(set))
+            };
+        let exempt_prefixes: Box<[String]> = config
             .get_exempt_prefixes()
             .iter()
             .filter(|p: &&String| !p.trim().is_empty())
             .map(|p: &String| normalize_prefix(p))
-            .collect();
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
         let mut reject_resp: Response = Response::default();
         reject_resp
             .set_status_code(config.get_reject_status().code())
@@ -641,7 +710,8 @@ impl CompiledIpFilter {
             allowlist,
             denylist,
             trusted_proxies,
-            exempt_exact,
+            exempt_small,
+            exempt_set,
             exempt_prefixes,
             prebuilt_reject_wire,
         }
@@ -683,11 +753,19 @@ impl CompiledIpFilter {
     #[inline]
     pub fn is_path_exempt(&self, path: &str) -> bool {
         let Self {
-            exempt_exact,
+            exempt_small,
+            exempt_set,
             exempt_prefixes,
             ..
         } = self;
-        if !exempt_exact.is_empty() && exempt_exact.contains(path) {
+        for exact in exempt_small.iter() {
+            if exact.as_str() == path {
+                return true;
+            }
+        }
+        if let Some(set) = exempt_set
+            && set.contains(path)
+        {
             return true;
         }
         exempt_prefixes
@@ -783,11 +861,24 @@ impl CompiledIpFilter {
             denylist,
             ..
         } = self;
-        if denylist.contains(ip) {
-            return false;
-        }
-        if !allowlist.is_empty() && !allowlist.contains(ip) {
-            return false;
+        let canonical: IpAddr = canonicalize_ip(ip);
+        match canonical {
+            IpAddr::V4(v4) => {
+                if !denylist.is_empty() && denylist.contains_v4(v4) {
+                    return false;
+                }
+                if !allowlist.is_empty() && !allowlist.contains_v4(v4) {
+                    return false;
+                }
+            }
+            IpAddr::V6(v6) => {
+                if !denylist.is_empty() && denylist.contains_v6(v6) {
+                    return false;
+                }
+                if !allowlist.is_empty() && !allowlist.contains_v6(v6) {
+                    return false;
+                }
+            }
         }
         true
     }

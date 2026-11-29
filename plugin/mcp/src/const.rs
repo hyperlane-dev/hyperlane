@@ -19,6 +19,85 @@ pub const DEFAULT_MCP_SESSION_TTL_MS: u64 = 1_800_000;
 /// Number of independent session shards to reduce write-lock contention.
 pub(crate) const MCP_SESSION_SHARD_COUNT: usize = 16;
 
+/// Exact byte length of a minted MCP session identifier (`"mcp-sess-"` + 32 lowercase hex digits).
+pub(crate) const MCP_SESSION_ID_LEN: usize = MCP_SESSION_PREFIX.len() + 32;
+
+/// Strict lowercase ASCII hex decode lookup table (`0..=15` for `0-9a-f`, `0xFF` otherwise).
+pub(crate) const MCP_HEX_DECODE_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0xFF; 256];
+    let mut b: usize = b'0' as usize;
+    while b <= b'9' as usize {
+        lut[b] = (b - b'0' as usize) as u8;
+        b += 1;
+    }
+    let mut c: usize = b'a' as usize;
+    while c <= b'f' as usize {
+        lut[c] = (c - b'a' as usize + 10) as u8;
+        c += 1;
+    }
+    lut
+};
+
+/// Two-digit ASCII decimal lookup table for direct JSON-RPC id and code formatting.
+pub(crate) const MCP_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// JSON-RPC 2.0 envelope prefix preceding the correlation `id`.
+pub(crate) const MCP_WIRE_ENVELOPE_PREFIX: &[u8] = br#"{"jsonrpc":"2.0","id":"#;
+
+/// JSON-RPC 2.0 separator introducing the `"result"` payload.
+pub(crate) const MCP_WIRE_RESULT_SEP: &[u8] = br#","result":"#;
+
+/// JSON-RPC 2.0 suffix completing a `"ping"` response (`,"result":{}}`).
+pub(crate) const MCP_WIRE_PING_SUFFIX: &[u8] = br#","result":{}}"#;
+
+/// JSON-RPC 2.0 separator introducing `"error":{"code":`.
+pub(crate) const MCP_WIRE_ERROR_CODE_SEP: &[u8] = br#","error":{"code":"#;
+
+/// JSON-RPC 2.0 separator introducing `"message":` inside an error object.
+pub(crate) const MCP_WIRE_ERROR_MSG_SEP: &[u8] = br#","message":"#;
+
+/// JSON-RPC 2.0 closing braces for an error envelope.
+pub(crate) const MCP_WIRE_ERROR_SUFFIX: &[u8] = b"}}";
+
+/// JSON prefix introducing `"protocolVersion":` in an `initialize` result.
+pub(crate) const MCP_WIRE_INIT_PROTO: &[u8] = br#"{"protocolVersion":"#;
+
+/// Static capabilities block and `"serverInfo":{"name":` prefix in an `initialize` result.
+pub(crate) const MCP_WIRE_INIT_CAPS_NAME: &[u8] = br#","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false},"prompts":{"listChanged":false}},"serverInfo":{"name":"#;
+
+/// Separator introducing `"version":` in an `initialize` result.
+pub(crate) const MCP_WIRE_INIT_VERSION: &[u8] = br#","version":"#;
+
+/// Closing braces completing an `initialize` envelope.
+pub(crate) const MCP_WIRE_INIT_SUFFIX: &[u8] = b"}}}";
+
+/// JSON literal `null` bytes.
+pub(crate) const MCP_JSON_NULL: &[u8] = b"null";
+
+/// JSON field key for JSON-RPC version (`"jsonrpc"`).
+pub(crate) const KEY_JSONRPC: &str = "jsonrpc";
+
+/// JSON field key for JSON-RPC method (`"method"`).
+pub(crate) const KEY_METHOD: &str = "method";
+
+/// JSON field key for JSON-RPC params (`"params"`).
+pub(crate) const KEY_PARAMS: &str = "params";
+
+/// JSON field key for JSON-RPC correlation id (`"id"`).
+pub(crate) const KEY_ID: &str = "id";
+
+/// Serde visitor expectation message for JSON-RPC request field names.
+pub(crate) const EXPECTING_MCP_FIELD: &str = "a JSON-RPC 2.0 field name";
+
+/// Serde visitor expectation message for JSON-RPC correlation ids.
+pub(crate) const EXPECTING_MCP_ID: &str = "a JSON-RPC 2.0 correlation id";
+
+/// Serde visitor expectation message for JSON-RPC request objects.
+pub(crate) const EXPECTING_MCP_REQUEST: &str = "a JSON-RPC 2.0 request object";
+
+/// Serde visitor expectation message for MCP params objects.
+pub(crate) const EXPECTING_MCP_PARAMS: &str = "an MCP params JSON value";
+
 /// Prefix prepended to generated MCP session identifiers.
 pub(crate) const MCP_SESSION_PREFIX: &str = "mcp-sess-";
 
@@ -123,3 +202,18 @@ pub(crate) const KEY_ARGUMENTS: &str = "arguments";
 
 /// JSON field key for resource URI.
 pub(crate) const KEY_URI: &str = "uri";
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII minus byte (`-`).
+pub(crate) const ASCII_MINUS: u8 = b'-';
+
+/// ASCII double quote byte (`"`).
+pub(crate) const ASCII_QUOTE: u8 = b'"';
+
+/// ASCII backslash byte (`\`).
+pub(crate) const ASCII_BACKSLASH: u8 = b'\\';
+
+/// ASCII closing brace byte (`}`).
+pub(crate) const ASCII_RBRACE: u8 = b'}';

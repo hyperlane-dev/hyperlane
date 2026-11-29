@@ -46,5 +46,14 @@ pub(crate) const DEFAULT_FAILURE_STATUS_MIN: usize = 500;
 /// Debug placeholder printed for custom failure-status predicate closures.
 pub(crate) const DEBUG_FAILURE_PREDICATE: &str = "<StatusPredicate>";
 
+/// Milliseconds per second used for fast 64-bit elapsed timestamp conversion.
+pub(crate) const MILLIS_PER_SECOND: u64 = 1_000;
+
+/// Upper bound (`2^62`) below which precomputed 64-bit reciprocal division is exact.
+pub(crate) const FAST_DIV_MAX: u64 = 1u64 << 62;
+
 /// Debug struct label rendered for [`BreakerRule`].
 pub(crate) const DEBUG_BREAKER_RULE: &str = "BreakerRule";
+
+/// ASCII forward-slash byte (`/`).
+pub(crate) const ASCII_SLASH: u8 = b'/';

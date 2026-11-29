@@ -34,6 +34,8 @@ pub struct GrpcConfig {
 /// Thread-safe registry mapping `/package.Service/Method` paths to unary async handlers.
 #[derive(Clone)]
 pub struct GrpcRouter {
+    /// Small linear method cache used when `methods.len() <= GRPC_SMALL_METHODS_LIMIT` to bypass hashing.
+    pub(crate) small_methods: Vec<(String, GrpcHandler)>,
     /// Registered unary handlers keyed by full gRPC path with `XxHash3_64`.
     pub(crate) methods: HashMapXxHash3_64<String, GrpcHandler>,
     /// Registered interceptors invoked before each gRPC call.

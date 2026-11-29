@@ -40,17 +40,55 @@ pub fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
         if !b.is_ascii_digit() {
             return None;
         }
-        value = value * 10 + (b - b'0') as u64;
+        value = value * 10 + (b - ASCII_ZERO) as u64;
     }
     match unit {
-        b'H' => Some(Duration::from_secs(value.saturating_mul(3600))),
-        b'M' => Some(Duration::from_secs(value.saturating_mul(60))),
-        b'S' => Some(Duration::from_secs(value)),
-        b'm' => Some(Duration::from_millis(value)),
-        b'u' => Some(Duration::from_micros(value)),
-        b'n' => Some(Duration::from_nanos(value)),
+        TIMEOUT_UNIT_HOURS => Some(Duration::from_secs(value.saturating_mul(3600))),
+        TIMEOUT_UNIT_MINUTES => Some(Duration::from_secs(value.saturating_mul(60))),
+        TIMEOUT_UNIT_SECONDS => Some(Duration::from_secs(value)),
+        TIMEOUT_UNIT_MILLIS => Some(Duration::from_millis(value)),
+        TIMEOUT_UNIT_MICROS => Some(Duration::from_micros(value)),
+        TIMEOUT_UNIT_NANOS => Some(Duration::from_nanos(value)),
         _ => None,
     }
+}
+
+/// Finds the index of the first byte in `bytes` that requires gRPC percent-encoding using 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw UTF-8 message bytes.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first unsafe character, or `None` if all bytes are clean.
+#[inline]
+pub(crate) fn find_first_grpc_unsafe(bytes: &[u8]) -> Option<usize> {
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word: u64 = u64::from_ne_bytes(*chunk);
+        let non_ascii: u64 = word & SWAR_HIGH_BITS;
+        let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & SWAR_HIGH_BITS;
+        let is_del: u64 = word.wrapping_add(SWAR_ONES_BROADCAST) & SWAR_HIGH_BITS;
+        let xor_pct: u64 = word ^ SWAR_PERCENT_BROADCAST;
+        let is_pct: u64 = xor_pct.wrapping_sub(SWAR_ONES_BROADCAST) & !xor_pct & SWAR_HIGH_BITS;
+        let mask: u64 = (non_ascii | below_space) | (is_del | is_pct);
+        if mask != 0 {
+            let base: usize = idx * 8;
+            for (j, &b) in chunk.iter().enumerate() {
+                if !((0x20..=0x7e).contains(&b) && b != ASCII_PERCENT) {
+                    return Some(base + j);
+                }
+            }
+        }
+    }
+    let base: usize = chunks.len() * 8;
+    for (j, &b) in rem.iter().enumerate() {
+        if !((0x20..=0x7e).contains(&b) && b != ASCII_PERCENT) {
+            return Some(base + j);
+        }
+    }
+    None
 }
 
 /// Percent-encodes a gRPC status message per the gRPC over HTTP/2 specification.
@@ -65,35 +103,30 @@ pub fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
 #[inline]
 pub fn percent_encode_grpc_message(raw: &str) -> String {
     let bytes: &[u8] = raw.as_bytes();
-    let first_unsafe: Option<usize> = bytes
-        .iter()
-        .position(|&b: &u8| !((0x20..=0x7e).contains(&b) && b != b'%'));
-    let Some(start_escape) = first_unsafe else {
+    let Some(start_escape) = find_first_grpc_unsafe(bytes) else {
         return raw.to_owned();
     };
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
-    out.extend_from_slice(&bytes[..start_escape]);
+    let mut out: String = String::with_capacity(bytes.len() + 16);
+    out.push_str(&raw[..start_escape]);
     let mut safe_start: usize = start_escape;
     let mut idx: usize = start_escape;
     while idx < bytes.len() {
         let byte: u8 = bytes[idx];
-        if !((0x20..=0x7e).contains(&byte) && byte != b'%') {
+        if !((0x20..=0x7e).contains(&byte) && byte != ASCII_PERCENT) {
             if safe_start < idx {
-                out.extend_from_slice(&bytes[safe_start..idx]);
+                out.push_str(&raw[safe_start..idx]);
             }
-            out.extend_from_slice(&[
-                b'%',
-                GRPC_HEX_UPPER[(byte >> 4) as usize],
-                GRPC_HEX_UPPER[(byte & 0x0f) as usize],
-            ]);
+            out.push('%');
+            out.push(GRPC_HEX_UPPER[(byte >> 4) as usize] as char);
+            out.push(GRPC_HEX_UPPER[(byte & 0x0f) as usize] as char);
             safe_start = idx + 1;
         }
         idx += 1;
     }
     if safe_start < bytes.len() {
-        out.extend_from_slice(&bytes[safe_start..]);
+        out.push_str(&raw[safe_start..]);
     }
-    String::from_utf8(out).unwrap_or_default()
+    out
 }
 
 /// Reports whether a `Content-Type` header value matches `application/grpc` (or `+proto`/`+json`).
@@ -107,28 +140,33 @@ pub fn percent_encode_grpc_message(raw: &str) -> String {
 /// - `bool` - `true` when the media type is gRPC.
 #[inline]
 pub fn is_grpc_content_type(content_type: &str) -> bool {
-    let bytes: &[u8] = content_type.as_bytes();
-    let mut end: usize = bytes.len();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b';' {
-            end = i;
-            break;
-        }
+    let mut bytes: &[u8] = content_type.as_bytes();
+    while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
+        bytes = &bytes[1..];
     }
-    let mut start: usize = 0;
-    while start < end && bytes[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let base: &[u8] = &bytes[start..end];
-    let prefix_len: usize = GRPC_CONTENT_TYPE.len();
-    if base.len() < prefix_len {
+    let prefix: &[u8] = GRPC_CONTENT_TYPE.as_bytes();
+    let prefix_len: usize = prefix.len();
+    if bytes.len() < prefix_len {
         return false;
     }
-    base[..prefix_len].eq_ignore_ascii_case(GRPC_CONTENT_TYPE.as_bytes())
-        && (base.len() == prefix_len || base[prefix_len] == b'+')
+    if &bytes[..prefix_len] != prefix && !bytes[..prefix_len].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    if bytes.len() == prefix_len {
+        return true;
+    }
+    let next: u8 = bytes[prefix_len];
+    if next == ASCII_PLUS || next == ASCII_SEMICOLON {
+        return true;
+    }
+    if next.is_ascii_whitespace() {
+        let mut rest: &[u8] = &bytes[prefix_len + 1..];
+        while !rest.is_empty() && rest[0].is_ascii_whitespace() {
+            rest = &rest[1..];
+        }
+        return rest.is_empty() || rest[0] == ASCII_SEMICOLON;
+    }
+    false
 }
 
 /// Parses a `grpc-encoding` header token into a [`Compress`] algorithm.
@@ -166,11 +204,11 @@ pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; GRPC_LEN_STACK
     let mut pos: usize = GRPC_LEN_STACK_BUF;
     if value == 0 {
         pos -= 1;
-        buf[pos] = b'0';
+        buf[pos] = ASCII_ZERO;
     } else {
         while value > 0 {
             pos -= 1;
-            buf[pos] = b'0' + (value % 10) as u8;
+            buf[pos] = ASCII_ZERO + (value % 10) as u8;
             value /= 10;
         }
     }

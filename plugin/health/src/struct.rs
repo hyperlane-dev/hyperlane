@@ -72,11 +72,31 @@ pub struct HealthConfig {
     pub(crate) cache_ttl_ms: u64,
 }
 
+/// Concurrent in-task future joining all [`HealthCheck`] probes with panic isolation and lazy timeout.
+pub(crate) struct HealthChecksJoin<'a> {
+    /// Registered probes being evaluated.
+    pub(crate) checks: &'a [SharedHealthCheck],
+    /// Pending boxed probe futures (`None` once completed or panicked).
+    pub(crate) pending: Vec<Option<HealthFuture<'a>>>,
+    /// Collected per-check reports indexed to preserve registration order.
+    pub(crate) reports: Vec<Option<CheckReport>>,
+    /// Number of probes not yet finished.
+    pub(crate) remaining: usize,
+    /// Per-probe timeout budget.
+    pub(crate) timeout_dur: Duration,
+    /// Shared drain flag sampled when constructing the final [`HealthReport`].
+    pub(crate) draining: &'a AtomicBool,
+    /// Lazily captured start timestamp (initialized only if at least one probe yields `Poll::Pending`).
+    pub(crate) started: Option<Instant>,
+    /// Lazily created deadline sleep (allocated only if at least one probe yields `Poll::Pending`).
+    pub(crate) deadline: Option<Pin<Box<Sleep>>>,
+}
+
 /// Thread-safe registry of async [`HealthCheck`] probes with lock-free drain state and snapshot cache.
 #[derive(Clone)]
 pub struct HealthRegistry {
     /// Registered dependency health checks executed concurrently.
-    pub(crate) checks: Arc<Vec<SharedHealthCheck>>,
+    pub(crate) checks: Arc<[SharedHealthCheck]>,
     /// Lock-free flag flipped during graceful shutdown to fail readiness probes immediately.
     pub(crate) draining: Arc<AtomicBool>,
     /// Pre-serialized cached readiness/health snapshot paired with capture timestamp.

@@ -157,6 +157,106 @@ impl Default for HealthRegistry {
     }
 }
 
+/// Concurrent poll-in-place [`Future`] implementation for [`HealthChecksJoin`].
+impl<'a> Future for HealthChecksJoin<'a> {
+    type Output = HealthReport;
+
+    /// Polls all remaining probes concurrently with panic isolation and lazy deadline registration.
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - Pinned concurrent health check join future.
+    /// - `&mut task::Context<'_>` - Async task waker context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<Self::Output>` - Completed [`HealthReport`] or `Poll::Pending`.
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let Self {
+            checks,
+            pending,
+            reports,
+            remaining,
+            started,
+            deadline,
+            timeout_dur,
+            draining,
+        } = self.get_mut();
+        let latency_now: u64 = started.map_or(0, |t: Instant| t.elapsed().as_millis() as u64);
+        for idx in 0..pending.len() {
+            let Some(fut) = pending[idx].as_mut() else {
+                continue;
+            };
+            match catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+                Ok(Poll::Ready(outcome)) => {
+                    reports[idx] = Some(CheckReport {
+                        name: checks[idx].name().to_owned(),
+                        status: outcome.get_status(),
+                        detail: outcome.get_detail(),
+                        latency_ms: latency_now,
+                    });
+                    pending[idx] = None;
+                    *remaining -= 1;
+                }
+                Ok(Poll::Pending) => {}
+                Err(_) => {
+                    reports[idx] = Some(CheckReport {
+                        name: checks[idx].name().to_owned(),
+                        status: HealthStatus::Down,
+                        detail: Some(DETAIL_PROBE_PANICKED.to_owned()),
+                        latency_ms: 0,
+                    });
+                    pending[idx] = None;
+                    *remaining -= 1;
+                }
+            }
+        }
+        if *remaining > 0 {
+            if started.is_none() {
+                *started = Some(Instant::now());
+            }
+            let deadline_fut: &mut Pin<Box<Sleep>> =
+                deadline.get_or_insert_with(|| Box::pin(sleep(*timeout_dur)));
+            if deadline_fut.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let timed_ms: u64 = started.map_or(0, |t: Instant| t.elapsed().as_millis() as u64);
+            for idx in 0..pending.len() {
+                if pending[idx].take().is_some() {
+                    reports[idx] = Some(CheckReport {
+                        name: checks[idx].name().to_owned(),
+                        status: HealthStatus::Down,
+                        detail: Some(DETAIL_PROBE_TIMEOUT.to_owned()),
+                        latency_ms: timed_ms,
+                    });
+                }
+            }
+            *remaining = 0;
+        }
+        let mut aggregate: HealthStatus = HealthStatus::Up;
+        let mut final_reports: Vec<CheckReport> = Vec::with_capacity(reports.len());
+        for slot in reports.iter_mut() {
+            if let Some(entry) = slot.take() {
+                match entry.get_status() {
+                    HealthStatus::Down => aggregate = HealthStatus::Down,
+                    HealthStatus::Degraded => {
+                        if aggregate == HealthStatus::Up {
+                            aggregate = HealthStatus::Degraded;
+                        }
+                    }
+                    HealthStatus::Up => {}
+                }
+                final_reports.push(entry);
+            }
+        }
+        Poll::Ready(HealthReport {
+            status: aggregate,
+            draining: draining.load(Ordering::Acquire),
+            checks: final_reports,
+        })
+    }
+}
+
 /// Inherent implementation of [`HealthRegistry`].
 impl HealthRegistry {
     /// Creates an empty [`HealthRegistry`].
@@ -166,7 +266,7 @@ impl HealthRegistry {
     /// - `Self` - Ready registry with no registered dependency checks.
     pub fn new() -> Self {
         Self {
-            checks: Arc::new(Vec::new()),
+            checks: Arc::from(Vec::new()),
             draining: Arc::new(AtomicBool::new(false)),
             cache: Arc::new(RwLock::new(None)),
         }
@@ -190,10 +290,10 @@ impl HealthRegistry {
             draining,
             cache,
         } = self;
-        let mut next: Vec<SharedHealthCheck> = (*checks).clone();
+        let mut next: Vec<SharedHealthCheck> = checks.to_vec();
         next.push(Arc::new(check));
         Self {
-            checks: Arc::new(next),
+            checks: Arc::from(next),
             draining,
             cache,
         }
@@ -325,55 +425,40 @@ impl HealthRegistry {
                 checks: Vec::new(),
             };
         }
-        let timeout_dur: Duration = Duration::from_millis(check_timeout_ms.max(1));
-        let mut handles: Vec<(String, JoinHandle<CheckReport>)> = Vec::with_capacity(checks.len());
+        let Self { draining, .. } = self;
+        let count: usize = checks.len();
+        let mut pending: Vec<Option<HealthFuture<'_>>> = Vec::with_capacity(count);
+        let mut reports: Vec<Option<CheckReport>> = Vec::with_capacity(count);
+        let mut remaining: usize = 0;
         for check in checks.iter() {
-            let probe: SharedHealthCheck = Arc::clone(check);
-            let name: String = probe.name().to_owned();
-            let task_name: String = name.clone();
-            let handle: JoinHandle<CheckReport> = spawn(async move {
-                let started: Instant = Instant::now();
-                let outcome: CheckOutcome = match timeout(timeout_dur, probe.check()).await {
-                    Ok(res) => res,
-                    Err(_) => CheckOutcome::down(DETAIL_PROBE_TIMEOUT),
-                };
-                CheckReport {
-                    name: task_name,
-                    status: outcome.get_status(),
-                    detail: outcome.get_detail(),
-                    latency_ms: started.elapsed().as_millis() as u64,
+            match catch_unwind(AssertUnwindSafe(|| check.check())) {
+                Ok(fut) => {
+                    pending.push(Some(fut));
+                    reports.push(None);
+                    remaining += 1;
                 }
-            });
-            handles.push((name, handle));
-        }
-        let mut reports: Vec<CheckReport> = Vec::with_capacity(handles.len());
-        let mut aggregate: HealthStatus = HealthStatus::Up;
-        for (name, handle) in handles {
-            let entry: CheckReport = match handle.await {
-                Ok(report) => report,
-                Err(_) => CheckReport {
-                    name,
-                    status: HealthStatus::Down,
-                    detail: Some(DETAIL_PROBE_PANICKED.to_owned()),
-                    latency_ms: 0,
-                },
-            };
-            match entry.get_status() {
-                HealthStatus::Down => aggregate = HealthStatus::Down,
-                HealthStatus::Degraded => {
-                    if aggregate == HealthStatus::Up {
-                        aggregate = HealthStatus::Degraded;
-                    }
+                Err(_) => {
+                    pending.push(None);
+                    reports.push(Some(CheckReport {
+                        name: check.name().to_owned(),
+                        status: HealthStatus::Down,
+                        detail: Some(DETAIL_PROBE_PANICKED.to_owned()),
+                        latency_ms: 0,
+                    }));
                 }
-                HealthStatus::Up => {}
             }
-            reports.push(entry);
         }
-        HealthReport {
-            status: aggregate,
-            draining: self.is_draining(),
-            checks: reports,
+        HealthChecksJoin {
+            checks,
+            pending,
+            reports,
+            remaining,
+            timeout_dur: Duration::from_millis(check_timeout_ms.max(1)),
+            draining,
+            started: None,
+            deadline: None,
         }
+        .await
     }
 
     /// Evaluates all registered checks concurrently with `check_timeout_ms` and optional snapshot cache.
@@ -402,8 +487,10 @@ impl HealthRegistry {
                 checks: Vec::new(),
             };
         }
-        if cache_ttl_ms > 0
-            && let Ok(guard) = cache.read()
+        if cache_ttl_ms == 0 {
+            return self.run_checks(checks, check_timeout_ms).await;
+        }
+        if let Ok(guard) = cache.read()
             && let Some(snapshot) = guard.as_ref()
             && snapshot.captured_at.elapsed() <= Duration::from_millis(cache_ttl_ms)
         {
