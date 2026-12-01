@@ -20,4 +20,6 @@ thread_local! {
     /// Thread-local pool of reusable route parameter key/value string pairs.
     pub(crate) static ROUTE_PARAM_POOL: RefCell<Vec<(String, String)>> =
         const { RefCell::new(Vec::new()) };
+    /// Thread-local pool of reusable request attribute key strings.
+    pub(crate) static ATTR_KEY_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }

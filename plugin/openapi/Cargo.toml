@@ -1,0 +1,21 @@
+[package]
+name = "hyperlane-plugin-openapi"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """An OpenAPI 3.1.0 specification builder and zero-allocation interactive API docs plugin for the Hyperlane framework serving ETag-cached /openapi.json (with 304 support) and a self-contained zero-CDN /docs explorer."""
+keywords = ["http", "openapi", "swagger", "docs", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+lombok-macros = { workspace = true }

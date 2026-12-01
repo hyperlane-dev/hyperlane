@@ -1,0 +1,445 @@
+use super::*;
+
+/// Default construction for [`MaintenanceConfig`].
+impl Default for MaintenanceConfig {
+    /// Builds an active default [`MaintenanceConfig`] with JSON `503` wire templates.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            initial_mode: MaintenanceMode::Active,
+            exempt_paths: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            bypass_header: DEFAULT_BYPASS_HEADER.to_owned(),
+            bypass_tokens: Vec::new(),
+            status: HttpStatus::ServiceUnavailable,
+            retry_after_secs: Some(DEFAULT_RETRY_AFTER_SECS),
+            content_type: DEFAULT_MAINTENANCE_CONTENT_TYPE.to_owned(),
+            maintenance_body: DEFAULT_MAINTENANCE_BODY.to_vec(),
+            read_only_body: DEFAULT_READ_ONLY_BODY.to_vec(),
+        }
+    }
+}
+
+/// Fluent builder helpers for [`MaintenanceConfig`].
+impl MaintenanceConfig {
+    /// Sets the initial operating mode.
+    ///
+    /// # Arguments
+    ///
+    /// - `MaintenanceMode` - Initial mode on plugin initialization.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_initial_mode(mut self, mode: MaintenanceMode) -> Self {
+        self.set_initial_mode(mode);
+        self
+    }
+
+    /// Sets exact exempt paths that bypass maintenance enforcement.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of exact paths.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_paths<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_paths(paths.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Sets segment-bounded path prefixes exempted from maintenance enforcement.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of path prefixes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Configures the bypass header name and allowed secret tokens.
+    ///
+    /// # Arguments
+    ///
+    /// - `H` - Bypass header name.
+    /// - `I` - Iterator of secret bypass tokens.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_bypass_tokens<H, I, S>(mut self, header_name: H, tokens: I) -> Self
+    where
+        H: Into<String>,
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_bypass_header(header_name.into())
+            .set_bypass_tokens(tokens.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Configures the optional `Retry-After` header duration in seconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<u64>` - Seconds until retry, or `None` to omit `Retry-After`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_retry_after_secs(mut self, secs: Option<u64>) -> Self {
+        self.set_retry_after_secs(secs);
+        self
+    }
+
+    /// Configures custom rejection bodies and `Content-Type`.
+    ///
+    /// # Arguments
+    ///
+    /// - `C` - Content-Type header value.
+    /// - `B1` - Full maintenance rejection body.
+    /// - `B2` - Read-only rejection body.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_bodies<C, B1, B2>(
+        mut self,
+        content_type: C,
+        maintenance_body: B1,
+        read_only_body: B2,
+    ) -> Self
+    where
+        C: Into<String>,
+        B1: Into<Vec<u8>>,
+        B2: Into<Vec<u8>>,
+    {
+        self.set_content_type(content_type.into())
+            .set_maintenance_body(maintenance_body.into())
+            .set_read_only_body(read_only_body.into());
+        self
+    }
+}
+
+/// Compiled evaluation and runtime switching methods for [`MaintenancePlugin`].
+impl MaintenancePlugin {
+    /// Compiles a standalone [`MaintenancePlugin`] from `config`.
+    ///
+    /// # Arguments
+    ///
+    /// - `MaintenanceConfig` - Maintenance policy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled lock-free maintenance gate.
+    pub fn new(config: MaintenanceConfig) -> Self {
+        let initial: u8 = mode_to_u8(config.get_initial_mode());
+        let bypass_header_lower: String = config.get_bypass_header().trim().to_ascii_lowercase();
+        let bypass_tokens: Box<[Box<[u8]>]> = config
+            .get_bypass_tokens()
+            .iter()
+            .filter(|t: &&String| !t.is_empty())
+            .map(|t: &String| t.as_bytes().to_vec().into_boxed_slice())
+            .collect::<Vec<Box<[u8]>>>()
+            .into_boxed_slice();
+        let mut unique_exempt: Vec<String> = config
+            .get_exempt_paths()
+            .iter()
+            .filter(|p: &&String| !p.is_empty())
+            .cloned()
+            .collect();
+        unique_exempt.sort_unstable();
+        unique_exempt.dedup();
+        let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
+            if unique_exempt.len() <= EXEMPT_SET_THRESHOLD {
+                (unique_exempt.into_boxed_slice(), None)
+            } else {
+                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                for path in unique_exempt {
+                    set.insert(path);
+                }
+                (Box::new([]), Some(set))
+            };
+        let exempt_prefixes: Box<[String]> = config
+            .get_exempt_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let maintenance_wire: Vec<u8> = build_reject_wire(
+            config.get_status(),
+            config.get_content_type(),
+            config.try_get_retry_after_secs(),
+            config.get_maintenance_body(),
+        );
+        let read_only_wire: Vec<u8> = build_reject_wire(
+            config.get_status(),
+            config.get_content_type(),
+            config.try_get_retry_after_secs(),
+            config.get_read_only_body(),
+        );
+        Self {
+            config,
+            mode: AtomicU8::new(initial),
+            bypass_header_lower,
+            bypass_tokens,
+            exempt_small,
+            exempt_set,
+            exempt_prefixes,
+            maintenance_wire,
+            read_only_wire,
+        }
+    }
+
+    /// Initializes the global [`MaintenancePlugin`] singleton once.
+    ///
+    /// # Arguments
+    ///
+    /// - `MaintenanceConfig` - Maintenance configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the global plugin.
+    pub fn init(config: MaintenanceConfig) -> &'static Self {
+        MAINTENANCE_PLUGIN.get_or_init(|| Self::new(config))
+    }
+
+    /// Returns the initialized global [`MaintenancePlugin`], if configured.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        MAINTENANCE_PLUGIN.get()
+    }
+
+    /// Returns the retained source configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&MaintenanceConfig` - Source configuration.
+    pub fn get_config(&self) -> &MaintenanceConfig {
+        let Self { config, .. } = self;
+        config
+    }
+
+    /// Reads the current live [`MaintenanceMode`] with lock-free atomic acquire semantics.
+    ///
+    /// # Returns
+    ///
+    /// - `MaintenanceMode` - Active operating mode.
+    #[inline(always)]
+    pub fn current_mode(&self) -> MaintenanceMode {
+        let Self { mode, .. } = self;
+        mode_from_u8(mode.load(Ordering::Acquire))
+    }
+
+    /// Atomically switches the live [`MaintenanceMode`] without restarting the server.
+    ///
+    /// # Arguments
+    ///
+    /// - `MaintenanceMode` - New operating mode.
+    #[inline(always)]
+    pub fn set_mode(&self, next: MaintenanceMode) {
+        let Self { mode, .. } = self;
+        mode.store(mode_to_u8(next), Ordering::Release);
+    }
+
+    /// Convenience helper updating the global singleton mode when initialized.
+    ///
+    /// # Arguments
+    ///
+    /// - `MaintenanceMode` - New operating mode.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the global plugin was initialized and updated.
+    pub fn switch_global_mode(next: MaintenanceMode) -> bool {
+        if let Some(plugin) = Self::get() {
+            plugin.set_mode(next);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reports whether `path` matches an exempt exact path or prefix.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when exempted.
+    #[inline]
+    pub fn is_path_exempt(&self, path: &str) -> bool {
+        let Self {
+            exempt_small,
+            exempt_set,
+            exempt_prefixes,
+            ..
+        } = self;
+        for exact in exempt_small.iter() {
+            if exact.as_str() == path {
+                return true;
+            }
+        }
+        if let Some(set) = exempt_set
+            && set.contains(path)
+        {
+            return true;
+        }
+        exempt_prefixes
+            .iter()
+            .any(|prefix: &String| path_matches_prefix(path, prefix))
+    }
+
+    /// Reports whether `request` presents a valid bypass secret token.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when a configured bypass token matches in constant time.
+    #[inline]
+    pub fn has_valid_bypass_token(&self, request: &Request) -> bool {
+        let Self {
+            bypass_header_lower,
+            bypass_tokens,
+            ..
+        } = self;
+        if bypass_tokens.is_empty() || bypass_header_lower.is_empty() {
+            return false;
+        }
+        let Some(values) = request.get_headers().get(bypass_header_lower.as_str()) else {
+            return false;
+        };
+        let Some(candidate) = values.back() else {
+            return false;
+        };
+        let cand_bytes: &[u8] = candidate.trim().as_bytes();
+        let mut matched: bool = false;
+        for secret in bypass_tokens.iter() {
+            matched |= constant_time_eq(cand_bytes, secret);
+        }
+        matched
+    }
+
+    /// Evaluates whether `request` is allowed, bypassed, or rejected.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `MaintenanceDecision` - Admission decision.
+    #[inline]
+    pub fn evaluate(&self, request: &Request) -> MaintenanceDecision {
+        let current: MaintenanceMode = self.current_mode();
+        if current == MaintenanceMode::Active {
+            return MaintenanceDecision::Allow;
+        }
+        if current == MaintenanceMode::ReadOnly && is_read_only_method(request.get_method()) {
+            return MaintenanceDecision::Allow;
+        }
+        if self.is_path_exempt(request.get_path()) || self.has_valid_bypass_token(request) {
+            return MaintenanceDecision::Bypassed;
+        }
+        match current {
+            MaintenanceMode::ReadOnly => MaintenanceDecision::RejectReadOnly,
+            MaintenanceMode::Maintenance => MaintenanceDecision::RejectMaintenance,
+            MaintenanceMode::Active => MaintenanceDecision::Allow,
+        }
+    }
+
+    /// Returns the prebuilt rejection wire bytes for a rejected [`MaintenanceDecision`].
+    ///
+    /// # Arguments
+    ///
+    /// - `MaintenanceDecision` - Rejection decision.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Pre-serialized HTTP wire bytes.
+    #[inline]
+    pub fn reject_wire(&self, decision: MaintenanceDecision) -> &[u8] {
+        let Self {
+            maintenance_wire,
+            read_only_wire,
+            ..
+        } = self;
+        match decision {
+            MaintenanceDecision::RejectReadOnly => read_only_wire,
+            _ => maintenance_wire,
+        }
+    }
+}
+
+/// Implements [`ServerHook`] for [`MaintenanceHook`].
+impl ServerHook for MaintenanceHook {
+    /// Constructs a per-request [`MaintenanceHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Fast-path checks the atomic maintenance mode and short-circuits blocked requests with prebuilt `503` wire bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` when admitted; `Status::Reject` when blocked.
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = MaintenancePlugin::get() else {
+            return Status::Continue;
+        };
+        let decision: MaintenanceDecision = plugin.evaluate(ctx.get_request());
+        match decision {
+            MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Status::Continue,
+            MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => {
+                let wire: &[u8] = plugin.reject_wire(decision);
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                Status::Reject
+            }
+        }
+    }
+}

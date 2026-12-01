@@ -1,0 +1,352 @@
+use super::*;
+
+/// Default construction for [`CompressionConfig`].
+impl Default for CompressionConfig {
+    /// Constructs a full-duplex compression config with `1024`-byte threshold and `16 MiB` decode cap.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            decompress_requests: true,
+            reject_unknown_encoding: true,
+            max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+            compress_responses: true,
+            min_body_bytes: DEFAULT_MIN_COMPRESS_BYTES,
+            enable_brotli: true,
+            enable_gzip: true,
+            enable_deflate: true,
+            skip_mime_prefixes: DEFAULT_SKIP_MIME_PREFIXES
+                .iter()
+                .map(|s: &&str| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+/// Fluent builder helpers for [`CompressionConfig`].
+impl CompressionConfig {
+    /// Enables or disables inbound request body decompression.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Enable request decompression.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_decompress_requests(mut self, enabled: bool) -> Self {
+        self.set_decompress_requests(enabled);
+        self
+    }
+
+    /// Sets the maximum decompressed request body size in bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Upper bound on decompressed bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_decompressed_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_max_decompressed_bytes(max_bytes);
+        self
+    }
+
+    /// Sets the minimum response body length eligible for compression.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Minimum body size in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_min_body_bytes(mut self, min_bytes: usize) -> Self {
+        self.set_min_body_bytes(min_bytes);
+        self
+    }
+
+    /// Enables or disables Brotli, Gzip, and Deflate response codecs.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Enable Brotli.
+    /// - `bool` - Enable Gzip.
+    /// - `bool` - Enable Deflate.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_codecs(mut self, brotli: bool, gzip: bool, deflate: bool) -> Self {
+        self.set_enable_brotli(brotli)
+            .set_enable_gzip(gzip)
+            .set_enable_deflate(deflate);
+        self
+    }
+}
+
+/// Request decompression and response negotiation methods for [`CompressionPlugin`].
+impl CompressionPlugin {
+    /// Compiles a standalone [`CompressionPlugin`] from `config`.
+    ///
+    /// # Arguments
+    ///
+    /// - `CompressionConfig` - Compression configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled compression plugin.
+    pub fn new(config: CompressionConfig) -> Self {
+        let skip_mime_lower: Box<[String]> = config
+            .get_skip_mime_prefixes()
+            .iter()
+            .map(|s: &String| s.trim().to_ascii_lowercase())
+            .filter(|s: &String| !s.is_empty())
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let mut r415: Response = Response::default();
+        r415.set_status_code(HttpStatus::UnsupportedMediaType.code())
+            .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
+            .set_body(DEFAULT_UNSUPPORTED_ENCODING_BODY);
+        let unsupported_wire: Vec<u8> = r415.build();
+        let mut r413: Response = Response::default();
+        r413.set_status_code(HttpStatus::PayloadTooLarge.code())
+            .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
+            .set_body(DEFAULT_DECOMPRESS_LIMIT_BODY);
+        let limit_wire: Vec<u8> = r413.build();
+        Self {
+            config,
+            skip_mime_lower,
+            unsupported_wire,
+            limit_wire,
+        }
+    }
+
+    /// Initializes the global [`CompressionPlugin`] singleton once.
+    ///
+    /// # Arguments
+    ///
+    /// - `CompressionConfig` - Compression configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the global plugin.
+    pub fn init(config: CompressionConfig) -> &'static Self {
+        COMPRESSION_PLUGIN.get_or_init(|| Self::new(config))
+    }
+
+    /// Returns the initialized global [`CompressionPlugin`], if configured.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        COMPRESSION_PLUGIN.get()
+    }
+
+    /// Decompresses `request` in place when it carries a supported `Content-Encoding`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Request` - Incoming mutable HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<bool, HttpStatus>` - `Ok(true)` if decompressed, `Ok(false)` if untouched, or `Err(413 | 415)`.
+    pub fn decompress_request(&self, request: &mut Request) -> Result<bool, HttpStatus> {
+        let Self { config, .. } = self;
+        if !config.get_decompress_requests() || request.get_body().is_empty() {
+            return Ok(false);
+        }
+        let encoding_raw: String = match request
+            .get_headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+        {
+            Some(v) => v.trim().to_owned(),
+            None => return Ok(false),
+        };
+        if encoding_raw.is_empty() || encoding_raw.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
+            return Ok(false);
+        }
+        let codec: Compress = encoding_raw.parse::<Compress>().unwrap_or_default();
+        if codec.is_unknown() {
+            if config.get_reject_unknown_encoding() {
+                return Err(HttpStatus::UnsupportedMediaType);
+            }
+            return Ok(false);
+        }
+        let decoded: Cow<'_, [u8]> = codec.decode(request.get_body(), DEFAULT_DECODE_BUFFER_SIZE);
+        let max_bytes: usize = config.get_max_decompressed_bytes();
+        if max_bytes > 0 && decoded.len() > max_bytes {
+            return Err(HttpStatus::PayloadTooLarge);
+        }
+        let owned: Vec<u8> = decoded.into_owned();
+        let new_len: usize = owned.len();
+        request.set_body(owned);
+        let _: Option<VecDeque<String>> = request.get_mut_headers().remove(CONTENT_ENCODING);
+        let mut cl_deque: VecDeque<String> = VecDeque::with_capacity(1);
+        cl_deque.push_back(new_len.to_string());
+        let _: Option<VecDeque<String>> = request
+            .get_mut_headers()
+            .insert(CONTENT_LENGTH.to_owned(), cl_deque);
+        Ok(true)
+    }
+
+    /// Applies response `Content-Encoding` negotiation and `Vary` merging onto `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if a content coding was selected and applied.
+    #[inline]
+    pub fn apply_response_compression(&self, ctx: &mut Context) -> bool {
+        let Self {
+            config,
+            skip_mime_lower,
+            ..
+        } = self;
+        if !config.get_compress_responses() {
+            return false;
+        }
+        let response: &Response = ctx.get_response();
+        if status_has_no_body(response.get_status_code())
+            || response.get_body().len() < config.get_min_body_bytes()
+        {
+            return false;
+        }
+        let resp_headers: &ResponseHeaders = response.get_headers();
+        if resp_headers.contains_key(CONTENT_ENCODING) {
+            return false;
+        }
+        if let Some(cc) = resp_headers
+            .get(CACHE_CONTROL)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            && has_no_transform(cc)
+        {
+            return false;
+        }
+        if let Some(ct) = resp_headers
+            .get(CONTENT_TYPE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            && is_mime_excluded(ct, skip_mime_lower)
+        {
+            return false;
+        }
+        let Some(coding) = negotiate_response_coding(
+            ctx.get_request(),
+            config.get_enable_brotli(),
+            config.get_enable_gzip(),
+            config.get_enable_deflate(),
+        ) else {
+            return false;
+        };
+        let response_mut: &mut Response = ctx.get_mut_response();
+        if !response_mut.get_headers().contains_key(VARY) {
+            response_mut.set_headers_batch(&[
+                (CONTENT_ENCODING, coding.as_str()),
+                (VARY, VARY_ACCEPT_ENCODING),
+            ]);
+        } else {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+            ensure_vary_accept_encoding(response_mut);
+        }
+        true
+    }
+}
+
+/// Implements [`ServerHook`] for [`CompressionRequestHook`].
+impl ServerHook for CompressionRequestHook {
+    /// Constructs a per-request [`CompressionRequestHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Decompresses inbound compressed request bodies with size and codec safety guards.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` on success; `Status::Reject` on `413` or `415`.
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CompressionPlugin::get() else {
+            return Status::Continue;
+        };
+        match plugin.decompress_request(ctx.get_mut_request()) {
+            Ok(_) => Status::Continue,
+            Err(HttpStatus::UnsupportedMediaType) => {
+                let CompressionPlugin {
+                    unsupported_wire, ..
+                } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(unsupported_wire).await;
+                Status::Reject
+            }
+            Err(_) => {
+                let CompressionPlugin { limit_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(limit_wire).await;
+                Status::Reject
+            }
+        }
+    }
+}
+
+/// Implements [`ServerHook`] for [`CompressionResponseHook`].
+impl ServerHook for CompressionResponseHook {
+    /// Constructs a per-response [`CompressionResponseHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Negotiates response content-encoding and ensures `Vary: Accept-Encoding`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    #[inline(always)]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = CompressionPlugin::get() else {
+            return Status::Continue;
+        };
+        let _: bool = plugin.apply_response_compression(ctx);
+        Status::Continue
+    }
+}

@@ -27,6 +27,9 @@ pub(crate) const MAX_POOLED_HEADER_VALUE_CAPACITY: usize = B_4;
 /// Size of the stack-allocated read buffer used by the zero-pool HTTP/1.1 fast path.
 pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE;
 
+/// Maximum coalesced outbound response bytes buffered while pipelined input remains queued.
+pub(crate) const PIPELINED_WRITE_FLUSH_THRESHOLD: usize = 16 * 1024;
+
 /// Number of staggered phase buckets in the shared WebSocket idle heartbeat wheel.
 pub(crate) const WS_HEARTBEAT_BUCKETS: usize = 16;
 

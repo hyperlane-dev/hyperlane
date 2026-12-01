@@ -1,0 +1,34 @@
+//! hyperlane-plugin-env
+//!
+//! Zero-dependency `.env` parser, layered typed environment configuration
+//! loader, redacting [`SecretValue`] wrapper, and `HYPERLANE_*` [`ServerConfig`]
+//! builder for Hyperlane.
+
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#static;
+mod r#struct;
+
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+
+pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+
+pub(crate) use r#static::*;
+
+use std::{
+    collections::BTreeMap,
+    env,
+    error::Error,
+    fmt::{self, Debug, Display, Formatter},
+    fs, io,
+    path::Path,
+    str::{Chars, FromStr},
+    sync::OnceLock,
+    time::Duration,
+};
+
+use hyperlane::{ServerConfig, ServerProtocol, TlsConfig};

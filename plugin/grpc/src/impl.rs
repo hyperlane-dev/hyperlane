@@ -674,8 +674,7 @@ impl ServerHook for GrpcHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(&[] as &[u8]);
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         let req_encoding: Compress =
@@ -693,15 +692,21 @@ impl ServerHook for GrpcHook {
                 config,
             )
             .await;
-        let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
+        let is_h2: bool = ctx.get_request().get_version().is_http2();
+        let can_fast_wire: bool = (is_h2 || ctx.get_request().get_version().is_http1_1())
             && ctx.get_response().get_headers().is_empty()
             && encoded_msg.is_empty()
             && matches!(config.get_compression(), Compress::Unknown);
         if can_fast_wire {
+            let wire_prefix: &[u8] = if is_h2 {
+                GRPC_WIRE_H2_PREFIX
+            } else {
+                GRPC_WIRE_PREFIX
+            };
             let status_bytes: &[u8] = status.code_str().as_bytes();
             let mut len_buf: [u8; GRPC_LEN_STACK_BUF] = [0u8; GRPC_LEN_STACK_BUF];
             let len_bytes: &[u8] = format_usize_stack(wire_body.len(), &mut len_buf);
-            let total_len: usize = GRPC_WIRE_PREFIX.len()
+            let total_len: usize = wire_prefix.len()
                 + status_bytes.len()
                 + GRPC_WIRE_CL.len()
                 + len_bytes.len()
@@ -710,8 +715,8 @@ impl ServerHook for GrpcHook {
             if total_len <= GRPC_WIRE_FAST_STACK_CAP {
                 let mut stack: [u8; GRPC_WIRE_FAST_STACK_CAP] = [0u8; GRPC_WIRE_FAST_STACK_CAP];
                 let mut off: usize = 0;
-                stack[off..off + GRPC_WIRE_PREFIX.len()].copy_from_slice(GRPC_WIRE_PREFIX);
-                off += GRPC_WIRE_PREFIX.len();
+                stack[off..off + wire_prefix.len()].copy_from_slice(wire_prefix);
+                off += wire_prefix.len();
                 stack[off..off + status_bytes.len()].copy_from_slice(status_bytes);
                 off += status_bytes.len();
                 stack[off..off + GRPC_WIRE_CL.len()].copy_from_slice(GRPC_WIRE_CL);
@@ -727,8 +732,8 @@ impl ServerHook for GrpcHook {
             if total_len <= GRPC_WIRE_STACK_CAP {
                 let mut stack: [u8; GRPC_WIRE_STACK_CAP] = [0u8; GRPC_WIRE_STACK_CAP];
                 let mut off: usize = 0;
-                stack[off..off + GRPC_WIRE_PREFIX.len()].copy_from_slice(GRPC_WIRE_PREFIX);
-                off += GRPC_WIRE_PREFIX.len();
+                stack[off..off + wire_prefix.len()].copy_from_slice(wire_prefix);
+                off += wire_prefix.len();
                 stack[off..off + status_bytes.len()].copy_from_slice(status_bytes);
                 off += status_bytes.len();
                 stack[off..off + GRPC_WIRE_CL.len()].copy_from_slice(GRPC_WIRE_CL);
@@ -754,8 +759,7 @@ impl ServerHook for GrpcHook {
         if !matches!(config.get_compression(), Compress::Unknown) && status == GrpcStatus::Ok {
             response.set_header(GRPC_ENCODING_HEADER, config.get_compression().as_str());
         }
-        let wire: Vec<u8> = response.build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }

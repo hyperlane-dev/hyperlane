@@ -2,6 +2,7 @@
 //!
 //! An HTTP request library providing client-side HTTP request construction and response parsing.
 
+mod client;
 mod common;
 mod pool;
 mod protocol;
@@ -14,7 +15,7 @@ mod utils;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {request::*, response::*};
+pub use {client::*, request::*, response::*};
 
 pub use http_type::{
     ACCEPT, ACCEPT_ANY, BR_BYTES, COLON_U8, CONTENT_LENGTH, CONTENT_TYPE, Compress, ContentType,
@@ -27,11 +28,11 @@ pub use std::{
     cmp,
     collections::{HashMap, HashSet, VecDeque},
     fmt::{self, Debug, Display, Formatter},
-    io::{self, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     mem,
     net::{Ipv4Addr, Ipv6Addr, TcpStream},
     pin::Pin,
-    str::from_utf8,
+    str::{Utf8Error, from_utf8},
     string::FromUtf8Error,
     sync::Arc,
     task::{Context, Poll},
@@ -57,13 +58,18 @@ pub use lombok_macros::*;
 pub(crate) use {pool::*, protocol::*, tls::*};
 
 use std::{
+    array,
     borrow::Cow,
     cell::{RefCell, RefMut},
+    future::poll_fn,
     mem::MaybeUninit,
     net::{SocketAddr, ToSocketAddrs},
     slice,
     str::from_utf8_unchecked,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, MutexGuard, OnceLock, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     thread,
     time::Instant,
 };
@@ -71,8 +77,11 @@ use std::{
 use {
     bytes::Bytes,
     core::hash::BuildHasherDefault,
-    h2::{RecvStream, client::SendRequest},
-    http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri, request::Builder},
+    h2::{
+        RecvStream, SendStream,
+        client::{Builder, SendRequest},
+    },
+    http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri},
     http_type::{
         BodyPart, CLOSE, COMMA_U8, CONNECT, CONNECTION, COOKIE, CookieBuilder, DEFAULT_HTTP_PATH,
         DELETE, GET, HEAD, HTTP_VERSION_1_0, HTTP_VERSION_1_1, HTTP_VERSION_2, KEEP_ALIVE, OPTIONS,

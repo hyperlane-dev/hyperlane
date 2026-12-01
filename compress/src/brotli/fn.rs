@@ -75,6 +75,68 @@ where
     });
 }
 
+/// Appends a Brotli-compressed representation of `data` directly into `out`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Uncompressed input bytes.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` when compression succeeded; `false` on error.
+pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let start_len: usize = out.len();
+    let lgwin: u32 = data
+        .len()
+        .saturating_add(BROTLI_WINDOW_GAP)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(BROTLI_MIN_WINDOW_BITS, BROTLI_DEFAULT_WINDOW_BITS);
+    let mut guard: BrotliEncoderGuard =
+        BrotliEncoderGuard(BrotliEncoderStateStruct::new(BrotliTlAlloc));
+    let BrotliEncoderGuard(state) = &mut guard;
+    state.set_parameter(
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        BROTLI_DEFAULT_QUALITY,
+    );
+    state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, lgwin);
+    let size_hint: u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, size_hint);
+    let mut available_in: usize = data.len();
+    let mut input_offset: usize = 0;
+    let mut total_out: Option<usize> = Some(0);
+    let mut scratch: [u8; BROTLI_ENCODE_SCRATCH_LEN] = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
+    loop {
+        let mut available_out: usize = scratch.len();
+        let mut output_offset: usize = 0;
+        let ok: bool = state.compress_stream(
+            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+            &mut available_in,
+            data,
+            &mut input_offset,
+            &mut available_out,
+            &mut scratch,
+            &mut output_offset,
+            &mut total_out,
+            &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
+                  _: &mut [StaticCommand],
+                  _: InputPair<'_>,
+                  _: &mut BrotliTlAlloc| {},
+        );
+        if !ok {
+            out.truncate(start_len);
+            return false;
+        }
+        if output_offset > 0 {
+            out.extend_from_slice(&scratch[..output_offset]);
+        }
+        if state.is_finished() {
+            return true;
+        }
+    }
+}
+
 /// Compresses the given data using the Brotli compression algorithm.
 ///
 /// The bytes are compressed through `BrotliEncoderStateStruct` backed by a thread-local buffer

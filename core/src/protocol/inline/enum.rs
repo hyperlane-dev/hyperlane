@@ -17,11 +17,26 @@ pub(crate) enum InlinePollState {
     Done,
 }
 
+/// Result of fused construction and first poll of an inline [`ServerHook`] future.
+pub(crate) enum InlineStartOutcome {
+    /// The future completed synchronously on its first poll and has already been dropped.
+    Ready(Status),
+    /// The future returned `Poll::Pending` and remains pinned in caller inline storage.
+    PendingInline {
+        /// Polls the in-place future stored at the storage base address.
+        poll_fn: InlinePollFn,
+        /// Drops the in-place future stored at the storage base address.
+        drop_fn: unsafe fn(*mut u8),
+    },
+    /// The future exceeded inline storage capacity and returned `Poll::Pending` while boxed.
+    PendingBoxed(FutureBox<Status>),
+}
+
 /// Dispatch representation of a registered hook resolved once at server startup.
 #[derive(Clone)]
 pub(crate) enum CompiledHook {
-    /// Hook created via [`Hook::factory`] that can be constructed inline without `Box::pin`.
-    Inline(InlineInitFn),
+    /// Hook created via [`Hook::factory`] that can be started inline without `Box::pin`.
+    Inline(InlineStartFn),
     /// Arbitrary user-supplied [`ServerHookHandler`] closure.
     Dynamic(ServerHookHandler),
 }

@@ -40,7 +40,9 @@ pub(crate) fn prepare_h2_request(
     let mut header_count: usize = 0;
     let mut header_error: Option<RequestError> = None;
     let target_headers: &mut RequestHeaders = request.get_mut_headers();
-    let forbidden_res: Result<(), RequestError> =
+    let forbidden_res: Result<(), RequestError> = if parts.headers.is_empty() {
+        Ok(())
+    } else {
         PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
             let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
             for (name, value) in parts.headers.iter() {
@@ -141,7 +143,8 @@ pub(crate) fn prepare_h2_request(
                 insert_pooled_map_entry(target_headers, &mut pool_guard, key, val_str);
             }
             Ok(())
-        });
+        })
+    };
     forbidden_res?;
     if let Some(error) = cl_error {
         return Err(error);

@@ -20,4 +20,6 @@ thread_local! {
     /// against each other inside the allocator.
     pub(crate) static HEADER_ENTRY_POOL: RefCell<Vec<(String, VecDeque<String>)>> =
         const { RefCell::new(Vec::new()) };
+    /// Thread-local pool of reusable scratch buffers for zero-allocation response body compression.
+    pub(crate) static COMPRESS_BODY_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }

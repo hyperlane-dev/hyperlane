@@ -140,6 +140,27 @@ pub(crate) fn decompress_raw_into(data: &[u8], out: &mut Vec<u8>) -> Option<usiz
     })
 }
 
+/// Appends a raw Deflate-compressed representation of `data` directly into `out`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Uncompressed input bytes.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` when compression succeeded; `false` on error.
+#[inline]
+pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let start_len: usize = out.len();
+    out.reserve(data.len().saturating_add(16).max(32));
+    if !compress_raw_into(data, out) {
+        out.truncate(start_len);
+        return false;
+    }
+    true
+}
+
 /// Compresses the given data using the Deflate compression algorithm.
 ///
 /// This function takes a byte slice of data and compresses it using the Deflate compression algorithm.

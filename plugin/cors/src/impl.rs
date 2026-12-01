@@ -531,92 +531,59 @@ impl CompiledCors {
         };
         let response: &mut Response = ctx.get_mut_response();
         if response.get_headers().is_empty() {
-            let headers: &mut ResponseHeaders = response.get_mut_headers();
             if is_preflight {
-                let mut cap: usize = 2;
-                if allow_credentials {
-                    cap += 1;
-                }
-                if !methods_header.is_empty() {
-                    cap += 1;
-                }
-                if headers_header.is_some() || req_headers.is_some() {
-                    cap += 1;
-                }
-                if max_age_header.is_some() {
-                    cap += 1;
-                }
-                if wants_private_net {
-                    cap += 1;
-                }
-                headers.reserve(cap);
                 if is_wildcard || is_valid_cors_header_value(allow_origin_str) {
-                    insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                    response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
                 }
                 if allow_credentials {
-                    insert_fresh_header(
-                        headers,
-                        ACCESS_CONTROL_ALLOW_CREDENTIALS,
-                        HEADER_VALUE_TRUE,
-                    );
+                    response.set_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
                 }
                 if !methods_header.is_empty() {
-                    insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_METHODS, methods_header);
+                    response.set_header(ACCESS_CONTROL_ALLOW_METHODS, methods_header.as_str());
                 }
                 if let Some(fixed_headers) = headers_header {
-                    insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_HEADERS, fixed_headers);
+                    response.set_header(ACCESS_CONTROL_ALLOW_HEADERS, fixed_headers.as_str());
                 } else if let Some(requested) = req_headers
                     && is_valid_cors_header_value(&requested)
                 {
-                    headers.insert(
-                        ACCESS_CONTROL_ALLOW_HEADERS.to_owned(),
-                        VecDeque::from([requested]),
-                    );
+                    response.set_header(ACCESS_CONTROL_ALLOW_HEADERS, requested.as_str());
                 }
                 if let Some(max_age) = max_age_header {
-                    insert_fresh_header(headers, ACCESS_CONTROL_MAX_AGE, max_age);
+                    response.set_header(ACCESS_CONTROL_MAX_AGE, max_age.as_str());
                 }
                 if wants_private_net {
-                    insert_fresh_header(
-                        headers,
-                        ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK,
-                        HEADER_VALUE_TRUE,
-                    );
+                    response.set_header(ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK, HEADER_VALUE_TRUE);
                 }
                 let preflight_vary: &str = if *vary_origin {
                     VARY_PREFLIGHT_WITH_ORIGIN
                 } else {
                     VARY_PREFLIGHT_WITHOUT_ORIGIN
                 };
-                insert_fresh_header(headers, VARY, preflight_vary);
+                response.set_header(VARY, preflight_vary);
                 response
                     .set_status_code(HttpStatus::NoContent.code())
                     .set_body(&[] as &[u8]);
                 return true;
             }
-            let mut cap: usize = 1;
-            if allow_credentials {
-                cap += 1;
-            }
-            if *vary_origin {
-                cap += 1;
-            }
-            if expose_header.is_some() {
-                cap += 1;
-            }
-            headers.reserve(cap);
+            let mut batch: [(&str, &str); 4] = [("", ""); 4];
+            let mut batch_len: usize = 0;
             if is_wildcard || is_valid_cors_header_value(allow_origin_str) {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch_len += 1;
             }
             if allow_credentials {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch_len += 1;
             }
             if *vary_origin {
-                insert_fresh_header(headers, VARY, VARY_ORIGIN);
+                batch[batch_len] = (VARY, VARY_ORIGIN);
+                batch_len += 1;
             }
             if let Some(expose) = expose_header {
-                insert_fresh_header(headers, ACCESS_CONTROL_EXPOSE_HEADERS, expose);
+                batch[batch_len] = (ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str());
+                batch_len += 1;
             }
+            response.set_headers_batch(&batch[..batch_len]);
             return false;
         }
         response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
@@ -711,30 +678,25 @@ impl CompiledCors {
         };
         let response: &mut Response = ctx.get_mut_response();
         if response.get_headers().is_empty() {
-            let headers: &mut ResponseHeaders = response.get_mut_headers();
-            let mut cap: usize = 1;
-            if *vary_origin {
-                cap += 1;
-            }
-            if allow_credentials {
-                cap += 1;
-            }
-            if expose_header.is_some() {
-                cap += 1;
-            }
-            headers.reserve(cap);
+            let mut batch: [(&str, &str); 4] = [("", ""); 4];
+            let mut batch_len: usize = 0;
             if is_wildcard || is_valid_cors_header_value(allow_origin_str) {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch_len += 1;
             }
             if *vary_origin {
-                insert_fresh_header(headers, VARY, VARY_ORIGIN);
+                batch[batch_len] = (VARY, VARY_ORIGIN);
+                batch_len += 1;
             }
             if allow_credentials {
-                insert_fresh_header(headers, ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch_len += 1;
             }
             if let Some(expose) = expose_header {
-                insert_fresh_header(headers, ACCESS_CONTROL_EXPOSE_HEADERS, expose);
+                batch[batch_len] = (ACCESS_CONTROL_EXPOSE_HEADERS, expose.as_str());
+                batch_len += 1;
             }
+            response.set_headers_batch(&batch[..batch_len]);
             return;
         }
         response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
@@ -932,8 +894,7 @@ impl ServerHook for CorsRequestHook {
             return Status::Reject;
         }
         if compiled.apply_request(ctx) {
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         Status::Continue

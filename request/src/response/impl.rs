@@ -175,10 +175,16 @@ impl HttpResponse {
                 let value_bytes: &[u8] = &line[value_start..];
                 if let (Ok(key_str), Ok(value_str)) = (from_utf8(key_bytes), from_utf8(value_bytes))
                 {
-                    headers.insert(
-                        key_str.trim().to_ascii_lowercase(),
-                        value_str.trim().to_owned(),
-                    );
+                    let key_owned: String = key_str.trim().to_ascii_lowercase();
+                    let val_trimmed: &str = value_str.trim();
+                    if key_owned == SET_COOKIE
+                        && let Some(existing) = headers.get_mut(SET_COOKIE)
+                    {
+                        existing.push(SET_COOKIE_DELIMITER);
+                        existing.push_str(val_trimmed);
+                    } else {
+                        headers.insert(key_owned, val_trimmed.to_owned());
+                    }
                 }
             }
             pos = next_pos;
@@ -212,6 +218,16 @@ impl HttpResponse {
             headers,
             body,
         }
+    }
+
+    /// Was the response a 1xx informational status?
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the status code lies in the `100..200` range.
+    #[inline]
+    pub fn is_informational(&self) -> bool {
+        (100..200).contains(&self.get_status_code())
     }
 
     /// Was the response a 2xx success?
@@ -318,17 +334,96 @@ impl HttpResponse {
         from_slice(self.get_body())
     }
 
-    /// Parses cookies declared by the response's `Set-Cookie` header, when present.
+    /// Converts a `4xx` or `5xx` HTTP response into an error while returning `1xx`–`3xx` responses unchanged.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RequestError>` - `Ok(self)` for status codes `< 400`, or `Err(RequestError)` otherwise.
+    #[inline]
+    pub fn error_for_status(self) -> Result<Self, RequestError> {
+        let code: usize = self.get_status_code();
+        if code >= 400 {
+            return Err(RequestError::Request(format!(
+                "HTTP status error: {code} {}",
+                self.get_reason_phrase()
+            )));
+        }
+        Ok(self)
+    }
+
+    /// Returns the `Content-Type` response header value when present.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - `Content-Type` header value, if present.
+    #[inline]
+    pub fn content_type(&self) -> Option<&str> {
+        self.get_header(CONTENT_TYPE)
+    }
+
+    /// Returns the parsed decimal `Content-Length` header value when present and valid.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Declared byte length, if present and valid.
+    #[inline]
+    pub fn content_length(&self) -> Option<usize> {
+        self.get_header(CONTENT_LENGTH)?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    }
+
+    /// Returns the `Location` response header value when present.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Redirect or created-resource `Location` header, if present.
+    #[inline]
+    pub fn location(&self) -> Option<&str> {
+        self.get_header(LOCATION)
+    }
+
+    /// Borrows the response body as a strict UTF-8 `&str` without allocating.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<&str, Utf8Error>` - Borrowed UTF-8 body text or decoding error.
+    #[inline]
+    pub fn text_strict(&self) -> Result<&str, Utf8Error> {
+        from_utf8(self.get_body())
+    }
+
+    /// Returns all raw `Set-Cookie` header lines received on this response.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<&str>` - Every individual `Set-Cookie` header value in arrival order.
+    pub fn set_cookies(&self) -> Vec<&str> {
+        let Some(raw) = self.get_header(SET_COOKIE) else {
+            return Vec::new();
+        };
+        raw.split(SET_COOKIE_DELIMITER)
+            .filter(|entry: &&str| !entry.is_empty())
+            .collect()
+    }
+
+    /// Parses all cookies declared by one or more `Set-Cookie` headers, when present.
     ///
     /// # Returns
     ///
     /// - `Option<HashMapXxHash3_64<String, String>>` - Parsed cookie map, or `None` when `Set-Cookie` is absent.
     pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
         let header: &str = self.get_header(SET_COOKIE)?;
-        let parsed: CookieBuilder = CookieBuilder::parse(header);
         let mut cookies: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
-        if !parsed.get_name().is_empty() {
-            cookies.insert(parsed.get_name().clone(), parsed.get_value().clone());
+        for line in header.split(SET_COOKIE_DELIMITER) {
+            if line.is_empty() {
+                continue;
+            }
+            let parsed: CookieBuilder = CookieBuilder::parse(line);
+            if !parsed.get_name().is_empty() {
+                cookies.insert(parsed.get_name().clone(), parsed.get_value().clone());
+            }
         }
         Some(cookies)
     }
@@ -373,6 +468,7 @@ impl HttpResponse {
             return;
         }
         let decoded: Vec<u8> = algo.decode(self.get_body(), buffer_size).into_owned();
-        self.set_body(decoded);
+        let Self { body, .. } = self;
+        *body = decoded;
     }
 }

@@ -34,6 +34,27 @@ pub(crate) const INVALID_HTTP_METHOD: &str = "Invalid HTTP method";
 /// Error message used when proxy credentials or target host exceed protocol limits.
 pub(crate) const PROXY_AUTH_ERROR: &str = "Invalid proxy authentication or target";
 
+/// Error message used when an HTTP CONNECT proxy rejects or aborts the tunnel handshake.
+pub(crate) const PROXY_CONNECT_FAILED: &str = "HTTP proxy CONNECT handshake failed";
+
+/// Error message used when an HTTP CONNECT proxy response head exceeds the safety cap.
+pub(crate) const PROXY_HEAD_TOO_LARGE: &str = "HTTP proxy CONNECT response head too large";
+
+/// Error message used when a SOCKS5 greeting or version check fails.
+pub(crate) const SOCKS5_HANDSHAKE_FAILED: &str = "SOCKS5 proxy handshake failed";
+
+/// Error message used when SOCKS5 username/password authentication is rejected.
+pub(crate) const SOCKS5_AUTH_FAILED: &str = "SOCKS5 proxy authentication failed";
+
+/// Error message used when a SOCKS5 proxy rejects the target CONNECT command.
+pub(crate) const SOCKS5_CONNECT_REJECTED: &str = "SOCKS5 proxy CONNECT request rejected";
+
+/// Lowercase `transfer-encoding` header name stripped on POST->GET redirect rewrites.
+pub(crate) const HEADER_TRANSFER_ENCODING: &str = "transfer-encoding";
+
+/// Lowercase `content-encoding` header name stripped on POST->GET redirect rewrites.
+pub(crate) const HEADER_CONTENT_ENCODING: &str = "content-encoding";
+
 /// Prefix of an HTTP/1.1 proxy CONNECT status line.
 pub(crate) const HTTP_CONNECT_PREFIX_1_1: &[u8] = b"HTTP/1.1 ";
 

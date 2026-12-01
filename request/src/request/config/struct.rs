@@ -8,7 +8,7 @@ use super::*;
 /// For most use cases, prefer the fluent setters on
 /// [`crate::RequestBuilder`]. This type is the underlying data passed to
 /// `HttpRequest` and is also returned by [`HttpRequest::config`].
-#[derive(Clone, Data, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct RequestConfig {
     /// Per-read buffer size in bytes.
     #[get(type(copy))]

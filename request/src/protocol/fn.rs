@@ -231,6 +231,9 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
 
 /// Serializes an HTTP/1 request directly into `out` from borrowed URL slices without extra allocations.
 ///
+/// Uses a single-tail fast path when no custom request headers are set, avoiding header map iteration
+/// and per-header branching.
+///
 /// # Arguments
 ///
 /// - `&HttpRequest` - Outgoing request with validated headers and body.
@@ -260,6 +263,85 @@ pub(crate) fn build_wire_request_parts_into(
     } else {
         request.get_body().as_slice()
     };
+    if headers.is_empty() {
+        if !is_valid_header_value(host_value.as_bytes()) {
+            return Err(RequestError::Request(INVALID_REQUEST_HEADER.to_owned()));
+        }
+        let tail: &[u8] = if request.get_config().get_keep_alive() {
+            DEFAULT_WIRE_TAIL_KEEP_ALIVE
+        } else {
+            DEFAULT_WIRE_TAIL_CLOSE
+        };
+        let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
+        let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
+            || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
+        let query_extra: usize = if query.is_empty() { 0 } else { 1 + query.len() };
+        let total_cap: usize = method_token.len()
+            + path.len()
+            + query_extra
+            + version.len()
+            + host_value.len()
+            + tail.len()
+            + body_slice.len()
+            + 64;
+        out.clear();
+        if out.capacity() < total_cap {
+            out.reserve(total_cap - out.capacity());
+        }
+        out.extend_from_slice(method_token.as_bytes());
+        out.push(SPACE_U8);
+        out.extend_from_slice(path.as_bytes());
+        if !query.is_empty() {
+            out.push(QUERY_U8);
+            out.extend_from_slice(query.as_bytes());
+        }
+        out.push(SPACE_U8);
+        out.extend_from_slice(version.as_bytes());
+        out.extend_from_slice(HTTP_BR_BYTES);
+        out.extend_from_slice(HOST.as_bytes());
+        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
+        if needs_brackets {
+            out.push(b'[');
+            out.extend_from_slice(host_value.as_bytes());
+            out.push(b']');
+        } else {
+            out.extend_from_slice(host_value.as_bytes());
+        }
+        if !is_default_port {
+            out.push(COLON_U8);
+            let mut port_digits: [u8; 5] = [0u8; 5];
+            let mut port_val: u16 = target.port;
+            let mut p_idx: usize = port_digits.len();
+            while port_val > 0 {
+                p_idx -= 1;
+                port_digits[p_idx] = ZERO_STR_U8 + (port_val % 10) as u8;
+                port_val /= 10;
+            }
+            out.extend_from_slice(&port_digits[p_idx..]);
+        }
+        out.extend_from_slice(HTTP_BR_BYTES);
+        out.extend_from_slice(CONTENT_LENGTH.as_bytes());
+        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
+        let mut digits: [u8; 20] = [0u8; 20];
+        let mut n: usize = body_slice.len();
+        let mut idx: usize = digits.len();
+        if n == 0 {
+            idx -= 1;
+            digits[idx] = ZERO_STR_U8;
+        } else {
+            while n > 0 {
+                idx -= 1;
+                digits[idx] = ZERO_STR_U8 + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        out.extend_from_slice(&digits[idx..]);
+        out.extend_from_slice(tail);
+        if !body_slice.is_empty() {
+            out.extend_from_slice(body_slice);
+        }
+        return Ok(());
+    }
     let mut has_host: bool = false;
     let mut has_content_length: bool = false;
     let mut has_accept: bool = false;
@@ -290,7 +372,7 @@ pub(crate) fn build_wire_request_parts_into(
         + 2
         + header_cap
         + host_value.len()
-        + 2
+        + 10
         + body_slice.len();
     out.clear();
     if out.capacity() < total_cap {
@@ -316,9 +398,30 @@ pub(crate) fn build_wire_request_parts_into(
         if !is_valid_header_value(host_value.as_bytes()) {
             return Err(RequestError::Request(INVALID_REQUEST_HEADER.to_owned()));
         }
+        let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
+        let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
+            || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
         out.extend_from_slice(HOST.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        out.extend_from_slice(host_value.as_bytes());
+        if needs_brackets {
+            out.push(b'[');
+            out.extend_from_slice(host_value.as_bytes());
+            out.push(b']');
+        } else {
+            out.extend_from_slice(host_value.as_bytes());
+        }
+        if !is_default_port {
+            out.push(COLON_U8);
+            let mut port_digits: [u8; 5] = [0u8; 5];
+            let mut port_val: u16 = target.port;
+            let mut p_idx: usize = port_digits.len();
+            while port_val > 0 {
+                p_idx -= 1;
+                port_digits[p_idx] = ZERO_STR_U8 + (port_val % 10) as u8;
+                port_val /= 10;
+            }
+            out.extend_from_slice(&port_digits[p_idx..]);
+        }
         out.extend_from_slice(HTTP_BR_BYTES);
     }
     if !has_content_length {
@@ -352,10 +455,14 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(APP_NAME.as_bytes());
         out.extend_from_slice(HTTP_BR_BYTES);
     }
-    if !has_connection && request.get_config().get_keep_alive() {
+    if !has_connection {
         out.extend_from_slice(CONNECTION.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        out.extend_from_slice(KEEP_ALIVE.as_bytes());
+        if request.get_config().get_keep_alive() {
+            out.extend_from_slice(KEEP_ALIVE.as_bytes());
+        } else {
+            out.extend_from_slice(CLOSE.as_bytes());
+        }
         out.extend_from_slice(HTTP_BR_BYTES);
     }
     out.extend_from_slice(HTTP_BR_BYTES);
@@ -363,64 +470,6 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(body_slice);
     }
     Ok(())
-}
-
-/// Reports whether an HTTP/1 connection is clean and eligible for keep-alive pool reuse.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Complete raw response head bytes.
-/// - `ResponseFraming` - Framing resolved for the response body.
-/// - `bool` - Whether unread trailing bytes remained after the framed response body.
-/// - `bool` - Whether the caller disabled keep-alive on this request.
-///
-/// # Returns
-///
-/// - `bool` - `true` only when the connection can safely serve a subsequent HTTP/1 request.
-pub(crate) fn response_allows_pool_reuse(
-    head_bytes: &[u8],
-    framing: ResponseFraming,
-    has_trailing_bytes: bool,
-    disable_keep_alive: bool,
-) -> bool {
-    if disable_keep_alive || has_trailing_bytes {
-        return false;
-    }
-    if framing == ResponseFraming::Close {
-        return false;
-    }
-    let is_http_1_0: bool = head_bytes.starts_with(HTTP_1_0_PREFIX);
-    let mut saw_keep_alive: bool = false;
-    let mut pos: usize = 0;
-    while pos < head_bytes.len() {
-        let end: usize = find_crlf(head_bytes, pos).unwrap_or(head_bytes.len());
-        let line: &[u8] = &head_bytes[pos..end];
-        if line.is_empty() {
-            break;
-        }
-        if pos > 0
-            && let Some(sep) = line.iter().position(|b: &u8| *b == COLON_U8)
-        {
-            let name: &[u8] = &line[..sep];
-            if name.eq_ignore_ascii_case(CONNECTION.as_bytes()) {
-                let raw_val: &[u8] = &line[sep + 1..];
-                for token in raw_val.split(|b: &u8| *b == COMMA_U8) {
-                    let trimmed: &[u8] = token.trim_ascii();
-                    if trimmed.eq_ignore_ascii_case(CLOSE.as_bytes()) {
-                        return false;
-                    }
-                    if trimmed.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
-                        saw_keep_alive = true;
-                    }
-                }
-            }
-        }
-        if end == head_bytes.len() {
-            break;
-        }
-        pos = end + HTTP_BR_BYTES.len();
-    }
-    if is_http_1_0 { saw_keep_alive } else { true }
 }
 
 /// Reports whether the outgoing request opts out of HTTP keep-alive connection pooling.
@@ -469,6 +518,11 @@ pub(crate) fn is_retryable_error(error: &RequestError) -> bool {
                 | RESPONSE_TOO_LARGE
                 | TOO_MANY_INTERIM_RESPONSES
                 | PROXY_AUTH_ERROR
+                | PROXY_CONNECT_FAILED
+                | PROXY_HEAD_TOO_LARGE
+                | SOCKS5_HANDSHAKE_FAILED
+                | SOCKS5_AUTH_FAILED
+                | SOCKS5_CONNECT_REJECTED
                 | H2_ALPN_MISMATCH
                 | MISSING_REDIRECT_URL
                 | REDIRECT_URL_DEAD_LOOP
@@ -524,12 +578,34 @@ pub(crate) fn is_retryable_status(status: usize) -> bool {
     [429, 502, 503, 504].contains(&status)
 }
 
+/// Computes the retry delay for a retryable response, honoring integer `Retry-After` on `429`/`503`.
+///
+/// # Arguments
+///
+/// - `&HttpResponse` - Retryable HTTP response.
+/// - `usize` - Zero-based retry attempt index.
+///
+/// # Returns
+///
+/// - `Duration` - Bounded delay duration before the next attempt.
+pub(crate) fn retry_delay_for_response(resp: &HttpResponse, attempt: usize) -> Duration {
+    let status: usize = resp.get_status_code();
+    if (status == 429 || status == 503)
+        && let Some(raw) = resp.get_header(HEADER_RETRY_AFTER)
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        let ms: u64 = secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS);
+        return Duration::from_millis(ms);
+    }
+    retry_backoff_duration(attempt)
+}
+
 /// Executes one asynchronous HTTP/2 (`h2` ALPN over TLS or cleartext `h2c`) exchange with connection pooling.
 ///
 /// # Arguments
 ///
 /// - `&HttpRequest` - Outgoing request configuration, headers, and body.
-/// - `H2ExchangeTarget<'_>` - Target metadata, parsed URL, and connection pool key.
+/// - `H2ExchangeTarget<'_>` - Target metadata, borrowed URL components, and pool lookup key.
 ///
 /// # Returns
 ///
@@ -542,17 +618,22 @@ pub(crate) async fn send_h2_exchange_async(
     let pool_enabled: bool = !request_disables_keep_alive(request);
     loop {
         let sender_opt: Option<SendRequest<Bytes>> = if pool_enabled && !attempted_pooled {
-            get_h2_sender(&target.pool_key)
+            get_h2_sender(target.lookup)
         } else {
             None
         };
         let (sender, from_pool): (SendRequest<Bytes>, bool) = match sender_opt {
             Some(existing) => (existing, true),
             None => {
-                let fresh: SendRequest<Bytes> =
-                    establish_h2_sender(request, target.host, target.port, target.is_https).await?;
+                let fresh: SendRequest<Bytes> = Box::pin(establish_h2_sender(
+                    request,
+                    target.url.host,
+                    target.url.port,
+                    target.url.is_https,
+                ))
+                .await?;
                 if pool_enabled {
-                    put_h2_sender(target.pool_key.clone(), fresh.clone());
+                    put_h2_sender(target.lookup, fresh.clone());
                 }
                 (fresh, false)
             }
@@ -562,16 +643,21 @@ pub(crate) async fn send_h2_exchange_async(
             Ok(mut ready_sender) => {
                 let exchange: Result<(HttpResponse, Option<Vec<u8>>), RequestError> =
                     run_h2_request_on_sender(&mut ready_sender, request, &target).await;
-                if exchange.is_err() && from_pool {
-                    remove_h2_sender(&target.pool_key);
-                    attempted_pooled = true;
-                    continue;
+                if let Err(ref err) = exchange
+                    && from_pool
+                    && is_retryable_error(err)
+                {
+                    remove_h2_sender(target.lookup);
+                    if is_idempotent_method(&request.get_method()) {
+                        attempted_pooled = true;
+                        continue;
+                    }
                 }
                 return exchange;
             }
             Err(error) => {
                 if from_pool {
-                    remove_h2_sender(&target.pool_key);
+                    remove_h2_sender(target.lookup);
                     attempted_pooled = true;
                     continue;
                 }
@@ -581,7 +667,7 @@ pub(crate) async fn send_h2_exchange_async(
     }
 }
 
-/// Establishes a new multiplexed HTTP/2 client connection and spawns its background driver.
+/// Establishes a new multiplexed HTTP/2 client connection with wide flow-control windows and spawns its driver.
 ///
 /// # Arguments
 ///
@@ -599,9 +685,14 @@ async fn establish_h2_sender(
     port: u16,
     is_https: bool,
 ) -> Result<SendRequest<Bytes>, RequestError> {
-    let stream: Box<dyn AsyncReadWrite> =
-        request.open_async_stream_h2(host, port, is_https).await?;
-    let (sender, conn): (SendRequest<Bytes>, _) = h2::client::handshake(stream)
+    let stream: AsyncClientTransport = request.open_async_stream_h2(host, port, is_https).await?;
+    let mut h2_builder: Builder = Builder::new();
+    h2_builder
+        .initial_window_size(H2_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+        .max_frame_size(H2_MAX_FRAME_SIZE);
+    let (sender, conn): (SendRequest<Bytes>, _) = h2_builder
+        .handshake(stream)
         .await
         .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     tokio::spawn(async move {
@@ -610,13 +701,165 @@ async fn establish_h2_sender(
     Ok(sender)
 }
 
+/// Formats and parses an HTTP/2 request [`Uri`] using a stack buffer for common URL lengths.
+///
+/// Properly brackets IPv6 literals and omits default HTTP/HTTPS ports.
+///
+/// # Arguments
+///
+/// - `&FastUrlParts<'_>` - Borrowed scheme, host, port, path, and query components.
+///
+/// # Returns
+///
+/// - `Result<Uri, RequestError>` - Valid HTTP/2 target URI.
+fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
+    let scheme: &[u8] = if url.is_https {
+        HTTPS_LOWERCASE.as_bytes()
+    } else {
+        HTTP_SCHEME.as_bytes()
+    };
+    let host_bytes: &[u8] = url.host.as_bytes();
+    let needs_brackets: bool = url.host.contains(':') && !url.host.starts_with('[');
+    let is_default_port: bool = (url.is_https && url.port == HTTPS_DEFAULT_PORT)
+        || (!url.is_https && url.port == HTTP_DEFAULT_PORT);
+    let mut port_buf: [u8; 5] = [0u8; 5];
+    let port_slice: &[u8] = if is_default_port {
+        &[]
+    } else {
+        let mut val: u16 = url.port;
+        let mut p_idx: usize = port_buf.len();
+        while val > 0 {
+            p_idx -= 1;
+            port_buf[p_idx] = ZERO_STR_U8 + (val % 10) as u8;
+            val /= 10;
+        }
+        &port_buf[p_idx..]
+    };
+    let path_bytes: &[u8] = if url.path.is_empty() {
+        DEFAULT_HTTP_PATH.as_bytes()
+    } else {
+        url.path.as_bytes()
+    };
+    let query_bytes: &[u8] = url.query.as_bytes();
+    let total_len: usize = scheme.len()
+        + 3
+        + host_bytes.len()
+        + if needs_brackets { 2 } else { 0 }
+        + if port_slice.is_empty() {
+            0
+        } else {
+            1 + port_slice.len()
+        }
+        + path_bytes.len()
+        + if query_bytes.is_empty() {
+            0
+        } else {
+            1 + query_bytes.len()
+        };
+    if total_len <= H2_URI_STACK_CAP {
+        let mut stack: [u8; H2_URI_STACK_CAP] = [0u8; H2_URI_STACK_CAP];
+        let mut off: usize = 0;
+        stack[off..off + scheme.len()].copy_from_slice(scheme);
+        off += scheme.len();
+        stack[off..off + 3].copy_from_slice(b"://");
+        off += 3;
+        if needs_brackets {
+            stack[off] = b'[';
+            off += 1;
+        }
+        stack[off..off + host_bytes.len()].copy_from_slice(host_bytes);
+        off += host_bytes.len();
+        if needs_brackets {
+            stack[off] = b']';
+            off += 1;
+        }
+        if !port_slice.is_empty() {
+            stack[off] = COLON_U8;
+            off += 1;
+            stack[off..off + port_slice.len()].copy_from_slice(port_slice);
+            off += port_slice.len();
+        }
+        stack[off..off + path_bytes.len()].copy_from_slice(path_bytes);
+        off += path_bytes.len();
+        if !query_bytes.is_empty() {
+            stack[off] = QUERY_U8;
+            off += 1;
+            stack[off..off + query_bytes.len()].copy_from_slice(query_bytes);
+            off += query_bytes.len();
+        }
+        return Uri::try_from(&stack[..off])
+            .map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest));
+    }
+    let mut owned: Vec<u8> = Vec::with_capacity(total_len);
+    owned.extend_from_slice(scheme);
+    owned.extend_from_slice(b"://");
+    if needs_brackets {
+        owned.push(b'[');
+    }
+    owned.extend_from_slice(host_bytes);
+    if needs_brackets {
+        owned.push(b']');
+    }
+    if !port_slice.is_empty() {
+        owned.push(COLON_U8);
+        owned.extend_from_slice(port_slice);
+    }
+    owned.extend_from_slice(path_bytes);
+    if !query_bytes.is_empty() {
+        owned.push(QUERY_U8);
+        owned.extend_from_slice(query_bytes);
+    }
+    Uri::try_from(owned.as_slice()).map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest))
+}
+
+/// Sends an HTTP/2 request body honoring stream and connection flow-control windows for payloads > 64 KiB.
+///
+/// # Arguments
+///
+/// - `&mut SendStream<Bytes>` - Active HTTP/2 request body stream.
+/// - `&[u8]` - Complete request body payload bytes.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` once all payload bytes and `END_STREAM` are emitted.
+async fn send_h2_body_flow_controlled(
+    send_stream: &mut SendStream<Bytes>,
+    body_bytes: &[u8],
+) -> Result<(), RequestError> {
+    let mut offset: usize = 0;
+    let total: usize = body_bytes.len();
+    while offset < total {
+        let remaining: usize = total - offset;
+        send_stream.reserve_capacity(remaining);
+        let granted: usize = loop {
+            match poll_fn(|cx: &mut Context<'_>| send_stream.poll_capacity(cx)).await {
+                Some(Ok(cap)) if cap > 0 => break cap,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => return Err(RequestError::Request(error.to_string())),
+                None => return Err(RequestError::Request(H2_SEND_CAPACITY_CLOSED.to_owned())),
+            }
+        };
+        let take: usize = granted.min(remaining);
+        let next_offset: usize = offset + take;
+        let is_final: bool = next_offset == total;
+        send_stream
+            .send_data(
+                Bytes::copy_from_slice(&body_bytes[offset..next_offset]),
+                is_final,
+            )
+            .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+        offset = next_offset;
+    }
+    Ok(())
+}
+
 /// Sends one HTTP/2 request over a ready [`SendRequest<Bytes>`] and collects the bounded response.
 ///
 /// # Arguments
 ///
 /// - `&mut SendRequest<Bytes>` - Ready HTTP/2 client sender.
 /// - `&HttpRequest` - Outgoing request.
-/// - `&H2ExchangeTarget<'_>` - Target metadata and parsed URL components.
+/// - `&H2ExchangeTarget<'_>` - Target metadata and borrowed URL components.
 ///
 /// # Returns
 ///
@@ -626,31 +869,23 @@ async fn run_h2_request_on_sender(
     request: &HttpRequest,
     target: &H2ExchangeTarget<'_>,
 ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
-    let method: http::Method = http::Method::from_bytes(target.method_token.as_bytes())
-        .map_err(|_| RequestError::Request(INVALID_HTTP_METHOD.to_owned()))?;
-    let scheme: &str = if target.is_https {
-        HTTPS_LOWERCASE
-    } else {
-        HTTP_SCHEME
+    let method: http::Method = match target.method_token {
+        GET => http::Method::GET,
+        POST => http::Method::POST,
+        PUT => http::Method::PUT,
+        DELETE => http::Method::DELETE,
+        PATCH => http::Method::PATCH,
+        HEAD => http::Method::HEAD,
+        OPTIONS => http::Method::OPTIONS,
+        _ => http::Method::from_bytes(target.method_token.as_bytes())
+            .map_err(|_| RequestError::Request(INVALID_HTTP_METHOD.to_owned()))?,
     };
-    let path: String = target.url_obj.get_path().unwrap_or_default();
-    let query: String = target.url_obj.get_query().unwrap_or_default();
-    let authority: String = if (target.is_https && target.port == HTTPS_DEFAULT_PORT)
-        || (!target.is_https && target.port == HTTP_DEFAULT_PORT)
-    {
-        target.host.to_owned()
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-    let uri_str: String = if query.is_empty() {
-        format!("{scheme}://{authority}{path}")
-    } else {
-        format!("{scheme}://{authority}{path}?{query}")
-    };
-    let uri: Uri = uri_str
-        .parse::<Uri>()
-        .map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest))?;
-    let mut builder: Builder = Request::builder().method(method).uri(uri);
+    let uri: Uri = build_h2_uri(&target.url)?;
+    let mut proto_req: Request<()> = Request::new(());
+    *proto_req.method_mut() = method;
+    *proto_req.uri_mut() = uri;
+    let req_headers: &mut HeaderMap = proto_req.headers_mut();
+    req_headers.reserve(request.get_headers().len() + 2);
     let mut has_accept: bool = false;
     let mut has_user_agent: bool = false;
     for (name, value) in request.get_headers() {
@@ -671,13 +906,19 @@ async fn run_h2_request_on_sender(
             .map_err(|_| RequestError::Request(INVALID_REQUEST_HEADER.to_owned()))?;
         let header_value: HeaderValue = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| RequestError::Request(INVALID_REQUEST_HEADER.to_owned()))?;
-        builder = builder.header(header_name, header_value);
+        req_headers.append(header_name, header_value);
     }
     if !has_accept {
-        builder = builder.header(ACCEPT, ACCEPT_ANY);
+        req_headers.append(
+            HeaderName::from_static(ACCEPT),
+            HeaderValue::from_static(ACCEPT_ANY),
+        );
     }
     if !has_user_agent {
-        builder = builder.header(USER_AGENT, APP_NAME);
+        req_headers.append(
+            HeaderName::from_static(USER_AGENT),
+            HeaderValue::from_static(APP_NAME),
+        );
     }
     let body_bytes: &[u8] = if target.is_head {
         &[]
@@ -685,38 +926,51 @@ async fn run_h2_request_on_sender(
         request.get_body().as_slice()
     };
     let end_of_stream: bool = body_bytes.is_empty();
-    let proto_req: Request<()> = builder
-        .body(())
-        .map_err(|error: http::Error| RequestError::Request(error.to_string()))?;
     let (response_fut, mut send_stream) = sender
         .send_request(proto_req, end_of_stream)
         .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     if !end_of_stream {
-        send_stream
-            .send_data(Bytes::copy_from_slice(body_bytes), true)
-            .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+        send_h2_body_flow_controlled(&mut send_stream, body_bytes).await?;
     }
     let proto_resp: Response<RecvStream> = response_fut
         .await
         .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
     let status: StatusCode = proto_resp.status();
     let status_code: usize = usize::from(status.as_u16());
-    let reason_phrase: String = status
-        .canonical_reason()
-        .map(str::to_owned)
-        .unwrap_or_else(|| HttpStatus::phrase_ref(status_code).to_owned());
-    let mut headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    let reason_phrase: String = if status == StatusCode::OK {
+        "OK".to_owned()
+    } else {
+        status
+            .canonical_reason()
+            .map(str::to_owned)
+            .unwrap_or_else(|| HttpStatus::phrase_ref(status_code).to_owned())
+    };
+    let h2_headers_len: usize = proto_resp.headers().len();
+    let mut headers: HashMapXxHash3_64<String, String> = if h2_headers_len > 0 {
+        HashMap::with_capacity_and_hasher(h2_headers_len, BuildHasherDefault::default())
+    } else {
+        new_response_headers()
+    };
+    let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
     let mut redirect_url: Option<Vec<u8>> = None;
     for (name, value) in proto_resp.headers() {
-        let key: String = name.as_str().to_owned();
-        let val_str: String = String::from_utf8_lossy(value.as_bytes()).into_owned();
-        if [301, 302, 303, 307, 308].contains(&status_code)
-            && key == LOCATION
-            && redirect_url.is_none()
-        {
-            redirect_url = Some(value.as_bytes().to_vec());
+        let key_str: &str = name.as_str();
+        let val_bytes: &[u8] = value.as_bytes();
+        let val_str: String = match from_utf8(val_bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(val_bytes).into_owned(),
+        };
+        if is_redirect_status && key_str == LOCATION && redirect_url.is_none() {
+            redirect_url = Some(val_bytes.to_vec());
         }
-        headers.insert(key, val_str);
+        if key_str == SET_COOKIE
+            && let Some(existing) = headers.get_mut(SET_COOKIE)
+        {
+            existing.push(SET_COOKIE_DELIMITER);
+            existing.push_str(&val_str);
+        } else {
+            headers.insert(key_str.to_owned(), val_str);
+        }
     }
     let mut body: Vec<u8> = Vec::new();
     if !target.is_head {
@@ -726,6 +980,13 @@ async fn run_h2_request_on_sender(
                 chunk_res.map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
                 return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+            }
+            if body.is_empty() && recv_stream.is_end_stream() {
+                let release_len: usize = chunk.len();
+                body = chunk.to_vec();
+                let _: Result<(), h2::Error> =
+                    recv_stream.flow_control().release_capacity(release_len);
+                break;
             }
             body.extend_from_slice(&chunk);
             let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(chunk.len());

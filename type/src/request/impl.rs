@@ -746,15 +746,15 @@ impl Request {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<(RequestFraming, usize)>, RequestError>` - The framing and
-    ///   number of bytes consumed when a full head was parsed, `None` when more
+    /// - `Result<Option<(RequestFraming, usize, usize, usize)>, RequestError>` - The framing,
+    ///   number of bytes consumed, and target byte offsets when a full head was parsed, `None` when more
     ///   input is required, or a protocol error.
     pub(crate) fn parse_http_head_from_slice(
         &mut self,
         buffer: &[u8],
         config: &RequestConfig,
         line_buffer: &mut String,
-    ) -> Result<Option<(RequestFraming, usize)>, RequestError> {
+    ) -> Result<Option<(RequestFraming, usize, usize, usize)>, RequestError> {
         let Some(first_lf) = r#fn::find_byte_swar(buffer, BR_U8) else {
             return Ok(None);
         };
@@ -778,6 +778,8 @@ impl Request {
             Option<usize>,
             HttpVersion,
         ) = Self::parse_http_first_line_fused(first_line)?;
+        let target_start: usize = full_path.as_ptr() as usize - first_line.as_ptr() as usize;
+        let target_end: usize = target_start + full_path.len();
         let max_path_size: usize = config.get_max_path_size();
         Self::check_http_path_size(full_path, max_path_size)?;
         let query: &str = Self::get_http_query(full_path, query_index, hash_index);
@@ -929,9 +931,19 @@ impl Request {
             let values: &VecDeque<String> = headers
                 .get(HTTP_HEADER_TRANSFER_ENCODING)
                 .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-            return Ok(Some((r#fn::parse_transfer_encoding(values)?, pos)));
+            return Ok(Some((
+                r#fn::parse_transfer_encoding(values)?,
+                pos,
+                target_start,
+                target_end,
+            )));
         }
-        Ok(Some((RequestFraming::Fixed(content_size), pos)))
+        Ok(Some((
+            RequestFraming::Fixed(content_size),
+            pos,
+            target_start,
+            target_end,
+        )))
     }
 
     /// Parses HTTP headers from a buffered reader into this request.
@@ -1105,16 +1117,9 @@ impl Request {
             .pop()
             .unwrap_or_else(|| (String::new(), VecDeque::new()));
         name.clear();
+        name.push_str(key);
         if has_upper {
-            // SAFETY: `key` passed `HTTP_HEADER_TOKEN_TABLE`, so every byte is ASCII (< 0x80)
-            // and `to_ascii_lowercase()` keeps every byte ASCII, preserving valid UTF-8.
-            let dst: &mut Vec<u8> = unsafe { name.as_mut_vec() };
-            dst.reserve(key.len());
-            for &byte in key.as_bytes() {
-                dst.push(byte.to_ascii_lowercase());
-            }
-        } else {
-            name.push_str(key);
+            name.make_ascii_lowercase();
         }
         match headers.entry(name) {
             Entry::Occupied(mut occupied) => {
@@ -1730,6 +1735,11 @@ impl Request {
         if values.is_empty() {
             return None;
         }
+        if values.len() == 1
+            && let Some(single) = values.front()
+        {
+            return Some(Cookie::parse(single));
+        }
         let mut merged: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
         for header_value in values {
             let parsed: HashMapXxHash3_64<String, String> = Cookie::parse(header_value);
@@ -1757,10 +1767,33 @@ impl Request {
         self.try_get_cookies().unwrap()
     }
 
+    /// Tries to borrow a cookie value by its key without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - The cookie key, which implements `AsRef<str>`.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Borrowed cookie value slice if present and valid.
+    #[inline(always)]
+    pub fn try_get_cookie_ref<K>(&self, key: K) -> Option<&str>
+    where
+        K: AsRef<str>,
+    {
+        let key_ref: &str = key.as_ref();
+        let values: &VecDeque<String> = self.get_header_ref(COOKIE)?;
+        for header_value in values {
+            if let Some(found) = Cookie::find_value(header_value, key_ref) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Tries to get a cookie value by its key.
     ///
-    /// This method first parses the cookies from the `Cookie` header,
-    /// then attempts to retrieve the value for the specified key.
+    /// Scans the `Cookie` header slices directly without allocating an intermediate map.
     ///
     /// # Arguments
     ///
@@ -1774,10 +1807,7 @@ impl Request {
     where
         K: AsRef<str>,
     {
-        self.try_get_cookies()
-            .and_then(|cookies: HashMapXxHash3_64<String, String>| {
-                cookies.get(key.as_ref()).cloned()
-            })
+        self.try_get_cookie_ref(key).map(str::to_owned)
     }
 
     /// Gets a cookie value by its key.

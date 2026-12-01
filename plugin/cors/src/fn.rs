@@ -120,15 +120,3 @@ pub(crate) fn is_valid_cors_header_value(value: &str) -> bool {
         .bytes()
         .all(|b: u8| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
-
-/// Inserts a new pre-validated single-value header directly into a fresh [`ResponseHeaders`] map.
-///
-/// # Arguments
-///
-/// - `&mut ResponseHeaders` - Destination response header map with pre-reserved capacity.
-/// - `&str` - Lowercased valid header name.
-/// - `&str` - Valid header value.
-#[inline(always)]
-pub(crate) fn insert_fresh_header(headers: &mut ResponseHeaders, name: &str, value: &str) {
-    headers.insert(name.to_owned(), VecDeque::from([value.to_owned()]));
-}

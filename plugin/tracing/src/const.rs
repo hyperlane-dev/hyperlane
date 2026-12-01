@@ -11,6 +11,9 @@ pub const ATTR_TRACE_CONTEXT: &str = "hyperlane_plugin_tracing_context";
 pub(crate) const ATTR_TRACE_CONTEXT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_context\")";
 
+/// Context attribute key storing request start `Instant`.
+pub(crate) const ATTR_TRACE_STARTED_AT: &str = "hyperlane_plugin_tracing_started_at";
+
 /// Preformatted internal map key for zero-clone borrowed lookup of request start `Instant`.
 pub(crate) const ATTR_TRACE_STARTED_AT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_started_at\")";
@@ -105,25 +108,3 @@ pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 
 /// SplitMix64 second mixing multiplier.
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
-
-/// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
-pub(crate) const SWAR_LO_BITS: u64 = 0x0101_0101_0101_0101;
-
-/// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
-pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
-
-/// SWAR broadcast ASCII space mask across 8 bytes (`0x20` repeated).
-pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
-
-/// RFC 9110 valid HTTP header field-value byte lookup table (matching `Response::set_header`).
-pub(crate) const HTTP_HEADER_VALUE_VALID_LUT: [bool; 256] = {
-    let mut table: [bool; 256] = [false; 256];
-    let mut idx: usize = 0;
-    while idx < 256 {
-        let byte: u8 = idx as u8;
-        let is_invalid: bool = (byte < b' ' && byte != b'\t') || byte == 0x7F;
-        table[idx] = !is_invalid;
-        idx += 1;
-    }
-    table
-};

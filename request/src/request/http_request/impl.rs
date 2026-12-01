@@ -272,7 +272,7 @@ impl HttpRequest {
     ///
     /// - `Arc<ClientConfig>` - Shared rustls client configuration with `http/1.1` ALPN.
     fn tls_client_config(&self) -> Arc<ClientConfig> {
-        resolve_tls_client_config(self.get_tmp().get_root_cert(), false)
+        resolve_tls_client_config(self.get_tmp().root_cert_ref(), false)
     }
 
     /// Return a cached `Arc<ClientConfig>` for HTTP/2 TLS connections.
@@ -281,7 +281,7 @@ impl HttpRequest {
     ///
     /// - `Arc<ClientConfig>` - Shared rustls client configuration with `h2` ALPN.
     fn tls_client_config_h2(&self) -> Arc<ClientConfig> {
-        resolve_tls_client_config(self.get_tmp().get_root_cert(), true)
+        resolve_tls_client_config(self.get_tmp().root_cert_ref(), true)
     }
 
     /// Return the effective TCP connect timeout in milliseconds (`connect_timeout` or fallback `timeout`).
@@ -409,7 +409,48 @@ impl HttpRequest {
         }
     }
 
+    /// Normalizes `.` and `..` dot-segments in an HTTP path per RFC 3986 §5.2.4.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw path component (without query or fragment).
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Normalized path beginning with `/`.
+    fn normalize_dot_segments(raw_path: &str) -> String {
+        let mut segments: Vec<&str> = Vec::new();
+        let trailing_slash: bool = raw_path.ends_with('/')
+            || raw_path.ends_with("/.")
+            || raw_path.ends_with("/..")
+            || raw_path == "."
+            || raw_path == "..";
+        for seg in raw_path.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _: Option<&str> = segments.pop();
+                }
+                other => segments.push(other),
+            }
+        }
+        let mut out: String = String::with_capacity(raw_path.len().max(1));
+        out.push('/');
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx > 0 {
+                out.push('/');
+            }
+            out.push_str(seg);
+        }
+        if trailing_slash && !out.ends_with('/') {
+            out.push('/');
+        }
+        out
+    }
+
     /// Resolve a `Location` redirect target (absolute or relative) against the current URL.
+    ///
+    /// Strips `#fragment` components, normalizes RFC 3986 dot-segments, and preserves IPv6 brackets.
     ///
     /// # Arguments
     ///
@@ -418,12 +459,17 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<String, RequestError>` - Resolved absolute `http://` or `https://` URL.
+    /// - `Result<String, RequestError>` - Resolved absolute `http://` or `https://` URL without fragment.
     fn resolve_redirect_url(
         current: &HttpUrlComponents,
         location: &str,
     ) -> Result<String, RequestError> {
-        let trimmed: &str = location.trim();
+        let trimmed: &str = location
+            .trim()
+            .split(URL_FRAGMENT)
+            .next()
+            .unwrap_or_default()
+            .trim();
         if trimmed.is_empty() {
             return Err(RequestError::Request(MISSING_REDIRECT_URL.to_owned()));
         }
@@ -442,10 +488,19 @@ impl HttpRequest {
         let host: String = current.get_host().unwrap_or_default();
         let authority: String = match current.get_port() {
             Some(port) if port != 0 => Self::format_authority(&host, port),
+            _ if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
             _ => host,
         };
         if trimmed.starts_with(URL_SLASH) {
-            return Ok(format!("{scheme}://{authority}{trimmed}"));
+            let (raw_path, query): (&str, Option<&str>) = match trimmed.split_once(URL_QUERY) {
+                Some((p, q)) => (p, Some(q)),
+                None => (trimmed, None),
+            };
+            let normalized: String = Self::normalize_dot_segments(raw_path);
+            return Ok(match query {
+                Some(q) => format!("{scheme}://{authority}{normalized}?{q}"),
+                None => format!("{scheme}://{authority}{normalized}"),
+            });
         }
         if trimmed.starts_with(URL_QUERY) {
             let base_path: String = current.get_path().unwrap_or_else(|| URL_SLASH.to_string());
@@ -456,7 +511,16 @@ impl HttpRequest {
             Some(pos) => &current_path[..=pos],
             None => "/",
         };
-        Ok(format!("{scheme}://{authority}{base_dir}{trimmed}"))
+        let (rel_path, query): (&str, Option<&str>) = match trimmed.split_once(URL_QUERY) {
+            Some((p, q)) => (p, Some(q)),
+            None => (trimmed, None),
+        };
+        let combined: String = format!("{base_dir}{rel_path}");
+        let normalized: String = Self::normalize_dot_segments(&combined);
+        Ok(match query {
+            Some(q) => format!("{scheme}://{authority}{normalized}?{q}"),
+            None => format!("{scheme}://{authority}{normalized}"),
+        })
     }
 
     /// Apply RFC 9110 redirect state transitions (loop detection, budget, credential stripping, method rewrite).
@@ -519,76 +583,77 @@ impl HttpRequest {
             self.set_body(Body::empty());
             self.remove_header_ci(CONTENT_TYPE);
             self.remove_header_ci(CONTENT_LENGTH);
+            self.remove_header_ci(HEADER_TRANSFER_ENCODING);
+            self.remove_header_ci(HEADER_CONTENT_ENCODING);
         }
         Ok(())
     }
 
-    /// Synchronous send with connection pooling, idempotent retries, and iterative redirect handling.
+    /// Synchronous send with connection pooling, idempotent retries, and non-mutating iterative redirects.
     ///
     /// # Returns
     ///
     /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
     pub(crate) fn send_sync(&mut self) -> Result<HttpResponse, RequestError> {
-        let mut redirect_started: bool = false;
+        let mut redirect_req: Option<Box<HttpRequest>> = None;
         loop {
-            let mut owned_url: Option<HttpUrlComponents> = None;
-            let owned_host: String;
-            let owned_path: String;
-            let owned_query: String;
-            let target: FastUrlParts<'_> = if let Some(fast) = parse_url_fast(self.get_url()) {
+            let active: &HttpRequest = redirect_req.as_deref().unwrap_or(self);
+            let mut owned_url: Option<Box<(HttpUrlComponents, String, String, String)>> = None;
+            let target: FastUrlParts<'_> = if let Some(fast) = parse_url_fast(active.get_url()) {
                 fast
             } else {
-                let parsed: HttpUrlComponents = self.parse_url()?;
+                let parsed: HttpUrlComponents = active.parse_url()?;
                 let is_https: bool = Self::scheme_is_https(&parsed);
-                owned_host = parsed.get_host().unwrap_or_default();
-                owned_path = parsed.get_path().unwrap_or_default();
-                owned_query = parsed.get_query().unwrap_or_default();
+                let owned_host: String = parsed.get_host().unwrap_or_default();
+                let owned_path: String = parsed.get_path().unwrap_or_default();
+                let owned_query: String = parsed.get_query().unwrap_or_default();
                 let port: u16 =
                     Self::resolve_port_for_scheme(parsed.get_port().unwrap_or_default(), is_https);
-                owned_url = Some(parsed);
+                let boxed: &(HttpUrlComponents, String, String, String) =
+                    owned_url.insert(Box::new((parsed, owned_host, owned_path, owned_query)));
                 FastUrlParts {
                     is_https,
-                    host: owned_host.as_str(),
+                    host: boxed.1.as_str(),
                     port,
-                    path: owned_path.as_str(),
-                    query: owned_query.as_str(),
+                    path: boxed.2.as_str(),
+                    query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(self.get_headers())?;
+            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
-                self.validated_http_method()?;
-            let version: &str = self.validated_http_version()?;
-            let mut request_bytes: Vec<u8> = take_client_buffer(256);
+                active.validated_http_method()?;
+            let version: &str = active.validated_http_version()?;
+            let mut wire_buf: Vec<u8> = take_client_buffer(256);
             if let Err(error) = build_wire_request_parts_into(
-                self,
+                active,
                 &target,
                 method_token.as_ref(),
                 is_head,
                 version,
-                &mut request_bytes,
+                &mut wire_buf,
             ) {
-                return_client_buffer(request_bytes);
+                return_client_buffer(wire_buf);
                 return Err(error);
             }
-            let max_retries: usize = if is_idempotent_method(&self.get_method()) {
-                self.get_config().get_max_retries()
+            let max_retries: usize = if is_idempotent_method(&active.get_method()) {
+                active.get_config().get_max_retries()
             } else {
                 0
             };
             let mut attempt: usize = 0;
             let exchange_result: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = loop {
-                let res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = self
+                let res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = active
                     .exchange_sync_once(
                         target.host,
                         target.port,
                         target.is_https,
-                        &request_bytes,
+                        wire_buf.as_slice(),
                         is_head,
                     );
                 match res {
                     Ok((resp, redir)) => {
                         if attempt < max_retries && is_retryable_status(resp.get_status_code()) {
-                            thread::sleep(retry_backoff_duration(attempt));
+                            thread::sleep(retry_delay_for_response(&resp, attempt));
                             attempt += 1;
                             continue;
                         }
@@ -604,28 +669,38 @@ impl HttpRequest {
                     }
                 }
             };
-            return_client_buffer(request_bytes);
+            return_client_buffer(wire_buf);
             let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
-            if !self.get_config().get_redirect() || redirect_url.is_none() {
-                if !is_head && self.get_config().get_decode() {
-                    response.decode_in_place(self.effective_buffer_size());
+            if !active.get_config().get_redirect() || redirect_url.is_none() {
+                if !is_head && active.get_config().get_decode() {
+                    response.decode_in_place(active.effective_buffer_size());
                 }
                 return Ok(response);
             }
-            if !redirect_started {
-                redirect_started = true;
-                let initial_url: String = self.get_url().to_owned();
-                self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
-            }
             let url_obj: HttpUrlComponents = match owned_url {
-                Some(parsed) => parsed,
-                None => self.parse_url()?,
+                Some(boxed) => boxed.0,
+                None => active.parse_url()?,
             };
             let url_bytes: Vec<u8> = redirect_url
                 .ok_or_else(|| RequestError::Request(MISSING_REDIRECT_URL.to_string()))?;
             let location: String = String::from_utf8(url_bytes)
                 .map_err(|e: FromUtf8Error| RequestError::Request(e.to_string()))?;
-            self.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
+            let working: &mut HttpRequest = match redirect_req {
+                Some(ref mut cloned) => cloned.as_mut(),
+                None => {
+                    let mut cloned: HttpRequest = self.clone();
+                    cloned.get_mut_tmp().get_mut_visit_url().clear();
+                    let initial_url: String = cloned
+                        .get_url()
+                        .split(URL_FRAGMENT)
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    cloned.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+                    redirect_req.insert(Box::new(cloned)).as_mut()
+                }
+            };
+            working.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
         }
     }
 
@@ -651,13 +726,13 @@ impl HttpRequest {
         is_head: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
         let disable_keep_alive: bool = request_disables_keep_alive(self);
-        let proxy_opt: Option<Proxy> = self.get_config().get_proxy();
-        let proxy: Option<&Proxy> = proxy_opt.as_ref();
-        let roots: &RootCertStore = self.get_tmp().get_root_cert();
+        let proxy: Option<&Proxy> = self.get_config().proxy_ref();
+        let roots: Option<&RootCertStore> = self.get_tmp().root_cert_ref();
         let sync_timeout_ms: u64 = self.get_config().get_timeout();
+        let idempotent: bool = is_idempotent_method(&self.get_method());
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (Box<dyn ReadWrite>, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (SyncClientTransport, bool) = if !disable_keep_alive
                 && !attempted_pooled
                 && let Some(cached) =
                     take_sync_h1_conn(is_https, host, port, proxy, roots, sync_timeout_ms)
@@ -672,9 +747,15 @@ impl HttpRequest {
             let write_res: Result<(), RequestError> = stream
                 .write_all(request_bytes)
                 .and_then(|_: ()| stream.flush())
-                .map_err(|e: io::Error| RequestError::Request(e.to_string()));
+                .map_err(|e: io::Error| {
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                        RequestError::ReadTimeout(HttpStatus::RequestTimeout)
+                    } else {
+                        RequestError::Request(e.to_string())
+                    }
+                });
             if let Err(error) = write_res {
-                if from_pool {
+                if from_pool && !matches!(error, RequestError::ReadTimeout(_)) {
                     attempted_pooled = true;
                     continue;
                 }
@@ -695,8 +776,12 @@ impl HttpRequest {
                     }
                     return Ok((response, redirect_url));
                 }
-                Err(error) => {
-                    if from_pool && is_retryable_error(&error) {
+                Err((error, bytes_read)) => {
+                    let can_redial: bool = from_pool
+                        && !matches!(error, RequestError::ReadTimeout(_))
+                        && is_retryable_error(&error)
+                        && (bytes_read == 0 || idempotent);
+                    if can_redial {
                         attempted_pooled = true;
                         continue;
                     }
@@ -706,50 +791,47 @@ impl HttpRequest {
         }
     }
 
-    /// Asynchronous send with H1/H2 pooling, idempotent retries, timeout enforcement, and iterative redirects.
+    /// Asynchronous send with H1/H2 pooling, idempotent retries, timeout enforcement, and non-mutating redirects.
     ///
     /// # Returns
     ///
     /// - `Result<HttpResponse, RequestError>` - The parsed HTTP response, or a `RequestError` on failure.
     async fn send_async_impl(&mut self) -> Result<HttpResponse, RequestError> {
-        let mut redirect_started: bool = false;
+        let mut redirect_req: Option<Box<HttpRequest>> = None;
         loop {
-            let is_h2: bool = *self.get_config().get_http_version() == HttpVersion::Http2;
-            let mut owned_url: Option<HttpUrlComponents> = None;
-            let owned_host: String;
-            let owned_path: String;
-            let owned_query: String;
-            let target: FastUrlParts<'_> = if !is_h2
-                && let Some(fast) = parse_url_fast(self.get_url())
-            {
+            let active: &HttpRequest = redirect_req.as_deref().unwrap_or(self);
+            let is_h2: bool = *active.get_config().get_http_version() == HttpVersion::Http2;
+            let mut owned_url: Option<Box<(HttpUrlComponents, String, String, String)>> = None;
+            let target: FastUrlParts<'_> = if let Some(fast) = parse_url_fast(active.get_url()) {
                 fast
             } else {
-                let parsed: HttpUrlComponents = self.parse_url()?;
+                let parsed: HttpUrlComponents = active.parse_url()?;
                 let is_https: bool = Self::scheme_is_https(&parsed);
-                owned_host = parsed.get_host().unwrap_or_default();
-                owned_path = parsed.get_path().unwrap_or_default();
-                owned_query = parsed.get_query().unwrap_or_default();
+                let owned_host: String = parsed.get_host().unwrap_or_default();
+                let owned_path: String = parsed.get_path().unwrap_or_default();
+                let owned_query: String = parsed.get_query().unwrap_or_default();
                 let port: u16 =
                     Self::resolve_port_for_scheme(parsed.get_port().unwrap_or_default(), is_https);
-                owned_url = Some(parsed);
+                let boxed: &(HttpUrlComponents, String, String, String) =
+                    owned_url.insert(Box::new((parsed, owned_host, owned_path, owned_query)));
                 FastUrlParts {
                     is_https,
-                    host: owned_host.as_str(),
+                    host: boxed.1.as_str(),
                     port,
-                    path: owned_path.as_str(),
-                    query: owned_query.as_str(),
+                    path: boxed.2.as_str(),
+                    query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(self.get_headers())?;
+            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
-                self.validated_http_method()?;
+                active.validated_http_method()?;
             let mut request_bytes: Option<Vec<u8>> = if is_h2 {
                 None
             } else {
-                let version: &str = self.validated_http_version()?;
+                let version: &str = active.validated_http_version()?;
                 let mut wire_buf: Vec<u8> = take_client_buffer(256);
                 if let Err(error) = build_wire_request_parts_into(
-                    self,
+                    active,
                     &target,
                     method_token.as_ref(),
                     is_head,
@@ -761,40 +843,35 @@ impl HttpRequest {
                 }
                 Some(wire_buf)
             };
-            let timeout_ms: u64 = self.get_config().get_timeout();
-            let max_retries: usize = if is_idempotent_method(&self.get_method()) {
-                self.get_config().get_max_retries()
+            let timeout_ms: u64 = active.get_config().get_timeout();
+            let max_retries: usize = if is_idempotent_method(&active.get_method()) {
+                active.get_config().get_max_retries()
             } else {
                 0
             };
             let mut attempt: usize = 0;
             let exchange_result: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = loop {
                 let attempt_res: Result<(HttpResponse, Option<Vec<u8>>), RequestError> = if is_h2 {
-                    let url_ref: &HttpUrlComponents = match owned_url.as_ref() {
-                        Some(parsed) => parsed,
-                        None => return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest)),
-                    };
-                    let pool_key: PoolKey = make_pool_key(
-                        target.is_https,
-                        target.host,
-                        target.port,
-                        self.get_config().get_proxy().as_ref(),
-                        self.get_tmp().get_root_cert(),
-                        0,
-                    );
-                    let h2_target: H2ExchangeTarget<'_> = H2ExchangeTarget {
-                        url_obj: url_ref,
-                        method_token: method_token.as_ref(),
-                        is_head,
+                    let roots: Option<&RootCertStore> = active.get_tmp().root_cert_ref();
+                    let lookup: PoolLookup<'_> = PoolLookup {
+                        is_https: target.is_https,
                         host: target.host,
                         port: target.port,
-                        is_https: target.is_https,
-                        pool_key,
+                        proxy: active.get_config().proxy_ref(),
+                        roots,
+                        root_fp: root_cert_fingerprint(roots),
+                        sync_timeout_ms: 0,
+                    };
+                    let h2_target: H2ExchangeTarget<'_> = H2ExchangeTarget {
+                        url: target,
+                        method_token: method_token.as_ref(),
+                        is_head,
+                        lookup,
                     };
                     if timeout_ms > 0 {
                         match tokio::time::timeout(
                             Duration::from_millis(timeout_ms),
-                            send_h2_exchange_async(self, h2_target),
+                            send_h2_exchange_async(active, h2_target),
                         )
                         .await
                         {
@@ -802,14 +879,14 @@ impl HttpRequest {
                             Err(_) => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
                         }
                     } else {
-                        send_h2_exchange_async(self, h2_target).await
+                        send_h2_exchange_async(active, h2_target).await
                     }
                 } else {
                     let wire: &[u8] = request_bytes.as_deref().unwrap_or_default();
                     if timeout_ms > 0 {
                         match tokio::time::timeout(
                             Duration::from_millis(timeout_ms),
-                            self.exchange_async_once(
+                            active.exchange_async_once(
                                 target.host,
                                 target.port,
                                 target.is_https,
@@ -823,20 +900,21 @@ impl HttpRequest {
                             Err(_) => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
                         }
                     } else {
-                        self.exchange_async_once(
-                            target.host,
-                            target.port,
-                            target.is_https,
-                            wire,
-                            is_head,
-                        )
-                        .await
+                        active
+                            .exchange_async_once(
+                                target.host,
+                                target.port,
+                                target.is_https,
+                                wire,
+                                is_head,
+                            )
+                            .await
                     }
                 };
                 match attempt_res {
                     Ok((resp, redir)) => {
                         if attempt < max_retries && is_retryable_status(resp.get_status_code()) {
-                            tokio::time::sleep(retry_backoff_duration(attempt)).await;
+                            tokio::time::sleep(retry_delay_for_response(&resp, attempt)).await;
                             attempt += 1;
                             continue;
                         }
@@ -856,26 +934,36 @@ impl HttpRequest {
                 return_client_buffer(wire_buf);
             }
             let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
-            if !self.get_config().get_redirect() || redirect_url.is_none() {
-                if !is_head && self.get_config().get_decode() {
-                    response.decode_in_place(self.effective_buffer_size());
+            if !active.get_config().get_redirect() || redirect_url.is_none() {
+                if !is_head && active.get_config().get_decode() {
+                    response.decode_in_place(active.effective_buffer_size());
                 }
                 return Ok(response);
             }
-            if !redirect_started {
-                redirect_started = true;
-                let initial_url: String = self.get_url().to_owned();
-                self.get_mut_tmp().get_mut_visit_url().insert(initial_url);
-            }
             let url_obj: HttpUrlComponents = match owned_url {
-                Some(parsed) => parsed,
-                None => self.parse_url()?,
+                Some(boxed) => boxed.0,
+                None => active.parse_url()?,
             };
             let url_bytes: Vec<u8> = redirect_url
                 .ok_or_else(|| RequestError::Request(MISSING_REDIRECT_URL.to_string()))?;
             let location: String = String::from_utf8(url_bytes)
                 .map_err(|e: FromUtf8Error| RequestError::Request(e.to_string()))?;
-            self.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
+            let working: &mut HttpRequest = match redirect_req {
+                Some(ref mut cloned) => cloned.as_mut(),
+                None => {
+                    let mut cloned: HttpRequest = self.clone();
+                    cloned.get_mut_tmp().get_mut_visit_url().clear();
+                    let initial_url: String = cloned
+                        .get_url()
+                        .split(URL_FRAGMENT)
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    cloned.get_mut_tmp().get_mut_visit_url().insert(initial_url);
+                    redirect_req.insert(Box::new(cloned)).as_mut()
+                }
+            };
+            working.prepare_redirect_hop(&url_obj, response.get_status_code(), location)?;
         }
     }
 
@@ -901,20 +989,19 @@ impl HttpRequest {
         is_head: bool,
     ) -> Result<(HttpResponse, Option<Vec<u8>>), RequestError> {
         let disable_keep_alive: bool = request_disables_keep_alive(self);
-        let proxy_opt: Option<Proxy> = self.get_config().get_proxy();
-        let proxy: Option<&Proxy> = proxy_opt.as_ref();
-        let roots: &RootCertStore = self.get_tmp().get_root_cert();
+        let proxy: Option<&Proxy> = self.get_config().proxy_ref();
+        let roots: Option<&RootCertStore> = self.get_tmp().root_cert_ref();
+        let idempotent: bool = is_idempotent_method(&self.get_method());
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (Box<dyn AsyncReadWrite>, bool) = if !disable_keep_alive
+            let (mut stream, from_pool): (AsyncClientTransport, bool) = if !disable_keep_alive
                 && !attempted_pooled
                 && let Some(cached) = take_async_h1_conn(is_https, host, port, proxy, roots)
             {
                 (cached, true)
             } else {
                 (
-                    self.open_async_stream(host.to_owned(), port, is_https)
-                        .await?,
+                    Box::pin(self.open_async_stream(host.to_owned(), port, is_https)).await?,
                     false,
                 )
             };
@@ -942,8 +1029,12 @@ impl HttpRequest {
                     }
                     return Ok((response, redirect_url));
                 }
-                Err(error) => {
-                    if from_pool && is_retryable_error(&error) {
+                Err((error, bytes_read)) => {
+                    let can_redial: bool = from_pool
+                        && !matches!(error, RequestError::ReadTimeout(_))
+                        && is_retryable_error(&error)
+                        && (bytes_read == 0 || idempotent);
+                    if can_redial {
                         attempted_pooled = true;
                         continue;
                     }
@@ -1055,15 +1146,17 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<Box<dyn ReadWrite>, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
+    /// - `Result<SyncClientTransport, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     fn open_sync_stream(
         &self,
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<Box<dyn ReadWrite>, RequestError> {
-        if let Some(proxy) = &self.get_config().get_proxy() {
-            return self.open_sync_proxy_stream(host, port, is_https, proxy);
+    ) -> Result<SyncClientTransport, RequestError> {
+        if let Some(proxy) = self.get_config().proxy_ref() {
+            return Ok(SyncClientTransport::Proxy(
+                self.open_sync_proxy_stream(host, port, is_https, proxy)?,
+            ));
         }
         let tcp: TcpStream = self.connect_sync_tcp(&host, port)?;
         if is_https {
@@ -1071,115 +1164,304 @@ impl HttpRequest {
             let dns: ServerName<'static> = Self::server_name_for_host(&host)?;
             let session: ClientConnection = ClientConnection::new(tls_cfg, dns)
                 .map_err(|e: Error| RequestError::Request(e.to_string()))?;
-            Ok(Box::new(StreamOwned::new(session, tcp)))
+            Ok(SyncClientTransport::Tls(Box::new(StreamOwned::new(
+                session, tcp,
+            ))))
         } else {
-            Ok(Box::new(tcp))
+            Ok(SyncClientTransport::Tcp(tcp))
         }
     }
 
-    /// Reads one HTTP/1 response synchronously with pooled scratch buffers and keep-alive reuse detection.
+    /// Reads one HTTP/1 response synchronously with direct-into-buffer reads, incremental chunked
+    /// decoding, single-pass head parsing, and overall deadline enforcement.
     ///
     /// # Arguments
     ///
-    /// - `&mut Box<dyn ReadWrite>` - The connected stream to read the response from.
+    /// - `&mut SyncClientTransport` - The connected stream to read the response from.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
     /// # Returns
     ///
-    /// - `Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError>` - Response, optional redirect target, and pool reusability flag.
+    /// - `ReadOnceResult` - Response, optional redirect target, pool reusability flag, or error plus bytes already read.
     fn read_response_once_sync(
         &self,
-        stream: &mut Box<dyn ReadWrite>,
+        stream: &mut SyncClientTransport,
         is_head: bool,
         disable_keep_alive: bool,
-    ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
+    ) -> ReadOnceResult {
         let buffer_size: usize = self.effective_buffer_size();
-        let mut buffer: Vec<u8> = take_client_buffer(buffer_size);
-        buffer.resize(buffer_size, 0u8);
+        let read_chunk: usize = buffer_size.min(SYNC_READ_SCRATCH_CAP);
+        let timeout_ms: u64 = self.get_config().get_timeout();
+        let deadline: Option<Instant> = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+        let mut timeout_adjusted: bool = false;
+        let mut scratch: Vec<u8> = SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+            let mut guard: RefMut<'_, Vec<u8>> = cell.borrow_mut();
+            if guard.len() >= read_chunk {
+                mem::take(&mut *guard)
+            } else {
+                vec![0u8; read_chunk.max(SYNC_READ_SCRATCH_CAP)]
+            }
+        });
+        let first_read: Result<usize, RequestError> = stream
+            .read(&mut scratch[..read_chunk])
+            .map_err(|error: io::Error| {
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    RequestError::ReadTimeout(HttpStatus::RequestTimeout)
+                } else {
+                    RequestError::Request(error.to_string())
+                }
+            });
+        let first_n: usize = match first_read {
+            Ok(n) => n,
+            Err(error) => {
+                SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                    *cell.borrow_mut() = scratch;
+                });
+                return Err((error, 0));
+            }
+        };
+        if first_n == 0 {
+            SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                *cell.borrow_mut() = scratch;
+            });
+            return Err((
+                RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                0,
+            ));
+        }
+        if let Some(pos) = find_double_crlf(&scratch[..first_n], 0) {
+            let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
+            if head_end <= MAX_RESPONSE_HEAD_BYTES
+                && let Ok(Some(parsed_head)) =
+                    parse_final_response_head(&scratch[..head_end], head_end, is_head)
+                && let ResponseFraming::Fixed(len) = parsed_head.framing
+                && first_n >= head_end + len
+            {
+                let body_slice: &[u8] = &scratch[head_end..first_n];
+                let has_trailing: bool = body_slice.len() != len;
+                let body: Vec<u8> = if len == 0 {
+                    Vec::new()
+                } else {
+                    body_slice[..len].to_vec()
+                };
+                let reusable: bool =
+                    !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
+                SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                    *cell.borrow_mut() = scratch;
+                });
+                let response: HttpResponse = HttpResponse {
+                    version: parsed_head.version,
+                    status_code: parsed_head.status_code,
+                    reason_phrase: parsed_head.reason_phrase,
+                    headers: parsed_head.headers,
+                    body,
+                };
+                return Ok((response, parsed_head.redirect_url, reusable));
+            }
+        }
         let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
-        let mut head: Option<FinalResponseHead> = None;
+        response_bytes.extend_from_slice(&scratch[..first_n]);
+        let mut head: Option<ParsedFinalHead> = None;
+        let mut chunked: Option<ChunkedDecoder> = None;
         let mut interim_count: usize = 0;
+        let mut total_read: usize = first_n;
         let mut read_error: Option<RequestError> = None;
-        loop {
-            let n: usize = match stream.read(&mut buffer) {
+        match find_parsed_final_head(&mut response_bytes, 0, is_head, &mut interim_count) {
+            Ok(found) => {
+                if let Some(ref parsed) = found
+                    && parsed.framing == ResponseFraming::Chunked
+                {
+                    chunked = Some(ChunkedDecoder::new());
+                }
+                head = found;
+            }
+            Err(error) => read_error = Some(error),
+        }
+        let mut already_done: bool = false;
+        if read_error.is_none()
+            && let Some(ref parsed) = head
+        {
+            let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+            match parsed.framing {
+                ResponseFraming::Fixed(length) => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    } else if body_slice.len() >= length {
+                        already_done = true;
+                    }
+                }
+                ResponseFraming::Chunked => {
+                    if let Some(ref mut decoder) = chunked {
+                        match decoder.advance(body_slice) {
+                            Ok(true) => already_done = true,
+                            Ok(false) => {}
+                            Err(error) => read_error = Some(error),
+                        }
+                    }
+                }
+                ResponseFraming::Close => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    }
+                }
+            }
+        }
+        while read_error.is_none() && !already_done {
+            if let Some(limit) = deadline {
+                let Some(remaining) = limit.checked_duration_since(Instant::now()) else {
+                    read_error = Some(RequestError::ReadTimeout(HttpStatus::RequestTimeout));
+                    break;
+                };
+                if remaining < Duration::from_millis(timeout_ms) {
+                    stream.set_read_timeout(Some(remaining));
+                    timeout_adjusted = true;
+                }
+            }
+            let n: usize = match stream.read(&mut scratch[..read_chunk]) {
                 Ok(n) => n,
                 Err(error) => {
-                    read_error = Some(RequestError::Request(error.to_string()));
+                    let mapped: RequestError =
+                        if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                            RequestError::ReadTimeout(HttpStatus::RequestTimeout)
+                        } else {
+                            RequestError::Request(error.to_string())
+                        };
+                    read_error = Some(mapped);
                     break;
                 }
             };
             if n == 0 {
                 break;
             }
+            total_read += n;
+            let old_len: usize = response_bytes.len();
             let new_cap: usize =
                 calculate_buffer_capacity(&response_bytes, n, response_bytes.capacity());
             if new_cap > 0 {
                 response_bytes.reserve(new_cap.saturating_sub(response_bytes.capacity()));
             }
-            let old_len: usize = response_bytes.len();
-            response_bytes.extend_from_slice(&buffer[..n]);
+            response_bytes.extend_from_slice(&scratch[..n]);
             if head.is_none() {
-                match find_final_response_head(
+                match find_parsed_final_head(
                     &mut response_bytes,
                     old_len.saturating_sub(3),
                     is_head,
                     &mut interim_count,
                 ) {
-                    Ok(found) => head = found,
+                    Ok(found) => {
+                        if let Some(ref parsed) = found
+                            && parsed.framing == ResponseFraming::Chunked
+                        {
+                            chunked = Some(ChunkedDecoder::new());
+                        }
+                        head = found;
+                    }
                     Err(error) => {
                         read_error = Some(error);
                         break;
                     }
                 }
             }
-            if let Some((end, framing, _)) = &head {
-                let body_slice: &[u8] = &response_bytes[*end..];
-                if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
-                    read_error = Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
-                    break;
-                }
-                match response_body_is_complete(*framing, body_slice) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(error) => {
-                        read_error = Some(error);
-                        break;
+            if let Some(ref parsed) = head {
+                let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+                match parsed.framing {
+                    ResponseFraming::Fixed(length) => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
+                        if body_slice.len() >= length {
+                            break;
+                        }
+                    }
+                    ResponseFraming::Chunked => {
+                        if let Some(ref mut decoder) = chunked {
+                            match decoder.advance(body_slice) {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(error) => {
+                                    read_error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ResponseFraming::Close => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
                     }
                 }
             }
         }
-        return_client_buffer(buffer);
+        SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+            *cell.borrow_mut() = scratch;
+        });
+        if timeout_adjusted && timeout_ms > 0 {
+            stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+        }
         if let Some(error) = read_error {
             return_client_buffer(response_bytes);
-            return Err(error);
+            return Err((error, total_read));
         }
-        let Some((head_end, framing, redirect_url)) = head else {
+        let Some(parsed_head) = head else {
             return_client_buffer(response_bytes);
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
+            return Err((
+                RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                total_read,
             ));
         };
-        let body_slice: &[u8] = &response_bytes[head_end..];
-        let has_trailing: bool = match framing {
-            ResponseFraming::Fixed(len) => body_slice.len() != len,
-            ResponseFraming::Chunked => match chunked_body_end(body_slice) {
-                Ok(Some(end)) => end != body_slice.len(),
-                _ => true,
-            },
-            ResponseFraming::Close => true,
+        let body_slice: &[u8] = &response_bytes[parsed_head.head_end..];
+        let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
+            ResponseFraming::Fixed(len) => {
+                let Some(slice) = body_slice.get(..len) else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::InvalidContentLength(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                (slice.to_vec(), body_slice.len() != len)
+            }
+            ResponseFraming::Chunked => {
+                let Some(decoder) = chunked else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                let trailing: bool = decoder.has_trailing(body_slice.len());
+                match decoder.into_decoded() {
+                    Ok(decoded) => (decoded, trailing),
+                    Err(err) => {
+                        return_client_buffer(response_bytes);
+                        return Err((err, total_read));
+                    }
+                }
+            }
+            ResponseFraming::Close => (body_slice.to_vec(), true),
         };
-        let reusable: bool = response_allows_pool_reuse(
-            &response_bytes[..head_end],
-            framing,
-            has_trailing,
-            disable_keep_alive,
-        );
-        let parsed: Result<HttpResponse, RequestError> =
-            finish_framed_response(&response_bytes, head_end, framing);
+        let reusable: bool = !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
         return_client_buffer(response_bytes);
-        let response: HttpResponse = parsed?;
-        Ok((response, redirect_url, reusable))
+        let response: HttpResponse = HttpResponse {
+            version: parsed_head.version,
+            status_code: parsed_head.status_code,
+            reason_phrase: parsed_head.reason_phrase,
+            headers: parsed_head.headers,
+            body,
+        };
+        Ok((response, parsed_head.redirect_url, reusable))
     }
 
     /// Open an asynchronous HTTP/1 stream to the target host, directly or through a proxy.
@@ -1192,17 +1474,18 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
+    /// - `Result<AsyncClientTransport, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     async fn open_async_stream(
         &self,
         host: String,
         port: u16,
         is_https: bool,
-    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
-        if let Some(proxy) = &self.get_config().get_proxy() {
-            return self
-                .open_async_proxy_stream(host, port, is_https, proxy, false)
-                .await;
+    ) -> Result<AsyncClientTransport, RequestError> {
+        if let Some(proxy) = self.get_config().proxy_ref() {
+            return Ok(AsyncClientTransport::Proxy(
+                self.open_async_proxy_stream(host, port, is_https, proxy, false)
+                    .await?,
+            ));
         }
         let tcp: tokio::net::TcpStream = self.connect_async_tcp(&host, port).await?;
         if is_https {
@@ -1212,9 +1495,9 @@ impl HttpRequest {
                 .connect(dns, tcp)
                 .await
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
-            Ok(Box::new(tls))
+            Ok(AsyncClientTransport::Tls(Box::new(tls)))
         } else {
-            Ok(Box::new(tcp))
+            Ok(AsyncClientTransport::Tcp(tcp))
         }
     }
 
@@ -1228,17 +1511,18 @@ impl HttpRequest {
     ///
     /// # Returns
     ///
-    /// - `Result<Box<dyn AsyncReadWrite>, RequestError>` - Connected transport ready for `h2::client::handshake`.
+    /// - `Result<AsyncClientTransport, RequestError>` - Connected transport ready for `h2::client::handshake`.
     pub(crate) async fn open_async_stream_h2(
         &self,
         host: &str,
         port: u16,
         is_https: bool,
-    ) -> Result<Box<dyn AsyncReadWrite>, RequestError> {
-        if let Some(proxy) = &self.get_config().get_proxy() {
-            return self
-                .open_async_proxy_stream(host.to_owned(), port, is_https, proxy, true)
-                .await;
+    ) -> Result<AsyncClientTransport, RequestError> {
+        if let Some(proxy) = self.get_config().proxy_ref() {
+            return Ok(AsyncClientTransport::Proxy(
+                self.open_async_proxy_stream(host.to_owned(), port, is_https, proxy, true)
+                    .await?,
+            ));
         }
         let tcp: tokio::net::TcpStream = self.connect_async_tcp(host, port).await?;
         if is_https {
@@ -1251,33 +1535,35 @@ impl HttpRequest {
             if tls.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
                 return Err(RequestError::Request(H2_ALPN_MISMATCH.to_owned()));
             }
-            Ok(Box::new(tls))
+            Ok(AsyncClientTransport::Tls(Box::new(tls)))
         } else {
-            Ok(Box::new(tcp))
+            Ok(AsyncClientTransport::Tcp(tcp))
         }
     }
 
-    /// Reads one HTTP/1 response asynchronously with pooled scratch buffers and keep-alive reuse detection.
+    /// Reads one HTTP/1 response asynchronously with single-pass head parsing and incremental chunked decoding.
     ///
     /// # Arguments
     ///
-    /// - `&mut Box<dyn AsyncReadWrite>` - The connected stream to read the response from.
+    /// - `&mut AsyncClientTransport` - The connected stream to read the response from.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
     /// # Returns
     ///
-    /// - `Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError>` - Response, optional redirect target, and pool reusability flag.
+    /// - `ReadOnceResult` - Response, optional redirect target, pool reusability flag, or error plus bytes already read.
     async fn read_response_once_async(
         &self,
-        stream: &mut Box<dyn AsyncReadWrite>,
+        stream: &mut AsyncClientTransport,
         is_head: bool,
         disable_keep_alive: bool,
-    ) -> Result<(HttpResponse, Option<Vec<u8>>, bool), RequestError> {
+    ) -> ReadOnceResult {
         let buffer_size: usize = self.effective_buffer_size();
         let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
-        let mut head: Option<FinalResponseHead> = None;
+        let mut head: Option<ParsedFinalHead> = None;
+        let mut chunked: Option<ChunkedDecoder> = None;
         let mut interim_count: usize = 0;
+        let mut total_read: usize = 0;
         let mut read_error: Option<RequestError> = None;
         loop {
             if response_bytes.capacity() - response_bytes.len() < buffer_size.min(4096) {
@@ -1301,66 +1587,115 @@ impl HttpRequest {
             if n == 0 {
                 break;
             }
+            total_read += n;
             if head.is_none() {
-                match find_final_response_head(
+                match find_parsed_final_head(
                     &mut response_bytes,
                     old_len.saturating_sub(3),
                     is_head,
                     &mut interim_count,
                 ) {
-                    Ok(found) => head = found,
+                    Ok(found) => {
+                        if let Some(ref parsed) = found
+                            && parsed.framing == ResponseFraming::Chunked
+                        {
+                            chunked = Some(ChunkedDecoder::new());
+                        }
+                        head = found;
+                    }
                     Err(error) => {
                         read_error = Some(error);
                         break;
                     }
                 }
             }
-            if let Some((end, framing, _)) = &head {
-                let body_slice: &[u8] = &response_bytes[*end..];
-                if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
-                    read_error = Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
-                    break;
-                }
-                match response_body_is_complete(*framing, body_slice) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(error) => {
-                        read_error = Some(error);
-                        break;
+            if let Some(ref parsed) = head {
+                let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+                match parsed.framing {
+                    ResponseFraming::Fixed(length) => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
+                        if body_slice.len() >= length {
+                            break;
+                        }
+                    }
+                    ResponseFraming::Chunked => {
+                        if let Some(ref mut decoder) = chunked {
+                            match decoder.advance(body_slice) {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(error) => {
+                                    read_error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ResponseFraming::Close => {
+                        if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                            read_error =
+                                Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                            break;
+                        }
                     }
                 }
             }
         }
         if let Some(error) = read_error {
             return_client_buffer(response_bytes);
-            return Err(error);
+            return Err((error, total_read));
         }
-        let Some((head_end, framing, redirect_url)) = head else {
+        let Some(parsed_head) = head else {
             return_client_buffer(response_bytes);
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
+            return Err((
+                RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                total_read,
             ));
         };
-        let body_slice: &[u8] = &response_bytes[head_end..];
-        let has_trailing: bool = match framing {
-            ResponseFraming::Fixed(len) => body_slice.len() != len,
-            ResponseFraming::Chunked => match chunked_body_end(body_slice) {
-                Ok(Some(end)) => end != body_slice.len(),
-                _ => true,
-            },
-            ResponseFraming::Close => true,
+        let body_slice: &[u8] = &response_bytes[parsed_head.head_end..];
+        let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
+            ResponseFraming::Fixed(len) => {
+                let Some(slice) = body_slice.get(..len) else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::InvalidContentLength(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                (slice.to_vec(), body_slice.len() != len)
+            }
+            ResponseFraming::Chunked => {
+                let Some(decoder) = chunked else {
+                    return_client_buffer(response_bytes);
+                    return Err((
+                        RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                        total_read,
+                    ));
+                };
+                let trailing: bool = decoder.has_trailing(body_slice.len());
+                match decoder.into_decoded() {
+                    Ok(decoded) => (decoded, trailing),
+                    Err(err) => {
+                        return_client_buffer(response_bytes);
+                        return Err((err, total_read));
+                    }
+                }
+            }
+            ResponseFraming::Close => (body_slice.to_vec(), true),
         };
-        let reusable: bool = response_allows_pool_reuse(
-            &response_bytes[..head_end],
-            framing,
-            has_trailing,
-            disable_keep_alive,
-        );
-        let parsed: Result<HttpResponse, RequestError> =
-            finish_framed_response(&response_bytes, head_end, framing);
+        let reusable: bool = !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
         return_client_buffer(response_bytes);
-        let response: HttpResponse = parsed?;
-        Ok((response, redirect_url, reusable))
+        let response: HttpResponse = HttpResponse {
+            version: parsed_head.version,
+            status_code: parsed_head.status_code,
+            reason_phrase: parsed_head.reason_phrase,
+            headers: parsed_head.headers,
+            body,
+        };
+        Ok((response, parsed_head.redirect_url, reusable))
     }
 
     /// Open a synchronous stream to the target through the configured proxy.
@@ -1436,18 +1771,18 @@ impl HttpRequest {
                 break pos;
             }
             if raw_resp.len() >= MAX_CONNECT_HEAD_BYTES {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_HEAD_TOO_LARGE.to_owned()));
             }
             let n: usize = proxy_stream
                 .read(&mut chunk)
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             if n == 0 {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
             }
             raw_resp.extend_from_slice(&chunk[..n]);
         };
         if !Self::is_connect_success_head(&raw_resp[..head_end]) {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
         }
         let pre_read: Vec<u8> = raw_resp[head_end + 4..].to_vec();
         if is_https {
@@ -1503,24 +1838,24 @@ impl HttpRequest {
         }
         connect_req.extend_from_slice(&target_port.to_be_bytes());
         let mut tcp: TcpStream = self.connect_sync_tcp(proxy.get_host(), proxy.get_port())?;
-        let auth_methods: [u8; 3] = if has_auth {
-            [0x05, 0x01, 0x02]
+        let auth_methods: &[u8] = if has_auth {
+            &[0x05, 0x02, 0x00, 0x02]
         } else {
-            [0x05, 0x01, 0x00]
+            &[0x05, 0x01, 0x00]
         };
-        tcp.write_all(&auth_methods)
+        tcp.write_all(auth_methods)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         let mut resp: [u8; 2] = [0u8; 2];
         tcp.read_exact(&mut resp)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if resp[0] != 0x05 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned()));
         }
         match resp[1] {
-            0x00 if !has_auth => {}
+            0x00 => {}
             0x02 => {
                 let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password()) else {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 };
                 let mut auth_req: Vec<u8> = Vec::with_capacity(3 + u.len() + p.len());
                 auth_req.push(0x01);
@@ -1534,10 +1869,10 @@ impl HttpRequest {
                 tcp.read_exact(&mut auth_resp)
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
                 if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 }
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         tcp.write_all(&connect_req)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
@@ -1545,7 +1880,7 @@ impl HttpRequest {
         tcp.read_exact(&mut connect_resp)
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if connect_resp[0] != 0x05 || connect_resp[1] != 0x00 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_CONNECT_REJECTED.to_owned()));
         }
         match connect_resp[3] {
             0x01 => {
@@ -1566,7 +1901,7 @@ impl HttpRequest {
                 tcp.read_exact(&mut skip)
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         if is_https {
             let tls_cfg: Arc<ClientConfig> = self.tls_client_config();
@@ -1666,19 +2001,19 @@ impl HttpRequest {
                 break pos;
             }
             if raw_resp.len() >= MAX_CONNECT_HEAD_BYTES {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_HEAD_TOO_LARGE.to_owned()));
             }
             let n: usize = proxy_stream
                 .read(&mut chunk)
                 .await
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             if n == 0 {
-                return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
             }
             raw_resp.extend_from_slice(&chunk[..n]);
         };
         if !Self::is_connect_success_head(&raw_resp[..head_end]) {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
         }
         let pre_read: Vec<u8> = raw_resp[head_end + 4..].to_vec();
         if is_https {
@@ -1749,12 +2084,12 @@ impl HttpRequest {
         let mut tcp: tokio::net::TcpStream = self
             .connect_async_tcp(proxy.get_host(), proxy.get_port())
             .await?;
-        let auth_methods: [u8; 3] = if has_auth {
-            [0x05, 0x01, 0x02]
+        let auth_methods: &[u8] = if has_auth {
+            &[0x05, 0x02, 0x00, 0x02]
         } else {
-            [0x05, 0x01, 0x00]
+            &[0x05, 0x01, 0x00]
         };
-        tcp.write_all(&auth_methods)
+        tcp.write_all(auth_methods)
             .await
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         let mut resp: [u8; 2] = [0u8; 2];
@@ -1762,13 +2097,13 @@ impl HttpRequest {
             .await
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if resp[0] != 0x05 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned()));
         }
         match resp[1] {
-            0x00 if !has_auth => {}
+            0x00 => {}
             0x02 => {
                 let (Some(u), Some(p)) = (proxy.get_username(), proxy.get_password()) else {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 };
                 let mut auth_req: Vec<u8> = Vec::with_capacity(3 + u.len() + p.len());
                 auth_req.push(0x01);
@@ -1784,10 +2119,10 @@ impl HttpRequest {
                     .await
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
                 if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
-                    return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+                    return Err(RequestError::Request(SOCKS5_AUTH_FAILED.to_owned()));
                 }
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         tcp.write_all(&connect_req)
             .await
@@ -1797,7 +2132,7 @@ impl HttpRequest {
             .await
             .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
         if connect_resp[0] != 0x05 || connect_resp[1] != 0x00 {
-            return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string()));
+            return Err(RequestError::Request(SOCKS5_CONNECT_REJECTED.to_owned()));
         }
         match connect_resp[3] {
             0x01 => {
@@ -1822,7 +2157,7 @@ impl HttpRequest {
                     .await
                     .map_err(|e: io::Error| RequestError::Request(e.to_string()))?;
             }
-            _ => return Err(RequestError::Request(INTERNAL_SERVER_ERROR.to_string())),
+            _ => return Err(RequestError::Request(SOCKS5_HANDSHAKE_FAILED.to_owned())),
         }
         if is_https {
             let tls_cfg: Arc<ClientConfig> = if enable_h2 {

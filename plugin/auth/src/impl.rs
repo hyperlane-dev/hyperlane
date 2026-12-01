@@ -979,21 +979,52 @@ impl Authenticator for JwtAuthenticator {
     ///
     /// - `AuthFuture<'a>` - Future resolving to [`AuthPrincipal`] or [`AuthError`].
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a> {
+        let result: Result<AuthPrincipal, AuthError> = self.eval_sync(ctx);
+        Box::pin(async move { result })
+    }
+
+    /// Evaluates Bearer JWT verification synchronously without `Box::pin` allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Shared reference to self.
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<AuthPrincipal, AuthError>>` - Always `Some` with the verification result.
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        Some(self.eval_sync(ctx))
+    }
+}
+
+/// Synchronous JWT authentication helper for [`JwtAuthenticator`].
+impl JwtAuthenticator {
+    /// Verifies `Authorization: Bearer <token>` synchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<AuthPrincipal, AuthError>` - Verified principal or authentication error.
+    #[inline]
+    fn eval_sync(&self, ctx: &Context) -> Result<AuthPrincipal, AuthError> {
         let Self { codec } = self;
-        Box::pin(async move {
-            match request_header_back(ctx.get_request(), AUTHORIZATION) {
+        match request_header_back(ctx.get_request(), AUTHORIZATION) {
+            None => Err(AuthError::MissingCredentials),
+            Some(header) => match strip_auth_scheme(header, PREFIX_BEARER) {
                 None => Err(AuthError::MissingCredentials),
-                Some(header) => match strip_auth_scheme(header, PREFIX_BEARER) {
-                    None => Err(AuthError::MissingCredentials),
-                    Some(token) => codec.decode(token).map(|claims: JwtClaims| AuthPrincipal {
-                        subject: claims.get_sub().clone(),
-                        roles: claims.get_roles().clone(),
-                        scheme: AuthScheme::BearerJwt,
-                        claims: Some(claims),
-                    }),
-                },
-            }
-        })
+                Some(token) => codec.decode(token).map(|claims: JwtClaims| AuthPrincipal {
+                    subject: claims.get_sub().clone(),
+                    roles: claims.get_roles().clone(),
+                    scheme: AuthScheme::BearerJwt,
+                    claims: Some(claims),
+                }),
+            },
+        }
     }
 }
 
@@ -1067,37 +1098,67 @@ impl Authenticator for ApiKeyAuthenticator {
     ///
     /// - `AuthFuture<'a>` - Future resolving to [`AuthPrincipal`] or [`AuthError`].
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a> {
+        let result: Result<AuthPrincipal, AuthError> = self.eval_sync(ctx);
+        Box::pin(async move { result })
+    }
+
+    /// Evaluates API-key verification synchronously without `Box::pin` allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Shared reference to self.
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<AuthPrincipal, AuthError>>` - Always `Some` with the verification result.
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        Some(self.eval_sync(ctx))
+    }
+}
+
+/// Synchronous API-key authentication helper for [`ApiKeyAuthenticator`].
+impl ApiKeyAuthenticator {
+    /// Verifies configured API keys synchronously in constant time.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<AuthPrincipal, AuthError>` - Verified principal or authentication error.
+    #[inline]
+    fn eval_sync(&self, ctx: &Context) -> Result<AuthPrincipal, AuthError> {
         let Self {
             header_name,
             entries,
         } = self;
-        Box::pin(async move {
-            match request_header_back(ctx.get_request(), header_name) {
-                None => Err(AuthError::MissingCredentials),
-                Some(candidate) => {
-                    let candidate_bytes: &[u8] = candidate.trim().as_bytes();
-                    let mut matched_idx: Option<usize> = None;
-                    for (idx, (secret, _, _)) in entries.iter().enumerate() {
-                        if constant_time_eq(candidate_bytes, secret) {
-                            matched_idx = Some(idx);
-                        }
-                    }
-                    match matched_idx {
-                        Some(idx) => {
-                            let (_, subject, roles): &(Vec<u8>, String, Vec<String>) =
-                                &entries[idx];
-                            Ok(AuthPrincipal {
-                                subject: subject.clone(),
-                                roles: roles.clone(),
-                                scheme: AuthScheme::ApiKey,
-                                claims: None,
-                            })
-                        }
-                        None => Err(AuthError::InvalidCredentials),
+        match request_header_back(ctx.get_request(), header_name) {
+            None => Err(AuthError::MissingCredentials),
+            Some(candidate) => {
+                let candidate_bytes: &[u8] = candidate.trim().as_bytes();
+                let mut matched_idx: Option<usize> = None;
+                for (idx, (secret, _, _)) in entries.iter().enumerate() {
+                    if constant_time_eq(candidate_bytes, secret) {
+                        matched_idx = Some(idx);
                     }
                 }
+                match matched_idx {
+                    Some(idx) => {
+                        let (_, subject, roles): &(Vec<u8>, String, Vec<String>) = &entries[idx];
+                        Ok(AuthPrincipal {
+                            subject: subject.clone(),
+                            roles: roles.clone(),
+                            scheme: AuthScheme::ApiKey,
+                            claims: None,
+                        })
+                    }
+                    None => Err(AuthError::InvalidCredentials),
+                }
             }
-        })
+        }
     }
 }
 
@@ -1165,53 +1226,80 @@ impl Authenticator for BasicAuthenticator {
     ///
     /// - `AuthFuture<'a>` - Future resolving to [`AuthPrincipal`] or [`AuthError`].
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a> {
+        let result: Result<AuthPrincipal, AuthError> = self.eval_sync(ctx);
+        Box::pin(async move { result })
+    }
+
+    /// Evaluates HTTP Basic authentication synchronously without `Box::pin` allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Shared reference to self.
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<AuthPrincipal, AuthError>>` - Always `Some` with the verification result.
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        Some(self.eval_sync(ctx))
+    }
+}
+
+/// Synchronous HTTP Basic authentication helper for [`BasicAuthenticator`].
+impl BasicAuthenticator {
+    /// Verifies `Authorization: Basic <base64>` credentials synchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<AuthPrincipal, AuthError>` - Verified principal or authentication error.
+    #[inline]
+    fn eval_sync(&self, ctx: &Context) -> Result<AuthPrincipal, AuthError> {
         let Self { users } = self;
-        Box::pin(async move {
-            match request_header_back(ctx.get_request(), AUTHORIZATION) {
+        match request_header_back(ctx.get_request(), AUTHORIZATION) {
+            None => Err(AuthError::MissingCredentials),
+            Some(header) => match strip_auth_scheme(header, PREFIX_BASIC) {
                 None => Err(AuthError::MissingCredentials),
-                Some(header) => match strip_auth_scheme(header, PREFIX_BASIC) {
-                    None => Err(AuthError::MissingCredentials),
-                    Some(encoded) => {
-                        let trimmed_b64: &[u8] = encoded.trim_end_matches('=').as_bytes();
-                        let decoded_len: usize = (trimmed_b64.len() * 3) / 4;
-                        let mut stack_buf: [u8; BASIC_STACK_CAP] = [0u8; BASIC_STACK_CAP];
-                        let heap_buf: Vec<u8>;
-                        let raw_opt: Option<&[u8]> = if decoded_len <= BASIC_STACK_CAP {
-                            decode_base64_into(
-                                trimmed_b64,
-                                &BASE64_STD_DECODE_TABLE,
-                                &mut stack_buf,
-                            )
+                Some(encoded) => {
+                    let trimmed_b64: &[u8] = encoded.trim_end_matches('=').as_bytes();
+                    let decoded_len: usize = (trimmed_b64.len() * 3) / 4;
+                    let mut stack_buf: [u8; BASIC_STACK_CAP] = [0u8; BASIC_STACK_CAP];
+                    let heap_buf: Vec<u8>;
+                    let raw_opt: Option<&[u8]> = if decoded_len <= BASIC_STACK_CAP {
+                        decode_base64_into(trimmed_b64, &BASE64_STD_DECODE_TABLE, &mut stack_buf)
                             .map(|written: usize| &stack_buf[..written])
-                        } else if let Some(buf) = base64_decode(encoded) {
-                            heap_buf = buf;
-                            Some(heap_buf.as_slice())
-                        } else {
-                            None
-                        };
-                        match raw_opt.and_then(|raw: &[u8]| from_utf8(raw).ok()) {
+                    } else if let Some(buf) = base64_decode(encoded) {
+                        heap_buf = buf;
+                        Some(heap_buf.as_slice())
+                    } else {
+                        None
+                    };
+                    match raw_opt.and_then(|raw: &[u8]| from_utf8(raw).ok()) {
+                        None => Err(AuthError::InvalidCredentials),
+                        Some(decoded) => match decoded.split_once(':') {
                             None => Err(AuthError::InvalidCredentials),
-                            Some(decoded) => match decoded.split_once(':') {
-                                None => Err(AuthError::InvalidCredentials),
-                                Some((user, pass)) => match users.get(user) {
-                                    Some((expected_pass, roles))
-                                        if constant_time_eq(pass.as_bytes(), expected_pass) =>
-                                    {
-                                        Ok(AuthPrincipal {
-                                            subject: user.to_owned(),
-                                            roles: roles.clone(),
-                                            scheme: AuthScheme::Basic,
-                                            claims: None,
-                                        })
-                                    }
-                                    _ => Err(AuthError::InvalidCredentials),
-                                },
+                            Some((user, pass)) => match users.get(user) {
+                                Some((expected_pass, roles))
+                                    if constant_time_eq(pass.as_bytes(), expected_pass) =>
+                                {
+                                    Ok(AuthPrincipal {
+                                        subject: user.to_owned(),
+                                        roles: roles.clone(),
+                                        scheme: AuthScheme::Basic,
+                                        claims: None,
+                                    })
+                                }
+                                _ => Err(AuthError::InvalidCredentials),
                             },
-                        }
+                        },
                     }
-                },
-            }
-        })
+                }
+            },
+        }
     }
 }
 
@@ -1485,7 +1573,13 @@ impl ServerHook for AuthHook {
         if plugin.is_exempt_path(path) {
             return Status::Continue;
         }
-        match plugin.get_authenticator().authenticate(ctx).await {
+        let auth_result: Result<AuthPrincipal, AuthError> =
+            if let Some(sync_res) = plugin.get_authenticator().authenticate_sync(ctx) {
+                sync_res
+            } else {
+                plugin.get_authenticator().authenticate(ctx).await
+            };
+        match auth_result {
             Ok(principal) => {
                 if !plugin.is_authorized(&principal) {
                     let _: Result<(), ResponseError> =

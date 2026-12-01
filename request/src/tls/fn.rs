@@ -23,21 +23,49 @@ fn build_client_config(roots: RootCertStore, enable_h2: bool) -> Arc<ClientConfi
     Arc::new(cfg)
 }
 
-/// Returns a cached default TLS config or constructs one for a custom root certificate store.
+/// Computes a deterministic 64-bit fingerprint for TLS trust stores (`0` for default WebPKI roots).
 ///
 /// # Arguments
 ///
-/// - `&RootCertStore` - The request's configured root certificate store.
+/// - `Option<&RootCertStore>` - Optional custom TLS trust anchor store (`None` means bundled Mozilla roots).
+///
+/// # Returns
+///
+/// - `u64` - `0` for bundled default roots, or a non-zero FNV-1a digest over all custom trust anchors.
+#[inline(always)]
+pub(crate) fn root_cert_fingerprint(roots: Option<&RootCertStore>) -> u64 {
+    let Some(store) = roots else {
+        return 0;
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for anchor in &store.roots {
+        for &byte in anchor.subject.as_ref() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &byte in anchor.subject_public_key_info.as_ref() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    (hash ^ (store.roots.len() as u64)) | 1
+}
+
+/// Returns a cached default TLS config or caches/constructs one for a custom root certificate store.
+///
+/// # Arguments
+///
+/// - `Option<&RootCertStore>` - Optional custom root certificate store (`None` uses bundled Mozilla roots).
 /// - `bool` - Whether HTTP/2 ALPN should be advertised.
 ///
 /// # Returns
 ///
 /// - `Arc<ClientConfig>` - Shared rustls client configuration.
 pub(crate) fn resolve_tls_client_config(
-    roots: &RootCertStore,
+    roots: Option<&RootCertStore>,
     enable_h2: bool,
 ) -> Arc<ClientConfig> {
-    if roots.roots.len() == TLS_SERVER_ROOTS.len() {
+    let Some(custom) = roots else {
         let cache: &OnceLock<Arc<ClientConfig>> = if enable_h2 {
             &DEFAULT_H2_TLS_CONFIG
         } else {
@@ -49,8 +77,23 @@ pub(crate) fn resolve_tls_client_config(
             };
             build_client_config(default_roots, enable_h2)
         }));
+    };
+    let key: (u64, bool) = (root_cert_fingerprint(Some(custom)), enable_h2);
+    let cache_lock: &Mutex<CustomTlsConfigMap> =
+        CUSTOM_TLS_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache_lock.lock()
+        && let Some(existing) = cache.get(&key)
+    {
+        return Arc::clone(existing);
     }
-    build_client_config(roots.clone(), enable_h2)
+    let built: Arc<ClientConfig> = build_client_config(custom.clone(), enable_h2);
+    if let Ok(mut cache) = cache_lock.lock() {
+        if cache.len() >= CUSTOM_TLS_CONFIG_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&built));
+    }
+    built
 }
 
 /// Parses one or more PEM-encoded X.509 certificates and inserts them into `roots`.

@@ -93,6 +93,39 @@ pub(crate) fn take_header_entry() -> Option<(String, VecDeque<String>)> {
         .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().pop())
 }
 
+/// Takes a reusable compression scratch buffer from the worker-local pool.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Cleared byte buffer retaining previous capacity.
+#[inline(always)]
+pub(crate) fn take_compress_buffer() -> Vec<u8> {
+    COMPRESS_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut buf: Vec<u8> = pool.borrow_mut().pop().unwrap_or_default();
+        buf.clear();
+        buf
+    })
+}
+
+/// Returns a compression scratch buffer to the worker-local pool when within bounded capacity.
+///
+/// # Arguments
+///
+/// - `Vec<u8>` - Scratch buffer to recycle.
+#[inline(always)]
+pub(crate) fn return_compress_buffer(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > DEFAULT_BUFFER_SIZE * 8 {
+        return;
+    }
+    buf.clear();
+    COMPRESS_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if pool.len() < B_16 {
+            pool.push(buf);
+        }
+    });
+}
+
 /// Returns a header entry to the pool for reuse.
 ///
 /// # Arguments

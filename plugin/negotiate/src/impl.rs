@@ -228,33 +228,17 @@ impl ServerHook for CompressMiddleware {
         if state == COMPRESS_STATE_SKIP {
             return Status::Continue;
         }
-        let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
-        let extra: usize = if state == COMPRESS_STATE_SET_VARY {
-            2
+        let response_mut: &mut Response = ctx.get_mut_response();
+        if state == COMPRESS_STATE_SET_VARY {
+            response_mut.set_headers_batch(&[
+                (CONTENT_ENCODING, coding.as_str()),
+                (VARY, VARY_ACCEPT_ENCODING),
+            ]);
+        } else if state == COMPRESS_STATE_ADD_VARY {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+            response_mut.add_header(VARY, VARY_ACCEPT_ENCODING);
         } else {
-            1
-        };
-        if headers.capacity() < headers.len() + extra {
-            headers.reserve(extra);
-        }
-        headers.insert(
-            CONTENT_ENCODING.to_owned(),
-            VecDeque::from([coding.as_str().to_owned()]),
-        );
-        if state == COMPRESS_STATE_ADD_VARY {
-            if let Some(slot) = headers.get_mut(VARY) {
-                slot.push_back(VARY_ACCEPT_ENCODING.to_owned());
-            } else {
-                headers.insert(
-                    VARY.to_owned(),
-                    VecDeque::from([VARY_ACCEPT_ENCODING.to_owned()]),
-                );
-            }
-        } else if state == COMPRESS_STATE_SET_VARY {
-            headers.insert(
-                VARY.to_owned(),
-                VecDeque::from([VARY_ACCEPT_ENCODING.to_owned()]),
-            );
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
         }
         Status::Continue
     }
@@ -496,9 +480,7 @@ impl ServerHook for ConditionalMiddleware {
             let buf: [u8; 18] = EntityTag::format_strong_bytes(digest);
             let etag_str: &str = from_utf8(&buf).unwrap_or_default();
             let is_match: bool = matches_if_none_match_fast(ctx.get_request(), etag_str);
-            ctx.get_mut_response()
-                .get_mut_headers()
-                .insert(ETAG.to_owned(), VecDeque::from([etag_str.to_owned()]));
+            ctx.get_mut_response().set_header(ETAG, etag_str);
             is_match
         };
         if matched {

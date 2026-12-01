@@ -67,6 +67,49 @@ impl Context {
             self.get_mut_response().build()
         }
     }
+
+    /// Appends the serialized response for the incoming request into `out`.
+    ///
+    /// Preserves the same `HEAD` handling as [`Context::build_response`] while
+    /// reusing `out` without per-request heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination wire buffer.
+    #[inline(always)]
+    pub fn build_response_into(&mut self, out: &mut Vec<u8>) {
+        let is_head: bool = self
+            .try_get_original_head()
+            .unwrap_or_else(|| self.get_request().get_method().is_head());
+        if is_head {
+            self.get_mut_response().build_head_into(out);
+        } else {
+            self.get_mut_response().build_into(out);
+        }
+    }
+
+    /// Serializes and sends the response over `stream` without per-response allocation.
+    ///
+    /// Preserves the same `HEAD` handling as [`Context::build_response`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The active response stream.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Ok on success or transport error.
+    #[inline(always)]
+    pub async fn try_send_response(&mut self, stream: &mut Stream) -> Result<(), ResponseError> {
+        let is_head: bool = self
+            .try_get_original_head()
+            .unwrap_or_else(|| self.get_request().get_method().is_head());
+        if is_head {
+            stream.try_send_response_head(self.get_mut_response()).await
+        } else {
+            stream.try_send_response(self.get_mut_response()).await
+        }
+    }
 }
 
 /// Implementation of `From` trait for converting `usize` address into `&Context`.
@@ -222,8 +265,12 @@ impl Context {
     /// # Returns
     ///
     /// - `&mut Self` - The context ready for the next request.
+    #[inline(always)]
     pub(crate) fn reset_request_attributes(&mut self) -> &mut Self {
-        self.get_mut_attributes().clear();
+        let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
+        if !attrs.is_empty() {
+            return_attr_entries(attrs.drain());
+        }
         self
     }
 
@@ -239,9 +286,7 @@ impl Context {
     pub(crate) fn clear_route_params(&mut self) -> &mut Self {
         let params: &mut HashMapXxHash3_64<String, String> = self.get_mut_route_params();
         if !params.is_empty() {
-            for pair in params.drain() {
-                return_route_param_entry(pair);
-            }
+            return_route_param_entries(params.drain());
         }
         self
     }
@@ -338,54 +383,54 @@ impl Context {
         self
     }
 
-    /// Reports whether an external attribute key formats identically to raw ASCII without debug escaping.
+    /// Validates and formats a plain external attribute key into a caller-provided stack buffer in a single pass.
     ///
     /// # Arguments
     ///
     /// - `&str` - Candidate external attribute key.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when every byte is printable ASCII excluding `"` and `\`.
-    #[inline(always)]
-    fn is_plain_external_key(key: &str) -> bool {
-        key.len() <= EXTERNAL_ATTR_STACK_LIMIT
-            && key.bytes().all(|byte: u8| {
-                (0x20..0x7f).contains(&byte)
-                    && byte != EXTERNAL_ATTR_QUOTE
-                    && byte != EXTERNAL_ATTR_BACKSLASH
-            })
-    }
-
-    /// Formats a plain external attribute key into a caller-provided uninitialized stack buffer.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Plain external attribute key verified by [`Self::is_plain_external_key`].
     /// - `&'a mut [MaybeUninit<u8>; 128]` - Uninitialized stack buffer receiving `External("<key>")`.
     ///
     /// # Returns
     ///
-    /// - `&'a str` - Borrowed formatted attribute map key.
+    /// - `Option<&'a str>` - Borrowed formatted attribute map key when all bytes are unescaped printable ASCII.
     #[inline(always)]
-    fn format_plain_external_key<'a>(key: &str, buf: &'a mut [MaybeUninit<u8>; 128]) -> &'a str {
-        let prefix_len: usize = EXTERNAL_ATTR_PREFIX.len();
+    fn try_format_plain_external_key<'a>(
+        key: &str,
+        buf: &'a mut [MaybeUninit<u8>; 128],
+    ) -> Option<&'a str> {
         let key_bytes: &[u8] = key.as_bytes();
         let key_len: usize = key_bytes.len();
+        if key_len > EXTERNAL_ATTR_STACK_LIMIT {
+            return None;
+        }
+        let prefix_len: usize = EXTERNAL_ATTR_PREFIX.len();
         let suffix_len: usize = EXTERNAL_ATTR_SUFFIX.len();
         let total: usize = prefix_len + key_len + suffix_len;
-        // SAFETY: `is_plain_external_key` guarantees `total <= 128` and every byte is printable
-        // ASCII (< 0x80), so copying all three parts initializes `0..total` as valid UTF-8.
+        // SAFETY: `key_len <= EXTERNAL_ATTR_STACK_LIMIT` guarantees `total <= 128`. Every copied
+        // byte is verified to be printable ASCII (`0x20..0x7f`) without `"` or `\`, so `0..total`
+        // is fully initialized and valid UTF-8.
         unsafe {
             let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+            let key_dst: *mut u8 = dst.add(prefix_len);
+            let mut idx: usize = 0;
+            while idx < key_len {
+                let byte: u8 = *key_bytes.get_unchecked(idx);
+                if !(0x20..0x7f).contains(&byte)
+                    || byte == EXTERNAL_ATTR_QUOTE
+                    || byte == EXTERNAL_ATTR_BACKSLASH
+                {
+                    return None;
+                }
+                *key_dst.add(idx) = byte;
+                idx += 1;
+            }
             ptr::copy_nonoverlapping(EXTERNAL_ATTR_PREFIX.as_ptr(), dst, prefix_len);
-            ptr::copy_nonoverlapping(key_bytes.as_ptr(), dst.add(prefix_len), key_len);
             ptr::copy_nonoverlapping(
                 EXTERNAL_ATTR_SUFFIX.as_ptr(),
-                dst.add(prefix_len + key_len),
+                key_dst.add(key_len),
                 suffix_len,
             );
-            from_utf8_unchecked(slice::from_raw_parts(dst, total))
+            Some(from_utf8_unchecked(slice::from_raw_parts(dst, total)))
         }
     }
 
@@ -404,6 +449,34 @@ impl Context {
             InternalAttribute::TaskPanicData => INTERNAL_TASK_PANIC_KEY,
             InternalAttribute::RequestErrorData => INTERNAL_REQUEST_ERROR_KEY,
         }
+    }
+
+    /// Attempts to borrow a specific attribute by its key without cloning the stored value.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - The key of the attribute to retrieve.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&V>` - Borrowed reference to the attribute value if present and of type `V`.
+    #[inline(always)]
+    pub fn try_get_attribute_ref<V, K>(&self, key: K) -> Option<&V>
+    where
+        V: AnySendSyncClone,
+        K: AsRef<str>,
+    {
+        let key: &str = key.as_ref();
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
+            return self
+                .get_attributes()
+                .get(formatted)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<V>());
+        }
+        self.get_attributes()
+            .get(&Attribute::External(key.to_owned()).to_string())
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<V>())
     }
 
     /// Attempts to retrieve a specific attribute by its key, casting it to the specified type.
@@ -439,9 +512,8 @@ impl Context {
                 None => None,
             };
         }
-        if Self::is_plain_external_key(key) {
-            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-            let formatted: &str = Self::format_plain_external_key(key, &mut stack_buf);
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
             return self
                 .get_attributes()
                 .get(formatted)
@@ -494,14 +566,15 @@ impl Context {
     {
         let key_str: &str = key.as_ref();
         let boxed: ArcAnySendSync = Arc::new(value);
-        if Self::is_plain_external_key(key_str) {
-            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-            let formatted: &str = Self::format_plain_external_key(key_str, &mut stack_buf);
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key_str, &mut stack_buf) {
             let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
             if let Some(existing) = attrs.get_mut(formatted) {
                 *existing = boxed;
             } else {
-                attrs.insert(formatted.to_owned(), boxed);
+                let mut key_buf: String = take_attr_key_buffer();
+                key_buf.push_str(formatted);
+                attrs.insert(key_buf, boxed);
             }
             return self;
         }
@@ -525,9 +598,8 @@ impl Context {
         K: AsRef<str>,
     {
         let key_str: &str = key.as_ref();
-        if Self::is_plain_external_key(key_str) {
-            let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-            let formatted: &str = Self::format_plain_external_key(key_str, &mut stack_buf);
+        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        if let Some(formatted) = Self::try_format_plain_external_key(key_str, &mut stack_buf) {
             self.get_mut_attributes().remove(formatted);
             return self;
         }

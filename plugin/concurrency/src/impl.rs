@@ -915,7 +915,9 @@ impl ServerHook for ConcurrencyResponseHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        if let Some(permit) = ConcurrencyPermit::from_context(ctx) {
+        if let Some(permit) =
+            ctx.try_get_attribute_ref::<ConcurrencyPermit, _>(ATTR_CONCURRENCY_PERMIT)
+        {
             permit.release();
             ctx.remove_attribute(ATTR_CONCURRENCY_PERMIT);
         }

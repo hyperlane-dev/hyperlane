@@ -1122,8 +1122,7 @@ impl ServerHook for RateLimitHook {
         if decision.get_allowed() {
             return Status::Continue;
         }
-        let wire: Vec<u8> = ctx.get_mut_response().build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }

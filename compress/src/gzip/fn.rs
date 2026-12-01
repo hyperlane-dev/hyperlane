@@ -61,6 +61,35 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
     Some(pos)
 }
 
+/// Appends a Gzip-compressed representation of `data` directly into `out`.
+///
+/// Reuses `out`'s existing capacity and the thread-local raw DEFLATE compressor state.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Uncompressed input bytes.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` when compression succeeded; `false` on error.
+#[inline]
+pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
+    let start_len: usize = out.len();
+    out.reserve(data.len().saturating_add(framing_overhead));
+    out.extend_from_slice(&GZIP_DEFAULT_HEADER);
+    let mut crc: Crc = Crc::new();
+    crc.update(data);
+    if !deflate::compress_raw_into(data, out) {
+        out.truncate(start_len);
+        return false;
+    }
+    out.extend_from_slice(&crc.sum().to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    true
+}
+
 /// Compresses the given data using Gzip compression.
 ///
 /// This function writes an RFC 1952 gzip header, compresses the payload using the thread-local
@@ -85,14 +114,9 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
         .min(buffer_size.max(framing_overhead))
         .max(framing_overhead);
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
-    out.extend_from_slice(&GZIP_DEFAULT_HEADER);
-    let mut crc: Crc = Crc::new();
-    crc.update(data);
-    if !deflate::compress_raw_into(data, &mut out) {
+    if !encode_into(data, &mut out) {
         return Cow::Owned(Vec::new());
     }
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     Cow::Owned(out)
 }
 

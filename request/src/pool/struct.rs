@@ -32,18 +32,45 @@ pub(crate) struct ProxyKey {
     pub(crate) password: Option<String>,
 }
 
-/// One idle asynchronous HTTP/1.1 connection stored in [`ASYNC_H1_POOL`].
-pub(crate) struct PooledAsyncConn {
-    /// The keep-alive async transport.
-    pub(crate) stream: Box<dyn AsyncReadWrite>,
+/// Borrowed pool lookup parameters avoiding heap allocation and wide argument lists.
+#[derive(Clone, Copy)]
+pub(crate) struct PoolLookup<'a> {
+    /// Whether the target connection uses TLS.
+    pub(crate) is_https: bool,
+    /// Target host or IP literal.
+    pub(crate) host: &'a str,
+    /// Effective target TCP port.
+    pub(crate) port: u16,
+    /// Optional proxy identity.
+    pub(crate) proxy: Option<&'a Proxy>,
+    /// Optional custom TLS trust store.
+    pub(crate) roots: Option<&'a RootCertStore>,
+    /// Precomputed TLS trust store fingerprint.
+    pub(crate) root_fp: u64,
+    /// Synchronous socket timeout in milliseconds (`0` for async pools).
+    pub(crate) sync_timeout_ms: u64,
+}
+
+/// One idle HTTP/1.1 connection paired with the timestamp when it entered the pool.
+pub(crate) struct PooledConn<T> {
+    /// The keep-alive transport.
+    pub(crate) stream: T,
     /// Timestamp when this connection became idle.
     pub(crate) idle_since: Instant,
 }
 
-/// One idle synchronous HTTP/1.1 connection stored in [`SYNC_H1_POOL`].
-pub(crate) struct PooledSyncConn {
-    /// The keep-alive sync transport.
-    pub(crate) stream: Box<dyn ReadWrite>,
-    /// Timestamp when this connection became idle.
-    pub(crate) idle_since: Instant,
+/// One lock stripe inside [`StripedH1Pool`] storing idle connections with O(1) entry counting.
+pub(crate) struct H1PoolStripe<T> {
+    /// Origin buckets held inside this stripe.
+    pub(crate) entries: Vec<H1StripeEntry<T>>,
+    /// Exact count of idle connections currently stored across all buckets in this stripe.
+    pub(crate) total: usize,
+}
+
+/// Bitmask-indexed multi-stripe HTTP/1.1 connection pool minimizing cross-thread mutex contention.
+pub(crate) struct StripedH1Pool<T> {
+    /// Independent per-stripe mutexes.
+    pub(crate) stripes: [Mutex<H1PoolStripe<T>>; H1_POOL_STRIPES],
+    /// Bit `i` is set while stripe `i` contains at least one idle connection.
+    pub(crate) non_empty_mask: AtomicU64,
 }
