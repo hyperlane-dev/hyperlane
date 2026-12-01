@@ -1,0 +1,415 @@
+use super::*;
+
+/// Constructors for [`TenantRecord`].
+impl TenantRecord {
+    /// Creates an active [`TenantRecord`] with `id` and `plan`.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Tenant identifier.
+    /// - `P` - Subscription plan or tier name.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Active tenant record.
+    pub fn active<I, P>(id: I, plan: P) -> Self
+    where
+        I: Into<String>,
+        P: Into<String>,
+    {
+        Self {
+            id: id.into(),
+            status: TenantStatus::Active,
+            plan: plan.into(),
+        }
+    }
+
+    /// Creates a suspended [`TenantRecord`] that causes requests to receive `403 Forbidden`.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Tenant identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Suspended tenant record.
+    pub fn suspended<I>(id: I) -> Self
+    where
+        I: Into<String>,
+    {
+        Self {
+            id: id.into(),
+            status: TenantStatus::Suspended,
+            plan: String::new(),
+        }
+    }
+}
+
+/// Context extraction helper for [`TenantContext`].
+impl TenantContext {
+    /// Retrieves the resolved [`TenantContext`] attached by [`TenantHook`] from `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Resolved tenant context, if present.
+    #[inline]
+    pub fn from_context(ctx: &Context) -> Option<Self> {
+        ctx.try_get_attribute::<Self, _>(ATTR_TENANT_CONTEXT)
+    }
+}
+
+/// Default construction for [`TenantConfig`].
+impl Default for TenantConfig {
+    /// Constructs a [`TenantConfig`] inspecting `x-tenant-id` without requiring pre-registration.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            header_name: DEFAULT_TENANT_HEADER.to_owned(),
+            base_domain: None,
+            path_prefix: None,
+            default_tenant: None,
+            require_known: false,
+            tenants: Vec::new(),
+            exempt_prefixes: Vec::new(),
+        }
+    }
+}
+
+/// Fluent builder helpers for [`TenantConfig`].
+impl TenantConfig {
+    /// Configures subdomain extraction under `base_domain` (for example `"app.example.com"`).
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Base domain without leading dot.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_base_domain<D>(mut self, base_domain: D) -> Self
+    where
+        D: Into<String>,
+    {
+        self.set_base_domain(Some(base_domain.into()));
+        self
+    }
+
+    /// Configures path-prefix tenant extraction (for example `"/t"` matches `"/t/acme/..."`).
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Leading path prefix.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_path_prefix<P>(mut self, prefix: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.set_path_prefix(Some(prefix.into()));
+        self
+    }
+
+    /// Configures whether unknown tenant IDs are rejected with `404 Not Found`.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Require tenant registration.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_require_known(mut self, require: bool) -> Self {
+        self.set_require_known(require);
+        self
+    }
+
+    /// Registers a static [`TenantRecord`] in the compiled directory.
+    ///
+    /// # Arguments
+    ///
+    /// - `TenantRecord` - Tenant metadata entry.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_tenant(mut self, record: TenantRecord) -> Self {
+        self.get_mut_tenants().push(record);
+        self
+    }
+
+    /// Configures path prefixes exempt from tenant resolution.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Iterator of exempt prefixes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_exempt_prefixes(prefixes.into_iter().map(Into::into).collect());
+        self
+    }
+}
+
+/// Resolution engine for [`TenantPlugin`].
+impl TenantPlugin {
+    /// Compiles a standalone [`TenantPlugin`] from `config` and an optional custom [`TenantResolver`].
+    ///
+    /// # Arguments
+    ///
+    /// - `TenantConfig` - Tenant configuration.
+    /// - `Option<Arc<dyn TenantResolver>>` - Optional dynamic resolver.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled plugin.
+    pub fn new(config: TenantConfig, resolver: Option<Arc<dyn TenantResolver>>) -> Self {
+        let header_lower: String = config.get_header_name().trim().to_ascii_lowercase();
+        let dot_base_domain: Option<String> =
+            config
+                .try_get_base_domain()
+                .as_ref()
+                .and_then(|d: &String| {
+                    let clean: &str = d.trim().trim_start_matches('.');
+                    if clean.is_empty() {
+                        None
+                    } else {
+                        Some(format!(".{}", clean.to_ascii_lowercase()))
+                    }
+                });
+        let normalized_path_prefix: Option<String> = config
+            .try_get_path_prefix()
+            .as_ref()
+            .map(|p: &String| normalize_prefix(p));
+        let exempt_prefixes: Box<[String]> = config
+            .get_exempt_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let mut registry: HashMapXxHash3_64<String, TenantRecord> = hash_map_xx_hash3_64();
+        for rec in config.get_tenants() {
+            registry.insert(rec.get_id().clone(), rec.clone());
+        }
+        let missing_wire: Vec<u8> =
+            build_error_wire(HttpStatus::BadRequest, DEFAULT_MISSING_TENANT_BODY);
+        let unknown_wire: Vec<u8> =
+            build_error_wire(HttpStatus::NotFound, DEFAULT_UNKNOWN_TENANT_BODY);
+        let suspended_wire: Vec<u8> =
+            build_error_wire(HttpStatus::Forbidden, DEFAULT_SUSPENDED_TENANT_BODY);
+        Self {
+            config,
+            header_lower,
+            dot_base_domain,
+            normalized_path_prefix,
+            exempt_prefixes,
+            registry,
+            resolver,
+            missing_wire,
+            unknown_wire,
+            suspended_wire,
+        }
+    }
+
+    /// Initializes the global [`TenantPlugin`] singleton once.
+    ///
+    /// # Arguments
+    ///
+    /// - `TenantConfig` - Tenant configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the global plugin.
+    pub fn init(config: TenantConfig) -> &'static Self {
+        TENANT_PLUGIN.get_or_init(|| Self::new(config, None))
+    }
+
+    /// Initializes the global [`TenantPlugin`] singleton with a custom [`TenantResolver`].
+    ///
+    /// # Arguments
+    ///
+    /// - `TenantConfig` - Tenant configuration.
+    /// - `Arc<dyn TenantResolver>` - Dynamic tenant resolver.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the global plugin.
+    pub fn init_with_resolver(
+        config: TenantConfig,
+        resolver: Arc<dyn TenantResolver>,
+    ) -> &'static Self {
+        TENANT_PLUGIN.get_or_init(|| Self::new(config, Some(resolver)))
+    }
+
+    /// Returns the initialized global [`TenantPlugin`], if configured.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        TENANT_PLUGIN.get()
+    }
+
+    /// Resolves tenant identity and status for `request`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `TenantResolution` - Exempt, Resolved, Missing, Unknown, or Suspended outcome.
+    #[inline]
+    pub fn resolve(&self, request: &Request) -> TenantResolution {
+        let Self {
+            config,
+            header_lower,
+            dot_base_domain,
+            normalized_path_prefix,
+            exempt_prefixes,
+            registry,
+            resolver,
+            ..
+        } = self;
+        let path: &str = request.get_path();
+        if exempt_prefixes
+            .iter()
+            .any(|p: &String| path_matches_prefix(path, p))
+        {
+            return TenantResolution::Exempt;
+        }
+        let extracted: Option<(&str, TenantSource)> = if !header_lower.is_empty()
+            && let Some(val) = request
+                .get_headers()
+                .get(header_lower.as_str())
+                .and_then(|vals: &VecDeque<String>| vals.back())
+            && is_valid_tenant_id(val.trim())
+        {
+            Some((val.trim(), TenantSource::Header))
+        } else if let Some(dot_base) = dot_base_domain
+            && let Some(host_val) = request
+                .get_headers()
+                .get(HOST)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+            && let Some(sub) = extract_subdomain(host_val, dot_base)
+        {
+            Some((sub, TenantSource::Subdomain))
+        } else if let Some(prefix) = normalized_path_prefix
+            && let Some(seg) = extract_path_tenant(path, prefix)
+        {
+            Some((seg, TenantSource::PathPrefix))
+        } else if let Some(default_id) = config.try_get_default_tenant() {
+            Some((default_id.as_str(), TenantSource::Default))
+        } else {
+            None
+        };
+        let Some((tenant_id, source)) = extracted else {
+            return TenantResolution::Missing;
+        };
+        if let Some(rec) = registry.get(tenant_id) {
+            return match rec.get_status() {
+                TenantStatus::Active => TenantResolution::Resolved(TenantContext {
+                    tenant_id: rec.get_id().clone(),
+                    plan: rec.get_plan().clone(),
+                    source,
+                }),
+                TenantStatus::Suspended => TenantResolution::Suspended,
+            };
+        }
+        if let Some(custom) = resolver
+            && let Some(rec) = custom.resolve(tenant_id)
+        {
+            return match rec.get_status() {
+                TenantStatus::Active => TenantResolution::Resolved(TenantContext {
+                    tenant_id: rec.get_id().clone(),
+                    plan: rec.get_plan().clone(),
+                    source,
+                }),
+                TenantStatus::Suspended => TenantResolution::Suspended,
+            };
+        }
+        if config.get_require_known() {
+            TenantResolution::Unknown
+        } else {
+            TenantResolution::Resolved(TenantContext {
+                tenant_id: tenant_id.to_owned(),
+                plan: String::new(),
+                source,
+            })
+        }
+    }
+}
+
+/// Implements [`ServerHook`] for [`TenantHook`].
+impl ServerHook for TenantHook {
+    /// Constructs a per-request [`TenantHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Resolves tenant identity, rejects invalid/unknown/suspended tenants, and attaches [`TenantContext`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` when admitted; `Status::Reject` on `400`/`403`/`404`.
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = TenantPlugin::get() else {
+            return Status::Continue;
+        };
+        match plugin.resolve(ctx.get_request()) {
+            TenantResolution::Exempt => Status::Continue,
+            TenantResolution::Resolved(tenant_ctx) => {
+                ctx.set_attribute(ATTR_TENANT_CONTEXT, tenant_ctx);
+                Status::Continue
+            }
+            TenantResolution::Missing => {
+                let TenantPlugin { missing_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(missing_wire).await;
+                Status::Reject
+            }
+            TenantResolution::Unknown => {
+                let TenantPlugin { unknown_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(unknown_wire).await;
+                Status::Reject
+            }
+            TenantResolution::Suspended => {
+                let TenantPlugin { suspended_wire, .. } = plugin;
+                let _: Result<(), ResponseError> = stream.try_send(suspended_wire).await;
+                Status::Reject
+            }
+        }
+    }
+}

@@ -826,8 +826,7 @@ impl ServerHook for MetricsRequestHook {
                     .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
                     .set_body(body);
             }
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         plugin.get_registry().record_request_start();
@@ -868,7 +867,8 @@ impl ServerHook for MetricsResponseHook {
         let Some(plugin) = MetricsPlugin::get() else {
             return Status::Continue;
         };
-        let Some(started_at) = ctx.try_get_attribute::<Instant, _>(ATTR_METRICS_STARTED_AT) else {
+        let Some(started_at) = ctx.try_get_attribute_ref::<Instant, _>(ATTR_METRICS_STARTED_AT)
+        else {
             return Status::Continue;
         };
         let status: usize = ctx.get_response().get_status_code();

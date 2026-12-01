@@ -437,6 +437,7 @@ impl H2StreamGuard {
                 if let Ok(mut guard) = state.lock() {
                     guard.reinit(send_response, peers, is_head);
                 }
+                stream.clear_cached_addrs();
                 stream.set_closed(false);
                 (stream, state)
             }

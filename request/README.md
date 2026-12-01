@@ -17,13 +17,15 @@
 
 ## Overview
 
-Ergonomic HTTP client supporting opt-in keep-alive pooling, TLS session resumption, custom PEM roots, bounded retries, multipart/form uploads, and HTTP/SOCKS5 proxies.
+Ergonomic HTTP client supporting reusable [`HttpClient`] instances (keep-alive pooling enabled by default, base URL resolution, default headers, Bearer/Basic auth, timeouts, retries, proxies, and custom PEM roots) alongside per-request [`RequestBuilder`] helpers (`send`, `send_async`, `try_body_json`, multipart/form uploads) and [`HttpResponse`] inspection methods (`error_for_status`, `content_type`, `content_length`, `location`, `text_strict`, `set_cookies`).
 
 This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Responsibilities & Module Layout
 
-- `client` / `pool` / `tls` — Sync and Tokio-async HTTP/1.1 + HTTP/2 transports with redirect credential stripping
+- `client` — Reusable [`HttpClient`] and [`HttpClientBuilder`] with shared connection pooling, base URLs, default headers, auth helpers, timeouts, retries, proxies, and custom roots
+- `request` / `pool` / `protocol` / `tls` — Sync and Tokio-async HTTP/1.1 + HTTP/2 transports, 16-stripe keep-alive pools, RFC 9110/3986 redirect handling with credential stripping, and single-pass chunked/compressed decoding
+- `response` — [`HttpResponse`] wire parser, zero-copy in-place decoding, multi-`Set-Cookie` preservation, and typed body/header helpers
 
 ## Installation
 

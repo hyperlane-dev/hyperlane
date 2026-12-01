@@ -10,8 +10,21 @@ impl Drop for InlineHookGuard {
     }
 }
 
+/// Drops an initialized inline future on normal completion or unwind.
+impl<F> Drop for InlineDropGuard<F> {
+    /// Drops the pointed-to future in place.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { ptr } = self;
+        // SAFETY: Guard owns the initialized `F` in inline storage until forgotten on `Pending`.
+        unsafe {
+            ptr::drop_in_place(*ptr);
+        }
+    }
+}
+
 /// SAFETY: `InlineHookCall` only stores `Send` references, function pointers,
-/// and `Send` futures constructed via `place_inline_future`.
+/// and `Send` futures constructed via `start_inline_future`.
 unsafe impl Send for InlineHookCall<'_> {}
 
 /// Inherent implementation of [`InlineHookCall`].
@@ -22,17 +35,17 @@ impl<'a> InlineHookCall<'a> {
     ///
     /// - `&'a mut Stream` - The active stream.
     /// - `&'a mut Context` - The active context.
-    /// - `InlineInitFn` - The monomorphized hook initializer.
+    /// - `InlineStartFn` - The monomorphized fused hook starter.
     ///
     /// # Returns
     ///
     /// - `Self` - The future ready to be pinned and polled.
     #[inline(always)]
-    pub(crate) fn new(stream: &'a mut Stream, ctx: &'a mut Context, init: InlineInitFn) -> Self {
+    pub(crate) fn new(stream: &'a mut Stream, ctx: &'a mut Context, start: InlineStartFn) -> Self {
         Self {
             stream,
             ctx,
-            init,
+            start,
             state: InlinePollState::Uninit,
             storage: MaybeUninit::uninit(),
             _pinned: PhantomPinned,
@@ -43,8 +56,12 @@ impl<'a> InlineHookCall<'a> {
 /// Drops any active inline future if cancelled or unwound before completion.
 impl Drop for InlineHookCall<'_> {
     /// Drops the in-place future when active.
+    #[inline(always)]
     fn drop(&mut self) {
         let Self { state, storage, .. } = self;
+        if matches!(state, InlinePollState::Uninit | InlinePollState::Done) {
+            return;
+        }
         let previous: InlinePollState = mem::replace(state, InlinePollState::Done);
         if let InlinePollState::Inline { drop_fn, .. } = previous {
             let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
@@ -60,7 +77,7 @@ impl Drop for InlineHookCall<'_> {
 impl Future for InlineHookCall<'_> {
     type Output = Status;
 
-    /// Constructs the concrete future on first poll and drives it to completion.
+    /// Constructs and polls the concrete future on first poll, driving it to completion.
     ///
     /// # Arguments
     ///
@@ -76,19 +93,29 @@ impl Future for InlineHookCall<'_> {
         let Self {
             stream,
             ctx,
-            init,
+            start,
             state,
             storage,
             ..
         } = unsafe { self.get_unchecked_mut() };
-        if matches!(state, InlinePollState::Uninit) {
-            let stream_addr: usize = (&mut **stream).into();
-            let ctx_addr: usize = (&mut **ctx).into();
-            let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-            let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
-            *state = (*init)(stream_addr, ctx_addr, slot, slot_len);
-        }
         match state {
+            InlinePollState::Uninit => {
+                let stream_addr: usize = (&mut **stream).into();
+                let ctx_addr: usize = (&mut **ctx).into();
+                let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+                let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
+                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                    InlineStartOutcome::Ready(status) => Poll::Ready(status),
+                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                        Poll::Pending
+                    }
+                    InlineStartOutcome::PendingBoxed(future) => {
+                        *state = InlinePollState::Boxed(future);
+                        Poll::Pending
+                    }
+                }
+            }
             InlinePollState::Inline { poll_fn, drop_fn } => {
                 let poll_entry: InlinePollFn = *poll_fn;
                 let drop_entry: unsafe fn(*mut u8) = *drop_fn;
@@ -113,8 +140,167 @@ impl Future for InlineHookCall<'_> {
                 }
                 Poll::Pending => Poll::Pending,
             },
-            InlinePollState::Uninit | InlinePollState::Done => Poll::Ready(Status::default()),
+            InlinePollState::Done => Poll::Ready(Status::default()),
         }
+    }
+}
+
+/// SAFETY: `InlineHookChain` only stores `Send` references, slices of `Send + Sync` hooks,
+/// and `Send` futures constructed via `start_inline_future` or `ServerHookHandler`.
+unsafe impl Send for InlineHookChain<'_> {}
+
+/// Inherent implementation of [`InlineHookChain`].
+impl<'a> InlineHookChain<'a> {
+    /// Creates a new hook chain future for a middleware slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a mut Stream` - The active stream.
+    /// - `&'a mut Context` - The active context.
+    /// - `&'a [CompiledHook]` - The middleware slice to execute in order.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - The chain future ready to be pinned and polled.
+    #[inline(always)]
+    pub(crate) fn new(
+        stream: &'a mut Stream,
+        ctx: &'a mut Context,
+        hooks: &'a [CompiledHook],
+    ) -> Self {
+        Self {
+            stream,
+            ctx,
+            hooks,
+            index: 0,
+            state: InlinePollState::Uninit,
+            storage: MaybeUninit::uninit(),
+            _pinned: PhantomPinned,
+        }
+    }
+}
+
+/// Drops any active pending inline future if the middleware chain is cancelled or unwound.
+impl Drop for InlineHookChain<'_> {
+    /// Drops the active in-place future when present.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { state, storage, .. } = self;
+        if matches!(state, InlinePollState::Uninit | InlinePollState::Done) {
+            return;
+        }
+        let previous: InlinePollState = mem::replace(state, InlinePollState::Done);
+        if let InlinePollState::Inline { drop_fn, .. } = previous {
+            let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+            // SAFETY: `state` was `Inline`, so `storage` holds an initialized future dropped once.
+            unsafe {
+                drop_fn(ptr);
+            }
+        }
+    }
+}
+
+/// Executes a slice of middleware hooks in a tight synchronous-first loop.
+impl Future for InlineHookChain<'_> {
+    type Output = Status;
+
+    /// Resumes any pending hook and advances through remaining hooks without re-entering async state.
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - The pinned hook chain future.
+    /// - `&mut task::Context<'_>` - The task waker context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<Self::Output>` - `Status::Reject` on first rejecting hook, `Status::Continue` when complete, or pending.
+    #[inline(always)]
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `storage` is never moved once initialized; field projections preserve pinning.
+        let Self {
+            stream,
+            ctx,
+            hooks,
+            index,
+            state,
+            storage,
+            ..
+        } = unsafe { self.get_unchecked_mut() };
+        match state {
+            InlinePollState::Inline { poll_fn, drop_fn } => {
+                let poll_entry: InlinePollFn = *poll_fn;
+                let drop_entry: unsafe fn(*mut u8) = *drop_fn;
+                let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+                // SAFETY: `storage` holds the pinned active hook future.
+                match unsafe { poll_entry(ptr, cx) } {
+                    Poll::Ready(status) => {
+                        *state = InlinePollState::Uninit;
+                        // SAFETY: Completed future is dropped once before advancing.
+                        unsafe {
+                            drop_entry(ptr);
+                        }
+                        if status.is_reject() {
+                            return Poll::Ready(status);
+                        }
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
+                Poll::Ready(status) => {
+                    *state = InlinePollState::Uninit;
+                    if status.is_reject() {
+                        return Poll::Ready(status);
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            },
+            InlinePollState::Uninit => {}
+            InlinePollState::Done => return Poll::Ready(Status::Continue),
+        }
+        let stream_addr: usize = (&mut **stream).into();
+        let ctx_addr: usize = (&mut **ctx).into();
+        let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+        let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
+        let total: usize = hooks.len();
+        while *index < total {
+            let hook: &CompiledHook = &hooks[*index];
+            *index += 1;
+            match hook {
+                CompiledHook::Inline(start) => {
+                    match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                        InlineStartOutcome::Ready(status) => {
+                            if status.is_reject() {
+                                return Poll::Ready(status);
+                            }
+                        }
+                        InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                            *state = InlinePollState::Inline { poll_fn, drop_fn };
+                            return Poll::Pending;
+                        }
+                        InlineStartOutcome::PendingBoxed(future) => {
+                            *state = InlinePollState::Boxed(future);
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                CompiledHook::Dynamic(handler) => {
+                    let mut future: FutureBox<Status> = handler(stream, ctx);
+                    match future.as_mut().poll(cx) {
+                        Poll::Ready(status) => {
+                            if status.is_reject() {
+                                return Poll::Ready(status);
+                            }
+                        }
+                        Poll::Pending => {
+                            *state = InlinePollState::Boxed(future);
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+        }
+        Poll::Ready(Status::Continue)
     }
 }
 
@@ -133,7 +319,7 @@ impl CompiledHook {
     #[inline(always)]
     pub(crate) async fn call(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
         match self {
-            Self::Inline(init) => InlineHookCall::new(stream, ctx, *init).await,
+            Self::Inline(start) => InlineHookCall::new(stream, ctx, *start).await,
             Self::Dynamic(handler) => handler(stream, ctx).await,
         }
     }
@@ -152,6 +338,13 @@ impl CompiledPipeline {
     /// - `Self` - The compiled zero-lock dispatch table.
     pub(crate) fn from_server(server: &Server) -> Self {
         let matcher: &RouteMatcher = server.get_route_matcher();
+        let static_count: usize = matcher.get_static_route().len();
+        let mut small_static_routes: SmallStaticRoutes = if static_count <= SMALL_STATIC_ROUTE_LIMIT
+        {
+            Vec::with_capacity(static_count)
+        } else {
+            Vec::new()
+        };
         let mut static_routes: HashMapXxHash3_64<String, CompiledHook> = hash_map_xx_hash3_64();
         let mut min_static_len: usize = usize::MAX;
         let mut max_static_len: usize = 0;
@@ -163,7 +356,12 @@ impl CompiledPipeline {
             if len > max_static_len {
                 max_static_len = len;
             }
-            static_routes.insert(path.clone(), lookup_inline_hook(handler));
+            let compiled: CompiledHook = lookup_inline_hook(handler);
+            if static_count <= SMALL_STATIC_ROUTE_LIMIT {
+                small_static_routes.push((path.clone(), compiled));
+            } else {
+                static_routes.insert(path.clone(), compiled);
+            }
         }
         let max_dyn_seg: usize = matcher
             .get_dynamic_route()
@@ -216,6 +414,7 @@ impl CompiledPipeline {
             .map(lookup_inline_hook)
             .collect();
         Self {
+            small_static_routes,
             static_routes,
             min_static_len,
             max_static_len,
@@ -246,6 +445,7 @@ impl CompiledPipeline {
         path: &str,
     ) -> Option<&CompiledHook> {
         let Self {
+            small_static_routes,
             static_routes,
             min_static_len,
             max_static_len,
@@ -257,11 +457,17 @@ impl CompiledPipeline {
             ..
         } = self;
         let path_len: usize = path.len();
-        if path_len >= *min_static_len
-            && path_len <= *max_static_len
-            && let Some(hook) = static_routes.get(path)
-        {
-            return Some(hook);
+        if path_len >= *min_static_len && path_len <= *max_static_len {
+            if !small_static_routes.is_empty() {
+                let path_bytes: &[u8] = path.as_bytes();
+                for (route_path, hook) in small_static_routes.iter() {
+                    if route_path.as_bytes() == path_bytes {
+                        return Some(hook);
+                    }
+                }
+            } else if let Some(hook) = static_routes.get(path) {
+                return Some(hook);
+            }
         }
         if !*has_dynamic && !*has_regex {
             return None;
@@ -376,9 +582,13 @@ impl CompiledPipeline {
             ..
         } = self;
         let keep_alive: bool = ctx.get_request().is_enable_keep_alive();
-        let version: HttpVersion = ctx.get_request().get_version().clone();
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
-        ctx.get_mut_response().reset().set_version(version);
+        if ctx.get_request().get_version().is_http1_1() {
+            ctx.get_mut_response().reset();
+        } else {
+            let version: HttpVersion = ctx.get_request().get_version().clone();
+            ctx.get_mut_response().reset().set_version(version);
+        }
         ctx.clear_route_params();
         ctx.reset_request_attributes();
         match target {
@@ -386,43 +596,10 @@ impl CompiledPipeline {
                 ctx.set_request_target(target);
             }
             None => {
-                let line: &str = stream.get_line_buffer();
-                let bytes: &[u8] = line.as_bytes();
-                let parsed_target: Option<&str> = if !bytes.is_empty() && bytes[0] > SPACE_U8 {
-                    let first_space: Option<usize> = if bytes.len() > 4
-                        && bytes[1] > SPACE_U8
-                        && bytes[2] > SPACE_U8
-                        && bytes[3] == SPACE_U8
-                    {
-                        Some(3)
-                    } else if bytes.len() > 5
-                        && bytes[1] > SPACE_U8
-                        && bytes[2] > SPACE_U8
-                        && bytes[3] > SPACE_U8
-                        && bytes[4] == SPACE_U8
-                    {
-                        Some(4)
-                    } else {
-                        bytes.iter().position(|byte: &u8| *byte <= SPACE_U8)
-                    };
-                    match first_space {
-                        Some(first_space) if bytes[first_space] == SPACE_U8 => {
-                            let start: usize = first_space + 1;
-                            if start < bytes.len() && bytes[start] > SPACE_U8 {
-                                let rest: &[u8] = &bytes[start..];
-                                match rest.iter().position(|byte: &u8| *byte <= SPACE_U8) {
-                                    Some(rel_end) => Some(&line[start..start + rel_end]),
-                                    None => Some(&line[start..]),
-                                }
-                            } else {
-                                line.split_ascii_whitespace().nth(1)
-                            }
-                        }
-                        _ => line.split_ascii_whitespace().nth(1),
-                    }
-                } else {
+                let parsed_target: Option<&str> = stream.get_request_target_slice().or_else(|| {
+                    let line: &str = stream.get_line_buffer();
                     line.split_ascii_whitespace().nth(1)
-                };
+                });
                 if let Some(target) = parsed_target {
                     ctx.set_request_target(target);
                 } else {
@@ -431,10 +608,12 @@ impl CompiledPipeline {
             }
         }
         stream.set_closed(false);
-        for hook in request_middleware.iter() {
-            if hook.call(stream, ctx).await.is_reject() {
-                return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-            }
+        if !request_middleware.is_empty()
+            && InlineHookChain::new(stream, ctx, request_middleware)
+                .await
+                .is_reject()
+        {
+            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
         }
         let matched_hook: Option<&CompiledHook> = {
             let path: &str = ctx.request.get_path().as_str();
@@ -445,10 +624,12 @@ impl CompiledPipeline {
         {
             return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
         }
-        for hook in response_middleware.iter() {
-            if hook.call(stream, ctx).await.is_reject() {
-                return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-            }
+        if !response_middleware.is_empty()
+            && InlineHookChain::new(stream, ctx, response_middleware)
+                .await
+                .is_reject()
+        {
+            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
         }
         stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive))
     }

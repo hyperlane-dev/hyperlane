@@ -160,6 +160,71 @@ pub(crate) fn return_route_param_entry(mut pair: (String, String)) {
     });
 }
 
+/// Returns multiple drained route parameter pairs in a single thread-local borrow.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding `(String, String)` pairs drained from a route param map.
+#[inline(always)]
+pub(crate) fn return_route_param_entries<I>(entries: I)
+where
+    I: Iterator<Item = (String, String)>,
+{
+    ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
+        let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
+        for (mut key, mut val) in entries {
+            if pool.len() >= MAX_POOLED_PROTOCOL_HEADERS {
+                break;
+            }
+            if key.capacity() <= MAX_POOLED_STRING_CAPACITY
+                && val.capacity() <= MAX_POOLED_STRING_CAPACITY
+            {
+                key.clear();
+                val.clear();
+                pool.push((key, val));
+            }
+        }
+    });
+}
+
+/// Takes a recycled request attribute key string from the worker-local pool.
+///
+/// # Returns
+///
+/// - `String` - A cleared string retaining previous heap capacity.
+#[inline(always)]
+pub(crate) fn take_attr_key_buffer() -> String {
+    ATTR_KEY_POOL.with(|pool: &RefCell<Vec<String>>| {
+        let mut key: String = pool.borrow_mut().pop().unwrap_or_default();
+        key.clear();
+        key
+    })
+}
+
+/// Returns drained request attribute key strings to the worker-local pool in one borrow.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding `(String, ArcAnySendSync)` pairs drained from `Context::attributes`.
+#[inline(always)]
+pub(crate) fn return_attr_entries<I>(entries: I)
+where
+    I: Iterator<Item = (String, ArcAnySendSync)>,
+{
+    ATTR_KEY_POOL.with(|pool: &RefCell<Vec<String>>| {
+        let mut pool: RefMut<'_, Vec<String>> = pool.borrow_mut();
+        for (mut key, _val) in entries {
+            if pool.len() < MAX_POOLED_PROTOCOL_HEADERS
+                && key.capacity() > 0
+                && key.capacity() <= MAX_POOLED_STRING_CAPACITY
+            {
+                key.clear();
+                pool.push(key);
+            }
+        }
+    });
+}
+
 /// Polls a future once before lazily arming a sleep timer, avoiding both timer
 /// churn on immediately ready reads and a redundant second poll on pending reads.
 ///

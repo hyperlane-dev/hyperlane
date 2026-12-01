@@ -13,8 +13,8 @@ pub struct Tmp {
     #[get_mut(pub(crate))]
     #[set(pub(crate))]
     pub(crate) visit_url: HashSet<String>,
-    #[get(pub(crate))]
-    #[get_mut(pub(crate))]
-    #[set(pub(crate))]
-    pub(super) root_cert: RootCertStore,
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(crate) root_cert: Option<RootCertStore>,
 }

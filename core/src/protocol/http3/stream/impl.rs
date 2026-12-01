@@ -241,6 +241,7 @@ impl H3StreamGuard {
                 if let Ok(mut guard) = state.lock() {
                     guard.reinit(send_stream, peers, is_head);
                 }
+                stream.clear_cached_addrs();
                 stream.set_closed(false);
                 (stream, state)
             }

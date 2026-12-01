@@ -413,25 +413,33 @@ impl RoutePattern {
                 return false;
             }
             if !params.is_empty() {
-                for pair in params.drain() {
-                    return_route_param_entry(pair);
-                }
+                return_route_param_entries(params.drain());
             }
-            for slot in &captured[..captured_len] {
-                // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
-                let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-                let (mut key, mut val): (String, String) = take_route_param_entry();
-                key.push_str(param_name);
-                val.push_str(part);
-                params.insert(key, val);
-            }
-            if let Some(extra) = overflow {
-                for (param_name, part) in extra {
-                    let (mut key, mut val): (String, String) = take_route_param_entry();
-                    key.push_str(param_name);
-                    val.push_str(part);
-                    params.insert(key, val);
-                }
+            if captured_len > 0 || overflow.is_some() {
+                ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
+                    let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
+                    for slot in &captured[..captured_len] {
+                        // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                        let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                        let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                        key.clear();
+                        val.clear();
+                        key.push_str(param_name);
+                        val.push_str(part);
+                        params.insert(key, val);
+                    }
+                    if let Some(extra) = overflow {
+                        for (param_name, part) in extra {
+                            let (mut key, mut val): (String, String) =
+                                pool.pop().unwrap_or_default();
+                            key.clear();
+                            val.clear();
+                            key.push_str(param_name);
+                            val.push_str(part);
+                            params.insert(key, val);
+                        }
+                    }
+                });
             }
             return true;
         }

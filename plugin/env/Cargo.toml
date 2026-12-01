@@ -1,0 +1,17 @@
+[package]
+name = "hyperlane-plugin-env"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """A zero-dependency .env parser, layered typed environment configuration loader, redacting SecretValue wrapper, and HYPERLANE_* ServerConfig builder plugin for the Hyperlane framework."""
+keywords = ["http", "env", "dotenv", "config", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }

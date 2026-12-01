@@ -921,8 +921,7 @@ impl ServerHook for GatewayHook {
         runtime
             .forward_matched(compiled, ctx, peer_ip.as_deref())
             .await;
-        let wire: Vec<u8> = ctx.get_mut_response().build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }

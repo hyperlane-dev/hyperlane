@@ -577,12 +577,14 @@ impl Server {
             match stream.try_fill_http_request(ctx.get_mut_request()).await {
                 Ok(()) => {
                     if !pipeline.run_request(stream, ctx, None).await {
+                        let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
                         return;
                     }
                 }
                 Err(RequestError::ClientClosedConnection(_))
                     if self.get_request_error().is_empty() =>
                 {
+                    let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
                     return;
                 }
                 Err(error) => {
@@ -593,6 +595,7 @@ impl Server {
                     ctx.set_original_head(None);
                     let version: Option<HttpVersion> = h1_error_response_version(stream, &error);
                     Box::pin(reply_to_request_error(self, stream, ctx, &error, version)).await;
+                    let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
                     return;
                 }
             }
@@ -638,6 +641,7 @@ impl Server {
                 }
             }
         }
+        let _: Result<(), ResponseError> = stream.try_flush_write_buffer().await;
         return_pooled_context(ctx);
     }
 

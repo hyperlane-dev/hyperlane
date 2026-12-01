@@ -556,7 +556,7 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         let _: bool = async_listener.accept().await.is_ok();
         let _: bool = async_listener.accept().await.is_ok();
     });
-    let async_stream: Box<dyn AsyncReadWrite> = Box::new(
+    let async_stream: AsyncClientTransport = AsyncClientTransport::Tcp(
         http_type::tokio::net::TcpStream::connect(async_addr)
             .await
             .unwrap(),
@@ -566,115 +566,106 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         "drain-async.invalid",
         async_port,
         None,
-        &roots,
+        Some(&roots),
         async_stream,
     );
+    assert!(ASYNC_H1_POOL.get().unwrap().contains_port(async_port));
     assert!(
-        ASYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&async_port)
+        take_async_h1_conn(false, "drain-async.invalid", async_port, None, Some(&roots)).is_some()
     );
-    assert!(take_async_h1_conn(false, "drain-async.invalid", async_port, None, &roots).is_some());
-    assert!(
-        !ASYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&async_port)
-    );
-    let expired_async: Box<dyn AsyncReadWrite> = Box::new(
+    assert!(!ASYNC_H1_POOL.get().unwrap().contains_port(async_port));
+    let expired_async: AsyncClientTransport = AsyncClientTransport::Tcp(
         http_type::tokio::net::TcpStream::connect(async_addr)
             .await
             .unwrap(),
     );
-    let expired_key_async: PoolKey =
-        make_pool_key(false, "expired-async.invalid", async_port, None, &roots, 0);
-    {
-        let mut map: MutexGuard<'_, AsyncH1PoolMap> = ASYNC_H1_POOL
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap();
-        let mut queue: VecDeque<PooledAsyncConn> = VecDeque::new();
-        queue.push_back(PooledAsyncConn {
-            stream: expired_async,
-            idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
-        });
-        map.entry(async_port)
-            .or_default()
-            .push((expired_key_async, queue));
-    }
-    assert!(take_async_h1_conn(false, "expired-async.invalid", async_port, None, &roots).is_none());
-    assert!(
-        !ASYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&async_port)
+    let expired_key_async: PoolKey = make_pool_key(
+        false,
+        "expired-async.invalid",
+        async_port,
+        None,
+        Some(&roots),
+        0,
     );
+    ASYNC_H1_POOL
+        .get_or_init(StripedH1Pool::new)
+        .insert_for_test(
+            expired_key_async,
+            PooledAsyncConn {
+                stream: expired_async,
+                idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
+            },
+        );
+    assert!(
+        take_async_h1_conn(
+            false,
+            "expired-async.invalid",
+            async_port,
+            None,
+            Some(&roots)
+        )
+        .is_none()
+    );
+    assert!(!ASYNC_H1_POOL.get().unwrap().contains_port(async_port));
     async_accept.abort();
     let sync_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sync_addr: SocketAddr = sync_listener.local_addr().unwrap();
     let sync_port: u16 = sync_addr.port();
-    let sync_stream: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
+    let sync_stream: SyncClientTransport =
+        SyncClientTransport::Tcp(TcpStream::connect(sync_addr).unwrap());
     put_sync_h1_conn(
         false,
         "drain-sync.invalid",
         sync_port,
         None,
-        &roots,
+        Some(&roots),
         500,
         sync_stream,
     );
+    assert!(SYNC_H1_POOL.get().unwrap().contains_port(sync_port));
     assert!(
-        SYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&sync_port)
+        take_sync_h1_conn(
+            false,
+            "drain-sync.invalid",
+            sync_port,
+            None,
+            Some(&roots),
+            500
+        )
+        .is_some()
     );
-    assert!(take_sync_h1_conn(false, "drain-sync.invalid", sync_port, None, &roots, 500).is_some());
+    assert!(!SYNC_H1_POOL.get().unwrap().contains_port(sync_port));
+    let expired_sync: SyncClientTransport =
+        SyncClientTransport::Tcp(TcpStream::connect(sync_addr).unwrap());
+    let expired_key_sync: PoolKey = make_pool_key(
+        false,
+        "expired-sync.invalid",
+        sync_port,
+        None,
+        Some(&roots),
+        500,
+    );
+    SYNC_H1_POOL
+        .get_or_init(StripedH1Pool::new)
+        .insert_for_test(
+            expired_key_sync,
+            PooledSyncConn {
+                stream: expired_sync,
+                idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
+            },
+        );
     assert!(
-        !SYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&sync_port)
+        take_sync_h1_conn(
+            false,
+            "expired-sync.invalid",
+            sync_port,
+            None,
+            Some(&roots),
+            500
+        )
+        .is_none()
     );
-    let expired_sync: Box<dyn ReadWrite> = Box::new(TcpStream::connect(sync_addr).unwrap());
-    let expired_key_sync: PoolKey =
-        make_pool_key(false, "expired-sync.invalid", sync_port, None, &roots, 500);
-    {
-        let mut map: MutexGuard<'_, SyncH1PoolMap> = SYNC_H1_POOL
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap();
-        let mut queue: VecDeque<PooledSyncConn> = VecDeque::new();
-        queue.push_back(PooledSyncConn {
-            stream: expired_sync,
-            idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
-        });
-        map.entry(sync_port)
-            .or_default()
-            .push((expired_key_sync, queue));
-    }
-    assert!(
-        take_sync_h1_conn(false, "expired-sync.invalid", sync_port, None, &roots, 500).is_none()
-    );
-    assert!(
-        !SYNC_H1_POOL
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .contains_key(&sync_port)
-    );
+    assert!(!SYNC_H1_POOL.get().unwrap().contains_port(sync_port));
 }
 
 #[test]
@@ -712,4 +703,218 @@ fn test_parse_url_fast_delegates_non_canonical_hosts_to_whatwg_parser() {
     assert_eq!(fast_dns.port, 443);
     assert_eq!(fast_dns.path, "/v1/items");
     assert_eq!(fast_dns.query, "");
+}
+
+#[tokio::test]
+async fn test_rfc9110_host_port_and_explicit_connection_close() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let port: u16 = addr.port();
+    let server: JoinHandle<String> = spawn(async move {
+        let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut buf: [u8; 1024] = [0u8; 1024];
+        let n: usize = stream.read(&mut buf).await.unwrap();
+        let wire: String = String::from_utf8_lossy(&buf[..n]).into_owned();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        wire
+    });
+    let resp: HttpResponse = RequestBuilder::new()
+        .get(format!("http://127.0.0.1:{port}/check"))
+        .keep_alive(false)
+        .timeout(2000)
+        .send_async()
+        .await
+        .unwrap();
+    assert_eq!(resp.get_status_code(), 200);
+    assert_eq!(resp.text_strict().unwrap(), "ok");
+    let captured: String = server.await.unwrap().to_ascii_lowercase();
+    let expected_host: String = format!("host: 127.0.0.1:{port}\r\n");
+    assert!(captured.contains(&expected_host));
+    assert!(captured.contains("connection: close\r\n"));
+}
+
+#[tokio::test]
+async fn test_redirect_non_mutating_reuse_and_dot_segment_normalization() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<Vec<String>> = spawn(async move {
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..4usize {
+            let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+                listener.accept().await.unwrap();
+            let mut buf: [u8; 1024] = [0u8; 1024];
+            let n: usize = stream.read(&mut buf).await.unwrap();
+            let req_text: String = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line: String = req_text.lines().next().unwrap_or_default().to_owned();
+            seen.push(first_line.clone());
+            if first_line.starts_with("POST /a/b/start ") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: ../c/./final#frag\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert!(!req_text.to_ascii_lowercase().contains("content-encoding:"));
+                assert!(!req_text.to_ascii_lowercase().contains("transfer-encoding:"));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nreached")
+                    .await
+                    .unwrap();
+            }
+        }
+        seen
+    });
+    let mut req: HttpRequest = RequestBuilder::new()
+        .post(format!("http://{addr}/a/b/start"))
+        .header("Content-Encoding", "gzip")
+        .body_text("payload")
+        .redirect()
+        .max_redirect_times(3)
+        .timeout(2000)
+        .build();
+    let first: HttpResponse = req.send_async().await.unwrap();
+    assert_eq!(first.text_strict().unwrap(), "reached");
+    let second: HttpResponse = req.send_async().await.unwrap();
+    assert_eq!(second.text_strict().unwrap(), "reached");
+    assert_eq!(req.get_method(), Method::Post);
+    assert!(req.get_url().ends_with("/a/b/start"));
+    let seen: Vec<String> = server.await.unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[1].starts_with("GET /a/c/final "));
+    assert!(seen[3].starts_with("GET /a/c/final "));
+}
+
+#[tokio::test]
+async fn test_h2_large_body_flow_controlled_streaming() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let received_bytes: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let received_srv: Arc<AtomicUsize> = Arc::clone(&received_bytes);
+    let server: JoinHandle<()> = spawn(async move {
+        let (tcp, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(tcp).await.unwrap();
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let counter: Arc<AtomicUsize> = Arc::clone(&received_srv);
+            spawn(async move {
+                let mut recv: RecvStream = req.into_body();
+                let mut total: usize = 0;
+                while let Some(chunk) = recv.data().await {
+                    let bytes: Bytes = chunk.unwrap();
+                    total += bytes.len();
+                    recv.flow_control().release_capacity(bytes.len()).unwrap();
+                }
+                counter.store(total, Ordering::SeqCst);
+                let resp: Response<()> = Response::builder().status(200).body(()).unwrap();
+                if let Ok(mut send) = respond.send_response(resp, false) {
+                    let _: Result<(), h2::Error> =
+                        send.send_data(Bytes::from(total.to_string()), true);
+                }
+            });
+        }
+    });
+    let payload: Vec<u8> = vec![b'Z'; 131_072];
+    let resp: HttpResponse = RequestBuilder::new()
+        .post(format!("http://{addr}/upload"))
+        .http2_only()
+        .keep_alive(false)
+        .body(payload)
+        .timeout(5000)
+        .send_async()
+        .await
+        .unwrap();
+    assert_eq!(resp.get_status_code(), 200);
+    assert_eq!(resp.text_strict().unwrap(), "131072");
+    assert_eq!(received_bytes.load(Ordering::SeqCst), 131_072);
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_http_client_dx_try_body_json_and_response_helpers() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<()> = spawn(async move {
+        let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut buf: [u8; 2048] = [0u8; 2048];
+        for idx in 0..2usize {
+            let n: usize = stream.read(&mut buf).await.unwrap();
+            let text: String = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(text.contains("authorization: bearer tok-123"));
+            assert!(text.contains("x-app: demo"));
+            if idx == 0 {
+                assert!(text.contains("content-type: application/json"));
+                let resp: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\n\r\n{\"ok\":true,\"count\":7}";
+                stream.write_all(resp).await.unwrap();
+            } else {
+                let resp: &[u8] = b"HTTP/1.1 404 Not Found\r\nLocation: /fallback\r\nContent-Length: 4\r\n\r\nnope";
+                stream.write_all(resp).await.unwrap();
+            }
+        }
+    });
+    let client: HttpClient = HttpClient::builder()
+        .base_url(format!("http://{addr}/api"))
+        .bearer_auth("tok-123")
+        .default_header("X-App", "demo")
+        .timeout(3000)
+        .build();
+    let mut post_builder: RequestBuilder = client.post("/items");
+    post_builder
+        .try_body_json(&json!({"ok": true, "count": 7}))
+        .unwrap();
+    let ok_resp: HttpResponse = post_builder
+        .send_async()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!ok_resp.is_informational());
+    assert_eq!(ok_resp.content_type(), Some("application/json"));
+    assert_eq!(ok_resp.content_length(), Some(21));
+    let raw_cookies: Vec<&str> = ok_resp.set_cookies();
+    assert_eq!(raw_cookies.len(), 2);
+    let parsed_cookies: HashMapXxHash3_64<String, String> = ok_resp.try_get_cookies().unwrap();
+    assert_eq!(parsed_cookies.get("a").map(String::as_str), Some("1"));
+    assert_eq!(parsed_cookies.get("b").map(String::as_str), Some("2"));
+    let parsed_json: EchoPayload = ok_resp.json().unwrap();
+    assert_eq!(parsed_json, EchoPayload { ok: true, count: 7 });
+    let err_resp: HttpResponse = client.get("/missing").send_async().await.unwrap();
+    assert_eq!(err_resp.location(), Some("/fallback"));
+    assert!(err_resp.error_for_status().is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_sync_trickle_read_enforces_overall_deadline() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<()> = spawn(async move {
+        let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+            listener.accept().await.unwrap();
+        let mut buf: [u8; 512] = [0u8; 512];
+        let _: usize = stream.read(&mut buf).await.unwrap();
+        let _: Result<(), io::Error> = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await;
+        for _ in 0..10usize {
+            sleep(Duration::from_millis(40)).await;
+            if stream.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+    });
+    let url: String = format!("http://{addr}/trickle");
+    let res: Result<HttpResponse, RequestError> =
+        http_type::tokio::task::spawn_blocking(move || {
+            RequestBuilder::new().get(url).timeout(150).send()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(res, Err(RequestError::ReadTimeout(_))));
+    server.abort();
 }

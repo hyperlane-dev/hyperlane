@@ -425,25 +425,27 @@ impl SecurityPlugin {
             ..
         } = self;
         let headers_slice: &[(&'static str, String)] = compiled_headers.as_slice();
-        let headers: &mut ResponseHeaders = response.get_mut_headers();
-        if headers.is_empty() {
-            headers.reserve(headers_slice.len());
-            for (name, value) in headers_slice {
-                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
-                deque.push_back(value.clone());
-                headers.insert((*name).to_owned(), deque);
-            }
+        if response.get_headers().is_empty() {
+            response.set_headers_batch(headers_slice);
             return;
         }
+        let mut missing: [(&str, &str); 16] = [("", ""); 16];
+        let mut missing_len: usize = 0;
         for (name, value) in headers_slice {
-            if !headers.contains_key(*name) {
-                let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
-                deque.push_back(value.clone());
-                headers.insert((*name).to_owned(), deque);
+            if !response.get_headers().contains_key(*name) {
+                if missing_len < missing.len() {
+                    missing[missing_len] = (*name, value.as_str());
+                    missing_len += 1;
+                } else {
+                    response.set_header(*name, value.as_str());
+                }
             }
         }
+        if missing_len > 0 {
+            response.set_headers_batch(&missing[..missing_len]);
+        }
         if config.get_headers().get_remove_powered_by() {
-            let _: Option<VecDeque<String>> = headers.remove(X_POWERED_BY);
+            let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
         }
     }
 }
@@ -484,8 +486,7 @@ impl ServerHook for SecurityRequestHook {
             ctx.get_mut_response()
                 .set_status_code(violation.status_code())
                 .set_body(Vec::new());
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         Status::Continue

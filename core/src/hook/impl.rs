@@ -139,7 +139,7 @@ impl Hook {
         );
         let key: usize = Arc::as_ptr(&handler) as *const () as usize;
         key_slot.store(key, sync::atomic::Ordering::Relaxed);
-        register_inline_hook(key, inline_init_hook::<R>);
+        register_inline_hook(key, inline_start_hook::<R>);
         handler
     }
 }

@@ -1,0 +1,362 @@
+use super::*;
+
+/// Constructors for [`PrefixBodyLimit`].
+impl PrefixBodyLimit {
+    /// Creates a new [`PrefixBodyLimit`] rule.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Path prefix string.
+    /// - `usize` - Maximum body bytes (`0` for unlimited).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Prefix body limit rule.
+    pub fn new<P>(prefix: P, max_bytes: usize) -> Self
+    where
+        P: Into<String>,
+    {
+        Self {
+            prefix: prefix.into(),
+            max_bytes,
+        }
+    }
+}
+
+/// Constructors for [`MimeBodyLimit`].
+impl MimeBodyLimit {
+    /// Creates a new [`MimeBodyLimit`] rule.
+    ///
+    /// # Arguments
+    ///
+    /// - `M` - MIME type or prefix (for example `"application/json"` or `"multipart/"`).
+    /// - `usize` - Maximum body bytes (`0` for unlimited).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - MIME body limit rule.
+    pub fn new<M>(mime_prefix: M, max_bytes: usize) -> Self
+    where
+        M: Into<String>,
+    {
+        Self {
+            mime_prefix: mime_prefix.into(),
+            max_bytes,
+        }
+    }
+}
+
+/// Default construction for [`BodyLimitConfig`].
+impl Default for BodyLimitConfig {
+    /// Constructs a [`BodyLimitConfig`] with a `1 MiB` default cap and JSON `413` responses.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            default_max_bytes: DEFAULT_MAX_BODY_BYTES,
+            prefix_limits: Vec::new(),
+            mime_limits: Vec::new(),
+            check_content_length: true,
+            reject_status: HttpStatus::PayloadTooLarge,
+            reject_content_type: DEFAULT_REJECT_CONTENT_TYPE.to_owned(),
+            reject_body: DEFAULT_REJECT_BODY.to_vec(),
+        }
+    }
+}
+
+/// Fluent builder methods for [`BodyLimitConfig`].
+impl BodyLimitConfig {
+    /// Sets the global default body size limit in bytes (`0` = unlimited).
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_default_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_default_max_bytes(max_bytes);
+        self
+    }
+
+    /// Adds a segment-bounded path prefix body limit override.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Path prefix.
+    /// - `usize` - Maximum body bytes for matching routes (`0` = unlimited).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_prefix_limit<P>(mut self, prefix: P, max_bytes: usize) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_prefix_limits()
+            .push(PrefixBodyLimit::new(prefix, max_bytes));
+        self
+    }
+
+    /// Adds a MIME media-type body limit override.
+    ///
+    /// # Arguments
+    ///
+    /// - `M` - Exact MIME type or prefix (for example `"application/json"`).
+    /// - `usize` - Maximum body bytes for matching media types (`0` = unlimited).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_mime_limit<M>(mut self, mime_prefix: M, max_bytes: usize) -> Self
+    where
+        M: Into<String>,
+    {
+        self.get_mut_mime_limits()
+            .push(MimeBodyLimit::new(mime_prefix, max_bytes));
+        self
+    }
+
+    /// Customizes the rejection response status, content-type, and payload bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `HttpStatus` - HTTP rejection status code.
+    /// - `C` - Content-Type header value.
+    /// - `B` - Response body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_reject_response<C, B>(
+        mut self,
+        status: HttpStatus,
+        content_type: C,
+        body: B,
+    ) -> Self
+    where
+        C: Into<String>,
+        B: Into<Vec<u8>>,
+    {
+        self.set_reject_status(status)
+            .set_reject_content_type(content_type.into())
+            .set_reject_body(body.into());
+        self
+    }
+}
+
+/// Compilation and zero-allocation evaluation methods for [`BodyLimitPlugin`].
+impl BodyLimitPlugin {
+    /// Compiles `config` into sorted rule tables and a prebuilt `413` wire response.
+    ///
+    /// # Arguments
+    ///
+    /// - `BodyLimitConfig` - Body limit policy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled body limit plugin.
+    pub fn new(config: BodyLimitConfig) -> Self {
+        let mut prefix_rules: Vec<(String, usize)> = config
+            .get_prefix_limits()
+            .iter()
+            .map(|r: &PrefixBodyLimit| (normalize_prefix(r.get_prefix()), r.get_max_bytes()))
+            .collect();
+        prefix_rules.sort_by_key(|a: &(String, usize)| Reverse(a.0.len()));
+        let mut mime_rules: Vec<(String, usize)> = config
+            .get_mime_limits()
+            .iter()
+            .filter(|r: &&MimeBodyLimit| !r.get_mime_prefix().trim().is_empty())
+            .map(|r: &MimeBodyLimit| {
+                (
+                    r.get_mime_prefix().trim().to_ascii_lowercase(),
+                    r.get_max_bytes(),
+                )
+            })
+            .collect();
+        mime_rules.sort_by_key(|a: &(String, usize)| Reverse(a.0.len()));
+        let mut resp: Response = Response::default();
+        resp.set_status_code(config.get_reject_status().code())
+            .set_header(CONTENT_TYPE, config.get_reject_content_type())
+            .set_body(config.get_reject_body().clone());
+        let prebuilt_reject_wire: Vec<u8> = resp.build();
+        Self {
+            config,
+            prefix_rules: prefix_rules.into_boxed_slice(),
+            mime_rules: mime_rules.into_boxed_slice(),
+            prebuilt_reject_wire,
+        }
+    }
+
+    /// Initializes the global [`BodyLimitPlugin`] singleton once.
+    ///
+    /// # Arguments
+    ///
+    /// - `BodyLimitConfig` - Body limit configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the global plugin.
+    pub fn init(config: BodyLimitConfig) -> &'static Self {
+        BODY_LIMIT_PLUGIN.get_or_init(|| Self::new(config))
+    }
+
+    /// Returns the initialized global [`BodyLimitPlugin`], if configured.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        BODY_LIMIT_PLUGIN.get()
+    }
+
+    /// Returns the retained configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&BodyLimitConfig` - Source configuration.
+    pub fn get_config(&self) -> &BodyLimitConfig {
+        let Self { config, .. } = self;
+        config
+    }
+
+    /// Returns the prebuilt rejection HTTP wire bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Pre-serialized `413` wire response.
+    #[inline(always)]
+    pub fn get_prebuilt_reject_wire(&self) -> &[u8] {
+        let Self {
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        prebuilt_reject_wire
+    }
+
+    /// Resolves the effective body limit in bytes for `request`.
+    ///
+    /// Longest-prefix path override takes precedence over MIME overrides, which
+    /// take precedence over `default_max_bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Effective limit in bytes (`0` means unlimited).
+    #[inline]
+    pub fn effective_limit(&self, request: &Request) -> usize {
+        let Self {
+            config,
+            prefix_rules,
+            mime_rules,
+            ..
+        } = self;
+        if !prefix_rules.is_empty() {
+            let path: &str = request.get_path();
+            for (prefix, limit) in prefix_rules.iter() {
+                if path_matches_prefix(path, prefix) {
+                    return *limit;
+                }
+            }
+        }
+        if !mime_rules.is_empty()
+            && let Some(media) = extract_content_type_media(request)
+        {
+            for (mime_prefix, limit) in mime_rules.iter() {
+                if media.len() >= mime_prefix.len()
+                    && media.as_bytes()[..mime_prefix.len()]
+                        .eq_ignore_ascii_case(mime_prefix.as_bytes())
+                {
+                    return *limit;
+                }
+            }
+        }
+        config.get_default_max_bytes()
+    }
+
+    /// Evaluates whether `request` satisfies its effective body size limit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `BodyLimitDecision` - Allow or Reject decision with observed size.
+    #[inline]
+    pub fn evaluate(&self, request: &Request) -> BodyLimitDecision {
+        let Self { config, .. } = self;
+        let limit: usize = self.effective_limit(request);
+        if limit == 0 {
+            return BodyLimitDecision::Allow { limit_bytes: 0 };
+        }
+        let body_len: usize = request.get_body().len();
+        if body_len > limit {
+            return BodyLimitDecision::Reject {
+                limit_bytes: limit,
+                observed_bytes: body_len,
+            };
+        }
+        if config.get_check_content_length()
+            && let Some(declared) = parse_content_length(request)
+            && declared > limit
+        {
+            return BodyLimitDecision::Reject {
+                limit_bytes: limit,
+                observed_bytes: declared,
+            };
+        }
+        BodyLimitDecision::Allow { limit_bytes: limit }
+    }
+}
+
+/// Implements [`ServerHook`] for [`BodyLimitHook`].
+impl ServerHook for BodyLimitHook {
+    /// Constructs a per-request [`BodyLimitHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    #[inline(always)]
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Checks request body and declared `Content-Length` against configured caps.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` when permitted; `Status::Reject` after sending `413`.
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = BodyLimitPlugin::get() else {
+            return Status::Continue;
+        };
+        match plugin.evaluate(ctx.get_request()) {
+            BodyLimitDecision::Allow { .. } => Status::Continue,
+            BodyLimitDecision::Reject { .. } => {
+                let _: Result<(), ResponseError> =
+                    stream.try_send(plugin.get_prebuilt_reject_wire()).await;
+                Status::Reject
+            }
+        }
+    }
+}

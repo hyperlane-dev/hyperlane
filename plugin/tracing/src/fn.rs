@@ -179,6 +179,28 @@ pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8]) {
     dst[15] = p7[1];
 }
 
+/// Allocates the next per-thread monotonic sequence number without cross-core atomic bouncing.
+///
+/// Each worker claims a disjoint 40-bit block from [`TRACE_SEQ`] once and advances locally.
+///
+/// # Returns
+///
+/// - `u64` - Process-unique monotonic sequence number.
+#[inline(always)]
+pub(crate) fn next_trace_seq() -> u64 {
+    LOCAL_TRACE_SEQ.with(|cell: &Cell<u64>| {
+        let cur: u64 = cell.get();
+        if (cur & 0x00FF_FFFF) == 0 {
+            let base: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed) << 24;
+            let next: u64 = base | 1;
+            cell.set(next.wrapping_add(1));
+            return next;
+        }
+        cell.set(cur.wrapping_add(1));
+        cur
+    })
+}
+
 /// Generates a non-zero 128-bit W3C trace ID into a 32-byte stack ASCII lowercase hex buffer.
 ///
 /// # Returns
@@ -187,7 +209,7 @@ pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8]) {
 #[inline]
 pub(crate) fn generate_trace_id_bytes() -> [u8; 32] {
     let seed: u64 = process_trace_seed();
-    let seq: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq: u64 = next_trace_seq();
     let hi: u64 = mix64(seed.wrapping_add(seq.wrapping_mul(SPLITMIX_GAMMA)));
     let lo: u64 = mix64(hi.wrapping_add(SPLITMIX_GAMMA) ^ seq.rotate_left(17)) | 1;
     let mut buf: [u8; 32] = [0u8; 32];
@@ -204,14 +226,14 @@ pub(crate) fn generate_trace_id_bytes() -> [u8; 32] {
 #[inline]
 pub(crate) fn generate_span_id_bytes() -> [u8; 16] {
     let seed: u64 = process_trace_seed();
-    let seq: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq: u64 = next_trace_seq();
     let word: u64 = mix64(seed ^ seq.wrapping_mul(SPLITMIX_GAMMA)) | 1;
     let mut buf: [u8; 16] = [0u8; 16];
     write_hex_u64(word, &mut buf);
     buf
 }
 
-/// Generates both a non-zero 128-bit W3C trace ID and a non-zero 64-bit span ID using a single atomic increment.
+/// Generates both a non-zero 128-bit W3C trace ID and a non-zero 64-bit span ID using a single thread-local counter.
 ///
 /// # Returns
 ///
@@ -219,7 +241,7 @@ pub(crate) fn generate_span_id_bytes() -> [u8; 16] {
 #[inline]
 pub(crate) fn generate_trace_and_span_id_bytes() -> ([u8; 32], [u8; 16]) {
     let seed: u64 = process_trace_seed();
-    let seq: u64 = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq: u64 = next_trace_seq();
     let hi: u64 = mix64(seed.wrapping_add(seq.wrapping_mul(SPLITMIX_GAMMA)));
     let lo: u64 = mix64(hi.wrapping_add(SPLITMIX_GAMMA) ^ seq.rotate_left(17)) | 1;
     let span: u64 = mix64(lo.wrapping_add(SPLITMIX_GAMMA) ^ seed.rotate_left(11)) | 1;
@@ -411,66 +433,6 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
         .get(name)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
-}
-
-/// Reports whether `value` satisfies RFC 9110 HTTP header field-value rules (matching `Response::set_header`).
-///
-/// # Arguments
-///
-/// - `&str` - Candidate response header value.
-///
-/// # Returns
-///
-/// - `bool` - `true` iff every byte is valid in an HTTP header value.
-#[inline]
-pub(crate) fn is_valid_http_header_value(value: &str) -> bool {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = value.as_bytes().as_chunks::<8>();
-    for chunk in chunks {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let mut mask: u64 = word & SWAR_HI_BITS;
-        mask |= word.wrapping_sub(SWAR_SPACES) & SWAR_HI_BITS;
-        mask |= word.wrapping_add(SWAR_LO_BITS) & SWAR_HI_BITS;
-        if mask != 0 {
-            for &byte in chunk {
-                if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
-                    return false;
-                }
-            }
-        }
-    }
-    for &byte in rem {
-        if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
-            return false;
-        }
-    }
-    true
-}
-
-/// Sets a lowercase response header using a 1-slot `VecDeque` or reuses an existing slot in place.
-///
-/// Rejects values failing RFC 9110 header-value validation to match [`Response::set_header`].
-///
-/// # Arguments
-///
-/// - `&mut ResponseHeaders` - Mutable response header map.
-/// - `&str` - Pre-normalized lowercase header key.
-/// - `&str` - Header value slice.
-#[inline]
-pub(crate) fn set_response_header_fast(headers: &mut ResponseHeaders, key: &str, value: &str) {
-    if !is_valid_http_header_value(value) {
-        return;
-    }
-    if let Some(slot) = headers.get_mut(key) {
-        if let Some(first) = slot.front_mut() {
-            first.clear();
-            first.push_str(value);
-            slot.truncate(1);
-            return;
-        }
-        slot.push_back(value.to_owned());
-        return;
-    }
-    headers.insert(key.to_owned(), VecDeque::from([value.to_owned()]));
 }
 
 /// Copies `src` into `dst` reusing `dst`'s existing heap allocation whenever possible.

@@ -407,6 +407,41 @@ impl CookieBuilder {
 
 /// Implementation for `Cookie`.
 impl Cookie {
+    /// Finds the first valid cookie value matching `target_name` without allocating a map.
+    ///
+    /// Applies the exact same RFC 6265 validation and first-match precedence as [`Cookie::parse`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Raw `Cookie` header string.
+    /// - `&str` - Cookie name to search for.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a str>` - Borrowed cookie value slice if found and valid.
+    #[inline]
+    pub fn find_value<'a>(cookie: &'a str, target_name: &str) -> Option<&'a str> {
+        if target_name.is_empty() || !is_cookie_name_valid(target_name) {
+            return None;
+        }
+        for part in cookie.split(SEMICOLON) {
+            let trimmed: &str = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((name, value)) = trimmed.split_once(EQUAL) {
+                let name: &str = name.trim();
+                if name == target_name {
+                    let value: &str = value.trim();
+                    if !value.bytes().any(is_control_byte) {
+                        return Some(value);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Parses a `Cookie` header string into a collection of key-value pairs.
     ///
     /// This method takes a `Cookie` header string (typically from a `Cookie` request header)

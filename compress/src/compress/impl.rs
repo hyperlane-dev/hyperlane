@@ -337,4 +337,27 @@ impl Compress {
             Self::Unknown => Cow::Borrowed(data),
         }
     }
+
+    /// Appends compressed bytes for `data` directly into caller buffer `out` without allocating when capacity suffices.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input bytes to compress.
+    /// - `&mut Vec<u8>` - Destination byte buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when compression succeeded or encoding is `Unknown`.
+    #[inline]
+    pub fn encode_into(&self, data: &[u8], out: &mut Vec<u8>) -> bool {
+        match self {
+            Self::Gzip => gzip::encode_into(data, out),
+            Self::Deflate => deflate::encode_into(data, out),
+            Self::Br => brotli::encode_into(data, out),
+            Self::Unknown => {
+                out.extend_from_slice(data);
+                true
+            }
+        }
+    }
 }

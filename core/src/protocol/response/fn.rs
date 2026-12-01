@@ -199,9 +199,11 @@ pub(crate) fn try_parse_fast_200_wire(
     let (prefix_len, rest): (usize, &[u8]) =
         if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H2_200_PREFIX) {
             (FAST_PROTOCOL_H2_200_PREFIX.len(), after)
-        } else {
-            let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX)?;
+        } else if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX) {
             (FAST_PROTOCOL_H11_200_PREFIX.len(), after)
+        } else {
+            let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H2_GRPC_PREFIX)?;
+            return try_parse_fast_grpc_wire(after, is_head);
         };
     let max_digits: usize = rest.len().min(20);
     let mut digits_len: usize = 0;
@@ -235,6 +237,65 @@ pub(crate) fn try_parse_fast_200_wire(
         HeaderName::from_static(CONTENT_TYPE),
         HeaderValue::from_static(STATIC_CT_HTML_UTF8),
     );
+    Some((
+        ParsedProtocolHead {
+            response,
+            announced_len: Some(length),
+            suppress_body: is_head,
+        },
+        body_start,
+    ))
+}
+
+/// Parses the remainder of a fast-path HTTP/2 gRPC `200 OK` response head after [`FAST_PROTOCOL_H2_GRPC_PREFIX`].
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining bytes starting at the decimal `content-length` digits.
+/// - `bool` - Whether the incoming request method was `HEAD`.
+///
+/// # Returns
+///
+/// - `Option<(ParsedProtocolHead, usize)>` - Parsed gRPC protocol head and body start offset when matched.
+#[inline]
+fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtocolHead, usize)> {
+    let max_digits: usize = after.len().min(20);
+    let mut digits_len: usize = 0;
+    let mut length: usize = 0;
+    while digits_len < max_digits {
+        let byte: u8 = after[digits_len];
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        length = length
+            .checked_mul(10)?
+            .checked_add((byte - ZERO_STR_U8) as usize)?;
+        digits_len += 1;
+    }
+    if digits_len == 0 || !after[digits_len..].starts_with(FAST_PROTOCOL_GRPC_SUFFIX) {
+        return None;
+    }
+    let digits: &[u8] = &after[..digits_len];
+    let body_start: usize =
+        FAST_PROTOCOL_H2_GRPC_PREFIX.len() + digits_len + FAST_PROTOCOL_GRPC_SUFFIX.len();
+    let mut response: http::Response<()> = http::Response::new(());
+    *response.status_mut() = StatusCode::OK;
+    let headers: &mut HeaderMap = response.headers_mut();
+    headers.reserve(3);
+    headers.append(
+        HeaderName::from_static(CONTENT_TYPE),
+        HeaderValue::from_static(STATIC_CT_GRPC),
+    );
+    headers.append(
+        HeaderName::from_static(STATIC_GRPC_STATUS_HEADER),
+        HeaderValue::from_static(STATIC_GRPC_STATUS_OK),
+    );
+    let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
+        HeaderValue::from_static(static_len)
+    } else {
+        HeaderValue::from_bytes(digits).ok()?
+    };
+    headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_value);
     Some((
         ParsedProtocolHead {
             response,
@@ -339,6 +400,7 @@ pub(crate) fn parse_protocol_response_head(
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = status;
     let headers: &mut HeaderMap = response.headers_mut();
+    headers.reserve(4);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
     let hide_length: bool = hides_entity_length(status_code, is_head);
     let mut announced_len: Option<usize> = None;
@@ -382,6 +444,7 @@ pub(crate) fn parse_protocol_response_head(
                 STATIC_CT_PLAIN => HeaderValue::from_static(STATIC_CT_PLAIN),
                 STATIC_CT_PLAIN_UTF8 => HeaderValue::from_static(STATIC_CT_PLAIN_UTF8),
                 STATIC_CT_JSON => HeaderValue::from_static(STATIC_CT_JSON),
+                STATIC_CT_GRPC => HeaderValue::from_static(STATIC_CT_GRPC),
                 _ => match HeaderValue::from_bytes(trimmed_value.as_bytes()) {
                     Ok(v) => v,
                     Err(_) => {

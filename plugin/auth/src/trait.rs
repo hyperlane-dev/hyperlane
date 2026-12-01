@@ -13,4 +13,22 @@ pub trait Authenticator: Send + Sync + 'static {
     ///
     /// - `AuthFuture<'a>` - Future resolving to the verified [`AuthPrincipal`] or [`AuthError`].
     fn authenticate<'a>(&'a self, ctx: &'a Context) -> AuthFuture<'a>;
+
+    /// Optional zero-allocation synchronous fast path for non-blocking authenticators.
+    ///
+    /// Returning `Some(result)` bypasses `Box::pin` future allocation on the hot request path.
+    /// Returning `None` falls back to [`Authenticator::authenticate`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Shared reference to self.
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<AuthPrincipal, AuthError>>` - Synchronous authentication result when available.
+    #[inline(always)]
+    fn authenticate_sync(&self, _ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        None
+    }
 }

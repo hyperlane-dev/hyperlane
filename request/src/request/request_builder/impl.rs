@@ -430,6 +430,36 @@ impl RequestBuilder {
         self
     }
 
+    /// Serializes `value` as JSON, sets `Content-Type: application/json` if absent, and propagates serialization errors.
+    ///
+    /// # Arguments
+    ///
+    /// - `&V` - Reference to the serializable JSON payload.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<&mut Self, RequestError>` - Updated builder or serialization error.
+    pub fn try_body_json<V>(&mut self, value: &V) -> Result<&mut Self, RequestError>
+    where
+        V: Serialize,
+    {
+        let bytes: Vec<u8> = match to_vec(value) {
+            Ok(bytes) => bytes,
+            Err(err) => return Err(RequestError::Request(err.to_string())),
+        };
+        let has_ct: bool = self
+            .get_request()
+            .get_headers()
+            .keys()
+            .any(|key: &String| key.eq_ignore_ascii_case(CONTENT_TYPE));
+        if !has_ct {
+            self.get_mut_request()
+                .set_header(CONTENT_TYPE, JSON_CONTENT_TYPE);
+        }
+        self.get_mut_request().set_body(Body::from_bytes(bytes));
+        Ok(self)
+    }
+
     /// Set an `application/x-www-form-urlencoded` body and matching `Content-Type` header.
     ///
     /// # Arguments
@@ -488,7 +518,7 @@ impl RequestBuilder {
     ///
     /// - `Result<&mut Self, RequestError>` - Updated builder or an error when PEM parsing fails.
     pub fn root_cert_pem(&mut self, pem_bytes: &[u8]) -> Result<&mut Self, RequestError> {
-        let roots: &mut RootCertStore = self.get_mut_request().get_mut_tmp().get_mut_root_cert();
+        let roots: &mut RootCertStore = self.get_mut_request().get_mut_tmp().root_cert_or_init();
         let _: usize = add_pem_certs_to_store(roots, pem_bytes)?;
         Ok(self)
     }
@@ -686,5 +716,27 @@ impl RequestBuilder {
     /// - `HttpRequest` - The finalised request, leaving the builder empty.
     pub fn build(&mut self) -> HttpRequest {
         mem::take(self.get_mut_request())
+    }
+
+    /// Finalises the builder and sends the request synchronously in one step.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<HttpResponse, RequestError>` - Parsed HTTP response or error.
+    #[inline]
+    pub fn send(&mut self) -> Result<HttpResponse, RequestError> {
+        let mut request: HttpRequest = self.build();
+        request.send()
+    }
+
+    /// Finalises the builder and sends the request asynchronously in one step.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<HttpResponse, RequestError>` - Parsed HTTP response or error.
+    #[inline]
+    pub async fn send_async(&mut self) -> Result<HttpResponse, RequestError> {
+        let mut request: HttpRequest = self.build();
+        request.send_async().await
     }
 }

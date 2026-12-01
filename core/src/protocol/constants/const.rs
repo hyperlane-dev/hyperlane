@@ -64,6 +64,15 @@ pub(crate) const STATIC_CT_PLAIN_UTF8: &str = "text/plain; charset=utf-8";
 /// Static `application/json` media type for zero-allocation protocol header reuse.
 pub(crate) const STATIC_CT_JSON: &str = "application/json";
 
+/// Static `application/grpc` media type for zero-allocation protocol header reuse.
+pub(crate) const STATIC_CT_GRPC: &str = "application/grpc";
+
+/// Static `grpc-status` header name for zero-allocation gRPC protocol fast path.
+pub(crate) const STATIC_GRPC_STATUS_HEADER: &str = "grpc-status";
+
+/// Static `"0"` gRPC OK status value for zero-allocation gRPC protocol fast path.
+pub(crate) const STATIC_GRPC_STATUS_OK: &str = "0";
+
 /// The reason returned when a status line carries no code the protocol allows.
 pub(crate) const INVALID_RESPONSE_STATUS: &str = "response head has an unusable status code";
 
@@ -100,6 +109,13 @@ pub(crate) const FAST_PROTOCOL_H3_200_PREFIX: &[u8] = b"HTTP/3 200 OK\r\ncontent
 /// Pre-encoded default response head suffix emitted by `Response::build`.
 pub(crate) const FAST_PROTOCOL_DEFAULT_SUFFIX: &[u8] =
     b"\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\n";
+
+/// Pre-encoded HTTP/2 200 OK gRPC response head prefix up to the content length digits.
+pub(crate) const FAST_PROTOCOL_H2_GRPC_PREFIX: &[u8] =
+    b"HTTP/2 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 0\r\ncontent-length: ";
+
+/// Double-CRLF terminator closing fast-path gRPC response heads.
+pub(crate) const FAST_PROTOCOL_GRPC_SUFFIX: &[u8] = b"\r\n\r\n";
 
 /// Static decimal strings for small content lengths (`0..=256`) avoiding `HeaderValue` heap allocation.
 pub(crate) const STATIC_CONTENT_LENGTHS: [&str; 257] = [

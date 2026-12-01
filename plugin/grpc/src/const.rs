@@ -50,6 +50,10 @@ pub(crate) const GRPC_LEN_STACK_BUF: usize = 20;
 pub(crate) const GRPC_WIRE_PREFIX: &[u8] =
     b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-type: application/grpc\r\ngrpc-status: ";
 
+/// Prebuilt HTTP/2 gRPC response wire prefix up to the `grpc-status` code.
+pub(crate) const GRPC_WIRE_H2_PREFIX: &[u8] =
+    b"HTTP/2 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: ";
+
 /// Prebuilt HTTP/1.1 header segment introducing `content-length`.
 pub(crate) const GRPC_WIRE_CL: &[u8] = b"\r\ncontent-length: ";
 

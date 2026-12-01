@@ -1,0 +1,43 @@
+//! hyperlane-plugin-scheduler
+//!
+//! Background async interval and 5-field cron job scheduler for Hyperlane
+//! featuring lock-free overlap prevention, Tokio task panic isolation,
+//! atomic per-job metrics, and graceful shutdown.
+
+mod r#const;
+mod r#enum;
+mod r#fn;
+mod r#impl;
+mod r#struct;
+mod r#trait;
+
+#[cfg(test)]
+#[path = "../tests/mod.rs"]
+mod tests;
+
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
+
+pub(crate) use r#fn::*;
+
+use std::{
+    error::Error,
+    fmt::{self, Display, Formatter},
+    future::Future,
+    marker::PhantomData,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use {
+    hyperlane::tokio::{
+        select, spawn,
+        sync::watch::{self, Receiver, Sender},
+        task::{JoinError, JoinHandle},
+        time::{Instant, sleep, sleep_until},
+    },
+    lombok_macros::*,
+};

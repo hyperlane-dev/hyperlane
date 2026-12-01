@@ -4,20 +4,20 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `&'static sync::RwLock<HashMap<usize, InlineInitFn>>` - The registry lock.
-fn registry() -> &'static sync::RwLock<HashMap<usize, InlineInitFn>> {
+/// - `&'static sync::RwLock<HashMap<usize, InlineStartFn>>` - The registry lock.
+fn registry() -> &'static sync::RwLock<HashMap<usize, InlineStartFn>> {
     INLINE_HOOK_REGISTRY.get_or_init(|| sync::RwLock::new(HashMap::new()))
 }
 
-/// Registers an inline initializer for a [`Hook::factory`] handler address.
+/// Registers an inline start function for a [`Hook::factory`] handler address.
 ///
 /// # Arguments
 ///
 /// - `usize` - The raw `Arc` pointer address of the handler.
-/// - `InlineInitFn` - The monomorphized inline initializer.
-pub(crate) fn register_inline_hook(key: usize, init: InlineInitFn) {
+/// - `InlineStartFn` - The monomorphized inline starter.
+pub(crate) fn register_inline_hook(key: usize, start: InlineStartFn) {
     if let Ok(mut map) = registry().write() {
-        map.insert(key, init);
+        map.insert(key, start);
     }
 }
 
@@ -115,37 +115,60 @@ where
     }
 }
 
-/// Places a concrete sendable future into the stack slot when size and alignment fit.
+/// Places a concrete sendable future into the stack slot when it fits and polls it once.
 ///
 /// # Arguments
 ///
-/// - `F` - The concrete future to store.
+/// - `F` - The concrete future to store and start.
 /// - `*mut u8` - The destination inline storage pointer.
 /// - `usize` - The size in bytes of the destination inline storage.
+/// - `&mut task::Context<'_>` - The current task waker context.
 ///
 /// # Returns
 ///
-/// - `InlinePollState` - Inline vtable state or boxed fallback.
+/// - `InlineStartOutcome` - Ready status when completed synchronously, or pending handle.
 #[inline(always)]
-fn place_inline_future<F>(future: F, slot: *mut u8, slot_len: usize) -> InlinePollState
+fn start_inline_future<F>(
+    future: F,
+    slot: *mut u8,
+    slot_len: usize,
+    cx: &mut task::Context<'_>,
+) -> InlineStartOutcome
 where
     F: Future<Output = Status> + Send + 'static,
 {
     if mem::size_of::<F>() <= slot_len && mem::align_of::<F>() <= mem::align_of::<usize>() {
+        let dst: *mut F = slot.cast::<F>();
         // SAFETY: `slot` is `usize`-aligned with at least `slot_len >= size_of::<F>()` bytes.
         unsafe {
-            ptr::write(slot.cast::<F>(), future);
+            ptr::write(dst, future);
         }
-        InlinePollState::Inline {
-            poll_fn: poll_inline_future::<F>,
-            drop_fn: drop_inline_future::<F>,
+        let guard: InlineDropGuard<F> = InlineDropGuard { ptr: dst };
+        // SAFETY: `dst` points to a valid, pinned `F` inside caller inline storage.
+        let pinned: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *dst) };
+        match pinned.poll(cx) {
+            Poll::Ready(status) => {
+                drop(guard);
+                InlineStartOutcome::Ready(status)
+            }
+            Poll::Pending => {
+                mem::forget(guard);
+                InlineStartOutcome::PendingInline {
+                    poll_fn: poll_inline_future::<F>,
+                    drop_fn: drop_inline_future::<F>,
+                }
+            }
         }
     } else {
-        InlinePollState::Boxed(Box::pin(future))
+        let mut boxed: FutureBox<Status> = Box::pin(future);
+        match boxed.as_mut().poll(cx) {
+            Poll::Ready(status) => InlineStartOutcome::Ready(status),
+            Poll::Pending => InlineStartOutcome::PendingBoxed(boxed),
+        }
     }
 }
 
-/// Monomorphized initializer registered by [`Hook::factory`] for concrete hook `R`.
+/// Monomorphized fused starter registered by [`Hook::factory`] for concrete hook `R`.
 ///
 /// # Arguments
 ///
@@ -153,22 +176,25 @@ where
 /// - `usize` - The memory address of the active `&mut Context`.
 /// - `*mut u8` - The destination inline storage pointer.
 /// - `usize` - The byte capacity of the inline storage.
+/// - `&mut task::Context<'_>` - The current task waker context.
 ///
 /// # Returns
 ///
-/// - `InlinePollState` - Inline vtable state or boxed fallback.
-pub(crate) fn inline_init_hook<R>(
+/// - `InlineStartOutcome` - Ready status when completed synchronously, or pending handle.
+pub(crate) fn inline_start_hook<R>(
     stream_addr: usize,
     ctx_addr: usize,
     slot: *mut u8,
     slot_len: usize,
-) -> InlinePollState
+    cx: &mut task::Context<'_>,
+) -> InlineStartOutcome
 where
     R: ServerHook,
 {
-    place_inline_future(
+    start_inline_future(
         execute_server_hook::<R>(stream_addr, ctx_addr),
         slot,
         slot_len,
+        cx,
     )
 }

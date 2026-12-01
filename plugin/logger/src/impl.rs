@@ -647,7 +647,7 @@ impl ServerHook for ResponseLogger {
         if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
             return Status::Continue;
         }
-        let started_at: Option<Instant> = ctx.try_get_attribute(ATTRIBUTE_STARTED_AT);
+        let started_at: Option<&Instant> = ctx.try_get_attribute_ref(ATTRIBUTE_STARTED_AT);
         let elapsed: u128 = match started_at {
             Some(started_at) => started_at.elapsed().as_millis(),
             None => 0,

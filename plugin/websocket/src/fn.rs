@@ -331,7 +331,7 @@ pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
     }
     let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
     if total_len <= MAX_FRAME_SIZE && hdr_len + total_len <= WS_FRAME_STACK_CAP {
-        let opcode: u8 = if from_utf8(data).is_ok() {
+        let opcode: u8 = if data.is_ascii() || from_utf8(data).is_ok() {
             WS_OPCODE_TEXT
         } else {
             WS_OPCODE_BINARY

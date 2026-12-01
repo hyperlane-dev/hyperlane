@@ -376,6 +376,11 @@ impl Stream {
             header_line_buffer: String::new(),
             websocket_state: None,
             read_timer: StreamTimer::None,
+            write_buffer: Vec::new(),
+            line_target_start: 0,
+            line_target_end: 0,
+            cached_peer_addr: OnceLock::new(),
+            cached_local_addr: OnceLock::new(),
         }
     }
 
@@ -398,6 +403,18 @@ impl Stream {
         Self::from_transport(stream, request_config, closed)
     }
 
+    /// Clears any lazily cached peer and local socket addresses so recycled transports report fresh endpoints.
+    #[inline(always)]
+    pub fn clear_cached_addrs(&mut self) {
+        let Self {
+            cached_peer_addr,
+            cached_local_addr,
+            ..
+        } = self;
+        let _: Option<SocketAddr> = cached_peer_addr.take();
+        let _: Option<SocketAddr> = cached_local_addr.take();
+    }
+
     /// Reports the address of the remote end of the transport.
     ///
     /// Delegates to the transport itself, so a transport without a socket
@@ -408,7 +425,12 @@ impl Stream {
     /// - `Result<SocketAddr, io::Error>` - The peer address reported by the transport.
     #[inline(always)]
     pub fn get_peer_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_stream().peer_addr()
+        if let Some(&addr) = self.get_cached_peer_addr().get() {
+            return Ok(addr);
+        }
+        let addr: SocketAddr = self.get_stream().peer_addr()?;
+        let _: Result<(), SocketAddr> = self.get_cached_peer_addr().set(addr);
+        Ok(addr)
     }
 
     /// Reports the address of the local end of the transport.
@@ -421,7 +443,59 @@ impl Stream {
     /// - `Result<SocketAddr, io::Error>` - The local address reported by the transport.
     #[inline(always)]
     pub fn get_local_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_stream().local_addr()
+        if let Some(&addr) = self.get_cached_local_addr().get() {
+            return Ok(addr);
+        }
+        let addr: SocketAddr = self.get_stream().local_addr()?;
+        let _: Result<(), SocketAddr> = self.get_cached_local_addr().set(addr);
+        Ok(addr)
+    }
+
+    /// Returns the parsed HTTP/1.x request target subslice inside `line_buffer`, if indexed.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - The raw wire request target slice without re-scanning `line_buffer`.
+    #[inline(always)]
+    pub fn get_request_target_slice(&self) -> Option<&str> {
+        let start: usize = self.get_line_target_start();
+        let end: usize = self.get_line_target_end();
+        let line: &str = self.get_line_buffer().as_str();
+        if end > start && end <= line.len() {
+            line.get(start..end)
+        } else {
+            None
+        }
+    }
+
+    /// Flushes any coalesced outbound bytes to the underlying transport.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), io::Error>` - Ok when buffered bytes were written (or buffer was empty).
+    #[inline(always)]
+    async fn flush_write_buffer_io(&mut self) -> Result<(), io::Error> {
+        if self.get_write_buffer().is_empty() {
+            return Ok(());
+        }
+        let Self {
+            stream,
+            write_buffer,
+            ..
+        } = self;
+        let result: Result<(), io::Error> = stream.write_all(write_buffer).await;
+        write_buffer.clear();
+        result
+    }
+
+    /// Flushes any coalesced outbound bytes accumulated during HTTP pipelining.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Ok on success or when nothing is buffered.
+    #[inline(always)]
+    pub async fn try_flush_write_buffer(&mut self) -> Result<(), ResponseError> {
+        Ok(self.flush_write_buffer_io().await?)
     }
 
     /// Shuts the transport down.
@@ -435,6 +509,7 @@ impl Stream {
     /// - `Result<(), io::Error>` - Whether the transport shut down.
     #[inline(always)]
     pub async fn shutdown(&mut self) -> Result<(), io::Error> {
+        self.flush_write_buffer_io().await?;
         self.get_mut_stream().shutdown().await
     }
 
@@ -485,14 +560,19 @@ impl Stream {
             if !buffer.is_empty() {
                 return_read_buffer(buffer);
             }
+            self.flush_write_buffer_io().await?;
             let read_cap: usize = buffer_size.clamp(1, STACK_READ_BUF_SIZE);
             let fast_outcome: FastHttpRead = {
                 let Stream {
                     stream,
                     line_buffer,
+                    line_target_start,
+                    line_target_end,
                     ..
                 } = self;
                 line_buffer.clear();
+                *line_target_start = 0;
+                *line_target_end = 0;
                 future::poll_fn(|cx: &mut Context<'_>| {
                     let mut stack_buf: [MaybeUninit<u8>; STACK_READ_BUF_SIZE] =
                         [const { MaybeUninit::uninit() }; STACK_READ_BUF_SIZE];
@@ -510,7 +590,14 @@ impl Stream {
                             }
                             match request.parse_http_head_from_slice(filled, &config, line_buffer) {
                                 Err(error) => Poll::Ready(Err(error)),
-                                Ok(Some((RequestFraming::Fixed(content_size), consumed))) => {
+                                Ok(Some((
+                                    RequestFraming::Fixed(content_size),
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                ))) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
                                     let avail: usize = filled_len - consumed;
                                     if content_size <= avail {
                                         if content_size > 0 {
@@ -549,7 +636,9 @@ impl Stream {
                                         )))
                                     }
                                 }
-                                Ok(Some((RequestFraming::Chunked, consumed))) => {
+                                Ok(Some((RequestFraming::Chunked, consumed, t_start, t_end))) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
                                     let avail: usize = filled_len - consumed;
                                     let pooled: Vec<u8> = if avail > 0 {
                                         let mut buf: Vec<u8> =
@@ -600,12 +689,63 @@ impl Stream {
                 }
             }
         }
+        // Direct leftover slice fast path: serve complete pipelined requests straight from
+        // `buffer[start..end]` without constructing `PooledReader` or touching the socket.
+        if pre_parsed_framing.is_none() && start < end {
+            let buffered_slice: &[u8] = &buffer[start..end];
+            let Stream {
+                line_buffer,
+                line_target_start,
+                line_target_end,
+                ..
+            } = self;
+            line_buffer.clear();
+            *line_target_start = 0;
+            *line_target_end = 0;
+            match request.parse_http_head_from_slice(buffered_slice, &config, line_buffer)? {
+                Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end)) => {
+                    *line_target_start = t_start;
+                    *line_target_end = t_end;
+                    let body_start: usize = start + consumed;
+                    let avail: usize = end - body_start;
+                    if content_size <= avail {
+                        if content_size > 0 {
+                            let body: &mut Vec<u8> = request.get_mut_body();
+                            body.clear();
+                            body.extend_from_slice(&buffer[body_start..body_start + content_size]);
+                        }
+                        let next_start: usize = body_start + content_size;
+                        if next_start < end {
+                            self.set_leftover(buffer);
+                            self.set_leftover_start(next_start);
+                            self.set_leftover_end(end);
+                        } else {
+                            return_read_buffer(buffer);
+                        }
+                        return Ok(());
+                    }
+                    start = body_start;
+                    pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
+                }
+                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                    *line_target_start = t_start;
+                    *line_target_end = t_end;
+                    start += consumed;
+                    pre_parsed_framing = Some(RequestFraming::Chunked);
+                }
+                None => {}
+            }
+        }
+        // Any fallback past this point may await socket reads; flush buffered responses first.
+        self.flush_write_buffer_io().await?;
         // Split the borrow of the stream: the reader takes the transport, the
         // line buffers are separate fields, so both can be held at once.
         let Stream {
             stream,
             line_buffer,
             header_line_buffer,
+            line_target_start,
+            line_target_end,
             ..
         } = self;
         let mut reader: PooledReader<'_> = PooledReader::new(stream, buffer, buffer_size);
@@ -615,6 +755,8 @@ impl Stream {
             Some(framing) => framing,
             None => {
                 line_buffer.clear();
+                *line_target_start = 0;
+                *line_target_end = 0;
                 let filled_len: usize = future::poll_fn(|cx: &mut Context<'_>| {
                     Pin::new(&mut reader).poll_fill_buf(cx).map_ok(<[u8]>::len)
                 })
@@ -625,7 +767,9 @@ impl Stream {
                 let fast_framing: Option<RequestFraming> = {
                     let slice: &[u8] = &reader.get_buffer()[reader.get_start()..reader.get_end()];
                     match request.parse_http_head_from_slice(slice, &config, line_buffer)? {
-                        Some((framing, consumed)) => {
+                        Some((framing, consumed, t_start, t_end)) => {
+                            *line_target_start = t_start;
+                            *line_target_end = t_end;
                             Pin::new(&mut reader).consume(consumed);
                             Some(framing)
                         }
@@ -824,6 +968,13 @@ impl Stream {
             return self.reset_websocket_state_on_error(Err(RequestError::ServerClosedConnection(
                 HttpStatus::BadRequest,
             )));
+        }
+        if !self.get_write_buffer().is_empty() {
+            let flush_res: Result<(), RequestError> = self
+                .flush_write_buffer_io()
+                .await
+                .map_err(RequestError::from);
+            self.reset_websocket_state_on_error(flush_res)?;
         }
         if self.get_line_buffer().capacity() > 0 {
             self.set_line_buffer(String::new());
@@ -1136,7 +1287,20 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
-        Ok(self.get_mut_stream().write_all(data.as_ref()).await?)
+        let bytes: &[u8] = data.as_ref();
+        let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if has_pipelined
+            && self.get_write_buffer().len().saturating_add(bytes.len())
+                <= PIPELINED_WRITE_FLUSH_THRESHOLD
+        {
+            self.get_mut_write_buffer().extend_from_slice(bytes);
+            return Ok(());
+        }
+        if !self.get_write_buffer().is_empty() {
+            self.get_mut_write_buffer().extend_from_slice(bytes);
+            return self.try_flush_write_buffer().await;
+        }
+        Ok(self.get_mut_stream().write_all(bytes).await?)
     }
 
     /// Sends data over the stream.
@@ -1153,6 +1317,59 @@ impl Stream {
         D: AsRef<[u8]>,
     {
         self.try_send(data).await.unwrap();
+    }
+
+    /// Serializes and sends an HTTP [`Response`] using the stream's reusable outbound buffer.
+    ///
+    /// Avoids per-response `Vec<u8>` heap allocation and coalesces writes across
+    /// pipelined HTTP/1.1 requests already buffered in `leftover`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Response` - The response to serialize and send.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Result indicating success or failure.
+    #[inline(always)]
+    pub async fn try_send_response(
+        &mut self,
+        response: &mut Response,
+    ) -> Result<(), ResponseError> {
+        if self.get_closed() {
+            return Err(ResponseError::ConnectionClosed);
+        }
+        response.build_into(self.get_mut_write_buffer());
+        let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
+            return Ok(());
+        }
+        self.try_flush_write_buffer().await
+    }
+
+    /// Serializes and sends the header-only `HEAD` form of [`Response`] using the stream's reusable buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Response` - The response whose status line and headers will be sent.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Result indicating success or failure.
+    #[inline(always)]
+    pub async fn try_send_response_head(
+        &mut self,
+        response: &mut Response,
+    ) -> Result<(), ResponseError> {
+        if self.get_closed() {
+            return Err(ResponseError::ConnectionClosed);
+        }
+        response.build_head_into(self.get_mut_write_buffer());
+        let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
+            return Ok(());
+        }
+        self.try_flush_write_buffer().await
     }
 
     /// Sends multiple data.
@@ -1173,6 +1390,7 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
+        self.try_flush_write_buffer().await?;
         let stream: &mut Box<dyn Transport> = self.get_mut_stream();
         for data in data_iter {
             stream.write_all(data.as_ref()).await?;
@@ -1207,6 +1425,7 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
+        self.try_flush_write_buffer().await?;
         Ok(self.get_mut_stream().flush().await?)
     }
 

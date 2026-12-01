@@ -62,6 +62,31 @@ pub struct Stream {
     #[get_mut(skip)]
     #[set(skip)]
     pub(super) read_timer: StreamTimer,
+    /// Reusable outbound buffer for zero-allocation response serialization and pipelined write coalescing.
+    #[get(pub(super))]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) write_buffer: Vec<u8>,
+    /// Start byte offset of the parsed request target inside `line_buffer` (`0` when unindexed).
+    #[get(pub(super), type(copy))]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) line_target_start: usize,
+    /// End byte offset of the parsed request target inside `line_buffer` (`0` when unindexed).
+    #[get(pub(super), type(copy))]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) line_target_end: usize,
+    /// Lazily cached peer socket address avoiding per-request `getpeername` syscalls.
+    #[get(pub(super))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) cached_peer_addr: OnceLock<SocketAddr>,
+    /// Lazily cached local socket address avoiding per-request `getsockname` syscalls.
+    #[get(pub(super))]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) cached_local_addr: OnceLock<SocketAddr>,
 }
 
 /// Shared staggered multi-bucket heartbeat wheel driving idle WebSocket ping timeouts from one timer.

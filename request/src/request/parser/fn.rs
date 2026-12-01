@@ -112,6 +112,7 @@ pub(crate) fn build_http_request(
 /// # Returns
 ///
 /// - `Result<Vec<u8>, RequestError>` - The complete decoded payload, or invalid or incomplete framing.
+#[cfg(test)]
 pub(crate) fn parse_chunked_body(body_bytes: &[u8]) -> Result<Vec<u8>, RequestError> {
     let (body_end, total_decoded): (usize, usize) = chunked_body_end_with_len(body_bytes)?.ok_or(
         RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
@@ -181,6 +182,7 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
 /// # Returns
 ///
 /// - `Result<Option<(usize, usize)>, RequestError>` - `(end_offset, decoded_len)`, incomplete input, or invalid framing.
+#[cfg(test)]
 pub(crate) fn chunked_body_end_with_len(
     body_bytes: &[u8],
 ) -> Result<Option<(usize, usize)>, RequestError> {
@@ -239,6 +241,7 @@ pub(crate) fn chunked_body_end_with_len(
 /// # Returns
 ///
 /// - `Result<Option<usize>, RequestError>` - The completed body end, incomplete input, or invalid framing.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, RequestError> {
     Ok(chunked_body_end_with_len(body_bytes)?.map(|(end, _): (usize, usize)| end))
@@ -326,6 +329,7 @@ pub(crate) fn find_double_crlf(data: &[u8], start: usize) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<usize>`: The offset of the first match, or `None` when absent.
+#[cfg(test)]
 pub(crate) fn find_pattern_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -464,7 +468,35 @@ pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
             .all(|byte: &u8| HEADER_NAME_TOKEN_TABLE[usize::from(*byte)])
 }
 
+/// Validates an HTTP header name and reports whether all ASCII letters are already lowercase.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate header name bytes.
+///
+/// # Returns
+///
+/// - `Option<bool>` - `Some(true)` if valid and already lowercase, `Some(false)` if valid with uppercase, or `None` if invalid.
+#[inline(always)]
+pub(crate) fn validate_header_name_lower(name: &[u8]) -> Option<bool> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut has_upper: bool = false;
+    for &byte in name {
+        if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
+            return None;
+        }
+        if byte.is_ascii_uppercase() {
+            has_upper = true;
+        }
+    }
+    Some(!has_upper)
+}
+
 /// Check a field value for forbidden control bytes, permitting horizontal tabs.
+///
+/// Uses an 8-byte SWAR fast path for printable ASCII slices (`0x20..=0x7E`) of length `>= 8`.
 ///
 /// # Arguments
 ///
@@ -473,10 +505,45 @@ pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `bool` - Whether the value can be serialized as one header line.
+#[inline(always)]
 pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
-    value
-        .iter()
-        .all(|byte: &u8| !byte.is_ascii_control() || *byte == TAB_U8)
+    let len: usize = value.len();
+    let mut idx: usize = 0;
+    if len >= 8 {
+        while idx + 8 <= len {
+            let chunk: [u8; 8] = [
+                value[idx],
+                value[idx + 1],
+                value[idx + 2],
+                value[idx + 3],
+                value[idx + 4],
+                value[idx + 5],
+                value[idx + 6],
+                value[idx + 7],
+            ];
+            let word: u64 = u64::from_le_bytes(chunk);
+            let non_printable: u64 = (word
+                | word.wrapping_sub(0x2020_2020_2020_2020)
+                | word.wrapping_add(REQ_SWAR_LO_ONES))
+                & REQ_SWAR_HI_BITS;
+            if non_printable != 0 {
+                for &byte in &chunk {
+                    if byte.is_ascii_control() && byte != TAB_U8 {
+                        return false;
+                    }
+                }
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        let byte: u8 = value[idx];
+        if byte.is_ascii_control() && byte != TAB_U8 {
+            return false;
+        }
+        idx += 1;
+    }
+    true
 }
 
 /// Validate every outgoing field before opening a stream or serializing headers.
@@ -631,6 +698,7 @@ pub(crate) fn calculate_buffer_capacity(
 /// # Returns
 ///
 /// - `Result<Option<ResponseHeadFields>, RequestError>` - The final framing and redirect, or `None` for an interim response.
+#[cfg(test)]
 pub(crate) fn parse_response_headers(
     headers_bytes: &[u8],
     is_head: bool,
@@ -742,35 +810,284 @@ pub(crate) fn parse_response_headers(
     Ok(Some((framing, redirect)))
 }
 
-/// Finds the final response head and removes any preceding informational heads.
+/// Parses, validates, and extracts framing, keep-alive, and response headers in a single pass.
+///
+/// Eliminates redundant scans for header validation, `Connection` inspection, and `HttpResponse`
+/// map construction on every HTTP/1 response.
 ///
 /// # Arguments
 ///
-/// - `&mut Vec<u8>` - The accumulated response bytes.
-/// - `usize` - The earliest position where a new header terminator could start.
-/// - `bool` - Whether the response answers a HEAD request.
-/// - `&mut usize` - Running count of 1xx interim responses already discarded.
+/// - `&[u8]` - Raw response header block up to and including `\r\n\r\n`.
+/// - `usize` - Byte length of the head block (`head_end`).
+/// - `bool` - Whether this response answers a `HEAD` request.
 ///
 /// # Returns
 ///
-/// - `Result<Option<FinalResponseHead>, RequestError>` - The framing of the final response, or `None` when more bytes are needed.
-pub(crate) fn find_final_response_head(
+/// - `Result<Option<ParsedFinalHead>, RequestError>` - Parsed final head, or `None` for `1xx` interim responses.
+pub(crate) fn parse_final_response_head(
+    headers_bytes: &[u8],
+    head_end: usize,
+    is_head: bool,
+) -> Result<Option<ParsedFinalHead>, RequestError> {
+    let status_start: usize = HTTP_STATUS_CODE_OFFSET;
+    let status_code: usize = headers_bytes
+        .get(status_start..status_start + 3)
+        .map_or(0, parse_status_code);
+    if headers_bytes
+        .get(..HTTP_STATUS_PREFIX.len())
+        .is_none_or(|prefix: &[u8]| !prefix.eq_ignore_ascii_case(HTTP_STATUS_PREFIX))
+        || headers_bytes.get(status_start - 1) != Some(&SPACE_U8)
+        || !(100..=599).contains(&status_code)
+        || !matches!(headers_bytes.get(status_start + 3), Some(b' ' | b'\r'))
+    {
+        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+    }
+    let status_line_end: usize = find_crlf(headers_bytes, 0).unwrap_or(headers_bytes.len());
+    let is_interim: bool =
+        status_code < HttpStatus::Ok.code() && status_code != HttpStatus::SwitchingProtocols.code();
+    let is_bodyless: bool = status_code == HttpStatus::SwitchingProtocols.code()
+        || status_code == HttpStatus::NoContent.code()
+        || status_code == HttpStatus::ResetContent.code()
+        || status_code == HttpStatus::NotModified.code();
+    let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
+    let version_bytes: &[u8] = &headers_bytes[..status_start - 1];
+    let is_http_1_0: bool = version_bytes == HTTP_VERSION_1_0.as_bytes();
+    let version: HttpVersion = if version_bytes == HTTP_VERSION_1_1.as_bytes() {
+        HttpVersion::Http1_1
+    } else if is_http_1_0 {
+        HttpVersion::Http1_0
+    } else if version_bytes == HTTP_VERSION_2.as_bytes() {
+        HttpVersion::Http2
+    } else {
+        from_utf8(version_bytes)
+            .ok()
+            .and_then(|v: &str| v.parse::<HttpVersion>().ok())
+            .unwrap_or_default()
+    };
+    let cl_name: &[u8] = &CONTENT_LENGTH_PATTERN[..CONTENT_LENGTH_PATTERN.len() - 1];
+    let te_name: &[u8] = &TRANSFER_ENCODING_PATTERN[..TRANSFER_ENCODING_PATTERN.len() - 1];
+    let loc_name: &[u8] = LOCATION.as_bytes();
+    let conn_name: &[u8] = CONNECTION.as_bytes();
+    let mut cl_raw: Option<&[u8]> = None;
+    let mut te_raw: Option<&[u8]> = None;
+    let mut loc_raw: Option<&[u8]> = None;
+    let mut saw_close: bool = false;
+    let mut saw_keep_alive: bool = false;
+    let mut pos: usize = if status_line_end < headers_bytes.len() {
+        status_line_end + HTTP_BR_BYTES.len()
+    } else {
+        headers_bytes.len()
+    };
+    let mut headers: HashMapXxHash3_64<String, String> = if !is_interim
+        && pos < headers_bytes.len()
+        && !headers_bytes[pos..].starts_with(HTTP_BR_BYTES)
+    {
+        HashMap::with_capacity_and_hasher(4, BuildHasherDefault::default())
+    } else {
+        new_response_headers()
+    };
+    while pos < headers_bytes.len() {
+        let end: usize = find_crlf(headers_bytes, pos).unwrap_or(headers_bytes.len());
+        let line: &[u8] = &headers_bytes[pos..end];
+        if line.is_empty() {
+            break;
+        }
+        let separator: usize = line
+            .iter()
+            .position(|byte: &u8| *byte == COLON_U8)
+            .ok_or_else(|| RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()))?;
+        let name: &[u8] = &line[..separator];
+        let raw_value: &[u8] = &line[separator + 1..];
+        let Some(already_lower) = validate_header_name_lower(name) else {
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        };
+        if !is_valid_header_value(raw_value) {
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        }
+        let trimmed_value: &[u8] = raw_value.trim_ascii();
+        match name.len() {
+            14 if !is_head && name.eq_ignore_ascii_case(cl_name) => {
+                if cl_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                cl_raw = Some(trimmed_value);
+            }
+            17 if !is_head && name.eq_ignore_ascii_case(te_name) => {
+                if te_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                te_raw = Some(trimmed_value);
+            }
+            8 if is_redirect_status && name.eq_ignore_ascii_case(loc_name) => {
+                if loc_raw.is_some() {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                loc_raw = Some(trimmed_value);
+            }
+            10 if !is_interim && name.eq_ignore_ascii_case(conn_name) => {
+                for token in trimmed_value.split(|b: &u8| *b == COMMA_U8) {
+                    let tok: &[u8] = token.trim_ascii();
+                    if tok.eq_ignore_ascii_case(CLOSE.as_bytes()) {
+                        saw_close = true;
+                    } else if tok.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
+                        saw_keep_alive = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !is_interim
+            && separator > 0
+            && separator + 1 < line.len()
+            && let (Ok(key_str), Ok(val_str)) = (from_utf8(name), from_utf8(trimmed_value))
+        {
+            let key_owned: String = if already_lower {
+                key_str.to_owned()
+            } else {
+                key_str.to_ascii_lowercase()
+            };
+            if key_owned == SET_COOKIE
+                && let Some(existing) = headers.get_mut(SET_COOKIE)
+            {
+                existing.push(SET_COOKIE_DELIMITER);
+                existing.push_str(val_str);
+            } else {
+                headers.insert(key_owned, val_str.to_owned());
+            }
+        }
+        if end == headers_bytes.len() {
+            break;
+        }
+        pos = end + HTTP_BR_BYTES.len();
+    }
+    let framing: ResponseFraming = if is_head {
+        ResponseFraming::Fixed(0)
+    } else {
+        let length: Option<usize> = match cl_raw {
+            Some(bytes) => {
+                let parsed: usize = parse_decimal_bytes(bytes)?;
+                if parsed > isize::MAX as usize {
+                    return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let chunked: bool = match te_raw {
+            Some(value) if value.eq_ignore_ascii_case(CHUNKED_PATTERN) => true,
+            Some(_) => return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned())),
+            None => false,
+        };
+        match (length, chunked) {
+            (Some(_), true) => {
+                return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+            }
+            (None, true) => ResponseFraming::Chunked,
+            (Some(length), false) => {
+                if length > MAX_RESPONSE_BODY_BYTES {
+                    return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                }
+                ResponseFraming::Fixed(length)
+            }
+            (None, false) => ResponseFraming::Close,
+        }
+    };
+    if is_interim {
+        return Ok(None);
+    }
+    let final_framing: ResponseFraming = if is_bodyless {
+        ResponseFraming::Fixed(0)
+    } else {
+        framing
+    };
+    let reason_start: usize = (status_start + 3).min(status_line_end);
+    let reason_bytes: &[u8] = headers_bytes[reason_start..status_line_end].trim_ascii();
+    let reason_phrase: String = if reason_bytes.is_empty() {
+        HttpStatus::Unknown.to_string()
+    } else if reason_bytes == b"OK" {
+        "OK".to_owned()
+    } else {
+        let needs_ws_collapse: bool = reason_bytes.windows(2).any(|pair: &[u8]| {
+            pair[0] == TAB_U8 || pair[1] == TAB_U8 || (pair[0] == SPACE_U8 && pair[1] == SPACE_U8)
+        }) || reason_bytes[0] == TAB_U8;
+        if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
+            reason_str.to_owned()
+        } else {
+            let mut result: String = String::with_capacity(reason_bytes.len());
+            let mut r_pos: usize = 0;
+            let mut first_word: bool = true;
+            while r_pos < reason_bytes.len() {
+                while r_pos < reason_bytes.len()
+                    && (reason_bytes[r_pos] == SPACE_U8 || reason_bytes[r_pos] == TAB_U8)
+                {
+                    r_pos += 1;
+                }
+                let w_start: usize = r_pos;
+                while r_pos < reason_bytes.len()
+                    && reason_bytes[r_pos] != SPACE_U8
+                    && reason_bytes[r_pos] != TAB_U8
+                {
+                    r_pos += 1;
+                }
+                if r_pos > w_start {
+                    if !first_word {
+                        result.push(' ');
+                    }
+                    first_word = false;
+                    result.push_str(&String::from_utf8_lossy(&reason_bytes[w_start..r_pos]));
+                }
+            }
+            result
+        }
+    };
+    let allows_keep_alive: bool =
+        final_framing != ResponseFraming::Close && !saw_close && (!is_http_1_0 || saw_keep_alive);
+    let redirect_url: Option<Vec<u8>> = if is_bodyless {
+        None
+    } else {
+        loc_raw.map(<[u8]>::to_vec)
+    };
+    Ok(Some(ParsedFinalHead {
+        head_end,
+        framing: final_framing,
+        redirect_url,
+        allows_keep_alive,
+        version,
+        status_code,
+        reason_phrase,
+        headers,
+    }))
+}
+
+/// Finds and parses the final response head in one pass, discarding any preceding `1xx` interim heads.
+///
+/// # Arguments
+///
+/// - `&mut Vec<u8>` - Accumulated response bytes.
+/// - `usize` - Earliest position where a new `\r\n\r\n` terminator could start.
+/// - `bool` - Whether the response answers a `HEAD` request.
+/// - `&mut usize` - Running count of `1xx` interim responses already discarded.
+///
+/// # Returns
+///
+/// - `Result<Option<ParsedFinalHead>, RequestError>` - Fully parsed final head, or `None` when more bytes are needed.
+pub(crate) fn find_parsed_final_head(
     bytes: &mut Vec<u8>,
     mut search_start: usize,
     is_head: bool,
     interim_count: &mut usize,
-) -> Result<Option<FinalResponseHead>, RequestError> {
+) -> Result<Option<ParsedFinalHead>, RequestError> {
     let mut start: usize = 0;
     while let Some(position) = find_double_crlf(bytes, search_start) {
         let end: usize = position + HTTP_BR_BYTES.len() * 2;
         if end.saturating_sub(start) > MAX_RESPONSE_HEAD_BYTES {
             return Err(RequestError::Request(RESPONSE_TOO_LARGE.to_owned()));
         }
-        if let Some((framing, redirect)) = parse_response_headers(&bytes[start..end], is_head)? {
+        if let Some(parsed) = parse_final_response_head(&bytes[start..end], end - start, is_head)? {
             if start != 0 {
                 drop(bytes.drain(..start));
             }
-            return Ok(Some((end - start, framing, redirect)));
+            return Ok(Some(parsed));
         }
         *interim_count += 1;
         if *interim_count > MAX_INTERIM_RESPONSES {
@@ -786,56 +1103,4 @@ pub(crate) fn find_final_response_head(
         return Err(RequestError::Request(RESPONSE_TOO_LARGE.to_owned()));
     }
     Ok(None)
-}
-
-/// Reports whether the final response body is complete without waiting for EOF.
-///
-/// # Arguments
-///
-/// - `ResponseFraming` - The final body framing.
-/// - `&[u8]` - The bytes following the response head.
-///
-/// # Returns
-///
-/// - `Result<bool, RequestError>` - Whether the body is complete, or a framing error.
-#[inline]
-pub(crate) fn response_body_is_complete(
-    framing: ResponseFraming,
-    bytes: &[u8],
-) -> Result<bool, RequestError> {
-    match framing {
-        ResponseFraming::Fixed(length) => Ok(bytes.len() >= length),
-        ResponseFraming::Chunked => Ok(chunked_body_end(bytes)?.is_some()),
-        ResponseFraming::Close => Ok(false),
-    }
-}
-
-/// Separates response fields from the decoded framing and preserves the body bytes.
-///
-/// # Arguments
-///
-/// - `&[u8]` - The accumulated final response of a completed read.
-/// - `usize` - The end of the final response head.
-/// - `ResponseFraming` - The final body framing.
-///
-/// # Returns
-///
-/// - `Result<HttpResponse, RequestError>` - The response, or an incomplete or invalid body error.
-pub(crate) fn finish_framed_response(
-    bytes: &[u8],
-    head_end: usize,
-    framing: ResponseFraming,
-) -> Result<HttpResponse, RequestError> {
-    let payload: &[u8] = &bytes[head_end..];
-    let body: Vec<u8> = match framing {
-        ResponseFraming::Fixed(length) => payload
-            .get(..length)
-            .ok_or(RequestError::InvalidContentLength(HttpStatus::BadRequest))?
-            .to_vec(),
-        ResponseFraming::Chunked => parse_chunked_body(payload)?,
-        ResponseFraming::Close => payload.to_vec(),
-    };
-    let mut response: HttpResponse = HttpResponse::from_bytes(&bytes[..head_end]);
-    response.body = body;
-    Ok(response)
 }
