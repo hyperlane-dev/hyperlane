@@ -259,11 +259,14 @@ async fn run_quic_shard_dispatcher(
 /// - `Arc<TransportConfig>` - Shared transport configuration for every QUIC endpoint shard.
 fn build_quic_transport_config() -> Arc<TransportConfig> {
     let mut transport: TransportConfig = TransportConfig::default();
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(1024));
-    transport.stream_receive_window(VarInt::from_u32(512 * 1024));
-    transport.receive_window(VarInt::from_u32(4 * 1024 * 1024));
-    transport.send_window(4 * 1024 * 1024);
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(2048));
+    transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
+    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    transport.send_window(8 * 1024 * 1024);
     transport.send_fairness(false);
+    transport.initial_rtt(Duration::from_millis(5));
+    transport.mtu_discovery_config(None);
+    transport.allow_spin(false);
     transport.datagram_receive_buffer_size(None);
     Arc::new(transport)
 }

@@ -30,7 +30,9 @@ use std::{
 };
 
 use {
-    hyperlane::{AUTHORIZATION, COOKIE, Context, Method, Request, ServerHook, Status, Stream},
+    hyperlane::{
+        AUTHORIZATION, ArcAnySendSync, COOKIE, Context, Method, Request, ServerHook, Status, Stream,
+    },
     lombok_macros::*,
     serde::{Deserialize, Serialize},
 };

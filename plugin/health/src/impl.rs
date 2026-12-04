@@ -575,6 +575,32 @@ impl ServerHook for HealthHook {
         Self
     }
 
+    /// Synchronously passes through unconfigured or non-probe requests without constructing an async future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for non-probe/unconfigured requests, or `None` for probe endpoints.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = HealthPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let config: &HealthConfig = plugin.get_config();
+        let path: &str = ctx.get_request().get_path();
+        if path != config.get_live_path()
+            && path != config.get_ready_path()
+            && path != config.get_health_path()
+        {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Intercepts `/healthz`, `/livez`, and `/readyz` probes and returns JSON status payloads.
     ///
     /// # Arguments

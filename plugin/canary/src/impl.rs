@@ -327,6 +327,138 @@ impl CanaryPlugin {
         })
     }
 
+    /// Evaluates matching experiment rules and writes [`CanaryDecision`] directly into `ctx`, reusing unique attribute buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    #[inline]
+    pub(crate) fn evaluate_into_context(&self, ctx: &mut Context) {
+        let Self {
+            config,
+            rules,
+            sticky_header_lower,
+            override_header_lower,
+            ..
+        } = self;
+        let matched: Option<CanaryRuleMatch> = {
+            let request: &Request = ctx.get_request();
+            let path: &str = request.get_path();
+            if let Some((rule_idx, rule)) = rules
+                .iter()
+                .enumerate()
+                .find(|(_, r): &(usize, &CompiledExperiment)| path_matches_prefix(path, &r.prefix))
+            {
+                if let Some(ov_header) = override_header_lower
+                    && let Some(ov_val) = request
+                        .get_headers()
+                        .get(ov_header.as_str())
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    && !ov_val.trim().is_empty()
+                {
+                    Some(CanaryRuleMatch {
+                        rule_idx,
+                        arm_idx: None,
+                        override_variant: Some(ov_val.trim().to_owned()),
+                        bucket: 0,
+                        overridden: true,
+                    })
+                } else {
+                    let subject: &str = if !sticky_header_lower.is_empty()
+                        && let Some(val) = request
+                            .get_headers()
+                            .get(sticky_header_lower.as_str())
+                            .and_then(|vals: &VecDeque<String>| vals.back())
+                    {
+                        val.trim()
+                    } else if let Some(cookie_name) = config.try_get_sticky_cookie()
+                        && let Some(raw_cookie) = request
+                            .get_headers()
+                            .get(COOKIE)
+                            .and_then(|vals: &VecDeque<String>| vals.back())
+                        && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
+                    {
+                        found
+                    } else {
+                        path
+                    };
+                    let bucket: u16 = bucket_basis_points(&rule.name, subject);
+                    let mut arm_idx: Option<usize> = None;
+                    for (idx, (upper, _)) in rule.cumulative.iter().enumerate() {
+                        if bucket < *upper {
+                            arm_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    Some(CanaryRuleMatch {
+                        rule_idx,
+                        arm_idx,
+                        override_variant: None,
+                        bucket,
+                        overridden: false,
+                    })
+                }
+            } else {
+                None
+            }
+        };
+        let Some(CanaryRuleMatch {
+            rule_idx,
+            arm_idx,
+            override_variant,
+            bucket,
+            overridden,
+        }) = matched
+        else {
+            return;
+        };
+        let rule: &CompiledExperiment = &rules[rule_idx];
+        let rule_variant_ref: &str = if let Some(idx) = arm_idx {
+            rule.cumulative[idx].1.as_str()
+        } else {
+            rule.default_variant.as_str()
+        };
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_CANARY_DECISION_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<CanaryDecision>()
+            {
+                existing.experiment.clear();
+                existing.experiment.push_str(&rule.name);
+                if let Some(ov) = override_variant {
+                    existing.variant = ov;
+                } else {
+                    existing.variant.clear();
+                    existing.variant.push_str(rule_variant_ref);
+                }
+                existing.bucket = bucket;
+                existing.overridden = overridden;
+                return;
+            }
+            let variant_owned: String =
+                override_variant.unwrap_or_else(|| rule_variant_ref.to_owned());
+            *slot = Arc::new(CanaryDecision {
+                experiment: rule.name.clone(),
+                variant: variant_owned,
+                bucket,
+                overridden,
+            });
+            return;
+        }
+        let variant_owned: String = override_variant.unwrap_or_else(|| rule_variant_ref.to_owned());
+        ctx.get_mut_attributes().insert(
+            ATTR_CANARY_DECISION_MAP_KEY.to_owned(),
+            Arc::new(CanaryDecision {
+                experiment: rule.name.clone(),
+                variant: variant_owned,
+                bucket,
+                overridden,
+            }),
+        );
+    }
+
     /// Emits `X-Variant` and optional `Vary` response headers when a [`CanaryDecision`] is present.
     ///
     /// # Arguments
@@ -343,16 +475,45 @@ impl CanaryPlugin {
         if variant_header_lower.is_empty() {
             return;
         }
-        let Some(variant_copy): Option<String> = ctx
-            .try_get_attribute_ref::<CanaryDecision, _>(ATTR_CANARY_DECISION)
-            .map(|d: &CanaryDecision| d.get_variant().clone())
-        else {
+        let mut stack_buf: [u8; VARIANT_STACK_CAP] = [0u8; VARIANT_STACK_CAP];
+        let mut stack_len: Option<usize> = None;
+        let mut heap_copy: Option<String> = None;
+        {
+            let Some(decision) = ctx
+                .get_attributes()
+                .get(ATTR_CANARY_DECISION_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<CanaryDecision>())
+            else {
+                return;
+            };
+            let var_bytes: &[u8] = decision.get_variant().as_bytes();
+            if var_bytes.len() <= VARIANT_STACK_CAP {
+                stack_buf[..var_bytes.len()].copy_from_slice(var_bytes);
+                stack_len = Some(var_bytes.len());
+            } else {
+                heap_copy = Some(decision.get_variant().clone());
+            }
+        }
+        let variant_str: &str = if let Some(len) = stack_len {
+            from_utf8(&stack_buf[..len]).unwrap_or_default()
+        } else if let Some(ref owned) = heap_copy {
+            owned.as_str()
+        } else {
             return;
         };
         let response: &mut Response = ctx.get_mut_response();
-        response.set_header(variant_header_lower.as_str(), variant_copy.as_str());
         if config.get_emit_vary() && !sticky_header_lower.is_empty() {
-            merge_vary_header(response, sticky_header_lower);
+            if !response.get_headers().contains_key(VARY) {
+                response.set_headers_batch(&[
+                    (variant_header_lower.as_str(), variant_str),
+                    (VARY, sticky_header_lower.as_str()),
+                ]);
+            } else {
+                response.set_header(variant_header_lower.as_str(), variant_str);
+                merge_vary_header(response, sticky_header_lower);
+            }
+        } else {
+            response.set_header(variant_header_lower.as_str(), variant_str);
         }
     }
 }
@@ -374,6 +535,25 @@ impl ServerHook for CanaryRequestHook {
         Self
     }
 
+    /// Synchronously evaluates matching experiment rules and attaches [`CanaryDecision`] without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CanaryPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.evaluate_into_context(ctx);
+        Some(Status::Continue)
+    }
+
     /// Evaluates matching experiment rules and attaches [`CanaryDecision`] to `ctx`.
     ///
     /// # Arguments
@@ -386,14 +566,8 @@ impl ServerHook for CanaryRequestHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = CanaryPlugin::get() else {
-            return Status::Continue;
-        };
-        if let Some(decision) = plugin.evaluate(ctx.get_request()) {
-            ctx.set_attribute(ATTR_CANARY_DECISION, decision);
-        }
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 
@@ -414,6 +588,25 @@ impl ServerHook for CanaryResponseHook {
         Self
     }
 
+    /// Synchronously writes configured variant and `Vary` headers onto the outgoing response without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CanaryPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.apply_response_headers(ctx);
+        Some(Status::Continue)
+    }
+
     /// Writes configured variant and `Vary` headers onto the outgoing response.
     ///
     /// # Arguments
@@ -426,11 +619,7 @@ impl ServerHook for CanaryResponseHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = CanaryPlugin::get() else {
-            return Status::Continue;
-        };
-        plugin.apply_response_headers(ctx);
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

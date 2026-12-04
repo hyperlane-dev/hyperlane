@@ -13,6 +13,9 @@ pub const DEFAULT_MAX_TRUSTED_HOPS: usize = 16;
 /// Number of `/8` radix buckets in [`CidrTable`].
 pub(crate) const CIDR_BUCKET_COUNT: usize = 256;
 
+/// Preformatted internal map key for zero-allocation lookup/update of [`ClientIp`].
+pub(crate) const ATTR_CLIENT_IP_MAP_KEY: &str = "External(\"hyperlane_plugin_client_ip\")";
+
 /// Length of the CSR `/8` bucket offset table (`CIDR_BUCKET_COUNT + 1`).
 pub(crate) const CIDR_OFFSET_LEN: usize = CIDR_BUCKET_COUNT + 1;
 

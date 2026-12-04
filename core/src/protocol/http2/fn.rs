@@ -209,9 +209,16 @@ pub(crate) async fn h2_request_task(
         return_pooled_context(ctx);
         return;
     }
+    let mut recycled_headers: HeaderMap = mem::take(&mut parts.headers);
+    recycled_headers.clear();
     let is_head: bool = ctx.get_request().get_method().is_head();
-    let mut stream_guard: H2StreamGuard =
-        H2StreamGuard::take(send_response, peers, request_config, is_head);
+    let mut stream_guard: H2StreamGuard = H2StreamGuard::take(
+        send_response,
+        peers,
+        request_config,
+        is_head,
+        recycled_headers,
+    );
     if let Some(stream) = stream_guard.stream_mut() {
         server
             .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
@@ -246,8 +253,13 @@ pub(crate) async fn h2_fail_request(
     ctx.get_mut_response().reset().set_version(version.clone());
     ctx.clear_route_params();
     ctx.reset_request_attributes();
-    let mut stream_guard: H2StreamGuard =
-        H2StreamGuard::take(send_response, peers, request_config, false);
+    let mut stream_guard: H2StreamGuard = H2StreamGuard::take(
+        send_response,
+        peers,
+        request_config,
+        false,
+        HeaderMap::new(),
+    );
     if let Some(stream) = stream_guard.stream_mut() {
         reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
         let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;

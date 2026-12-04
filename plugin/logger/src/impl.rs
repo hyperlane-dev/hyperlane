@@ -565,6 +565,31 @@ impl LoggerPlugin {
         log::debug!("{}", data.as_ref());
     }
 
+    /// Stores the request arrival `Instant` in `ctx`, reusing any unique existing `Arc` slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `Instant` - Arrival timestamp.
+    #[inline(always)]
+    pub(crate) fn put_started_at(ctx: &mut Context, started: Instant) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTRIBUTE_STARTED_AT_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<Instant>()
+            {
+                *existing = started;
+                return;
+            }
+            *slot = Arc::new(started);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTRIBUTE_STARTED_AT_MAP_KEY.to_owned(), Arc::new(started));
+    }
+
     /// Writes a line at the trace level.
     ///
     /// # Arguments
@@ -595,6 +620,25 @@ impl ServerHook for RequestLogger {
         Self
     }
 
+    /// Synchronously notes when the request arrived without constructing an async future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The stream the request arrived on.
+    /// - `&mut Context` - The context of the request.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
+            return Some(Status::Continue);
+        }
+        LoggerPlugin::put_started_at(ctx, Instant::now());
+        Some(Status::Continue)
+    }
+
     /// Notes when the request arrived.
     ///
     /// # Arguments
@@ -606,12 +650,8 @@ impl ServerHook for RequestLogger {
     /// # Returns
     ///
     /// - `Status` - Whether the pipeline continues.
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
-            return Status::Continue;
-        }
-        ctx.set_attribute(ATTRIBUTE_STARTED_AT, Instant::now());
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 
@@ -632,6 +672,39 @@ impl ServerHook for ResponseLogger {
         Self
     }
 
+    /// Synchronously writes the log line of the answered request without constructing an async future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The stream the request arrived on.
+    /// - `&mut Context` - The context of the request.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
+            return Some(Status::Continue);
+        }
+        let elapsed: u128 = ctx
+            .get_attributes()
+            .get(ATTRIBUTE_STARTED_AT_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
+            .map_or(0, |started_at: &Instant| started_at.elapsed().as_millis());
+        let method_text: &str = request_method_str(ctx.get_request().get_method());
+        let path: &str = ctx.get_request().get_path().as_str();
+        let status: usize = ctx.get_response().get_status_code();
+        log::info!(
+            "{} {} {} {}ms",
+            method_text,
+            if path.is_empty() { PATH_UNKNOWN } else { path },
+            status,
+            elapsed
+        );
+        Some(Status::Continue)
+    }
+
     /// Writes the line of the answered request.
     ///
     /// # Arguments
@@ -643,25 +716,7 @@ impl ServerHook for ResponseLogger {
     /// # Returns
     ///
     /// - `Status` - Whether the pipeline continues.
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
-            return Status::Continue;
-        }
-        let started_at: Option<&Instant> = ctx.try_get_attribute_ref(ATTRIBUTE_STARTED_AT);
-        let elapsed: u128 = match started_at {
-            Some(started_at) => started_at.elapsed().as_millis(),
-            None => 0,
-        };
-        let method_text: &str = request_method_str(ctx.get_request().get_method());
-        let path: &str = ctx.get_request().get_path().as_str();
-        let status: usize = ctx.get_response().get_status_code();
-        log::info!(
-            "{} {} {} {}ms",
-            method_text,
-            if path.is_empty() { PATH_UNKNOWN } else { path },
-            status,
-            elapsed
-        );
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

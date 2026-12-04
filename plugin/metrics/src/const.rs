@@ -40,8 +40,37 @@ pub(crate) const LINEAR_SCAN_BUCKET_LIMIT: usize = 16;
 /// Predefined HTTP status class labels emitted by Prometheus exposition.
 pub(crate) const STATUS_CLASS_LABELS: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "other"];
 
-/// Context attribute key storing request start `Instant` for latency observation.
-pub(crate) const ATTR_METRICS_STARTED_AT: &str = "hyperlane_plugin_metrics_started_at";
+/// Preformatted internal map key for zero-allocation borrowed lookup of request start `Instant`.
+pub(crate) const ATTR_METRICS_STARTED_AT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_metrics_started_at\")";
+
+/// Number of cache-line-aligned per-worker shards for built-in HTTP metrics (`16`, power of two).
+pub(crate) const METRICS_SHARD_COUNT: usize = 16;
+
+/// Bitmask mapping worker IDs into `0..METRICS_SHARD_COUNT`.
+pub(crate) const METRICS_SHARD_MASK: usize = METRICS_SHARD_COUNT - 1;
+
+/// Integer nanosecond upper bounds matching [`DEFAULT_LATENCY_BUCKETS`] for branchless hot-path bucketing.
+pub(crate) const DEFAULT_LATENCY_BUCKETS_NS: [u64; 12] = [
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
+];
+
+/// Nanoseconds per second as `f64` for converting integer latency totals back to seconds.
+pub(crate) const NANOS_PER_SEC_F64: f64 = 1_000_000_000.0;
+
+/// Maximum duration in seconds converted into integer nanosecond shard accumulators.
+pub(crate) const MAX_SHARD_DURATION_SECS: f64 = 1_000_000_000.0;
 
 /// `Cache-Control` directive preventing caching of live Prometheus scrapes.
 pub(crate) const CACHE_CONTROL_NO_STORE: &str = "no-store";

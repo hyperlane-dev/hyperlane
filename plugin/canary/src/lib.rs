@@ -18,9 +18,17 @@ pub use {r#const::*, r#fn::*, r#struct::*};
 
 pub(crate) use r#static::*;
 
-use std::{collections::VecDeque, hash::Hasher, sync::OnceLock};
+use std::{
+    collections::VecDeque,
+    hash::Hasher,
+    str::from_utf8,
+    sync::{Arc, OnceLock},
+};
 
 use {
-    hyperlane::{COOKIE, Context, Request, Response, ServerHook, Status, Stream, VARY, XxHash3_64},
+    hyperlane::{
+        ArcAnySendSync, COOKIE, Context, Request, Response, ServerHook, Status, Stream, VARY,
+        XxHash3_64,
+    },
     lombok_macros::*,
 };

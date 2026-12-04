@@ -466,6 +466,28 @@ impl ServerHook for SecurityRequestHook {
         Self
     }
 
+    /// Synchronously enforces request security guards and seeds response headers when admitted.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured or permitted, or `None` on violation.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = SecurityPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.inspect_request(ctx).is_err() {
+            return None;
+        }
+        plugin.apply_headers(ctx.get_mut_response());
+        Some(Status::Continue)
+    }
+
     /// Enforces request security guards, CSRF validation, and custom rules, and seeds response security headers.
     ///
     /// # Arguments
@@ -509,6 +531,25 @@ impl ServerHook for SecurityResponseHook {
         Self
     }
 
+    /// Synchronously ensures configured security headers remain present and removes `X-Powered-By`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = SecurityPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.apply_headers(ctx.get_mut_response());
+        Some(Status::Continue)
+    }
+
     /// Ensures configured security headers remain present and removes `X-Powered-By`.
     ///
     /// # Arguments
@@ -520,11 +561,7 @@ impl ServerHook for SecurityResponseHook {
     /// # Returns
     ///
     /// - `Status` - Always `Status::Continue`.
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = SecurityPlugin::get() else {
-            return Status::Continue;
-        };
-        plugin.apply_headers(ctx.get_mut_response());
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

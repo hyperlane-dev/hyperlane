@@ -650,6 +650,23 @@ impl StaticFilesRuntime {
         true
     }
 
+    /// Reports whether `request` cannot match any mounted static asset by method or mount prefix.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the request definitely bypasses static file serving.
+    #[inline(always)]
+    pub(crate) fn is_bypassed_sync(&self, request: &Request) -> bool {
+        if !request.get_method().is_get() && !request.get_method().is_head() {
+            return true;
+        }
+        self.strip_mount(request.get_path()).is_none()
+    }
+
     /// Serves a matching static asset directly to `stream` using zero-copy prebuilt HTTP/1.1 wire buffers when eligible.
     ///
     /// # Arguments
@@ -752,6 +769,27 @@ impl ServerHook for StaticFilesHook {
     /// - `Self` - Hook instance.
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+
+    /// Synchronously passes through unconfigured, non-GET/HEAD, and non-mounted paths without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed, or `None` to resolve static assets asynchronously.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = StaticFilesPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.get_runtime().is_bypassed_sync(ctx.get_request()) {
+            return Some(Status::Continue);
+        }
+        None
     }
 
     /// Serves matching static files and short-circuits the pipeline once answered.

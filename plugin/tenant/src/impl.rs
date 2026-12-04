@@ -203,7 +203,38 @@ impl TenantPlugin {
             .collect::<Vec<String>>()
             .into_boxed_slice();
         let mut registry: HashMapXxHash3_64<String, TenantRecord> = hash_map_xx_hash3_64();
+        let mut prebuilt_contexts: HashMapXxHash3_64<String, [ArcAnySendSync; 4]> =
+            hash_map_xx_hash3_64();
         for rec in config.get_tenants() {
+            if rec.get_status() == TenantStatus::Active {
+                let tenant_id: &String = rec.get_id();
+                let plan: &String = rec.get_plan();
+                prebuilt_contexts.insert(
+                    tenant_id.clone(),
+                    [
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::Header,
+                        }),
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::Subdomain,
+                        }),
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::PathPrefix,
+                        }),
+                        Arc::new(TenantContext {
+                            tenant_id: tenant_id.clone(),
+                            plan: plan.clone(),
+                            source: TenantSource::Default,
+                        }),
+                    ],
+                );
+            }
             registry.insert(rec.get_id().clone(), rec.clone());
         }
         let missing_wire: Vec<u8> =
@@ -219,6 +250,7 @@ impl TenantPlugin {
             normalized_path_prefix,
             exempt_prefixes,
             registry,
+            prebuilt_contexts,
             resolver,
             missing_wire,
             unknown_wire,
@@ -264,6 +296,120 @@ impl TenantPlugin {
     #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         TENANT_PLUGIN.get()
+    }
+
+    /// Stores a prebuilt `ArcAnySendSync` [`TenantContext`] in `ctx`, reusing the attribute map entry in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `ArcAnySendSync` - Shared [`TenantContext`] attribute value.
+    #[inline(always)]
+    fn put_tenant_arc(ctx: &mut Context, arc: ArcAnySendSync) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
+        {
+            *slot = arc;
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), arc);
+    }
+
+    /// Attempts to resolve and attach [`TenantContext`] synchronously without cloning static strings or spawning futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when exempt or resolved synchronously; `None` on rejection or custom resolver.
+    #[inline]
+    pub(crate) fn try_resolve_into_context_sync(&self, ctx: &mut Context) -> Option<Status> {
+        let Self {
+            config,
+            header_lower,
+            dot_base_domain,
+            normalized_path_prefix,
+            exempt_prefixes,
+            registry,
+            prebuilt_contexts,
+            resolver,
+            ..
+        } = self;
+        let outcome: Option<Result<Option<ArcAnySendSync>, TenantContext>> = {
+            let request: &Request = ctx.get_request();
+            let path: &str = request.get_path();
+            if exempt_prefixes
+                .iter()
+                .any(|p: &String| path_matches_prefix(path, p))
+            {
+                Some(Ok(None))
+            } else {
+                let extracted: Option<(&str, TenantSource)> = if !header_lower.is_empty()
+                    && let Some(val) = request
+                        .get_headers()
+                        .get(header_lower.as_str())
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    && is_valid_tenant_id(val.trim())
+                {
+                    Some((val.trim(), TenantSource::Header))
+                } else if let Some(dot_base) = dot_base_domain
+                    && let Some(host_val) = request
+                        .get_headers()
+                        .get(HOST)
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                    && let Some(sub) = extract_subdomain(host_val, dot_base)
+                {
+                    Some((sub, TenantSource::Subdomain))
+                } else if let Some(prefix) = normalized_path_prefix
+                    && let Some(seg) = extract_path_tenant(path, prefix)
+                {
+                    Some((seg, TenantSource::PathPrefix))
+                } else if let Some(default_id) = config.try_get_default_tenant() {
+                    Some((default_id.as_str(), TenantSource::Default))
+                } else {
+                    None
+                };
+                if let Some((tenant_id, source)) = extracted {
+                    if let Some(arcs) = prebuilt_contexts.get(tenant_id) {
+                        let source_idx: usize = match source {
+                            TenantSource::Header => 0,
+                            TenantSource::Subdomain => 1,
+                            TenantSource::PathPrefix => 2,
+                            TenantSource::Default => 3,
+                        };
+                        Some(Ok(Some(Arc::clone(&arcs[source_idx]))))
+                    } else if registry.contains_key(tenant_id)
+                        || resolver.is_some()
+                        || config.get_require_known()
+                    {
+                        None
+                    } else {
+                        Some(Err(TenantContext {
+                            tenant_id: tenant_id.to_owned(),
+                            plan: String::new(),
+                            source,
+                        }))
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        match outcome? {
+            Ok(Some(arc)) => {
+                Self::put_tenant_arc(ctx, arc);
+                Some(Status::Continue)
+            }
+            Ok(None) => Some(Status::Continue),
+            Err(dynamic_ctx) => {
+                Self::put_tenant_arc(ctx, Arc::new(dynamic_ctx));
+                Some(Status::Continue)
+            }
+        }
     }
 
     /// Resolves tenant identity and status for `request`.
@@ -371,6 +517,24 @@ impl ServerHook for TenantHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+
+    /// Synchronously resolves static/unregistered active tenants and exempt paths without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, exempt, or admitted; `None` on rejection or custom resolver.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = TenantPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.try_resolve_into_context_sync(ctx)
     }
 
     /// Resolves tenant identity, rejects invalid/unknown/suspended tenants, and attaches [`TenantContext`].

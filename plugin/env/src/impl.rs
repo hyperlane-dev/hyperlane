@@ -249,7 +249,7 @@ impl EnvPlugin {
         }
     }
 
-    /// Looks up a raw string value by key (honoring any configured prefix).
+    /// Looks up a raw string value by key (honoring any configured prefix) without heap allocation on common keys.
     ///
     /// # Arguments
     ///
@@ -258,8 +258,21 @@ impl EnvPlugin {
     /// # Returns
     ///
     /// - `Option<&str>` - Stored string value if present.
+    #[inline]
     pub fn get_str(&self, key: &str) -> Option<&str> {
-        let Self { values, .. } = self;
+        let Self { prefix, values } = self;
+        if prefix.is_empty() {
+            return values.get(key).map(String::as_str);
+        }
+        let total: usize = prefix.len() + key.len();
+        if total <= ENV_KEY_STACK_CAP {
+            let mut stack: [u8; ENV_KEY_STACK_CAP] = [0u8; ENV_KEY_STACK_CAP];
+            stack[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            stack[prefix.len()..total].copy_from_slice(key.as_bytes());
+            if let Ok(resolved) = from_utf8(&stack[..total]) {
+                return values.get(resolved).map(String::as_str);
+            }
+        }
         let resolved: String = self.full_key(key);
         values.get(&resolved).map(String::as_str)
     }
@@ -332,14 +345,24 @@ impl EnvPlugin {
         let Some(raw) = self.get_str(key) else {
             return Ok(None);
         };
-        let lower: String = raw.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            BOOL_TRUE | "1" | "yes" | "on" => Ok(Some(true)),
-            BOOL_FALSE | "0" | "no" | "off" => Ok(Some(false)),
-            _ => Err(EnvError::Parse {
+        let trimmed: &str = raw.trim();
+        if trimmed.eq_ignore_ascii_case(BOOL_TRUE)
+            || trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            Ok(Some(true))
+        } else if trimmed.eq_ignore_ascii_case(BOOL_FALSE)
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            Ok(Some(false))
+        } else {
+            Err(EnvError::Parse {
                 key: self.full_key(key),
                 reason: ERR_INVALID_BOOL.to_owned(),
-            }),
+            })
         }
     }
 
@@ -403,16 +426,18 @@ impl EnvPlugin {
             cfg.set_ttl(Some(ttl_val));
         }
         if let Some(proto_raw) = self.get_str(KEY_PROTOCOL) {
-            let proto: ServerProtocol = match proto_raw.trim().to_ascii_lowercase().as_str() {
-                PROTO_HTTP1 => ServerProtocol::Http1,
-                PROTO_HTTP2 => ServerProtocol::Http2,
-                PROTO_HTTP3 => ServerProtocol::Http3,
-                _ => {
-                    return Err(EnvError::Parse {
-                        key: self.full_key(KEY_PROTOCOL),
-                        reason: ERR_INVALID_PROTOCOL.to_owned(),
-                    });
-                }
+            let trimmed: &str = proto_raw.trim();
+            let proto: ServerProtocol = if trimmed.eq_ignore_ascii_case(PROTO_HTTP1) {
+                ServerProtocol::Http1
+            } else if trimmed.eq_ignore_ascii_case(PROTO_HTTP2) {
+                ServerProtocol::Http2
+            } else if trimmed.eq_ignore_ascii_case(PROTO_HTTP3) {
+                ServerProtocol::Http3
+            } else {
+                return Err(EnvError::Parse {
+                    key: self.full_key(KEY_PROTOCOL),
+                    reason: ERR_INVALID_PROTOCOL.to_owned(),
+                });
             };
             cfg.set_protocol(proto);
         }

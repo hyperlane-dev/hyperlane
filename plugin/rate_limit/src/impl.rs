@@ -1016,6 +1016,50 @@ impl RateLimitPlugin {
         *use_default_ip_fast_path
     }
 
+    /// Synchronously evaluates `key` when using the built-in sharded limiter and admitted without side effects on rejection.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Partition key.
+    /// - `&mut Context` - Request and response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<bool>` - `Some(true)` when admitted, or `None` to fall back to the async path.
+    #[inline]
+    pub(crate) fn try_evaluate_key_sync(&self, key: &str, ctx: &mut Context) -> Option<bool> {
+        let Self {
+            policy,
+            fast_store,
+            preformatted_limit,
+            expected_limit,
+            ..
+        } = self;
+        let limiter: &ShardedRateLimiter = fast_store.as_ref()?;
+        let decision: RateLimitDecision = limiter.check_direct(key);
+        if !decision.get_allowed() {
+            return None;
+        }
+        if policy.get_include_headers() {
+            let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let limit_str: &str = if decision.get_limit() == *expected_limit {
+                preformatted_limit.as_str()
+            } else {
+                format_u64_stack(decision.get_limit(), &mut limit_buf)
+            };
+            let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
+            let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
+            ctx.get_mut_response().set_headers_batch(&[
+                (HEADER_RATE_LIMIT_LIMIT, limit_str),
+                (HEADER_RATE_LIMIT_REMAINING, rem_str),
+                (HEADER_RATE_LIMIT_RESET, reset_str),
+            ]);
+        }
+        Some(true)
+    }
+
     /// Evaluates one request against `key` and attaches standard `RateLimit-*` response headers.
     ///
     /// # Arguments
@@ -1052,10 +1096,11 @@ impl RateLimitPlugin {
             };
             let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
             let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
-            response
-                .set_header(HEADER_RATE_LIMIT_LIMIT, limit_str)
-                .set_header(HEADER_RATE_LIMIT_REMAINING, rem_str)
-                .set_header(HEADER_RATE_LIMIT_RESET, reset_str);
+            response.set_headers_batch(&[
+                (HEADER_RATE_LIMIT_LIMIT, limit_str),
+                (HEADER_RATE_LIMIT_REMAINING, rem_str),
+                (HEADER_RATE_LIMIT_RESET, reset_str),
+            ]);
         }
         if !decision.get_allowed() {
             let mut retry_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
@@ -1083,6 +1128,46 @@ impl ServerHook for RateLimitHook {
     /// - `Self` - Hook instance.
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+
+    /// Synchronously enforces built-in sharded rate limiting on admitted/exempt/unconfigured paths without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, exempt, or admitted; `None` on rejection or custom store.
+    #[inline(always)]
+    fn try_handle_sync(stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = RateLimitPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let exempt_paths: &Vec<String> = plugin.get_policy().get_exempt_paths();
+        if !exempt_paths.is_empty() {
+            let path: &str = ctx.get_request().get_path();
+            if exempt_paths.iter().any(|exempt: &String| exempt == path) {
+                return Some(Status::Continue);
+            }
+        }
+        let admitted: Option<bool> = if plugin.is_default_ip_fast_path() {
+            let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
+            let peer_key: &str = if let Ok(addr) = stream.get_peer_addr() {
+                format_ip_stack(addr.ip(), &mut ip_buf)
+            } else {
+                FALLBACK_CLIENT_KEY
+            };
+            plugin.try_evaluate_key_sync(peer_key, ctx)
+        } else {
+            let key: String = plugin.get_key_extractor().extract(stream, ctx);
+            plugin.try_evaluate_key_sync(&key, ctx)
+        };
+        if admitted.is_some() {
+            return Some(Status::Continue);
+        }
+        None
     }
 
     /// Enforces the configured rate limit and rejects excess traffic with `429 Too Many Requests`.

@@ -73,6 +73,23 @@ pub struct MetricsConfig {
     pub(crate) bearer_token: Option<String>,
 }
 
+/// Cache-line-aligned per-worker shard eliminating cross-core contention on built-in HTTP metrics.
+#[repr(align(64))]
+pub(crate) struct BuiltinMetricsShard {
+    /// HTTP request counters partitioned by status class (`[1xx, 2xx, 3xx, 4xx, 5xx, other]`).
+    pub(crate) status_class_counts: [AtomicU64; 6],
+    /// Signed delta gauge tracking active in-flight HTTP requests on this shard.
+    pub(crate) in_flight: AtomicI64,
+    /// Cumulative HTTP response payload bytes recorded on this shard.
+    pub(crate) response_bytes_total: AtomicU64,
+    /// Per-bucket latency observation counts (`12` finite bounds plus `+Inf`).
+    pub(crate) duration_buckets: [AtomicU64; 13],
+    /// Total latency observations recorded on this shard.
+    pub(crate) duration_count: AtomicU64,
+    /// Cumulative observed latency in integer nanoseconds on this shard.
+    pub(crate) duration_nanos_sum: AtomicU64,
+}
+
 /// Shared interior state of [`MetricsRegistry`].
 pub(crate) struct MetricsRegistryInner {
     /// Precomputed byte capacity estimate covering all built-in Prometheus lines.
@@ -95,14 +112,10 @@ pub(crate) struct MetricsRegistryInner {
     pub(crate) prom_dur_sum_prefix: String,
     /// Pre-formatted `_count ` prefix for built-in latency histogram.
     pub(crate) prom_dur_count_prefix: String,
-    /// Lock-free HTTP request counters partitioned by status class (`[1xx, 2xx, 3xx, 4xx, 5xx, other]`).
-    pub(crate) status_class_counts: [Counter; 6],
-    /// Lock-free gauge tracking active in-flight HTTP requests.
-    pub(crate) in_flight: Gauge,
-    /// Lock-free counter tracking total response payload bytes emitted.
-    pub(crate) response_bytes_total: Counter,
-    /// Lock-free HTTP request latency histogram in seconds.
-    pub(crate) duration_seconds: Histogram,
+    /// Cache-line-aligned per-worker built-in HTTP metric shards.
+    pub(crate) builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]>,
+    /// Overflow IEEE-754 `f64::to_bits` latency sum for negative or ultra-large manual observations.
+    pub(crate) duration_extra_sum_bits: AtomicU64,
     /// Lock-free count of registered custom counters (skips read lock when zero).
     pub(crate) custom_counter_count: AtomicUsize,
     /// Lock-free count of registered custom gauges (skips read lock when zero).

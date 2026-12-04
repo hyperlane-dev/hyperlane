@@ -241,11 +241,39 @@ pub(crate) fn put_sync_h1_conn(
 /// - `Option<SendRequest<Bytes>>` - Cloned HTTP/2 request sender, or `None`.
 #[inline(always)]
 pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>> {
+    let generation: u64 = H2_POOL_GEN.load(Ordering::Acquire);
+    let local_hit: Option<SendRequest<Bytes>> =
+        H2_LOCAL_CACHE.with(|cache: &RefCell<(u64, H2PoolList)>| {
+            let mut guard: RefMut<'_, (u64, H2PoolList)> = cache.borrow_mut();
+            if guard.0 != generation {
+                guard.0 = generation;
+                guard.1.clear();
+                return None;
+            }
+            guard
+                .1
+                .iter()
+                .find(|(k, _): &&(PoolKey, SendRequest<Bytes>)| {
+                    pool_key_matches(
+                        k,
+                        lookup.is_https,
+                        lookup.host,
+                        lookup.port,
+                        lookup.proxy,
+                        lookup.root_fp,
+                        0,
+                    )
+                })
+                .map(|(_, sender): &(PoolKey, SendRequest<Bytes>)| sender.clone())
+        });
+    if local_hit.is_some() {
+        return local_hit;
+    }
     let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
     let Ok(entries) = lock.read() else {
         return None;
     };
-    entries
+    let found: Option<(PoolKey, SendRequest<Bytes>)> = entries
         .iter()
         .find(|(k, _): &&(PoolKey, SendRequest<Bytes>)| {
             pool_key_matches(
@@ -258,7 +286,21 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
                 0,
             )
         })
-        .map(|(_, sender): &(PoolKey, SendRequest<Bytes>)| sender.clone())
+        .map(|(k, sender): &(PoolKey, SendRequest<Bytes>)| (k.clone(), sender.clone()));
+    drop(entries);
+    if let Some((key, sender)) = found {
+        H2_LOCAL_CACHE.with(|cache: &RefCell<(u64, H2PoolList)>| {
+            let mut guard: RefMut<'_, (u64, H2PoolList)> = cache.borrow_mut();
+            if guard.0 == generation {
+                if guard.1.len() >= H2_LOCAL_CACHE_MAX_ENTRIES {
+                    guard.1.clear();
+                }
+                guard.1.push((key, sender.clone()));
+            }
+        });
+        return Some(sender);
+    }
+    None
 }
 
 /// Stores or replaces an active multiplexed HTTP/2 sender in the pool.
@@ -288,6 +330,7 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
             })
     {
         *existing = sender;
+        H2_POOL_GEN.fetch_add(1, Ordering::Release);
         return;
     }
     if entries.len() >= POOL_MAX_IDLE_TOTAL {
@@ -302,6 +345,7 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
         0,
     );
     entries.push((key, sender));
+    H2_POOL_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// Removes a closed or broken HTTP/2 sender matching `lookup` from the pool.
@@ -327,6 +371,7 @@ pub(crate) fn remove_h2_sender(lookup: PoolLookup<'_>) {
             })
     {
         let _: (PoolKey, SendRequest<Bytes>) = entries.swap_remove(pos);
+        H2_POOL_GEN.fetch_add(1, Ordering::Release);
     }
 }
 

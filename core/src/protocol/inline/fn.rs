@@ -191,6 +191,11 @@ pub(crate) fn inline_start_hook<R>(
 where
     R: ServerHook,
 {
+    let stream: &mut Stream = stream_addr.into();
+    let ctx: &mut Context = ctx_addr.into();
+    if let Some(status) = R::try_handle_sync(stream, ctx) {
+        return InlineStartOutcome::Ready(status);
+    }
     start_inline_future(
         execute_server_hook::<R>(stream_addr, ctx_addr),
         slot,

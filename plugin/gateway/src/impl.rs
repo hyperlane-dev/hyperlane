@@ -895,6 +895,27 @@ impl ServerHook for GatewayHook {
         Self
     }
 
+    /// Synchronously passes through unconfigured and non-matching routes without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured or no route matches; `None` when matched.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = GatewayPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.get_runtime().match_route_for_ctx(ctx).is_none() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Forwards matched requests to configured upstreams via [`GatewayPlugin`].
     ///
     /// # Arguments

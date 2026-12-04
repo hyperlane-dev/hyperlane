@@ -164,10 +164,11 @@ where
 {
     HEADER_ENTRY_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
         let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+        let mut remaining: usize = MAX_POOLED_HEADER_ENTRIES.saturating_sub(pool.len());
+        if remaining == 0 {
+            return;
+        }
         for entry in entries {
-            if pool.len() >= MAX_POOLED_HEADER_ENTRIES {
-                break;
-            }
             if entry.0.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY
                 || entry.1.capacity() > MAX_POOLED_HEADER_VALUE_CAPACITY
             {
@@ -185,6 +186,10 @@ where
                 continue;
             }
             pool.push(entry);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
     });
 }

@@ -1354,10 +1354,11 @@ impl SseStream {
     ///
     /// - `&mut Context` - Active Hyperlane request context.
     pub fn prepare(ctx: &mut Context) {
-        ctx.get_mut_response()
-            .set_header(CONTENT_TYPE, SSE_CONTENT_TYPE)
-            .set_header(CACHE_CONTROL, SSE_CACHE_CONTROL)
-            .set_header(SSE_ACCEL_BUFFERING_HEADER, SSE_ACCEL_BUFFERING_VALUE);
+        ctx.get_mut_response().set_headers_batch(&[
+            (CONTENT_TYPE, SSE_CONTENT_TYPE),
+            (CACHE_CONTROL, SSE_CACHE_CONTROL),
+            (SSE_ACCEL_BUFFERING_HEADER, SSE_ACCEL_BUFFERING_VALUE),
+        ]);
     }
 
     /// Writes one [`SseEvent`] frame directly onto `stream`, using a zero-allocation stack buffer for frames `<= 512` bytes.

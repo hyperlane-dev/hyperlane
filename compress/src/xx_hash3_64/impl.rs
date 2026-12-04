@@ -205,10 +205,16 @@ impl core::hash::Hasher for XxHash3_64 {
         match inner {
             Some(hasher) => hasher.finish(),
             None => {
-                // SAFETY: `0..*prefix_len` bytes in `prefix` were initialized by prior writes.
-                let initialized: &[u8] =
-                    unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), *prefix_len) };
-                xxhash3_64::Hasher::oneshot(initialized)
+                let len: usize = *prefix_len;
+                let base_ptr: *const u8 = prefix.as_ptr().cast::<u8>();
+                if len <= XXH3_SHORT_LIMIT {
+                    // SAFETY: `0..len` bytes in `prefix` were initialized by prior writes and `len <= XXH3_SHORT_LIMIT`.
+                    unsafe { hash_short_prefix(base_ptr, len) }
+                } else {
+                    // SAFETY: `0..len` bytes in `prefix` were initialized by prior writes.
+                    let initialized: &[u8] = unsafe { slice::from_raw_parts(base_ptr, len) };
+                    hash_medium_prefix(initialized)
+                }
             }
         }
     }

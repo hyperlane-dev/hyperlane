@@ -63,26 +63,29 @@ pub(crate) struct H2DirectState {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) failed: bool,
-    /// The local and remote addresses of the carrying TCP connection.
+    /// Whether a direct `poll_write_response` call is currently draining backpressured body bytes.
     #[get(pub(super), type(copy))]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) peers: StreamPeers,
-}
-
-/// Direct `Transport` implementation that frames written HTTP/1.1 bytes straight
-/// onto an HTTP/2 stream without a duplex pipe or background pump task.
-#[derive(Data, Debug)]
-pub(crate) struct H2DirectTransport {
-    /// Shared framing state recycled across requests via [`H2_STREAM_POOL`].
-    #[get(pub(super))]
+    pub(super) direct_inflight: bool,
+    /// Cleared `HeaderMap` recycled from the incoming HTTP/2 request to avoid per-response allocation.
+    #[get(skip)]
     #[get_mut(pub(super))]
     #[set(pub(super))]
-    pub(super) state: Arc<Mutex<H2DirectState>>,
+    pub(super) recycled_headers: HeaderMap,
+}
+
+/// Direct `Transport` implementation that frames responses straight onto an
+/// HTTP/2 stream without a duplex pipe, `Arc`, or `Mutex`.
+pub(crate) struct H2DirectTransport {
+    /// The local and remote addresses of the carrying TCP connection.
+    pub(super) peers: StreamPeers,
+    /// Direct framing state owned inline and accessed exclusively via `&mut self`.
+    pub(super) state: H2DirectState,
 }
 
 /// RAII guard borrowing a pooled boxed HTTP/2 `Stream` and returning it on drop.
 pub(crate) struct H2StreamGuard {
-    /// Pooled `(Stream, state)` pair released back to [`H2_STREAM_POOL`] on drop.
-    pub(super) inner: Option<(Stream, Arc<Mutex<H2DirectState>>)>,
+    /// Pooled HTTP/2 `Stream` released back to [`H2_STREAM_POOL`] on drop.
+    pub(super) inner: Option<Stream>,
 }

@@ -494,7 +494,9 @@ impl AuditPlugin {
         } = self;
         let request: &Request = ctx.get_request();
         let latency_us: u64 = ctx
-            .try_get_attribute_ref::<Instant, _>(ATTR_AUDIT_START)
+            .get_attributes()
+            .get(ATTR_AUDIT_START_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
             .map(|started: &Instant| started.elapsed().as_micros() as u64)
             .unwrap_or(0);
         let actor_ref: &str = ctx
@@ -596,6 +598,28 @@ impl AuditPlugin {
         record
     }
 
+    /// Stores the audit start timestamp in `ctx`, reusing any unique existing `Arc` slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `Instant` - Request start timestamp.
+    #[inline(always)]
+    pub(crate) fn put_audit_start(ctx: &mut Context, started: Instant) {
+        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_AUDIT_START_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<Instant>()
+            {
+                *existing = started;
+                return;
+            }
+            *slot = Arc::new(started);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_AUDIT_START_MAP_KEY.to_owned(), Arc::new(started));
+    }
+
     /// Builds, hash-chains, and moves an [`AuditRecord`] directly to the sink without cloning.
     ///
     /// # Arguments
@@ -626,6 +650,27 @@ impl ServerHook for AuditRequestHook {
         Self
     }
 
+    /// Synchronously stamps the entry timestamp when the request qualifies for auditing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = AuditPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.should_audit(ctx.get_request()) {
+            AuditPlugin::put_audit_start(ctx, Instant::now());
+        }
+        Some(Status::Continue)
+    }
+
     /// Stamps the entry timestamp when the request qualifies for auditing.
     ///
     /// # Arguments
@@ -638,14 +683,8 @@ impl ServerHook for AuditRequestHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = AuditPlugin::get() else {
-            return Status::Continue;
-        };
-        if plugin.should_audit(ctx.get_request()) {
-            ctx.set_attribute(ATTR_AUDIT_START, Instant::now());
-        }
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 
@@ -666,6 +705,27 @@ impl ServerHook for AuditResponseHook {
         Self
     }
 
+    /// Synchronously emits a finalized hash-chained [`AuditRecord`] for audited requests.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = AuditPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.should_audit(ctx.get_request()) {
+            plugin.record_context_hook(ctx);
+        }
+        Some(Status::Continue)
+    }
+
     /// Emits a finalized hash-chained [`AuditRecord`] for audited requests.
     ///
     /// # Arguments
@@ -678,13 +738,7 @@ impl ServerHook for AuditResponseHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = AuditPlugin::get() else {
-            return Status::Continue;
-        };
-        if plugin.should_audit(ctx.get_request()) {
-            plugin.record_context_hook(ctx);
-        }
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

@@ -22,7 +22,22 @@ impl Hasher for FnvHasher {
     fn write(&mut self, bytes: &[u8]) {
         let Self { state } = self;
         let mut h: u64 = *state;
-        for &b in bytes {
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
+        }
+        let mut tail: &[u8] = rem;
+        if tail.len() >= 4 {
+            let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            h = (h.rotate_left(5) ^ u64::from(word)).wrapping_mul(FX_HASH_K);
+            tail = &tail[4..];
+        }
+        if tail.len() >= 2 {
+            let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+            h = (h.rotate_left(5) ^ u64::from(half)).wrapping_mul(FX_HASH_K);
+            tail = &tail[2..];
+        }
+        if let Some(&b) = tail.first() {
             h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
         }
         *state = h;

@@ -39,8 +39,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONNECT, Context, DELETE, GET, HEAD, Method, OPTIONS, PATCH, POST, PUT, ServerHook, Status,
-        Stream, TRACE,
+        ArcAnySendSync, CONNECT, Context, DELETE, GET, HEAD, Method, OPTIONS, PATCH, POST, PUT,
+        ServerHook, Status, Stream, TRACE,
     },
     log::{Level, Metadata, Record, SetLoggerError, log_enabled, set_logger, set_max_level},
 };

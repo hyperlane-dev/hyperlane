@@ -102,13 +102,54 @@ impl CronMask {
     ///
     /// - `Option<i64>` - Next matching UTC Unix timestamp aligned to `:00` seconds.
     pub fn next_unix_secs_after(&self, unix_secs: i64) -> Option<i64> {
-        let mut candidate: i64 = (unix_secs.div_euclid(60) + 1) * 60;
-        let max_steps: usize = 527_040;
-        for _ in 0..max_steps {
-            if self.matches_unix_secs(candidate) {
-                return Some(candidate);
+        let Self {
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+        } = self;
+        if *minutes == 0 || *hours == 0 || *days == 0 || *months == 0 || *weekdays == 0 {
+            return None;
+        }
+        let start: i64 = (unix_secs.div_euclid(60) + 1) * 60;
+        let limit: i64 = start + 527_040 * 60;
+        let mut candidate: i64 = start;
+        while candidate < limit {
+            let epoch_days: i64 = candidate.div_euclid(86_400);
+            let (_, month, day): (i32, u8, u8) = civil_from_days(epoch_days);
+            let dow: u8 = (epoch_days + 4).rem_euclid(7) as u8;
+            if ((*months & (1u16 << u32::from(month))) == 0)
+                || ((*days & (1u32 << u32::from(day))) == 0)
+                || ((*weekdays & (1u8 << u32::from(dow))) == 0)
+            {
+                candidate = (epoch_days + 1) * 86_400;
+                continue;
             }
-            candidate += 60;
+            let sod: u32 = candidate.rem_euclid(86_400) as u32;
+            let hour: u32 = sod / 3600;
+            let minute: u32 = (sod % 3600) / 60;
+            let remaining_hours: u32 = *hours >> hour;
+            if remaining_hours == 0 {
+                candidate = (epoch_days + 1) * 86_400;
+                continue;
+            }
+            let hour_delta: u32 = remaining_hours.trailing_zeros();
+            let eff_hour: u32 = hour + hour_delta;
+            let eff_min: u32 = if hour_delta > 0 { 0 } else { minute };
+            let remaining_mins: u64 = *minutes >> eff_min;
+            if remaining_mins == 0 {
+                candidate = epoch_days * 86_400 + i64::from(eff_hour + 1) * 3600;
+                continue;
+            }
+            let min_delta: u32 = remaining_mins.trailing_zeros();
+            let final_ts: i64 = epoch_days * 86_400
+                + i64::from(eff_hour) * 3600
+                + i64::from(eff_min + min_delta) * 60;
+            if final_ts < limit {
+                return Some(final_ts);
+            }
+            return None;
         }
         None
     }

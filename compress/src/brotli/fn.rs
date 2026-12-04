@@ -106,35 +106,46 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     let mut available_in: usize = data.len();
     let mut input_offset: usize = 0;
     let mut total_out: Option<usize> = Some(0);
-    let mut scratch: [u8; BROTLI_ENCODE_SCRATCH_LEN] = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
-    loop {
-        let mut available_out: usize = scratch.len();
-        let mut output_offset: usize = 0;
-        let ok: bool = state.compress_stream(
-            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
-            &mut available_in,
-            data,
-            &mut input_offset,
-            &mut available_out,
-            &mut scratch,
-            &mut output_offset,
-            &mut total_out,
-            &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
-                  _: &mut [StaticCommand],
-                  _: InputPair<'_>,
-                  _: &mut BrotliTlAlloc| {},
-        );
-        if !ok {
-            out.truncate(start_len);
-            return false;
+    BROTLI_ENCODE_SCRATCH.with(|cell: &RefCell<[u8; BROTLI_ENCODE_SCRATCH_LEN]>| {
+        let mut fallback: [u8; BROTLI_ENCODE_SCRATCH_LEN];
+        let mut borrowed: Option<RefMut<'_, [u8; BROTLI_ENCODE_SCRATCH_LEN]>> =
+            cell.try_borrow_mut().ok();
+        let scratch: &mut [u8] = match borrowed.as_deref_mut() {
+            Some(buf) => buf.as_mut_slice(),
+            None => {
+                fallback = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
+                fallback.as_mut_slice()
+            }
+        };
+        loop {
+            let mut available_out: usize = scratch.len();
+            let mut output_offset: usize = 0;
+            let ok: bool = state.compress_stream(
+                BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                &mut available_in,
+                data,
+                &mut input_offset,
+                &mut available_out,
+                scratch,
+                &mut output_offset,
+                &mut total_out,
+                &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
+                      _: &mut [StaticCommand],
+                      _: InputPair<'_>,
+                      _: &mut BrotliTlAlloc| {},
+            );
+            if !ok {
+                out.truncate(start_len);
+                return false;
+            }
+            if output_offset > 0 {
+                out.extend_from_slice(&scratch[..output_offset]);
+            }
+            if state.is_finished() {
+                return true;
+            }
         }
-        if output_offset > 0 {
-            out.extend_from_slice(&scratch[..output_offset]);
-        }
-        if state.is_finished() {
-            return true;
-        }
-    }
+    })
 }
 
 /// Compresses the given data using the Brotli compression algorithm.
@@ -171,44 +182,59 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let mut available_in: usize = data.len();
     let mut input_offset: usize = 0;
     let mut total_out: Option<usize> = Some(0);
-    let mut scratch: [u8; BROTLI_ENCODE_SCRATCH_LEN] = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
     let mut out: Vec<u8> = Vec::new();
-    loop {
-        let mut available_out: usize = scratch.len();
-        let mut output_offset: usize = 0;
-        let ok: bool = state.compress_stream(
-            BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
-            &mut available_in,
-            data,
-            &mut input_offset,
-            &mut available_out,
-            &mut scratch,
-            &mut output_offset,
-            &mut total_out,
-            &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
-                  _: &mut [StaticCommand],
-                  _: InputPair<'_>,
-                  _: &mut BrotliTlAlloc| {},
-        );
-        if !ok {
-            return Cow::Owned(Vec::new());
-        }
-        if state.is_finished() && out.is_empty() {
-            return Cow::Owned(scratch[..output_offset].to_vec());
-        }
-        if output_offset > 0 {
-            if out.is_empty() {
-                let initial_capacity: usize = data
-                    .len()
-                    .min(buffer_size.max(output_offset))
-                    .max(output_offset);
-                out.reserve(initial_capacity);
+    let ok: bool = BROTLI_ENCODE_SCRATCH.with(|cell: &RefCell<[u8; BROTLI_ENCODE_SCRATCH_LEN]>| {
+        let mut fallback: [u8; BROTLI_ENCODE_SCRATCH_LEN];
+        let mut borrowed: Option<RefMut<'_, [u8; BROTLI_ENCODE_SCRATCH_LEN]>> =
+            cell.try_borrow_mut().ok();
+        let scratch: &mut [u8] = match borrowed.as_deref_mut() {
+            Some(buf) => buf.as_mut_slice(),
+            None => {
+                fallback = [0u8; BROTLI_ENCODE_SCRATCH_LEN];
+                fallback.as_mut_slice()
             }
-            out.extend_from_slice(&scratch[..output_offset]);
+        };
+        loop {
+            let mut available_out: usize = scratch.len();
+            let mut output_offset: usize = 0;
+            let ok: bool = state.compress_stream(
+                BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                &mut available_in,
+                data,
+                &mut input_offset,
+                &mut available_out,
+                scratch,
+                &mut output_offset,
+                &mut total_out,
+                &mut |_: &mut PredictionModeContextMap<InputReferenceMut<'_>>,
+                      _: &mut [StaticCommand],
+                      _: InputPair<'_>,
+                      _: &mut BrotliTlAlloc| {},
+            );
+            if !ok {
+                return false;
+            }
+            if state.is_finished() && out.is_empty() {
+                out = scratch[..output_offset].to_vec();
+                return true;
+            }
+            if output_offset > 0 {
+                if out.is_empty() {
+                    let initial_capacity: usize = data
+                        .len()
+                        .min(buffer_size.max(output_offset))
+                        .max(output_offset);
+                    out.reserve(initial_capacity);
+                }
+                out.extend_from_slice(&scratch[..output_offset]);
+            }
+            if state.is_finished() {
+                return true;
+            }
         }
-        if state.is_finished() {
-            break;
-        }
+    });
+    if !ok {
+        return Cow::Owned(Vec::new());
     }
     Cow::Owned(out)
 }
@@ -236,51 +262,65 @@ pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let mut available_in: usize = data.len();
     let mut input_offset: usize = 0;
     let mut total_out: usize = 0;
-    let mut scratch: [u8; BROTLI_DECODE_SCRATCH_LEN] = [0u8; BROTLI_DECODE_SCRATCH_LEN];
     let mut out: Vec<u8> = Vec::new();
-    loop {
-        let mut available_out: usize = scratch.len();
-        let mut output_offset: usize = 0;
-        let result: BrotliResult = BrotliDecompressStream(
-            &mut available_in,
-            &mut input_offset,
-            data,
-            &mut available_out,
-            &mut output_offset,
-            &mut scratch,
-            &mut total_out,
-            &mut state,
-        );
-        if out.len().saturating_add(output_offset) > MAX_DECOMPRESSED_BYTES {
-            return Cow::Owned(Vec::new());
-        }
-        match result {
-            BrotliResult::ResultSuccess => {
-                if out.is_empty() {
-                    return Cow::Owned(scratch[..output_offset].to_vec());
-                }
-                if output_offset > 0 {
-                    out.extend_from_slice(&scratch[..output_offset]);
-                }
-                return Cow::Owned(out);
+    let ok: bool = BROTLI_DECODE_SCRATCH.with(|cell: &RefCell<[u8; BROTLI_DECODE_SCRATCH_LEN]>| {
+        let mut fallback: [u8; BROTLI_DECODE_SCRATCH_LEN];
+        let mut borrowed: Option<RefMut<'_, [u8; BROTLI_DECODE_SCRATCH_LEN]>> =
+            cell.try_borrow_mut().ok();
+        let scratch: &mut [u8] = match borrowed.as_deref_mut() {
+            Some(buf) => buf.as_mut_slice(),
+            None => {
+                fallback = [0u8; BROTLI_DECODE_SCRATCH_LEN];
+                fallback.as_mut_slice()
             }
-            BrotliResult::NeedsMoreOutput => {
-                if output_offset > 0 {
+        };
+        loop {
+            let mut available_out: usize = scratch.len();
+            let mut output_offset: usize = 0;
+            let result: BrotliResult = BrotliDecompressStream(
+                &mut available_in,
+                &mut input_offset,
+                data,
+                &mut available_out,
+                &mut output_offset,
+                scratch,
+                &mut total_out,
+                &mut state,
+            );
+            if out.len().saturating_add(output_offset) > MAX_DECOMPRESSED_BYTES {
+                return false;
+            }
+            match result {
+                BrotliResult::ResultSuccess => {
                     if out.is_empty() {
-                        let initial_capacity: usize = data
-                            .len()
-                            .saturating_mul(4)
-                            .max(output_offset.saturating_mul(2))
-                            .min(buffer_size.max(output_offset.saturating_mul(2)))
-                            .min(MAX_DECOMPRESSED_BYTES);
-                        out.reserve(initial_capacity);
+                        out = scratch[..output_offset].to_vec();
+                    } else if output_offset > 0 {
+                        out.extend_from_slice(&scratch[..output_offset]);
                     }
-                    out.extend_from_slice(&scratch[..output_offset]);
+                    return true;
+                }
+                BrotliResult::NeedsMoreOutput => {
+                    if output_offset > 0 {
+                        if out.is_empty() {
+                            let initial_capacity: usize = data
+                                .len()
+                                .saturating_mul(4)
+                                .max(output_offset.saturating_mul(2))
+                                .min(buffer_size.max(output_offset.saturating_mul(2)))
+                                .min(MAX_DECOMPRESSED_BYTES);
+                            out.reserve(initial_capacity);
+                        }
+                        out.extend_from_slice(&scratch[..output_offset]);
+                    }
+                }
+                BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {
+                    return false;
                 }
             }
-            BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {
-                return Cow::Owned(Vec::new());
-            }
         }
+    });
+    if !ok {
+        return Cow::Owned(Vec::new());
     }
+    Cow::Owned(out)
 }

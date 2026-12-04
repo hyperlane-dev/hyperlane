@@ -282,10 +282,22 @@ impl MultipartPlugin {
         }
         let boundary: &str =
             extract_boundary(content_type).ok_or(MultipartError::MissingBoundary)?;
-        let mut delim: Vec<u8> = Vec::with_capacity(boundary.len() + 2);
-        delim.extend_from_slice(DOUBLE_DASH);
-        delim.extend_from_slice(boundary.as_bytes());
-        let first_pos: usize = find_bytes(body, &delim).ok_or(MultipartError::MalformedBody)?;
+        let boundary_bytes: &[u8] = boundary.as_bytes();
+        let mut delim_stack: [u8; 72] = [0u8; 72];
+        let delim_heap: Vec<u8>;
+        let delim: &[u8] = if boundary_bytes.len() <= 70 {
+            delim_stack[0] = b'-';
+            delim_stack[1] = b'-';
+            delim_stack[2..2 + boundary_bytes.len()].copy_from_slice(boundary_bytes);
+            &delim_stack[..2 + boundary_bytes.len()]
+        } else {
+            let mut vec: Vec<u8> = Vec::with_capacity(boundary_bytes.len() + 2);
+            vec.extend_from_slice(DOUBLE_DASH);
+            vec.extend_from_slice(boundary_bytes);
+            delim_heap = vec;
+            &delim_heap
+        };
+        let first_pos: usize = find_bytes(body, delim).ok_or(MultipartError::MalformedBody)?;
         let mut cursor: usize = first_pos + delim.len();
         let mut parsed: ParsedMultipart = ParsedMultipart::default();
         let mut part_count: usize = 0;
@@ -306,7 +318,7 @@ impl MultipartPlugin {
             }
             let remaining: &[u8] = &body[cursor..];
             let next_rel: usize =
-                find_bytes(remaining, &delim).ok_or(MultipartError::MalformedBody)?;
+                find_bytes(remaining, delim).ok_or(MultipartError::MalformedBody)?;
             let mut part_slice: &[u8] = &remaining[..next_rel];
             if part_slice.ends_with(b"\r\n") {
                 part_slice = &part_slice[..part_slice.len() - 2];
@@ -391,6 +403,42 @@ impl ServerHook for MultipartHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+
+    /// Synchronously skips non-multipart requests and parses valid multipart uploads without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, non-multipart, or valid; `None` on upload error.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = MultipartPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let is_multipart: bool = ctx
+            .get_request()
+            .get_headers()
+            .get(CONTENT_TYPE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+            .is_some_and(|ct: &String| {
+                let t: &str = ct.trim();
+                t.len() >= MULTIPART_FORM_DATA_PREFIX.len()
+                    && t.as_bytes()[..MULTIPART_FORM_DATA_PREFIX.len()]
+                        .eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX.as_bytes())
+            });
+        if !is_multipart {
+            return Some(Status::Continue);
+        }
+        let Ok(form) = plugin.parse_request(ctx.get_request()) else {
+            return None;
+        };
+        ctx.set_attribute(ATTR_PARSED_MULTIPART, form);
+        Some(Status::Continue)
     }
 
     /// Fast-path skips non-multipart requests and parses/validates `multipart/form-data` payloads into [`Context`].

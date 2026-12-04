@@ -1990,6 +1990,27 @@ impl ServerHook for McpHook {
         Self
     }
 
+    /// Synchronously passes through unconfigured and non-MCP paths without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for unmatched requests, or `None` for the MCP endpoint.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = McpPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() != plugin.get_config().get_endpoint() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Handles MCP Streamable HTTP (`POST` and `DELETE`) requests on the configured endpoint.
     ///
     /// # Arguments

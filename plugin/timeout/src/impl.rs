@@ -297,6 +297,31 @@ impl TimeoutPlugin {
         base_ms
     }
 
+    /// Stores [`RequestDeadline`] in `ctx`, reusing any unique existing `Arc` slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `RequestDeadline` - Computed request deadline.
+    #[inline(always)]
+    pub(crate) fn put_deadline(ctx: &mut Context, deadline: RequestDeadline) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_REQUEST_DEADLINE_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
+            {
+                *existing = deadline;
+                return;
+            }
+            *slot = Arc::new(deadline);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_REQUEST_DEADLINE_MAP_KEY.to_owned(), Arc::new(deadline));
+    }
+
     /// Applies timeout error status and body onto `response` when a request deadline has expired.
     ///
     /// # Arguments
@@ -307,7 +332,7 @@ impl TimeoutPlugin {
         response
             .set_status_code(config.get_timeout_status().code())
             .set_header(CONTENT_TYPE, config.get_timeout_content_type())
-            .set_body(config.get_timeout_body().clone());
+            .set_body(config.get_timeout_body().as_slice());
     }
 }
 
@@ -328,6 +353,30 @@ impl ServerHook for TimeoutRequestHook {
         Self
     }
 
+    /// Synchronously computes and attaches [`RequestDeadline`] to `ctx` without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = TimeoutPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let budget_ms: u64 = plugin.resolve_budget_ms(ctx.get_request());
+        if budget_ms > 0 {
+            let deadline: RequestDeadline =
+                RequestDeadline::from_instant(Instant::now(), budget_ms);
+            TimeoutPlugin::put_deadline(ctx, deadline);
+        }
+        Some(Status::Continue)
+    }
+
     /// Computes and attaches [`RequestDeadline`] to `ctx`.
     ///
     /// # Arguments
@@ -340,17 +389,8 @@ impl ServerHook for TimeoutRequestHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = TimeoutPlugin::get() else {
-            return Status::Continue;
-        };
-        let budget_ms: u64 = plugin.resolve_budget_ms(ctx.get_request());
-        if budget_ms > 0 {
-            let deadline: RequestDeadline =
-                RequestDeadline::from_instant(Instant::now(), budget_ms);
-            ctx.set_attribute(ATTR_REQUEST_DEADLINE, deadline);
-        }
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }
 
@@ -371,30 +411,38 @@ impl ServerHook for TimeoutResponseHook {
         Self
     }
 
-    /// Checks deadline expiration and optionally attaches remaining-budget headers.
+    /// Synchronously checks deadline expiration with a single clock read and optionally attaches remaining-budget headers.
     ///
     /// # Arguments
     ///
-    /// - `Self` - Hook instance.
     /// - `&mut Stream` - Connection stream.
     /// - `&mut Context` - Request context.
     ///
     /// # Returns
     ///
-    /// - `Status` - Always `Status::Continue`.
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = TimeoutPlugin::get() else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
-        let Some(deadline) = ctx.try_get_attribute_ref::<RequestDeadline, _>(ATTR_REQUEST_DEADLINE)
+        let Some(deadline) = ctx
+            .get_attributes()
+            .get(ATTR_REQUEST_DEADLINE_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RequestDeadline>())
+            .copied()
         else {
-            return Status::Continue;
+            return Some(Status::Continue);
         };
-        if deadline.is_expired() {
+        let now: Instant = Instant::now();
+        if now >= deadline.get_deadline() {
             plugin.apply_timeout_response(ctx.get_mut_response());
         } else if plugin.get_config().get_expose_remaining_header() {
-            let mut rem_ms: u64 = deadline.remaining().as_millis().min(u64::MAX as u128) as u64;
+            let mut rem_ms: u64 = deadline
+                .get_deadline()
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
             let mut buf: [u8; 20] = [0u8; 20];
             let mut pos: usize = buf.len();
             if rem_ms == 0 {
@@ -412,6 +460,22 @@ impl ServerHook for TimeoutResponseHook {
                     .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
             }
         }
-        Status::Continue
+        Some(Status::Continue)
+    }
+
+    /// Checks deadline expiration and optionally attaches remaining-budget headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    #[inline(always)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

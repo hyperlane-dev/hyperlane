@@ -63,7 +63,7 @@ use std::{
     cell::{RefCell, RefMut},
     future::poll_fn,
     mem::MaybeUninit,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     slice,
     str::from_utf8_unchecked,
     sync::{

@@ -16,6 +16,10 @@ pub const JWT_TYP_JWT: &str = "JWT";
 /// Prefix for HTTP `Authorization: Bearer <token>` headers.
 pub(crate) const PREFIX_BEARER: &str = "bearer ";
 
+/// Preformatted internal map key for zero-allocation storage of [`crate::AuthPrincipal`].
+pub(crate) const ATTR_AUTH_PRINCIPAL_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_auth_principal\")";
+
 /// Prefix for HTTP `Authorization: Basic <base64>` headers.
 pub(crate) const PREFIX_BASIC: &str = "basic ";
 

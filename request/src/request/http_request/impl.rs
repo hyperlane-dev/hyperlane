@@ -1006,10 +1006,16 @@ impl HttpRequest {
                 )
             };
             let write_res: Result<(), RequestError> = match stream.write_all(request_bytes).await {
-                Ok(()) => stream
-                    .flush()
-                    .await
-                    .map_err(|e: io::Error| RequestError::Request(e.to_string())),
+                Ok(()) => {
+                    if matches!(stream, AsyncClientTransport::Tcp(_)) {
+                        Ok(())
+                    } else {
+                        stream
+                            .flush()
+                            .await
+                            .map_err(|e: io::Error| RequestError::Request(e.to_string()))
+                    }
+                }
                 Err(error) => Err(RequestError::Request(error.to_string())),
             };
             if let Err(error) = write_res {
@@ -1058,7 +1064,16 @@ impl HttpRequest {
         let clean_host: &str = Self::strip_ipv6_brackets(host);
         let connect_ms: u64 = self.effective_connect_timeout_ms();
         let io_timeout_ms: u64 = self.get_config().get_timeout();
-        let tcp: TcpStream = if connect_ms > 0 {
+        let tcp: TcpStream = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            let addr: SocketAddr = SocketAddr::new(ip, port);
+            if connect_ms > 0 {
+                TcpStream::connect_timeout(&addr, Duration::from_millis(connect_ms))
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            } else {
+                TcpStream::connect(addr)
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            }
+        } else if connect_ms > 0 {
             let connect_dur: Duration = Duration::from_millis(connect_ms);
             let addrs: Vec<SocketAddr> = (clean_host, port)
                 .to_socket_addrs()
@@ -1117,20 +1132,38 @@ impl HttpRequest {
         host: &str,
         port: u16,
     ) -> Result<tokio::net::TcpStream, RequestError> {
-        let clean_host: String = Self::strip_ipv6_brackets(host).to_owned();
+        let clean_host: &str = Self::strip_ipv6_brackets(host);
         let connect_ms: u64 = self.effective_connect_timeout_ms();
-        let tcp: tokio::net::TcpStream = if connect_ms > 0 {
-            tokio::time::timeout(
-                Duration::from_millis(connect_ms),
-                tokio::net::TcpStream::connect((clean_host, port)),
-            )
-            .await
-            .map_err(|_| RequestError::ReadTimeout(HttpStatus::RequestTimeout))?
-            .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
-        } else {
-            tokio::net::TcpStream::connect((clean_host, port))
+        let tcp: tokio::net::TcpStream = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            let addr: SocketAddr = SocketAddr::new(ip, port);
+            if connect_ms > 0 {
+                tokio::time::timeout(
+                    Duration::from_millis(connect_ms),
+                    tokio::net::TcpStream::connect(addr),
+                )
                 .await
+                .map_err(|_| RequestError::ReadTimeout(HttpStatus::RequestTimeout))?
                 .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            } else {
+                tokio::net::TcpStream::connect(addr)
+                    .await
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            }
+        } else {
+            let owned_host: String = clean_host.to_owned();
+            if connect_ms > 0 {
+                tokio::time::timeout(
+                    Duration::from_millis(connect_ms),
+                    tokio::net::TcpStream::connect((owned_host, port)),
+                )
+                .await
+                .map_err(|_| RequestError::ReadTimeout(HttpStatus::RequestTimeout))?
+                .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            } else {
+                tokio::net::TcpStream::connect((owned_host, port))
+                    .await
+                    .map_err(|e: io::Error| RequestError::Request(e.to_string()))?
+            }
         };
         let _: Result<(), io::Error> = tcp.set_nodelay(true);
         Ok(tcp)
@@ -1559,13 +1592,120 @@ impl HttpRequest {
         disable_keep_alive: bool,
     ) -> ReadOnceResult {
         let buffer_size: usize = self.effective_buffer_size();
-        let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
+        let fast_outcome: FastReadOutcome = poll_fn(|cx: &mut Context<'_>| {
+            let mut stack: [MaybeUninit<u8>; ASYNC_READ_STACK_CAP] =
+                [const { MaybeUninit::uninit() }; ASYNC_READ_STACK_CAP];
+            let mut read_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack);
+            match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    Poll::Ready(Err((None, Some(RequestError::Request(error.to_string())))))
+                }
+                Poll::Ready(Ok(())) => {
+                    let filled: &[u8] = read_buf.filled();
+                    let first_n: usize = filled.len();
+                    if first_n == 0 {
+                        return Poll::Ready(Ok(None));
+                    }
+                    if let Some(pos) = find_double_crlf(filled, 0) {
+                        let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
+                        if head_end <= MAX_RESPONSE_HEAD_BYTES
+                            && let Ok(Some(parsed_head)) =
+                                parse_final_response_head(&filled[..head_end], head_end, is_head)
+                            && let ResponseFraming::Fixed(len) = parsed_head.framing
+                            && first_n >= head_end + len
+                        {
+                            let body_slice: &[u8] = &filled[head_end..first_n];
+                            let has_trailing: bool = body_slice.len() != len;
+                            let body: Vec<u8> = if len == 0 {
+                                Vec::new()
+                            } else {
+                                body_slice[..len].to_vec()
+                            };
+                            let reusable: bool = !disable_keep_alive
+                                && !has_trailing
+                                && parsed_head.allows_keep_alive;
+                            let response: HttpResponse = HttpResponse {
+                                version: parsed_head.version,
+                                status_code: parsed_head.status_code,
+                                reason_phrase: parsed_head.reason_phrase,
+                                headers: parsed_head.headers,
+                                body,
+                            };
+                            return Poll::Ready(Ok(Some((
+                                response,
+                                parsed_head.redirect_url,
+                                reusable,
+                            ))));
+                        }
+                    }
+                    let mut spill: Vec<u8> = take_client_buffer(buffer_size.max(8192).max(first_n));
+                    spill.extend_from_slice(filled);
+                    Poll::Ready(Err((Some(spill), None)))
+                }
+            }
+        })
+        .await;
+        let mut response_bytes: Vec<u8> = match fast_outcome {
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => {
+                return Err((
+                    RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                    0,
+                ));
+            }
+            Err((None, Some(err))) => return Err((err, 0)),
+            Err((Some(spill), _)) => spill,
+            Err((None, None)) => take_client_buffer(buffer_size.max(8192)),
+        };
         let mut head: Option<ParsedFinalHead> = None;
         let mut chunked: Option<ChunkedDecoder> = None;
         let mut interim_count: usize = 0;
-        let mut total_read: usize = 0;
+        let mut total_read: usize = response_bytes.len();
         let mut read_error: Option<RequestError> = None;
-        loop {
+        match find_parsed_final_head(&mut response_bytes, 0, is_head, &mut interim_count) {
+            Ok(found) => {
+                if let Some(ref parsed) = found
+                    && parsed.framing == ResponseFraming::Chunked
+                {
+                    chunked = Some(ChunkedDecoder::new());
+                }
+                head = found;
+            }
+            Err(error) => read_error = Some(error),
+        }
+        let mut already_done: bool = false;
+        if read_error.is_none()
+            && let Some(ref parsed) = head
+        {
+            let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+            match parsed.framing {
+                ResponseFraming::Fixed(length) => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    } else if body_slice.len() >= length {
+                        already_done = true;
+                    }
+                }
+                ResponseFraming::Chunked => {
+                    if let Some(ref mut decoder) = chunked {
+                        match decoder.advance(body_slice) {
+                            Ok(true) => already_done = true,
+                            Ok(false) => {}
+                            Err(error) => read_error = Some(error),
+                        }
+                    }
+                }
+                ResponseFraming::Close => {
+                    if body_slice.len() > MAX_RESPONSE_BODY_BYTES {
+                        read_error =
+                            Some(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                    }
+                }
+            }
+        }
+        while read_error.is_none() && !already_done {
             if response_bytes.capacity() - response_bytes.len() < buffer_size.min(4096) {
                 let new_cap: usize = calculate_buffer_capacity(
                     &response_bytes,

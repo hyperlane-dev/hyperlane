@@ -22,3 +22,7 @@ pub(crate) const ERR_DEADLINE_EXCEEDED: &str = "request deadline exceeded";
 
 /// Root slash path constant.
 pub(crate) const ROOT_SLASH: &str = "/";
+
+/// Preformatted internal map key for zero-allocation lookup/update of [`RequestDeadline`].
+pub(crate) const ATTR_REQUEST_DEADLINE_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_timeout.deadline\")";

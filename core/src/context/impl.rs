@@ -466,6 +466,9 @@ impl Context {
         V: AnySendSyncClone,
         K: AsRef<str>,
     {
+        if self.get_attributes().is_empty() {
+            return None;
+        }
         let key: &str = key.as_ref();
         let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
         if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
@@ -511,6 +514,9 @@ impl Context {
                 }
                 None => None,
             };
+        }
+        if self.get_attributes().is_empty() {
+            return None;
         }
         let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
         if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {

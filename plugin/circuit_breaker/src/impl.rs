@@ -689,6 +689,28 @@ impl CompiledBreaker {
         }
     }
 
+    /// Records a completed response outcome for a closed-circuit request without permit indirection.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Final HTTP response status code.
+    #[inline]
+    pub(crate) fn record_closed_outcome(&self, status_code: usize) {
+        let Self { state, rule, .. } = self;
+        let is_failure: bool = self.is_failure_status(status_code);
+        let current_slot: u64 = self.current_slot_fast();
+        self.record_window_sample_slot(current_slot, is_failure);
+        if is_failure && state.load(Ordering::Relaxed) == STATE_CLOSED {
+            let (total, failures): (u64, u64) = self.read_window_totals_for_slot(current_slot);
+            if total >= rule.get_minimum_requests() {
+                let ratio: f64 = (failures as f64) / (total as f64);
+                if ratio >= rule.get_failure_rate_threshold() {
+                    self.trip_open(STATE_CLOSED, self.now_ms());
+                }
+            }
+        }
+    }
+
     /// Records the final HTTP response outcome for an admitted request or probe.
     ///
     /// # Arguments
@@ -703,23 +725,12 @@ impl CompiledBreaker {
             half_open_successes,
             ..
         } = self;
-        let is_failure: bool = self.is_failure_status(status_code);
         match permit {
             BreakerPermit::Closed { .. } => {
-                let current_slot: u64 = self.current_slot_fast();
-                self.record_window_sample_slot(current_slot, is_failure);
-                if is_failure && state.load(Ordering::Relaxed) == STATE_CLOSED {
-                    let (total, failures): (u64, u64) =
-                        self.read_window_totals_for_slot(current_slot);
-                    if total >= rule.get_minimum_requests() {
-                        let ratio: f64 = (failures as f64) / (total as f64);
-                        if ratio >= rule.get_failure_rate_threshold() {
-                            self.trip_open(STATE_CLOSED, self.now_ms());
-                        }
-                    }
-                }
+                self.record_closed_outcome(status_code);
             }
             BreakerPermit::HalfOpenProbe(guard) => {
+                let is_failure: bool = self.is_failure_status(status_code);
                 if !guard.mark_completed() {
                     return;
                 }
@@ -825,6 +836,38 @@ impl CircuitBreakerEngine {
             }
         }
         None
+    }
+
+    /// Checks lock-free whether `path` has no matching rule or its matched breaker is currently `Closed`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the request may proceed synchronously without attribute or probe allocation.
+    #[inline(always)]
+    pub(crate) fn try_admit_closed_sync(&self, path: &str) -> bool {
+        let Self { breakers, .. } = self;
+        let Some(slot_idx) = self.match_slot(path) else {
+            return true;
+        };
+        breakers[slot_idx].state.load(Ordering::Relaxed) == STATE_CLOSED
+    }
+
+    /// Records the final HTTP `status_code` directly for a closed-circuit request matching `path`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Request path.
+    /// - `usize` - Final HTTP response status code.
+    #[inline]
+    pub(crate) fn record_closed_for_path(&self, path: &str, status_code: usize) {
+        let Self { breakers, .. } = self;
+        if let Some(slot_idx) = self.match_slot(path) {
+            breakers[slot_idx].record_closed_outcome(status_code);
+        }
     }
 
     /// Checks whether a request for `path` is admitted by the matched circuit breaker.
@@ -943,6 +986,30 @@ impl ServerHook for CircuitBreakerRequestHook {
         Self
     }
 
+    /// Synchronously admits closed-circuit and unmatched requests without async futures or context attributes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, unmatched, or closed; `None` when open/half-open.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CircuitBreakerPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin
+            .get_engine()
+            .try_admit_closed_sync(ctx.get_request().get_path())
+        {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Gates incoming requests against the matched breaker, short-circuiting open circuits with `503`.
     ///
     /// # Arguments
@@ -960,11 +1027,14 @@ impl ServerHook for CircuitBreakerRequestHook {
         };
         let path: &str = ctx.get_request().get_path();
         match plugin.get_engine().before_request(path) {
+            Ok(Some(BreakerPermit::Closed { .. })) | Ok(None) => Status::Continue,
             Ok(Some(permit)) => {
-                ctx.set_attribute(ATTR_CIRCUIT_BREAKER_TOKEN, permit);
+                ctx.get_mut_attributes().insert(
+                    ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY.to_owned(),
+                    Arc::new(permit),
+                );
                 Status::Continue
             }
-            Ok(None) => Status::Continue,
             Err(prebuilt_wire) => {
                 let _: Result<(), ResponseError> = stream.try_send(prebuilt_wire).await;
                 Status::Reject
@@ -989,6 +1059,36 @@ impl ServerHook for CircuitBreakerResponseHook {
         Self
     }
 
+    /// Synchronously observes the final response status code and updates the matched circuit breaker.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CircuitBreakerPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let status_code: usize = ctx.get_response().get_status_code();
+        let engine: &CircuitBreakerEngine = plugin.get_engine();
+        if !ctx.get_attributes().is_empty()
+            && let Some(raw_token) = ctx
+                .get_mut_attributes()
+                .remove(ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY)
+            && let Some(permit) = raw_token.downcast_ref::<BreakerPermit>()
+        {
+            engine.after_response(permit, status_code);
+            return Some(Status::Continue);
+        }
+        engine.record_closed_for_path(ctx.get_request().get_path(), status_code);
+        Some(Status::Continue)
+    }
+
     /// Observes the final response status code and updates the matched circuit breaker state machine.
     ///
     /// # Arguments
@@ -1000,17 +1100,7 @@ impl ServerHook for CircuitBreakerResponseHook {
     /// # Returns
     ///
     /// - `Status` - Always `Status::Continue`.
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = CircuitBreakerPlugin::get() else {
-            return Status::Continue;
-        };
-        let Some(permit) = ctx.try_get_attribute::<BreakerPermit, _>(ATTR_CIRCUIT_BREAKER_TOKEN)
-        else {
-            return Status::Continue;
-        };
-        let status_code: usize = ctx.get_response().get_status_code();
-        plugin.get_engine().after_response(&permit, status_code);
-        ctx.remove_attribute(ATTR_CIRCUIT_BREAKER_TOKEN);
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

@@ -32,6 +32,19 @@ pub(crate) enum InlineStartOutcome {
     PendingBoxed(FutureBox<Status>),
 }
 
+/// Execution phase of a unified [`InlineRequestFuture`] pipeline.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum InlinePipelinePhase {
+    /// Executing registered request middleware hooks.
+    RequestMiddleware,
+    /// Resolving and executing the matched route hook.
+    Route,
+    /// Executing registered response middleware hooks.
+    ResponseMiddleware,
+    /// Pipeline completed or terminated.
+    Done,
+}
+
 /// Dispatch representation of a registered hook resolved once at server startup.
 #[derive(Clone)]
 pub(crate) enum CompiledHook {

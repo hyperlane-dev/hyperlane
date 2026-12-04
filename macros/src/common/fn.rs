@@ -63,13 +63,21 @@ where
             Ok(stream) => {
                 let after_code: proc_macro2::TokenStream = after_fn(&context, &stream);
                 let stmts: &Vec<Stmt> = &block.stmts;
-                let (leading_stmts, tail_expr) = if let Some((last, leading)) = stmts.split_last() {
+                let (leading_stmts, tail_expr, tail_is_trivial): (
+                    &[Stmt],
+                    Option<proc_macro2::TokenStream>,
+                    bool,
+                ) = if let Some((last, leading)) = stmts.split_last() {
                     match last {
-                        Stmt::Expr(expr, None) => (leading, Some(quote! { #expr })),
-                        _ => (stmts.as_slice(), None),
+                        Stmt::Expr(expr, None) => {
+                            let trivial: bool = matches!(expr, Expr::Lit(_))
+                                || matches!(expr, Expr::Path(path) if path.path.segments.len() >= 2);
+                            (leading, Some(quote! { #expr }), trivial)
+                        }
+                        _ => (stmts.as_slice(), None, false),
                     }
                 } else {
-                    (stmts.as_slice(), None)
+                    (stmts.as_slice(), None, false)
                 };
                 let normalized_leading: Vec<proc_macro2::TokenStream> = leading_stmts
                     .iter()
@@ -85,6 +93,14 @@ where
                             #(#normalized_leading)*
                             #expr;
                             #after_code
+                        }
+                    },
+                    Some(expr) if tail_is_trivial => quote! {
+                        #(#attrs)*
+                        #vis #sig {
+                            #(#normalized_leading)*
+                            #after_code
+                            #expr
                         }
                     },
                     Some(expr) => quote! {

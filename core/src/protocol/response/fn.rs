@@ -187,6 +187,7 @@ pub fn find_line_end(bytes: &[u8]) -> Option<usize> {
 ///
 /// - `&[u8]` - Candidate serialized response bytes (head + optional body).
 /// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut HeaderMap` - Recycled header map reused for parsed response headers.
 ///
 /// # Returns
 ///
@@ -195,6 +196,7 @@ pub fn find_line_end(bytes: &[u8]) -> Option<usize> {
 pub(crate) fn try_parse_fast_200_wire(
     bytes: &[u8],
     is_head: bool,
+    recycled_headers: &mut HeaderMap,
 ) -> Option<(ParsedProtocolHead, usize)> {
     let (prefix_len, rest): (usize, &[u8]) =
         if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H2_200_PREFIX) {
@@ -203,7 +205,7 @@ pub(crate) fn try_parse_fast_200_wire(
             (FAST_PROTOCOL_H11_200_PREFIX.len(), after)
         } else {
             let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H2_GRPC_PREFIX)?;
-            return try_parse_fast_grpc_wire(after, is_head);
+            return try_parse_fast_grpc_wire(after, is_head, recycled_headers);
         };
     let max_digits: usize = rest.len().min(20);
     let mut digits_len: usize = 0;
@@ -226,6 +228,10 @@ pub(crate) fn try_parse_fast_200_wire(
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::OK;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(2);
     let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
         HeaderValue::from_static(static_len)
@@ -253,12 +259,17 @@ pub(crate) fn try_parse_fast_200_wire(
 ///
 /// - `&[u8]` - Remaining bytes starting at the decimal `content-length` digits.
 /// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut HeaderMap` - Recycled header map taken from the incoming request when available.
 ///
 /// # Returns
 ///
 /// - `Option<(ParsedProtocolHead, usize)>` - Parsed gRPC protocol head and body start offset when matched.
 #[inline]
-fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtocolHead, usize)> {
+fn try_parse_fast_grpc_wire(
+    after: &[u8],
+    is_head: bool,
+    recycled_headers: &mut HeaderMap,
+) -> Option<(ParsedProtocolHead, usize)> {
     let max_digits: usize = after.len().min(20);
     let mut digits_len: usize = 0;
     let mut length: usize = 0;
@@ -281,6 +292,10 @@ fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtoc
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::OK;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(3);
     headers.append(
         HeaderName::from_static(CONTENT_TYPE),
@@ -312,12 +327,17 @@ fn try_parse_fast_grpc_wire(after: &[u8], is_head: bool) -> Option<(ParsedProtoc
 ///
 /// - `&[u8]` - Candidate serialized response head bytes.
 /// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut HeaderMap` - Recycled header map taken from the incoming request when available.
 ///
 /// # Returns
 ///
 /// - `Option<ParsedProtocolHead>` - Prebuilt protocol head when `head` matches the canonical fast layout.
 #[inline(always)]
-fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolHead> {
+fn try_parse_fast_200_head(
+    head: &[u8],
+    is_head: bool,
+    recycled_headers: &mut HeaderMap,
+) -> Option<ParsedProtocolHead> {
     let rest: &[u8] = head
         .strip_prefix(FAST_PROTOCOL_H2_200_PREFIX)
         .or_else(|| head.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX))?;
@@ -337,6 +357,10 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = StatusCode::OK;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(2);
     let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
         HeaderValue::from_static(static_len)
@@ -355,6 +379,253 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
     })
 }
 
+/// Formats an unsigned integer into ASCII decimal bytes inside a stack buffer without allocating.
+///
+/// # Arguments
+///
+/// - `usize` - The unsigned integer to format.
+/// - `&mut [u8; B_20]` - Destination scratch buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Subslice of `buf` containing the ASCII decimal digits.
+#[inline(always)]
+pub(crate) fn format_usize_digits(mut value: usize, buf: &mut [u8; B_20]) -> &[u8] {
+    if value == 0 {
+        buf[B_20 - 1] = ZERO_STR_U8;
+        return &buf[B_20 - 1..];
+    }
+    let mut pos: usize = B_20;
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = ZERO_STR_U8 + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[pos..]
+}
+
+/// Builds an HTTP/2 protocol head directly from a framework [`Response`] without HTTP/1.1 serialization.
+///
+/// Returns `None` when compression, `Transfer-Encoding`, or `Connection`-nominated headers require
+/// falling back to the standard serialized wire path.
+///
+/// # Arguments
+///
+/// - `&Response` - The framework response to frame.
+/// - `bool` - Whether the caller invoked a head-only send (`try_send_response_head`).
+/// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut HeaderMap` - Recycled header map taken from the incoming request when available.
+///
+/// # Returns
+///
+/// - `Option<Result<ParsedProtocolHead, ResponseError>>` - Direct protocol head, or `None` to fall back.
+#[inline(always)]
+pub(crate) fn build_h2_direct_head(
+    response: &Response,
+    is_head_call: bool,
+    req_is_head: bool,
+    recycled_headers: &mut HeaderMap,
+) -> Option<Result<ParsedProtocolHead, ResponseError>> {
+    let status_code: usize = response.get_status_code();
+    if let Err(error) = validate_status_code(status_code) {
+        return Some(Err(error));
+    }
+    let status: StatusCode = match StatusCode::from_u16(status_code as u16) {
+        Ok(code) => code,
+        Err(error) => return Some(Err(ResponseError::Send(error.to_string()))),
+    };
+    let effective_is_head: bool = is_head_call || req_is_head;
+    let is_bodyless: bool = (100..=199).contains(&status_code)
+        || status_code == HttpStatus::NoContent.code()
+        || status_code == HttpStatus::ResetContent.code()
+        || status_code == HttpStatus::NotModified.code();
+    let suppress_body: bool = is_bodyless_status(status_code, effective_is_head);
+    let hide_length: bool = hides_entity_length(status_code, effective_is_head);
+    let body_len: usize = response.get_body().len();
+    let resp_headers: &ResponseHeaders = response.get_headers();
+    if resp_headers.is_empty() {
+        let mut h2_resp: http::Response<()> = http::Response::new(());
+        *h2_resp.status_mut() = status;
+        let headers: &mut HeaderMap = h2_resp.headers_mut();
+        if recycled_headers.capacity() > 0 {
+            *headers = mem::take(recycled_headers);
+            headers.clear();
+        }
+        headers.reserve(2);
+        let emit_cl: Option<usize> = if is_bodyless {
+            if status_code == HttpStatus::ResetContent.code() {
+                Some(0)
+            } else {
+                None
+            }
+        } else if !is_head_call || body_len != 0 {
+            Some(body_len)
+        } else {
+            None
+        };
+        if let Some(len) = emit_cl
+            && !hide_length
+        {
+            let cl_val: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(len) {
+                HeaderValue::from_static(static_len)
+            } else {
+                let mut digits: [u8; B_20] = [0; B_20];
+                let rendered: &[u8] = format_usize_digits(len, &mut digits);
+                match HeaderValue::from_bytes(rendered) {
+                    Ok(val) => val,
+                    Err(_) => {
+                        return Some(Err(ResponseError::Send(
+                            MALFORMED_RESPONSE_HEADER.to_owned(),
+                        )));
+                    }
+                }
+            };
+            headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_val);
+        }
+        if !is_bodyless {
+            headers.append(
+                HeaderName::from_static(CONTENT_TYPE),
+                HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+            );
+        }
+        return Some(Ok(ParsedProtocolHead {
+            response: h2_resp,
+            announced_len: if suppress_body { None } else { emit_cl },
+            suppress_body,
+        }));
+    }
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        match name.len() {
+            10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                for raw in values {
+                    for token in raw.split(COMMA_U8 as char) {
+                        let token: &str = token.trim();
+                        if !token.is_empty()
+                            && !token.eq_ignore_ascii_case(KEEP_ALIVE)
+                            && !token.eq_ignore_ascii_case(CLOSE)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                if let Some(val) = values.back()
+                    && !val.parse::<Compress>().unwrap_or_default().is_unknown()
+                {
+                    return None;
+                }
+            }
+            17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let mut h2_resp: http::Response<()> = http::Response::new(());
+    *h2_resp.status_mut() = status;
+    let headers: &mut HeaderMap = h2_resp.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
+    headers.reserve(resp_headers.len() + 2);
+    let mut has_content_type: bool = false;
+    let mut is_event_stream: bool = false;
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        if name.starts_with(PSEUDO_HEADER_PREFIX) || is_hop_by_hop(name) {
+            continue;
+        }
+        if name.len() == 14 && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+            continue;
+        }
+        if name.len() == 12 && name.eq_ignore_ascii_case(CONTENT_TYPE) {
+            has_content_type = true;
+            if let Some(last_val) = values.back() {
+                is_event_stream = last_val
+                    .split(SEMICOLON_U8 as char)
+                    .next()
+                    .unwrap_or(EMPTY_STR)
+                    .trim()
+                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+            }
+            for raw_val in values {
+                let trimmed: &str = raw_val.trim();
+                let header_value: HeaderValue = match trimmed {
+                    STATIC_CT_HTML_UTF8 => HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+                    STATIC_CT_PLAIN => HeaderValue::from_static(STATIC_CT_PLAIN),
+                    STATIC_CT_PLAIN_UTF8 => HeaderValue::from_static(STATIC_CT_PLAIN_UTF8),
+                    STATIC_CT_JSON => HeaderValue::from_static(STATIC_CT_JSON),
+                    STATIC_CT_GRPC => HeaderValue::from_static(STATIC_CT_GRPC),
+                    _ => match HeaderValue::from_bytes(trimmed.as_bytes()) {
+                        Ok(val) => val,
+                        Err(_) => continue,
+                    },
+                };
+                headers.append(HeaderName::from_static(CONTENT_TYPE), header_value);
+            }
+            continue;
+        }
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        for raw_val in values {
+            if let Ok(header_value) = HeaderValue::from_bytes(raw_val.trim().as_bytes()) {
+                headers.append(header_name.clone(), header_value);
+            }
+        }
+    }
+    if !is_bodyless && !has_content_type {
+        headers.append(
+            HeaderName::from_static(CONTENT_TYPE),
+            HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+        );
+    }
+    let emit_cl: Option<usize> = if is_bodyless {
+        if status_code == HttpStatus::ResetContent.code() {
+            Some(0)
+        } else {
+            None
+        }
+    } else if is_event_stream {
+        None
+    } else if !is_head_call || body_len != 0 {
+        Some(body_len)
+    } else {
+        None
+    };
+    if let Some(len) = emit_cl
+        && !hide_length
+    {
+        let cl_val: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(len) {
+            HeaderValue::from_static(static_len)
+        } else {
+            let mut digits: [u8; B_20] = [0; B_20];
+            let rendered: &[u8] = format_usize_digits(len, &mut digits);
+            match HeaderValue::from_bytes(rendered) {
+                Ok(val) => val,
+                Err(_) => {
+                    return Some(Err(ResponseError::Send(
+                        MALFORMED_RESPONSE_HEADER.to_owned(),
+                    )));
+                }
+            }
+        };
+        headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_val);
+    }
+    Some(Ok(ParsedProtocolHead {
+        response: h2_resp,
+        announced_len: if suppress_body { None } else { emit_cl },
+        suppress_body,
+    }))
+}
+
 /// Parses, validates, and filters a serialized HTTP/1.1 response head into a
 /// protocol response in a single pass.
 ///
@@ -366,6 +637,7 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
 ///
 /// - `&[u8]` - The serialized response head bytes up to and including the blank line.
 /// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut HeaderMap` - Recycled header map taken from the incoming request when available.
 ///
 /// # Returns
 ///
@@ -374,8 +646,9 @@ fn try_parse_fast_200_head(head: &[u8], is_head: bool) -> Option<ParsedProtocolH
 pub(crate) fn parse_protocol_response_head(
     head: &[u8],
     is_head: bool,
+    recycled_headers: &mut HeaderMap,
 ) -> Result<ParsedProtocolHead, ResponseError> {
-    if let Some(fast) = try_parse_fast_200_head(head, is_head) {
+    if let Some(fast) = try_parse_fast_200_head(head, is_head, recycled_headers) {
         return Ok(fast);
     }
     let text: &str =
@@ -400,6 +673,10 @@ pub(crate) fn parse_protocol_response_head(
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = status;
     let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
     headers.reserve(4);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
     let hide_length: bool = hides_entity_length(status_code, is_head);

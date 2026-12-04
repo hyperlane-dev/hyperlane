@@ -143,10 +143,12 @@ impl ProblemDetails {
     ///
     /// - `&mut Context` - Active Hyperlane context.
     pub fn apply(&self, ctx: &mut Context) {
-        let mut owned: Self = self.clone();
-        if owned.try_get_instance().is_none() {
-            owned.set_instance(Some(ctx.get_request().get_path().to_owned()));
+        if self.try_get_instance().is_some() {
+            self.write_to_response(ctx.get_mut_response());
+            return;
         }
+        let mut owned: Self = self.clone();
+        owned.set_instance(Some(ctx.get_request().get_path().to_owned()));
         owned.write_to_response(ctx.get_mut_response());
     }
 }
@@ -343,6 +345,25 @@ impl ServerHook for ProblemDetailsHook {
         Self
     }
 
+    /// Synchronously normalizes bare `4xx`/`5xx` responses and skips `2xx`/`3xx` responses without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = ProblemDetailsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let _: bool = plugin.normalize_context(ctx);
+        Some(Status::Continue)
+    }
+
     /// Converts bare `4xx`/`5xx` error responses into structured RFC 9457 `application/problem+json`.
     ///
     /// # Arguments
@@ -355,11 +376,7 @@ impl ServerHook for ProblemDetailsHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = ProblemDetailsPlugin::get() else {
-            return Status::Continue;
-        };
-        let _: bool = plugin.normalize_context(ctx);
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

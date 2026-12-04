@@ -741,14 +741,6 @@ impl ServerHook for CacheRequestHook {
                             .copy_from_slice(&wire_parts.with_diag_suffix);
                         let _: Result<(), ResponseError> =
                             stream.try_send(&stack[..total_len]).await;
-                    } else if total_len <= CACHE_WIRE_STACK_CAP {
-                        let mut stack: [u8; CACHE_WIRE_STACK_CAP] = [0u8; CACHE_WIRE_STACK_CAP];
-                        stack[..prefix_len].copy_from_slice(&wire_parts.with_diag_prefix);
-                        stack[prefix_len..prefix_len + age_bytes.len()].copy_from_slice(age_bytes);
-                        stack[prefix_len + age_bytes.len()..total_len]
-                            .copy_from_slice(&wire_parts.with_diag_suffix);
-                        let _: Result<(), ResponseError> =
-                            stream.try_send(&stack[..total_len]).await;
                     } else {
                         let mut wire: Vec<u8> = Vec::with_capacity(total_len);
                         wire.extend_from_slice(&wire_parts.with_diag_prefix);
@@ -806,6 +798,55 @@ impl ServerHook for CacheRequestHook {
         }
         ctx.set_attribute(ATTR_HTTP_CACHE_KEY, key);
         Status::Continue
+    }
+
+    /// Synchronous fast path avoiding future construction when unconfigured, non-cacheable, or local-store miss.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when handled synchronously, or `None` on hit/async store.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CachePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let req: &Request = ctx.get_request();
+        let is_get: bool = req.get_method().is_get();
+        let is_head: bool = !is_get && req.get_method().is_head();
+        if !is_get && !is_head {
+            return Some(Status::Continue);
+        }
+        let config: &CacheConfig = plugin.get_config();
+        let has_auth: bool = config.get_bypass_authenticated()
+            && (req.get_headers().contains_key(AUTHORIZATION)
+                || req.get_headers().contains_key(COOKIE));
+        let req_cacheable: bool = if has_auth {
+            false
+        } else {
+            let (ok, _): (bool, Option<u64>) =
+                parse_cache_control(request_header_back(req, CACHE_CONTROL));
+            ok
+        };
+        if !req_cacheable || has_auth {
+            if config.get_emit_diagnostic_headers() {
+                ctx.get_mut_response()
+                    .set_header(HEADER_X_CACHE, X_CACHE_BYPASS);
+            }
+            return Some(Status::Continue);
+        }
+        if let Some(local) = plugin.get_local_store() {
+            let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
+            if local.get_entry_sync(&key_cow).is_none() {
+                ctx.set_attribute(ATTR_HTTP_CACHE_KEY, key_cow.into_owned());
+                return Some(Status::Continue);
+            }
+        }
+        None
     }
 }
 
@@ -881,5 +922,59 @@ impl ServerHook for CacheResponseHook {
                 .set_header(HEADER_X_CACHE, X_CACHE_MISS);
         }
         Status::Continue
+    }
+
+    /// Synchronous fast path for unconfigured, unkeyed, or local-store cache fills.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when handled synchronously, or `None` for async stores.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CachePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let Some(key) = ctx.try_get_attribute::<String, _>(ATTR_HTTP_CACHE_KEY) else {
+            return Some(Status::Continue);
+        };
+        let local: &ShardedMemoryCache = plugin.get_local_store()?;
+        let config: &CacheConfig = plugin.get_config();
+        let resp: &Response = ctx.get_response();
+        let status: usize = resp.get_status_code();
+        let body_len: usize = resp.get_body().len();
+        if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
+            let (cc_ok, ttl_override): (bool, Option<u64>) =
+                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
+            let vary_star: bool =
+                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim() == "*");
+            if cc_ok && !vary_star {
+                let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
+                if ttl_ms > 0 {
+                    let mut headers: Vec<(String, String)> =
+                        Vec::with_capacity(resp.get_headers().len());
+                    for (name, values) in resp.get_headers() {
+                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
+                            && !name.eq_ignore_ascii_case(AGE)
+                            && let Some(last) = values.back()
+                        {
+                            headers.push((name.clone(), last.clone()));
+                        }
+                    }
+                    let cached: CachedValue =
+                        CachedValue::new(status, headers, resp.get_body().clone());
+                    local.put_sync(key, cached, ttl_ms);
+                }
+            }
+        }
+        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
+            ctx.get_mut_response()
+                .set_header(HEADER_X_CACHE, X_CACHE_MISS);
+        }
+        Some(Status::Continue)
     }
 }

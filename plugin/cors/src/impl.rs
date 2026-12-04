@@ -890,7 +890,9 @@ impl ServerHook for CorsRequestHook {
             return Status::Continue;
         };
         let compiled: &CompiledCors = plugin.get_compiled();
-        if compiled.try_send_fast_preflight(stream, ctx).await == Some(true) {
+        if ctx.get_request().get_method().is_options()
+            && compiled.try_send_fast_preflight(stream, ctx).await == Some(true)
+        {
             return Status::Reject;
         }
         if compiled.apply_request(ctx) {
@@ -898,6 +900,28 @@ impl ServerHook for CorsRequestHook {
             return Status::Reject;
         }
         Status::Continue
+    }
+
+    /// Synchronous fast path for unconfigured and non-`OPTIONS` CORS requests.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for non-preflight requests, or `None` for `OPTIONS`.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CorsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_method().is_options() {
+            return None;
+        }
+        let _: bool = plugin.get_compiled().apply_request(ctx);
+        Some(Status::Continue)
     }
 }
 
@@ -935,5 +959,24 @@ impl ServerHook for CorsResponseHook {
         };
         plugin.get_compiled().ensure_response_headers(ctx);
         Status::Continue
+    }
+
+    /// Ensures CORS response headers synchronously without constructing a future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CorsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        plugin.get_compiled().ensure_response_headers(ctx);
+        Some(Status::Continue)
     }
 }

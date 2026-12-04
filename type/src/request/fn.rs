@@ -16,7 +16,7 @@ pub(super) fn parse_transfer_encoding(
     let mut chunked: bool = false;
     let mut unsupported: bool = false;
     for value in values {
-        for item in value.split(COMMA) {
+        for item in value.split(COMMA_U8 as char) {
             let coding: &str = item.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
             if coding.is_empty() {
                 continue;
@@ -66,7 +66,31 @@ where
     R: AsyncBufReadExt + Unpin,
 {
     out.clear();
-    let mut raw: Vec<u8> = Vec::new();
+    let available: &[u8] = reader.fill_buf().await?;
+    if available.is_empty() {
+        return Ok(0);
+    }
+    let scan_len: usize = available.len().min(max_len);
+    if let Some(newline) = find_byte_swar(&available[..scan_len], BR_U8) {
+        let consumed: usize = newline + 1;
+        let line_bytes: &[u8] = &available[..consumed];
+        let text: &str = if line_bytes.is_ascii() {
+            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+            unsafe { from_utf8_unchecked(line_bytes) }
+        } else {
+            from_utf8(line_bytes)
+                .map_err(|_| RequestError::ReadConnection(HttpStatus::BadRequest))?
+        };
+        out.push_str(text);
+        reader.consume(consumed);
+        return Ok(consumed);
+    }
+    if scan_len >= max_len && max_len != usize::MAX {
+        return Err(overflow_error);
+    }
+    let mut raw: Vec<u8> = Vec::with_capacity(scan_len.saturating_add(64));
+    raw.extend_from_slice(&available[..scan_len]);
+    reader.consume(scan_len);
     loop {
         let available: &[u8] = reader.fill_buf().await?;
         if available.is_empty() {
@@ -77,9 +101,7 @@ where
             return Err(overflow_error);
         }
         let scan_len: usize = available.len().min(budget);
-        let newline: Option<usize> = available[..scan_len]
-            .iter()
-            .position(|byte: &u8| *byte == BR_U8);
+        let newline: Option<usize> = find_byte_swar(&available[..scan_len], BR_U8);
         let consumed: usize = newline.map_or(scan_len, |index: usize| index + 1);
         raw.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);

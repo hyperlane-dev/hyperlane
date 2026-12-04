@@ -23,7 +23,7 @@ pub(crate) use compress::{
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     collections::HashMap,
     fmt,
     mem::{MaybeUninit, size_of},

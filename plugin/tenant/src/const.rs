@@ -24,3 +24,7 @@ pub const DEFAULT_SUSPENDED_TENANT_BODY: &[u8] =
 
 /// Root slash constant.
 pub(crate) const ROOT_SLASH: &str = "/";
+
+/// Preformatted internal map key for zero-allocation lookup/update of [`TenantContext`].
+pub(crate) const ATTR_TENANT_CONTEXT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_tenant.context\")";
