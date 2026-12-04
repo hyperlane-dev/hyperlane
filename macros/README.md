@@ -31,8 +31,9 @@ cargo add hyperlane-macros
 ## Usage
 
 ```rust
-use hyperlane::{Context, ServerHook, Status, Stream};
+use hyperlane::*;
 
+#[route("/health")]
 struct HealthRoute;
 
 impl ServerHook for HealthRoute {
@@ -40,11 +41,24 @@ impl ServerHook for HealthRoute {
         Self
     }
 
-    #[hyperlane::send]
+    #[prologue_macros(
+        is_get_method,
+        response_status_code(200),
+        response_header(CONTENT_TYPE => TEXT_PLAIN),
+        response_body("ok")
+    )]
+    #[epilogue_macros(try_send)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        ctx.get_mut_response().set_body("ok");
         Status::Reject
     }
+}
+
+#[hyperlane(server: Server, config: ServerConfig)]
+async fn start_server() -> Result<(), Box<ServerError>> {
+    config.set_address("127.0.0.1:3000");
+    server.server_config(config);
+    server.run().await?.wait().await;
+    Ok(())
 }
 ```
 

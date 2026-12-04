@@ -51,12 +51,28 @@ cargo add hyperlane
 Replace `src/main.rs` with:
 
 ```rust
-use hyperlane::{Context, Server, ServerConfig, ServerError, ServerHook, Status, Stream, tokio};
+use hyperlane::*;
 
 const ADDRESS: &str = "127.0.0.1:3000";
 const ROOT_PATH: &str = "/";
+const GREET_PATH: &str = "/hello/{name}";
 const GREETING: &str = "Hello from Hyperlane!\n";
 
+#[request_middleware]
+struct ServerHeader;
+
+impl ServerHook for ServerHeader {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    #[prologue_macros(response_header(SERVER => HYPERLANE))]
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+
+#[route(ROOT_PATH)]
 struct Hello;
 
 impl ServerHook for Hello {
@@ -64,35 +80,60 @@ impl ServerHook for Hello {
         Self
     }
 
-    #[hyperlane::send]
+    #[prologue_macros(
+        is_get_method,
+        response_status_code(200),
+        response_header(CONTENT_TYPE => TEXT_PLAIN),
+        response_body(GREETING)
+    )]
+    #[epilogue_macros(try_send)]
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        ctx.get_mut_response().set_body(GREETING);
         Status::Reject
     }
 }
 
+#[route(GREET_PATH)]
+struct Greet;
+
+impl ServerHook for Greet {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    #[prologue_macros(
+        is_get_method,
+        route_param("name" => name),
+        response_status_code(200),
+        response_header(CONTENT_TYPE => TEXT_PLAIN),
+        response_body(&format!("Hello, {name}!\n"))
+    )]
+    #[epilogue_macros(try_send)]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Status::Reject
+    }
+}
+
+#[hyperlane(server: Server, config: ServerConfig)]
 #[tokio::main]
 async fn main() -> Result<(), Box<ServerError>> {
-    let mut config: ServerConfig = ServerConfig::default();
     config.set_address(ADDRESS);
+    server.server_config(config);
 
-    let mut server: Server = Server::default();
-    server.server_config(config).route::<Hello>(ROOT_PATH);
-
-    let control = server.run().await?;
+    let control: ServerControlHook = server.run().await?;
     println!("Listening on http://{ADDRESS}");
     control.wait().await;
     Ok(())
 }
 ```
 
-Run `cargo run` and query the endpoint:
+Run `cargo run` and query the endpoints:
 
 ```sh
 curl -fsS http://127.0.0.1:3000/
+curl -fsS http://127.0.0.1:3000/hello/hyperlane
 ```
 
-`#[hyperlane::send]` serializes and flushes the response built by the hook; `Status::Reject` stops the remaining pipeline so downstream hooks do not send a duplicate response.
+`#[request_middleware]` and `#[route]` register hooks automatically via inventory; `#[hyperlane(server: Server, config: ServerConfig)]` initializes `server` with every discovered hook and constructs `config`; `#[prologue_macros(...)]` and `#[epilogue_macros(try_send)]` guard HTTP methods, extract route parameters, populate status/headers/body, and flush the response without manual boilerplate.
 
 ---
 
