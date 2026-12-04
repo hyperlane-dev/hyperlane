@@ -79,12 +79,12 @@ impl CookieBuilder {
         C: AsRef<str>,
     {
         let mut cookie_builder: Self = Self::default();
-        let mut parts: Split<'_, &str> = cookie.as_ref().split(SEMICOLON);
+        let mut parts: Split<'_, char> = cookie.as_ref().split(SEMICOLON_U8 as char);
         let Some(first_part) = parts.next() else {
             return cookie_builder;
         };
         let name_value_pair: &str = first_part.trim();
-        if let Some((name, value)) = name_value_pair.split_once(EQUAL) {
+        if let Some((name, value)) = name_value_pair.split_once(EQUAL_U8 as char) {
             let name: &str = name.trim();
             let value: &str = value.trim();
             if is_cookie_name_valid(name) && !value.bytes().any(is_control_byte) {
@@ -97,7 +97,7 @@ impl CookieBuilder {
             if part.is_empty() {
                 continue;
             }
-            if let Some((key, value)) = part.split_once(EQUAL) {
+            if let Some((key, value)) = part.split_once(EQUAL_U8 as char) {
                 let key: &str = key.trim();
                 let value: &str = value.trim();
                 if !is_cookie_attribute_valid(value) {
@@ -424,12 +424,12 @@ impl Cookie {
         if target_name.is_empty() || !is_cookie_name_valid(target_name) {
             return None;
         }
-        for part in cookie.split(SEMICOLON) {
+        for part in cookie.split(SEMICOLON_U8 as char) {
             let trimmed: &str = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((name, value)) = trimmed.split_once(EQUAL) {
+            if let Some((name, value)) = trimmed.split_once(EQUAL_U8 as char) {
                 let name: &str = name.trim();
                 if name == target_name {
                     let value: &str = value.trim();
@@ -475,12 +475,12 @@ impl Cookie {
             + 1;
         let mut cookies: HashMapXxHash3_64<String, String> =
             HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
-        for part in cookie_ref.split(SEMICOLON) {
+        for part in cookie_ref.split(SEMICOLON_U8 as char) {
             let part: &str = part.trim();
             if part.is_empty() {
                 continue;
             }
-            if let Some((name, value)) = part.split_once(EQUAL) {
+            if let Some((name, value)) = part.split_once(EQUAL_U8 as char) {
                 let name: &str = name.trim();
                 let value: &str = value.trim();
                 if is_cookie_name_valid(name)

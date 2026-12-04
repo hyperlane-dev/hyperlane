@@ -213,7 +213,9 @@ impl<T> StripedH1Pool<T> {
     /// - `Self` - Initialized pool with `H1_POOL_STRIPES` empty lock stripes.
     pub(crate) fn new() -> Self {
         Self {
-            stripes: array::from_fn(|_: usize| Mutex::new(H1PoolStripe::new())),
+            stripes: array::from_fn(|_: usize| CachePaddedStripe {
+                lock: Mutex::new(H1PoolStripe::new()),
+            }),
             non_empty_mask: AtomicU64::new(0),
         }
     }
@@ -234,7 +236,7 @@ impl<T> StripedH1Pool<T> {
             stripes,
             non_empty_mask,
         } = self;
-        let Ok(mut stripe) = stripes[stripe_idx].lock() else {
+        let Ok(mut stripe) = stripes[stripe_idx].lock.lock() else {
             return None;
         };
         if stripe.total == 0 {
@@ -325,7 +327,7 @@ impl<T> StripedH1Pool<T> {
         let mut locked: Option<MutexGuard<'_, H1PoolStripe<T>>> = None;
         for probe in 0..H1_POOL_PROBE_ATTEMPTS {
             let idx: usize = (pref + probe) & (H1_POOL_STRIPES - 1);
-            if let Ok(guard) = stripes[idx].try_lock() {
+            if let Ok(guard) = stripes[idx].lock.try_lock() {
                 chosen_idx = idx;
                 locked = Some(guard);
                 break;
@@ -333,7 +335,7 @@ impl<T> StripedH1Pool<T> {
         }
         let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = match locked {
             Some(guard) => guard,
-            None => match stripes[pref].lock() {
+            None => match stripes[pref].lock.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             },
@@ -389,7 +391,10 @@ impl<T> StripedH1Pool<T> {
             idle_since: now,
         });
         *total += 1;
-        non_empty_mask.fetch_or(1u64 << chosen_idx, Ordering::Release);
+        let bit: u64 = 1u64 << chosen_idx;
+        if (non_empty_mask.load(Ordering::Relaxed) & bit) == 0 {
+            non_empty_mask.fetch_or(bit, Ordering::Release);
+        }
     }
 
     /// Reports whether any stripe currently retains a bucket for `port`.
@@ -405,7 +410,7 @@ impl<T> StripedH1Pool<T> {
     pub(crate) fn contains_port(&self, port: u16) -> bool {
         let Self { stripes, .. } = self;
         for stripe_lock in stripes {
-            if let Ok(stripe) = stripe_lock.lock()
+            if let Ok(stripe) = stripe_lock.lock.lock()
                 && stripe
                     .entries
                     .iter()
@@ -429,7 +434,7 @@ impl<T> StripedH1Pool<T> {
             stripes,
             non_empty_mask,
         } = self;
-        if let Ok(mut stripe) = stripes[0].lock() {
+        if let Ok(mut stripe) = stripes[0].lock.lock() {
             let mut queue: VecDeque<PooledConn<T>> = VecDeque::new();
             queue.push_back(conn);
             stripe.entries.push((key, queue));

@@ -334,6 +334,27 @@ impl ServerHook for BodyLimitHook {
         Self
     }
 
+    /// Synchronously enforces request body size limits on admitted/unconfigured paths without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured or permitted, or `None` when rejected.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = BodyLimitPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        match plugin.evaluate(ctx.get_request()) {
+            BodyLimitDecision::Allow { .. } => Some(Status::Continue),
+            BodyLimitDecision::Reject { .. } => None,
+        }
+    }
+
     /// Checks request body and declared `Content-Length` against configured caps.
     ///
     /// # Arguments

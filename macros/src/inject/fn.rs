@@ -67,6 +67,65 @@ fn apply_macro(macro_meta: &Meta, item_stream: TokenStream, position: Position) 
         .into()
 }
 
+/// Parses a `response_header(key => value)` meta entry when it uses `HeaderOperation::Set`.
+///
+/// # Arguments
+///
+/// - `&Meta` - The macro metadata entry to inspect.
+///
+/// # Returns
+///
+/// - `Option<(Expr, Expr)>` - `(key, value)` expressions when the entry is a set-header directive.
+fn try_parse_set_response_header(meta: &Meta) -> Option<(Expr, Expr)> {
+    let Meta::List(meta_list) = meta else {
+        return None;
+    };
+    let ident: &Ident = meta_list.path.get_ident()?;
+    if ident != INJECTABLE_MACRO_NAME_RESPONSE_HEADER {
+        return None;
+    }
+    let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
+    if !matches!(header_data.operation, HeaderOperation::Set) {
+        return None;
+    }
+    Some((header_data.key, header_data.value))
+}
+
+/// Applies a contiguous run of `response_header(key => value)` set directives in one batched call.
+///
+/// # Arguments
+///
+/// - `&[(Expr, Expr)]` - Contiguous `(key, value)` expressions in execution order.
+/// - `TokenStream` - The input token stream to inject into.
+/// - `Position` - The position to inject the batched call.
+///
+/// # Returns
+///
+/// - `TokenStream` - The resulting token stream with one `set_headers_batch` statement.
+fn apply_response_header_batch(
+    pairs: &[(Expr, Expr)],
+    item_stream: TokenStream,
+    position: Position,
+) -> TokenStream {
+    inject(position, item_stream, |context: &Ident, _: &Ident| {
+        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
+        let pair_tokens: Vec<proc_macro2::TokenStream> = pairs
+            .iter()
+            .map(|(key, value): &(Expr, Expr)| {
+                quote! {
+                    (
+                        ::core::convert::AsRef::<str>::as_ref(&#key),
+                        ::core::convert::AsRef::<str>::as_ref(&#value),
+                    )
+                }
+            })
+            .collect();
+        quote! {
+            #new_context.get_mut_response().set_headers_batch(&[#(#pair_tokens),*]);
+        }
+    })
+}
+
 /// Injects a list of macros before the decorated function.
 ///
 /// The macros are applied in head-insertion order, meaning the first macro in the list
@@ -86,9 +145,31 @@ pub(crate) fn prologue_macros_macro(attr: TokenStream, item: TokenStream) -> Tok
             Ok(metas) => metas,
             Err(error) => return error.to_compile_error().into(),
         };
+    let meta_list: Vec<&Meta> = metas.iter().collect();
     let mut current_stream: TokenStream = item;
-    for meta in metas.iter().rev() {
-        current_stream = apply_macro(meta, current_stream, Position::Prologue);
+    let mut idx: usize = meta_list.len();
+    while idx > 0 {
+        if let Some(pair) = try_parse_set_response_header(meta_list[idx - 1]) {
+            let mut batch: Vec<(Expr, Expr)> = vec![pair];
+            let mut run_start: usize = idx - 1;
+            while run_start > 0 {
+                if let Some(prev_pair) = try_parse_set_response_header(meta_list[run_start - 1]) {
+                    batch.push(prev_pair);
+                    run_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if batch.len() >= 2 {
+                batch.reverse();
+                current_stream =
+                    apply_response_header_batch(&batch, current_stream, Position::Prologue);
+                idx = run_start;
+                continue;
+            }
+        }
+        idx -= 1;
+        current_stream = apply_macro(meta_list[idx], current_stream, Position::Prologue);
     }
     current_stream
 }
@@ -112,9 +193,30 @@ pub(crate) fn epilogue_macros_macro(attr: TokenStream, item: TokenStream) -> Tok
             Ok(metas) => metas,
             Err(error) => return error.to_compile_error().into(),
         };
+    let meta_list: Vec<&Meta> = metas.iter().collect();
     let mut current_stream: TokenStream = item;
-    for meta in metas.iter() {
-        current_stream = apply_macro(meta, current_stream, Position::Epilogue);
+    let mut idx: usize = 0;
+    while idx < meta_list.len() {
+        if let Some(pair) = try_parse_set_response_header(meta_list[idx]) {
+            let mut batch: Vec<(Expr, Expr)> = vec![pair];
+            let mut run_end: usize = idx + 1;
+            while run_end < meta_list.len() {
+                if let Some(next_pair) = try_parse_set_response_header(meta_list[run_end]) {
+                    batch.push(next_pair);
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            if batch.len() >= 2 {
+                current_stream =
+                    apply_response_header_batch(&batch, current_stream, Position::Epilogue);
+                idx = run_end;
+                continue;
+            }
+        }
+        current_stream = apply_macro(meta_list[idx], current_stream, Position::Epilogue);
+        idx += 1;
     }
     current_stream
 }

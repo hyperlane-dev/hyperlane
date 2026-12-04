@@ -34,6 +34,10 @@ pub const DEFAULT_OPEN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 /// Atomic state tag representing [`CircuitState::Closed`].
 pub(crate) const STATE_CLOSED: u8 = 0;
 
+/// Preformatted internal map key for zero-allocation lookup of half-open probe tokens.
+pub(crate) const ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_circuit_breaker_token\")";
+
 /// Atomic state tag representing [`CircuitState::Open`].
 pub(crate) const STATE_OPEN: u8 = 1;
 

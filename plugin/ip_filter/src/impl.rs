@@ -883,6 +883,28 @@ impl CompiledIpFilter {
         true
     }
 
+    /// Stores [`ClientIp`] in `ctx`, reusing any unique existing `Arc` slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `ClientIp` - Resolved client IP metadata.
+    #[inline(always)]
+    pub(crate) fn put_client_ip(ctx: &mut Context, resolved: ClientIp) {
+        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_CLIENT_IP_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<ClientIp>()
+            {
+                *existing = resolved;
+                return;
+            }
+            *slot = Arc::new(resolved);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_CLIENT_IP_MAP_KEY.to_owned(), Arc::new(resolved));
+    }
+
     /// Resolves `ClientIp`, stores it in `ctx` under [`ATTR_CLIENT_IP`], and enforces allow/deny rules.
     ///
     /// # Arguments
@@ -984,6 +1006,43 @@ impl ServerHook for IpFilterHook {
         Self
     }
 
+    /// Synchronously resolves client IP and admits allowed/exempt/unconfigured peers without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when admitted/exempt/unconfigured; `None` when denied.
+    #[inline(always)]
+    fn try_handle_sync(stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = IpFilterPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let compiled: &CompiledIpFilter = plugin.get_compiled();
+        let peer_ip: Option<IpAddr> = stream
+            .get_peer_addr()
+            .ok()
+            .map(|addr: SocketAddr| addr.ip());
+        let client_ip: Option<ClientIp> =
+            compiled.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
+        let exempt: bool = compiled.is_path_exempt(ctx.get_request().get_path());
+        let allowed: bool = exempt
+            || match client_ip {
+                Some(resolved) => compiled.is_ip_allowed(resolved.get_ip()),
+                None => compiled.allowlist.is_empty(),
+            };
+        if !allowed {
+            return None;
+        }
+        if let Some(resolved) = client_ip {
+            CompiledIpFilter::put_client_ip(ctx, resolved);
+        }
+        Some(Status::Continue)
+    }
+
     /// Extracts client IP into `Context` and short-circuits disallowed peers with prebuilt wire bytes.
     ///
     /// # Arguments
@@ -1007,7 +1066,7 @@ impl ServerHook for IpFilterHook {
         let client_ip: Option<ClientIp> =
             compiled.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
         if let Some(resolved) = client_ip {
-            ctx.set_attribute(ATTR_CLIENT_IP, resolved);
+            CompiledIpFilter::put_client_ip(ctx, resolved);
         }
         if compiled.is_path_exempt(ctx.get_request().get_path()) {
             return Status::Continue;

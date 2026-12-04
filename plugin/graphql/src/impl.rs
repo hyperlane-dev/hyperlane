@@ -403,6 +403,27 @@ impl ServerHook for GraphqlHook {
         Self
     }
 
+    /// Synchronously passes through unconfigured and non-GraphQL requests without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for unmatched routes, or `None` for the GraphQL endpoint.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = GraphqlPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() != plugin.endpoint() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Dispatches requests matching the configured GraphQL endpoint and bypasses all other routes.
     ///
     /// # Arguments

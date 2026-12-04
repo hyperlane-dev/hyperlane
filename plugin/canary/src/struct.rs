@@ -93,3 +93,18 @@ pub struct CanaryRequestHook;
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::response_middleware(-68)]
 pub struct CanaryResponseHook;
+
+/// Internal canary rule evaluation result prior to populating [`CanaryDecision`].
+#[derive(Debug)]
+pub(crate) struct CanaryRuleMatch {
+    /// Matched experiment index in `CanaryPlugin::rules`.
+    pub(crate) rule_idx: usize,
+    /// Optional matched cumulative arm index.
+    pub(crate) arm_idx: Option<usize>,
+    /// Optional forced override variant string.
+    pub(crate) override_variant: Option<String>,
+    /// Computed basis-point bucket.
+    pub(crate) bucket: u16,
+    /// Whether the variant came from a forced override header.
+    pub(crate) overridden: bool,
+}

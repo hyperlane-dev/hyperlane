@@ -34,8 +34,7 @@ pub(crate) fn generate_http_stream(
         }
         None => {
             quote! {
-                while let Ok(_request) = #stream.#method_ident().await {
-                    #context.set_request(_request);
+                while #stream.try_fill_http_request(#context.get_mut_request()).await.is_ok() {
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue

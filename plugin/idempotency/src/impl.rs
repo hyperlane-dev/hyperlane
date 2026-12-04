@@ -976,6 +976,34 @@ impl ServerHook for IdempotencyRequestHook {
             }
         }
     }
+
+    /// Synchronous fast path avoiding future construction when unconfigured or method is not guarded.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed, or `None` when guarded.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = IdempotencyPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let req: &Request = ctx.get_request();
+        if !plugin.is_guarded_method(req.get_method()) {
+            return Some(Status::Continue);
+        }
+        let config: &IdempotencyConfig = plugin.get_config();
+        let raw_key: Option<&str> =
+            find_header_back_ref(req.get_headers(), config.get_header_name());
+        if raw_key.is_none() && !plugin.requires_key(req.get_path()) {
+            return Some(Status::Continue);
+        }
+        None
+    }
 }
 
 /// Implements [`ServerHook`] for [`IdempotencyResponseHook`].
@@ -1010,6 +1038,9 @@ impl ServerHook for IdempotencyResponseHook {
         let Some(plugin) = IdempotencyPlugin::get() else {
             return Status::Continue;
         };
+        if !plugin.is_guarded_method(ctx.get_request().get_method()) {
+            return Status::Continue;
+        }
         let Some(guard) =
             ctx.try_get_attribute::<IdempotencyInFlightGuard, _>(ATTR_IDEMPOTENCY_GUARD)
         else {
@@ -1046,5 +1077,32 @@ impl ServerHook for IdempotencyResponseHook {
             plugin.get_store().release(guard.storage_key()).await;
         }
         Status::Continue
+    }
+
+    /// Synchronous fast path avoiding future construction when unconfigured or request had no idempotency guard.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed, or `None` when a guard must settle.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = IdempotencyPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if !plugin.is_guarded_method(ctx.get_request().get_method()) {
+            return Some(Status::Continue);
+        }
+        if ctx
+            .try_get_attribute_ref::<IdempotencyInFlightGuard, _>(ATTR_IDEMPOTENCY_GUARD)
+            .is_none()
+        {
+            return Some(Status::Continue);
+        }
+        None
     }
 }

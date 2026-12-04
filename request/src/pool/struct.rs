@@ -67,10 +67,17 @@ pub(crate) struct H1PoolStripe<T> {
     pub(crate) total: usize,
 }
 
+/// Cache-line padded wrapper preventing false sharing between adjacent HTTP/1.1 pool stripes.
+#[repr(align(64))]
+pub(crate) struct CachePaddedStripe<T> {
+    /// Independent mutex guarding one HTTP/1.1 pool stripe.
+    pub(crate) lock: Mutex<H1PoolStripe<T>>,
+}
+
 /// Bitmask-indexed multi-stripe HTTP/1.1 connection pool minimizing cross-thread mutex contention.
 pub(crate) struct StripedH1Pool<T> {
-    /// Independent per-stripe mutexes.
-    pub(crate) stripes: [Mutex<H1PoolStripe<T>>; H1_POOL_STRIPES],
+    /// Independent cache-line-isolated per-stripe mutexes.
+    pub(crate) stripes: [CachePaddedStripe<T>; H1_POOL_STRIPES],
     /// Bit `i` is set while stripe `i` contains at least one idle connection.
     pub(crate) non_empty_mask: AtomicU64,
 }

@@ -21,7 +21,7 @@ pub(crate) use r#static::*;
 
 use std::{
     cell::Cell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     process,
     str::from_utf8,
     sync::{

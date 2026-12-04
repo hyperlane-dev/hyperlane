@@ -14,9 +14,12 @@ pub(crate) fn create_protocol_check(
 ) -> impl FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream {
     let upgrade_type_str: String = upgrade_type.to_string();
     move |context: &Ident, _: &Ident| {
-        let check_fn: Ident = Ident::new(&format!("is_{upgrade_type_str}"), context.span());
+        let check_fn: Ident = Ident::new(
+            &format!("is_{upgrade_type_str}_upgrade_type"),
+            context.span(),
+        );
         quote! {
-            if !#context.get_request().get_upgrade_type().#check_fn() {
+            if !#context.get_request().#check_fn() {
                 return ::hyperlane::Status::Continue;
             }
         }

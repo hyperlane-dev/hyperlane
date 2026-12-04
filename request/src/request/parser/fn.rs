@@ -468,33 +468,7 @@ pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
             .all(|byte: &u8| HEADER_NAME_TOKEN_TABLE[usize::from(*byte)])
 }
 
-/// Validates an HTTP header name and reports whether all ASCII letters are already lowercase.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Candidate header name bytes.
-///
-/// # Returns
-///
-/// - `Option<bool>` - `Some(true)` if valid and already lowercase, `Some(false)` if valid with uppercase, or `None` if invalid.
-#[inline(always)]
-pub(crate) fn validate_header_name_lower(name: &[u8]) -> Option<bool> {
-    if name.is_empty() {
-        return None;
-    }
-    let mut has_upper: bool = false;
-    for &byte in name {
-        if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
-            return None;
-        }
-        if byte.is_ascii_uppercase() {
-            has_upper = true;
-        }
-    }
-    Some(!has_upper)
-}
-
-/// Check a field value for forbidden control bytes, permitting horizontal tabs.
+/// Check a field value for forbidden control bytes and report whether it is pure ASCII.
 ///
 /// Uses an 8-byte SWAR fast path for printable ASCII slices (`0x20..=0x7E`) of length `>= 8`.
 ///
@@ -504,11 +478,12 @@ pub(crate) fn validate_header_name_lower(name: &[u8]) -> Option<bool> {
 ///
 /// # Returns
 ///
-/// - `bool` - Whether the value can be serialized as one header line.
+/// - `Option<bool>` - `Some(true)` if valid pure ASCII, `Some(false)` if valid with non-ASCII bytes, or `None` if invalid.
 #[inline(always)]
-pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
+pub(crate) fn validate_header_value_ascii(value: &[u8]) -> Option<bool> {
     let len: usize = value.len();
     let mut idx: usize = 0;
+    let mut high_or: u8 = 0;
     if len >= 8 {
         while idx + 8 <= len {
             let chunk: [u8; 8] = [
@@ -529,8 +504,9 @@ pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
             if non_printable != 0 {
                 for &byte in &chunk {
                     if byte.is_ascii_control() && byte != TAB_U8 {
-                        return false;
+                        return None;
                     }
+                    high_or |= byte;
                 }
             }
             idx += 8;
@@ -539,11 +515,28 @@ pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
     while idx < len {
         let byte: u8 = value[idx];
         if byte.is_ascii_control() && byte != TAB_U8 {
-            return false;
+            return None;
         }
+        high_or |= byte;
         idx += 1;
     }
-    true
+    Some((high_or & 0x80) == 0)
+}
+
+/// Check a field value for forbidden control bytes, permitting horizontal tabs.
+///
+/// Uses an 8-byte SWAR fast path for printable ASCII slices (`0x20..=0x7E`) of length `>= 8`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The field value bytes.
+///
+/// # Returns
+///
+/// - `bool` - Whether the value can be serialized as one header line.
+#[inline(always)]
+pub(crate) fn is_valid_header_value(value: &[u8]) -> bool {
+    validate_header_value_ascii(value).is_some()
 }
 
 /// Validate every outgoing field before opening a stream or serializing headers.
@@ -892,18 +885,28 @@ pub(crate) fn parse_final_response_head(
         if line.is_empty() {
             break;
         }
-        let separator: usize = line
-            .iter()
-            .position(|byte: &u8| *byte == COLON_U8)
-            .ok_or_else(|| RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()))?;
-        let name: &[u8] = &line[..separator];
-        let raw_value: &[u8] = &line[separator + 1..];
-        let Some(already_lower) = validate_header_name_lower(name) else {
-            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
-        };
-        if !is_valid_header_value(raw_value) {
+        let mut separator: usize = line.len();
+        let mut has_upper: bool = false;
+        for (scan_idx, &byte) in line.iter().enumerate() {
+            if byte == COLON_U8 {
+                separator = scan_idx;
+                break;
+            }
+            if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
+                return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+            }
+            if byte.is_ascii_uppercase() {
+                has_upper = true;
+            }
+        }
+        if separator == 0 || separator == line.len() {
             return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
         }
+        let name: &[u8] = &line[..separator];
+        let raw_value: &[u8] = &line[separator + 1..];
+        let Some(is_ascii_val) = validate_header_value_ascii(raw_value) else {
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        };
         let trimmed_value: &[u8] = raw_value.trim_ascii();
         match name.len() {
             14 if !is_head && name.eq_ignore_ascii_case(cl_name) => {
@@ -936,23 +939,29 @@ pub(crate) fn parse_final_response_head(
             }
             _ => {}
         }
-        if !is_interim
-            && separator > 0
-            && separator + 1 < line.len()
-            && let (Ok(key_str), Ok(val_str)) = (from_utf8(name), from_utf8(trimmed_value))
-        {
-            let key_owned: String = if already_lower {
-                key_str.to_owned()
+        if !is_interim && separator + 1 < line.len() {
+            let val_opt: Option<&str> = if is_ascii_val {
+                // SAFETY: `is_ascii_val` guarantees every byte in `trimmed_value` is `< 0x80`.
+                Some(unsafe { from_utf8_unchecked(trimmed_value) })
             } else {
-                key_str.to_ascii_lowercase()
+                from_utf8(trimmed_value).ok()
             };
-            if key_owned == SET_COOKIE
-                && let Some(existing) = headers.get_mut(SET_COOKIE)
-            {
-                existing.push(SET_COOKIE_DELIMITER);
-                existing.push_str(val_str);
-            } else {
-                headers.insert(key_owned, val_str.to_owned());
+            if let Some(val_str) = val_opt {
+                // SAFETY: Every byte in `name` passed `HEADER_NAME_TOKEN_TABLE`, which only accepts ASCII.
+                let key_str: &str = unsafe { from_utf8_unchecked(name) };
+                let key_owned: String = if !has_upper {
+                    key_str.to_owned()
+                } else {
+                    key_str.to_ascii_lowercase()
+                };
+                if key_owned == SET_COOKIE
+                    && let Some(existing) = headers.get_mut(SET_COOKIE)
+                {
+                    existing.push(SET_COOKIE_DELIMITER);
+                    existing.push_str(val_str);
+                } else {
+                    headers.insert(key_owned, val_str.to_owned());
+                }
             }
         }
         if end == headers_bytes.len() {

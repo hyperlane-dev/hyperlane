@@ -803,17 +803,18 @@ impl JwtCodec {
         String::from_utf8(token_bytes).map_err(|_| AuthError::InvalidCredentials)
     }
 
-    /// Verifies and decodes a compact HS256 JWT at timestamp `now_secs`.
+    /// Verifies and decodes a compact HS256 JWT, lazily querying system time only when `exp`/`nbf` claims exist.
     ///
     /// # Arguments
     ///
     /// - `&str` - Compact JWT string (`header.payload.signature`).
-    /// - `u64` - Current Unix timestamp in seconds.
+    /// - `Option<u64>` - Explicit Unix timestamp override, or `None` to query system time lazily.
     ///
     /// # Returns
     ///
     /// - `Result<JwtClaims, AuthError>` - Verified [`JwtClaims`] or detailed [`AuthError`].
-    pub fn decode_at(&self, token: &str, now_secs: u64) -> Result<JwtClaims, AuthError> {
+    #[inline]
+    fn decode_inner(&self, token: &str, now_override: Option<u64>) -> Result<JwtClaims, AuthError> {
         let Self {
             default_hmac,
             default_kid,
@@ -896,15 +897,18 @@ impl JwtCodec {
         let JwtClaims {
             iss, aud, exp, nbf, ..
         } = &claims;
-        if let Some(exp_val) = *exp
-            && now_secs > exp_val.saturating_add(*leeway_secs)
-        {
-            return Err(AuthError::TokenExpired);
-        }
-        if let Some(nbf_val) = *nbf
-            && now_secs.saturating_add(*leeway_secs) < nbf_val
-        {
-            return Err(AuthError::TokenNotYetValid);
+        if exp.is_some() || nbf.is_some() {
+            let now_secs: u64 = now_override.unwrap_or_else(auth_now_secs);
+            if let Some(exp_val) = *exp
+                && now_secs > exp_val.saturating_add(*leeway_secs)
+            {
+                return Err(AuthError::TokenExpired);
+            }
+            if let Some(nbf_val) = *nbf
+                && now_secs.saturating_add(*leeway_secs) < nbf_val
+            {
+                return Err(AuthError::TokenNotYetValid);
+            }
         }
         if let Some(expected_iss) = required_issuer
             && iss.as_deref() != Some(expected_iss.as_str())
@@ -919,6 +923,20 @@ impl JwtCodec {
         Ok(claims)
     }
 
+    /// Verifies and decodes a compact HS256 JWT at timestamp `now_secs`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Compact JWT string (`header.payload.signature`).
+    /// - `u64` - Current Unix timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<JwtClaims, AuthError>` - Verified [`JwtClaims`] or detailed [`AuthError`].
+    pub fn decode_at(&self, token: &str, now_secs: u64) -> Result<JwtClaims, AuthError> {
+        self.decode_inner(token, Some(now_secs))
+    }
+
     /// Verifies and decodes a compact HS256 JWT against current system time.
     ///
     /// # Arguments
@@ -929,7 +947,7 @@ impl JwtCodec {
     ///
     /// - `Result<JwtClaims, AuthError>` - Verified [`JwtClaims`] or [`AuthError`].
     pub fn decode(&self, token: &str) -> Result<JwtClaims, AuthError> {
-        self.decode_at(token, auth_now_secs())
+        self.decode_inner(token, None)
     }
 }
 
@@ -1336,7 +1354,13 @@ impl Authenticator for CompositeAuthenticator {
         Box::pin(async move {
             let mut last_err: AuthError = AuthError::MissingCredentials;
             for auth in chain {
-                match auth.authenticate(ctx).await {
+                let outcome: Result<AuthPrincipal, AuthError> =
+                    if let Some(sync_res) = auth.authenticate_sync(ctx) {
+                        sync_res
+                    } else {
+                        auth.authenticate(ctx).await
+                    };
+                match outcome {
                     Ok(principal) => return Ok(principal),
                     Err(AuthError::MissingCredentials) => {}
                     Err(err) => last_err = err,
@@ -1344,6 +1368,30 @@ impl Authenticator for CompositeAuthenticator {
             }
             Err(last_err)
         })
+    }
+
+    /// Evaluates the authenticator chain synchronously when all visited inner authenticators support sync execution.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - Shared reference to self.
+    /// - `&Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<AuthPrincipal, AuthError>>` - Synchronous outcome when no async authenticator is needed.
+    #[inline]
+    fn authenticate_sync(&self, ctx: &Context) -> Option<Result<AuthPrincipal, AuthError>> {
+        let Self { chain } = self;
+        let mut last_err: AuthError = AuthError::MissingCredentials;
+        for auth in chain {
+            match auth.authenticate_sync(ctx)? {
+                Ok(principal) => return Some(Ok(principal)),
+                Err(AuthError::MissingCredentials) => {}
+                Err(err) => last_err = err,
+            }
+        }
+        Some(Err(last_err))
     }
 }
 
@@ -1511,6 +1559,31 @@ impl AuthPlugin {
         ctx.try_get_attribute(ATTR_AUTH_PRINCIPAL)
     }
 
+    /// Stores [`AuthPrincipal`] in `ctx`, reusing any unique existing `Arc` slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `AuthPrincipal` - Verified principal.
+    #[inline(always)]
+    pub(crate) fn put_principal(ctx: &mut Context, principal: AuthPrincipal) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_AUTH_PRINCIPAL_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<AuthPrincipal>()
+            {
+                *existing = principal;
+                return;
+            }
+            *slot = Arc::new(principal);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_AUTH_PRINCIPAL_MAP_KEY.to_owned(), Arc::new(principal));
+    }
+
     /// Checks whether `principal` satisfies the configured RBAC role requirements.
     ///
     /// # Arguments
@@ -1552,6 +1625,34 @@ impl ServerHook for AuthHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+
+    /// Synchronously authenticates unconfigured, exempt, and sync-authenticated authorized requests without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when admitted synchronously, or `None` for rejection/async auth.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = AuthPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.is_exempt_path(ctx.get_request().get_path()) {
+            return Some(Status::Continue);
+        }
+        let Ok(principal) = plugin.get_authenticator().authenticate_sync(ctx)? else {
+            return None;
+        };
+        if !plugin.is_authorized(&principal) {
+            return None;
+        }
+        AuthPlugin::put_principal(ctx, principal);
+        Some(Status::Continue)
     }
 
     /// Authenticates protected requests, verifies required roles, and attaches [`AuthPrincipal`].

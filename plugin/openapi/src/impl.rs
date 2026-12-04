@@ -385,6 +385,38 @@ impl ServerHook for OpenapiHook {
         Self
     }
 
+    /// Synchronously passes through unconfigured, non-GET/HEAD, and non-OpenAPI paths without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for unmatched requests, or `None` for OpenAPI endpoints.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = OpenApiPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let OpenApiPlugin { config, .. } = plugin;
+        let method: &Method = ctx.get_request().get_method();
+        if !method.is_get() && !method.is_head() {
+            return Some(Status::Continue);
+        }
+        let path: &str = ctx.get_request().get_path();
+        if path == config.get_spec_path().as_str() {
+            return None;
+        }
+        if let Some(docs_path) = config.try_get_docs_path()
+            && path == docs_path.as_str()
+        {
+            return None;
+        }
+        Some(Status::Continue)
+    }
+
     /// Serves pre-serialized `/openapi.json` (with `304` support) and `/docs` with zero allocations.
     ///
     /// # Arguments

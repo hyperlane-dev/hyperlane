@@ -7,10 +7,9 @@ impl H3DirectState {
     /// # Arguments
     ///
     /// - `SendStream` - The QUIC send half of the new request stream.
-    /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     #[inline(always)]
-    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
+    pub(super) fn reinit(&mut self, send_stream: SendStream, is_head: bool) {
         self.set_send_stream(Some(send_stream));
         self.get_mut_pending_wire().clear();
         self.set_pending_wire_offset(0);
@@ -22,7 +21,8 @@ impl H3DirectState {
         self.set_body_len(0);
         self.set_finished(false);
         self.set_failed(false);
-        self.set_peers(peers);
+        self.set_direct_inflight(false);
+        self.set_direct_complete(false);
     }
 
     /// Cleans up stream handles and trims oversized buffers before returning state to the pool.
@@ -43,6 +43,8 @@ impl H3DirectState {
             self.get_mut_pending_head().clear();
         }
         self.set_pending_wire_offset(0);
+        self.set_direct_inflight(false);
+        self.set_direct_complete(false);
     }
 
     /// Resets the underlying QUIC send stream with `H3_INTERNAL_ERROR`.
@@ -199,19 +201,43 @@ impl H3DirectState {
 
 /// Inherent implementation of [`H3DirectTransport`].
 impl H3DirectTransport {
-    /// Creates a direct HTTP/3 transport backed by a shared pooled state handle.
+    /// Creates a direct HTTP/3 transport owning its framing state inline.
     ///
     /// # Arguments
     ///
-    /// - `Arc<Mutex<H3DirectState>>` - Shared framing state recycled across requests.
+    /// - `StreamPeers` - Local and remote addresses of the carrying QUIC connection.
+    /// - `H3DirectState` - Direct framing state for this stream.
     ///
     /// # Returns
     ///
     /// - `Self` - The direct HTTP/3 transport.
-    pub(crate) fn from_shared(state: Arc<Mutex<H3DirectState>>) -> Self {
-        Self { state }
+    #[inline(always)]
+    pub(crate) fn new(peers: StreamPeers, state: H3DirectState) -> Self {
+        Self { peers, state }
+    }
+
+    /// Reinitializes this transport in place for a new QUIC send stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `SendStream` - The QUIC send half of the new request stream.
+    /// - `StreamPeers` - Local and remote addresses of the carrying QUIC connection.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    #[inline(always)]
+    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
+        let Self {
+            peers: slot_peers,
+            state,
+        } = self;
+        *slot_peers = peers;
+        state.reinit(send_stream, is_head);
     }
 }
+
+// SAFETY: `H3DirectTransport` is `Send`, and every `&self` method (`Debug`, `peer_addr`,
+// `local_addr`, `supports_direct_response`) accesses only `self.peers` (`Copy + Send + Sync`);
+// `self.state` is accessed exclusively through `&mut self`.
+unsafe impl Sync for H3DirectTransport {}
 
 /// Inherent implementation of [`H3StreamGuard`].
 impl H3StreamGuard {
@@ -234,41 +260,71 @@ impl H3StreamGuard {
         request_config: RequestConfig,
         is_head: bool,
     ) -> Self {
-        let pooled: Option<(Stream, Arc<Mutex<H3DirectState>>)> =
+        let pooled: Option<Stream> =
             H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
-        let pair: (Stream, Arc<Mutex<H3DirectState>>) = match pooled {
-            Some((mut stream, state)) if *stream.get_request_config() == request_config => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.reinit(send_stream, peers, is_head);
+        let stream: Stream = match pooled {
+            Some(mut stream) if *stream.get_request_config() == request_config => {
+                if let Some(transport) = stream
+                    .get_mut_stream()
+                    .as_any_mut()
+                    .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+                {
+                    transport.reinit(send_stream, peers, is_head);
+                    stream.clear_cached_addrs();
+                    stream.set_closed(false);
+                    return Self {
+                        inner: Some(stream),
+                    };
                 }
-                stream.clear_cached_addrs();
-                stream.set_closed(false);
-                (stream, state)
-            }
-            _ => {
-                let state: Arc<Mutex<H3DirectState>> = Arc::new(Mutex::new(H3DirectState {
-                    send_stream: Some(send_stream),
-                    pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
-                    pending_wire_offset: 0,
-                    pending_head: Vec::new(),
-                    head_sent: false,
-                    suppress_body: is_head,
-                    is_head,
-                    announced_len: None,
-                    body_len: 0,
-                    finished: false,
-                    failed: false,
-                    peers,
-                }));
-                let stream: Stream = Stream::from_transport(
-                    H3DirectTransport::from_shared(Arc::clone(&state)),
+                Stream::from_transport(
+                    H3DirectTransport::new(
+                        peers,
+                        H3DirectState {
+                            send_stream: Some(send_stream),
+                            pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                            pending_wire_offset: 0,
+                            pending_head: Vec::new(),
+                            head_sent: false,
+                            suppress_body: is_head,
+                            is_head,
+                            announced_len: None,
+                            body_len: 0,
+                            finished: false,
+                            failed: false,
+                            direct_inflight: false,
+                            direct_complete: false,
+                        },
+                    ),
                     request_config,
                     false,
-                );
-                (stream, state)
+                )
             }
+            _ => Stream::from_transport(
+                H3DirectTransport::new(
+                    peers,
+                    H3DirectState {
+                        send_stream: Some(send_stream),
+                        pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                        pending_wire_offset: 0,
+                        pending_head: Vec::new(),
+                        head_sent: false,
+                        suppress_body: is_head,
+                        is_head,
+                        announced_len: None,
+                        body_len: 0,
+                        finished: false,
+                        failed: false,
+                        direct_inflight: false,
+                        direct_complete: false,
+                    },
+                ),
+                request_config,
+                false,
+            ),
         };
-        Self { inner: Some(pair) }
+        Self {
+            inner: Some(stream),
+        }
     }
 
     /// Returns a mutable reference to the pooled `Stream`.
@@ -279,39 +335,45 @@ impl H3StreamGuard {
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
         let Self { inner } = self;
-        inner
-            .as_mut()
-            .map(|pair: &mut (Stream, Arc<Mutex<H3DirectState>>)| &mut pair.0)
+        inner.as_mut()
     }
 
     /// Finalizes the QUIC send stream if not yet finished, then recycles the pooled `Stream`.
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
         let Self { inner } = &mut self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        let already_finished: bool = match state.lock() {
-            Ok(mut guard) if guard.get_finished() && !guard.get_failed() => {
-                guard.release();
+        let already_finished: bool = match stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+        {
+            Some(transport) if transport.state.finished && !transport.state.failed => {
+                transport.state.release();
                 true
             }
-            Ok(_) => false,
-            Err(_) => return,
+            Some(_) => false,
+            None => return,
         };
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            if let Ok(mut guard) = state.lock() {
-                guard.release();
+            if let Some(transport) = stream
+                .get_mut_stream()
+                .as_any_mut()
+                .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+            {
+                transport.state.release();
             } else {
                 return;
             }
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
@@ -322,19 +384,23 @@ impl Drop for H3StreamGuard {
     /// Resets any unfinished stream and recycles the boxed `Stream` wrapper.
     fn drop(&mut self) {
         let Self { inner } = self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        if let Ok(mut guard) = state.lock() {
-            guard.release();
+        if let Some(transport) = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+        {
+            transport.state.release();
         } else {
             return;
         }
         stream.set_closed(false);
         H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H3DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
@@ -352,7 +418,10 @@ impl fmt::Debug for H3DirectTransport {
     ///
     /// - `fmt::Result` - The formatting result.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("H3DirectTransport").finish()
+        formatter
+            .debug_struct("H3DirectTransport")
+            .field("peers", &self.peers)
+            .finish()
     }
 }
 
@@ -360,13 +429,12 @@ impl fmt::Debug for H3DirectTransport {
 impl Drop for H3DirectTransport {
     /// Resets the stream when dropped before finishing cleanly and recycles its wire buffer.
     fn drop(&mut self) {
-        if let Ok(mut state) = self.get_state().lock() {
-            if !state.finished {
-                state.reset();
-            }
-            let wire: Vec<u8> = mem::take(state.get_mut_pending_wire());
-            return_h3_buffer(wire);
+        let Self { state, .. } = self;
+        if !state.finished {
+            state.reset();
         }
+        let wire: Vec<u8> = mem::take(state.get_mut_pending_wire());
+        return_h3_buffer(wire);
     }
 }
 
@@ -377,11 +445,10 @@ impl Transport for H3DirectTransport {
     /// # Returns
     ///
     /// - `Result<SocketAddr, io::Error>` - The peer socket address.
+    #[inline(always)]
     fn peer_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H3DirectState>| state.get_peers().remote)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.remote)
     }
 
     /// Reports the local address of the carrying QUIC connection.
@@ -389,11 +456,120 @@ impl Transport for H3DirectTransport {
     /// # Returns
     ///
     /// - `Result<SocketAddr, io::Error>` - The local socket address.
+    #[inline(always)]
     fn local_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H3DirectState>| state.get_peers().local)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.local)
+    }
+
+    /// Exposes a mutable dynamic reference for pooled transport reuse.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&mut dyn Any>` - Mutable reference to `self`.
+    #[inline(always)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+
+    /// Reports support for direct structured [`Response`] emission without HTTP/1.1 serialization.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Always `true` for [`H3DirectTransport`].
+    #[inline(always)]
+    fn supports_direct_response(&self) -> bool {
+        true
+    }
+
+    /// Directly encodes and writes a [`Response`] into HTTP/3 `HEADERS` and `DATA` frames.
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - The pinned transport.
+    /// - `&mut task::Context<'_>` - The task context.
+    /// - `&mut Response` - The response to emit directly.
+    /// - `bool` - Whether only the response head must be transmitted.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Poll<io::Result<()>>>` - Direct framing result, or `None` to fall back.
+    fn poll_write_response(
+        self: Pin<&mut Self>,
+        context: &mut task::Context<'_>,
+        response: &mut Response,
+        is_head_call: bool,
+    ) -> Option<Poll<io::Result<()>>> {
+        let state: &mut H3DirectState = &mut self.get_mut().state;
+        if state.failed {
+            return Some(Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY))));
+        }
+        if state.direct_inflight {
+            return Some(match state.poll_drain_pending_wire(context) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(())) => {
+                    state.direct_inflight = false;
+                    if state.direct_complete && !state.finished {
+                        state.finished = true;
+                        let _: Option<SendStream> = state.send_stream.take();
+                    }
+                    state.direct_complete = false;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(error)) => {
+                    state.direct_inflight = false;
+                    state.direct_complete = false;
+                    Poll::Ready(Err(error))
+                }
+            });
+        }
+        if state.head_sent
+            || !state.pending_head.is_empty()
+            || state.pending_wire_offset < state.pending_wire.len()
+            || response.get_body().len() > MAX_POOLED_BUFFER_CAPACITY
+        {
+            return None;
+        }
+        let req_is_head: bool = state.is_head;
+        let wire: &mut Vec<u8> = state.get_mut_pending_wire();
+        wire.clear();
+        let meta: H3EncodedResponseMeta =
+            match encode_h3_response_direct(response, is_head_call, req_is_head, wire)? {
+                Ok(meta) => meta,
+                Err(error) => return Some(Poll::Ready(Err(state.fail(&error.to_string())))),
+            };
+        state.announced_len = meta.announced_len;
+        state.suppress_body = meta.suppress_body;
+        state.head_sent = true;
+        let body: &[u8] = if meta.suppress_body {
+            &[]
+        } else {
+            response.get_body().as_slice()
+        };
+        if !body.is_empty() {
+            let wire: &mut Vec<u8> = state.get_mut_pending_wire();
+            wire.push(H3_FRAME_DATA as u8);
+            encode_varint(body.len() as u64, wire);
+            wire.extend_from_slice(body);
+            state.body_len = body.len();
+        }
+        state.pending_wire_offset = 0;
+        let is_complete: bool = meta.suppress_body || state.announced_len == Some(body.len());
+        Some(match state.poll_drain_pending_wire(context) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                if is_complete && !state.finished {
+                    state.finished = true;
+                    let _: Option<SendStream> = state.send_stream.take();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => {
+                state.direct_inflight = true;
+                state.direct_complete = is_complete;
+                Poll::Pending
+            }
+        })
     }
 }
 
@@ -438,9 +614,7 @@ impl AsyncWrite for H3DirectTransport {
         context: &mut task::Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H3DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -548,9 +722,7 @@ impl AsyncWrite for H3DirectTransport {
     ///
     /// - `Poll<io::Result<()>>` - Ready once flushed.
     fn poll_flush(self: Pin<&mut Self>, context: &mut task::Context<'_>) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H3DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -571,9 +743,7 @@ impl AsyncWrite for H3DirectTransport {
         self: Pin<&mut Self>,
         context: &mut task::Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H3DirectState = &mut self.get_mut().state;
         if state.failed {
             state.reset();
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));

@@ -983,7 +983,7 @@ async fn run_h2_request_on_sender(
             }
             if body.is_empty() && recv_stream.is_end_stream() {
                 let release_len: usize = chunk.len();
-                body = chunk.to_vec();
+                body = Vec::from(chunk);
                 let _: Result<(), h2::Error> =
                     recv_stream.flow_control().release_capacity(release_len);
                 break;

@@ -1141,6 +1141,27 @@ impl ServerHook for WebhookHook {
         Self
     }
 
+    /// Synchronously passes through unconfigured, unmatched, and verified inbound webhooks without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, unmatched, or verified; `None` when rejected.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = WebhookPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.get_verifier().verify_context_hook(ctx).is_ok() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Verifies matched inbound webhooks in constant time and short-circuits invalid/replayed requests.
     ///
     /// # Arguments

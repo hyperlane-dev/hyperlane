@@ -1588,4 +1588,25 @@ impl ServerHook for RpcHook {
         let _: Result<(), ResponseError> = stream.try_send(&wire).await;
         Status::Reject
     }
+
+    /// Synchronous fast path avoiding future construction when unconfigured or path does not match.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for non-RPC paths, or `None` to dispatch RPC.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = RpcPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() != plugin.get_config().get_endpoint() {
+            return Some(Status::Continue);
+        }
+        None
+    }
 }

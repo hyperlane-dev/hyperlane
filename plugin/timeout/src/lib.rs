@@ -25,14 +25,14 @@ use std::{
     fmt::{self, Display, Formatter},
     future::Future,
     str::from_utf8,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, Request, Response, ServerHook, Status, Stream,
-        tokio::time::timeout,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, Response, ServerHook, Status,
+        Stream, tokio::time::timeout,
     },
     lombok_macros::*,
 };

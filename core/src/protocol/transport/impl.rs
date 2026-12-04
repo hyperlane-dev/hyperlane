@@ -147,6 +147,46 @@ where
             let UnbufferedStatus { state, .. } = conn.process_tls_records(&mut []);
             match state {
                 Ok(ConnectionState::WriteTraffic(mut wt)) => {
+                    if !close_notify
+                        && out_buf.is_empty()
+                        && chunk.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP
+                    {
+                        let mut stack_out: [u8; TLS_STACK_WRITE_BUF_SIZE] =
+                            [0; TLS_STACK_WRITE_BUF_SIZE];
+                        if let Ok(encrypted_len) = wt.encrypt(chunk, &mut stack_out) {
+                            match Pin::new(&mut *tcp)
+                                .poll_write(context, &stack_out[..encrypted_len])
+                            {
+                                Poll::Ready(Ok(0)) => {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::WriteZero,
+                                        TLS_TRANSMIT_WRITE_ZERO,
+                                    )));
+                                }
+                                Poll::Ready(Ok(written)) => {
+                                    if written < encrypted_len {
+                                        let rem: usize = encrypted_len - written;
+                                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
+                                        out_buf[..rem]
+                                            .copy_from_slice(&stack_out[written..encrypted_len]);
+                                        *out_pos = 0;
+                                        *out_len = rem;
+                                    }
+                                    return Poll::Ready(Ok(chunk.len()));
+                                }
+                                Poll::Pending => {
+                                    *out_buf =
+                                        take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(encrypted_len));
+                                    out_buf[..encrypted_len]
+                                        .copy_from_slice(&stack_out[..encrypted_len]);
+                                    *out_pos = 0;
+                                    *out_len = encrypted_len;
+                                    return Poll::Ready(Ok(chunk.len()));
+                                }
+                                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            }
+                        }
+                    }
                     if out_buf.is_empty() {
                         *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
                     }
@@ -552,6 +592,189 @@ where
                     Err(error) => return Poll::Ready(Err(error)),
                 }
             }
+            let in_buf_empty: bool = {
+                let Self { in_buf, .. } = this;
+                in_buf.is_empty()
+            };
+            if in_buf_empty {
+                let mut stack_in: [MaybeUninit<u8>; TLS_STACK_READ_BUF_SIZE] =
+                    [const { MaybeUninit::uninit() }; TLS_STACK_READ_BUF_SIZE];
+                let mut tcp_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack_in);
+                let poll_result: Poll<io::Result<()>> = {
+                    let Self { tcp, .. } = this;
+                    Pin::new(&mut *tcp).poll_read(context, &mut tcp_buf)
+                };
+                match poll_result {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) => {
+                        let filled: &mut [u8] = tcp_buf.filled_mut();
+                        let filled_len: usize = filled.len();
+                        if filled_len == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                TLS_PEER_CLOSED_WITHOUT_CLOSE_NOTIFY,
+                            )));
+                        }
+                        let mut stack_pos: usize = 0;
+                        let mut flush_out_needed: bool = false;
+                        while stack_pos < filled_len {
+                            let Self {
+                                conn,
+                                plain_buf,
+                                out_buf,
+                                out_len,
+                                peer_closed,
+                                ..
+                            } = this;
+                            let UnbufferedStatus { discard, state } =
+                                conn.process_tls_records(&mut filled[stack_pos..]);
+                            let step: Result<u8, io::Error> = match state {
+                                Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                                    let mut err: Option<io::Error> = None;
+                                    let mut saw_non_empty: bool = false;
+                                    while let Some(rec) = rt.next_record() {
+                                        match rec {
+                                            Ok(app) => {
+                                                let payload: &[u8] = app.payload;
+                                                if payload.is_empty() {
+                                                    empty_app_records += 1;
+                                                    if empty_app_records > TLS_MAX_EMPTY_APP_RECORDS
+                                                    {
+                                                        err = Some(io::Error::other(
+                                                            TLS_EMPTY_RECORDS_EXCEEDED,
+                                                        ));
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                                saw_non_empty = true;
+                                                if plain_buf.is_empty() && buffer.remaining() > 0 {
+                                                    let direct: usize =
+                                                        payload.len().min(buffer.remaining());
+                                                    buffer.put_slice(&payload[..direct]);
+                                                    if direct < payload.len() {
+                                                        plain_buf
+                                                            .extend_from_slice(&payload[direct..]);
+                                                    }
+                                                } else {
+                                                    plain_buf.extend_from_slice(payload);
+                                                }
+                                            }
+                                            Err(error) => {
+                                                err = Some(io::Error::other(error));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if saw_non_empty {
+                                        empty_app_records = 0;
+                                    }
+                                    match err {
+                                        Some(error) => Err(error),
+                                        None => Ok(1),
+                                    }
+                                }
+                                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                                    if out_buf.is_empty() {
+                                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+                                    }
+                                    loop {
+                                        match enc.encode(&mut out_buf[*out_len..]) {
+                                            Ok(n) => {
+                                                *out_len += n;
+                                                break Ok(2);
+                                            }
+                                            Err(EncodeError::InsufficientSize(need)) => {
+                                                let next_len: usize =
+                                                    out_len.saturating_add(need.required_size);
+                                                if next_len > TLS_MAX_OUTGOING_BUFFER {
+                                                    break Err(io::Error::other(
+                                                        TLS_OUTGOING_BUFFER_EXCEEDED,
+                                                    ));
+                                                }
+                                                out_buf.resize(next_len, 0);
+                                            }
+                                            Err(error) => {
+                                                break Err(io::Error::other(format!("{error:?}")));
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(ConnectionState::TransmitTlsData(transmit)) => {
+                                    if *out_len == 0 {
+                                        transmit.done();
+                                        Ok(2)
+                                    } else {
+                                        Ok(3)
+                                    }
+                                }
+                                Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                                    *peer_closed = true;
+                                    Ok(4)
+                                }
+                                Ok(ConnectionState::ReadEarlyData(mut red)) => {
+                                    while red.next_record().is_some() {}
+                                    Ok(2)
+                                }
+                                Ok(_) => Ok(0),
+                                Err(error) => Err(io::Error::other(error)),
+                            };
+                            stack_pos = stack_pos.saturating_add(discard).min(filled_len);
+                            match step {
+                                Ok(1) => {
+                                    if stack_pos >= filled_len
+                                        && buffer.filled().len() > initial_filled
+                                    {
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    if discard == 0 {
+                                        break;
+                                    }
+                                }
+                                Ok(2) => continue,
+                                Ok(3) => {
+                                    flush_out_needed = true;
+                                    break;
+                                }
+                                Ok(4) => return Poll::Ready(Ok(())),
+                                Ok(_) => break,
+                                Err(error) => return Poll::Ready(Err(error)),
+                            }
+                        }
+                        if stack_pos < filled_len {
+                            let rem: usize = filled_len - stack_pos;
+                            let mut pooled: Vec<u8> =
+                                take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
+                            pooled[..rem].copy_from_slice(&filled[stack_pos..filled_len]);
+                            let Self {
+                                in_buf,
+                                in_pos,
+                                in_len,
+                                ..
+                            } = this;
+                            *in_buf = pooled;
+                            *in_pos = 0;
+                            *in_len = rem;
+                        }
+                        if flush_out_needed {
+                            {
+                                let Self { needs_process, .. } = this;
+                                *needs_process = true;
+                            }
+                            match this.poll_flush_out(context) {
+                                Poll::Ready(Ok(())) => {}
+                                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                                Poll::Pending => return Poll::Pending,
+                            }
+                        }
+                        if buffer.filled().len() > initial_filled {
+                            return Poll::Ready(Ok(()));
+                        }
+                        continue;
+                    }
+                }
+            }
             let Self {
                 tcp,
                 in_buf,
@@ -560,11 +783,7 @@ where
                 needs_process,
                 ..
             } = this;
-            if in_buf.is_empty() {
-                *in_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
-                *in_pos = 0;
-                *in_len = 0;
-            } else if *in_len == in_buf.len() {
+            if *in_len == in_buf.len() {
                 if *in_pos > 0 {
                     in_buf.copy_within(*in_pos..*in_len, 0);
                     *in_len -= *in_pos;
@@ -607,7 +826,7 @@ where
                         }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "tls peer closed connection without close_notify",
+                            TLS_PEER_CLOSED_WITHOUT_CLOSE_NOTIFY,
                         )));
                     }
                     *in_len += read_len;

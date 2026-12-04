@@ -139,6 +139,27 @@ impl EtagPlugin {
         ETAG_PLUGIN.get()
     }
 
+    /// Reports whether `If-Match` precondition validation is bypassed for `request` without side effects.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `If-Match` enforcement does not apply to this request.
+    #[inline(always)]
+    pub(crate) fn is_if_match_bypassed(&self, request: &Request) -> bool {
+        let Self {
+            config, validator, ..
+        } = self;
+        if !config.get_enforce_if_match() || validator.is_none() {
+            return true;
+        }
+        let method: &Method = request.get_method();
+        method.is_get() || method.is_head() || method.is_options()
+    }
+
     /// Evaluates `If-Match` precondition on a mutating request; returns `false` when `412` must be sent.
     ///
     /// # Arguments
@@ -271,6 +292,27 @@ impl ServerHook for EtagRequestHook {
         Self
     }
 
+    /// Synchronously short-circuits unconfigured, safe-method, or validator-free requests without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed, or `None` to evaluate `If-Match` asynchronously.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = EtagPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.is_if_match_bypassed(ctx.get_request()) {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Enforces `If-Match` preconditions on mutating requests when an [`EtagValidator`] is configured.
     ///
     /// # Arguments
@@ -316,6 +358,25 @@ impl ServerHook for EtagResponseHook {
         Self
     }
 
+    /// Synchronously generates `ETag` headers and converts matching `If-None-Match` responses to `304 Not Modified`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = EtagPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let _: bool = plugin.apply_response(ctx);
+        Some(Status::Continue)
+    }
+
     /// Generates `ETag` headers and converts matching `If-None-Match` responses to `304 Not Modified`.
     ///
     /// # Arguments
@@ -328,11 +389,7 @@ impl ServerHook for EtagResponseHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = EtagPlugin::get() else {
-            return Status::Continue;
-        };
-        let _: bool = plugin.apply_response(ctx);
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

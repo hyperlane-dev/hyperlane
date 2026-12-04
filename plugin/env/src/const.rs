@@ -75,3 +75,6 @@ pub(crate) const ERR_INVALID_KEY: &str = "invalid variable name";
 
 /// Error reason for unclosed quoted value in `.env`.
 pub(crate) const ERR_UNCLOSED_QUOTE: &str = "unterminated quoted value";
+
+/// Stack buffer capacity for zero-allocation prefixed environment key lookups.
+pub(crate) const ENV_KEY_STACK_CAP: usize = 128;

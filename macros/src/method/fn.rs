@@ -43,38 +43,27 @@ pub(crate) fn methods_macro(
     position: Position,
 ) -> TokenStream {
     let methods: RequestMethods = parse_macro_input!(attr as RequestMethods);
-    let input_fn: ItemFn = parse_macro_input!(item as ItemFn);
-    let sig: &Signature = &input_fn.sig;
-    match parse_context_from_signature(sig) {
-        Ok(context) => {
-            let method_checks: Vec<proc_macro2::TokenStream> = methods
-                .methods
-                .iter()
-                .map(|method: &Ident| {
-                    let method_str: String = method.to_string();
-                    let check_fn: Ident = Ident::new(&format!("is_{method_str}"), method.span());
-                    quote! {
-                        __hyperlane_method.#check_fn()
-                    }
-                })
-                .collect();
-            inject(
-                position,
-                TokenStream::from(quote! { #input_fn }),
-                |_: &Ident, _: &Ident| {
-                    quote! {
-                        if {
-                            let __hyperlane_method: &::hyperlane::Method = #context.get_request().get_method();
-                            !(#(#method_checks)||*)
-                        } {
-                            return ::hyperlane::Status::Continue;
-                        }
-                    }
-                },
-            )
+    let method_checks: Vec<proc_macro2::TokenStream> = methods
+        .methods
+        .iter()
+        .map(|method: &Ident| {
+            let method_str: String = method.to_string();
+            let check_fn: Ident = Ident::new(&format!("is_{method_str}"), method.span());
+            quote! {
+                __hyperlane_method.#check_fn()
+            }
+        })
+        .collect();
+    inject(position, item, |context: &Ident, _: &Ident| {
+        quote! {
+            if {
+                let __hyperlane_method: &::hyperlane::Method = #context.get_request().get_method();
+                !(#(#method_checks)||*)
+            } {
+                return ::hyperlane::Status::Continue;
+            }
         }
-        Err(err) => err.to_compile_error().into(),
-    }
+    })
 }
 
 /// Implements an HTTP method macro.

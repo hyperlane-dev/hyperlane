@@ -885,6 +885,35 @@ impl ServerHook for ConcurrencyRequestHook {
             }
         }
     }
+
+    /// Synchronous fast path avoiding future construction when unconfigured, exempt, or admitted without queueing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when handled synchronously, or `None` to await queue/shedding.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = ConcurrencyPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let limiter: &ConcurrencyLimiter = plugin.get_limiter();
+        let path: &str = ctx.get_request().get_path();
+        if limiter.is_path_exempt(path) {
+            return Some(Status::Continue);
+        }
+        if !limiter.has_wait_queue()
+            && let Ok(permit) = limiter.try_acquire(path)
+        {
+            ctx.set_attribute(ATTR_CONCURRENCY_PERMIT, permit);
+            return Some(Status::Continue);
+        }
+        None
+    }
 }
 
 /// Implements [`ServerHook`] for [`ConcurrencyResponseHook`].
@@ -915,6 +944,9 @@ impl ServerHook for ConcurrencyResponseHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        if ConcurrencyPlugin::get().is_none() {
+            return Status::Continue;
+        }
         if let Some(permit) =
             ctx.try_get_attribute_ref::<ConcurrencyPermit, _>(ATTR_CONCURRENCY_PERMIT)
         {
@@ -922,5 +954,29 @@ impl ServerHook for ConcurrencyResponseHook {
             ctx.remove_attribute(ATTR_CONCURRENCY_PERMIT);
         }
         Status::Continue
+    }
+
+    /// Releases any held concurrency permit synchronously without constructing a future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if ConcurrencyPlugin::get().is_none() {
+            return Some(Status::Continue);
+        }
+        if let Some(permit) =
+            ctx.try_get_attribute_ref::<ConcurrencyPermit, _>(ATTR_CONCURRENCY_PERMIT)
+        {
+            permit.release();
+            ctx.remove_attribute(ATTR_CONCURRENCY_PERMIT);
+        }
+        Some(Status::Continue)
     }
 }

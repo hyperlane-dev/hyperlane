@@ -97,6 +97,54 @@ pub(crate) fn request_body_json_macro(
     })
 }
 
+/// Preformats a plain ASCII compile-time attribute key literal into `"External(\"<key>\")"`.
+///
+/// # Arguments
+///
+/// - `&Expr` - Candidate key expression.
+///
+/// # Returns
+///
+/// - `Option<String>` - Preformatted map key when safe for direct lookup.
+fn try_preformat_external_attr_key(key_expr: &Expr) -> Option<String> {
+    let Expr::Lit(expr_lit) = key_expr else {
+        return None;
+    };
+    let Lit::Str(lit_str) = &expr_lit.lit else {
+        return None;
+    };
+    let raw: String = lit_str.value();
+    if raw.starts_with("__") {
+        return None;
+    }
+    if !raw
+        .bytes()
+        .all(|b: u8| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+    {
+        return None;
+    }
+    Some(format!("External(\"{raw}\")"))
+}
+
+/// Lowers a compile-time string literal header key to lowercase to hit the O(1) lookup path.
+///
+/// # Arguments
+///
+/// - `&Expr` - Candidate header key expression.
+///
+/// # Returns
+///
+/// - `proc_macro2::TokenStream` - Lowercased string literal or original expression tokens.
+fn lower_header_key_tokens(key_expr: &Expr) -> proc_macro2::TokenStream {
+    if let Expr::Lit(expr_lit) = key_expr
+        && let Lit::Str(lit_str) = &expr_lit.lit
+    {
+        let lowered: String = lit_str.value().to_ascii_lowercase();
+        return quote! { #lowered };
+    }
+    quote! { #key_expr }
+}
+
 /// Gets request attribute by key and assigns to specified variable.
 /// Supports both single and multiple attribute extraction.
 ///
@@ -120,8 +168,20 @@ pub(crate) fn try_get_attribute_macro(
             .params
             .iter()
             .map(|(key_name, variable, type_name): &(Expr, Ident, Type)| {
-                quote! {
-                    let #variable: Option<#type_name> = #context.try_get_attribute(&#key_name);
+                if let Some(preformatted) = try_preformat_external_attr_key(key_name) {
+                    quote! {
+                        let #variable: Option<#type_name> = #context
+                            .get_attributes()
+                            .get(#preformatted)
+                            .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
+                                __hyperlane_attr.downcast_ref::<#type_name>()
+                            })
+                            .cloned();
+                    }
+                } else {
+                    quote! {
+                        let #variable: Option<#type_name> = #context.try_get_attribute(&#key_name);
+                    }
                 }
             })
             .collect();
@@ -154,8 +214,21 @@ pub(crate) fn attribute_macro(
             .params
             .iter()
             .map(|(key_name, variable, type_name): &(Expr, Ident, Type)| {
-                quote! {
-                    let #variable: #type_name = #context.get_attribute(&#key_name);
+                if let Some(preformatted) = try_preformat_external_attr_key(key_name) {
+                    quote! {
+                        let #variable: #type_name = #context
+                            .get_attributes()
+                            .get(#preformatted)
+                            .and_then(|__hyperlane_attr: &::hyperlane::ArcAnySendSync| {
+                                __hyperlane_attr.downcast_ref::<#type_name>()
+                            })
+                            .cloned()
+                            .unwrap();
+                    }
+                } else {
+                    quote! {
+                        let #variable: #type_name = #context.get_attribute(&#key_name);
+                    }
                 }
             })
             .collect();
@@ -537,11 +610,16 @@ pub(crate) fn try_get_request_header_macro(
 ) -> TokenStream {
     let multi_header: MultiHeaderData = parse_macro_input!(attr as MultiHeaderData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_header.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#key_name);
-            }
-        }).collect();
+        let statements: Vec<proc_macro2::TokenStream> = multi_header
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                let lowered: proc_macro2::TokenStream = lower_header_key_tokens(key_name);
+                quote! {
+                    let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#lowered);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -567,11 +645,16 @@ pub(crate) fn request_header_macro(
 ) -> TokenStream {
     let multi_header: MultiHeaderData = parse_macro_input!(attr as MultiHeaderData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_header.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: ::std::string::String = #context.get_request().get_header_back(#key_name);
-            }
-        }).collect();
+        let statements: Vec<proc_macro2::TokenStream> = multi_header
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                let lowered: proc_macro2::TokenStream = lower_header_key_tokens(key_name);
+                quote! {
+                    let #variable: ::std::string::String = #context.get_request().get_header_back(#lowered);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -628,11 +711,45 @@ pub(crate) fn try_get_request_cookie_macro(
 ) -> TokenStream {
     let multi_cookie: MultiCookieData = parse_macro_input!(attr as MultiCookieData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_cookie.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: Option<::std::string::String> = #context.get_request().try_get_cookie(#key_name);
-            }
-        }).collect();
+        if multi_cookie.params.len() >= 2 {
+            let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+                .params
+                .iter()
+                .map(|(key_name, variable): &(Expr, Ident)| {
+                    quote! {
+                        let #variable: Option<::std::string::String> =
+                            __hyperlane_cookie_values.and_then(
+                                |__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| {
+                                    let __hyperlane_key: &str =
+                                        ::core::convert::AsRef::<str>::as_ref(&#key_name);
+                                    for __hyperlane_hdr in __hyperlane_vals {
+                                        if let Some(__hyperlane_found) =
+                                            ::hyperlane::Cookie::find_value(__hyperlane_hdr, __hyperlane_key)
+                                        {
+                                            return Some(::std::borrow::ToOwned::to_owned(__hyperlane_found));
+                                        }
+                                    }
+                                    None
+                                },
+                            );
+                    }
+                })
+                .collect();
+            return quote! {
+                let __hyperlane_cookie_values: Option<&::std::collections::VecDeque<::std::string::String>> =
+                    #context.get_request().get_headers().get(::hyperlane::COOKIE);
+                #(#statements)*
+            };
+        }
+        let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                quote! {
+                    let #variable: Option<::std::string::String> = #context.get_request().try_get_cookie(#key_name);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }
@@ -658,11 +775,47 @@ pub(crate) fn request_cookie_macro(
 ) -> TokenStream {
     let multi_cookie: MultiCookieData = parse_macro_input!(attr as MultiCookieData);
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_cookie.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
-            quote! {
-                let #variable: ::std::string::String = #context.get_request().get_cookie(#key_name);
-            }
-        }).collect();
+        if multi_cookie.params.len() >= 2 {
+            let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+                .params
+                .iter()
+                .map(|(key_name, variable): &(Expr, Ident)| {
+                    quote! {
+                        let #variable: ::std::string::String =
+                            __hyperlane_cookie_values
+                                .and_then(
+                                    |__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| {
+                                        let __hyperlane_key: &str =
+                                            ::core::convert::AsRef::<str>::as_ref(&#key_name);
+                                        for __hyperlane_hdr in __hyperlane_vals {
+                                            if let Some(__hyperlane_found) =
+                                                ::hyperlane::Cookie::find_value(__hyperlane_hdr, __hyperlane_key)
+                                            {
+                                                return Some(::std::borrow::ToOwned::to_owned(__hyperlane_found));
+                                            }
+                                        }
+                                        None
+                                    },
+                                )
+                                .unwrap();
+                    }
+                })
+                .collect();
+            return quote! {
+                let __hyperlane_cookie_values: Option<&::std::collections::VecDeque<::std::string::String>> =
+                    #context.get_request().get_headers().get(::hyperlane::COOKIE);
+                #(#statements)*
+            };
+        }
+        let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+            .params
+            .iter()
+            .map(|(key_name, variable): &(Expr, Ident)| {
+                quote! {
+                    let #variable: ::std::string::String = #context.get_request().get_cookie(#key_name);
+                }
+            })
+            .collect();
         quote! {
             #(#statements)*
         }

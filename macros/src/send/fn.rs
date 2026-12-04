@@ -75,9 +75,7 @@ pub(crate) fn send_macro(attr: TokenStream, item: TokenStream, position: Positio
             }
             None => {
                 quote! {
-                    if #context.try_send_response(#stream).await.is_err() {
-                        #stream.send(b"\0").await;
-                    }
+                    let _: () = #context.try_send_response(#stream).await.unwrap();
                 }
             }
         },

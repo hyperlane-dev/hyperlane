@@ -334,6 +334,25 @@ impl MetricsConfig {
     }
 }
 
+/// Inherent constructors for [`BuiltinMetricsShard`].
+impl BuiltinMetricsShard {
+    /// Creates a zero-initialized cache-line-aligned [`BuiltinMetricsShard`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Zeroed shard.
+    pub(crate) fn new() -> Self {
+        Self {
+            status_class_counts: from_fn(|_: usize| AtomicU64::new(0)),
+            in_flight: AtomicI64::new(0),
+            response_bytes_total: AtomicU64::new(0),
+            duration_buckets: from_fn(|_: usize| AtomicU64::new(0)),
+            duration_count: AtomicU64::new(0),
+            duration_nanos_sum: AtomicU64::new(0),
+        }
+    }
+}
+
 /// Default construction for [`MetricsRegistry`].
 impl Default for MetricsRegistry {
     /// Constructs a default [`MetricsRegistry`] under namespace `"hyperlane"`.
@@ -358,7 +377,6 @@ impl MetricsRegistry {
         N: Into<String>,
     {
         let ns: String = namespace.into();
-        let duration_seconds: Histogram = Histogram::new(&DEFAULT_LATENCY_BUCKETS);
         let prom_req_header: String = format!(
             "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class.\n# TYPE {ns}_http_requests_total counter\n"
         );
@@ -377,10 +395,9 @@ impl MetricsRegistry {
         let dur_name: String = format!("{ns}_http_request_duration_seconds");
         let prom_dur_header: String =
             format!("# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n");
-        let prom_dur_bucket_prefixes: Box<[String]> = duration_seconds
-            .bound_labels
+        let prom_dur_bucket_prefixes: Box<[String]> = DEFAULT_LATENCY_BUCKETS
             .iter()
-            .map(|label: &String| format!("{dur_name}_bucket{{le=\"{label}\"}} "))
+            .map(|bound: &f64| format!("{dur_name}_bucket{{le=\"{bound}\"}} "))
             .collect::<Vec<String>>()
             .into_boxed_slice();
         let prom_dur_inf_prefix: String = format!("{dur_name}_bucket{{le=\"+Inf\"}} ");
@@ -405,6 +422,8 @@ impl MetricsRegistry {
         for bucket_prefix in prom_dur_bucket_prefixes.iter() {
             builtin_est_bytes += bucket_prefix.len() + PROM_EST_DIGITS_PER_LINE;
         }
+        let builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| BuiltinMetricsShard::new()));
         Self {
             inner: Arc::new(MetricsRegistryInner {
                 builtin_est_bytes,
@@ -417,17 +436,8 @@ impl MetricsRegistry {
                 prom_dur_inf_prefix,
                 prom_dur_sum_prefix,
                 prom_dur_count_prefix,
-                status_class_counts: [
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                    Counter::new(),
-                ],
-                in_flight: Gauge::new(),
-                response_bytes_total: Counter::new(),
-                duration_seconds,
+                builtin_shards,
+                duration_extra_sum_bits: AtomicU64::new(0.0_f64.to_bits()),
                 custom_counter_count: AtomicUsize::new(0),
                 custom_gauge_count: AtomicUsize::new(0),
                 custom_histogram_count: AtomicUsize::new(0),
@@ -607,7 +617,49 @@ impl MetricsRegistry {
     #[inline(always)]
     pub fn record_request_start(&self) {
         let Self { inner } = self;
-        inner.in_flight.inc();
+        inner.builtin_shards[worker_metrics_shard_index()]
+            .in_flight
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a completed HTTP exchange directly from integer nanoseconds without float or CAS loops.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - HTTP status code.
+    /// - `usize` - Response body length in bytes.
+    /// - `u64` - Request duration in integer nanoseconds.
+    #[inline]
+    pub(crate) fn record_request_finish_nanos(
+        &self,
+        status_code: usize,
+        response_bytes: usize,
+        duration_ns: u64,
+    ) {
+        let Self { inner } = self;
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        shard.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let class_idx: usize = match status_code / 100 {
+            2 => 1,
+            4 => 3,
+            3 => 2,
+            5 => 4,
+            1 => 0,
+            _ => 5,
+        };
+        shard.status_class_counts[class_idx].fetch_add(1, Ordering::Relaxed);
+        shard
+            .response_bytes_total
+            .fetch_add(response_bytes as u64, Ordering::Relaxed);
+        let mut bucket_idx: usize = 0;
+        for &bound_ns in &DEFAULT_LATENCY_BUCKETS_NS {
+            bucket_idx += usize::from(bound_ns < duration_ns);
+        }
+        shard.duration_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
+        shard.duration_count.fetch_add(1, Ordering::Relaxed);
+        shard
+            .duration_nanos_sum
+            .fetch_add(duration_ns, Ordering::Relaxed);
     }
 
     /// Records a completed HTTP exchange in lock-free built-in counters and latency histogram.
@@ -625,7 +677,8 @@ impl MetricsRegistry {
         duration_secs: f64,
     ) {
         let Self { inner } = self;
-        inner.in_flight.dec();
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         let class_idx: usize = match status_code / 100 {
             2 => 1,
             4 => 3,
@@ -634,9 +687,24 @@ impl MetricsRegistry {
             1 => 0,
             _ => 5,
         };
-        inner.status_class_counts[class_idx].inc();
-        inner.response_bytes_total.inc_by(response_bytes as u64);
-        inner.duration_seconds.observe(duration_secs);
+        shard.status_class_counts[class_idx].fetch_add(1, Ordering::Relaxed);
+        shard
+            .response_bytes_total
+            .fetch_add(response_bytes as u64, Ordering::Relaxed);
+        if duration_secs.is_finite() {
+            let mut bucket_idx: usize = 0;
+            for &bound in &DEFAULT_LATENCY_BUCKETS {
+                bucket_idx += usize::from(bound < duration_secs);
+            }
+            shard.duration_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
+            shard.duration_count.fetch_add(1, Ordering::Relaxed);
+            if (0.0..MAX_SHARD_DURATION_SECS).contains(&duration_secs) {
+                let nanos: u64 = (duration_secs * NANOS_PER_SEC_F64) as u64;
+                shard.duration_nanos_sum.fetch_add(nanos, Ordering::Relaxed);
+            } else {
+                atomic_f64_add(&inner.duration_extra_sum_bits, duration_secs);
+            }
+        }
     }
 
     /// Returns total HTTP requests observed across all status classes.
@@ -647,7 +715,13 @@ impl MetricsRegistry {
     #[inline]
     pub fn total_http_requests(&self) -> u64 {
         let Self { inner } = self;
-        inner.status_class_counts.iter().map(Counter::get).sum()
+        let mut total: u64 = 0;
+        for shard in inner.builtin_shards.iter() {
+            for counter in &shard.status_class_counts {
+                total = total.wrapping_add(counter.load(Ordering::Relaxed));
+            }
+        }
+        total
     }
 
     /// Renders all built-in and custom metrics into Prometheus text exposition format 0.0.4.
@@ -660,27 +734,88 @@ impl MetricsRegistry {
         let capacity: usize =
             inner.builtin_est_bytes + inner.custom_est_bytes.load(Ordering::Relaxed);
         let mut out: String = String::with_capacity(capacity);
+        let mut status_totals: [u64; 6] = [0; 6];
+        let mut in_flight_total: i64 = 0;
+        let mut resp_bytes_total: u64 = 0;
+        let mut bucket_totals: [u64; 12] = [0; 12];
+        let mut dur_count_total: u64 = 0;
+        let mut dur_nanos_total: u128 = 0;
+        for shard in inner.builtin_shards.iter() {
+            for idx in 0..6 {
+                status_totals[idx] = status_totals[idx]
+                    .wrapping_add(shard.status_class_counts[idx].load(Ordering::Relaxed));
+            }
+            in_flight_total = in_flight_total.wrapping_add(shard.in_flight.load(Ordering::Relaxed));
+            resp_bytes_total =
+                resp_bytes_total.wrapping_add(shard.response_bytes_total.load(Ordering::Relaxed));
+            for idx in 0..12 {
+                bucket_totals[idx] = bucket_totals[idx]
+                    .wrapping_add(shard.duration_buckets[idx].load(Ordering::Relaxed));
+            }
+            dur_count_total =
+                dur_count_total.wrapping_add(shard.duration_count.load(Ordering::Relaxed));
+            dur_nanos_total = dur_nanos_total
+                .wrapping_add(u128::from(shard.duration_nanos_sum.load(Ordering::Relaxed)));
+        }
+        let dur_sum_secs: f64 = ((dur_nanos_total as f64) / NANOS_PER_SEC_F64)
+            + f64::from_bits(inner.duration_extra_sum_bits.load(Ordering::Relaxed));
         out.push_str(&inner.prom_req_header);
-        for (line_prefix, counter) in inner
-            .prom_req_lines
-            .iter()
-            .zip(inner.status_class_counts.iter())
-        {
+        for (line_prefix, count) in inner.prom_req_lines.iter().zip(status_totals.iter()) {
             out.push_str(line_prefix);
-            push_u64_nl(counter.get(), &mut out);
+            push_u64_nl(*count, &mut out);
         }
         out.push_str(&inner.prom_in_flight_prefix);
-        push_i64_nl(inner.in_flight.get(), &mut out);
+        push_i64_nl(in_flight_total, &mut out);
         out.push_str(&inner.prom_resp_bytes_prefix);
-        push_u64_nl(inner.response_bytes_total.get(), &mut out);
-        inner.duration_seconds.write_prometheus_preformatted(
-            &inner.prom_dur_header,
-            &inner.prom_dur_bucket_prefixes,
-            &inner.prom_dur_inf_prefix,
-            &inner.prom_dur_sum_prefix,
-            &inner.prom_dur_count_prefix,
-            &mut out,
-        );
+        push_u64_nl(resp_bytes_total, &mut out);
+        out.push_str(&inner.prom_dur_header);
+        let mut cumulative: u64 = 0;
+        let mut num_buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+        let mut num_start: usize = INT_STACK_BUF_LEN;
+        let mut formatted_val: u64 = 0;
+        for (bucket_prefix, bucket_count) in inner
+            .prom_dur_bucket_prefixes
+            .iter()
+            .zip(bucket_totals.iter())
+        {
+            cumulative = cumulative.wrapping_add(*bucket_count);
+            out.push_str(bucket_prefix);
+            if cumulative < 100 {
+                out.push_str(PROM_DEC_0_99_NL[cumulative as usize]);
+            } else {
+                if cumulative != formatted_val {
+                    num_start = format_u64_nl_into(cumulative, &mut num_buf);
+                    formatted_val = cumulative;
+                }
+                if let Ok(text) = from_utf8(&num_buf[num_start..]) {
+                    out.push_str(text);
+                }
+            }
+        }
+        out.push_str(&inner.prom_dur_inf_prefix);
+        if dur_count_total < 100 {
+            let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
+            out.push_str(total_str);
+            out.push_str(&inner.prom_dur_sum_prefix);
+            push_f64_nl(dur_sum_secs, &mut out);
+            out.push_str(&inner.prom_dur_count_prefix);
+            out.push_str(total_str);
+        } else {
+            if dur_count_total != formatted_val {
+                num_start = format_u64_nl_into(dur_count_total, &mut num_buf);
+            }
+            if let Ok(text) = from_utf8(&num_buf[num_start..]) {
+                out.push_str(text);
+                out.push_str(&inner.prom_dur_sum_prefix);
+                push_f64_nl(dur_sum_secs, &mut out);
+                out.push_str(&inner.prom_dur_count_prefix);
+                out.push_str(text);
+            } else {
+                out.push_str(&inner.prom_dur_sum_prefix);
+                push_f64_nl(dur_sum_secs, &mut out);
+                out.push_str(&inner.prom_dur_count_prefix);
+            }
+        }
         if inner.custom_counter_count.load(Ordering::Acquire) != 0
             && let Ok(counters) = inner.custom_counters.read()
         {
@@ -793,6 +928,29 @@ impl ServerHook for MetricsRequestHook {
         Self
     }
 
+    /// Synchronously handles normal non-scrape requests and unconfigured pass-through without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for pass-through/normal requests, or `None` for `/metrics` scrapes.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = MetricsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if ctx.get_request().get_path() == plugin.get_config().get_endpoint() {
+            return None;
+        }
+        plugin.get_registry().record_request_start();
+        put_metrics_started_at(ctx, Instant::now());
+        Some(Status::Continue)
+    }
+
     /// Answers `/metrics` scrapes or starts request timing and increments in-flight gauge.
     ///
     /// # Arguments
@@ -830,7 +988,7 @@ impl ServerHook for MetricsRequestHook {
             return Status::Reject;
         }
         plugin.get_registry().record_request_start();
-        ctx.set_attribute(ATTR_METRICS_STARTED_AT, Instant::now());
+        put_metrics_started_at(ctx, Instant::now());
         Status::Continue
     }
 }
@@ -852,6 +1010,33 @@ impl ServerHook for MetricsResponseHook {
         Self
     }
 
+    /// Synchronously records HTTP status class, response bytes, and integer-nanosecond latency without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = MetricsPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let Some(started_at) = get_metrics_started_at(ctx) else {
+            return Some(Status::Continue);
+        };
+        let status: usize = ctx.get_response().get_status_code();
+        let bytes: usize = ctx.get_response().get_body().len();
+        let duration_ns: u64 = started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        plugin
+            .get_registry()
+            .record_request_finish_nanos(status, bytes, duration_ns);
+        Some(Status::Continue)
+    }
+
     /// Records HTTP status class, response payload bytes, and latency histogram observation.
     ///
     /// # Arguments
@@ -863,20 +1048,7 @@ impl ServerHook for MetricsResponseHook {
     /// # Returns
     ///
     /// - `Status` - Always `Status::Continue`.
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = MetricsPlugin::get() else {
-            return Status::Continue;
-        };
-        let Some(started_at) = ctx.try_get_attribute_ref::<Instant, _>(ATTR_METRICS_STARTED_AT)
-        else {
-            return Status::Continue;
-        };
-        let status: usize = ctx.get_response().get_status_code();
-        let bytes: usize = ctx.get_response().get_body().len();
-        let duration_secs: f64 = started_at.elapsed().as_secs_f64();
-        plugin
-            .get_registry()
-            .record_request_finish(status, bytes, duration_secs);
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

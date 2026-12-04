@@ -26,7 +26,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     fs, io,
     path::Path,
-    str::{Chars, FromStr},
+    str::{Chars, FromStr, from_utf8},
     sync::OnceLock,
     time::Duration,
 };

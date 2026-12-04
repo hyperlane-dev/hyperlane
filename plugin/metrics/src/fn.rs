@@ -176,3 +176,66 @@ pub(crate) fn atomic_f64_add(target: &AtomicU64, delta: f64) {
         }
     }
 }
+
+/// Returns a stable per-thread shard index in `0..METRICS_SHARD_COUNT`.
+///
+/// # Returns
+///
+/// - `usize` - Thread-local built-in metrics shard index.
+#[inline(always)]
+pub(crate) fn worker_metrics_shard_index() -> usize {
+    WORKER_METRICS_SHARD.with(|slot: &Cell<usize>| {
+        let current: usize = slot.get();
+        if current != usize::MAX {
+            return current;
+        }
+        let assigned: usize =
+            METRICS_NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed) & METRICS_SHARD_MASK;
+        slot.set(assigned);
+        assigned
+    })
+}
+
+/// Stores the request entry `Instant` in `ctx`, reusing any unique existing `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Incoming request context.
+/// - `Instant` - Request start timestamp.
+#[inline(always)]
+pub(crate) fn put_metrics_started_at(ctx: &mut Context, started: Instant) {
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_METRICS_STARTED_AT_MAP_KEY)
+    {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Instant>()
+        {
+            *existing = started;
+            return;
+        }
+        *slot = Arc::new(started);
+        return;
+    }
+    ctx.get_mut_attributes().insert(
+        ATTR_METRICS_STARTED_AT_MAP_KEY.to_owned(),
+        Arc::new(started),
+    );
+}
+
+/// Reads the request entry `Instant` from `ctx` without key formatting or allocation.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<Instant>` - Stored request start timestamp, if present.
+#[inline(always)]
+pub(crate) fn get_metrics_started_at(ctx: &Context) -> Option<Instant> {
+    ctx.get_attributes()
+        .get(ATTR_METRICS_STARTED_AT_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
+        .copied()
+}

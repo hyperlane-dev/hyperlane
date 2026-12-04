@@ -55,7 +55,7 @@ pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) -> bool {
             compress_raw_with_state(&mut compressor, data, out)
         } else {
             let mut compressor: flate2::Compress =
-                flate2::Compress::new(Compression::default(), false);
+                flate2::Compress::new(Compression::new(DEFLATE_DEFAULT_LEVEL), false);
             compress_raw_with_state(&mut compressor, data, out)
         }
     })

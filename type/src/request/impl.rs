@@ -551,41 +551,42 @@ impl Request {
         }
     }
 
-    /// Parses a query string into key-value pairs in the given map with an upper entry bound.
-    ///
-    /// Expects format "key1=value1&key2=value2". Empty values are allowed, and a
-    /// key that repeats keeps every value instead of letting the last one win.
-    /// The target map is expected to be empty; entries are inserted without
-    /// reallocating the map when it already has sufficient capacity.
+    /// Parses query parameters into the destination map using an already-borrowed worker-local entry pool.
     ///
     /// # Arguments
     ///
-    /// - `&str` - The query string to parse.
-    /// - `&mut RequestQuerys` - The map to insert parsed parameters into.
+    /// - `&str` - The raw query string without a leading `?`.
+    /// - `&mut RequestQuerys` - Destination query parameter map.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Borrowed worker-local entry pool.
     /// - `usize` - The maximum allowed number of query parameters (`usize::MAX` disables the cap).
     ///
     /// # Returns
     ///
     /// - `Result<(), RequestError>` - Ok on success, or `QueryTooLong` when the limit is exceeded.
     #[inline(always)]
-    pub(crate) fn fill_http_querys(
+    fn fill_http_querys_from_pool(
         query: &str,
         querys: &mut RequestQuerys,
+        pool: &mut Vec<(String, VecDeque<String>)>,
         max_count: usize,
     ) -> Result<(), RequestError> {
         if query.is_empty() {
             return Ok(());
         }
+        if querys.capacity() == 0 {
+            querys.reserve(4);
+        }
         let mut count: usize = 0;
-        for pair in query.split(AND) {
-            if let Some((key, value)) = pair.split_once(EQUAL) {
+        for pair in query.split(AND_U8 as char) {
+            if let Some((key, value)) = pair.split_once(EQUAL_U8 as char) {
                 if !key.is_empty() {
                     count += 1;
                     if count > max_count {
                         return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
                     }
-                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
-                        take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
+                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
+                        .pop()
+                        .unwrap_or_else(|| (String::new(), VecDeque::new()));
                     pooled_key.clear();
                     pooled_key.push_str(key);
                     match querys.entry(pooled_key) {
@@ -595,6 +596,11 @@ impl Request {
                             val_slot.clear();
                             val_slot.push_str(value);
                             occupied.get_mut().push_back(val_slot);
+                            if pooled_values.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
+                                && pool.len() < MAX_POOLED_HEADER_ENTRIES
+                            {
+                                pool.push((String::new(), pooled_values));
+                            }
                         }
                         Entry::Vacant(vacant) => {
                             if pooled_values.len() == 1 {
@@ -624,8 +630,9 @@ impl Request {
                 if count > max_count {
                     return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
                 }
-                let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
-                    take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
+                let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
+                    .pop()
+                    .unwrap_or_else(|| (String::new(), VecDeque::new()));
                 pooled_key.clear();
                 pooled_key.push_str(pair);
                 pooled_values.clear();
@@ -633,6 +640,34 @@ impl Request {
             }
         }
         Ok(())
+    }
+
+    /// Parses an HTTP query string into `querys` using the thread-local entry pool.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw query string without the leading `?`.
+    /// - `&mut RequestQuerys` - Destination query parameter map.
+    /// - `usize` - Maximum number of query entries allowed.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), RequestError>` - `Ok(())` when parsed within bounds, or a [`RequestError`].
+    #[inline(always)]
+    pub(crate) fn fill_http_querys(
+        query: &str,
+        querys: &mut RequestQuerys,
+        max_count: usize,
+    ) -> Result<(), RequestError> {
+        if query.is_empty() {
+            return Ok(());
+        }
+        HEADER_ENTRY_POOL.with(
+            |pool: &RefCell<Vec<(String, VecDeque<String>)>>| -> Result<(), RequestError> {
+                let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+                Self::fill_http_querys_from_pool(query, querys, &mut pool, max_count)
+            },
+        )
     }
 
     /// Checks if the header count exceeds the maximum allowed.
@@ -788,12 +823,12 @@ impl Request {
         } else {
             HTTP_MAX_QUERY_PARAM_COUNT
         };
-        Self::fill_http_querys(query, self.get_mut_querys(), max_query_count)?;
         let path_slice: &str = Self::get_http_path(full_path, query_index, hash_index);
         self.get_mut_path().push_str(path_slice);
         self.set_version(version);
         self.set_method(method);
         let Request {
+            querys,
             headers,
             host,
             version,
@@ -810,9 +845,15 @@ impl Request {
         let mut host_seen: bool = false;
         let mut pos: usize = first_line_end;
         let mut incomplete_head: bool = false;
+        if headers.capacity() == 0 {
+            headers.reserve(8);
+        }
         let header_result: Result<(), RequestError> = HEADER_ENTRY_POOL.with(
             |pool: &RefCell<Vec<(String, VecDeque<String>)>>| -> Result<(), RequestError> {
                 let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+                if !query.is_empty() {
+                    Self::fill_http_querys_from_pool(query, querys, &mut pool, max_query_count)?;
+                }
                 loop {
                     let rest: &[u8] = &buffer[pos..];
                     let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
@@ -1117,9 +1158,22 @@ impl Request {
             .pop()
             .unwrap_or_else(|| (String::new(), VecDeque::new()));
         name.clear();
-        name.push_str(key);
         if has_upper {
-            name.make_ascii_lowercase();
+            let bytes: &[u8] = key.as_bytes();
+            let len: usize = bytes.len();
+            // SAFETY: `bytes` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
+            let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
+            name_vec.reserve(len);
+            let dst: *mut u8 = name_vec.as_mut_ptr();
+            // SAFETY: `name_vec` is empty with capacity `>= len`, so `0..len` writes are valid and fully initialized before `set_len`.
+            unsafe {
+                for (idx, &byte) in bytes.iter().enumerate() {
+                    dst.add(idx).write(byte.to_ascii_lowercase());
+                }
+                name_vec.set_len(len);
+            }
+        } else {
+            name.push_str(key);
         }
         match headers.entry(name) {
             Entry::Occupied(mut occupied) => {
@@ -1915,7 +1969,10 @@ impl Request {
     /// - `bool` - Whether WebSocket upgrade is enabled.
     #[inline(always)]
     pub fn is_ws_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_ws()
+        self.get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .is_some_and(|value: &String| value.eq_ignore_ascii_case(WEBSOCKET))
     }
 
     /// Checks whether the request declares a `multipart/form-data` body.
@@ -2053,7 +2110,10 @@ impl Request {
     /// - `bool` - Whether the upgrade type is h2c.
     #[inline(always)]
     pub fn is_h2c_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_h2c()
+        self.get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .is_some_and(|value: &String| value.eq_ignore_ascii_case(H2C_LOWERCASE))
     }
 
     /// Checks if the current upgrade type is TLS (any version).
@@ -2063,7 +2123,14 @@ impl Request {
     /// - `bool` - Whether the upgrade type is TLS.
     #[inline(always)]
     pub fn is_tls_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_tls()
+        self.get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .is_some_and(|value: &String| {
+                value.len() >= TLS_LOWERCASE.len()
+                    && value.as_bytes()[..TLS_LOWERCASE.len()]
+                        .eq_ignore_ascii_case(TLS_LOWERCASE.as_bytes())
+            })
     }
 
     /// Checks whether the upgrade type is unknown.
@@ -2073,7 +2140,19 @@ impl Request {
     /// - `bool` - Whether the upgrade type is unknown.
     #[inline(always)]
     pub fn is_unknown_upgrade_type(&self) -> bool {
-        self.get_upgrade_type().is_unknown()
+        let Some(value) = self
+            .get_headers()
+            .get(UPGRADE)
+            .and_then(|values: &VecDeque<String>| values.back())
+        else {
+            return true;
+        };
+        if value.eq_ignore_ascii_case(WEBSOCKET) || value.eq_ignore_ascii_case(H2C_LOWERCASE) {
+            return false;
+        }
+        !(value.len() >= TLS_LOWERCASE.len()
+            && value.as_bytes()[..TLS_LOWERCASE.len()]
+                .eq_ignore_ascii_case(TLS_LOWERCASE.as_bytes()))
     }
 
     /// Determines if a keep-alive connection should be enabled for this request.
@@ -2093,14 +2172,17 @@ impl Request {
     /// - `bool` - Whether keep-alive should be enabled.
     #[inline(always)]
     pub fn is_enable_keep_alive(&self) -> bool {
-        if let Some(values) = self.get_headers().get(CONNECTION) {
+        let headers: &RequestHeaders = self.get_headers();
+        if !headers.is_empty()
+            && let Some(values) = headers.get(CONNECTION)
+        {
             let mut has_keep_alive: bool = false;
             for header_value in values {
                 if header_value == KEEP_ALIVE {
                     has_keep_alive = true;
                     continue;
                 }
-                for token in header_value.split(COMMA) {
+                for token in header_value.split(COMMA_U8 as char) {
                     let token: &str = token.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
                     if token.eq_ignore_ascii_case(CLOSE) {
                         return self.is_ws_upgrade_type();

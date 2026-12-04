@@ -31,9 +31,6 @@ pub(crate) const AGE_STACK_BUF_LEN: usize = 20;
 /// Fast-path stack wire assembly capacity for small HTTP/1.1 cache hit responses.
 pub(crate) const CACHE_WIRE_FAST_STACK_CAP: usize = 512;
 
-/// Maximum prebuilt HTTP/1.1 cache hit response length assembled on the stack without heap allocation.
-pub(crate) const CACHE_WIRE_STACK_CAP: usize = 4096;
-
 /// FNV-1a 64-bit offset basis used for fast cache shard selection.
 pub(crate) const CACHE_FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 

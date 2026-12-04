@@ -242,6 +242,46 @@ impl ServerHook for CompressMiddleware {
         }
         Status::Continue
     }
+
+    /// Negotiates content coding synchronously without constructing a future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let response: &Response = ctx.get_response();
+        if has_no_body(response.get_status_code())
+            || response.get_body().len() < Self::config().get_min_length()
+        {
+            return Some(Status::Continue);
+        }
+        let Some(coding) = Self::negotiated_coding(ctx.get_request()) else {
+            return Some(Status::Continue);
+        };
+        let state: u8 = inspect_response_for_compress(ctx.get_response());
+        if state == COMPRESS_STATE_SKIP {
+            return Some(Status::Continue);
+        }
+        let response_mut: &mut Response = ctx.get_mut_response();
+        if state == COMPRESS_STATE_SET_VARY {
+            response_mut.set_headers_batch(&[
+                (CONTENT_ENCODING, coding.as_str()),
+                (VARY, VARY_ACCEPT_ENCODING),
+            ]);
+        } else if state == COMPRESS_STATE_ADD_VARY {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+            response_mut.add_header(VARY, VARY_ACCEPT_ENCODING);
+        } else {
+            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
+        }
+        Some(Status::Continue)
+    }
 }
 
 /// Inherent implementation of [`EntityTag`].
@@ -489,5 +529,43 @@ impl ServerHook for ConditionalMiddleware {
             response.get_mut_body().clear();
         }
         Status::Continue
+    }
+
+    /// Evaluates conditional validators synchronously without constructing a future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let method: &Method = ctx.get_request().get_method();
+        if !method.is_get() && !method.is_head() {
+            return Some(Status::Continue);
+        }
+        let status_code: usize = ctx.get_response().get_status_code();
+        if !(200..300).contains(&status_code) || has_no_body(status_code) {
+            return Some(Status::Continue);
+        }
+        let matched: bool = if let Some(existing) = Self::existing_etag(ctx.get_response()) {
+            matches_if_none_match_fast(ctx.get_request(), existing)
+        } else {
+            let digest: u64 = xxhash3_64_oneshot(ctx.get_response().get_body());
+            let buf: [u8; 18] = EntityTag::format_strong_bytes(digest);
+            let etag_str: &str = from_utf8(&buf).unwrap_or_default();
+            let is_match: bool = matches_if_none_match_fast(ctx.get_request(), etag_str);
+            ctx.get_mut_response().set_header(ETAG, etag_str);
+            is_match
+        };
+        if matched {
+            let response: &mut Response = ctx.get_mut_response();
+            response.set_status_code(HttpStatus::NotModified.code());
+            response.get_mut_body().clear();
+        }
+        Some(Status::Continue)
     }
 }

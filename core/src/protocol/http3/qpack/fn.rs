@@ -1121,6 +1121,205 @@ fn try_encode_fast_h3_200_head(
     })
 }
 
+/// Encodes an HTTP/3 `HEADERS` frame directly from a framework [`Response`] without HTTP/1.1 serialization.
+///
+/// Returns `None` when active compression, `Transfer-Encoding`, or `Connection`-nominated headers
+/// require falling back to the standard wire path.
+///
+/// # Arguments
+///
+/// - `&Response` - The framework response to encode.
+/// - `bool` - Whether the caller invoked a head-only send (`try_send_response_head`).
+/// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut Vec<u8>` - Destination wire buffer receiving the complete HTTP/3 `HEADERS` frame.
+///
+/// # Returns
+///
+/// - `Option<Result<H3EncodedResponseMeta, ResponseError>>` - Encoded framing metadata, or `None` to fall back.
+#[inline(always)]
+pub(crate) fn encode_h3_response_direct(
+    response: &Response,
+    is_head_call: bool,
+    req_is_head: bool,
+    out: &mut Vec<u8>,
+) -> Option<Result<H3EncodedResponseMeta, ResponseError>> {
+    let status_code: usize = response.get_status_code();
+    if let Err(error) = validate_status_code(status_code) {
+        return Some(Err(error));
+    }
+    let effective_is_head: bool = is_head_call || req_is_head;
+    let is_bodyless: bool = (100..=199).contains(&status_code)
+        || status_code == HttpStatus::NoContent.code()
+        || status_code == HttpStatus::ResetContent.code()
+        || status_code == HttpStatus::NotModified.code();
+    let suppress_body: bool = is_bodyless_status(status_code, effective_is_head);
+    let hide_length: bool = hides_entity_length(status_code, effective_is_head);
+    let body_len: usize = response.get_body().len();
+    let resp_headers: &ResponseHeaders = response.get_headers();
+    if resp_headers.is_empty() && status_code == HttpStatus::Ok.code() && !is_head_call {
+        let mut digits_buf: [u8; B_20] = [0; B_20];
+        let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
+        let block_len: usize = if body_len == 0 { 5 } else { 6 + digits.len() };
+        out.reserve(2 + block_len);
+        out.push(H3_FRAME_HEADERS as u8);
+        out.push(block_len as u8);
+        out.push(0x00);
+        out.push(0x00);
+        out.push(0xC0 | 25);
+        if body_len == 0 {
+            out.push(0xC0 | 4);
+        } else {
+            out.push(0x50 | 4);
+            out.push(digits.len() as u8);
+            out.extend_from_slice(digits);
+        }
+        out.push(0xC0 | 52);
+        return Some(Ok(H3EncodedResponseMeta {
+            announced_len: if suppress_body { None } else { Some(body_len) },
+            suppress_body,
+        }));
+    }
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        match name.len() {
+            10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                for raw in values {
+                    for token in raw.split(COMMA_U8 as char) {
+                        let token: &str = token.trim();
+                        if !token.is_empty()
+                            && !token.eq_ignore_ascii_case(KEEP_ALIVE)
+                            && !token.eq_ignore_ascii_case(CLOSE)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+            16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                if let Some(val) = values.back()
+                    && !val.parse::<Compress>().unwrap_or_default().is_unknown()
+                {
+                    return None;
+                }
+            }
+            17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let frame_start: usize = out.len();
+    out.push(H3_FRAME_HEADERS as u8);
+    out.push(0);
+    let payload_start: usize = out.len();
+    out.extend_from_slice(&[0, 0]);
+    encode_qpack_status(status_code, out);
+    let mut has_content_type: bool = false;
+    let mut is_event_stream: bool = false;
+    let mut lower_buf: [u8; 64] = [0; 64];
+    for (name, values) in resp_headers {
+        if values.is_empty() {
+            continue;
+        }
+        let name_bytes: &[u8] = name.as_bytes();
+        if name.starts_with(PSEUDO_HEADER_PREFIX)
+            || is_hop_by_hop_h3_header(name)
+            || !is_valid_response_header_name(name_bytes)
+        {
+            continue;
+        }
+        if name.len() == 14 && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+            continue;
+        }
+        if name.len() == 12 && name.eq_ignore_ascii_case(CONTENT_TYPE) {
+            has_content_type = true;
+            if let Some(last_val) = values.back() {
+                is_event_stream = last_val
+                    .split(SEMICOLON_U8 as char)
+                    .next()
+                    .unwrap_or(EMPTY_STR)
+                    .trim()
+                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+            }
+        }
+        let has_upper: bool = name_bytes.iter().any(|b: &u8| b.is_ascii_uppercase());
+        if !has_upper {
+            for raw_val in values {
+                let val_bytes: &[u8] = raw_val.trim().as_bytes();
+                if is_valid_response_header_value(val_bytes) {
+                    encode_qpack_header(name_bytes, val_bytes, out);
+                }
+            }
+        } else if name_bytes.len() <= lower_buf.len() {
+            for (idx, &b) in name_bytes.iter().enumerate() {
+                lower_buf[idx] = b.to_ascii_lowercase();
+            }
+            let lower_name: &[u8] = &lower_buf[..name_bytes.len()];
+            for raw_val in values {
+                let val_bytes: &[u8] = raw_val.trim().as_bytes();
+                if is_valid_response_header_value(val_bytes) {
+                    encode_qpack_header(lower_name, val_bytes, out);
+                }
+            }
+        } else {
+            let lowered: String = name.to_ascii_lowercase();
+            for raw_val in values {
+                let val_bytes: &[u8] = raw_val.trim().as_bytes();
+                if is_valid_response_header_value(val_bytes) {
+                    encode_qpack_header(lowered.as_bytes(), val_bytes, out);
+                }
+            }
+        }
+    }
+    if !is_bodyless && !has_content_type {
+        out.push(0xC0 | 52);
+    }
+    let emit_cl: Option<usize> = if is_bodyless {
+        if status_code == HttpStatus::ResetContent.code() {
+            Some(0)
+        } else {
+            None
+        }
+    } else if is_event_stream {
+        None
+    } else if !is_head_call || body_len != 0 {
+        Some(body_len)
+    } else {
+        None
+    };
+    if let Some(len) = emit_cl
+        && !hide_length
+    {
+        if len == 0 {
+            out.push(0xC0 | 4);
+        } else {
+            let mut digits_buf: [u8; B_20] = [0; B_20];
+            let digits: &[u8] = format_usize_digits(len, &mut digits_buf);
+            out.push(0x50 | 4);
+            out.push(digits.len() as u8);
+            out.extend_from_slice(digits);
+        }
+    }
+    let block_len: usize = out.len() - payload_start;
+    if block_len < 64 {
+        out[frame_start + 1] = block_len as u8;
+    } else {
+        let mut len_buf: Vec<u8> = Vec::with_capacity(8);
+        encode_varint(block_len as u64, &mut len_buf);
+        let extra: usize = len_buf.len() - 1;
+        let old_len: usize = out.len();
+        out.resize(old_len + extra, 0);
+        out.copy_within(payload_start..old_len, payload_start + extra);
+        out[frame_start + 1..frame_start + 1 + len_buf.len()].copy_from_slice(&len_buf);
+    }
+    Some(Ok(H3EncodedResponseMeta {
+        announced_len: if suppress_body { None } else { emit_cl },
+        suppress_body,
+    }))
+}
+
 /// Parses an HTTP/1.1 response head and writes an HTTP/3 `HEADERS` frame directly into `out`.
 ///
 /// Validates status code, header names/values, rejects `transfer-encoding`, strips hop-by-hop

@@ -58,6 +58,8 @@ pub struct TenantPlugin {
     pub(crate) exempt_prefixes: Box<[String]>,
     /// `XxHash3_64` static tenant directory.
     pub(crate) registry: HashMapXxHash3_64<String, TenantRecord>,
+    /// Pre-allocated `Arc<TenantContext>` per active tenant for each [`TenantSource`] variant.
+    pub(crate) prebuilt_contexts: HashMapXxHash3_64<String, [ArcAnySendSync; 4]>,
     /// Optional custom dynamic resolver.
     pub(crate) resolver: Option<Arc<dyn TenantResolver>>,
     /// Prebuilt `400 Bad Request` wire bytes.

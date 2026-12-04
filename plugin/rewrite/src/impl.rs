@@ -1139,4 +1139,108 @@ impl ServerHook for RewriteHook {
         };
         plugin.get_compiled().apply_and_send_hook(stream, ctx).await
     }
+
+    /// Synchronous fast path avoiding future construction when unconfigured or when no redirect is emitted.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unchanged or internally rewritten; `None` on redirect.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = RewritePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let compiled: &CompiledRewrite = plugin.get_compiled();
+        let config: &RewriteConfig = compiled.get_config();
+        if config.get_force_https() || compiled.canonical_host_lower.is_some() {
+            let headers: &RequestHeaders = ctx.get_request().get_headers();
+            let req_https: bool = is_request_https(headers, config.get_trust_forwarded_proto());
+            let needs_https: bool = config.get_force_https() && !req_https;
+            let req_host_ref: Option<&str> = find_header_back_ref(headers, HOST);
+            let needs_host_redirect: bool =
+                match (compiled.canonical_host_lower.as_deref(), req_host_ref) {
+                    (Some(canonical), Some(incoming)) => {
+                        !host_matches_canonical(incoming, canonical)
+                    }
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+            if needs_https || needs_host_redirect {
+                return None;
+            }
+        }
+        let original_path: &str = ctx.get_request().get_path();
+        let after_slash: Cow<'_, str> = if config.get_collapse_duplicate_slashes() {
+            collapse_slashes(original_path)
+        } else {
+            Cow::Borrowed(original_path)
+        };
+        let slash_collapsed: bool = matches!(after_slash, Cow::Owned(_));
+        let (normalized_path, trailing_changed): (Cow<'_, str>, bool) =
+            normalize_trailing_slash_borrowed(after_slash, config.get_trailing_slash());
+        let normalized_changed: bool = slash_collapsed || trailing_changed;
+        if normalized_changed
+            && matches!(
+                config.get_normalization_action(),
+                RewriteAction::Redirect(_)
+            )
+        {
+            if has_unsafe_header_chars(normalized_path.as_ref()) {
+                return Some(Status::Continue);
+            }
+            return None;
+        }
+        let working_path: &str = normalized_path.as_ref();
+        if !compiled.exact_map.is_empty()
+            && let Some(hit) = compiled.exact_map.get(working_path)
+        {
+            return match hit.action {
+                RewriteAction::Redirect(_) => None,
+                RewriteAction::InternalRewrite => {
+                    let target: String = hit.to.clone();
+                    apply_internal_rewrite_owned(ctx, target);
+                    Some(Status::Continue)
+                }
+            };
+        }
+        let mut matched: Option<(String, RewriteAction)> = None;
+        for rule in &compiled.prefix_rules {
+            if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
+                let replaced: String = join_prefix_replacement(&rule.to, rest);
+                matched = Some((replaced, rule.action));
+                break;
+            }
+        }
+        if matched.is_none()
+            && !compiled.regex_rules.is_empty()
+            && let Some((replaced, action, _)) = compiled.match_regex_rules(working_path)
+        {
+            matched = Some((replaced, action));
+        }
+        if let Some((target, action)) = matched {
+            return match action {
+                RewriteAction::Redirect(_) => {
+                    if has_unsafe_header_chars(&target) {
+                        Some(Status::Continue)
+                    } else {
+                        None
+                    }
+                }
+                RewriteAction::InternalRewrite => {
+                    apply_internal_rewrite_owned(ctx, target);
+                    Some(Status::Continue)
+                }
+            };
+        }
+        if normalized_changed {
+            let owned_norm: String = normalized_path.into_owned();
+            apply_internal_rewrite_owned(ctx, owned_norm);
+        }
+        Some(Status::Continue)
+    }
 }

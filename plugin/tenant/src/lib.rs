@@ -28,8 +28,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HOST, HashMapXxHash3_64, HttpStatus, Request, Response,
-        ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        ArcAnySendSync, CONTENT_TYPE, Context, HOST, HashMapXxHash3_64, HttpStatus, Request,
+        Response, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };

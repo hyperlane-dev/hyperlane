@@ -81,4 +81,23 @@ pub trait ServerHook: Send + Sync + 'static {
     ///
     /// - `impl Future<Output = Status>` - `Status::Continue` if the pipeline should proceed, `Status::Reject` if the pipeline should be aborted.
     fn handle(self, stream: &mut Stream, ctx: &mut Context) -> impl Future<Output = Status> + Send;
+
+    /// Optional zero-future synchronous fast path evaluated before constructing `new`/`handle` futures.
+    ///
+    /// Returning `Some(status)` completes the hook immediately without state-machine construction
+    /// or inline slot writes; returning `None` falls back to `Self::new(stream, ctx).await.handle(stream, ctx).await`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The active request stream.
+    /// - `&mut Context` - The active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Immediate lifecycle decision, or `None` to drive the async hook.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, _ctx: &mut Context) -> Option<Status> {
+        None
+    }
 }

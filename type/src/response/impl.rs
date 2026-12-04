@@ -119,10 +119,27 @@ impl Response {
     /// - `&str` - The header value as a string slice (`&str`).
     #[inline(always)]
     fn push_header(response_bytes: &mut Vec<u8>, key: &str, value: &str) {
-        response_bytes.extend_from_slice(key.as_bytes());
-        response_bytes.extend_from_slice(COLON.as_bytes());
-        response_bytes.extend_from_slice(value.as_bytes());
-        response_bytes.extend_from_slice(HTTP_BR.as_bytes());
+        let key_bytes: &[u8] = key.as_bytes();
+        let val_bytes: &[u8] = value.as_bytes();
+        let key_len: usize = key_bytes.len();
+        let val_len: usize = val_bytes.len();
+        let total: usize = key_len + 1 + val_len + 2;
+        let base: usize = response_bytes.len();
+        response_bytes.reserve(total);
+        // SAFETY: `response_bytes` has at least `total` spare bytes after `base`;
+        // all four segments are contiguous and non-overlapping.
+        unsafe {
+            let mut dst: *mut u8 = response_bytes.as_mut_ptr().add(base);
+            ptr::copy_nonoverlapping(key_bytes.as_ptr(), dst, key_len);
+            dst = dst.add(key_len);
+            dst.write(COLON_U8);
+            dst = dst.add(1);
+            ptr::copy_nonoverlapping(val_bytes.as_ptr(), dst, val_len);
+            dst = dst.add(val_len);
+            dst.write(b'\r');
+            dst.add(1).write(b'\n');
+            response_bytes.set_len(base + total);
+        }
     }
 
     /// Tries to retrieve the value of a response header by its key.
@@ -1334,6 +1351,9 @@ impl Response {
     #[inline(always)]
     fn populate_default_headers_batch(&mut self, content_type: &str, rendered_len: &str) {
         let headers: &mut ResponseHeaders = self.get_mut_headers();
+        if headers.capacity() < 3 {
+            headers.reserve(3);
+        }
         let pairs: [(&str, &str); 3] = [
             (CONNECTION, KEEP_ALIVE),
             (CONTENT_TYPE, content_type),

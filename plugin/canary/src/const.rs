@@ -15,3 +15,10 @@ pub const DEFAULT_VARIANT_HEADER: &str = "x-variant";
 
 /// Root slash constant.
 pub(crate) const ROOT_SLASH: &str = "/";
+
+/// Preformatted internal map key for zero-allocation lookup/update of [`CanaryDecision`].
+pub(crate) const ATTR_CANARY_DECISION_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_canary.decision\")";
+
+/// Stack copy buffer capacity for emitting `X-Variant` response header without heap allocation.
+pub(crate) const VARIANT_STACK_CAP: usize = 64;

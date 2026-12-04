@@ -561,7 +561,11 @@ impl Stream {
                 return_read_buffer(buffer);
             }
             self.flush_write_buffer_io().await?;
-            let read_cap: usize = buffer_size.clamp(1, STACK_READ_BUF_SIZE);
+            let read_cap: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
+                STACK_READ_BUF_SIZE
+            } else {
+                buffer_size.clamp(1, STACK_READ_BUF_SIZE)
+            };
             let fast_outcome: FastHttpRead = {
                 let Stream {
                     stream,
@@ -733,7 +737,91 @@ impl Stream {
                     start += consumed;
                     pre_parsed_framing = Some(RequestFraming::Chunked);
                 }
-                None => {}
+                None => {
+                    self.flush_write_buffer_io().await?;
+                    if start > 0 {
+                        buffer.copy_within(start..end, 0);
+                        end -= start;
+                        start = 0;
+                    }
+                    let target_len: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
+                        STACK_READ_BUF_SIZE
+                    } else {
+                        buffer_size.max(1)
+                    };
+                    if buffer.len() < target_len {
+                        buffer.resize(target_len, 0);
+                    }
+                    if end < buffer.len() {
+                        let stream_ref: &mut Box<dyn Transport> = self.get_mut_stream();
+                        let filled_delta: usize = future::poll_fn(|cx: &mut Context<'_>| {
+                            let mut read_buf: ReadBuf<'_> = ReadBuf::new(&mut buffer[end..]);
+                            match Pin::new(&mut **stream_ref).poll_read(cx, &mut read_buf) {
+                                Poll::Pending => Poll::Pending,
+                                Poll::Ready(Err(error)) => {
+                                    Poll::Ready(Err(RequestError::from(error)))
+                                }
+                                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                            }
+                        })
+                        .await?;
+                        if filled_delta > 0 {
+                            end += filled_delta;
+                            let Stream {
+                                line_buffer,
+                                line_target_start,
+                                line_target_end,
+                                ..
+                            } = self;
+                            line_buffer.clear();
+                            *line_target_start = 0;
+                            *line_target_end = 0;
+                            match request.parse_http_head_from_slice(
+                                &buffer[..end],
+                                &config,
+                                line_buffer,
+                            )? {
+                                Some((
+                                    RequestFraming::Fixed(content_size),
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                )) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
+                                    let avail: usize = end - consumed;
+                                    if content_size <= avail {
+                                        if content_size > 0 {
+                                            let body: &mut Vec<u8> = request.get_mut_body();
+                                            body.clear();
+                                            body.extend_from_slice(
+                                                &buffer[consumed..consumed + content_size],
+                                            );
+                                        }
+                                        let next_start: usize = consumed + content_size;
+                                        if next_start < end {
+                                            self.set_leftover(buffer);
+                                            self.set_leftover_start(next_start);
+                                            self.set_leftover_end(end);
+                                        } else {
+                                            return_read_buffer(buffer);
+                                        }
+                                        return Ok(());
+                                    }
+                                    start = consumed;
+                                    pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
+                                }
+                                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                                    *line_target_start = t_start;
+                                    *line_target_end = t_end;
+                                    start = consumed;
+                                    pre_parsed_framing = Some(RequestFraming::Chunked);
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
             }
         }
         // Any fallback past this point may await socket reads; flush buffered responses first.
@@ -871,6 +959,71 @@ impl Stream {
         Ok(())
     }
 
+    /// Attempts to parse one complete fixed-length HTTP/1.1 request synchronously from `leftover`.
+    ///
+    /// Avoids timer swapping and async state transitions on pipelined requests already in memory.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Request` - The request object to reset and fill.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<(), RequestError>>` - Completed result when satisfied synchronously, or `None` to fall back.
+    #[inline(always)]
+    fn try_fill_http_from_leftover(
+        &mut self,
+        request: &mut Request,
+    ) -> Option<Result<(), RequestError>> {
+        let start: usize = self.get_leftover_start();
+        let end: usize = self.get_leftover_end();
+        if start >= end {
+            return None;
+        }
+        request.reset();
+        let config: RequestConfig = *self.get_request_config();
+        let Stream {
+            leftover,
+            leftover_start,
+            leftover_end,
+            line_buffer,
+            line_target_start,
+            line_target_end,
+            ..
+        } = self;
+        line_buffer.clear();
+        *line_target_start = 0;
+        *line_target_end = 0;
+        let slice: &[u8] = &leftover[start..end];
+        match request.parse_http_head_from_slice(slice, &config, line_buffer) {
+            Err(error) => Some(Err(error)),
+            Ok(Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end))) => {
+                let body_start: usize = start + consumed;
+                let avail: usize = end - body_start;
+                if content_size > avail {
+                    return None;
+                }
+                *line_target_start = t_start;
+                *line_target_end = t_end;
+                if content_size > 0 {
+                    let body: &mut Vec<u8> = request.get_mut_body();
+                    body.clear();
+                    body.extend_from_slice(&leftover[body_start..body_start + content_size]);
+                }
+                let next_start: usize = body_start + content_size;
+                if next_start < end {
+                    *leftover_start = next_start;
+                } else {
+                    *leftover_start = 0;
+                    *leftover_end = 0;
+                    return_read_buffer(mem::take(leftover));
+                }
+                Some(Ok(()))
+            }
+            Ok(Some((RequestFraming::Chunked, _, _, _))) | Ok(None) => None,
+        }
+    }
+
     /// Parses an HTTP request from a TCP stream into the given request.
     ///
     /// The request is reset and filled in place, reusing its allocations.
@@ -892,6 +1045,9 @@ impl Stream {
     ) -> Result<(), RequestError> {
         if self.get_closed() {
             return Err(RequestError::ServerClosedConnection(HttpStatus::BadRequest));
+        }
+        if let Some(result) = self.try_fill_http_from_leftover(request) {
+            return result;
         }
         let timeout_ms: u64 = self.get_request_config().get_read_timeout_ms();
         if timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
@@ -1339,6 +1495,21 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
+        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+            let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
+                match Pin::new(&mut **self.get_mut_stream())
+                    .poll_write_response(cx, response, false)
+                {
+                    Some(Poll::Ready(res)) => Poll::Ready(Some(res)),
+                    Some(Poll::Pending) => Poll::Pending,
+                    None => Poll::Ready(None),
+                }
+            })
+            .await;
+            if let Some(res) = direct {
+                return Ok(res?);
+            }
+        }
         response.build_into(self.get_mut_write_buffer());
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
         if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
@@ -1363,6 +1534,20 @@ impl Stream {
     ) -> Result<(), ResponseError> {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
+        }
+        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+            let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
+                match Pin::new(&mut **self.get_mut_stream()).poll_write_response(cx, response, true)
+                {
+                    Some(Poll::Ready(res)) => Poll::Ready(Some(res)),
+                    Some(Poll::Pending) => Poll::Pending,
+                    None => Poll::Ready(None),
+                }
+            })
+            .await;
+            if let Some(res) = direct {
+                return Ok(res?);
+            }
         }
         response.build_head_into(self.get_mut_write_buffer());
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();

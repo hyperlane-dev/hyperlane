@@ -251,7 +251,7 @@ impl MaintenancePlugin {
     #[inline(always)]
     pub fn current_mode(&self) -> MaintenanceMode {
         let Self { mode, .. } = self;
-        mode_from_u8(mode.load(Ordering::Acquire))
+        mode_from_u8(mode.load(Ordering::Relaxed))
     }
 
     /// Atomically switches the live [`MaintenanceMode`] without restarting the server.
@@ -414,6 +414,27 @@ impl ServerHook for MaintenanceHook {
     #[inline(always)]
     async fn new(_: &mut Stream, _: &mut Context) -> Self {
         Self
+    }
+
+    /// Synchronously admits active, unconfigured, exempt, and bypassed requests without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when admitted, or `None` when blocked.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = MaintenancePlugin::get() else {
+            return Some(Status::Continue);
+        };
+        match plugin.evaluate(ctx.get_request()) {
+            MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Some(Status::Continue),
+            MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => None,
+        }
     }
 
     /// Fast-path checks the atomic maintenance mode and short-circuits blocked requests with prebuilt `503` wire bytes.

@@ -152,14 +152,14 @@ impl H2DirectState {
     /// # Arguments
     ///
     /// - `SendResponse<H2BodyBuf>` - The response half of the new HTTP/2 stream.
-    /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
     #[inline(always)]
     pub(super) fn reinit(
         &mut self,
         send_response: SendResponse<H2BodyBuf>,
-        peers: StreamPeers,
         is_head: bool,
+        mut incoming_headers: HeaderMap,
     ) {
         self.set_send_response(Some(send_response));
         self.set_send_stream(None);
@@ -173,7 +173,12 @@ impl H2DirectState {
         self.set_body_len(0);
         self.set_finished(false);
         self.set_failed(false);
-        self.set_peers(peers);
+        self.set_direct_inflight(false);
+        let inc_cap: usize = incoming_headers.capacity();
+        if inc_cap > 0 && inc_cap <= H2_RECYCLED_HEADER_CAP {
+            incoming_headers.clear();
+            self.set_recycled_headers(incoming_headers);
+        }
     }
 
     /// Cleans up stream handles and trims oversized buffers before returning state to the pool.
@@ -195,6 +200,13 @@ impl H2DirectState {
             self.get_mut_pending_body().clear();
         }
         self.set_pending_body_offset(0);
+        self.set_direct_inflight(false);
+        let recycled: &mut HeaderMap = self.get_mut_recycled_headers();
+        if recycled.capacity() > H2_RECYCLED_HEADER_CAP {
+            *recycled = HeaderMap::new();
+        } else {
+            recycled.clear();
+        }
     }
 
     /// Resets the underlying HTTP/2 stream after a framing error or truncation.
@@ -384,28 +396,82 @@ impl H2DirectState {
         head_bytes: &[u8],
         body_bytes: &[u8],
     ) -> io::Result<usize> {
-        let parsed: ParsedProtocolHead =
-            match parse_protocol_response_head(head_bytes, self.get_is_head()) {
-                Ok(parsed) => parsed,
-                Err(error) => return Err(self.fail(&error.to_string())),
-            };
+        let is_head: bool = self.get_is_head();
+        let parsed: ParsedProtocolHead = match parse_protocol_response_head(
+            head_bytes,
+            is_head,
+            self.get_mut_recycled_headers(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => return Err(self.fail(&error.to_string())),
+        };
         self.emit_parsed_head_and_inline_body(context, parsed, body_bytes)
     }
 }
 
 /// Inherent implementation of [`H2DirectTransport`].
 impl H2DirectTransport {
-    /// Creates a direct HTTP/2 transport backed by a shared pooled state handle.
+    /// Creates a direct HTTP/2 transport owning its framing state inline.
     ///
     /// # Arguments
     ///
-    /// - `Arc<Mutex<H2DirectState>>` - Shared framing state recycled across requests.
+    /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
+    /// - `H2DirectState` - Direct framing state for this stream.
     ///
     /// # Returns
     ///
     /// - `Self` - The direct HTTP/2 transport.
-    pub(crate) fn from_shared(state: Arc<Mutex<H2DirectState>>) -> Self {
-        Self { state }
+    #[inline(always)]
+    pub(crate) fn new(peers: StreamPeers, state: H2DirectState) -> Self {
+        Self { peers, state }
+    }
+
+    /// Reinitializes this transport in place for a new HTTP/2 request stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `SendResponse<H2BodyBuf>` - The response half of the new stream.
+    /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
+    #[inline(always)]
+    pub(super) fn reinit(
+        &mut self,
+        send_response: SendResponse<H2BodyBuf>,
+        peers: StreamPeers,
+        is_head: bool,
+        recycled_headers: HeaderMap,
+    ) {
+        let Self {
+            peers: slot_peers,
+            state,
+        } = self;
+        *slot_peers = peers;
+        state.reinit(send_response, is_head, recycled_headers);
+    }
+}
+
+// SAFETY: `H2DirectTransport` is `Send`, and every `&self` method (`Debug`, `peer_addr`,
+// `local_addr`, `supports_direct_response`) accesses only `self.peers` (`Copy + Send + Sync`);
+// `self.state` is accessed exclusively through `&mut self`.
+unsafe impl Sync for H2DirectTransport {}
+
+/// Implements [`fmt::Debug`] for [`H2DirectTransport`].
+impl fmt::Debug for H2DirectTransport {
+    /// Formats the direct HTTP/2 transport without touching mutable framing state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut fmt::Formatter<'_>` - The formatter to write into.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - The formatting result.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("H2DirectTransport")
+            .field("peers", &self.peers)
+            .finish()
     }
 }
 
@@ -419,6 +485,7 @@ impl H2StreamGuard {
     /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
     /// - `RequestConfig` - The active request limits for the stream.
     /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
     ///
     /// # Returns
     ///
@@ -429,43 +496,89 @@ impl H2StreamGuard {
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
+        mut recycled_headers: HeaderMap,
     ) -> Self {
-        let pooled: Option<(Stream, Arc<Mutex<H2DirectState>>)> =
+        let pooled: Option<Stream> =
             H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
-        let pair: (Stream, Arc<Mutex<H2DirectState>>) = match pooled {
-            Some((mut stream, state)) if *stream.get_request_config() == request_config => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.reinit(send_response, peers, is_head);
+        let stream: Stream = match pooled {
+            Some(mut stream) if *stream.get_request_config() == request_config => {
+                if let Some(transport) = stream
+                    .get_mut_stream()
+                    .as_any_mut()
+                    .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+                {
+                    transport.reinit(send_response, peers, is_head, recycled_headers);
+                    stream.clear_cached_addrs();
+                    stream.set_closed(false);
+                    return Self {
+                        inner: Some(stream),
+                    };
                 }
-                stream.clear_cached_addrs();
-                stream.set_closed(false);
-                (stream, state)
-            }
-            _ => {
-                let state: Arc<Mutex<H2DirectState>> = Arc::new(Mutex::new(H2DirectState {
-                    send_response: Some(send_response),
-                    send_stream: None,
-                    pending_head: Vec::new(),
-                    pending_body: Vec::new(),
-                    pending_body_offset: 0,
-                    head_sent: false,
-                    suppress_body: is_head,
-                    is_head,
-                    announced_len: None,
-                    body_len: 0,
-                    finished: false,
-                    failed: false,
-                    peers,
-                }));
-                let stream: Stream = Stream::from_transport(
-                    H2DirectTransport::from_shared(Arc::clone(&state)),
+                let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
+                    recycled_headers.clear();
+                    recycled_headers
+                } else {
+                    HeaderMap::new()
+                };
+                Stream::from_transport(
+                    H2DirectTransport::new(
+                        peers,
+                        H2DirectState {
+                            send_response: Some(send_response),
+                            send_stream: None,
+                            pending_head: Vec::new(),
+                            pending_body: Vec::new(),
+                            pending_body_offset: 0,
+                            head_sent: false,
+                            suppress_body: is_head,
+                            is_head,
+                            announced_len: None,
+                            body_len: 0,
+                            finished: false,
+                            failed: false,
+                            direct_inflight: false,
+                            recycled_headers: retained,
+                        },
+                    ),
                     request_config,
                     false,
-                );
-                (stream, state)
+                )
+            }
+            _ => {
+                let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
+                    recycled_headers.clear();
+                    recycled_headers
+                } else {
+                    HeaderMap::new()
+                };
+                Stream::from_transport(
+                    H2DirectTransport::new(
+                        peers,
+                        H2DirectState {
+                            send_response: Some(send_response),
+                            send_stream: None,
+                            pending_head: Vec::new(),
+                            pending_body: Vec::new(),
+                            pending_body_offset: 0,
+                            head_sent: false,
+                            suppress_body: is_head,
+                            is_head,
+                            announced_len: None,
+                            body_len: 0,
+                            finished: false,
+                            failed: false,
+                            direct_inflight: false,
+                            recycled_headers: retained,
+                        },
+                    ),
+                    request_config,
+                    false,
+                )
             }
         };
-        Self { inner: Some(pair) }
+        Self {
+            inner: Some(stream),
+        }
     }
 
     /// Returns a mutable reference to the pooled `Stream`.
@@ -476,39 +589,45 @@ impl H2StreamGuard {
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
         let Self { inner } = self;
-        inner
-            .as_mut()
-            .map(|pair: &mut (Stream, Arc<Mutex<H2DirectState>>)| &mut pair.0)
+        inner.as_mut()
     }
 
     /// Finalizes the HTTP/2 stream if end-of-stream was not yet emitted, then recycles it.
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
         let Self { inner } = &mut self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        let already_finished: bool = match state.lock() {
-            Ok(mut guard) if guard.get_finished() && !guard.get_failed() => {
-                guard.release();
+        let already_finished: bool = match stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+        {
+            Some(transport) if transport.state.finished && !transport.state.failed => {
+                transport.state.release();
                 true
             }
-            Ok(_) => false,
-            Err(_) => return,
+            Some(_) => false,
+            None => return,
         };
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            if let Ok(mut guard) = state.lock() {
-                guard.release();
+            if let Some(transport) = stream
+                .get_mut_stream()
+                .as_any_mut()
+                .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+            {
+                transport.state.release();
             } else {
                 return;
             }
         }
         stream.set_closed(false);
         H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H2DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
@@ -519,19 +638,23 @@ impl Drop for H2StreamGuard {
     /// Resets any unfinished stream and recycles the boxed `Stream` wrapper.
     fn drop(&mut self) {
         let Self { inner } = self;
-        let Some((mut stream, state)) = inner.take() else {
+        let Some(mut stream) = inner.take() else {
             return;
         };
-        if let Ok(mut guard) = state.lock() {
-            guard.release();
+        if let Some(transport) = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+        {
+            transport.state.release();
         } else {
             return;
         }
         stream.set_closed(false);
         H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<(Stream, Arc<Mutex<H2DirectState>>)>> = pool.borrow_mut();
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
             if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push((stream, state));
+                pool.push(stream);
             }
         });
     }
@@ -541,9 +664,8 @@ impl Drop for H2StreamGuard {
 impl Drop for H2DirectTransport {
     /// Resets the stream when dropped before end-of-stream was emitted.
     fn drop(&mut self) {
-        if let Ok(mut state) = self.get_state().lock()
-            && !state.finished
-        {
+        let Self { state, .. } = self;
+        if !state.finished {
             state.reset();
         }
     }
@@ -556,11 +678,10 @@ impl Transport for H2DirectTransport {
     /// # Returns
     ///
     /// - `Result<SocketAddr, io::Error>` - The peer socket address.
+    #[inline(always)]
     fn peer_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H2DirectState>| state.get_peers().remote)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.remote)
     }
 
     /// Reports the local address of the carrying TCP connection.
@@ -568,11 +689,102 @@ impl Transport for H2DirectTransport {
     /// # Returns
     ///
     /// - `Result<SocketAddr, io::Error>` - The local socket address.
+    #[inline(always)]
     fn local_addr(&self) -> Result<SocketAddr, io::Error> {
-        self.get_state()
-            .lock()
-            .map(|state: MutexGuard<'_, H2DirectState>| state.get_peers().local)
-            .map_err(|_| io::Error::other(MISSING_SEND_CAPACITY))
+        let Self { peers, .. } = self;
+        Ok(peers.local)
+    }
+
+    /// Exposes a mutable dynamic reference for pooled transport reuse.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&mut dyn Any>` - Mutable reference to `self`.
+    #[inline(always)]
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+
+    /// Reports support for direct structured [`Response`] emission without HTTP/1.1 serialization.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Always `true` for [`H2DirectTransport`].
+    #[inline(always)]
+    fn supports_direct_response(&self) -> bool {
+        true
+    }
+
+    /// Directly frames a [`Response`] onto the HTTP/2 stream without HTTP/1.1 wire serialization.
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - The pinned transport.
+    /// - `&mut task::Context<'_>` - The task context for flow-control backpressure.
+    /// - `&mut Response` - The response to emit directly.
+    /// - `bool` - Whether only the response head must be transmitted.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Poll<io::Result<()>>>` - Direct framing result, or `None` to fall back to wire serialization.
+    fn poll_write_response(
+        self: Pin<&mut Self>,
+        context: &mut task::Context<'_>,
+        response: &mut Response,
+        is_head_call: bool,
+    ) -> Option<Poll<io::Result<()>>> {
+        let state: &mut H2DirectState = &mut self.get_mut().state;
+        if state.failed {
+            return Some(Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY))));
+        }
+        if state.direct_inflight {
+            return Some(match state.poll_drain_pending_body(context) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(res) => {
+                    state.direct_inflight = false;
+                    Poll::Ready(res)
+                }
+            });
+        }
+        if state.head_sent
+            || !state.pending_head.is_empty()
+            || state.pending_body_offset < state.pending_body.len()
+        {
+            return None;
+        }
+        let req_is_head: bool = state.is_head;
+        let parsed: ParsedProtocolHead = match build_h2_direct_head(
+            response,
+            is_head_call,
+            req_is_head,
+            &mut state.recycled_headers,
+        )? {
+            Ok(parsed) => parsed,
+            Err(error) => return Some(Poll::Ready(Err(state.fail(&error.to_string())))),
+        };
+        let body: &[u8] = if parsed.suppress_body {
+            &[]
+        } else {
+            response.get_body().as_slice()
+        };
+        let consumed: usize = match state.emit_parsed_head_and_inline_body(context, parsed, body) {
+            Ok(consumed) => consumed,
+            Err(error) => return Some(Poll::Ready(Err(error))),
+        };
+        if !state.suppress_body && consumed < body.len() {
+            state.pending_body.clear();
+            state.pending_body.extend_from_slice(&body[consumed..]);
+            state.pending_body_offset = 0;
+            state.direct_inflight = true;
+            return Some(match state.poll_drain_pending_body(context) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(res) => {
+                    state.direct_inflight = false;
+                    Poll::Ready(res)
+                }
+            });
+        }
+        Some(Poll::Ready(Ok(())))
     }
 }
 
@@ -617,9 +829,7 @@ impl AsyncWrite for H2DirectTransport {
         context: &mut task::Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H2DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -635,8 +845,9 @@ impl AsyncWrite for H2DirectTransport {
         }
         if !state.head_sent {
             if state.pending_head.is_empty() {
+                let is_head: bool = state.is_head;
                 if let Some((parsed, body_start)) =
-                    try_parse_fast_200_wire(bytes, state.get_is_head())
+                    try_parse_fast_200_wire(bytes, is_head, &mut state.recycled_headers)
                 {
                     let consumed_body: usize = match state.emit_parsed_head_and_inline_body(
                         context,
@@ -759,9 +970,7 @@ impl AsyncWrite for H2DirectTransport {
     ///
     /// - `Poll<io::Result<()>>` - Ready once flushed.
     fn poll_flush(self: Pin<&mut Self>, context: &mut task::Context<'_>) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H2DirectState = &mut self.get_mut().state;
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
@@ -782,9 +991,7 @@ impl AsyncWrite for H2DirectTransport {
         self: Pin<&mut Self>,
         context: &mut task::Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let Ok(mut state) = self.get_mut().get_state().lock() else {
-            return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
-        };
+        let state: &mut H2DirectState = &mut self.get_mut().state;
         if state.failed {
             state.reset();
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));

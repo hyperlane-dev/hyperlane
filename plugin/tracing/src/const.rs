@@ -11,9 +11,6 @@ pub const ATTR_TRACE_CONTEXT: &str = "hyperlane_plugin_tracing_context";
 pub(crate) const ATTR_TRACE_CONTEXT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_context\")";
 
-/// Context attribute key storing request start `Instant`.
-pub(crate) const ATTR_TRACE_STARTED_AT: &str = "hyperlane_plugin_tracing_started_at";
-
 /// Preformatted internal map key for zero-clone borrowed lookup of request start `Instant`.
 pub(crate) const ATTR_TRACE_STARTED_AT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_started_at\")";

@@ -162,18 +162,20 @@ impl CompressionPlugin {
         if !config.get_decompress_requests() || request.get_body().is_empty() {
             return Ok(false);
         }
-        let encoding_raw: String = match request
-            .get_headers()
-            .get(CONTENT_ENCODING)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-        {
-            Some(v) => v.trim().to_owned(),
-            None => return Ok(false),
+        let codec: Compress = {
+            let Some(raw) = request
+                .get_headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+            else {
+                return Ok(false);
+            };
+            let trimmed: &str = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
+                return Ok(false);
+            }
+            trimmed.parse::<Compress>().unwrap_or_default()
         };
-        if encoding_raw.is_empty() || encoding_raw.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
-            return Ok(false);
-        }
-        let codec: Compress = encoding_raw.parse::<Compress>().unwrap_or_default();
         if codec.is_unknown() {
             if config.get_reject_unknown_encoding() {
                 return Err(HttpStatus::UnsupportedMediaType);
@@ -279,6 +281,27 @@ impl ServerHook for CompressionRequestHook {
         Self
     }
 
+    /// Synchronously decompresses valid inbound request bodies and bypasses uncompressed traffic without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured or accepted, or `None` on `413`/`415` error.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CompressionPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.decompress_request(ctx.get_mut_request()).is_ok() {
+            return Some(Status::Continue);
+        }
+        None
+    }
+
     /// Decompresses inbound compressed request bodies with size and codec safety guards.
     ///
     /// # Arguments
@@ -330,6 +353,25 @@ impl ServerHook for CompressionResponseHook {
         Self
     }
 
+    /// Synchronously negotiates response content-encoding and ensures `Vary: Accept-Encoding` without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = CompressionPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let _: bool = plugin.apply_response_compression(ctx);
+        Some(Status::Continue)
+    }
+
     /// Negotiates response content-encoding and ensures `Vary: Accept-Encoding`.
     ///
     /// # Arguments
@@ -342,11 +384,7 @@ impl ServerHook for CompressionResponseHook {
     ///
     /// - `Status` - Always `Status::Continue`.
     #[inline(always)]
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(plugin) = CompressionPlugin::get() else {
-            return Status::Continue;
-        };
-        let _: bool = plugin.apply_response_compression(ctx);
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 }

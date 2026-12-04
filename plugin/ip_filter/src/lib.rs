@@ -26,7 +26,7 @@ use std::{
     fmt::{self, Display, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::{FromStr, from_utf8},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use {

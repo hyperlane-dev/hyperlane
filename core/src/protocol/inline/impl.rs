@@ -23,38 +23,288 @@ impl<F> Drop for InlineDropGuard<F> {
     }
 }
 
-/// SAFETY: `InlineHookCall` only stores `Send` references, function pointers,
-/// and `Send` futures constructed via `start_inline_future`.
-unsafe impl Send for InlineHookCall<'_> {}
-
-/// Inherent implementation of [`InlineHookCall`].
-impl<'a> InlineHookCall<'a> {
-    /// Creates a new uninitialized inline hook call future.
+/// Inherent implementation of [`RouteTrie`].
+impl RouteTrie {
+    /// Inserts one parsed [`RoutePattern`] and its [`CompiledHook`] into the trie.
     ///
     /// # Arguments
     ///
-    /// - `&'a mut Stream` - The active stream.
-    /// - `&'a mut Context` - The active context.
-    /// - `InlineStartFn` - The monomorphized fused hook starter.
+    /// - `&RoutePattern` - The parsed pattern segments to index.
+    /// - `CompiledHook` - The compiled route handler.
+    pub(super) fn insert(&mut self, pattern: &RoutePattern, hook: CompiledHook) {
+        let Self { nodes } = self;
+        if nodes.is_empty() {
+            nodes.push(RouteTrieNode::default());
+        }
+        let mut node_idx: usize = 0;
+        for segment in pattern.get_0().iter() {
+            node_idx = match segment {
+                RouteSegment::Static(literal) => {
+                    let existing: Option<usize> = nodes[node_idx]
+                        .small_static
+                        .iter()
+                        .find(|(lit, _): &&(String, usize)| lit == literal)
+                        .map(|(_, child): &(String, usize)| *child);
+                    if let Some(child) = existing {
+                        child
+                    } else {
+                        let next_idx: usize = nodes.len();
+                        nodes.push(RouteTrieNode::default());
+                        nodes[node_idx]
+                            .small_static
+                            .push((literal.clone(), next_idx));
+                        next_idx
+                    }
+                }
+                RouteSegment::Dynamic(param_name) => {
+                    let existing: Option<usize> = nodes[node_idx]
+                        .dynamic_children
+                        .iter()
+                        .find(|(name, _): &&(String, usize)| name == param_name)
+                        .map(|(_, child): &(String, usize)| *child);
+                    if let Some(child) = existing {
+                        child
+                    } else {
+                        let next_idx: usize = nodes.len();
+                        nodes.push(RouteTrieNode::default());
+                        nodes[node_idx]
+                            .dynamic_children
+                            .push((param_name.clone(), next_idx));
+                        next_idx
+                    }
+                }
+                RouteSegment::Regex(param_name, regex) => {
+                    let existing: Option<usize> = nodes[node_idx]
+                        .regex_children
+                        .iter()
+                        .find(|(name, rx, _): &&(String, Regex, usize)| {
+                            name == param_name && rx.as_str() == regex.as_str()
+                        })
+                        .map(|(_, _, child): &(String, Regex, usize)| *child);
+                    if let Some(child) = existing {
+                        child
+                    } else {
+                        let next_idx: usize = nodes.len();
+                        nodes.push(RouteTrieNode::default());
+                        nodes[node_idx].regex_children.push((
+                            param_name.clone(),
+                            regex.clone(),
+                            next_idx,
+                        ));
+                        next_idx
+                    }
+                }
+            };
+        }
+        if nodes[node_idx].leaf.is_none() {
+            nodes[node_idx].leaf = Some(hook);
+        }
+    }
+
+    /// Promotes nodes with large static fan-out from linear scan to hash-map lookup.
+    pub(super) fn finalize(&mut self) {
+        let Self { nodes } = self;
+        for node in nodes {
+            if node.small_static.len() > SMALL_TRIE_STATIC_LIMIT {
+                let mut map: HashMapXxHash3_64<String, usize> = hash_map_xx_hash3_64();
+                map.reserve(node.small_static.len());
+                for (literal, child_idx) in node.small_static.drain(..) {
+                    map.insert(literal, child_idx);
+                }
+                node.static_map = map;
+            }
+        }
+    }
+
+    /// Matches pre-split non-empty path segments recursively, recording captured parameters in `captured`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - The route trie being traversed.
+    /// - `usize` - Current node index inside `self.nodes`.
+    /// - `&[&'p str]` - Non-empty path segments.
+    /// - `usize` - Current segment depth.
+    /// - `&mut [MaybeUninit<(&'a str, &'p str)>; MAX_STACK_ROUTE_SEGS]` - Stack capture buffer.
+    /// - `&mut usize` - Active count of initialized stack captures.
+    /// - `&mut Option<Vec<(&'a str, &'p str)>>` - Overflow captures when depth exceeds stack capacity.
     ///
     /// # Returns
     ///
-    /// - `Self` - The future ready to be pinned and polled.
-    #[inline(always)]
-    pub(crate) fn new(stream: &'a mut Stream, ctx: &'a mut Context, start: InlineStartFn) -> Self {
-        Self {
-            stream,
-            ctx,
-            start,
-            state: InlinePollState::Uninit,
-            storage: MaybeUninit::uninit(),
-            _pinned: PhantomPinned,
+    /// - `Option<&'a CompiledHook>` - The matched hook when a complete path reaches a leaf.
+    fn match_node<'a, 'p>(
+        &'a self,
+        node_idx: usize,
+        segments: &[&'p str],
+        depth: usize,
+        captured: &mut [MaybeUninit<(&'a str, &'p str)>; MAX_STACK_ROUTE_SEGS],
+        captured_len: &mut usize,
+        overflow: &mut Option<Vec<(&'a str, &'p str)>>,
+    ) -> Option<&'a CompiledHook> {
+        let Self { nodes } = self;
+        let node: &RouteTrieNode = &nodes[node_idx];
+        if depth == segments.len() {
+            return node.leaf.as_ref();
         }
+        let part: &'p str = segments[depth];
+        if !node.small_static.is_empty() {
+            let part_bytes: &[u8] = part.as_bytes();
+            for (literal, child_idx) in &node.small_static {
+                if literal.as_bytes() == part_bytes {
+                    if let Some(hook) = self.match_node(
+                        *child_idx,
+                        segments,
+                        depth + 1,
+                        captured,
+                        captured_len,
+                        overflow,
+                    ) {
+                        return Some(hook);
+                    }
+                    break;
+                }
+            }
+        } else if !node.static_map.is_empty()
+            && let Some(&child_idx) = node.static_map.get(part)
+            && let Some(hook) = self.match_node(
+                child_idx,
+                segments,
+                depth + 1,
+                captured,
+                captured_len,
+                overflow,
+            )
+        {
+            return Some(hook);
+        }
+        for (param_name, child_idx) in &node.dynamic_children {
+            let prev_len: usize = *captured_len;
+            let prev_overflow_len: usize = overflow.as_ref().map_or(0, Vec::len);
+            if *captured_len < MAX_STACK_ROUTE_SEGS {
+                captured[*captured_len].write((param_name.as_str(), part));
+                *captured_len += 1;
+            } else {
+                overflow
+                    .get_or_insert_with(Vec::new)
+                    .push((param_name.as_str(), part));
+            }
+            if let Some(hook) = self.match_node(
+                *child_idx,
+                segments,
+                depth + 1,
+                captured,
+                captured_len,
+                overflow,
+            ) {
+                return Some(hook);
+            }
+            *captured_len = prev_len;
+            if let Some(extra) = overflow.as_mut() {
+                extra.truncate(prev_overflow_len);
+            }
+        }
+        for (param_name, regex, child_idx) in &node.regex_children {
+            if !regex.is_match(part) {
+                continue;
+            }
+            let prev_len: usize = *captured_len;
+            let prev_overflow_len: usize = overflow.as_ref().map_or(0, Vec::len);
+            if *captured_len < MAX_STACK_ROUTE_SEGS {
+                captured[*captured_len].write((param_name.as_str(), part));
+                *captured_len += 1;
+            } else {
+                overflow
+                    .get_or_insert_with(Vec::new)
+                    .push((param_name.as_str(), part));
+            }
+            if let Some(hook) = self.match_node(
+                *child_idx,
+                segments,
+                depth + 1,
+                captured,
+                captured_len,
+                overflow,
+            ) {
+                return Some(hook);
+            }
+            *captured_len = prev_len;
+            if let Some(extra) = overflow.as_mut() {
+                extra.truncate(prev_overflow_len);
+            }
+        }
+        None
+    }
+
+    /// Resolves pre-split non-empty path segments and fills `params` in place on match.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - The route trie being queried.
+    /// - `&[&str]` - Pre-split non-empty path segments.
+    /// - `&mut HashMapXxHash3_64<String, String>` - Recycled parameter map populated on match.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a CompiledHook>` - The matched compiled hook, if any.
+    #[inline(always)]
+    pub(super) fn try_match_segments<'a>(
+        &'a self,
+        segments: &[&str],
+        params: &mut HashMapXxHash3_64<String, String>,
+    ) -> Option<&'a CompiledHook> {
+        let Self { nodes } = self;
+        if nodes.is_empty() {
+            return None;
+        }
+        let mut captured: [MaybeUninit<(&str, &str)>; MAX_STACK_ROUTE_SEGS] =
+            [const { MaybeUninit::uninit() }; MAX_STACK_ROUTE_SEGS];
+        let mut captured_len: usize = 0;
+        let mut overflow: Option<Vec<(&str, &str)>> = None;
+        let hook: &CompiledHook = self.match_node(
+            0,
+            segments,
+            0,
+            &mut captured,
+            &mut captured_len,
+            &mut overflow,
+        )?;
+        if !params.is_empty() {
+            return_route_param_entries(params.drain());
+        }
+        if captured_len > 0 || overflow.is_some() {
+            ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
+                let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
+                for slot in &captured[..captured_len] {
+                    // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                    let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                    key.clear();
+                    val.clear();
+                    key.push_str(param_name);
+                    val.push_str(part);
+                    params.insert(key, val);
+                }
+                if let Some(extra) = overflow {
+                    for (param_name, part) in extra {
+                        let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                        key.clear();
+                        val.clear();
+                        key.push_str(param_name);
+                        val.push_str(part);
+                        params.insert(key, val);
+                    }
+                }
+            });
+        }
+        Some(hook)
     }
 }
 
-/// Drops any active inline future if cancelled or unwound before completion.
-impl Drop for InlineHookCall<'_> {
+/// SAFETY: `InlineRequestFuture` only stores `Send` references, `Send + Sync` hooks,
+/// and `Send` futures constructed via `start_inline_future` or `ServerHookHandler`.
+unsafe impl Send for InlineRequestFuture<'_> {}
+
+/// Drops any active suspended inline future if the request pipeline is cancelled or unwound.
+impl Drop for InlineRequestFuture<'_> {
     /// Drops the in-place future when active.
     #[inline(always)]
     fn drop(&mut self) {
@@ -73,155 +323,31 @@ impl Drop for InlineHookCall<'_> {
     }
 }
 
-/// Polls the inline-or-boxed [`ServerHook`] future directly in pinned stack storage.
-impl Future for InlineHookCall<'_> {
-    type Output = Status;
+/// Drives request middleware, route matching/execution, and response middleware in one inline slot.
+impl Future for InlineRequestFuture<'_> {
+    type Output = bool;
 
-    /// Constructs and polls the concrete future on first poll, driving it to completion.
+    /// Resumes any pending hook and advances through all remaining phases synchronously when ready.
     ///
     /// # Arguments
     ///
-    /// - `Pin<&mut Self>` - The pinned inline call future.
+    /// - `Pin<&mut Self>` - The pinned pipeline future.
     /// - `&mut task::Context<'_>` - The task waker context.
     ///
     /// # Returns
     ///
-    /// - `Poll<Self::Output>` - The hook status once ready, or pending.
-    #[inline(always)]
-    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: We never move `storage` once initialized; all field projections respect pinning.
-        let Self {
-            stream,
-            ctx,
-            start,
-            state,
-            storage,
-            ..
-        } = unsafe { self.get_unchecked_mut() };
-        match state {
-            InlinePollState::Uninit => {
-                let stream_addr: usize = (&mut **stream).into();
-                let ctx_addr: usize = (&mut **ctx).into();
-                let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-                let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
-                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                    InlineStartOutcome::Ready(status) => Poll::Ready(status),
-                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                        *state = InlinePollState::Inline { poll_fn, drop_fn };
-                        Poll::Pending
-                    }
-                    InlineStartOutcome::PendingBoxed(future) => {
-                        *state = InlinePollState::Boxed(future);
-                        Poll::Pending
-                    }
-                }
-            }
-            InlinePollState::Inline { poll_fn, drop_fn } => {
-                let poll_entry: InlinePollFn = *poll_fn;
-                let drop_entry: unsafe fn(*mut u8) = *drop_fn;
-                let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-                // SAFETY: `storage` holds the pinned concrete future initialized above.
-                match unsafe { poll_entry(ptr, cx) } {
-                    Poll::Ready(status) => {
-                        *state = InlinePollState::Done;
-                        // SAFETY: Completed future is dropped exactly once here.
-                        unsafe {
-                            drop_entry(ptr);
-                        }
-                        Poll::Ready(status)
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
-            }
-            InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
-                Poll::Ready(status) => {
-                    *state = InlinePollState::Done;
-                    Poll::Ready(status)
-                }
-                Poll::Pending => Poll::Pending,
-            },
-            InlinePollState::Done => Poll::Ready(Status::default()),
-        }
-    }
-}
-
-/// SAFETY: `InlineHookChain` only stores `Send` references, slices of `Send + Sync` hooks,
-/// and `Send` futures constructed via `start_inline_future` or `ServerHookHandler`.
-unsafe impl Send for InlineHookChain<'_> {}
-
-/// Inherent implementation of [`InlineHookChain`].
-impl<'a> InlineHookChain<'a> {
-    /// Creates a new hook chain future for a middleware slice.
-    ///
-    /// # Arguments
-    ///
-    /// - `&'a mut Stream` - The active stream.
-    /// - `&'a mut Context` - The active context.
-    /// - `&'a [CompiledHook]` - The middleware slice to execute in order.
-    ///
-    /// # Returns
-    ///
-    /// - `Self` - The chain future ready to be pinned and polled.
-    #[inline(always)]
-    pub(crate) fn new(
-        stream: &'a mut Stream,
-        ctx: &'a mut Context,
-        hooks: &'a [CompiledHook],
-    ) -> Self {
-        Self {
-            stream,
-            ctx,
-            hooks,
-            index: 0,
-            state: InlinePollState::Uninit,
-            storage: MaybeUninit::uninit(),
-            _pinned: PhantomPinned,
-        }
-    }
-}
-
-/// Drops any active pending inline future if the middleware chain is cancelled or unwound.
-impl Drop for InlineHookChain<'_> {
-    /// Drops the active in-place future when present.
-    #[inline(always)]
-    fn drop(&mut self) {
-        let Self { state, storage, .. } = self;
-        if matches!(state, InlinePollState::Uninit | InlinePollState::Done) {
-            return;
-        }
-        let previous: InlinePollState = mem::replace(state, InlinePollState::Done);
-        if let InlinePollState::Inline { drop_fn, .. } = previous {
-            let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-            // SAFETY: `state` was `Inline`, so `storage` holds an initialized future dropped once.
-            unsafe {
-                drop_fn(ptr);
-            }
-        }
-    }
-}
-
-/// Executes a slice of middleware hooks in a tight synchronous-first loop.
-impl Future for InlineHookChain<'_> {
-    type Output = Status;
-
-    /// Resumes any pending hook and advances through remaining hooks without re-entering async state.
-    ///
-    /// # Arguments
-    ///
-    /// - `Pin<&mut Self>` - The pinned hook chain future.
-    /// - `&mut task::Context<'_>` - The task waker context.
-    ///
-    /// # Returns
-    ///
-    /// - `Poll<Self::Output>` - `Status::Reject` on first rejecting hook, `Status::Continue` when complete, or pending.
+    /// - `Poll<Self::Output>` - Whether the connection remains eligible for keep-alive once complete.
     #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         // SAFETY: `storage` is never moved once initialized; field projections preserve pinning.
         let Self {
+            pipeline,
             stream,
             ctx,
-            hooks,
+            phase,
             index,
+            keep_alive,
+            check_keep_alive,
             state,
             storage,
             ..
@@ -240,7 +366,12 @@ impl Future for InlineHookChain<'_> {
                             drop_entry(ptr);
                         }
                         if status.is_reject() {
-                            return Poll::Ready(status);
+                            *phase = InlinePipelinePhase::Done;
+                            let allowed: bool = *check_keep_alive
+                                && stream.is_keep_alive(
+                                    CompiledPipeline::response_allows_keep_alive(ctx, *keep_alive),
+                                );
+                            return Poll::Ready(allowed);
                         }
                     }
                     Poll::Pending => return Poll::Pending,
@@ -250,77 +381,210 @@ impl Future for InlineHookChain<'_> {
                 Poll::Ready(status) => {
                     *state = InlinePollState::Uninit;
                     if status.is_reject() {
-                        return Poll::Ready(status);
+                        *phase = InlinePipelinePhase::Done;
+                        let allowed: bool = *check_keep_alive
+                            && stream.is_keep_alive(CompiledPipeline::response_allows_keep_alive(
+                                ctx,
+                                *keep_alive,
+                            ));
+                        return Poll::Ready(allowed);
                     }
                 }
                 Poll::Pending => return Poll::Pending,
             },
             InlinePollState::Uninit => {}
-            InlinePollState::Done => return Poll::Ready(Status::Continue),
+            InlinePollState::Done => return Poll::Ready(false),
         }
         let stream_addr: usize = (&mut **stream).into();
         let ctx_addr: usize = (&mut **ctx).into();
         let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
         let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
-        let total: usize = hooks.len();
-        while *index < total {
-            let hook: &CompiledHook = &hooks[*index];
-            *index += 1;
-            match hook {
-                CompiledHook::Inline(start) => {
-                    match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                        InlineStartOutcome::Ready(status) => {
-                            if status.is_reject() {
-                                return Poll::Ready(status);
+        loop {
+            match *phase {
+                InlinePipelinePhase::RequestMiddleware => {
+                    let hooks: &[CompiledHook] = pipeline.request_middleware.as_slice();
+                    let total: usize = hooks.len();
+                    while *index < total {
+                        let hook: &CompiledHook = &hooks[*index];
+                        *index += 1;
+                        match hook {
+                            CompiledHook::Inline(start) => {
+                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                                    InlineStartOutcome::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                                        return Poll::Pending;
+                                    }
+                                    InlineStartOutcome::PendingBoxed(future) => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
+                            CompiledHook::Dynamic(handler) => {
+                                let mut future: FutureBox<Status> = handler(stream, ctx);
+                                match future.as_mut().poll(cx) {
+                                    Poll::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    Poll::Pending => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
                             }
                         }
-                        InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                            *state = InlinePollState::Inline { poll_fn, drop_fn };
-                            return Poll::Pending;
-                        }
-                        InlineStartOutcome::PendingBoxed(future) => {
-                            *state = InlinePollState::Boxed(future);
-                            return Poll::Pending;
+                    }
+                    *phase = InlinePipelinePhase::Route;
+                    *index = 0;
+                }
+                InlinePipelinePhase::Route => {
+                    *phase = InlinePipelinePhase::ResponseMiddleware;
+                    *index = 0;
+                    let matched_hook: Option<&CompiledHook> = {
+                        let path: &str = ctx.request.get_path().as_str();
+                        pipeline.resolve_route(&mut ctx.route_params, path)
+                    };
+                    if let Some(hook) = matched_hook {
+                        match hook {
+                            CompiledHook::Inline(start) => {
+                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                                    InlineStartOutcome::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                                        return Poll::Pending;
+                                    }
+                                    InlineStartOutcome::PendingBoxed(future) => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
+                            CompiledHook::Dynamic(handler) => {
+                                let mut future: FutureBox<Status> = handler(stream, ctx);
+                                match future.as_mut().poll(cx) {
+                                    Poll::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    Poll::Pending => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                CompiledHook::Dynamic(handler) => {
-                    let mut future: FutureBox<Status> = handler(stream, ctx);
-                    match future.as_mut().poll(cx) {
-                        Poll::Ready(status) => {
-                            if status.is_reject() {
-                                return Poll::Ready(status);
+                InlinePipelinePhase::ResponseMiddleware => {
+                    let hooks: &[CompiledHook] = pipeline.response_middleware.as_slice();
+                    let total: usize = hooks.len();
+                    while *index < total {
+                        let hook: &CompiledHook = &hooks[*index];
+                        *index += 1;
+                        match hook {
+                            CompiledHook::Inline(start) => {
+                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                                    InlineStartOutcome::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                                        return Poll::Pending;
+                                    }
+                                    InlineStartOutcome::PendingBoxed(future) => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
+                            }
+                            CompiledHook::Dynamic(handler) => {
+                                let mut future: FutureBox<Status> = handler(stream, ctx);
+                                match future.as_mut().poll(cx) {
+                                    Poll::Ready(status) => {
+                                        if status.is_reject() {
+                                            *phase = InlinePipelinePhase::Done;
+                                            let allowed: bool = *check_keep_alive
+                                                && stream.is_keep_alive(
+                                                    CompiledPipeline::response_allows_keep_alive(
+                                                        ctx,
+                                                        *keep_alive,
+                                                    ),
+                                                );
+                                            return Poll::Ready(allowed);
+                                        }
+                                    }
+                                    Poll::Pending => {
+                                        *state = InlinePollState::Boxed(future);
+                                        return Poll::Pending;
+                                    }
+                                }
                             }
                         }
-                        Poll::Pending => {
-                            *state = InlinePollState::Boxed(future);
-                            return Poll::Pending;
-                        }
                     }
+                    *phase = InlinePipelinePhase::Done;
+                    let allowed: bool = *check_keep_alive
+                        && stream.is_keep_alive(CompiledPipeline::response_allows_keep_alive(
+                            ctx,
+                            *keep_alive,
+                        ));
+                    return Poll::Ready(allowed);
                 }
+                InlinePipelinePhase::Done => return Poll::Ready(false),
             }
-        }
-        Poll::Ready(Status::Continue)
-    }
-}
-
-/// Inherent implementation of [`CompiledHook`].
-impl CompiledHook {
-    /// Invokes the hook inline on the stack when possible, or dynamically otherwise.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Stream` - The active stream.
-    /// - `&mut Context` - The active request context.
-    ///
-    /// # Returns
-    ///
-    /// - `Status` - The hook lifecycle decision.
-    #[inline(always)]
-    pub(crate) async fn call(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        match self {
-            Self::Inline(start) => InlineHookCall::new(stream, ctx, *start).await,
-            Self::Dynamic(handler) => handler(stream, ctx).await,
         }
     }
 }
@@ -370,38 +634,36 @@ impl CompiledPipeline {
             .max()
             .unwrap_or(0);
         let has_dynamic: bool = !matcher.get_dynamic_route().is_empty();
-        let mut dynamic_routes: CompiledPatternBuckets = if has_dynamic {
-            vec![Vec::new(); max_dyn_seg + 1]
+        let mut dynamic_tries: CompiledRouteTries = if has_dynamic {
+            vec![RouteTrie::default(); max_dyn_seg + 1]
         } else {
             Vec::new()
         };
         for (&count, list) in matcher.get_dynamic_route().iter() {
-            let compiled: Vec<(RoutePattern, CompiledHook)> = list
-                .iter()
-                .map(|(pattern, handler): &(RoutePattern, ServerHookHandler)| {
-                    (pattern.clone(), lookup_inline_hook(handler))
-                })
-                .collect();
-            dynamic_routes[count] = compiled;
+            let trie: &mut RouteTrie = &mut dynamic_tries[count];
+            for (pattern, handler) in list.iter() {
+                trie.insert(pattern, lookup_inline_hook(handler));
+            }
+            trie.finalize();
         }
         let max_regex_seg: usize = matcher.get_regex_route().keys().copied().max().unwrap_or(0);
         let has_regex: bool = !matcher.get_regex_route().is_empty();
-        let mut regex_routes: CompiledPatternBuckets = if has_regex {
-            vec![Vec::new(); max_regex_seg + 1]
+        let mut regex_tries: CompiledRouteTries = if has_regex {
+            vec![RouteTrie::default(); max_regex_seg + 1]
         } else {
             Vec::new()
         };
         let mut regex_tail_routes: CompiledTailRegexRoutes = Vec::new();
         for (&count, list) in matcher.get_regex_route().iter() {
-            let mut compiled: Vec<(RoutePattern, CompiledHook)> = Vec::with_capacity(list.len());
+            let trie: &mut RouteTrie = &mut regex_tries[count];
             for (pattern, handler) in list.iter() {
                 let hook: CompiledHook = lookup_inline_hook(handler);
                 if pattern.has_tail_regex() {
                     regex_tail_routes.push((count, pattern.clone(), hook.clone()));
                 }
-                compiled.push((pattern.clone(), hook));
+                trie.insert(pattern, hook);
             }
-            regex_routes[count] = compiled;
+            trie.finalize();
         }
         let request_middleware: Vec<CompiledHook> = server
             .get_request_middleware()
@@ -418,9 +680,9 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
-            dynamic_routes,
+            dynamic_tries,
             has_dynamic,
-            regex_routes,
+            regex_tries,
             regex_tail_routes,
             has_regex,
             request_middleware,
@@ -449,9 +711,9 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
-            dynamic_routes,
+            dynamic_tries,
             has_dynamic,
-            regex_routes,
+            regex_tries,
             regex_tail_routes,
             has_regex,
             ..
@@ -473,38 +735,69 @@ impl CompiledPipeline {
             return None;
         }
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
-        let segment_count: usize = if trimmed.is_empty() {
-            0
-        } else {
+        let mut stack_segs: [&str; MAX_STACK_ROUTE_SEGS] = [EMPTY_STR; MAX_STACK_ROUTE_SEGS];
+        let mut overflow_segs: Option<Vec<&str>> = None;
+        let mut segment_count: usize = 0;
+        let mut has_empty_segment: bool = false;
+        if !trimmed.is_empty() {
             let sep: u8 = DEFAULT_HTTP_PATH_BYTES[0];
-            let mut count: usize = 1;
-            for &byte in trimmed.as_bytes() {
+            let trimmed_bytes: &[u8] = trimmed.as_bytes();
+            let mut seg_start: usize = 0;
+            for (idx, &byte) in trimmed_bytes.iter().enumerate() {
                 if byte == sep {
-                    count += 1;
+                    let part: &str = &trimmed[seg_start..idx];
+                    if part.is_empty() {
+                        has_empty_segment = true;
+                    }
+                    if segment_count < MAX_STACK_ROUTE_SEGS {
+                        stack_segs[segment_count] = part;
+                    } else {
+                        let vec: &mut Vec<&str> =
+                            overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                        vec.push(part);
+                    }
+                    segment_count += 1;
+                    seg_start = idx + 1;
                 }
             }
-            count
+            let last_part: &str = &trimmed[seg_start..];
+            if last_part.is_empty() {
+                has_empty_segment = true;
+            }
+            if segment_count < MAX_STACK_ROUTE_SEGS {
+                stack_segs[segment_count] = last_part;
+            } else {
+                let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                vec.push(last_part);
+            }
+            segment_count += 1;
+        }
+        let seg_slice: &[&str] = match overflow_segs.as_deref() {
+            Some(vec) => vec,
+            None => &stack_segs[..segment_count],
         };
-        if *has_dynamic && let Some(routes) = dynamic_routes.get(segment_count) {
-            for (pattern, hook) in routes.iter() {
-                if pattern.try_match_path_into(path, params) {
-                    return Some(hook);
-                }
+        if !has_empty_segment {
+            if *has_dynamic
+                && let Some(trie) = dynamic_tries.get(segment_count)
+                && let Some(hook) = trie.try_match_segments(seg_slice, params)
+            {
+                return Some(hook);
+            }
+            if *has_regex
+                && let Some(trie) = regex_tries.get(segment_count)
+                && let Some(hook) = trie.try_match_segments(seg_slice, params)
+            {
+                return Some(hook);
             }
         }
         if *has_regex {
-            if let Some(routes) = regex_routes.get(segment_count) {
-                for (pattern, hook) in routes.iter() {
-                    if pattern.try_match_path_into(path, params) {
-                        return Some(hook);
-                    }
-                }
-            }
             for (pattern_seg_count, pattern, hook) in regex_tail_routes.iter() {
-                if *pattern_seg_count != segment_count
-                    && *pattern_seg_count <= segment_count + 1
-                    && pattern.try_match_path_into(path, params)
-                {
+                let eligible: bool = if has_empty_segment {
+                    *pattern_seg_count <= segment_count + 1
+                } else {
+                    *pattern_seg_count != segment_count && *pattern_seg_count <= segment_count + 1
+                };
+                if eligible && pattern.try_match_path_into(path, params) {
                     return Some(hook);
                 }
             }
@@ -536,7 +829,7 @@ impl CompiledPipeline {
                 if header_value == KEEP_ALIVE {
                     continue;
                 }
-                for token in header_value.split(COMMA) {
+                for token in header_value.split(COMMA_U8 as char) {
                     if token.trim().eq_ignore_ascii_case(CLOSE) {
                         return false;
                     }
@@ -545,9 +838,9 @@ impl CompiledPipeline {
             return true;
         }
         for (name, values) in headers {
-            if name.eq_ignore_ascii_case(CONNECTION) {
+            if name.len() == CONNECTION.len() && name.eq_ignore_ascii_case(CONNECTION) {
                 for header_value in values {
-                    for token in header_value.split(COMMA) {
+                    for token in header_value.split(COMMA_U8 as char) {
                         if token.trim().eq_ignore_ascii_case(CLOSE) {
                             return false;
                         }
@@ -558,30 +851,31 @@ impl CompiledPipeline {
         true
     }
 
-    /// Executes the full request pipeline inline without per-hook `Box::pin` allocations.
+    /// Executes the full request pipeline inline in a single pinned storage slot.
     ///
     /// # Arguments
     ///
-    /// - `&mut Stream` - The active stream.
-    /// - `&mut Context` - The active request context.
+    /// - `&'a self` - The compiled request pipeline.
+    /// - `&'a mut Stream` - The active stream.
+    /// - `&'a mut Context` - The active request context.
     /// - `Option<String>` - The original request target supplied by multiplexed protocols.
     ///
     /// # Returns
     ///
-    /// - `bool` - Whether the connection should remain open for keep-alive.
+    /// - `InlineRequestFuture<'a>` - Future resolving to whether keep-alive remains enabled.
     #[inline(always)]
-    pub(crate) async fn run_request(
-        &self,
-        stream: &mut Stream,
-        ctx: &mut Context,
+    pub(crate) fn run_request<'a>(
+        &'a self,
+        stream: &'a mut Stream,
+        ctx: &'a mut Context,
         target: Option<String>,
-    ) -> bool {
-        let Self {
-            request_middleware,
-            response_middleware,
-            ..
-        } = self;
-        let keep_alive: bool = ctx.get_request().is_enable_keep_alive();
+    ) -> InlineRequestFuture<'a> {
+        let check_keep_alive: bool = target.is_none();
+        let keep_alive: bool = if check_keep_alive {
+            ctx.get_request().is_enable_keep_alive()
+        } else {
+            false
+        };
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
         if ctx.get_request().get_version().is_http1_1() {
             ctx.get_mut_response().reset();
@@ -608,29 +902,25 @@ impl CompiledPipeline {
             }
         }
         stream.set_closed(false);
-        if !request_middleware.is_empty()
-            && InlineHookChain::new(stream, ctx, request_middleware)
-                .await
-                .is_reject()
-        {
-            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-        }
-        let matched_hook: Option<&CompiledHook> = {
-            let path: &str = ctx.request.get_path().as_str();
-            self.resolve_route(&mut ctx.route_params, path)
+        let Self {
+            request_middleware, ..
+        } = self;
+        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
+            InlinePipelinePhase::Route
+        } else {
+            InlinePipelinePhase::RequestMiddleware
         };
-        if let Some(hook) = matched_hook
-            && hook.call(stream, ctx).await.is_reject()
-        {
-            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
+        InlineRequestFuture {
+            pipeline: self,
+            stream,
+            ctx,
+            phase: initial_phase,
+            index: 0,
+            keep_alive,
+            check_keep_alive,
+            state: InlinePollState::Uninit,
+            storage: MaybeUninit::uninit(),
+            _pinned: PhantomPinned,
         }
-        if !response_middleware.is_empty()
-            && InlineHookChain::new(stream, ctx, response_middleware)
-                .await
-                .is_reject()
-        {
-            return stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive));
-        }
-        stream.is_keep_alive(Self::response_allows_keep_alive(ctx, keep_alive))
     }
 }

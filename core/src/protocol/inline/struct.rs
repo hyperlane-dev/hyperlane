@@ -12,35 +12,47 @@ pub(crate) struct InlineDropGuard<F> {
     pub(crate) ptr: *mut F,
 }
 
-/// Stack-pinned future that runs a [`ServerHook`] inline without heap allocation when it fits.
-pub(crate) struct InlineHookCall<'a> {
-    /// The stream passed to the hook.
-    pub(super) stream: &'a mut Stream,
-    /// The request context passed to the hook.
-    pub(super) ctx: &'a mut Context,
-    /// Monomorphized fused starter for the concrete hook type.
-    pub(super) start: InlineStartFn,
-    /// Current lifecycle state of the future in `storage`.
-    pub(super) state: InlinePollState,
-    /// Aligned inline storage for the pinned hook future.
-    pub(super) storage: MaybeUninit<[usize; INLINE_FUTURE_WORDS]>,
-    /// Prevents moving the future after pinning.
-    pub(super) _pinned: PhantomPinned,
+/// Node inside a compiled segment-based [`RouteTrie`] preserving `Static > Dynamic > Regex` order.
+#[derive(Clone, Default)]
+pub(crate) struct RouteTrieNode {
+    /// Small flat list of `(literal, child_idx)` edges scanned linearly without hashing.
+    pub(super) small_static: Vec<(String, usize)>,
+    /// Hash map of `(literal -> child_idx)` used when a node has more than [`SMALL_TRIE_STATIC_LIMIT`] static edges.
+    pub(super) static_map: HashMapXxHash3_64<String, usize>,
+    /// Dynamic parameter child edges `(param_name, child_idx)` in deterministic pattern order.
+    pub(super) dynamic_children: Vec<(String, usize)>,
+    /// Regex segment child edges `(param_name, compiled_regex, child_idx)` in deterministic pattern order.
+    pub(super) regex_children: Vec<(String, Regex, usize)>,
+    /// Terminal route hook stored when a pattern ends at this node.
+    pub(super) leaf: Option<CompiledHook>,
 }
 
-/// Stack-pinned future that executes a slice of [`CompiledHook`] entries in a tight loop.
-pub(crate) struct InlineHookChain<'a> {
-    /// The stream passed to each hook.
+/// Compact arena-backed segment trie for O(depth) dynamic and regex route dispatch.
+#[derive(Clone, Default)]
+pub(crate) struct RouteTrie {
+    /// Arena of trie nodes; index `0` is the root when non-empty.
+    pub(super) nodes: Vec<RouteTrieNode>,
+}
+
+/// Unified single-slot stack-pinned future driving request middleware, route, and response middleware.
+pub(crate) struct InlineRequestFuture<'a> {
+    /// Compiled pipeline dispatch table.
+    pub(super) pipeline: &'a CompiledPipeline,
+    /// The active connection stream.
     pub(super) stream: &'a mut Stream,
-    /// The request context passed to each hook.
+    /// The active request context.
     pub(super) ctx: &'a mut Context,
-    /// Slice of compiled middleware hooks to execute in registration order.
-    pub(super) hooks: &'a [CompiledHook],
-    /// Next hook index to invoke when no active hook future is pending.
+    /// Current pipeline execution phase.
+    pub(super) phase: InlinePipelinePhase,
+    /// Next hook index within the active middleware slice.
     pub(super) index: usize,
-    /// Current lifecycle state of the active pending hook future, if any.
+    /// Whether the incoming request allowed keep-alive.
+    pub(super) keep_alive: bool,
+    /// Whether response keep-alive inspection is required (HTTP/1.x only).
+    pub(super) check_keep_alive: bool,
+    /// Lifecycle state of the currently suspended hook future, if any.
     pub(super) state: InlinePollState,
-    /// Aligned inline storage for a pending pinned hook future.
+    /// Single aligned inline storage slot reused across all three pipeline phases.
     pub(super) storage: MaybeUninit<[usize; INLINE_FUTURE_WORDS]>,
     /// Prevents moving the future after pinning.
     pub(super) _pinned: PhantomPinned,
@@ -57,12 +69,12 @@ pub(crate) struct CompiledPipeline {
     pub(super) min_static_len: usize,
     /// Maximum byte length among registered static route paths (`0` when empty).
     pub(super) max_static_len: usize,
-    /// Dynamic parameter routes indexed directly by segment count.
-    pub(super) dynamic_routes: CompiledPatternBuckets,
+    /// Dynamic parameter route tries indexed directly by segment count.
+    pub(super) dynamic_tries: CompiledRouteTries,
     /// Whether any dynamic routes are registered.
     pub(super) has_dynamic: bool,
-    /// Regex routes indexed directly by segment count.
-    pub(super) regex_routes: CompiledPatternBuckets,
+    /// Exact-segment-count regex route tries indexed directly by segment count.
+    pub(super) regex_tries: CompiledRouteTries,
     /// Tail-regex routes that can match paths with equal or more segments.
     pub(super) regex_tail_routes: CompiledTailRegexRoutes,
     /// Whether any regex routes are registered.

@@ -26,6 +26,9 @@ pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
 /// Lowercase hexadecimal encoding alphabet.
 pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
+/// Preformatted internal map key for zero-allocation lookup of request entry timestamp.
+pub(crate) const ATTR_AUDIT_START_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.start\")";
+
 /// Initial SHA-256 hash values (FIPS 180-4).
 pub(crate) const SHA256_H0: [u32; 8] = [
     0x6a09_e667,

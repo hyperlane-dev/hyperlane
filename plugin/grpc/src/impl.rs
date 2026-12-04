@@ -762,4 +762,26 @@ impl ServerHook for GrpcHook {
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
+
+    /// Synchronous fast path avoiding future construction when unconfigured or request is not gRPC.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for non-gRPC traffic, or `None` to dispatch gRPC.
+    #[inline(always)]
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if GrpcPlugin::get().is_none() {
+            return Some(Status::Continue);
+        }
+        let req: &Request = ctx.get_request();
+        if !request_header_back(req, CONTENT_TYPE).is_some_and(is_grpc_content_type) {
+            return Some(Status::Continue);
+        }
+        None
+    }
 }

@@ -28,8 +28,9 @@ pub(crate) const DEBUG_FIELD_CHANNEL_CAPACITY: &str = "channel_capacity";
 /// Debug field name indicating custom sink presence.
 pub(crate) const DEBUG_FIELD_HAS_SINK: &str = "has_sink";
 
-/// The name of the attribute that carries the moment a request arrived.
-pub(crate) const ATTRIBUTE_STARTED_AT: &str = "hyperlane-plugin-logger-started-at";
+/// Preformatted internal map key for zero-allocation lookup of the request arrival `Instant`.
+pub(crate) const ATTRIBUTE_STARTED_AT_MAP_KEY: &str =
+    "External(\"hyperlane-plugin-logger-started-at\")";
 
 /// The text that stands for a request that carries no path.
 pub(crate) const PATH_UNKNOWN: &str = "-";

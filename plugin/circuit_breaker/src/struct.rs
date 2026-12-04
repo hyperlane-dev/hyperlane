@@ -56,7 +56,8 @@ pub(crate) struct FastDiv64 {
     pub(crate) shift: u32,
 }
 
-/// One lock-free time-slice bucket inside a circuit breaker's sliding-window ring.
+/// One cache-line-aligned lock-free time-slice bucket inside a circuit breaker's sliding-window ring.
+#[repr(align(64))]
 pub(crate) struct WindowBucket {
     /// Monotonic time-slice identifier (`(now_ms / bucket_ms) + 1`, `0` = empty).
     pub(crate) epoch_slot: AtomicU64,
