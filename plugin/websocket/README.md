@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-websocket logo" height="120">
+
 # hyperlane-plugin-websocket
 
-**Room-Based WebSocket Broadcast Plugin**
+**Room-Based WebSocket Broadcast & Lifecycle Management Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-websocket)](https://crates.io/crates/hyperlane-plugin-websocket)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-websocket?style=flat-square)](https://docs.rs/hyperlane-plugin-websocket)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-websocket)](https://crates.io/crates/hyperlane-plugin-websocket)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-websocket?style=flat-square)](https://docs.rs/hyperlane-plugin-websocket)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-websocket/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-websocket/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in WebSocket upgrade, room-keyed broadcast maps, ping/pong lifecycle hooks, and bounded frame/message reassembly.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `static` / `impl` — `WebSocketConfig`, room broadcast manager, and lifecycle hooks
+`hyperlane-plugin-websocket` provides room-based WebSocket fan-out broadcasting, slow-consumer lag recovery, and connection lifecycle management for [`hyperlane`](../../README.md) applications.
 
 ## Installation
 
@@ -31,20 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-websocket
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_websocket::WebSocketPlugin;
+
+fn setup_websocket() {
+    WebSocketPlugin::init_default();
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-websocket --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-websocket --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

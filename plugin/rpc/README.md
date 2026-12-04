@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-rpc logo" height="120">
+
 # hyperlane-plugin-rpc
 
-**JSON-RPC 2.0 Server Plugin**
+**JSON-RPC 2.0 Async Method Router & Concurrent Batch Server Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-rpc)](https://crates.io/crates/hyperlane-plugin-rpc)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-rpc?style=flat-square)](https://docs.rs/hyperlane-plugin-rpc)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-rpc)](https://crates.io/crates/hyperlane-plugin-rpc)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-rpc?style=flat-square)](https://docs.rs/hyperlane-plugin-rpc)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-rpc/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-rpc/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in JSON-RPC 2.0 method router supporting batch execution, notifications, strict payload/batch size caps, and `RpcHook`.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `trait` / `impl` — Method registry, batch dispatcher, and `RpcHook`
+`hyperlane-plugin-rpc` adds a specification-compliant JSON-RPC 2.0 HTTP server with async method routing, batch dispatch, and DoS limits to [`hyperlane`](../../README.md) services (hook order `-70`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,24 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-rpc
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_rpc::{RpcConfig, RpcPlugin, RpcRouter};
+
+fn setup_rpc() {
+    let router: RpcRouter = RpcRouter::default();
+    RpcPlugin::init(RpcConfig::default(), router);
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-rpc --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-rpc --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

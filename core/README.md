@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-core logo" height="120">
+
 # hyperlane-core
 
-**Multi-Protocol Async HTTP Server Core**
+**Multi-Protocol Async HTTP/1.x, HTTP/2 & HTTP/3 Server Engine**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-core)](https://crates.io/crates/hyperlane-core)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-core?style=flat-square)](https://docs.rs/hyperlane-core)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-core)](https://crates.io/crates/hyperlane-core)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-core?style=flat-square)](https://docs.rs/hyperlane-core)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
@@ -17,14 +20,7 @@
 
 ## Overview
 
-Tokio-based HTTP/1.x, HTTP/2 (`h2c`/`h2`), and HTTP/3 (QUIC) server engine with radix routing, `Context`, `ServerHook` lifecycle, and Linux `io_uring` transport.
-
-This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `server` / `route` / `hook` / `context` / `config` / `error` — Public server API and lifecycle traits
-- `listener` / `protocol` / `tls` (`pub(crate)`) — Internal wire framers, connection pumps, and transport engines
+`hyperlane-core` is the Tokio-powered multi-protocol server runtime at the center of the [`hyperlane`](../README.md) workspace. It drives HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, and raw TCP connections with deterministic lifecycle hooks and optional Linux `io_uring` transport.
 
 ## Installation
 
@@ -32,20 +28,31 @@ This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 work
 cargo add hyperlane-core
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_core::{Server, ServerConfig, ServerError};
+
+async fn start_server() -> Result<(), Box<ServerError>> {
+    let mut config: ServerConfig = ServerConfig::default();
+    config.set_address("127.0.0.1:3000");
+
+    let mut server: Server = Server::default();
+    server.server_config(config);
+
+    let control = server.run().await?;
+    control.wait().await;
+    Ok(())
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-core --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-core --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../.agents/skills/hyperlane/SKILL.md`](../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

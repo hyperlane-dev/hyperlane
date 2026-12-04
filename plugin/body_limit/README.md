@@ -1,24 +1,55 @@
+<div align="center">
+
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-body-limit logo" height="120">
+
 # hyperlane-plugin-body-limit
 
-Zero-allocation granular request payload size guard for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+**Granular Global, Path-Prefix & MIME Request Payload Size Limiter Plugin**
 
-## Features
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-body-limit)](https://crates.io/crates/hyperlane-plugin-body-limit)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-body-limit?style=flat-square)](https://docs.rs/hyperlane-plugin-body-limit)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
+[![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-- Global default body cap plus longest-prefix segment-bounded path overrides (including `0` = unlimited).
-- Case-insensitive MIME media-type prefix overrides (for example `application/json` vs `multipart/`).
-- Checks both buffered body length and declared `Content-Length`.
-- Prebuilt `413 Payload Too Large` HTTP wire response buffer (zero allocations on reject).
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-106)]`).
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-body-limit/latest/)
 
-## Quick Start
+</div>
+
+---
+
+## Overview
+
+`hyperlane-plugin-body-limit` enforces zero-allocation request body size limits globally, per path prefix, and per MIME type for [`hyperlane`](../../README.md) servers (hook order `-106`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
+
+## Installation
+
+```sh
+cargo add hyperlane-plugin-body-limit
+```
+
+## Usage
 
 ```rust
 use hyperlane_plugin_body_limit::{BodyLimitConfig, BodyLimitPlugin};
 
-BodyLimitPlugin::init(
-    BodyLimitConfig::default()
-        .with_default_max_bytes(1024 * 1024)
-        .with_prefix_limit("/upload", 32 * 1024 * 1024)
-        .with_mime_limit("application/json", 256 * 1024),
-);
+fn setup_body_limit() {
+    BodyLimitPlugin::init(BodyLimitConfig::default());
+}
 ```
+
+## Verification
+
+```sh
+cargo run -p hyperlane-cli -- fmt --check
+cargo clippy -p hyperlane-plugin-body-limit --all-features --all-targets -- -D warnings
+cargo test -p hyperlane-plugin-body-limit --all-features
+```
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](../../LICENSE) file for details.
+
+## Contact
+
+For inquiries, please contact the author at [root@devhub.vip](mailto:root@devhub.vip).

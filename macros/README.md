@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-macros logo" height="120">
+
 # hyperlane-macros
 
-**Hyperlane Route, Hook & Middleware Proc Macros**
+**Procedural Attribute Macros for Hyperlane Routing, Middleware & Hooks**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-macros)](https://crates.io/crates/hyperlane-macros)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-macros?style=flat-square)](https://docs.rs/hyperlane-macros)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-macros)](https://crates.io/crates/hyperlane-macros)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-macros?style=flat-square)](https://docs.rs/hyperlane-macros)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Procedural attribute macros (`#[route]`, `#[request_middleware]`, `#[response_middleware]`, `#[hyperlane]`, `#[methods]`, `#[send]`, `#[try_send]`, `#[host]`, `#[referer]`, etc.) eliminating handler boilerplate.
-
-This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `route` / `hook` / `send` / `filter` — Hygiene-safe attribute macros emitting absolute `::hyperlane::*` paths
+`hyperlane-macros` provides hygienic procedural attribute macros for the [`hyperlane`](../README.md) framework. It eliminates boilerplate around route/middleware inventory registration, HTTP method/host/version guards, response flushing, and typed `Context` extraction.
 
 ## Installation
 
@@ -31,20 +28,33 @@ This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 work
 cargo add hyperlane-macros
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane::{Context, ServerHook, Status, Stream};
+
+struct HealthRoute;
+
+impl ServerHook for HealthRoute {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    #[hyperlane::send]
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        ctx.get_mut_response().set_body("ok");
+        Status::Reject
+    }
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-macros --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-macros --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../.agents/skills/hyperlane/SKILL.md`](../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-tracing logo" height="120">
+
 # hyperlane-plugin-tracing
 
-**Distributed Trace Context & Request-ID Plugin**
+**Lock-Free W3C Trace Context, `X-Request-Id` & `Server-Timing` Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-tracing)](https://crates.io/crates/hyperlane-plugin-tracing)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-tracing?style=flat-square)](https://docs.rs/hyperlane-plugin-tracing)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-tracing)](https://crates.io/crates/hyperlane-plugin-tracing)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-tracing?style=flat-square)](https://docs.rs/hyperlane-plugin-tracing)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-tracing/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-tracing/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in W3C `traceparent` propagation, correlation request-ID generation, and per-request span lifecycle hooks.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `trait` / `impl` — W3C trace parser/injector and `TracingHook`
+`hyperlane-plugin-tracing` propagates W3C Trace Context (`traceparent`/`tracestate`), generates lock-free 128-bit trace IDs, stamps `X-Request-Id` and `Server-Timing` headers, and exports `SpanRecord` spans for [`hyperlane`](../../README.md) services (hook order `-130` / `90`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-tracing
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_tracing::TracingPlugin;
+
+fn setup_tracing() {
+    TracingPlugin::init_default();
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-tracing --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-tracing --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

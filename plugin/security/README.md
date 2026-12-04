@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-security logo" height="120">
+
 # hyperlane-plugin-security
 
-**HTTP Security Headers & CSRF Guard Plugin**
+**Zero-Allocation HTTP Security Headers, Stateless CSRF & Request Hardening Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-security)](https://crates.io/crates/hyperlane-plugin-security)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-security?style=flat-square)](https://docs.rs/hyperlane-plugin-security)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-security)](https://crates.io/crates/hyperlane-plugin-security)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-security?style=flat-square)](https://docs.rs/hyperlane-plugin-security)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-security/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-security/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in security middleware injecting CSP, HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and origin/CSRF protections.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `enum` / `trait` / `impl` — Security policy presets and response header hook
+`hyperlane-plugin-security` hardens [`hyperlane`](../../README.md) applications with prebuilt browser security headers, stateless HMAC-SHA256 CSRF protection, and request-level traversal/host guards (hook order `-105` / `-75`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-security
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_security::{SecurityConfig, SecurityPlugin};
+
+fn setup_security() {
+    SecurityPlugin::init(SecurityConfig::default());
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-security --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-security --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

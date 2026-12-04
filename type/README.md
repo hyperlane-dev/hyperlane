@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="http-type logo" height="120">
+
 # http-type
 
-**RFC 9110/9112 HTTP Wire Types & Builders**
+**RFC-Compliant HTTP Wire Types, Parsers, Builders & Concurrent Primitives**
 
-[![crates.io](https://flat.badgen.net/crates/v/http-type)](https://crates.io/crates/http-type)
-[![docs.rs](https://img.shields.io/docsrs/http-type?style=flat-square)](https://docs.rs/http-type)
+[![Crates.io Version](https://flat.badgen.net/crates/v/http-type)](https://crates.io/crates/http-type)
+[![Docs.rs](https://img.shields.io/docsrs/http-type?style=flat-square)](https://docs.rs/http-type)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
@@ -17,14 +20,7 @@
 
 ## Overview
 
-Wire-accurate `Request`, `Response`, `Stream`, `Cookie`, `MultipartFormData`, `WebSocket`, `Status`, and `RequestConfig` with CRLF/smuggling rejection and HEAD-aware response serialization.
-
-This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `request` / `response` — Wire parsers, builders, `matches_if_none_match`, and framing invariants
-- `stream` / `websocket` / `cookie` / `multipart` — Transport stream wrappers and structured payload codecs
+`http-type` defines the core HTTP wire types, parsers, builders, WebSocket frames, and concurrency helpers shared across [`hyperlane`](../README.md) servers, clients, and plugins.
 
 ## Installation
 
@@ -32,20 +28,26 @@ This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 work
 cargo add http-type
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use http_type::{HttpStatus, Response};
+
+fn build_ok_response() -> Response {
+    let mut response: Response = Response::default();
+    response.set_status_code(HttpStatus::Ok.code());
+    response.set_body("ok");
+    response
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p http-type --all-features --all-targets -- -D warnings
 cargo test -p http-type --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../.agents/skills/hyperlane/SKILL.md`](../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

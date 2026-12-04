@@ -1,10 +1,55 @@
+<div align="center">
+
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-openapi logo" height="120">
+
 # hyperlane-plugin-openapi
 
-OpenAPI 3.1.0 specification builder and zero-allocation interactive docs plugin for [Hyperlane](https://github.com/hyperlane-dev/hyperlane).
+**OpenAPI 3.1.0 Spec Builder & Zero-CDN Interactive API Docs Plugin**
 
-## Features
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-openapi)](https://crates.io/crates/hyperlane-plugin-openapi)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-openapi?style=flat-square)](https://docs.rs/hyperlane-plugin-openapi)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
+[![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-- Fluent OpenAPI 3.1.0 builder (`OpenApiSpec`, `OpenApiOperation`, `OpenApiParameter`, `OpenApiResponse`).
-- Pre-serialized JSON wire response with strong `XxHash3_64` ETag and prebuilt `304 Not Modified` reply.
-- Self-contained zero-CDN interactive HTML explorer served at `/docs`.
-- Opt-in and transparent (`Status::Continue`) when unconfigured (`#[hyperlane::request_middleware(-52)]`).
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-openapi/latest/)
+
+</div>
+
+---
+
+## Overview
+
+`hyperlane-plugin-openapi` builds OpenAPI 3.1.0 specifications programmatically and serves pre-serialized `/openapi.json` alongside a self-contained zero-CDN `/docs` HTML API explorer for [`hyperlane`](../../README.md) services (hook order `-52`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
+
+## Installation
+
+```sh
+cargo add hyperlane-plugin-openapi
+```
+
+## Usage
+
+```rust
+use hyperlane_plugin_openapi::{OpenApiConfig, OpenApiPlugin};
+
+fn setup_openapi() {
+    OpenApiPlugin::init(OpenApiConfig::default());
+}
+```
+
+## Verification
+
+```sh
+cargo run -p hyperlane-cli -- fmt --check
+cargo clippy -p hyperlane-plugin-openapi --all-features --all-targets -- -D warnings
+cargo test -p hyperlane-plugin-openapi --all-features
+```
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](../../LICENSE) file for details.
+
+## Contact
+
+For inquiries, please contact the author at [root@devhub.vip](mailto:root@devhub.vip).

@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-ip-filter logo" height="120">
+
 # hyperlane-plugin-ip-filter
 
-**Zero-Allocation Client IP Extraction & Radix CIDR Allowlist/Denylist Plugin**
+**Anti-Spoofing Client IP Extraction & Radix CIDR Allowlist/Denylist Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-ip-filter)](https://crates.io/crates/hyperlane-plugin-ip-filter)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-ip-filter?style=flat-square)](https://docs.rs/hyperlane-plugin-ip-filter)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-ip-filter)](https://crates.io/crates/hyperlane-plugin-ip-filter)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-ip-filter?style=flat-square)](https://docs.rs/hyperlane-plugin-ip-filter)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
@@ -17,14 +20,7 @@
 
 ## Overview
 
-Opt-in request middleware (order `-125`) resolving the true client IP from `Stream::get_peer_addr` with anti-spoofing right-to-left hop peeling across trusted proxies (`X-Forwarded-For`, RFC 7239 `Forwarded`, and `X-Real-IP`), injecting `ClientIp` into Hyperlane `Context` (`ATTR_CLIENT_IP`), and enforcing zero-allocation `/8` radix-indexed IPv4/IPv6 CIDR allowlists and denylists with IPv4-mapped IPv6 canonicalization (`::ffff:a.b.c.d`) and prebuilt rejection wire responses.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `enum` / `impl` — `IpNet`, `CidrTable`, `ClientIp`, `IpFilterConfig`, `CompiledIpFilter`, `IpFilterPlugin`, and `IpFilterHook` (`-125`)
-- `fn` — Zero-allocation right-to-left proxy peeling, IPv4-mapped IPv6 canonicalization, and RFC 7239 `Forwarded` parsing
+`hyperlane-plugin-ip-filter` extracts verified client IPs behind trusted proxies and enforces zero-allocation IPv4/IPv6 CIDR allowlists and denylists for [`hyperlane`](../../README.md) services (hook order `-125`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -32,19 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-ip-filter
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_ip_filter::{IpFilterConfig, IpFilterPlugin};
+
+fn setup_ip_filter() {
+    IpFilterPlugin::init(IpFilterConfig::default());
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-ip-filter --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-ip-filter --all-features
 ```
-
-## Documentation & Governance
-
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 
