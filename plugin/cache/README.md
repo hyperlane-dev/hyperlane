@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-cache logo" height="120">
+
 # hyperlane-plugin-cache
 
-**Response & Keyed In-Memory Cache Plugin**
+**64-Way Sharded Bounded HTTP Response & In-Memory Cache Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-cache)](https://crates.io/crates/hyperlane-plugin-cache)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-cache?style=flat-square)](https://docs.rs/hyperlane-plugin-cache)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-cache)](https://crates.io/crates/hyperlane-plugin-cache)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-cache?style=flat-square)](https://docs.rs/hyperlane-plugin-cache)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-cache/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-cache/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in HTTP response caching middleware with TTL eviction, cache-key customization, and safe-method cache controls.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `trait` / `impl` — Cache store trait, TTL configuration, and response caching hooks
+`hyperlane-plugin-cache` provides high-concurrency HTTP response caching with single-flight stampede coalescing for [`hyperlane`](../../README.md) applications (hook order `-80` / `-65`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-cache
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_cache::{CacheConfig, CachePlugin};
+
+fn setup_cache() {
+    CachePlugin::init(CacheConfig::default());
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-cache --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-cache --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

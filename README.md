@@ -6,13 +6,16 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-[![Crates.io](https://flat.badgen.net/crates/v/hyperlane)][crate]
-[![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)][api]
-[![Rust CI](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)][ci]
-[![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
-[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 40 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
-[API Docs][api] · [Quick Start](#quick-start) · [Workspace Architecture](#workspace-architecture) · [Plugin Ecosystem](#opt-in-plugin-ecosystem) · [Benchmarks](#benchmarks)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
+[![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)][api]
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)][ci]
+[![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](./LICENSE)
+
+[API Docs][api] · [Quick Start](#quick-start) · [Workspace Architecture](#workspace-architecture) · [Plugin Ecosystem](./plugin/README.md) · [Benchmarks](#benchmarks)
 
 </div>
 
@@ -20,7 +23,7 @@
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit control over the request and response lifecycle, strict RFC 9110/9112 wire conformance, and 40 opt-in zero-overhead plugins.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 40 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -28,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["40 Opt-In Plugins\nAudit · Auth · Body Limit · Cache · Canary · Compression · GraphQL · OpenAPI · Tenant ..."]
+    App --> Plugins["40 Opt-In Plugins\nAuth · Cache · CORS · Gateway · GraphQL · gRPC · OpenAPI · Rate Limit ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -37,7 +40,7 @@ flowchart LR
 
 ## Quick Start
 
-Create a binary crate targeting Rust edition 2024 and add `hyperlane`:
+Create a Rust edition 2024 binary crate and add `hyperlane`:
 
 ```sh
 cargo new hello-hyperlane
@@ -89,51 +92,36 @@ Run `cargo run` and query the endpoint:
 curl -fsS http://127.0.0.1:3000/
 ```
 
-`#[hyperlane::send]` serializes and flushes the response built by the hook; `Status::Reject` stops the remaining pipeline so downstream hooks do not send a second response.
-
----
-
-## Capabilities
-
-| Area                | Support                                                                                                                               |
-| :------------------ | :------------------------------------------------------------------------------------------------------------------------------------ |
-| **HTTP/1.x**        | HTTP/1.0 and HTTP/1.1 over TCP with optional TLS, keep-alive `Context` reset, and bounded chunked decoding                            |
-| **HTTP/2**          | Cleartext (`h2c`) with prior knowledge or TLS with ALPN (`h2`)                                                                        |
-| **HTTP/3**          | QUIC with TLS (`quinn` + `h3`)                                                                                                        |
-| **Routing & Hooks** | Synchronous radix routing (`{param:regex}` anchored), typed request/response middleware, and `ServerHook` lifecycle                   |
-| **Realtime & RPC**  | WebSocket rooms, WHATWG SSE, raw TCP, gRPC over HTTP/2, JSON-RPC 2.0, and Streamable HTTP MCP                                         |
-| **Tooling**         | `hyperlane fmt` (delegating to `crate-cli` Prettier-aligned formatting + Hyperlane attribute normalization) and CPU-pinned benchmarks |
-
-Select the wire protocol per listener via [`ServerConfig`][config].
+`#[hyperlane::send]` serializes and flushes the response built by the hook; `Status::Reject` stops the remaining pipeline so downstream hooks do not send a duplicate response.
 
 ---
 
 ## Workspace Architecture
 
-All 49 crates share a unified version in root `Cargo.toml` (Rust edition `2024`):
+All 49 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
 
 ### Core, Wire & Tooling Crates (9)
 
 | Crate                                              | Path           | Responsibility                                                                                                             |
 | :------------------------------------------------- | :------------- | :------------------------------------------------------------------------------------------------------------------------- |
-| [`hyperlane`][api]                                 | `.` (`src/`)   | Facade crate re-exporting `hyperlane-core` and `hyperlane-macros`                                                          |
-| [`hyperlane-core`](./core/README.md)               | `core/`        | Multi-protocol async server (`HTTP/1.x`, `HTTP/2`, `HTTP/3`), router, `Context`, `ServerHook`, Linux `io_uring`            |
-| [`hyperlane-macros`](./macros/README.md)           | `macros/`      | Procedural attribute macros (`#[route]`, `#[hyperlane]`, `#[send]`, `#[host]`, `#[referer]`, etc.)                         |
-| [`http-type`](./type/README.md)                    | `type/`        | RFC 9110/9112 wire parsers/builders, `Request`, `Response`, `Stream`, `Cookie`, `MultipartFormData`, `WebSocket`, `Status` |
-| [`http-constant`](./constant/README.md)            | `constant/`    | Canonical HTTP header, method, status, and symbol constants                                                                |
-| [`http-compress`](./compress/README.md)            | `compress/`    | Bounded gzip, deflate, and brotli codecs (`MAX_DECOMPRESSED_BYTES = 64 MiB`) and `Accept-Encoding` negotiation             |
-| [`http-request`](./request/README.md)              | `request/`     | Sync & async HTTP/1.1 + HTTP/2 client with pooling, TLS resumption, retries, multipart, and HTTP/SOCKS5 proxies            |
-| [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt` layered on `crate-cli`, `watch`, `new`, `template`)                                         |
-| [`hyperlane-performance`](./performance/README.md) | `performance/` | Official CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                              |
+| [`hyperlane`][api]                                 | `src/`         | Facade crate re-exporting `hyperlane-core` and `hyperlane-macros`                                                          |
+| [`hyperlane-core`](./core/README.md)               | `core/`        | Multi-protocol async server (`HTTP/1.x`, `HTTP/2`, `HTTP/3`), radix router, `Context`, `ServerHook`, Linux `io_uring`      |
+| [`hyperlane-macros`](./macros/README.md)           | `macros/`      | Procedural attribute macros (`#[route]`, `#[hyperlane]`, `#[send]`, `#[host]`, `#[referer]`, middleware registration)      |
+| [`http-type`](./type/README.md)                    | `type/`        | RFC 9110/9112 wire parsers/builders, `Request`, `Response`, `Stream`, `Cookie`, `WebSocket`, `Status`, concurrent wrappers |
+| [`http-constant`](./constant/README.md)            | `constant/`    | Zero-dependency canonical HTTP header, method, status, MIME, and protocol constants                                        |
+| [`http-compress`](./compress/README.md)            | `compress/`    | Bounded gzip, deflate, and brotli codecs (`64 MiB` cap) and `Accept-Encoding` negotiation                                  |
+| [`http-request`](./request/README.md)              | `request/`     | Standalone sync & async HTTP/1.1 + HTTP/2 client with connection pooling, TLS resumption, retries, and proxy support       |
+| [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
+| [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
 ### Opt-In Plugin Ecosystem (40)
 
-Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see [`plugin/README.md`](./plugin/README.md)):
+Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
 | Plugin Crate                                                             | Path                      | Responsibility                                                                                                   |
 | :----------------------------------------------------------------------- | :------------------------ | :--------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-audit`](./plugin/audit/README.md)                     | `plugin/audit/`           | Tamper-evident SHA-256 hash-chained audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction    |
-| [`hyperlane-plugin-auth`](./plugin/auth/README.md)                       | `plugin/auth/`            | HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, `AuthHook`                                |
+| [`hyperlane-plugin-auth`](./plugin/auth/README.md)                       | `plugin/auth/`            | Pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, `AuthHook`                      |
 | [`hyperlane-plugin-body-limit`](./plugin/body_limit/README.md)           | `plugin/body_limit/`      | Granular global, segment-bounded prefix, and MIME request payload size limits with prebuilt `413` responses      |
 | [`hyperlane-plugin-cache`](./plugin/cache/README.md)                     | `plugin/cache/`           | 64-way sharded bounded cache, single-flight coalescing, `CacheRequestHook`/`CacheResponseHook`                   |
 | [`hyperlane-plugin-canary`](./plugin/canary/README.md)                   | `plugin/canary/`          | Feature flags, A/B testing & deterministic `XxHash3_64` basis-point sticky rollouts, `X-Variant` + `Vary`        |
@@ -175,48 +163,37 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 
 ---
 
-## Protocol Notes
-
-These notes describe the current checkout. For behavior of an installed version, see [release notes][releases] and [API documentation][api].
-
-- **Conditional requests**: `Request::matches_if_none_match(current_etag)` performs allocation-free weak ETag comparison (including repeated headers, quoted tags with commas, and `*`). Callers control `304 Not Modified` / `412 Precondition Failed` status selection.
-- **HTTP/1.1 request bodies**: `Transfer-Encoding: chunked` is decoded transparently with bounded body limits; chunk extensions and trailers are consumed.
-- **Default request errors**: Unparseable or oversized requests emit an empty error response (closing HTTP/1.x connections or completing H2/H3 streams) unless overridden by request-error hooks.
-
----
-
 ## Benchmarks
 
-The [performance workflow][perf] runs the CPU-pinned Docker harness against baseline and candidate revisions in the same measurement window across `h1`, `h1-tls`, `h2c`, `h2-tls`, `h3`, and deterministic `alloc-count`.
+The [performance workflow][perf] runs [`hyperlane-performance`](./performance/README.md) in a CPU-pinned Docker harness comparing baseline and candidate revisions in the same measurement window across `h1`, `h1-tls`, `h2c`, `h2-tls`, `h3`, and deterministic `alloc-count`.
 
 ---
 
-## Verification & Governance
+## Documentation
 
-Before pushing or opening a pull request, run the full local quality gate:
+- **[API Reference][api]** — Complete rustdoc reference on docs.rs.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 40 official plugins.
+- **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
+- **[Release Notes][releases]** — Version history and protocol migration notes.
 
-```sh
-cargo run -p hyperlane-cli -- fmt
-cargo run -p hyperlane-cli -- fmt
-cargo run -p hyperlane-cli -- fmt --check
-cargo fmt --all -- --check
-cargo clippy --workspace --all-features --all-targets -- -D warnings
-cargo test --workspace --all-features
-cargo check --release --workspace --all-features
-```
+---
 
-- Engineering standards, wire invariants, module boundaries, and project-specific agent workflows live in [`.agents/skills/hyperlane/SKILL.md`](./.agents/skills/hyperlane/SKILL.md).
-- Production starter template: [`hyperlane-quick-start`][example].
+## Contributing
+
+https://github.com/hyperlane-dev/hyperlane/pulls
 
 ## License
 
-Hyperlane is distributed under the [MIT License](LICENSE).
+This project is licensed under the MIT License. See the [LICENSE](./LICENSE) file for details.
+
+## Contact
+
+For inquiries, please contact the author at [root@devhub.vip](mailto:root@devhub.vip).
 
 [api]: https://docs.rs/hyperlane/latest/hyperlane/
 [ci]: https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml
-[config]: https://docs.rs/hyperlane/latest/hyperlane/struct.ServerConfig.html
 [crate]: https://crates.io/crates/hyperlane
+[downloads]: https://crates.io/crates/hyperlane
 [example]: https://github.com/hyperlane-dev/hyperlane-quick-start
-[issues]: https://github.com/hyperlane-dev/hyperlane/issues
 [perf]: https://github.com/hyperlane-dev/hyperlane/actions/workflows/perf.yml
 [releases]: https://github.com/hyperlane-dev/hyperlane/releases

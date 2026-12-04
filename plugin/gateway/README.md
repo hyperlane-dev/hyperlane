@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-gateway logo" height="120">
+
 # hyperlane-plugin-gateway
 
-**Reverse Proxy & API Gateway Plugin**
+**Reverse Proxy & API Gateway Plugin with Load Balancing & Upstream Resilience**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-gateway)](https://crates.io/crates/hyperlane-plugin-gateway)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-gateway?style=flat-square)](https://docs.rs/hyperlane-plugin-gateway)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-gateway)](https://crates.io/crates/hyperlane-plugin-gateway)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-gateway?style=flat-square)](https://docs.rs/hyperlane-plugin-gateway)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-gateway/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-gateway/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in reverse proxy and API gateway backed by pooled `http-request` with load balancing, circuit breaking, token-bucket rate limiting, and RFC 9110 hop-by-hop header stripping.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `trait` / `impl` — Upstream pools, health/circuit breakers, and `GatewayHook`
+`hyperlane-plugin-gateway` turns a [`hyperlane`](../../README.md) server into a high-throughput reverse proxy and API gateway over pooled [`http-request`](../../request/README.md) HTTP/1.1 and HTTP/2 connections (hook order `-50`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-gateway
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_gateway::{GatewayConfig, GatewayPlugin};
+
+fn setup_gateway() {
+    GatewayPlugin::init(GatewayConfig::default());
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-gateway --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-gateway --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

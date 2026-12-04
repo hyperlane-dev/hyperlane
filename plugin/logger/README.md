@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-logger logo" height="120">
+
 # hyperlane-plugin-logger
 
-**Sanitized Console & File Logger Plugin**
+**Non-Blocking Buffered Console & File Request/Response Logger Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-logger)](https://crates.io/crates/hyperlane-plugin-logger)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-logger?style=flat-square)](https://docs.rs/hyperlane-plugin-logger)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-logger)](https://crates.io/crates/hyperlane-plugin-logger)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-logger?style=flat-square)](https://docs.rs/hyperlane-plugin-logger)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-logger/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-logger/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in structured request and application logger with CRLF/ANSI injection sanitization and configurable output sinks.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `enum` / `trait` / `impl` — Sanitized log formatters, file/console sinks, and lifecycle hooks
+`hyperlane-plugin-logger` provides non-blocking, sanitized request and response access logging to console, rotating files, or custom sinks for [`hyperlane`](../../README.md) applications (hook order `-120` / `100`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-logger
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_logger::{LoggerConfig, LoggerPlugin};
+
+fn setup_logger() -> Result<(), String> {
+    LoggerPlugin::init(LoggerConfig::default())
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-logger --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-logger --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

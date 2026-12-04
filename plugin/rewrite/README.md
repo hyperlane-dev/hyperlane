@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-rewrite logo" height="120">
+
 # hyperlane-plugin-rewrite
 
-**High-Performance HTTP URL Rewrite & Redirect Middleware Plugin**
+**Zero-Allocation HTTP URL Rewrite, Normalization & Redirect Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-rewrite)](https://crates.io/crates/hyperlane-plugin-rewrite)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-rewrite?style=flat-square)](https://docs.rs/hyperlane-plugin-rewrite)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-rewrite)](https://crates.io/crates/hyperlane-plugin-rewrite)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-rewrite?style=flat-square)](https://docs.rs/hyperlane-plugin-rewrite)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
@@ -17,14 +20,7 @@
 
 ## Overview
 
-Opt-in request middleware (order `-102`) providing canonical host & HTTPS upgrade redirects (`X-Forwarded-Proto` and RFC 7239 `Forwarded` aware), duplicate-slash collapsing, trailing-slash normalization (`Strip`/`Enforce`), `O(1)` `XxHash3_64` static exact redirect/rewrite tables, segment-bounded prefix strip/rewrite rules, and precompiled regex rules supporting both short-circuit HTTP redirects (`301`/`302`/`307`/`308`) and internal `Request::set_path` rewrites.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `enum` / `impl` — `RewriteConfig`, `RedirectStatus`, `RewriteAction`, `TrailingSlashMode`, `CompiledRewrite`, `RewritePlugin`, and `RewriteHook` (`-102`)
-- `fn` — Zero-allocation duplicate-slash check, host/proto extraction, CRLF-safe `Location` assembly, and segment-boundary prefix matching
+`hyperlane-plugin-rewrite` provides canonical host/HTTPS enforcement, trailing-slash normalization, and fast URL rewrites/redirects for [`hyperlane`](../../README.md) services (hook order `-102`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -32,19 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-rewrite
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_rewrite::{RewriteConfig, RewriteError, RewritePlugin};
+
+fn setup_rewrite() -> Result<&'static RewritePlugin, RewriteError> {
+    RewritePlugin::init(RewriteConfig::default())
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-rewrite --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-rewrite --all-features
 ```
-
-## Documentation & Governance
-
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

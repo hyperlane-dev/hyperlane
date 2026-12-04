@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-health logo" height="120">
+
 # hyperlane-plugin-health
 
-**Liveness & Readiness Health Probe Plugin**
+**Kubernetes Liveness, Readiness & Startup Health Probe Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-health)](https://crates.io/crates/hyperlane-plugin-health)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-health?style=flat-square)](https://docs.rs/hyperlane-plugin-health)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-health)](https://crates.io/crates/hyperlane-plugin-health)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-health?style=flat-square)](https://docs.rs/hyperlane-plugin-health)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-health/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-health/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in `/healthz` and `/readyz` probe middleware aggregating pluggable async dependency checks with structured JSON status replies.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `trait` / `impl` — `HealthCheck` trait, probe registry, and `HealthHook`
+`hyperlane-plugin-health` serves `/healthz`, `/livez`, and `/readyz` probe endpoints with concurrent async dependency checks and graceful drain signaling for [`hyperlane`](../../README.md) services (hook order `-110`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,24 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-health
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_health::{HealthConfig, HealthPlugin, HealthRegistry};
+
+fn setup_health() {
+    let registry: HealthRegistry = HealthRegistry::default();
+    HealthPlugin::init(HealthConfig::default(), registry);
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-health --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-health --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

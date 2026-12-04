@@ -1,15 +1,18 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-plugin-static-files logo" height="120">
+
 # hyperlane-plugin-static-files
 
-**Path-Safe Static File Server Plugin**
+**Traversal-Proof Static File Server, Precompressed Sidecars & `Range` Plugin**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-plugin-static-files)](https://crates.io/crates/hyperlane-plugin-static-files)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-static-files?style=flat-square)](https://docs.rs/hyperlane-plugin-static-files)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-plugin-static-files)](https://crates.io/crates/hyperlane-plugin-static-files)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-plugin-static-files?style=flat-square)](https://docs.rs/hyperlane-plugin-static-files)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../../LICENSE)
 
-[Workspace Overview](../../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-static-files/latest/)
+[Workspace Overview](../../README.md) · [Plugin Catalog](../README.md) · [API Docs](https://docs.rs/hyperlane-plugin-static-files/latest/)
 
 </div>
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-Opt-in static asset serving with canonical path-traversal rejection, MIME detection, range/ETag support, and precompressed asset negotiation.
-
-This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `struct` / `fn` / `impl` — Canonical directory resolver and `StaticFilesHook`
+`hyperlane-plugin-static-files` serves static assets safely and rapidly from [`hyperlane`](../../README.md) servers with canonical path-traversal defense, hot-file caching, precompressed sidecars, and HTTP byte ranges (hook order `-55`). It is opt-in and transparent (`Status::Continue`) when unconfigured.
 
 ## Installation
 
@@ -31,20 +28,23 @@ This crate is a member of the [`hyperlane`](../../README.md) unified Rust 2024 w
 cargo add hyperlane-plugin-static-files
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```rust
+use hyperlane_plugin_static_files::{StaticFilesConfig, StaticFilesPlugin};
+
+fn setup_static_files() -> Result<&'static StaticFilesPlugin, String> {
+    StaticFilesPlugin::init(StaticFilesConfig::new("./public"))
+}
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-plugin-static-files --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-plugin-static-files --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../../.agents/skills/hyperlane/SKILL.md`](../../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-cli logo" height="120">
+
 # hyperlane-cli
 
-**Hyperlane Developer CLI & Unified Formatter**
+**Hyperlane Developer CLI, Project Scaffolding & Unified Formatter**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-cli)](https://crates.io/crates/hyperlane-cli)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-cli?style=flat-square)](https://docs.rs/hyperlane-cli)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-cli)](https://crates.io/crates/hyperlane-cli)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-cli?style=flat-square)](https://docs.rs/hyperlane-cli)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
@@ -17,35 +20,29 @@
 
 ## Overview
 
-Command-line toolchain providing `hyperlane fmt` (delegating to `crate-cli` unified Prettier-aligned formatting followed by Hyperlane attribute normalization), `watch`, `new`, and `template` scaffolding.
-
-This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `fmt` — `execute_fmt` running `crate_cli::execute_unified_fmt` first then Hyperlane attribute formatting
-- `watch` / `new` / `template` — Live cargo-watch dev loop and project/component scaffolding
+`hyperlane-cli` is the official command-line developer toolchain for [`hyperlane`](../README.md), providing deterministic workspace formatting, project/template scaffolding, and live reload workflows.
 
 ## Installation
 
 ```sh
-cargo add hyperlane-cli
+cargo install hyperlane-cli
+```
+
+## Usage
+
+```sh
+hyperlane new my-service
+hyperlane fmt --check
+hyperlane watch
 ```
 
 ## Verification
-
-Run crate-scoped formatting, lint, and test gates from the workspace root:
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-cli --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-cli --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../.agents/skills/hyperlane/SKILL.md`](../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 

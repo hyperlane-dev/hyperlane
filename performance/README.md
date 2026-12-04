@@ -1,11 +1,14 @@
 <div align="center">
 
+<img src="https://devhub.vip/pages/docs/img/hyperlane.png" alt="hyperlane-performance logo" height="120">
+
 # hyperlane-performance
 
-**Official Throughput & Allocation Benchmark Harness**
+**Multi-Protocol Throughput, Latency & Allocation Benchmark Harness**
 
-[![crates.io](https://flat.badgen.net/crates/v/hyperlane-performance)](https://crates.io/crates/hyperlane-performance)
-[![docs.rs](https://img.shields.io/docsrs/hyperlane-performance?style=flat-square)](https://docs.rs/hyperlane-performance)
+[![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane-performance)](https://crates.io/crates/hyperlane-performance)
+[![Docs.rs](https://img.shields.io/docsrs/hyperlane-performance?style=flat-square)](https://docs.rs/hyperlane-performance)
+[![CI Status](https://img.shields.io/github/actions/workflow/status/hyperlane-dev/hyperlane/rust.yml?branch=master&style=flat-square&label=CI)](https://github.com/hyperlane-dev/hyperlane/actions/workflows/rust.yml)
 [![Rust 2024](https://img.shields.io/badge/edition-2024-orange.svg?style=flat-square)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](../LICENSE)
 
@@ -17,13 +20,7 @@
 
 ## Overview
 
-CPU-pinned native and Docker loadgen, control baseline, and allocation-counting benchmark suite verifying Hyperlane wire throughput and latency.
-
-This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 workspace. All plugin crates are opt-in and transparent (`Status::Continue`) when unconfigured.
-
-## Responsibilities & Module Layout
-
-- `bench` / `server` — Reproducible HTTP throughput and memory-allocation verification harness
+`hyperlane-performance` is the reproducible multi-protocol load generator, control baseline, and allocation-counting benchmark harness for [`hyperlane`](../README.md), measuring HTTP/1.1, HTTP/1.1 TLS, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), and per-request heap allocations.
 
 ## Installation
 
@@ -31,20 +28,19 @@ This crate is a member of the [`hyperlane`](../README.md) unified Rust 2024 work
 cargo add hyperlane-performance
 ```
 
-## Verification
+## Usage
 
-Run crate-scoped formatting, lint, and test gates from the workspace root:
+```sh
+cargo run --release -p hyperlane-performance -- --help
+```
+
+## Verification
 
 ```sh
 cargo run -p hyperlane-cli -- fmt --check
 cargo clippy -p hyperlane-performance --all-features --all-targets -- -D warnings
 cargo test -p hyperlane-performance --all-features
 ```
-
-## Documentation & Governance
-
-- Update this `README.md` alongside any public API, plugin contract, or module-boundary change.
-- Project standards and release workflows live in [`../.agents/skills/hyperlane/SKILL.md`](../.agents/skills/hyperlane/SKILL.md).
 
 ## License
 
