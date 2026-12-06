@@ -16,3 +16,6 @@ pub(crate) const WEAK_PREFIX: &str = "W/";
 
 /// Root slash constant.
 pub(crate) const ROOT_SLASH: &str = "/";
+
+/// Context attribute key marking a synchronous `If-Match` precondition rejection.
+pub(crate) const ATTR_ETAG_IF_MATCH_REJECT: &str = "hyperlane_plugin_etag_if_match_reject";

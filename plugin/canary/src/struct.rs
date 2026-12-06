@@ -61,8 +61,12 @@ pub struct CanaryConfig {
 pub(crate) struct CompiledExperiment {
     /// Experiment name.
     pub(crate) name: String,
+    /// Pre-concatenated `name + 0xff` bytes for single-write prefix hashing.
+    pub(crate) hash_prefix: Box<[u8]>,
     /// Normalized path prefix.
     pub(crate) prefix: String,
+    /// `true` when `prefix` is the `"/"` catch-all route.
+    pub(crate) is_catch_all: bool,
     /// Cumulative `(upper_exclusive_bps, variant_name)` thresholds.
     pub(crate) cumulative: Box<[(u16, String)]>,
     /// Fallback variant name.
@@ -72,16 +76,20 @@ pub(crate) struct CompiledExperiment {
 /// Compiled canary & feature-flag evaluation engine backing [`CanaryRequestHook`] and [`CanaryResponseHook`].
 #[derive(Clone, Debug)]
 pub struct CanaryPlugin {
-    /// Retained configuration.
-    pub(crate) config: CanaryConfig,
     /// Compiled experiment rules sorted longest-prefix first.
     pub(crate) rules: Box<[CompiledExperiment]>,
+    /// Fast flag set when `rules` contains a single `"/"` catch-all rule at index `0`.
+    pub(crate) single_catch_all: bool,
     /// Lowercased sticky header name.
     pub(crate) sticky_header_lower: String,
+    /// Cached optional sticky cookie name.
+    pub(crate) sticky_cookie_name: Option<String>,
     /// Optional lowercased forced override header name.
     pub(crate) override_header_lower: Option<String>,
     /// Lowercased response variant header name.
     pub(crate) variant_header_lower: String,
+    /// Cached flag set when `emit_vary` is enabled and `sticky_header_lower` is non-empty.
+    pub(crate) emit_vary_with_sticky: bool,
 }
 
 /// Opt-in request middleware assigning deterministic experiment variants into [`Context`].

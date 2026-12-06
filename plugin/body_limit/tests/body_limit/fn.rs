@@ -14,6 +14,7 @@ fn test_body_limit_global_prefix_and_mime_caps() {
         .with_prefix_limit("/upload/unlimited", 0)
         .with_mime_limit("application/json", 8);
     let plugin: BodyLimitPlugin = BodyLimitPlugin::new(config);
+    assert_eq!(plugin.get_config().get_default_max_bytes(), 16);
     let mut small_req: Request = Request::default();
     small_req
         .set_path("/api/items".to_owned())
@@ -66,4 +67,122 @@ fn test_body_limit_global_prefix_and_mime_caps() {
     );
     let wire: String = String::from_utf8(plugin.get_prebuilt_reject_wire().to_vec()).unwrap();
     assert!(wire.starts_with("HTTP/1.1 413"));
+}
+
+#[test]
+fn test_body_limit_helpers_edge_cases_and_config_options() {
+    assert_eq!(normalize_prefix(""), "/");
+    assert_eq!(normalize_prefix("/"), "/");
+    assert_eq!(normalize_prefix("upload/"), "/upload");
+    assert_eq!(normalize_prefix("/upload/"), "/upload");
+    assert!(path_matches_prefix("/any", "/"));
+    assert!(path_matches_prefix("a", "a"));
+    assert!(!path_matches_prefix("b", "a"));
+    assert!(!path_matches_prefix("/up", "/upload"));
+    assert!(!path_matches_prefix("/upload2", "/upload"));
+    assert!(path_matches_prefix("/upload/a", "/upload"));
+    assert!(!path_matches_prefix("/uploaX", "/upload"));
+    assert!(!path_matches_prefix("/xxxxxd", "/upload"));
+    assert!(path_matches_prefix("/upload", "/upload"));
+    let mut req: Request = Request::default();
+    assert_eq!(parse_content_length(&req), None);
+    assert_eq!(extract_content_type_media(&req), None);
+    put_req_header(&mut req, "x-other", "1");
+    assert_eq!(parse_content_length(&req), None);
+    assert_eq!(extract_content_type_media(&req), None);
+    put_req_header(&mut req, CONTENT_LENGTH, "   ");
+    assert_eq!(parse_content_length(&req), None);
+    put_req_header(&mut req, CONTENT_LENGTH, "12a");
+    assert_eq!(parse_content_length(&req), None);
+    put_req_header(
+        &mut req,
+        CONTENT_LENGTH,
+        "999999999999999999999999999999999",
+    );
+    assert_eq!(parse_content_length(&req), None);
+    put_req_header(&mut req, CONTENT_LENGTH, "4");
+    assert_eq!(parse_content_length(&req), Some(4));
+    put_req_header(&mut req, CONTENT_TYPE, "application/json");
+    assert_eq!(extract_content_type_media(&req), Some("application/json"));
+    put_req_header(&mut req, CONTENT_TYPE, " ; charset=utf-8");
+    assert_eq!(extract_content_type_media(&req), None);
+    let mut no_cl_cfg: BodyLimitConfig = BodyLimitConfig::default()
+        .with_default_max_bytes(16)
+        .with_mime_limit("application/json", 8)
+        .with_mime_limit("   ", 4)
+        .with_reject_response(HttpStatus::BadRequest, "text/plain", b"too big".to_vec());
+    no_cl_cfg.set_check_content_length(false);
+    let plugin_no_prefix: BodyLimitPlugin = BodyLimitPlugin::new(no_cl_cfg);
+    let mut short_mime_req: Request = Request::default();
+    short_mime_req.set_path("/x".to_owned());
+    put_req_header(&mut short_mime_req, CONTENT_TYPE, "text");
+    assert_eq!(plugin_no_prefix.effective_limit(&short_mime_req), 16);
+    put_req_header(
+        &mut short_mime_req,
+        CONTENT_TYPE,
+        "text/plain-long-media-type",
+    );
+    assert_eq!(plugin_no_prefix.effective_limit(&short_mime_req), 16);
+    put_req_header(&mut short_mime_req, CONTENT_LENGTH, "9999");
+    assert_eq!(
+        plugin_no_prefix.evaluate(&short_mime_req),
+        BodyLimitDecision::Allow { limit_bytes: 16 }
+    );
+    let plain_plugin: BodyLimitPlugin =
+        BodyLimitPlugin::new(BodyLimitConfig::default().with_default_max_bytes(16));
+    let mut ok_cl_req: Request = Request::default();
+    put_req_header(&mut ok_cl_req, CONTENT_LENGTH, "8");
+    assert_eq!(
+        plain_plugin.evaluate(&ok_cl_req),
+        BodyLimitDecision::Allow { limit_bytes: 16 }
+    );
+}
+
+#[tokio::test]
+async fn test_body_limit_hook_uninitialized_and_initialized() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request().set_body(vec![b'a'; 32]);
+    assert!(BodyLimitPlugin::get().is_none());
+    assert_eq!(
+        BodyLimitHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let hook_uninit: BodyLimitHook = BodyLimitHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        hook_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let _: &BodyLimitPlugin =
+        BodyLimitPlugin::init(BodyLimitConfig::default().with_default_max_bytes(10));
+    let mut small_ctx: Context = Context::default();
+    small_ctx.get_mut_request().set_body(vec![b'a'; 4]);
+    assert_eq!(
+        BodyLimitHook::try_handle_sync(&mut stream, &mut small_ctx),
+        Some(Status::Continue)
+    );
+    let hook_allow: BodyLimitHook = BodyLimitHook::new(&mut stream, &mut small_ctx).await;
+    assert_eq!(
+        hook_allow.handle(&mut stream, &mut small_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(BodyLimitHook::try_handle_sync(&mut stream, &mut ctx), None);
+    let hook_stashed: BodyLimitHook = BodyLimitHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        hook_stashed.handle(&mut stream, &mut ctx).await,
+        Status::Reject
+    );
+    ctx.set_attribute("unrelated", "1".to_owned());
+    let hook_direct_reject: BodyLimitHook = BodyLimitHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        hook_direct_reject.handle(&mut stream, &mut ctx).await,
+        Status::Reject
+    );
+    drop(stream);
+    drop(client);
+    drop(listener);
 }

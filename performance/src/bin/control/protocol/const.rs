@@ -76,11 +76,11 @@ pub(crate) const PATH_QUERY_SEPARATOR: &str = "?";
 /// The bytes that separate one path segment from the next.
 pub(crate) const PATH_SEPARATOR: &str = "/";
 
-/// The status the control answers with.
-pub(crate) const STATUS_OK: u16 = 200;
-
 /// The reason the HTTP/3 protocol could not start without TLS.
 pub(crate) const ERROR_HTTP3_NEEDS_TLS: &str = "HTTP/3 requires TLS";
+
+/// The reason the QUIC endpoint is closed when the control stops.
+pub(crate) const QUIC_CLOSE_REASON: &[u8] = b"shutdown";
 
 /// The status line every HTTP/1.1 answer starts with.
 pub(crate) const RESPONSE_STATUS_LINE: &[u8] = b"HTTP/1.1 200 OK\r\n";

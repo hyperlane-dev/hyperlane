@@ -14,16 +14,14 @@ fn spawn_cargo_run() -> Result<Child, io::Error> {
         .spawn()
 }
 
-/// Terminates any active watched child process before restarting.
+/// Terminates an active watched child process before restarting or shutting down.
 ///
 /// # Arguments
 ///
-/// - `&mut Option<Child>` - The active child process handle, if one is running.
-async fn stop_cargo_run(child: &mut Option<Child>) {
-    if let Some(mut process) = child.take() {
-        let _: Result<(), io::Error> = process.kill().await;
-        let _: Result<_, io::Error> = process.wait().await;
-    }
+/// - `Child` - The active child process handle.
+async fn stop_cargo_run(mut process: Child) {
+    let _: Result<(), io::Error> = process.kill().await;
+    let _: Result<_, io::Error> = process.wait().await;
 }
 
 /// Execute watch command using notify crate to monitor file changes
@@ -37,23 +35,30 @@ pub async fn execute_watch() -> Result<(), io::Error> {
     if !src_path.exists() {
         return Err(io::Error::other(ERROR_SRC_DIRECTORY_NOT_FOUND));
     }
-    let mut active_child: Option<Child> = Some(spawn_cargo_run()?);
-    let (tx, mut rx): (Sender<Event>, Receiver<Event>) = channel(Event::new(EventKind::Any));
+    let mut active_child: Child = spawn_cargo_run()?;
+    let (tx, mut rx): (Sender<Option<Event>>, Receiver<Option<Event>>) = channel(None);
+    let shutdown_tx: Sender<Option<Event>> = tx.clone();
+    let shutdown_task: JoinHandle<()> = spawn(async move {
+        let _: Result<(), io::Error> = ctrl_c().await;
+        let _: Result<(), SendError<Option<Event>>> = shutdown_tx.send(None);
+    });
     let mut watcher: RecommendedWatcher =
         recommended_watcher(move |result: Result<Event, Error>| {
-            if let Ok(event) = result {
-                let _: Result<(), SendError<Event>> = tx.send(event);
-            }
+            let _: Option<Result<(), SendError<Option<Event>>>> =
+                result.ok().map(|event: Event| tx.send(Some(event)));
         })
-        .map_err(|error: Error| io::Error::other(error.to_string()))?;
+        .map_err(io::Error::other)?;
     watcher
         .watch(&src_path, RecursiveMode::Recursive)
-        .map_err(|error: Error| io::Error::other(error.to_string()))?;
+        .map_err(io::Error::other)?;
     log::info!("Watching src/ for changes...");
     let mut debounce: Interval = interval(Duration::from_millis(500));
     debounce.tick().await;
-    while rx.changed().await.is_ok() {
-        let event: Event = rx.borrow().clone();
+    loop {
+        let _: Result<(), RecvError> = rx.changed().await;
+        let Some(event) = rx.borrow().clone() else {
+            break;
+        };
         let has_rust_change: bool = event
             .paths
             .iter()
@@ -64,9 +69,10 @@ pub async fn execute_watch() -> Result<(), io::Error> {
         log::warn!("File change detected: {}", event.paths[0].display());
         debounce.reset();
         sleep(Duration::from_millis(300)).await;
-        stop_cargo_run(&mut active_child).await;
-        active_child = Some(spawn_cargo_run()?);
+        stop_cargo_run(active_child).await;
+        active_child = spawn_cargo_run()?;
     }
-    stop_cargo_run(&mut active_child).await;
+    shutdown_task.abort();
+    stop_cargo_run(active_child).await;
     Ok(())
 }

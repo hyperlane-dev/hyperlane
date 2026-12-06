@@ -10,7 +10,7 @@ pub(super) struct HttpClientInner {
     /// Base request configuration (defaults to `keep_alive = true`).
     pub(super) config: RequestConfig,
     /// Optional shared custom TLS root certificate store.
-    pub(super) root_cert: Option<RootCertStore>,
+    pub(super) root_cert: Option<Arc<CachedRootStore>>,
 }
 
 /// Reusable, cheaply cloneable HTTP client with shared base URL, default headers, TLS roots, and keep-alive pooling.
@@ -30,5 +30,5 @@ pub struct HttpClientBuilder {
     /// Base request configuration (defaults to `keep_alive = true`).
     pub(super) config: RequestConfig,
     /// Optional custom TLS root certificate store.
-    pub(super) root_cert: Option<RootCertStore>,
+    pub(super) root_cert: Option<Arc<CachedRootStore>>,
 }

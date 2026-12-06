@@ -68,6 +68,35 @@ pub struct CacheConfig {
     pub(crate) emit_diagnostic_headers: bool,
 }
 
+/// Monotonic epoch anchor pairing an [`Instant`] with its initial Unix epoch millisecond timestamp.
+pub(crate) struct CacheClockAnchor {
+    /// Monotonic origin instant.
+    pub(crate) instant: Instant,
+    /// Unix epoch milliseconds captured at `instant`.
+    pub(crate) unix_ms: u64,
+}
+
+/// Stashed synchronous cache-hit lookup handed from `try_handle_sync` to `handle` without re-probing.
+pub(crate) struct StashedCacheHit {
+    /// Matched shared cache entry.
+    pub(crate) entry: Arc<CacheEntry>,
+    /// Monotonic Unix millisecond timestamp observed during the hit check.
+    pub(crate) now_ms: u64,
+    /// `true` when the incoming request method was `HEAD`.
+    pub(crate) is_head: bool,
+}
+
+/// Cache-line-aligned mutable cache metrics isolated from read-only shard pointers and configuration.
+#[repr(align(64))]
+pub(crate) struct CacheCounters {
+    /// Lock-free count of live entries across all shards.
+    pub(crate) entry_count: AtomicUsize,
+    /// Lock-free estimated total byte usage across all shards.
+    pub(crate) total_bytes: AtomicUsize,
+    /// Lower bound on the earliest `expires_at_ms` across all live entries (`u64::MAX` when empty).
+    pub(crate) min_expires_at_ms: AtomicU64,
+}
+
 /// Cache-line padded shard container preventing false sharing between adjacent shard locks.
 #[repr(align(64))]
 pub(crate) struct CacheShard {
@@ -79,16 +108,12 @@ pub(crate) struct CacheShard {
 pub(crate) struct ShardedMemoryCacheInner {
     /// Cache capacity and TTL configuration.
     pub(crate) config: CacheConfig,
-    /// Lock-free count of live entries across all shards.
-    pub(crate) entry_count: AtomicUsize,
-    /// Lock-free estimated total byte usage across all shards.
-    pub(crate) total_bytes: AtomicUsize,
-    /// Lower bound on the earliest `expires_at_ms` across all live entries (`u64::MAX` when empty).
-    pub(crate) min_expires_at_ms: AtomicU64,
     /// 64-way sharded entry tables.
     pub(crate) shards: Box<[CacheShard; CACHE_SHARD_COUNT]>,
     /// 64-way sharded single-flight stampede-coalescing map.
     pub(crate) inflight: InFlightShardArray,
+    /// Cache-line-isolated mutable entry/byte/expiration counters.
+    pub(crate) counters: CacheCounters,
 }
 
 /// High-concurrency 64-way sharded bounded in-memory [`CacheStore`] with single-flight coalescing.

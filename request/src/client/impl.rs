@@ -260,10 +260,7 @@ impl HttpClientBuilder {
     /// - `Result<Self, RequestError>` - Updated builder or an error on invalid PEM input.
     pub fn root_cert_pem(mut self, pem_bytes: &[u8]) -> Result<Self, RequestError> {
         let Self { root_cert, .. } = &mut self;
-        let store: &mut RootCertStore = root_cert.get_or_insert_with(|| RootCertStore {
-            roots: TLS_SERVER_ROOTS.to_vec(),
-        });
-        let _: usize = add_pem_certs_to_store(store, pem_bytes)?;
+        let _: usize = add_pem_certs_to_cached_store(root_cert, pem_bytes)?;
         Ok(self)
     }
 

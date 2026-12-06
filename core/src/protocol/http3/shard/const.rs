@@ -15,3 +15,9 @@ pub(crate) const QUIC_SHARD_SOCKET_BUF_SIZE: usize = 2 * 1024 * 1024;
 
 /// Thread name for the dedicated non-starved exclusive-UDP receive dispatcher.
 pub(crate) const QUIC_DISPATCHER_THREAD_NAME: &str = "hyperlane-quic-rx";
+
+/// Debug struct label for [`ShardUdpSocket`].
+pub(super) const SHARD_UDP_SOCKET_DEBUG_NAME: &str = "ShardUdpSocket";
+
+/// I/O error message emitted when a shard polls after the UDP dispatcher has stopped.
+pub(super) const QUIC_SHARD_DISPATCHER_STOPPED: &str = "quic shard dispatcher stopped";

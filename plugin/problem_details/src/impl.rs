@@ -121,8 +121,53 @@ impl ProblemDetails {
     /// # Returns
     ///
     /// - `Vec<u8>` - JSON bytes.
+    #[inline]
     pub fn to_json_bytes(&self) -> Vec<u8> {
-        to_vec(self).unwrap_or_default()
+        let mut out: Vec<u8> = Vec::new();
+        self.write_json_into(&mut out);
+        out
+    }
+
+    /// Writes this [`ProblemDetails`] JSON directly into `out` with an optional `instance` override.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<&[u8]>` - Optional instance URI override used when `self.instance` is `None`.
+    /// - `&mut Vec<u8>` - Destination JSON byte buffer.
+    #[inline]
+    fn write_json_with_instance_into(&self, instance_override: Option<&[u8]>, out: &mut Vec<u8>) {
+        let Self {
+            problem_type,
+            title,
+            status,
+            detail,
+            instance,
+            extensions,
+        } = self;
+        let eff_instance: Option<&[u8]> =
+            instance.as_deref().map(str::as_bytes).or(instance_override);
+        write_problem_json_into(
+            &ProblemJsonParts {
+                type_base: None,
+                problem_type,
+                title,
+                status: *status,
+                detail: detail.as_deref().map(str::as_bytes),
+                instance: eff_instance,
+                extensions: Some(extensions),
+            },
+            out,
+        );
+    }
+
+    /// Writes this [`ProblemDetails`] JSON directly into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination JSON byte buffer.
+    #[inline]
+    fn write_json_into(&self, out: &mut Vec<u8>) {
+        self.write_json_with_instance_into(None, out);
     }
 
     /// Writes this [`ProblemDetails`] directly into a Hyperlane [`Response`].
@@ -130,11 +175,14 @@ impl ProblemDetails {
     /// # Arguments
     ///
     /// - `&mut Response` - Target HTTP response.
+    #[inline]
     pub fn write_to_response(&self, response: &mut Response) {
         response
             .set_status_code(self.get_status())
-            .set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE)
-            .set_body(self.to_json_bytes());
+            .set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE);
+        let body: &mut Vec<u8> = response.get_mut_body();
+        body.clear();
+        self.write_json_into(body);
     }
 
     /// Writes this [`ProblemDetails`] into `ctx.get_mut_response()`, automatically filling `instance` from request path if unset.
@@ -142,14 +190,29 @@ impl ProblemDetails {
     /// # Arguments
     ///
     /// - `&mut Context` - Active Hyperlane context.
+    #[inline]
     pub fn apply(&self, ctx: &mut Context) {
         if self.try_get_instance().is_some() {
             self.write_to_response(ctx.get_mut_response());
             return;
         }
-        let mut owned: Self = self.clone();
-        owned.set_instance(Some(ctx.get_request().get_path().to_owned()));
-        owned.write_to_response(ctx.get_mut_response());
+        let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
+        let mut stack_path: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let heap_path: Vec<u8>;
+        let path_slice: &[u8] = if path_bytes.len() <= STACK_COPY_CAP {
+            stack_path[..path_bytes.len()].copy_from_slice(path_bytes);
+            &stack_path[..path_bytes.len()]
+        } else {
+            heap_path = path_bytes.to_vec();
+            &heap_path
+        };
+        let response: &mut Response = ctx.get_mut_response();
+        response
+            .set_status_code(self.get_status())
+            .set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE);
+        let body: &mut Vec<u8> = response.get_mut_body();
+        body.clear();
+        self.write_json_with_instance_into(Some(path_slice), body);
     }
 }
 
@@ -273,12 +336,12 @@ impl ProblemDetailsPlugin {
         if status < 400 {
             return false;
         }
-        let existing_ct: Option<&str> = ctx
-            .get_response()
-            .get_headers()
-            .get(CONTENT_TYPE)
-            .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str));
-        if let Some(ct) = existing_ct {
+        let resp_headers: &ResponseHeaders = ctx.get_response().get_headers();
+        if !resp_headers.is_empty()
+            && let Some(ct) = resp_headers
+                .get(CONTENT_TYPE)
+                .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
+        {
             let trimmed: &str = ct.trim();
             if trimmed.len() >= PROBLEM_JSON_PREFIX.len()
                 && trimmed.as_bytes()[..PROBLEM_JSON_PREFIX.len()]
@@ -293,37 +356,63 @@ impl ProblemDetailsPlugin {
                 return false;
             }
         }
-        let problem_type: String = match type_base_clean {
-            Some(base) => format!("{base}/{status}"),
-            None => ABOUT_BLANK_TYPE.to_owned(),
-        };
-        let detail: Option<String> = if status >= 500 && config.get_mask_server_error_details() {
+        let mut detail_stack: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let detail_heap: Vec<u8>;
+        let detail_bytes: Option<&[u8]> = if status >= 500 && config.get_mask_server_error_details()
+        {
             None
         } else {
             let body: &[u8] = ctx.get_response().get_body();
             if body.is_empty() {
                 None
+            } else if let Ok(text) = from_utf8(body) {
+                let trimmed: &str = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let tb: &[u8] = trimmed.as_bytes();
+                    if tb.len() <= STACK_COPY_CAP {
+                        detail_stack[..tb.len()].copy_from_slice(tb);
+                        Some(&detail_stack[..tb.len()])
+                    } else {
+                        detail_heap = tb.to_vec();
+                        Some(&detail_heap)
+                    }
+                }
             } else {
-                from_utf8(body)
-                    .ok()
-                    .map(|s: &str| s.trim().to_owned())
-                    .filter(|s: &String| !s.is_empty())
+                None
             }
         };
-        let instance: Option<String> = if config.get_include_instance() {
-            Some(ctx.get_request().get_path().to_owned())
+        let mut instance_stack: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let instance_heap: Vec<u8>;
+        let instance_bytes: Option<&[u8]> = if config.get_include_instance() {
+            let pb: &[u8] = ctx.get_request().get_path().as_bytes();
+            if pb.len() <= STACK_COPY_CAP {
+                instance_stack[..pb.len()].copy_from_slice(pb);
+                Some(&instance_stack[..pb.len()])
+            } else {
+                instance_heap = pb.to_vec();
+                Some(&instance_heap)
+            }
         } else {
             None
         };
-        let problem: ProblemDetails = ProblemDetails {
-            problem_type,
-            title: default_title_for_status(status).to_owned(),
-            status,
-            detail,
-            instance,
-            extensions: BTreeMap::new(),
-        };
-        problem.write_to_response(ctx.get_mut_response());
+        let response: &mut Response = ctx.get_mut_response();
+        response.set_header(CONTENT_TYPE, PROBLEM_JSON_MEDIA_TYPE);
+        let out_body: &mut Vec<u8> = response.get_mut_body();
+        out_body.clear();
+        write_problem_json_into(
+            &ProblemJsonParts {
+                type_base: type_base_clean.as_deref(),
+                problem_type: ABOUT_BLANK_TYPE,
+                title: default_title_for_status(status),
+                status,
+                detail: detail_bytes,
+                instance: instance_bytes,
+                extensions: None,
+            },
+            out_body,
+        );
         true
     }
 }

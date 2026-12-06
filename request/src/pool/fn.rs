@@ -8,7 +8,7 @@ use super::*;
 /// - `&str` - Target hostname or IP literal.
 /// - `u16` - Effective target TCP port.
 /// - `Option<&Proxy>` - Optional proxy configuration.
-/// - `Option<&RootCertStore>` - Optional custom root CA certificate store.
+/// - `u64` - Precomputed TLS root certificate fingerprint (`0` for default WebPKI roots).
 /// - `u64` - Synchronous socket timeout in milliseconds (`0` for async pools).
 ///
 /// # Returns
@@ -19,7 +19,7 @@ pub(crate) fn make_pool_key(
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: Option<&RootCertStore>,
+    root_fp: u64,
     sync_timeout_ms: u64,
 ) -> PoolKey {
     let proxy_key: Option<ProxyKey> = proxy.map(|p: &Proxy| ProxyKey {
@@ -38,7 +38,7 @@ pub(crate) fn make_pool_key(
         host: host.to_ascii_lowercase(),
         port,
         proxy: proxy_key,
-        root_cert_fingerprint: root_cert_fingerprint(roots),
+        root_cert_fingerprint: root_fp,
         sync_timeout_ms,
     }
 }
@@ -102,7 +102,7 @@ pub(super) fn pool_key_matches(
 /// - `&str` - Target host or IP literal.
 /// - `u16` - Target TCP port.
 /// - `Option<&Proxy>` - Optional proxy configuration.
-/// - `Option<&RootCertStore>` - Optional custom TLS trust store.
+/// - `u64` - Precomputed TLS trust store fingerprint.
 ///
 /// # Returns
 ///
@@ -113,15 +113,14 @@ pub(crate) fn take_async_h1_conn(
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: Option<&RootCertStore>,
+    root_fp: u64,
 ) -> Option<AsyncClientTransport> {
     let lookup: PoolLookup<'_> = PoolLookup {
         is_https,
         host,
         port,
         proxy,
-        roots,
-        root_fp: root_cert_fingerprint(roots),
+        root_fp,
         sync_timeout_ms: 0,
     };
     ASYNC_H1_POOL.get_or_init(StripedH1Pool::new).take(lookup)
@@ -135,7 +134,7 @@ pub(crate) fn take_async_h1_conn(
 /// - `&str` - Target host or IP literal.
 /// - `u16` - Target TCP port.
 /// - `Option<&Proxy>` - Optional proxy configuration.
-/// - `Option<&RootCertStore>` - Optional custom TLS trust store.
+/// - `u64` - Precomputed TLS trust store fingerprint.
 /// - `AsyncClientTransport` - Idle keep-alive stream ready for the next request.
 #[inline(always)]
 pub(crate) fn put_async_h1_conn(
@@ -143,7 +142,7 @@ pub(crate) fn put_async_h1_conn(
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: Option<&RootCertStore>,
+    root_fp: u64,
     stream: AsyncClientTransport,
 ) {
     let lookup: PoolLookup<'_> = PoolLookup {
@@ -151,8 +150,7 @@ pub(crate) fn put_async_h1_conn(
         host,
         port,
         proxy,
-        roots,
-        root_fp: root_cert_fingerprint(roots),
+        root_fp,
         sync_timeout_ms: 0,
     };
     ASYNC_H1_POOL
@@ -168,7 +166,7 @@ pub(crate) fn put_async_h1_conn(
 /// - `&str` - Target host or IP literal.
 /// - `u16` - Target TCP port.
 /// - `Option<&Proxy>` - Optional proxy configuration.
-/// - `Option<&RootCertStore>` - Optional custom TLS trust store.
+/// - `u64` - Precomputed TLS trust store fingerprint.
 /// - `u64` - Synchronous socket timeout in milliseconds.
 ///
 /// # Returns
@@ -180,7 +178,7 @@ pub(crate) fn take_sync_h1_conn(
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: Option<&RootCertStore>,
+    root_fp: u64,
     sync_timeout_ms: u64,
 ) -> Option<SyncClientTransport> {
     let lookup: PoolLookup<'_> = PoolLookup {
@@ -188,8 +186,7 @@ pub(crate) fn take_sync_h1_conn(
         host,
         port,
         proxy,
-        roots,
-        root_fp: root_cert_fingerprint(roots),
+        root_fp,
         sync_timeout_ms,
     };
     SYNC_H1_POOL.get_or_init(StripedH1Pool::new).take(lookup)
@@ -203,7 +200,7 @@ pub(crate) fn take_sync_h1_conn(
 /// - `&str` - Target host or IP literal.
 /// - `u16` - Target TCP port.
 /// - `Option<&Proxy>` - Optional proxy configuration.
-/// - `Option<&RootCertStore>` - Optional custom TLS trust store.
+/// - `u64` - Precomputed TLS trust store fingerprint.
 /// - `u64` - Synchronous socket timeout in milliseconds.
 /// - `SyncClientTransport` - Idle keep-alive stream ready for the next request.
 #[inline(always)]
@@ -212,7 +209,7 @@ pub(crate) fn put_sync_h1_conn(
     host: &str,
     port: u16,
     proxy: Option<&Proxy>,
-    roots: Option<&RootCertStore>,
+    root_fp: u64,
     sync_timeout_ms: u64,
     stream: SyncClientTransport,
 ) {
@@ -221,8 +218,7 @@ pub(crate) fn put_sync_h1_conn(
         host,
         port,
         proxy,
-        roots,
-        root_fp: root_cert_fingerprint(roots),
+        root_fp,
         sync_timeout_ms,
     };
     SYNC_H1_POOL
@@ -270,9 +266,8 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
         return local_hit;
     }
     let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
-    let Ok(entries) = lock.read() else {
-        return None;
-    };
+    let entries: RwLockReadGuard<'_, H2PoolList> =
+        lock.read().unwrap_or_else(PoisonError::into_inner);
     let found: Option<(PoolKey, SendRequest<Bytes>)> = entries
         .iter()
         .find(|(k, _): &&(PoolKey, SendRequest<Bytes>)| {
@@ -291,12 +286,10 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
     if let Some((key, sender)) = found {
         H2_LOCAL_CACHE.with(|cache: &RefCell<(u64, H2PoolList)>| {
             let mut guard: RefMut<'_, (u64, H2PoolList)> = cache.borrow_mut();
-            if guard.0 == generation {
-                if guard.1.len() >= H2_LOCAL_CACHE_MAX_ENTRIES {
-                    guard.1.clear();
-                }
-                guard.1.push((key, sender.clone()));
+            if guard.1.len() >= H2_LOCAL_CACHE_MAX_ENTRIES {
+                guard.1.clear();
             }
+            guard.1.push((key, sender.clone()));
         });
         return Some(sender);
     }
@@ -311,9 +304,8 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
 /// - `SendRequest<Bytes>` - Active HTTP/2 sender handle.
 pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) {
     let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
-    let Ok(mut entries) = lock.write() else {
-        return;
-    };
+    let mut entries: RwLockWriteGuard<'_, H2PoolList> =
+        lock.write().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, existing)) =
         entries
             .iter_mut()
@@ -333,19 +325,23 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
         H2_POOL_GEN.fetch_add(1, Ordering::Release);
         return;
     }
+    let mut evicted: bool = false;
     if entries.len() >= POOL_MAX_IDLE_TOTAL {
-        entries.clear();
+        let _: (PoolKey, SendRequest<Bytes>) = entries.remove(0);
+        evicted = true;
     }
     let key: PoolKey = make_pool_key(
         lookup.is_https,
         lookup.host,
         lookup.port,
         lookup.proxy,
-        lookup.roots,
+        lookup.root_fp,
         0,
     );
     entries.push((key, sender));
-    H2_POOL_GEN.fetch_add(1, Ordering::Release);
+    if evicted {
+        H2_POOL_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Removes a closed or broken HTTP/2 sender matching `lookup` from the pool.
@@ -355,20 +351,21 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
 /// - `PoolLookup<'_>` - Borrowed origin, proxy, and TLS trust store lookup parameters.
 pub(crate) fn remove_h2_sender(lookup: PoolLookup<'_>) {
     let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
-    if let Ok(mut entries) = lock.write()
-        && let Some(pos) = entries
-            .iter()
-            .position(|(k, _): &(PoolKey, SendRequest<Bytes>)| {
-                pool_key_matches(
-                    k,
-                    lookup.is_https,
-                    lookup.host,
-                    lookup.port,
-                    lookup.proxy,
-                    lookup.root_fp,
-                    0,
-                )
-            })
+    let mut entries: RwLockWriteGuard<'_, H2PoolList> =
+        lock.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pos) = entries
+        .iter()
+        .position(|(k, _): &(PoolKey, SendRequest<Bytes>)| {
+            pool_key_matches(
+                k,
+                lookup.is_https,
+                lookup.host,
+                lookup.port,
+                lookup.proxy,
+                lookup.root_fp,
+                0,
+            )
+        })
     {
         let _: (PoolKey, SendRequest<Bytes>) = entries.swap_remove(pos);
         H2_POOL_GEN.fetch_add(1, Ordering::Release);
@@ -393,7 +390,7 @@ pub(crate) fn take_client_buffer(min_cap: usize) -> Vec<u8> {
             .unwrap_or_else(|| Vec::with_capacity(min_cap));
         buf.clear();
         if buf.capacity() < min_cap {
-            buf.reserve(min_cap - buf.capacity());
+            buf.reserve(min_cap);
         }
         buf
     })

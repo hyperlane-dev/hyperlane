@@ -11,6 +11,9 @@ pub const ATTR_TRACE_CONTEXT: &str = "hyperlane_plugin_tracing_context";
 pub(crate) const ATTR_TRACE_CONTEXT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_context\")";
 
+/// Internal context attribute key for storing request start `Instant` via pooled key buffers.
+pub(crate) const ATTR_TRACE_STARTED_AT: &str = "hyperlane_plugin_tracing_started_at";
+
 /// Preformatted internal map key for zero-clone borrowed lookup of request start `Instant`.
 pub(crate) const ATTR_TRACE_STARTED_AT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tracing_started_at\")";
@@ -77,10 +80,7 @@ pub(crate) const DEC_DIGITS_LUT: [[u8; 2]; 100] = {
 /// Invalid marker stored in [`HEX_DECODE_TABLE`] for non-hexadecimal bytes.
 pub(crate) const HEX_INVALID: u8 = 0xFF;
 
-/// Flag bit set in [`HEX_DECODE_TABLE`] for uppercase `'A'..='F'` hexadecimal bytes.
-pub(crate) const HEX_UPPER_BIT: u8 = 0x10;
-
-/// Branchless ASCII hexadecimal lookup table mapping `'0'..='9'`, `'a'..='f'` to `0..=15`, `'A'..='F'` to `(10..=15) | 0x10`, and others to `0xFF`.
+/// Branchless ASCII hexadecimal lookup table mapping `'0'..='9'`, `'a'..='f'`, `'A'..='F'` to `0..=15` and others to `0xFF`.
 pub(crate) const HEX_DECODE_TABLE: [u8; 256] = {
     let mut table: [u8; 256] = [HEX_INVALID; 256];
     let mut b: usize = 0;
@@ -91,7 +91,7 @@ pub(crate) const HEX_DECODE_TABLE: [u8; 256] = {
     let mut c: usize = 0;
     while c < 6 {
         table[b'a' as usize + c] = (10 + c) as u8;
-        table[b'A' as usize + c] = ((10 + c) as u8) | HEX_UPPER_BIT;
+        table[b'A' as usize + c] = (10 + c) as u8;
         c += 1;
     }
     table

@@ -1,16 +1,31 @@
 use super::*;
 
-/// Returns the current Unix epoch timestamp in milliseconds.
+/// Returns the current Unix epoch timestamp in milliseconds via a monotonic 64-bit clock anchor.
 ///
 /// # Returns
 ///
 /// - `u64` - Milliseconds since Unix epoch.
-#[inline]
+#[inline(always)]
 pub(crate) fn cache_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_millis() as u64)
-        .unwrap_or(0)
+    let anchor: &CacheClockAnchor = CACHE_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| {
+                dur.as_secs()
+                    .wrapping_mul(MILLIS_PER_SECOND)
+                    .wrapping_add(u64::from(dur.subsec_millis()))
+            })
+            .unwrap_or(0);
+        CacheClockAnchor {
+            instant: Instant::now(),
+            unix_ms,
+        }
+    });
+    let elapsed: Duration = anchor.instant.elapsed();
+    anchor
+        .unix_ms
+        .wrapping_add(elapsed.as_secs().wrapping_mul(MILLIS_PER_SECOND))
+        .wrapping_add(u64::from(elapsed.subsec_millis()))
 }
 
 /// Borrows the last value of a lowercased HTTP request header without heap allocation.
@@ -59,18 +74,24 @@ pub(crate) fn response_header_back<'a>(resp: &'a Response, lower_key: &str) -> O
 /// # Returns
 ///
 /// - `&str` - Borrowed decimal string slice inside `buf`.
-#[inline]
+#[inline(always)]
 pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; AGE_STACK_BUF_LEN]) -> &str {
     let mut pos: usize = AGE_STACK_BUF_LEN;
-    if value == 0 {
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+    }
+    if value < 10 {
         pos -= 1;
-        buf[pos] = ASCII_ZERO;
+        buf[pos] = ASCII_ZERO + (value as u8);
     } else {
-        while value > 0 {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO + (value % 10) as u8;
-            value /= 10;
-        }
+        let pair: usize = (value as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
     }
     from_utf8(&buf[pos..]).unwrap_or_default()
 }
@@ -235,7 +256,7 @@ pub(crate) fn parse_cache_control(header: Option<&str>) -> (bool, Option<u64>) {
     let mut s_maxage_secs: Option<u64> = None;
     let mut max_age_secs: Option<u64> = None;
     for directive in raw.split(',') {
-        let trimmed: &str = directive.trim();
+        let trimmed: &str = directive.trim_ascii();
         if trimmed.eq_ignore_ascii_case(CC_NO_STORE)
             || trimmed.eq_ignore_ascii_case(CC_NO_CACHE)
             || trimmed.eq_ignore_ascii_case(CC_PRIVATE)
@@ -243,11 +264,11 @@ pub(crate) fn parse_cache_control(header: Option<&str>) -> (bool, Option<u64>) {
             return (false, None);
         }
         if let Some(secs_str) = strip_prefix_ignore_ascii_case(trimmed, CC_S_MAXAGE_PREFIX)
-            && let Some(secs) = parse_u64_ascii(secs_str.trim())
+            && let Some(secs) = parse_u64_ascii(secs_str.trim_ascii())
         {
             s_maxage_secs = Some(secs);
         } else if let Some(secs_str) = strip_prefix_ignore_ascii_case(trimmed, CC_MAX_AGE_PREFIX)
-            && let Some(secs) = parse_u64_ascii(secs_str.trim())
+            && let Some(secs) = parse_u64_ascii(secs_str.trim_ascii())
         {
             max_age_secs = Some(secs);
         }
@@ -304,4 +325,133 @@ pub(crate) fn build_http_cache_key_cow<'a>(ctx: &'a Context) -> Cow<'a, str> {
         }
     }
     Cow::Owned(key)
+}
+
+/// Stashes a local cache hit into `ctx` reusing any existing unique attribute slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `StashedCacheHit` - Resolved cache entry, timestamp, and method metadata.
+#[inline(always)]
+pub(crate) fn stash_cache_hit(ctx: &mut Context, hit: StashedCacheHit) {
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_HTTP_CACHE_HIT_MAP_KEY)
+    {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<StashedCacheHit>>()
+        {
+            *existing = Some(hit);
+            return;
+        }
+        *slot = Arc::new(Some(hit));
+        return;
+    }
+    ctx.get_mut_attributes()
+        .insert(ATTR_HTTP_CACHE_HIT_MAP_KEY.to_owned(), Arc::new(Some(hit)));
+}
+
+/// Takes a previously stashed cache hit from `ctx` without removing or reallocating the slot.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<StashedCacheHit>` - Stashed cache hit if `try_handle_sync` already resolved it.
+#[inline(always)]
+pub(crate) fn take_stashed_cache_hit(ctx: &mut Context) -> Option<StashedCacheHit> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_HTTP_CACHE_HIT_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<Option<StashedCacheHit>>()
+    {
+        return existing.take();
+    }
+    None
+}
+
+/// Stores the computed cache key in `ctx`, reusing any existing unique `String` capacity in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `Cow<'_, str>` - Computed cache key.
+#[inline(always)]
+pub(crate) fn put_cache_key(ctx: &mut Context, key: Cow<'_, str>) {
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_HTTP_CACHE_KEY_MAP_KEY)
+    {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<String>>()
+        {
+            match existing {
+                Some(buf) => {
+                    buf.clear();
+                    buf.push_str(&key);
+                }
+                None => {
+                    *existing = Some(key.into_owned());
+                }
+            }
+            return;
+        }
+        *slot = Arc::new(Some(key.into_owned()));
+        return;
+    }
+    ctx.get_mut_attributes().insert(
+        ATTR_HTTP_CACHE_KEY_MAP_KEY.to_owned(),
+        Arc::new(Some(key.into_owned())),
+    );
+}
+
+/// Takes the computed cache key from `ctx` without cloning and clears the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<String>` - Owned cache key if set by [`CacheRequestHook`].
+#[inline(always)]
+pub(crate) fn take_cache_key(ctx: &mut Context) -> Option<String> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_HTTP_CACHE_KEY_MAP_KEY)
+    {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<String>>()
+        {
+            return existing.take();
+        }
+        if let Some(existing) = slot.downcast_ref::<Option<String>>() {
+            return existing.clone();
+        }
+    }
+    None
+}
+
+/// Returns a cloned empty-checked string taken out of `Option` only if needed.
+///
+/// # Arguments
+///
+/// - `&mut String` - Buffer to drain.
+///
+/// # Returns
+///
+/// - `String` - Moved string buffer.
+#[inline(always)]
+pub(crate) fn take_string(buf: &mut String) -> String {
+    take(buf)
 }

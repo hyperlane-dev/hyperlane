@@ -257,3 +257,87 @@ impl ServerHook for GetAllRoutes {
         Status::Continue
     }
 }
+
+impl ServerHook for ContinueOnlyHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, _: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+
+impl ServerHook for RejectOnlyHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, _: &mut Context) -> Status {
+        Status::Reject
+    }
+}
+
+impl ServerHook for PanicNowHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, _: &mut Context) -> Status {
+        panic!("intentional panic in test hook")
+    }
+}
+
+impl ServerHook for SyncOnlyHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        ctx.get_mut_response().set_body(b"sync-ok");
+        Some(Status::Continue)
+    }
+
+    async fn handle(self, _: &mut Stream, _: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+
+impl ServerHook for OversizedReadyHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let buf: [u8; 2048] = [7u8; 2048];
+        ready(()).await;
+        ctx.get_mut_response().set_body(&buf[..4]);
+        Status::Continue
+    }
+}
+
+impl ServerHook for OversizedPendingHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let buf: [u8; 2048] = [9u8; 2048];
+        sleep(Duration::from_millis(1)).await;
+        ctx.get_mut_response().set_body(&buf[..4]);
+        Status::Continue
+    }
+}
+
+impl ServerHook for AlignedPendingHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        let aligned: AlignedPayload = AlignedPayload { bytes: [5u8; 32] };
+        sleep(Duration::from_millis(1)).await;
+        ctx.get_mut_response().set_body(&aligned.bytes[..4]);
+        Status::Continue
+    }
+}

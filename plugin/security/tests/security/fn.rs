@@ -140,3 +140,465 @@ fn test_security_headers_csrf_and_request_guards() {
         Err(SecurityViolation::CsrfInvalid)
     );
 }
+
+struct BlockHeaderRule;
+
+impl SecurityRule for BlockHeaderRule {
+    fn inspect(&self, ctx: &Context) -> Result<(), SecurityViolation> {
+        if get_request_header_back_ref(ctx.get_request(), "x-block").is_some() {
+            return Err(SecurityViolation::Custom {
+                status_code: 418,
+                message: "teapot".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn test_security_sha256_scalar_padding_and_crypto_helpers() {
+    let mut scalar_state: [u32; 8] = SHA256_INIT;
+    let mut abc_block: [u8; 64] = [0u8; 64];
+    abc_block[0] = b'a';
+    abc_block[1] = b'b';
+    abc_block[2] = b'c';
+    abc_block[3] = 0x80;
+    abc_block[56..64].copy_from_slice(&(24u64).to_be_bytes());
+    sha256_compress_scalar(&mut scalar_state, &abc_block);
+    assert_eq!(sha256_state_to_bytes(&scalar_state), sha256(b"abc"));
+    let msg_60: [u8; 60] = [b'x'; 60];
+    let digest_60: [u8; 32] = sha256(&msg_60);
+    let mut ref_state: [u32; 8] = SHA256_INIT;
+    let mut b1: [u8; 64] = [0u8; 64];
+    b1[..60].copy_from_slice(&msg_60);
+    b1[60] = 0x80;
+    sha256_compress_scalar(&mut ref_state, &b1);
+    let mut b2: [u8; 64] = [0u8; 64];
+    b2[56..64].copy_from_slice(&(480u64).to_be_bytes());
+    sha256_compress_scalar(&mut ref_state, &b2);
+    assert_eq!(digest_60, sha256_state_to_bytes(&ref_state));
+    assert!(!constant_time_eq(b"short", b"longer"));
+    assert!(constant_time_eq(b"0123456789", b"0123456789"));
+    assert!(!constant_time_eq(b"0123456789", b"0123456780"));
+    assert!(!constant_time_eq(b"0123456789", b"X123456789"));
+    assert!(!verify_csrf_token(b"k", "no-dot-here"));
+    assert!(!verify_csrf_token(b"k", &format!(".{}", "0".repeat(64))));
+    assert!(!verify_csrf_token(b"k", "nonce.short"));
+    let pre: HmacSha256Key = precompute_hmac_sha256_key(b"k");
+    assert!(!verify_csrf_token_with_key(&pre, "no-dot"));
+    assert!(!verify_csrf_token_with_key(
+        &pre,
+        &format!(".{}", "0".repeat(64))
+    ));
+    assert!(!verify_csrf_token_with_key(&pre, "nonce.short"));
+    assert!(!is_valid_cookie_name(""));
+    assert!(is_valid_cookie_name("csrf_token"));
+    assert!(!is_valid_cookie_name("bad name"));
+    assert!(is_valid_header_value("ok\tvalue"));
+    assert!(!is_valid_header_value("bad\r\nvalue"));
+    assert!(!is_valid_header_value("bad\x7fvalue"));
+    assert!(is_csrf_safe_method(&Method::Get));
+    assert!(is_csrf_safe_method(&Method::Head));
+    assert!(is_csrf_safe_method(&Method::Options));
+    assert!(is_csrf_safe_method(&Method::Trace));
+    assert!(!is_csrf_safe_method(&Method::Post));
+}
+
+#[test]
+fn test_security_path_traversal_cookies_and_header_lookup() {
+    assert!(!has_path_traversal("/ok"));
+    assert!(!has_path_traversal("/api/v1/users/profile"));
+    assert!(!has_path_traversal("/file.txt"));
+    assert!(!has_path_traversal("/a%20b"));
+    assert!(has_path_traversal("/a\\b"));
+    assert!(has_path_traversal("/a\0b"));
+    assert!(has_path_traversal("/abc\\defgh"));
+    assert!(has_path_traversal("/abc\0defgh"));
+    assert!(has_path_traversal("/abcdefgh/../x"));
+    assert!(!has_path_traversal("/abcdefgh."));
+    assert!(!has_path_traversal("/abcdefgh/.a"));
+    assert!(has_path_traversal("/abcdefgh/.%2e/x"));
+    assert!(has_path_traversal("/abcdefgh/.%2E/x"));
+    assert!(!has_path_traversal("/abcdefgh%"));
+    assert!(!has_path_traversal("/abcdefgh%2"));
+    assert!(has_path_traversal("/abcdefgh%00x"));
+    assert!(!has_path_traversal("/abcdefgh%01x"));
+    assert!(has_path_traversal("/abcdefgh%5cx"));
+    assert!(has_path_traversal("/abcdefgh%5Cx"));
+    assert!(!has_path_traversal("/abcdefgh%5ax"));
+    assert!(!has_path_traversal("/abcdefgh%20x"));
+    assert!(has_path_traversal("/abcdefgh%2e."));
+    assert!(!has_path_traversal("/abcdefgh%2E"));
+    assert!(has_path_traversal("/abcdefgh%2e%2e"));
+    assert!(has_path_traversal("/abcdefgh%2E%2E"));
+    assert!(!has_path_traversal("/abcdefgh%2ex"));
+    assert!(!has_path_traversal("/abcdefgh%2e%20"));
+    assert!(!has_path_traversal("/abcdefgh%2e%3e"));
+    assert!(!has_path_traversal("/abcdefgh%2e%2a"));
+    assert!(!has_path_traversal("/abcdefgh%2e%"));
+    assert_eq!(find_cookie_value("a=1", "a", false), None);
+    assert_eq!(find_cookie_value("", "a", true), None);
+    assert_eq!(find_cookie_value("   ;   ", "csrf", true), None);
+    assert_eq!(find_cookie_value("csrf=   ", "csrf", true), Some(""));
+    assert_eq!(
+        find_cookie_value(
+            "a=1; csrf_extra=2; csrf   ; csrf=\x01bad; csrf=\x7fbad;  csrf  =  good_val  ; tail=3",
+            "csrf",
+            true
+        ),
+        Some("good_val")
+    );
+    assert_eq!(
+        find_cookie_value("other=1; csrf_other=2", "csrf", true),
+        None
+    );
+    assert_eq!(
+        find_cookie_value(
+            " ; café=1 ; no_equals ; csrf=\x01bad ; csrf=\x7fbad ; csrf = ok_utf8 ",
+            "csrf",
+            true
+        ),
+        Some("ok_utf8")
+    );
+    assert_eq!(find_cookie_value("café=1; other=2", "csrf", true), None);
+    let mut req: Request = Request::default();
+    req.get_mut_headers()
+        .insert("x-custom".to_owned(), VecDeque::from(["val".to_owned()]));
+    assert_eq!(get_request_header_back_ref(&req, "x-custom"), Some("val"));
+    assert_eq!(get_request_header_back_ref(&req, "X-Custom"), Some("val"));
+    assert_eq!(get_request_header_back_ref(&req, "x-missing"), None);
+    let long_upper: String = format!("X-{}", "A".repeat(STACK_HEADER_NAME_LEN + 5));
+    assert_eq!(get_request_header_back_ref(&req, &long_upper), None);
+    let mut ctx: Context = Context::default();
+    assert!(!take_security_reject_pending(&mut ctx));
+    ctx.set_attribute("other", 1u32);
+    assert!(!take_security_reject_pending(&mut ctx));
+    store_security_reject_pending(&mut ctx);
+    assert!(take_security_reject_pending(&mut ctx));
+}
+
+#[test]
+fn test_security_violations_headers_guards_and_ensure_paths() {
+    let violations: [SecurityViolation; 6] = [
+        SecurityViolation::BodyTooLarge,
+        SecurityViolation::UriTooLong,
+        SecurityViolation::InvalidHost,
+        SecurityViolation::PathTraversal,
+        SecurityViolation::CsrfInvalid,
+        SecurityViolation::Custom {
+            status_code: 418,
+            message: "teapot".to_owned(),
+        },
+    ];
+    let expected_codes: [usize; 6] = [413, 414, 400, 400, 403, 418];
+    for (v, code) in violations.iter().zip(expected_codes.iter()) {
+        assert_eq!(v.status_code(), *code);
+        assert!(!format!("{v}").is_empty());
+    }
+    let default_headers: SecurityHeadersConfig = SecurityHeadersConfig::default();
+    assert_eq!(default_headers.compile().len(), 7);
+    let all_none_headers: SecurityHeadersConfig = SecurityHeadersConfig {
+        hsts: None,
+        content_security_policy: None,
+        x_frame_options: None,
+        x_content_type_options: None,
+        referrer_policy: None,
+        permissions_policy: None,
+        coop: None,
+        coep: None,
+        corp: None,
+        remove_powered_by: false,
+    };
+    assert!(all_none_headers.compile().is_empty());
+    let all_invalid_headers: SecurityHeadersConfig = SecurityHeadersConfig {
+        hsts: Some("bad\r\n".to_owned()),
+        content_security_policy: Some("bad\r\n".to_owned()),
+        x_frame_options: Some("bad\r\n".to_owned()),
+        x_content_type_options: Some("bad\r\n".to_owned()),
+        referrer_policy: Some("bad\r\n".to_owned()),
+        permissions_policy: Some("bad\r\n".to_owned()),
+        coop: Some("bad\r\n".to_owned()),
+        coep: Some("bad\r\n".to_owned()),
+        corp: Some("bad\r\n".to_owned()),
+        remove_powered_by: true,
+    };
+    assert!(all_invalid_headers.compile().is_empty());
+    let empty_hdr_plugin_rm: SecurityPlugin = SecurityPlugin::new(
+        SecurityConfig::default().with_headers(all_invalid_headers),
+        Vec::new(),
+    );
+    let mut r_empty: Response = Response::default();
+    empty_hdr_plugin_rm.ensure_response_headers(&mut r_empty);
+    r_empty.set_header(X_POWERED_BY, "hyperlane");
+    empty_hdr_plugin_rm.ensure_response_headers(&mut r_empty);
+    assert!(r_empty.try_get_header_back(X_POWERED_BY).is_none());
+    let empty_hdr_plugin_keep: SecurityPlugin = SecurityPlugin::new(
+        SecurityConfig::default().with_headers(all_none_headers.clone()),
+        Vec::new(),
+    );
+    let mut r_keep: Response = Response::default();
+    r_keep.set_header(X_POWERED_BY, "hyperlane");
+    empty_hdr_plugin_keep.ensure_response_headers(&mut r_keep);
+    assert!(r_keep.try_get_header_back(X_POWERED_BY).is_some());
+    let mut one_hdr: SecurityHeadersConfig = all_none_headers;
+    one_hdr.set_hsts(Some(DEFAULT_HSTS_VALUE.to_owned()));
+    let one_hdr_plugin: SecurityPlugin =
+        SecurityPlugin::new(SecurityConfig::default().with_headers(one_hdr), Vec::new());
+    let mut r_one: Response = Response::default();
+    one_hdr_plugin.ensure_response_headers(&mut r_one);
+    one_hdr_plugin.ensure_response_headers(&mut r_one);
+    r_one.set_header(X_POWERED_BY, "keep");
+    one_hdr_plugin.ensure_response_headers(&mut r_one);
+    assert!(r_one.try_get_header_back(X_POWERED_BY).is_some());
+    one_hdr_plugin.apply_headers(&mut r_one);
+    assert!(r_one.try_get_header_back(X_POWERED_BY).is_some());
+    let strict_plugin: SecurityPlugin = SecurityPlugin::new(SecurityConfig::strict(), Vec::new());
+    assert_eq!(
+        strict_plugin.get_config().get_guard().get_max_uri_bytes(),
+        DEFAULT_MAX_URI_BYTES
+    );
+    let mut r_strict: Response = Response::default();
+    strict_plugin.apply_headers(&mut r_strict);
+    strict_plugin.ensure_response_headers(&mut r_strict);
+    r_strict.set_header(X_POWERED_BY, "rm");
+    strict_plugin.ensure_response_headers(&mut r_strict);
+    assert!(r_strict.try_get_header_back(X_POWERED_BY).is_none());
+    let mut r_partial: Response = Response::default();
+    r_partial.set_header("x-only", "1");
+    strict_plugin.ensure_response_headers(&mut r_partial);
+    assert!(
+        r_partial
+            .try_get_header_back(STRICT_TRANSPORT_SECURITY)
+            .is_some()
+    );
+    let mut r_same_len_miss_first: Response = Response::default();
+    for idx in 0..9usize {
+        r_same_len_miss_first.set_header(format!("x-f-{idx}"), "1");
+    }
+    strict_plugin.ensure_response_headers(&mut r_same_len_miss_first);
+    assert!(
+        r_same_len_miss_first
+            .try_get_header_back(STRICT_TRANSPORT_SECURITY)
+            .is_some()
+    );
+    let mut r_same_len_miss_last: Response = Response::default();
+    r_same_len_miss_last.set_header(STRICT_TRANSPORT_SECURITY, DEFAULT_HSTS_VALUE);
+    for idx in 0..8usize {
+        r_same_len_miss_last.set_header(format!("x-l-{idx}"), "1");
+    }
+    strict_plugin.ensure_response_headers(&mut r_same_len_miss_last);
+    assert!(
+        r_same_len_miss_last
+            .try_get_header_back(CROSS_ORIGIN_RESOURCE_POLICY)
+            .is_some()
+    );
+    let mut relaxed_guard: RequestGuardConfig = RequestGuardConfig::default();
+    relaxed_guard
+        .set_max_uri_bytes(0)
+        .set_max_body_bytes(0)
+        .set_block_path_traversal(false);
+    let relaxed_plugin: SecurityPlugin = SecurityPlugin::new(
+        SecurityConfig::default().with_guard(relaxed_guard),
+        Vec::new(),
+    );
+    let mut relaxed_ctx: Context = Context::default();
+    relaxed_ctx
+        .get_mut_request()
+        .set_path("/../anything".to_owned());
+    assert_eq!(relaxed_plugin.inspect_request(&relaxed_ctx), Ok(()));
+    let secret: &[u8] = b"csrf-secret-key";
+    let mut csrf_cfg: CsrfConfig = CsrfConfig::enabled(secret.to_vec());
+    csrf_cfg.set_exempt_paths(vec!["/webhook".to_owned()]);
+    let mut tight_guard: RequestGuardConfig = RequestGuardConfig::default();
+    tight_guard
+        .set_max_uri_bytes(16)
+        .set_max_body_bytes(8)
+        .set_allowed_hosts(vec!["api.example.com".to_owned()]);
+    let full_plugin: SecurityPlugin = SecurityPlugin::new(
+        SecurityConfig::default()
+            .with_guard(tight_guard)
+            .with_csrf(csrf_cfg),
+        vec![Arc::new(BlockHeaderRule)],
+    );
+    let mut uri_ctx: Context = Context::default();
+    uri_ctx
+        .get_mut_request()
+        .set_path("/01234567890123456789".to_owned());
+    assert_eq!(
+        full_plugin.inspect_request(&uri_ctx),
+        Err(SecurityViolation::UriTooLong)
+    );
+    let mut body_ctx: Context = Context::default();
+    body_ctx
+        .get_mut_request()
+        .set_path("/ok".to_owned())
+        .set_body(vec![b'a'; 16]);
+    assert_eq!(
+        full_plugin.inspect_request(&body_ctx),
+        Err(SecurityViolation::BodyTooLarge)
+    );
+    let mut missing_host_ctx: Context = Context::default();
+    missing_host_ctx
+        .get_mut_request()
+        .set_path("/ok".to_owned());
+    assert_eq!(
+        full_plugin.inspect_request(&missing_host_ctx),
+        Err(SecurityViolation::InvalidHost)
+    );
+    let mut safe_get_ctx: Context = Context::default();
+    safe_get_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/ok".to_owned());
+    safe_get_ctx.get_mut_request().get_mut_headers().insert(
+        HOST.to_owned(),
+        VecDeque::from(["api.example.com".to_owned()]),
+    );
+    assert_eq!(full_plugin.inspect_request(&safe_get_ctx), Ok(()));
+    let mut exempt_post: Context = safe_get_ctx.clone();
+    exempt_post
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/webhook".to_owned());
+    assert_eq!(full_plugin.inspect_request(&exempt_post), Ok(()));
+    let mut no_cookie_post: Context = safe_get_ctx.clone();
+    no_cookie_post.get_mut_request().set_method(Method::Post);
+    no_cookie_post.get_mut_request().get_mut_headers().insert(
+        DEFAULT_CSRF_HEADER_NAME.to_owned(),
+        VecDeque::from(["tok".to_owned()]),
+    );
+    assert_eq!(
+        full_plugin.inspect_request(&no_cookie_post),
+        Err(SecurityViolation::CsrfInvalid)
+    );
+    let mut miss_cookie_key: Context = no_cookie_post.clone();
+    miss_cookie_key
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["other=val".to_owned()]));
+    assert_eq!(
+        full_plugin.inspect_request(&miss_cookie_key),
+        Err(SecurityViolation::CsrfInvalid)
+    );
+    let mut mismatch_csrf: Context = no_cookie_post.clone();
+    mismatch_csrf.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_CSRF_COOKIE_NAME}=other")]),
+    );
+    assert_eq!(
+        full_plugin.inspect_request(&mismatch_csrf),
+        Err(SecurityViolation::CsrfInvalid)
+    );
+    let forged: String = issue_csrf_token(b"wrong-key", "n1");
+    let mut forged_csrf: Context = safe_get_ctx.clone();
+    forged_csrf.get_mut_request().set_method(Method::Post);
+    forged_csrf.get_mut_request().get_mut_headers().insert(
+        DEFAULT_CSRF_HEADER_NAME.to_owned(),
+        VecDeque::from([forged.clone()]),
+    );
+    forged_csrf.get_mut_request().get_mut_headers().insert(
+        COOKIE.to_owned(),
+        VecDeque::from([format!("{DEFAULT_CSRF_COOKIE_NAME}={forged}")]),
+    );
+    assert_eq!(
+        full_plugin.inspect_request(&forged_csrf),
+        Err(SecurityViolation::CsrfInvalid)
+    );
+    let mut custom_rule_ctx: Context = safe_get_ctx;
+    custom_rule_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-block".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        full_plugin.inspect_request(&custom_rule_ctx),
+        Err(SecurityViolation::Custom {
+            status_code: 418,
+            message: "teapot".to_owned(),
+        })
+    );
+}
+
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+#[tokio::test]
+async fn test_security_hooks_uninitialized_and_initialized() {
+    let (mut stream, client): (Stream, TcpStream) = make_test_stream().await;
+    let mut ctx: Context = Context::default();
+    assert!(SecurityPlugin::get().is_none());
+    assert_eq!(
+        SecurityRequestHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let req_uninit: SecurityRequestHook = SecurityRequestHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        req_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        SecurityResponseHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let resp_uninit: SecurityResponseHook = SecurityResponseHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        resp_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let _: &SecurityPlugin = SecurityPlugin::init(SecurityConfig::strict());
+    let _: &SecurityPlugin = SecurityPlugin::init_with_rules(SecurityConfig::strict(), Vec::new());
+    assert!(SecurityPlugin::get().is_some());
+    let mut ok_ctx: Context = Context::default();
+    ok_ctx.get_mut_request().set_path("/ok".to_owned());
+    assert_eq!(
+        SecurityRequestHook::try_handle_sync(&mut stream, &mut ok_ctx),
+        Some(Status::Continue)
+    );
+    let ok_req_hook: SecurityRequestHook = SecurityRequestHook::new(&mut stream, &mut ok_ctx).await;
+    assert_eq!(
+        ok_req_hook.handle(&mut stream, &mut ok_ctx).await,
+        Status::Continue
+    );
+    let mut stashed_ctx: Context = Context::default();
+    stashed_ctx
+        .get_mut_request()
+        .set_path("/../secret".to_owned());
+    assert_eq!(
+        SecurityRequestHook::try_handle_sync(&mut stream, &mut stashed_ctx),
+        None
+    );
+    let stashed_hook: SecurityRequestHook =
+        SecurityRequestHook::new(&mut stream, &mut stashed_ctx).await;
+    assert_eq!(
+        stashed_hook.handle(&mut stream, &mut stashed_ctx).await,
+        Status::Reject
+    );
+    let mut direct_bad_ctx: Context = Context::default();
+    direct_bad_ctx
+        .get_mut_request()
+        .set_path("/../secret".to_owned());
+    let direct_bad_hook: SecurityRequestHook =
+        SecurityRequestHook::new(&mut stream, &mut direct_bad_ctx).await;
+    assert_eq!(
+        direct_bad_hook
+            .handle(&mut stream, &mut direct_bad_ctx)
+            .await,
+        Status::Reject
+    );
+    let resp_hook: SecurityResponseHook = SecurityResponseHook::new(&mut stream, &mut ok_ctx).await;
+    assert_eq!(
+        resp_hook.handle(&mut stream, &mut ok_ctx).await,
+        Status::Continue
+    );
+    drop(stream);
+    drop(client);
+}

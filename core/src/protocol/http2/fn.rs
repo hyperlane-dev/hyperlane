@@ -27,7 +27,11 @@ pub(crate) async fn serve_h2_connection<T>(
         Err(_) => return,
     };
     let shared: &ConnectionShared = &env.shared;
-    let mut inline_req: Pin<&mut Option<_>> = pin!(None);
+    let slot0: Pin<&mut Option<_>> = pin!(None);
+    let slot1: Pin<&mut Option<_>> = pin!(None);
+    let slot2: Pin<&mut Option<_>> = pin!(None);
+    let slot3: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
     let mut requests: Option<FuturesUnordered<_>> = None;
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     let mut shutdown_sent: bool = false;
@@ -42,18 +46,26 @@ pub(crate) async fn serve_h2_connection<T>(
                     connection.graceful_shutdown();
                 }
             }
-            if let Some(fut) = inline_req.as_mut().as_pin_mut()
-                && Future::poll(fut, cx).is_ready()
-            {
-                inline_req.set(None);
+            let mut any_inline_active: bool = false;
+            for slot in inline_slots.iter_mut() {
+                if let Some(fut) = slot.as_mut().as_pin_mut() {
+                    if Future::poll(fut, cx).is_ready() {
+                        slot.set(None);
+                    } else {
+                        any_inline_active = true;
+                    }
+                }
             }
             let mut accepted_batch: usize = 0;
             let mut just_closed_accept: bool = false;
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
                     Poll::Ready(Some(Ok((request, send_response)))) => {
-                        if inline_req.is_none() {
-                            inline_req.set(Some(
+                        let free_slot: Option<&mut Pin<&mut Option<_>>> = inline_slots
+                            .iter_mut()
+                            .find(|slot: &&mut Pin<&mut Option<_>>| slot.is_none());
+                        if let Some(slot) = free_slot {
+                            slot.set(Some(
                                 AssertUnwindSafe(h2_request_task(
                                     shared,
                                     peers,
@@ -62,10 +74,14 @@ pub(crate) async fn serve_h2_connection<T>(
                                 ))
                                 .catch_unwind(),
                             ));
-                            if let Some(fut) = inline_req.as_mut().as_pin_mut()
-                                && Future::poll(fut, cx).is_ready()
-                            {
-                                inline_req.set(None);
+                            let ready: bool = slot
+                                .as_mut()
+                                .as_pin_mut()
+                                .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready());
+                            if ready {
+                                slot.set(None);
+                            } else {
+                                any_inline_active = true;
                             }
                         } else {
                             requests.get_or_insert_with(FuturesUnordered::new).push(
@@ -103,7 +119,7 @@ pub(crate) async fn serve_h2_connection<T>(
             let queue_empty: bool = requests
                 .as_ref()
                 .is_none_or(|queue: &FuturesUnordered<_>| queue.is_empty());
-            if !accepting && inline_req.is_none() && queue_empty {
+            if !accepting && !any_inline_active && queue_empty {
                 return Poll::Ready(());
             }
             if accepted_batch == 64 || completed_batch == 64 {
@@ -111,7 +127,7 @@ pub(crate) async fn serve_h2_connection<T>(
                 return Poll::Pending;
             }
             let need_loop: bool = completed_batch > 0
-                || (accepted_batch > 0 && inline_req.is_some())
+                || (accepted_batch > 0 && any_inline_active)
                 || just_closed_accept;
             if !need_loop {
                 return Poll::Pending;
@@ -170,15 +186,18 @@ pub(crate) async fn h2_request_task(
         }
     };
     ctx.get_mut_request().get_mut_body().clear();
-    if let Err(error) = collect_h2_body(
-        &mut send_response,
-        &mut recv_stream,
-        &request_config,
-        prepared.declared_content_length,
-        prepared.expect_continue,
-        ctx.get_mut_request().get_mut_body(),
-    )
-    .await
+    let needs_body_read: bool =
+        has_body_stream || !matches!(prepared.declared_content_length, None | Some(0));
+    if needs_body_read
+        && let Err(error) = collect_h2_body(
+            &mut send_response,
+            &mut recv_stream,
+            &request_config,
+            prepared.declared_content_length,
+            prepared.expect_continue,
+            ctx.get_mut_request().get_mut_body(),
+        )
+        .await
     {
         return_target_buffer(target);
         h2_fail_request(
@@ -219,11 +238,10 @@ pub(crate) async fn h2_request_task(
         is_head,
         recycled_headers,
     );
-    if let Some(stream) = stream_guard.stream_mut() {
-        server
-            .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
-            .await;
-    }
+    let stream: &mut Stream = stream_guard.stream_mut();
+    server
+        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
+        .await;
     stream_guard.finish().await;
     return_pooled_context(ctx);
 }
@@ -260,10 +278,22 @@ pub(crate) async fn h2_fail_request(
         false,
         HeaderMap::new(),
     );
-    if let Some(stream) = stream_guard.stream_mut() {
-        reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
-        let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-    }
+    let stream: &mut Stream = stream_guard.stream_mut();
+    reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
+    let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+}
+
+/// Converts an HTTP/2 transport error into a framework [`RequestError`].
+///
+/// # Arguments
+///
+/// - `h2::Error` - The underlying HTTP/2 protocol or stream error.
+///
+/// # Returns
+///
+/// - `RequestError` - The wrapped request read error.
+fn h2_request_error(error: h2::Error) -> RequestError {
+    RequestError::Request(error.to_string())
 }
 
 /// Collects an HTTP/2 request body into a bounded buffer.
@@ -280,7 +310,7 @@ pub(crate) async fn h2_fail_request(
 /// # Returns
 ///
 /// - `Result<(), RequestError>` - `Ok(())` once the body is complete, or the failure.
-async fn collect_h2_body(
+pub(super) async fn collect_h2_body(
     send_response: &mut SendResponse<H2BodyBuf>,
     recv_stream: &mut h2::RecvStream,
     request_config: &RequestConfig,
@@ -303,7 +333,7 @@ async fn collect_h2_body(
     if expect_continue {
         send_response
             .send_informational(continue_response())
-            .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+            .map_err(h2_request_error)?;
     }
     let read_timeout_ms: u64 = request_config.get_read_timeout_ms();
     if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
@@ -353,8 +383,7 @@ async fn collect_h2_body_until_end(
         let Some(received) = received else {
             return Ok(());
         };
-        let data: Bytes =
-            received.map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+        let data: Bytes = received.map_err(h2_request_error)?;
         let data_len: usize = data.len();
         if let Some(expected) = declared
             && data_len > expected.saturating_sub(body.len())

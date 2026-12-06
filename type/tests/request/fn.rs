@@ -574,3 +574,421 @@ fn request_if_none_match_handles_long_lists_tags_and_invalid_tails() {
     let request: Request = request_with_if_none_match(&[&empties]);
     assert!(!request.matches_if_none_match(&current));
 }
+
+#[test]
+fn request_error_all_variants_and_from_conversions() {
+    let aborted: RequestError = RequestError::from(io::Error::from(ErrorKind::ConnectionAborted));
+    assert!(matches!(aborted, RequestError::ClientDisconnected(_)));
+    let from_resp: RequestError = RequestError::from(ResponseError::Unknown);
+    assert!(matches!(from_resp, RequestError::WriteTimeout(_)));
+    let errors: [RequestError; 51] = [
+        RequestError::HttpRead(HttpStatus::BadRequest),
+        RequestError::GetTcpStream(HttpStatus::BadRequest),
+        RequestError::GetTlsStream(HttpStatus::BadRequest),
+        RequestError::ReadConnection(HttpStatus::BadRequest),
+        RequestError::RequestAborted(HttpStatus::BadRequest),
+        RequestError::TlsStreamConnect(HttpStatus::BadRequest),
+        RequestError::NeedOpenRedirect(HttpStatus::BadRequest),
+        RequestError::MaxRedirectTimes(HttpStatus::BadRequest),
+        RequestError::MethodsNotSupport(HttpStatus::MethodNotAllowed),
+        RequestError::RedirectInvalidUrl(HttpStatus::BadRequest),
+        RequestError::ClientDisconnected(HttpStatus::BadRequest),
+        RequestError::RedirectUrlDeadLoop(HttpStatus::BadRequest),
+        RequestError::ClientClosedConnection(HttpStatus::BadRequest),
+        RequestError::ServerClosedConnection(HttpStatus::BadRequest),
+        RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
+        RequestError::RequestTooLong(HttpStatus::URITooLong),
+        RequestError::PathTooLong(HttpStatus::URITooLong),
+        RequestError::QueryTooLong(HttpStatus::URITooLong),
+        RequestError::HeaderLineTooLong(HttpStatus::RequestHeaderFieldsTooLarge),
+        RequestError::TooManyHeaders(HttpStatus::RequestHeaderFieldsTooLarge),
+        RequestError::HeaderKeyTooLong(HttpStatus::RequestHeaderFieldsTooLarge),
+        RequestError::HeaderValueTooLong(HttpStatus::RequestHeaderFieldsTooLarge),
+        RequestError::ContentLengthTooLarge(HttpStatus::PayloadTooLarge),
+        RequestError::InvalidContentLength(HttpStatus::BadRequest),
+        RequestError::InvalidUrlScheme(HttpStatus::BadRequest),
+        RequestError::InvalidUrlHost(HttpStatus::BadRequest),
+        RequestError::InvalidUrlPort(HttpStatus::BadRequest),
+        RequestError::InvalidUrlPath(HttpStatus::BadRequest),
+        RequestError::InvalidUrlQuery(HttpStatus::BadRequest),
+        RequestError::InvalidUrlFragment(HttpStatus::BadRequest),
+        RequestError::ReadTimeout(HttpStatus::RequestTimeout),
+        RequestError::WriteTimeout(HttpStatus::InternalServerError),
+        RequestError::TcpConnectionFailed(HttpStatus::BadGateway),
+        RequestError::TlsHandshakeFailed(HttpStatus::BadGateway),
+        RequestError::TlsCertificateInvalid(HttpStatus::BadGateway),
+        RequestError::WebSocketFrameTooLarge(HttpStatus::PayloadTooLarge),
+        RequestError::WebSocketOpcodeUnsupported(HttpStatus::NotImplemented),
+        RequestError::WebSocketMaskMissing(HttpStatus::BadRequest),
+        RequestError::WebSocketPayloadCorrupted(HttpStatus::BadRequest),
+        RequestError::WebSocketInvalidUtf8(HttpStatus::BadRequest),
+        RequestError::WebSocketInvalidCloseCode(HttpStatus::BadRequest),
+        RequestError::WebSocketInvalidExtension(HttpStatus::BadRequest),
+        RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+        RequestError::TcpStreamConnect(HttpStatus::BadGateway),
+        RequestError::TlsConnectorBuild(HttpStatus::InternalServerError),
+        RequestError::InvalidUrl(HttpStatus::BadRequest),
+        RequestError::ConfigReadError(HttpStatus::InternalServerError),
+        RequestError::TcpStreamConnectString(HttpStatus::BadGateway),
+        RequestError::TlsConnectorBuildString(HttpStatus::InternalServerError),
+        RequestError::Request("bad".to_string()),
+        RequestError::Unknown(HttpStatus::InternalServerError),
+    ];
+    for err in errors {
+        assert!(err.get_http_status_code() >= 400);
+    }
+}
+
+#[tokio::test]
+async fn request_fn_helpers_host_transfer_encoding_and_bounded_line() {
+    assert!(is_valid_http_host(""));
+    assert!(is_valid_http_host("[::ffff:127.0.0.1]"));
+    assert!(is_valid_http_host("[::1]:8080"));
+    assert!(is_valid_http_host("example.com:8080"));
+    assert!(!is_valid_http_host("[::1"));
+    assert!(!is_valid_http_host("[]"));
+    assert!(!is_valid_http_host("[::g]"));
+    assert!(!is_valid_http_host("[::1]extra"));
+    assert!(!is_valid_http_host(":8080"));
+    assert!(!is_valid_http_host("bad host"));
+    assert!(!is_valid_http_host("example.com:"));
+    assert!(!is_valid_http_host("example.com:80a"));
+    assert!(!is_valid_http_host("example.com:70000"));
+    let mut out: String = String::new();
+    let mut non_ascii_ok: BufReader<Cursor<&[u8]>> =
+        BufReader::new(Cursor::new("GET /café HTTP/1.1\r\n".as_bytes()));
+    let n: usize = read_http_line_bounded(
+        &mut non_ascii_ok,
+        &mut out,
+        128,
+        RequestError::RequestTooLong(HttpStatus::URITooLong),
+    )
+    .await
+    .unwrap();
+    assert!(n > 0);
+    let mut non_ascii_bad: BufReader<Cursor<&[u8]>> =
+        BufReader::new(Cursor::new(b"GET /\xFF HTTP/1.1\r\n".as_slice()));
+    assert!(
+        read_http_line_bounded(
+            &mut non_ascii_bad,
+            &mut out,
+            128,
+            RequestError::RequestTooLong(HttpStatus::URITooLong),
+        )
+        .await
+        .is_err()
+    );
+    let mut overflow_fast: BufReader<Cursor<&[u8]>> =
+        BufReader::new(Cursor::new(b"abcdefgh\r\n".as_slice()));
+    assert!(
+        read_http_line_bounded(
+            &mut overflow_fast,
+            &mut out,
+            5,
+            RequestError::RequestTooLong(HttpStatus::URITooLong),
+        )
+        .await
+        .is_err()
+    );
+    let mut overflow_slow: BufReader<Cursor<&[u8]>> =
+        BufReader::with_capacity(4, Cursor::new(b"abcdefghij\r\n".as_slice()));
+    assert!(
+        read_http_line_bounded(
+            &mut overflow_slow,
+            &mut out,
+            6,
+            RequestError::RequestTooLong(HttpStatus::URITooLong),
+        )
+        .await
+        .is_err()
+    );
+    let mut req: Request = Request::default();
+    let mut line_buf: String = String::new();
+    let te_cases: [(&[u8], bool); 3] = [
+        (
+            b"POST / HTTP/1.1\r\nHost: ex\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+            false,
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: ex\r\nTransfer-Encoding: x-gzip, chunked\r\n\r\n",
+            false,
+        ),
+        (
+            b"POST / HTTP/1.1\r\nHost: ex\r\nTransfer-Encoding: bad@enc, chunked\r\n\r\n",
+            false,
+        ),
+    ];
+    for (wire, _) in te_cases {
+        req.reset();
+        assert!(
+            req.parse_http_head_from_slice(wire, &RequestConfig::default(), &mut line_buf)
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn request_parsing_methods_queries_headers_and_accessors() {
+    let methods: [&str; 9] = [
+        "GET /a?k=1&k=2?x#f#g HTTP/1.1\r\n",
+        "POST /b#f?q HTTP/1.1\r\n",
+        "PUT /p HTTP/1.1\r\n",
+        "DELETE /p HTTP/1.1\r\n",
+        "HEAD /p HTTP/1.1\r\n",
+        "OPTIONS /p HTTP/1.1\r\n",
+        "PATCH /p HTTP/1.1\r\n",
+        "CONNECT /p HTTP/1.1\r\n",
+        "TRACE /p HTTP/1.1\r\n",
+    ];
+    for line in methods {
+        assert!(Request::get_http_first_line(line).is_ok());
+    }
+    assert!(Request::get_http_first_line("GETX /p HTTP/1.1\r\n").is_ok());
+    assert!(Request::get_http_first_line("POSTX /p HTTP/1.1\r\n").is_ok());
+    for bad in [
+        " /p HTTP/1.1\r\n",
+        "BAD@M /p HTTP/1.1\r\n",
+        "GET /\x01 HTTP/1.1\r\n",
+        "GET /\x7f HTTP/1.1\r\n",
+        "GET  HTTP/1.1\r\n",
+    ] {
+        assert!(Request::get_http_first_line(bad).is_err());
+    }
+    assert_eq!(
+        Request::find_path_separators("/a?b=1?c=2#frag"),
+        (Some(2), Some(10))
+    );
+    assert_eq!(Request::get_http_query("/a?b=1", Some(2), None), "b=1");
+    assert_eq!(Request::get_http_query("/a#f?b=1", Some(4), Some(2)), "");
+    assert_eq!(Request::get_http_query("/a?b=1#f", Some(2), Some(6)), "b=1");
+    assert_eq!(Request::get_http_path("/a?b=1#f", Some(2), Some(6)), "/a");
+    assert_eq!(Request::get_http_path("/a?b=1", Some(2), None), "/a");
+    assert_eq!(Request::get_http_path("/a#f", None, Some(2)), "/a");
+    assert_eq!(Request::get_http_path("/a", None, None), "/a");
+    assert!(Request::check_http_path_size("abcdef", 3).is_err());
+    assert!(Request::check_http_header_count(5, 3).is_err());
+    assert!(Request::check_http_header_key_size("abcdef", 3).is_err());
+    assert!(Request::check_http_header_value_size("abcdef", 3).is_err());
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    let mut querys: RequestQuerys = hash_map_xx_hash3_64();
+    assert!(Request::fill_http_querys("barefirst", &mut querys, 10).is_ok());
+    querys.clear();
+    assert!(Request::fill_http_querys("=skip&a=1&a=2&flag&flag&&b=3", &mut querys, 10).is_ok());
+    assert_eq!(querys.get("a").map(VecDeque::len), Some(2));
+    assert!(querys.contains_key("flag"));
+    assert!(Request::fill_http_querys("c=1&d=2", &mut querys, 1).is_err());
+    assert!(Request::fill_http_querys("bare1&bare2", &mut querys, 1).is_err());
+    return_header_entry(("k1".to_string(), VecDeque::from(["v1".to_string()])));
+    return_header_entry((
+        "k2".to_string(),
+        VecDeque::from(["v1".to_string(), "v2".to_string()]),
+    ));
+    let mut querys2: RequestQuerys = hash_map_xx_hash3_64();
+    assert!(Request::fill_http_querys("x=1&y=2", &mut querys2, 10).is_ok());
+    for _ in 0..MAX_POOLED_HEADER_ENTRIES {
+        return_header_entry(("p".to_string(), VecDeque::from(["v".to_string()])));
+    }
+    let mut querys3: RequestQuerys = hash_map_xx_hash3_64();
+    assert!(Request::fill_http_querys("dup=1&dup=2", &mut querys3, 10).is_ok());
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    let mut req: Request = Request::default();
+    let mut line_buf: String = String::new();
+    let wire_non_ascii: &[u8] = "GET /café?q=1 HTTP/1.1\r\nHost: localhost\nX-Id: 1\nX-Fourteen-Chr: 1\nX-Seventeen-Chars: 1\nX-Dup: a\nX-Dup: b\n\n".as_bytes();
+    return_header_entry((
+        "multi".to_string(),
+        VecDeque::from(["1".to_string(), "2".to_string()]),
+    ));
+    assert!(
+        req.parse_http_head_from_slice(
+            wire_non_ascii,
+            &RequestConfig::low_security(),
+            &mut line_buf
+        )
+        .is_ok()
+    );
+    assert_eq!(req.get_header("X-Dup").len(), 2);
+    assert_eq!(req.get_header_back("X-Dup"), "b");
+    let long_upper_key: String = format!("X-{}", "A".repeat(80));
+    assert_eq!(req.try_get_header(&long_upper_key), None);
+    req.reset();
+    for _ in 0..MAX_POOLED_HEADER_ENTRIES {
+        return_header_entry(("p".to_string(), VecDeque::from(["v".to_string()])));
+    }
+    assert!(
+        req.parse_http_head_from_slice(
+            b"GET / HTTP/1.1\r\nHost: ex\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n",
+            &RequestConfig::default(),
+            &mut line_buf,
+        )
+        .is_ok()
+    );
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    for bad_wire in [
+        b"GET /\xFF HTTP/1.1\r\nHost: ex\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nHost: ex\r\nX-Bin: \xFF\xFE\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nHost: bad host\r\n\r\n".as_slice(),
+        b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+    ] {
+        req.reset();
+        assert!(
+            req.parse_http_head_from_slice(bad_wire, &RequestConfig::default(), &mut line_buf)
+                .is_err()
+        );
+    }
+    let mut header_buf: String = String::new();
+    let mut cfg_val_unlim: RequestConfig = RequestConfig::default();
+    cfg_val_unlim.set_max_header_value_size(DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE);
+    let mut r_ok: BufReader<Cursor<&[u8]>> = BufReader::new(Cursor::new(
+        b"Host: ex\r\nX-Tab: a\tb\r\nX-Rep: 1\r\nX-Rep: 2\r\n\r\n".as_slice(),
+    ));
+    req.reset();
+    req.set_version(HttpVersion::Http1_1);
+    return_header_entry((
+        "m".to_string(),
+        VecDeque::from(["1".to_string(), "2".to_string()]),
+    ));
+    assert!(
+        req.get_http_headers(&mut r_ok, &RequestConfig::low_security(), &mut header_buf)
+            .await
+            .is_ok()
+    );
+    let mut r_ok2: BufReader<Cursor<&[u8]>> =
+        BufReader::new(Cursor::new(b"Host: ex\r\n\r\n".as_slice()));
+    req.reset();
+    req.set_version(HttpVersion::Http1_1);
+    assert!(
+        req.get_http_headers(&mut r_ok2, &cfg_val_unlim, &mut header_buf)
+            .await
+            .is_ok()
+    );
+    let slow_bad_headers: [(HttpVersion, &[u8]); 10] = [
+        (HttpVersion::Http1_1, b" Fold: 1\r\n\r\n"),
+        (HttpVersion::Http1_1, b": val\r\n\r\n"),
+        (HttpVersion::Http1_1, b"Bad@Key: val\r\n\r\n"),
+        (HttpVersion::Http1_1, b"X-A: a\x01b\r\n\r\n"),
+        (HttpVersion::Http1_1, b"X-A: a\x7fb\r\n\r\n"),
+        (HttpVersion::Http1_0, b"Transfer-Encoding: chunked\r\n\r\n"),
+        (
+            HttpVersion::Http1_1,
+            b"Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ),
+        (HttpVersion::Http1_1, b"Host: a\r\nHost: b\r\n\r\n"),
+        (HttpVersion::Http1_1, b"Host: bad host\r\n\r\n"),
+        (
+            HttpVersion::Http1_1,
+            b"Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        ),
+    ];
+    for (ver, raw) in slow_bad_headers {
+        req.reset();
+        req.set_version(ver);
+        let mut reader: BufReader<Cursor<&[u8]>> = BufReader::new(Cursor::new(raw));
+        assert!(
+            req.get_http_headers(&mut reader, &RequestConfig::default(), &mut header_buf)
+                .await
+                .is_err()
+        );
+    }
+    for raw in [
+        b"Host: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n".as_slice(),
+        b"X-Only: 1\r\n\r\n".as_slice(),
+    ] {
+        req.reset();
+        req.set_version(HttpVersion::Http1_1);
+        let mut reader: BufReader<Cursor<&[u8]>> = BufReader::new(Cursor::new(raw));
+        assert!(
+            req.get_http_headers(&mut reader, &RequestConfig::default(), &mut header_buf)
+                .await
+                .is_err()
+        );
+    }
+    let mut cookie_req: Request = Request::default();
+    cookie_req
+        .get_mut_headers()
+        .insert(COOKIE.to_string(), VecDeque::new());
+    assert_eq!(cookie_req.try_get_cookies(), None);
+    cookie_req.get_mut_headers().insert(
+        COOKIE.to_string(),
+        VecDeque::from(["a=1".to_string(), "b=2; a=9".to_string()]),
+    );
+    let merged_cookies: HashMapXxHash3_64<String, String> = cookie_req.try_get_cookies().unwrap();
+    assert_eq!(merged_cookies.get("a"), Some(&"1".to_string()));
+    assert_eq!(merged_cookies.get("b"), Some(&"2".to_string()));
+    let mut json_req: Request = Request::default();
+    json_req.set_body(b"42".to_vec());
+    let parsed_num: i32 = json_req.get_body_json::<i32>();
+    assert_eq!(parsed_num, 42);
+    let mut ct_req: Request = Request::default();
+    ct_req.get_mut_headers().insert(
+        CONTENT_TYPE.to_string(),
+        VecDeque::from(["multipart/form-data; bare; charset=utf-8; boundary=\"abc\"".to_string()]),
+    );
+    assert_eq!(
+        ct_req.try_get_content_type_parameter("boundary"),
+        Some("abc".to_string())
+    );
+    ct_req.get_mut_headers().insert(
+        CONTENT_TYPE.to_string(),
+        VecDeque::from(["multipart/form-data; boundary=".to_string()]),
+    );
+    assert_eq!(ct_req.try_get_content_type_parameter("boundary"), None);
+    let mut up_req: Request = Request::default();
+    assert_eq!(
+        up_req.get_upgrade_type(),
+        UpgradeType::Unknown(String::new())
+    );
+    assert!(up_req.is_unknown_upgrade_type());
+    up_req
+        .get_mut_headers()
+        .insert(UPGRADE.to_string(), VecDeque::from(["ab".to_string()]));
+    assert!(!up_req.is_tls_upgrade_type());
+    assert!(up_req.is_unknown_upgrade_type());
+    up_req.get_mut_headers().insert(
+        UPGRADE.to_string(),
+        VecDeque::from(["websocket".to_string()]),
+    );
+    assert_eq!(up_req.get_upgrade_type(), UpgradeType::WebSocket);
+    assert!(!up_req.is_unknown_upgrade_type());
+    up_req
+        .get_mut_headers()
+        .insert(UPGRADE.to_string(), VecDeque::from(["h2c".to_string()]));
+    assert!(!up_req.is_unknown_upgrade_type());
+    up_req
+        .get_mut_headers()
+        .insert(UPGRADE.to_string(), VecDeque::from(["TLS/1.2".to_string()]));
+    assert!(!up_req.is_unknown_upgrade_type());
+    up_req.get_mut_headers().insert(
+        UPGRADE.to_string(),
+        VecDeque::from(["custom-proto".to_string()]),
+    );
+    assert!(up_req.is_unknown_upgrade_type());
+    let mut ka_req: Request = Request::default();
+    ka_req
+        .get_mut_headers()
+        .insert("x-other".to_string(), VecDeque::from(["1".to_string()]));
+    ka_req.set_version(HttpVersion::Http1_0);
+    assert!(!ka_req.is_enable_keep_alive());
+    ka_req.get_mut_headers().insert(
+        UPGRADE.to_string(),
+        VecDeque::from(["websocket".to_string()]),
+    );
+    assert!(ka_req.is_enable_keep_alive());
+    ka_req.get_mut_headers().insert(
+        CONNECTION.to_string(),
+        VecDeque::from([KEEP_ALIVE.to_string()]),
+    );
+    assert!(ka_req.is_enable_keep_alive());
+    ka_req.get_mut_headers().insert(
+        CONNECTION.to_string(),
+        VecDeque::from(["Upgrade, Keep-Alive".to_string()]),
+    );
+    assert!(ka_req.is_enable_keep_alive());
+    ka_req.get_mut_headers().insert(
+        CONNECTION.to_string(),
+        VecDeque::from(["Upgrade".to_string()]),
+    );
+    assert!(ka_req.is_enable_keep_alive());
+}

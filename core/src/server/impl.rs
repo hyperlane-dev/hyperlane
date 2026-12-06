@@ -702,47 +702,26 @@ impl Server {
         let server_config: &ServerConfig = self.get_server_config();
         let protocol: ServerProtocol = server_config.get_protocol();
         let tls_config: Option<TlsConfig> = server_config.get_tls().clone();
-        if protocol == ServerProtocol::Http3 && tls_config.is_none() {
-            return Err(Box::new(ServerError::MissingTlsForHttp3));
-        }
-        let stream_tls: Option<Arc<rustls::ServerConfig>> = match tls_config.clone() {
-            Some(_) if protocol == ServerProtocol::Http3 => None,
-            Some(config) => Some(build_stream_tls_config(&config, &protocol)?),
-            None => None,
-        };
+        let (stream_tls, quic_tls): (Option<Arc<rustls::ServerConfig>>, Option<TlsConfig>) =
+            match (protocol, tls_config) {
+                (ServerProtocol::Http3, None) => {
+                    return Err(Box::new(ServerError::MissingTlsForHttp3));
+                }
+                (ServerProtocol::Http3, Some(config)) => (None, Some(config)),
+                (_, Some(config)) => (Some(build_stream_tls_config(&config, &protocol)?), None),
+                (_, None) => (None, None),
+            };
         let bind_address: &String = server_config.get_address();
         let server: Server = Self::clone(self);
         let pipeline: CompiledPipeline = CompiledPipeline::from_server(&server);
         let request_config: RequestConfig = *self.get_request_config();
         let (shutdown_sender, shutdown_receiver) = channel(());
         let (running_sender, running_receiver) = channel(SERVER_RUNNING);
-        let _: JoinHandle<()> = match protocol {
-            ServerProtocol::Http3 => {
-                let Some(config) = tls_config.clone() else {
-                    return Err(Box::new(ServerError::MissingTlsForHttp3));
-                };
-                let quic_config: Arc<QuicServerConfig> = Arc::new(
-                    QuicServerConfig::try_from(build_quic_tls_config(&config)?).map_err(
-                        |error: NoInitialCipherSuite| {
-                            Box::new(ServerError::Tls(format!(
-                                "no compatible cipher suite for quic: {}",
-                                error
-                            )))
-                        },
-                    )?,
-                );
-                let bind_addr: SocketAddr = match bind_address.parse::<SocketAddr>() {
-                    Ok(addr) => addr,
-                    Err(_) => lookup_host(bind_address)
-                        .await
-                        .map_err(|error: io::Error| Box::new(ServerError::from(error)))?
-                        .next()
-                        .ok_or_else(|| {
-                            Box::new(ServerError::TcpBind(format!(
-                                "invalid bind address {bind_address}"
-                            )))
-                        })?,
-                };
+        let _: JoinHandle<()> = match quic_tls {
+            Some(config) => {
+                let quic_config: Arc<QuicServerConfig> =
+                    build_quic_server_config(build_quic_tls_config(&config)?)?;
+                let bind_addr: SocketAddr = resolve_quic_bind_addr(bind_address).await?;
                 let endpoints: QuicEndpointSet = bind_quic_endpoints(quic_config, bind_addr)?;
                 let env: ConnectionEnv = ConnectionEnv {
                     shared: Arc::new(ConnectionShared {
@@ -757,7 +736,7 @@ impl Server {
                     quic_accept_all(env, endpoints, shutdown_receiver, running_sender).await;
                 })
             }
-            _ => {
+            None => {
                 let nodelay: bool = server_config.get_nodelay().unwrap_or(true);
                 let tcp_listeners: Vec<TcpListener> =
                     bind_tcp_listeners(bind_address, nodelay).await?;
@@ -778,11 +757,9 @@ impl Server {
         let wait_hook: Arc<dyn FutureFn<()>> = Arc::new(move || {
             let mut running_receiver_clone: Receiver<bool> = running_receiver.clone();
             Box::pin(async move {
-                while !*running_receiver_clone.borrow_and_update() {
-                    if running_receiver_clone.changed().await.is_err() {
-                        break;
-                    }
-                }
+                let _: Result<watch::Ref<'_, bool>, RecvError> = running_receiver_clone
+                    .wait_for(|stopped: &bool| *stopped)
+                    .await;
             })
         });
         let shutdown_hook: Arc<dyn FutureFn<()>> = Arc::new(move || {

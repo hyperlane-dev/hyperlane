@@ -22,17 +22,20 @@ pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
 pub(crate) use r#static::*;
 
 use std::{
+    array::from_fn,
     collections::{BTreeMap, VecDeque},
+    hash::Hasher,
+    mem::take,
     str::from_utf8,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use {
     hyperlane::{
         CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, Method, Request, ResponseError,
-        ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        ServerHook, Status, Stream, XxHash3_64, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},
-    serde_json::{Map, Number, Value, from_slice, to_vec},
+    serde_json::{Error, Map, Number, Value, from_slice, to_writer},
 };

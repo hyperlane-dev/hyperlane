@@ -1,4 +1,4 @@
-name: Rust
+name: rust
 
 on:
   push:
@@ -16,16 +16,16 @@ jobs:
       tag: ${{ steps.read.outputs.tag }}
       branch_name: ${{ steps.read.outputs.branch_name }}
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install rust-toolchain
+      - name: install rust-toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Cache dependencies
+      - name: cache dependencies
         uses: actions/cache@v3
         with:
           path: |
@@ -34,7 +34,7 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Read workspace metadata
+      - name: read workspace metadata
         id: read
         run: |
           VERSION=$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)".*/\1/')
@@ -59,31 +59,31 @@ jobs:
     if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
-      - name: Setup rust
+      - name: setup rust
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Cache crate-cli
+      - name: cache crate-cli
         id: cache_crate_cli
         uses: actions/cache@v3
         with:
           path: ~/.cargo/bin/crate
-          key: crate-cli-11.2.0-${{ runner.os }}
-      - name: Install crate-cli
+          key: crate-cli-11.3.0-${{ runner.os }}
+      - name: install crate-cli
         if: steps.cache_crate_cli.outputs.cache-hit != 'true'
         run: |
           for i in 1 2 3 4 5 6 7 8; do
-            if cargo install crate-cli --locked; then
+            if cargo install crate-cli --version 11.3.0 --locked; then
               break
             fi
             echo "Retrying..."
           done
-      - name: Format check
+      - name: format check
         run: |
           crate fmt --check
           cargo run -p hyperlane-cli -- fmt --check
@@ -94,62 +94,127 @@ jobs:
     if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
-      - name: Prepare environment
+      - name: prepare environment
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-      - name: Run tests
+      - name: run tests
         run: cargo test --workspace --all-features -- --nocapture
+
+  coverage:
+    needs: setup
+    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: setup rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: setup nightly rust
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly
+          components: llvm-tools-preview, rustfmt
+      - name: install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+      - name: cache crate-cli
+        id: cache_crate_cli
+        uses: actions/cache@v3
+        with:
+          path: ~/.cargo/bin/crate
+          key: crate-cli-11.3.0-${{ runner.os }}
+      - name: install crate-cli
+        if: steps.cache_crate_cli.outputs.cache-hit != 'true'
+        run: |
+          for i in 1 2 3 4 5 6 7 8; do
+            if cargo install crate-cli --version 11.3.0 --locked; then
+              break
+            fi
+            echo "Retrying..."
+          done
+      - name: run coverage gate
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="origin/${{ github.base_ref }}"
+            git rev-parse --verify "$BASE_REF" >/dev/null 2>&1 || git fetch --no-tags --depth=0 origin "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+          else
+            BASE_REF="HEAD"
+          fi
+          mkdir -p target/coverage-report
+          crate coverage \
+            --line-threshold 100 \
+            --branch-threshold 100 \
+            --inc-line-threshold 100 \
+            --inc-branch-threshold 100 \
+            --base-ref "$BASE_REF" \
+            --json-out target/coverage-report/coverage.json \
+            --show-missed
+      - name: upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperlane-coverage-report
+          path: target/coverage-report/coverage.json
+          if-no-files-found: ignore
 
   clippy:
     needs: setup
     if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
-      - name: Load clippy
+      - name: load clippy
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: clippy
-      - name: Run clippy
-        run: cargo clippy --workspace --all-features --all-targets
+      - name: run clippy
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   build:
     needs: setup
     if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.setup.result == 'success'))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
-      - name: Setup build
+      - name: setup build
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-      - name: Build release
+      - name: build release
         run: cargo check --release --workspace --all-features
 
   publish:
     permissions:
       contents: write
-    needs: [setup, check, tests, clippy, build]
-    if: always() && github.event_name == 'push' && github.ref_name == 'master' && needs.setup.outputs.tag != '' && needs.check.result == 'success' && needs.tests.result == 'success' && needs.clippy.result == 'success' && needs.build.result == 'success'
+    needs: [setup, check, tests, coverage, clippy, build]
+    if: always() && github.event_name == 'push' && github.ref_name == 'master' && needs.setup.outputs.tag != '' && needs.check.result == 'success' && needs.tests.result == 'success' && needs.coverage.result == 'success' && needs.clippy.result == 'success' && needs.build.result == 'success'
     runs-on: ubuntu-latest
     outputs:
       published: ${{ steps.publish.outputs.published }}
       synced_version: ${{ steps.sync_refs.outputs.synced_version }}
       synced_tag: ${{ steps.sync_refs.outputs.synced_tag }}
     steps:
-      - name: Check branch
+      - name: check branch
         id: check_branch
         run: |
           if [ "${{ needs.setup.outputs.branch_name }}" != "master" ]; then
@@ -159,30 +224,30 @@ jobs:
             echo "On master branch, proceeding with publish"
             echo "skip=false" >> $GITHUB_OUTPUT
           fi
-      - name: Checkout
+      - name: checkout
         if: steps.check_branch.outputs.skip == 'false'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
-      - name: Setup rust
+      - name: setup rust
         if: steps.check_branch.outputs.skip == 'false'
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Install crate-cli
+      - name: install crate-cli
         if: steps.check_branch.outputs.skip == 'false'
         run: |
           for i in 1 2 3 4 5 6 7 8; do
-            if cargo install crate-cli --locked; then
+            if cargo install crate-cli --version 11.3.0 --locked; then
               break
             fi
             echo "Retrying..."
           done
-      - name: Build hyperlane-cli
+      - name: build hyperlane-cli
         if: steps.check_branch.outputs.skip == 'false'
         run: cargo build --release -p hyperlane-cli
-      - name: Sync workspace dependency references
+      - name: sync workspace dependency references
         id: sync_refs
         if: steps.check_branch.outputs.skip == 'false'
         run: |
@@ -219,7 +284,7 @@ jobs:
           echo "synced_version=$SYNCED_VERSION" >> $GITHUB_OUTPUT
           echo "synced_tag=$SYNCED_TAG" >> $GITHUB_OUTPUT
           echo "Bumped version: $SYNCED_VERSION"
-      - name: Publish to crates.io
+      - name: publish to crates.io
         id: publish
         if: steps.check_branch.outputs.skip == 'false'
         env:
@@ -232,7 +297,7 @@ jobs:
           echo "ALL PUBLISH SUCCESSFUL"
 
   release:
-    needs: [setup, check, tests, clippy, build, publish]
+    needs: [setup, check, tests, coverage, clippy, build, publish]
     permissions:
       contents: write
       packages: write
@@ -241,12 +306,12 @@ jobs:
     outputs:
       released: ${{ steps.release.outputs.released }}
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
-      - name: Check tag status
+      - name: check tag status
         id: check_tag
         run: |
           if git tag -l | grep -q "^${{ needs.publish.outputs.synced_tag }}$"; then
@@ -263,7 +328,7 @@ jobs:
             echo "remote_tag_exists=false" >> $GITHUB_OUTPUT
             echo "Tag ${{ needs.publish.outputs.synced_tag }} does not exist on remote"
           fi
-      - name: Check release status
+      - name: check release status
         id: check_release
         run: |
           if gh release view "${{ needs.publish.outputs.synced_tag }}" > /dev/null 2>&1; then
@@ -275,7 +340,7 @@ jobs:
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build source archive
+      - name: build source archive
         id: build_archive
         run: |
           set -e
@@ -285,7 +350,7 @@ jobs:
           echo "Building source archive for $REPO_NAME v$VERSION..."
           git archive --format=tar.gz --prefix="${REPO_NAME}-${VERSION}/" HEAD > "${REPO_NAME}-${VERSION}.tar.gz"
           echo "archive_path=${REPO_NAME}-${VERSION}.tar.gz" >> $GITHUB_OUTPUT
-      - name: Create or update release
+      - name: create or update release
         id: release
         run: |
           set -e

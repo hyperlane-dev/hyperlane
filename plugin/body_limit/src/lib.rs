@@ -19,12 +19,16 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 
 pub(crate) use {r#fn::*, r#static::*};
 
-use std::{cmp::Reverse, collections::VecDeque, sync::OnceLock};
+use std::{
+    cmp::Reverse,
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+};
 
 use {
     hyperlane::{
-        CONTENT_LENGTH, CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError,
-        ServerHook, Status, Stream,
+        ArcAnySendSync, CONTENT_LENGTH, CONTENT_TYPE, Context, HttpStatus, Request, Response,
+        ResponseError, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

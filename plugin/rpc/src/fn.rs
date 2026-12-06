@@ -65,54 +65,7 @@ pub(crate) fn write_i64_decimal(value: i64, buf: &mut Vec<u8>) {
     }
 }
 
-/// Writes unsigned decimal ASCII digits into fixed slice `buf` at `pos`.
-///
-/// # Arguments
-///
-/// - `u64` - Unsigned integer to format.
-/// - `&mut [u8]` - Destination slice.
-/// - `usize` - Starting write offset.
-///
-/// # Returns
-///
-/// - `Option<usize>` - Updated write offset, or `None` on overflow.
-#[inline(always)]
-pub(crate) fn write_u64_decimal_slice(value: u64, buf: &mut [u8], pos: usize) -> Option<usize> {
-    let mut digits: [u8; 20] = [0u8; 20];
-    let idx: usize = format_u64_digits(value, &mut digits);
-    let slice: &[u8] = &digits[idx..];
-    let next: usize = pos + slice.len();
-    if next > buf.len() {
-        return None;
-    }
-    buf[pos..next].copy_from_slice(slice);
-    Some(next)
-}
-
-/// Writes signed decimal ASCII digits into fixed slice `buf` at `pos`.
-///
-/// # Arguments
-///
-/// - `i64` - Signed integer to format.
-/// - `&mut [u8]` - Destination slice.
-/// - `usize` - Starting write offset.
-///
-/// # Returns
-///
-/// - `Option<usize>` - Updated write offset, or `None` on overflow.
-#[inline(always)]
-pub(crate) fn write_i64_decimal_slice(value: i64, buf: &mut [u8], pos: usize) -> Option<usize> {
-    if value < 0 {
-        if pos >= buf.len() {
-            return None;
-        }
-        buf[pos] = BYTE_DASH;
-        return write_u64_decimal_slice(value.unsigned_abs(), buf, pos + 1);
-    }
-    write_u64_decimal_slice(value as u64, buf, pos)
-}
-
-/// Reports whether `bytes` contains characters requiring JSON string escaping (`< 0x20`, `"`, `\`).
+/// Reports whether `bytes` contains characters requiring JSON string escaping (`< 0x20`, `"`, `\`) using 8-byte SWAR.
 ///
 /// # Arguments
 ///
@@ -123,8 +76,20 @@ pub(crate) fn write_i64_decimal_slice(value: i64, buf: &mut [u8], pos: usize) ->
 /// - `bool` - `true` when JSON escaping is required.
 #[inline(always)]
 pub(crate) fn needs_json_escape(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word: u64 = u64::from_ne_bytes(*chunk);
+        let has_ctrl: u64 = word.wrapping_sub(SWAR_SPACES) & !word;
+        let xq: u64 = word ^ SWAR_QUOTE_MASK;
+        let has_q: u64 = xq.wrapping_sub(SWAR_LO_BITS) & !xq;
+        let xb: u64 = word ^ SWAR_BSLASH_MASK;
+        let has_b: u64 = xb.wrapping_sub(SWAR_LO_BITS) & !xb;
+        let has_ctrl_or_q: u64 = has_ctrl | has_q;
+        if ((has_ctrl_or_q | has_b) & SWAR_HI_BITS) != 0 {
+            return true;
+        }
+    }
+    rem.iter()
         .any(|b: &u8| *b < 0x20 || *b == BYTE_QUOTE || *b == BYTE_BACKSLASH)
 }
 
@@ -189,6 +154,25 @@ pub(crate) fn write_json_value_fast(value: &Value, buf: &mut Vec<u8>) {
     }
 }
 
+/// Serializes a dynamic [`RpcError`] directly into `buf` without `serde_json::to_writer` map framing.
+///
+/// # Arguments
+///
+/// - `&RpcError` - Structured JSON-RPC error object.
+/// - `&mut Vec<u8>` - Destination JSON byte buffer.
+#[inline]
+pub(crate) fn write_rpc_error_fast(err: &RpcError, buf: &mut Vec<u8>) {
+    buf.extend_from_slice(RPC_ERR_CODE_PREFIX);
+    write_i64_decimal(err.get_code(), buf);
+    buf.extend_from_slice(RPC_ERR_MSG_KEY);
+    write_json_str_fast(err.get_message(), buf);
+    if let Some(data) = err.try_get_data() {
+        buf.extend_from_slice(RPC_ERR_DATA_KEY);
+        write_json_value_fast(&data, buf);
+    }
+    buf.push(BYTE_RBRACE);
+}
+
 /// Appends one serialized [`CompactRpcResponse`] directly into `buf` using static envelope literals.
 ///
 /// # Arguments
@@ -207,7 +191,7 @@ pub(crate) fn write_compact_response(response: &CompactRpcResponse, buf: &mut Ve
         }
         CompactRpcBody::Error(err) => {
             buf.extend_from_slice(RPC_JSON_ERROR_KEY);
-            let _: Result<(), serde_json::Error> = to_writer(&mut *buf, err);
+            write_rpc_error_fast(err, buf);
         }
         CompactRpcBody::StaticError(raw_err) => {
             buf.extend_from_slice(RPC_JSON_ERROR_KEY);
@@ -217,149 +201,71 @@ pub(crate) fn write_compact_response(response: &CompactRpcResponse, buf: &mut Ve
     buf.push(BYTE_RBRACE);
 }
 
-/// Serializes a compact response directly into a stack slice when primitive and within `RPC_PAYLOAD_STACK_CAP`.
+/// Acquires a reusable wire buffer from the per-thread pool with [`RPC_WIRE_HEADER_RESERVE`] leading headroom.
 ///
 /// # Arguments
 ///
-/// - `&CompactRpcResponse` - Compact response envelope.
-/// - `&mut [u8; RPC_PAYLOAD_STACK_CAP]` - Destination stack byte buffer.
+/// - `usize` - Estimated JSON payload size in bytes.
 ///
 /// # Returns
 ///
-/// - `Option<usize>` - Written JSON byte length if serialized without heap allocation.
+/// - `Vec<u8>` - Cleared buffer positioned at [`RPC_WIRE_HEADER_RESERVE`] for in-place body writing.
 #[inline]
-pub(crate) fn write_compact_response_stack(
-    response: &CompactRpcResponse,
-    buf: &mut [u8; RPC_PAYLOAD_STACK_CAP],
-) -> Option<usize> {
-    let CompactRpcResponse { body, id } = response;
-    let pfx: &[u8] = RPC_JSON_PREFIX;
-    if pfx.len() >= RPC_PAYLOAD_STACK_CAP {
-        return None;
+pub(crate) fn take_wire_buf(est_payload: usize) -> Vec<u8> {
+    let mut buf: Vec<u8> = RPC_WIRE_BUF_POOL
+        .with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().pop().unwrap_or_default());
+    let needed: usize = RPC_WIRE_HEADER_RESERVE.saturating_add(est_payload);
+    buf.clear();
+    if buf.capacity() < needed {
+        buf.reserve(needed);
     }
-    buf[..pfx.len()].copy_from_slice(pfx);
-    let mut pos: usize = pfx.len();
-    match id {
-        RpcId::Number(n) => pos = write_i64_decimal_slice(*n, buf, pos)?,
-        RpcId::Null => {
-            let next: usize = pos + JSON_NULL.len();
-            if next > RPC_PAYLOAD_STACK_CAP {
-                return None;
-            }
-            buf[pos..next].copy_from_slice(JSON_NULL);
-            pos = next;
-        }
-        RpcId::Text(s) => {
-            let sb: &[u8] = s.as_bytes();
-            if needs_json_escape(sb) || pos + sb.len() + 2 > RPC_PAYLOAD_STACK_CAP {
-                return None;
-            }
-            buf[pos] = BYTE_QUOTE;
-            pos += 1;
-            buf[pos..pos + sb.len()].copy_from_slice(sb);
-            pos += sb.len();
-            buf[pos] = BYTE_QUOTE;
-            pos += 1;
-        }
-    }
-    match body {
-        CompactRpcBody::Result(res) => {
-            let key: &[u8] = RPC_JSON_RESULT_KEY;
-            if pos + key.len() >= RPC_PAYLOAD_STACK_CAP {
-                return None;
-            }
-            buf[pos..pos + key.len()].copy_from_slice(key);
-            pos += key.len();
-            match res {
-                Value::Null => {
-                    let next: usize = pos + JSON_NULL.len();
-                    if next >= RPC_PAYLOAD_STACK_CAP {
-                        return None;
-                    }
-                    buf[pos..next].copy_from_slice(JSON_NULL);
-                    pos = next;
-                }
-                Value::Bool(flag) => {
-                    let lit: &[u8] = if *flag { JSON_TRUE } else { JSON_FALSE };
-                    let next: usize = pos + lit.len();
-                    if next >= RPC_PAYLOAD_STACK_CAP {
-                        return None;
-                    }
-                    buf[pos..next].copy_from_slice(lit);
-                    pos = next;
-                }
-                Value::Number(num) => {
-                    if let Some(i) = num.as_i64() {
-                        pos = write_i64_decimal_slice(i, buf, pos)?;
-                    } else {
-                        let u: u64 = num.as_u64()?;
-                        pos = write_u64_decimal_slice(u, buf, pos)?;
-                    }
-                }
-                Value::String(s) => {
-                    let sb: &[u8] = s.as_bytes();
-                    if needs_json_escape(sb) || pos + sb.len() + 3 > RPC_PAYLOAD_STACK_CAP {
-                        return None;
-                    }
-                    buf[pos] = BYTE_QUOTE;
-                    pos += 1;
-                    buf[pos..pos + sb.len()].copy_from_slice(sb);
-                    pos += sb.len();
-                    buf[pos] = BYTE_QUOTE;
-                    pos += 1;
-                }
-                Value::Array(_) | Value::Object(_) => return None,
-            }
-        }
-        CompactRpcBody::StaticError(raw_err) => {
-            let key: &[u8] = RPC_JSON_ERROR_KEY;
-            let next: usize = pos + key.len() + raw_err.len();
-            if next >= RPC_PAYLOAD_STACK_CAP {
-                return None;
-            }
-            buf[pos..pos + key.len()].copy_from_slice(key);
-            pos += key.len();
-            buf[pos..pos + raw_err.len()].copy_from_slice(raw_err);
-            pos += raw_err.len();
-        }
-        CompactRpcBody::Error(_) => return None,
-    }
-    if pos >= RPC_PAYLOAD_STACK_CAP {
-        return None;
-    }
-    buf[pos] = BYTE_RBRACE;
-    Some(pos + 1)
+    buf.resize(RPC_WIRE_HEADER_RESERVE, 0);
+    buf
 }
 
-/// Formats an HTTP/1.1 `200 OK` JSON wire response into `stack` with zero heap allocations.
+/// Returns a wire buffer to the per-thread pool if within capacity and pool size bounds.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Serialized JSON-RPC response payload.
-/// - `&mut [u8; RPC_WIRE_STACK_CAP]` - Destination wire stack buffer.
+/// - `Vec<u8>` - Used wire buffer to recycle.
+#[inline]
+pub(crate) fn return_wire_buf(mut buf: Vec<u8>) {
+    if buf.capacity() > RPC_WIRE_POOL_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    RPC_WIRE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if guard.len() < RPC_WIRE_POOL_MAX_BUFS {
+            guard.push(buf);
+        }
+    });
+}
+
+/// Back-fills the HTTP/1.1 `200 OK` JSON response header directly in front of the payload written at [`RPC_WIRE_HEADER_RESERVE`].
+///
+/// # Arguments
+///
+/// - `&mut [u8]` - Wire buffer slice whose payload starts at [`RPC_WIRE_HEADER_RESERVE`].
 ///
 /// # Returns
 ///
-/// - `Option<usize>` - Total wire byte count when it fits in `stack`.
+/// - `usize` - Start offset in `buf` of the complete HTTP/1.1 wire response.
 #[inline]
-pub(crate) fn format_http11_json_wire_stack(
-    payload: &[u8],
-    stack: &mut [u8; RPC_WIRE_STACK_CAP],
-) -> Option<usize> {
+pub(crate) fn finalize_http11_json_wire_in_place(buf: &mut [u8]) -> usize {
+    let payload_len: usize = buf.len() - RPC_WIRE_HEADER_RESERVE;
+    let mut digits: [u8; 20] = [0u8; 20];
+    let idx: usize = format_u64_digits(payload_len as u64, &mut digits);
+    let len_bytes: &[u8] = &digits[idx..];
     let pfx: &[u8] = WIRE_HTTP11_200_JSON_PREFIX;
-    if pfx.len() + 20 + WIRE_HEADER_END.len() + payload.len() > RPC_WIRE_STACK_CAP {
-        return None;
-    }
-    stack[..pfx.len()].copy_from_slice(pfx);
-    let end_len: usize = write_u64_decimal_slice(payload.len() as u64, stack, pfx.len())?;
-    let body_start: usize = end_len + WIRE_HEADER_END.len();
-    let total: usize = body_start + payload.len();
-    if total > RPC_WIRE_STACK_CAP {
-        return None;
-    }
-    stack[end_len..body_start].copy_from_slice(WIRE_HEADER_END);
-    stack[body_start..total].copy_from_slice(payload);
-    Some(total)
+    let header_len: usize = pfx.len() + len_bytes.len() + WIRE_HEADER_END.len();
+    let start: usize = RPC_WIRE_HEADER_RESERVE - header_len;
+    buf[start..start + pfx.len()].copy_from_slice(pfx);
+    let len_start: usize = start + pfx.len();
+    buf[len_start..len_start + len_bytes.len()].copy_from_slice(len_bytes);
+    let end_start: usize = len_start + len_bytes.len();
+    buf[end_start..RPC_WIRE_HEADER_RESERVE].copy_from_slice(WIRE_HEADER_END);
+    start
 }
 
 /// Formats an HTTP/1.1 `200 OK` JSON wire response into a single exact-sized `Vec<u8>`.
@@ -384,6 +290,26 @@ pub(crate) fn build_http11_json_wire_vec(payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(WIRE_HEADER_END);
     out.extend_from_slice(payload);
     out
+}
+
+/// Returns lazily prebuilt HTTP/1.1 `200 OK` JSON wire bytes for a static error payload.
+///
+/// # Arguments
+///
+/// - `&'static OnceLock<Vec<u8>>` - Static cache slot.
+/// - `&[u8]` - Prebuilt JSON-RPC error payload.
+///
+/// # Returns
+///
+/// - `&'static [u8]` - Pre-serialized HTTP/1.1 wire bytes.
+#[inline(always)]
+pub(crate) fn get_prebuilt_json_wire(
+    cache: &'static OnceLock<Vec<u8>>,
+    payload: &[u8],
+) -> &'static [u8] {
+    cache
+        .get_or_init(|| build_http11_json_wire_vec(payload))
+        .as_slice()
 }
 
 /// Returns lazily prebuilt HTTP/1.1 empty-body wire bytes for `status`.
@@ -426,6 +352,41 @@ pub(crate) fn encode_compact_response(response: &CompactRpcResponse) -> Vec<u8> 
     buf
 }
 
+/// Appends all ready batch slots as a JSON array into `buf`, returning `true` when at least one response was written.
+///
+/// # Arguments
+///
+/// - `&[Option<BatchDispatchSlot>]` - Completed batch dispatch slots.
+/// - `&mut Vec<u8>` - Destination JSON byte buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` when non-empty JSON array bytes were appended, `false` when all items were notifications.
+#[inline]
+pub(crate) fn write_ready_batch_slots_into(
+    slots: &[Option<BatchDispatchSlot>],
+    buf: &mut Vec<u8>,
+) -> bool {
+    let base: usize = buf.len();
+    buf.push(BYTE_LBRACKET);
+    let mut written: usize = 0;
+    for slot in slots.iter().flatten() {
+        if let BatchDispatchSlot::Ready(resp) = slot {
+            if written > 0 {
+                buf.push(BYTE_COMMA);
+            }
+            write_compact_response(resp, buf);
+            written += 1;
+        }
+    }
+    if written == 0 {
+        buf.truncate(base);
+        return false;
+    }
+    buf.push(BYTE_RBRACKET);
+    true
+}
+
 /// Encodes all ready batch slots directly into a single JSON array buffer, returning `None` if all were notifications.
 ///
 /// # Arguments
@@ -437,23 +398,224 @@ pub(crate) fn encode_compact_response(response: &CompactRpcResponse) -> Vec<u8> 
 /// - `Option<Vec<u8>>` - Serialized JSON array bytes, or `None` when empty.
 #[inline]
 pub(crate) fn encode_ready_batch_slots(slots: &[Option<BatchDispatchSlot>]) -> Option<Vec<u8>> {
-    let mut buf: Vec<u8> = Vec::with_capacity(slots.len() * RPC_SINGLE_RESPONSE_CAP);
-    buf.push(BYTE_LBRACKET);
-    let mut written: usize = 0;
-    for slot in slots.iter().flatten() {
-        if let BatchDispatchSlot::Ready(resp) = slot {
-            if written > 0 {
-                buf.push(BYTE_COMMA);
-            }
-            write_compact_response(resp, &mut buf);
-            written += 1;
+    let mut buf: Vec<u8> = Vec::with_capacity(slots.len() * RPC_BATCH_ITEM_EST_CAP);
+    if write_ready_batch_slots_into(slots, &mut buf) {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// Returns prebuilt static JSON error payload bytes for `kind`.
+///
+/// # Arguments
+///
+/// - `StaticRpcErrorKind` - Static error kind selector.
+///
+/// # Returns
+///
+/// - `&'static [u8]` - Static JSON-RPC error payload bytes.
+#[inline(always)]
+pub(crate) fn get_static_rpc_error_bytes(kind: StaticRpcErrorKind) -> &'static [u8] {
+    match kind {
+        StaticRpcErrorKind::ParseError => PREBUILT_PARSE_ERROR,
+        StaticRpcErrorKind::InvalidRequest => PREBUILT_INVALID_REQUEST,
+        StaticRpcErrorKind::BatchTooLarge => PREBUILT_BATCH_TOO_LARGE,
+    }
+}
+
+/// Returns lazily prebuilt HTTP/1.1 `200 OK` JSON wire bytes for `kind`.
+///
+/// # Arguments
+///
+/// - `StaticRpcErrorKind` - Static error kind selector.
+///
+/// # Returns
+///
+/// - `&'static [u8]` - Pre-serialized HTTP/1.1 wire bytes.
+#[inline(always)]
+pub(crate) fn get_static_rpc_error_wire(kind: StaticRpcErrorKind) -> &'static [u8] {
+    match kind {
+        StaticRpcErrorKind::ParseError => {
+            get_prebuilt_json_wire(&WIRE_PARSE_ERROR_CACHE, PREBUILT_PARSE_ERROR)
+        }
+        StaticRpcErrorKind::InvalidRequest => {
+            get_prebuilt_json_wire(&WIRE_INVALID_REQUEST_CACHE, PREBUILT_INVALID_REQUEST)
+        }
+        StaticRpcErrorKind::BatchTooLarge => {
+            get_prebuilt_json_wire(&WIRE_BATCH_TOO_LARGE_CACHE, PREBUILT_BATCH_TOO_LARGE)
         }
     }
-    if written == 0 {
-        return None;
+}
+
+/// Parses a JSON-RPC batch array with early abort when element count exceeds `max_batch_size`.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw JSON batch payload bytes.
+/// - `usize` - Maximum permitted items per batch.
+///
+/// # Returns
+///
+/// - `Result<BatchParseOutcome<'a>, serde_json::Error>` - Parsed items, `TooLarge`, or JSON parse error.
+#[inline]
+pub(crate) fn parse_bounded_batch<'a>(
+    raw: &'a [u8],
+    max_batch_size: usize,
+) -> Result<BatchParseOutcome<'a>, serde_json::Error> {
+    let mut de: serde_json::Deserializer<SliceRead<'a>> = serde_json::Deserializer::from_slice(raw);
+    let outcome: BatchParseOutcome<'a> =
+        BoundedBatchSeed { max_batch_size }.deserialize(&mut de)?;
+    if matches!(outcome, BatchParseOutcome::Items(_)) {
+        de.end()?;
     }
-    buf.push(BYTE_RBRACKET);
-    Some(buf)
+    Ok(outcome)
+}
+
+/// Completes a single pending batch slot and writes its compact response (if not a notification).
+///
+/// # Arguments
+///
+/// - `&mut Option<BatchDispatchSlot>` - Slot currently holding `BatchDispatchSlot::Pending`.
+/// - `Result<Value, RpcError>` - Completed RPC handler outcome.
+#[inline(always)]
+pub(crate) fn complete_batch_slot(
+    slot_opt: &mut Option<BatchDispatchSlot>,
+    outcome: Result<Value, RpcError>,
+) {
+    let ready_slot: Option<BatchDispatchSlot> = match slot_opt.take() {
+        Some(BatchDispatchSlot::Pending { id: Some(corr), .. }) => {
+            let compact: CompactRpcResponse = match outcome {
+                Ok(value) => CompactRpcResponse::success(corr, value),
+                Err(err) => CompactRpcResponse::failure(corr, err),
+            };
+            Some(BatchDispatchSlot::Ready(compact))
+        }
+        _ => None,
+    };
+    *slot_opt = ready_slot;
+}
+
+/// Polls one batch dispatch slot if it is still pending, completing it on readiness.
+///
+/// # Arguments
+///
+/// - `&mut Option<BatchDispatchSlot>` - Candidate batch dispatch slot.
+/// - `&mut task::Context<'_>` - Task polling context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the slot transitioned from `Pending` to completed on this poll.
+#[inline(always)]
+pub(crate) fn poll_pending_slot(
+    slot_opt: &mut Option<BatchDispatchSlot>,
+    cx: &mut task::Context<'_>,
+) -> bool {
+    let Some(BatchDispatchSlot::Pending { future, .. }) = slot_opt else {
+        return false;
+    };
+    if let Poll::Ready(outcome) = future.as_mut().poll(cx) {
+        complete_batch_slot(slot_opt, outcome);
+        return true;
+    }
+    false
+}
+
+/// Polls all pending batch dispatch slots concurrently in O(K) total polls using a lazy bitmask wake hub.
+///
+/// # Arguments
+///
+/// - `&mut [Option<BatchDispatchSlot>]` - All batch dispatch slots.
+/// - `Vec<usize>` - Indices of slots initially in [`BatchDispatchSlot::Pending`] state.
+pub(crate) async fn poll_batch_slots(
+    slots: &mut [Option<BatchDispatchSlot>],
+    mut active: Vec<usize>,
+) {
+    if active.is_empty() {
+        return;
+    }
+    if active.len() == 1 {
+        let slot_idx: usize = active[0];
+        let Some(BatchDispatchSlot::Pending { future, id }) = slots[slot_idx].take() else {
+            return;
+        };
+        let outcome: Result<Value, RpcError> = future.await;
+        if let Some(corr) = id {
+            let compact: CompactRpcResponse = match outcome {
+                Ok(value) => CompactRpcResponse::success(corr, value),
+                Err(err) => CompactRpcResponse::failure(corr, err),
+            };
+            slots[slot_idx] = Some(BatchDispatchSlot::Ready(compact));
+        }
+        return;
+    }
+    let mut hub_opt: Option<Arc<BatchWakeHub>> = None;
+    let mut slot_wakers: Vec<Waker> = Vec::new();
+    let mut remaining: usize = active.len();
+    poll_fn(|cx: &mut task::Context<'_>| {
+        if let Some(hub) = hub_opt.as_ref() {
+            hub.set_parent_waker(cx.waker());
+            for word_idx in 0..hub.ready_bits.len() {
+                let mut mask: u64 = hub.ready_bits[word_idx].swap(0, Ordering::AcqRel);
+                while mask != 0 {
+                    let bit: u32 = mask.trailing_zeros();
+                    mask &= mask - 1;
+                    let active_idx: usize = (word_idx << 6) + (bit as usize);
+                    let slot_idx: usize = active[active_idx];
+                    let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
+                    let mut slot_cx: task::Context<'_> =
+                        task::Context::from_waker(&slot_wakers[active_idx]);
+                    if poll_pending_slot(slot_opt, &mut slot_cx) {
+                        remaining -= 1;
+                    }
+                }
+            }
+            if remaining == 0 {
+                return Poll::Ready(());
+            }
+            return Poll::Pending;
+        }
+        let mut i: usize = 0;
+        while i < active.len() {
+            let slot_idx: usize = active[i];
+            let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
+            if poll_pending_slot(slot_opt, cx) {
+                let _: usize = active.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        remaining = active.len();
+        if remaining == 0 {
+            return Poll::Ready(());
+        }
+        if remaining == 1 {
+            return Poll::Pending;
+        }
+        let hub: Arc<BatchWakeHub> = Arc::new(BatchWakeHub::new(remaining));
+        hub.set_parent_waker(cx.waker());
+        slot_wakers.reserve(remaining);
+        for active_idx in 0..remaining {
+            slot_wakers.push(Waker::from(Arc::new(SlotWaker {
+                hub: Arc::clone(&hub),
+                active_idx,
+            })));
+        }
+        for (active_idx, &slot_idx) in active.iter().enumerate() {
+            let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
+            let mut slot_cx: task::Context<'_> =
+                task::Context::from_waker(&slot_wakers[active_idx]);
+            if poll_pending_slot(slot_opt, &mut slot_cx) {
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            return Poll::Ready(());
+        }
+        hub_opt = Some(hub);
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Finds the first non-ASCII-whitespace byte in `raw`, if any.

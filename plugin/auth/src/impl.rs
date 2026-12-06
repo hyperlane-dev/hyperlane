@@ -38,7 +38,7 @@ impl HmacSha256Key {
         }
     }
 
-    /// Computes the HMAC-SHA256 tag of `data` using the precomputed key midstates.
+    /// Computes the HMAC-SHA256 tag of `data` using the portable software SHA-256 kernel.
     ///
     /// # Arguments
     ///
@@ -48,15 +48,11 @@ impl HmacSha256Key {
     ///
     /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
     #[inline]
-    pub(crate) fn mac(&self, data: &[u8]) -> [u8; 32] {
+    pub(crate) fn mac_sw(&self, data: &[u8]) -> [u8; 32] {
         let Self {
             inner_state,
             outer_state,
         } = *self;
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        if has_aarch64_sha2() {
-            return unsafe { hmac_sha256_mac_aarch64(inner_state, outer_state, data) };
-        }
         let inner_words: [u32; 8] = sha256_finish_words_sw(inner_state, 64, data);
         let outer_w: [u32; 16] = [
             inner_words[0],
@@ -79,6 +75,51 @@ impl HmacSha256Key {
         let mut state: [u32; 8] = outer_state;
         sha256_compress_words_sw(&mut state, outer_w);
         sha256_words_to_bytes(state)
+    }
+
+    /// Computes the HMAC-SHA256 tag using hardware or software according to `use_hw`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input message bytes.
+    /// - `bool` - Whether ARMv8 hardware SHA-256 instructions are available.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[inline(always)]
+    pub(crate) fn mac_dispatch(&self, data: &[u8], use_hw: bool) -> [u8; 32] {
+        let Self {
+            inner_state,
+            outer_state,
+        } = *self;
+        if use_hw {
+            unsafe { hmac_sha256_mac_aarch64(inner_state, outer_state, data) }
+        } else {
+            self.mac_sw(data)
+        }
+    }
+
+    /// Computes the HMAC-SHA256 tag of `data` using the precomputed key midstates.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input message bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+    #[inline]
+    pub(crate) fn mac(&self, data: &[u8]) -> [u8; 32] {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            self.mac_dispatch(data, has_aarch64_sha2())
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            self.mac_sw(data)
+        }
     }
 }
 
@@ -640,6 +681,7 @@ impl JwtCodec {
         Self {
             default_secret,
             default_hmac,
+            active_default_hmac: default_hmac,
             default_kid: None,
             default_header_b64: DEFAULT_HS256_HEADER_B64.to_owned(),
             keyring: hash_map_xx_hash3_64(),
@@ -666,6 +708,8 @@ impl JwtCodec {
         S: Into<Vec<u8>>,
     {
         let Self {
+            active_default_hmac,
+            default_kid,
             keyring,
             keyring_hmac,
             ..
@@ -673,6 +717,9 @@ impl JwtCodec {
         let kid_str: String = kid.into();
         let secret_bytes: Vec<u8> = secret.into();
         let precomputed: HmacSha256Key = HmacSha256Key::new(&secret_bytes);
+        if default_kid.as_deref() == Some(kid_str.as_str()) {
+            *active_default_hmac = precomputed;
+        }
         keyring.insert(kid_str.clone(), secret_bytes);
         keyring_hmac.insert(kid_str, precomputed);
         self
@@ -695,15 +742,19 @@ impl JwtCodec {
             default_kid,
             default_secret,
             default_hmac,
+            active_default_hmac,
             default_header_b64,
             keyring,
             keyring_hmac,
             ..
         } = &mut self;
         let kid_str: String = kid.into();
-        if !keyring.contains_key(&kid_str) {
+        if let Some(existing) = keyring_hmac.get(&kid_str) {
+            *active_default_hmac = *existing;
+        } else {
             keyring.insert(kid_str.clone(), default_secret.clone());
             keyring_hmac.insert(kid_str.clone(), *default_hmac);
+            *active_default_hmac = *default_hmac;
         }
         *default_header_b64 = encode_hs256_header_b64(Some(&kid_str));
         *default_kid = Some(kid_str);
@@ -778,10 +829,8 @@ impl JwtCodec {
     /// - `Result<String, AuthError>` - Compact JWT string, or [`AuthError::InvalidCredentials`] on serialization failure.
     pub fn encode(&self, claims: &JwtClaims) -> Result<String, AuthError> {
         let Self {
-            default_hmac,
-            default_kid,
+            active_default_hmac,
             default_header_b64,
-            keyring_hmac,
             ..
         } = self;
         let mut claims_buf: StackJsonBuf = StackJsonBuf::new();
@@ -793,11 +842,7 @@ impl JwtCodec {
         token_bytes.extend_from_slice(default_header_b64.as_bytes());
         token_bytes.push(ASCII_DOT);
         base64url_encode_into(claims_json, &mut token_bytes);
-        let hmac_key: &HmacSha256Key = match default_kid {
-            Some(kid) => keyring_hmac.get(kid).unwrap_or(default_hmac),
-            None => default_hmac,
-        };
-        let mac: [u8; 32] = hmac_key.mac(&token_bytes);
+        let mac: [u8; 32] = active_default_hmac.mac(&token_bytes);
         token_bytes.push(ASCII_DOT);
         base64url_encode_into(&mac, &mut token_bytes);
         String::from_utf8(token_bytes).map_err(|_| AuthError::InvalidCredentials)
@@ -817,7 +862,7 @@ impl JwtCodec {
     fn decode_inner(&self, token: &str, now_override: Option<u64>) -> Result<JwtClaims, AuthError> {
         let Self {
             default_hmac,
-            default_kid,
+            active_default_hmac,
             default_header_b64,
             keyring_hmac,
             leeway_secs,
@@ -837,10 +882,7 @@ impl JwtCodec {
             return Err(AuthError::InvalidCredentials);
         }
         let hmac_key: &HmacSha256Key = if header_b64 == default_header_b64.as_str() {
-            match default_kid {
-                Some(kid) => keyring_hmac.get(kid).ok_or(AuthError::InvalidCredentials)?,
-                None => default_hmac,
-            }
+            active_default_hmac
         } else if header_b64 == DEFAULT_HS256_HEADER_B64 {
             default_hmac
         } else {
@@ -882,17 +924,17 @@ impl JwtCodec {
             let written: usize =
                 decode_base64_into(trimmed_payload, &BASE64URL_DECODE_TABLE, &mut fast_stack)
                     .ok_or(AuthError::InvalidCredentials)?;
-            from_slice(&fast_stack[..written]).map_err(|_| AuthError::InvalidCredentials)?
+            parse_jwt_claims_slice(&fast_stack[..written])?
         } else if decoded_payload_len <= JWT_STACK_PAYLOAD_CAP {
             let mut payload_stack: [u8; JWT_STACK_PAYLOAD_CAP] = [0u8; JWT_STACK_PAYLOAD_CAP];
             let written: usize =
                 decode_base64_into(trimmed_payload, &BASE64URL_DECODE_TABLE, &mut payload_stack)
                     .ok_or(AuthError::InvalidCredentials)?;
-            from_slice(&payload_stack[..written]).map_err(|_| AuthError::InvalidCredentials)?
+            parse_jwt_claims_slice(&payload_stack[..written])?
         } else {
             let payload_heap: Vec<u8> =
                 base64url_decode(payload_b64).ok_or(AuthError::InvalidCredentials)?;
-            from_slice(&payload_heap).map_err(|_| AuthError::InvalidCredentials)?
+            parse_jwt_claims_slice(&payload_heap)?
         };
         let JwtClaims {
             iss, aud, exp, nbf, ..
@@ -1449,6 +1491,51 @@ impl AuthConfig {
 
 /// Inherent implementation of [`AuthPlugin`].
 impl AuthPlugin {
+    /// Compiles a standalone [`AuthPlugin`] instance from `config` and `authenticator`.
+    ///
+    /// # Arguments
+    ///
+    /// - `AuthConfig` - Path-exclusion and RBAC policy.
+    /// - `Arc<dyn Authenticator>` - Pluggable authenticator implementation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled auth plugin.
+    pub(crate) fn new_plugin(config: AuthConfig, authenticator: Arc<dyn Authenticator>) -> Self {
+        let has_exempt_paths: bool = !config.get_exempt_paths().is_empty();
+        let has_required_roles: bool = !config.get_required_roles().is_empty();
+        let exempt_set: Option<HashSetXxHash3_64<String>> =
+            if config.get_exempt_paths().len() > EXEMPT_SET_THRESHOLD {
+                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                for path in config.get_exempt_paths() {
+                    set.insert(path.clone());
+                }
+                Some(set)
+            } else {
+                None
+            };
+        let mut resp_401: Response = Response::default();
+        resp_401
+            .set_status_code(HttpStatus::Unauthorized.code())
+            .set_header(WWW_AUTHENTICATE, config.get_www_authenticate())
+            .set_body(Vec::new());
+        let prebuilt_401_wire: Vec<u8> = resp_401.build();
+        let mut resp_403: Response = Response::default();
+        resp_403
+            .set_status_code(HttpStatus::Forbidden.code())
+            .set_body(Vec::new());
+        let prebuilt_403_wire: Vec<u8> = resp_403.build();
+        Self {
+            config,
+            authenticator,
+            exempt_set,
+            has_exempt_paths,
+            has_required_roles,
+            prebuilt_401_wire,
+            prebuilt_403_wire,
+        }
+    }
+
     /// Initializes the global [`AuthPlugin`] once with `config` and `authenticator`.
     ///
     /// # Arguments
@@ -1460,36 +1547,7 @@ impl AuthPlugin {
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(config: AuthConfig, authenticator: Arc<dyn Authenticator>) -> &'static Self {
-        AUTH_PLUGIN.get_or_init(|| {
-            let exempt_set: Option<HashSetXxHash3_64<String>> =
-                if config.get_exempt_paths().len() > EXEMPT_SET_THRESHOLD {
-                    let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
-                    for path in config.get_exempt_paths() {
-                        set.insert(path.clone());
-                    }
-                    Some(set)
-                } else {
-                    None
-                };
-            let mut resp_401: Response = Response::default();
-            resp_401
-                .set_status_code(HttpStatus::Unauthorized.code())
-                .set_header(WWW_AUTHENTICATE, config.get_www_authenticate())
-                .set_body(Vec::new());
-            let prebuilt_401_wire: Vec<u8> = resp_401.build();
-            let mut resp_403: Response = Response::default();
-            resp_403
-                .set_status_code(HttpStatus::Forbidden.code())
-                .set_body(Vec::new());
-            let prebuilt_403_wire: Vec<u8> = resp_403.build();
-            Self {
-                config,
-                authenticator,
-                exempt_set,
-                prebuilt_401_wire,
-                prebuilt_403_wire,
-            }
-        })
+        AUTH_PLUGIN.get_or_init(|| Self::new_plugin(config, authenticator))
     }
 
     /// Returns the initialized global [`AuthPlugin`], if initialized.
@@ -1534,16 +1592,27 @@ impl AuthPlugin {
     #[inline(always)]
     pub(crate) fn is_exempt_path(&self, path: &str) -> bool {
         let Self {
-            config, exempt_set, ..
+            config,
+            exempt_set,
+            has_exempt_paths,
+            ..
         } = self;
+        if !*has_exempt_paths {
+            return false;
+        }
         if let Some(set) = exempt_set {
             return set.contains(path);
         }
         let exempt: &[String] = config.get_exempt_paths().as_slice();
-        if exempt.is_empty() {
-            return false;
+        let path_bytes: &[u8] = path.as_bytes();
+        let path_len: usize = path_bytes.len();
+        for item in exempt {
+            let item_bytes: &[u8] = item.as_bytes();
+            if item_bytes.len() == path_len && item_bytes == path_bytes {
+                return true;
+            }
         }
-        exempt.iter().any(|item: &String| item.as_str() == path)
+        false
     }
 
     /// Retrieves the verified [`AuthPrincipal`] previously stored in `ctx` by [`AuthHook`].
@@ -1593,12 +1662,18 @@ impl AuthPlugin {
     /// # Returns
     ///
     /// - `bool` - `true` when authorized.
+    #[inline(always)]
     pub fn is_authorized(&self, principal: &AuthPrincipal) -> bool {
-        let required: &Vec<String> = self.get_config().get_required_roles();
-        if required.is_empty() {
+        let Self {
+            config,
+            has_required_roles,
+            ..
+        } = self;
+        if !*has_required_roles {
             return true;
         }
-        if self.get_config().get_require_all_roles() {
+        let required: &Vec<String> = config.get_required_roles();
+        if config.get_require_all_roles() {
             required
                 .iter()
                 .all(|role: &String| principal.has_role(role))
@@ -1606,6 +1681,132 @@ impl AuthPlugin {
             required
                 .iter()
                 .any(|role: &String| principal.has_role(role))
+        }
+    }
+
+    /// Stashes a synchronous rejection category in `ctx` so `handle` sends the wire response without re-verifying.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `AuthRejectKind` - Rejection category (`401` or `403`).
+    #[inline(always)]
+    pub(crate) fn stash_reject(ctx: &mut Context, kind: AuthRejectKind) {
+        ctx.get_mut_attributes()
+            .insert(ATTR_AUTH_REJECT_MAP_KEY.to_owned(), auth_reject_token(kind));
+    }
+
+    /// Consumes a previously stashed synchronous rejection category from `ctx`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<AuthRejectKind>` - Stashed rejection category when `try_handle_sync` already rejected.
+    #[inline(always)]
+    pub(crate) fn take_stashed_reject(ctx: &mut Context) -> Option<AuthRejectKind> {
+        if ctx.get_attributes().is_empty() {
+            return None;
+        }
+        ctx.get_mut_attributes()
+            .remove(ATTR_AUTH_REJECT_MAP_KEY)
+            .and_then(|raw: ArcAnySendSync| raw.downcast_ref::<AuthRejectKind>().copied())
+    }
+}
+
+/// Inherent hook execution helpers for [`AuthHook`].
+impl AuthHook {
+    /// Executes synchronous authentication against a specific [`AuthPlugin`] instance.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AuthPlugin` - Target auth plugin.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when admitted synchronously, or `None` for rejection/async auth.
+    #[inline(always)]
+    pub(crate) fn try_handle_sync_with(plugin: &AuthPlugin, ctx: &mut Context) -> Option<Status> {
+        if plugin.is_exempt_path(ctx.get_request().get_path()) {
+            return Some(Status::Continue);
+        }
+        let sync_res: Result<AuthPrincipal, AuthError> =
+            plugin.get_authenticator().authenticate_sync(ctx)?;
+        match sync_res {
+            Ok(principal) => {
+                if !plugin.is_authorized(&principal) {
+                    AuthPlugin::stash_reject(ctx, AuthRejectKind::Forbidden);
+                    return None;
+                }
+                AuthPlugin::put_principal(ctx, principal);
+                Some(Status::Continue)
+            }
+            Err(AuthError::Forbidden) => {
+                AuthPlugin::stash_reject(ctx, AuthRejectKind::Forbidden);
+                None
+            }
+            Err(_) => {
+                AuthPlugin::stash_reject(ctx, AuthRejectKind::Unauthorized);
+                None
+            }
+        }
+    }
+
+    /// Executes async authentication against a specific [`AuthPlugin`] instance.
+    ///
+    /// # Arguments
+    ///
+    /// - `&AuthPlugin` - Target auth plugin.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` when exempt/authorized; `Status::Reject` on `401`/`403`.
+    pub(crate) async fn handle_with(
+        plugin: &AuthPlugin,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> Status {
+        if let Some(reject_kind) = AuthPlugin::take_stashed_reject(ctx) {
+            let wire: &[u8] = match reject_kind {
+                AuthRejectKind::Forbidden => &plugin.prebuilt_403_wire,
+                AuthRejectKind::Unauthorized => &plugin.prebuilt_401_wire,
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return Status::Reject;
+        }
+        let path: &str = ctx.get_request().get_path();
+        if plugin.is_exempt_path(path) {
+            return Status::Continue;
+        }
+        let auth_result: Result<AuthPrincipal, AuthError> =
+            if let Some(sync_res) = plugin.get_authenticator().authenticate_sync(ctx) {
+                sync_res
+            } else {
+                plugin.get_authenticator().authenticate(ctx).await
+            };
+        match auth_result {
+            Ok(principal) => {
+                if !plugin.is_authorized(&principal) {
+                    let _: Result<(), ResponseError> =
+                        stream.try_send(&plugin.prebuilt_403_wire).await;
+                    return Status::Reject;
+                }
+                AuthPlugin::put_principal(ctx, principal);
+                Status::Continue
+            }
+            Err(AuthError::Forbidden) => {
+                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_403_wire).await;
+                Status::Reject
+            }
+            Err(_) => {
+                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_401_wire).await;
+                Status::Reject
+            }
         }
     }
 }
@@ -1629,6 +1830,9 @@ impl ServerHook for AuthHook {
 
     /// Synchronously authenticates unconfigured, exempt, and sync-authenticated authorized requests without async futures.
     ///
+    /// Stashes synchronous `401`/`403` rejections in `ctx` before returning `None` so [`AuthHook::handle`]
+    /// transmits the prebuilt wire immediately without repeating JWT or credential verification.
+    ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Connection stream.
@@ -1642,17 +1846,7 @@ impl ServerHook for AuthHook {
         let Some(plugin) = AuthPlugin::get() else {
             return Some(Status::Continue);
         };
-        if plugin.is_exempt_path(ctx.get_request().get_path()) {
-            return Some(Status::Continue);
-        }
-        let Ok(principal) = plugin.get_authenticator().authenticate_sync(ctx)? else {
-            return None;
-        };
-        if !plugin.is_authorized(&principal) {
-            return None;
-        }
-        AuthPlugin::put_principal(ctx, principal);
-        Some(Status::Continue)
+        Self::try_handle_sync_with(plugin, ctx)
     }
 
     /// Authenticates protected requests, verifies required roles, and attaches [`AuthPrincipal`].
@@ -1670,34 +1864,6 @@ impl ServerHook for AuthHook {
         let Some(plugin) = AuthPlugin::get() else {
             return Status::Continue;
         };
-        let path: &str = ctx.get_request().get_path();
-        if plugin.is_exempt_path(path) {
-            return Status::Continue;
-        }
-        let auth_result: Result<AuthPrincipal, AuthError> =
-            if let Some(sync_res) = plugin.get_authenticator().authenticate_sync(ctx) {
-                sync_res
-            } else {
-                plugin.get_authenticator().authenticate(ctx).await
-            };
-        match auth_result {
-            Ok(principal) => {
-                if !plugin.is_authorized(&principal) {
-                    let _: Result<(), ResponseError> =
-                        stream.try_send(&plugin.prebuilt_403_wire).await;
-                    return Status::Reject;
-                }
-                ctx.set_attribute(ATTR_AUTH_PRINCIPAL, principal);
-                Status::Continue
-            }
-            Err(AuthError::Forbidden) => {
-                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_403_wire).await;
-                Status::Reject
-            }
-            Err(_) => {
-                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_401_wire).await;
-                Status::Reject
-            }
-        }
+        Self::handle_with(plugin, stream, ctx).await
     }
 }

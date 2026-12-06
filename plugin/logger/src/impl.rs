@@ -338,7 +338,7 @@ impl log::Log for LoggerPlugin {
             .is_none_or(|config: &LoggerConfig| metadata.level() <= config.get_level())
     }
 
-    /// Writes one sanitized record without blocking request threads on file I/O.
+    /// Writes one sanitized record without blocking request threads on console or file I/O.
     ///
     /// # Arguments
     ///
@@ -355,12 +355,9 @@ impl log::Log for LoggerPlugin {
         let sink: Option<&Arc<dyn LogSink>> =
             config_opt.and_then(|c: &LoggerConfig| c.sink.as_ref());
         let writer_tx: Option<&SyncSender<WriterCommand>> =
-            if config_opt.is_some_and(|c: &LoggerConfig| c.get_file().is_some()) {
-                WRITER_TX.get().and_then(Option::as_ref)
-            } else {
-                None
-            };
-        if !console && sink.is_none() && writer_tx.is_none() {
+            WRITER_TX.get().and_then(Option::as_ref);
+        let direct_console: bool = console && writer_tx.is_none();
+        if !direct_console && sink.is_none() && writer_tx.is_none() {
             return;
         }
         let level_filter: LevelFilter = record.level().to_level_filter();
@@ -370,12 +367,7 @@ impl log::Log for LoggerPlugin {
             if let Some(custom_sink) = sink {
                 custom_sink.write_record(level_filter, &line);
             }
-            if console {
-                line.push('\n');
-                let mut out: io::StdoutLock<'static> = stdout().lock();
-                let _: io::Result<()> = out.write_all(line.as_bytes());
-                let _: Option<char> = line.pop();
-            }
+            line.push('\n');
             if tx.try_send(WriterCommand::Line(line)).is_err() {
                 DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
             }
@@ -389,7 +381,7 @@ impl log::Log for LoggerPlugin {
                     if let Some(custom_sink) = sink {
                         custom_sink.write_record(level_filter, &buf);
                     }
-                    if console {
+                    if direct_console {
                         buf.push('\n');
                         let mut out: io::StdoutLock<'static> = stdout().lock();
                         let _: io::Result<()> = out.write_all(buf.as_bytes());
@@ -410,7 +402,7 @@ impl log::Log for LoggerPlugin {
             if let Some(custom_sink) = sink {
                 custom_sink.write_record(level_filter, &line);
             }
-            if console {
+            if direct_console {
                 line.push('\n');
                 let mut out: io::StdoutLock<'static> = stdout().lock();
                 let _: io::Result<()> = out.write_all(line.as_bytes());
@@ -422,9 +414,8 @@ impl log::Log for LoggerPlugin {
     fn flush(&self) {
         if let Some(Some(tx)) = WRITER_TX.get() {
             let (ack_tx, ack_rx): (SyncSender<()>, Receiver<()>) = sync_channel(1);
-            if tx.send(WriterCommand::Flush(ack_tx)).is_ok() {
-                let _: Result<(), RecvError> = ack_rx.recv();
-            }
+            let _: Result<(), SendError<WriterCommand>> = tx.send(WriterCommand::Flush(ack_tx));
+            let _: Result<(), RecvError> = ack_rx.recv();
         }
         if let Some(config) = CONFIG.get()
             && let Some(sink) = config.sink.as_ref()
@@ -471,7 +462,7 @@ impl LoggerPlugin {
         if WRITER_TX.get().is_some() {
             return Err(ERROR_FILE_ALREADY_SET.to_owned());
         }
-        let writer_tx: Option<SyncSender<WriterCommand>> = match config.get_file() {
+        let opened_file: Option<File> = match config.get_file() {
             Some(path) => {
                 let file: File = OpenOptions::new()
                     .create(true)
@@ -480,19 +471,25 @@ impl LoggerPlugin {
                     .map_err(|error: io::Error| {
                         format!("the log file could not be opened: {error}")
                     })?;
-                Some(spawn_file_writer(file, config.get_channel_capacity())?)
+                Some(file)
             }
             None => None,
         };
+        let writer_tx: Option<SyncSender<WriterCommand>> =
+            if opened_file.is_some() || config.get_console() {
+                Some(spawn_background_writer(
+                    opened_file,
+                    config.get_console(),
+                    config.get_channel_capacity(),
+                )?)
+            } else {
+                None
+            };
         let level: LevelFilter = config.get_level();
         set_logger(&LoggerPlugin)
             .map_err(|_: SetLoggerError| ERROR_LOGGER_ALREADY_INSTALLED.to_owned())?;
-        WRITER_TX
-            .set(writer_tx)
-            .map_err(|_: Option<SyncSender<WriterCommand>>| ERROR_FILE_ALREADY_SET.to_owned())?;
-        CONFIG
-            .set(config)
-            .map_err(|_: LoggerConfig| ERROR_CONFIG_ALREADY_SET.to_owned())?;
+        let _: Result<(), Option<SyncSender<WriterCommand>>> = WRITER_TX.set(writer_tx);
+        let _: Result<(), LoggerConfig> = CONFIG.set(config);
         set_max_level(level);
         Ok(())
     }
@@ -601,6 +598,69 @@ impl LoggerPlugin {
     {
         log::trace!("{}", data.as_ref());
     }
+
+    /// Emits a formatted HTTP access log line directly into the non-blocking pipeline.
+    ///
+    /// # Arguments
+    ///
+    /// - `&LoggerConfig` - Active logger configuration.
+    /// - `&Method` - Request HTTP method.
+    /// - `&str` - Request path.
+    /// - `usize` - Response HTTP status code.
+    /// - `u128` - Request latency in milliseconds.
+    #[inline]
+    pub(crate) fn log_http_access(
+        config: &LoggerConfig,
+        method: &Method,
+        path: &str,
+        status: usize,
+        elapsed: u128,
+    ) {
+        let format: LogFormat = config.get_format();
+        let sink: Option<&Arc<dyn LogSink>> = config.sink.as_ref();
+        let writer_tx: Option<&SyncSender<WriterCommand>> =
+            WRITER_TX.get().and_then(Option::as_ref);
+        let target: &str = module_path!();
+        if let Some(tx) = writer_tx {
+            let cap: usize = 64 + path.len();
+            let mut line: String = String::with_capacity(cap);
+            format_http_access_into(format, method, path, status, elapsed, target, &mut line);
+            if let Some(custom_sink) = sink {
+                custom_sink.write_record(LevelFilter::Info, &line);
+            }
+            line.push('\n');
+            if tx.try_send(WriterCommand::Line(line)).is_err() {
+                DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let Some(custom_sink) = sink else {
+            return;
+        };
+        let dispatched: bool = LOG_LINE_BUF
+            .try_with(|cell: &RefCell<String>| {
+                if let Ok(mut buf) = cell.try_borrow_mut() {
+                    buf.clear();
+                    format_http_access_into(
+                        format, method, path, status, elapsed, target, &mut buf,
+                    );
+                    custom_sink.write_record(LevelFilter::Info, &buf);
+                    if buf.capacity() > 4096 {
+                        buf.clear();
+                        buf.shrink_to(256);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !dispatched {
+            let mut line: String = String::with_capacity(64 + path.len());
+            format_http_access_into(format, method, path, status, elapsed, target, &mut line);
+            custom_sink.write_record(LevelFilter::Info, &line);
+        }
+    }
 }
 
 /// Implements [`ServerHook`] for [`RequestLogger`].
@@ -632,7 +692,13 @@ impl ServerHook for RequestLogger {
     /// - `Option<Status>` - Always `Some(Status::Continue)`.
     #[inline(always)]
     fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
-        if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
+        let Some(config) = CONFIG.get() else {
+            return Some(Status::Continue);
+        };
+        if config.get_level() < LevelFilter::Info
+            || max_level() < LevelFilter::Info
+            || (!config.get_console() && config.sink.is_none() && config.get_file().is_none())
+        {
             return Some(Status::Continue);
         }
         LoggerPlugin::put_started_at(ctx, Instant::now());
@@ -684,7 +750,13 @@ impl ServerHook for ResponseLogger {
     /// - `Option<Status>` - Always `Some(Status::Continue)`.
     #[inline(always)]
     fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
-        if CONFIG.get().is_none() || !log_enabled!(Level::Info) {
+        let Some(config) = CONFIG.get() else {
+            return Some(Status::Continue);
+        };
+        if config.get_level() < LevelFilter::Info
+            || max_level() < LevelFilter::Info
+            || (!config.get_console() && config.sink.is_none() && config.get_file().is_none())
+        {
             return Some(Status::Continue);
         }
         let elapsed: u128 = ctx
@@ -692,15 +764,12 @@ impl ServerHook for ResponseLogger {
             .get(ATTRIBUTE_STARTED_AT_MAP_KEY)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
             .map_or(0, |started_at: &Instant| started_at.elapsed().as_millis());
-        let method_text: &str = request_method_str(ctx.get_request().get_method());
-        let path: &str = ctx.get_request().get_path().as_str();
-        let status: usize = ctx.get_response().get_status_code();
-        log::info!(
-            "{} {} {} {}ms",
-            method_text,
-            if path.is_empty() { PATH_UNKNOWN } else { path },
-            status,
-            elapsed
+        LoggerPlugin::log_http_access(
+            config,
+            ctx.get_request().get_method(),
+            ctx.get_request().get_path().as_str(),
+            ctx.get_response().get_status_code(),
+            elapsed,
         );
         Some(Status::Continue)
     }

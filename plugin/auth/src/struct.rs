@@ -87,6 +87,8 @@ pub struct JwtCodec {
     pub(crate) default_secret: Vec<u8>,
     /// Precomputed HMAC-SHA256 midstates for `default_secret`.
     pub(crate) default_hmac: HmacSha256Key,
+    /// Pre-resolved HMAC-SHA256 midstates matching `default_header_b64` without keyring lookup.
+    pub(crate) active_default_hmac: HmacSha256Key,
     /// Optional default `kid` stamped into minted tokens.
     pub(crate) default_kid: Option<String>,
     /// Pre-encoded base64url JWT header matching `default_kid`.
@@ -171,6 +173,10 @@ pub struct AuthPlugin {
     pub(crate) authenticator: Arc<dyn Authenticator>,
     /// Optional `O(1)` lookup set compiled when `exempt_paths.len() > EXEMPT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Cached flag indicating whether any exempt paths are configured.
+    pub(crate) has_exempt_paths: bool,
+    /// Cached flag indicating whether RBAC role checks are configured.
+    pub(crate) has_required_roles: bool,
     /// Pre-serialized `401 Unauthorized` wire response including configured `WWW-Authenticate`.
     pub(crate) prebuilt_401_wire: Vec<u8>,
     /// Pre-serialized `403 Forbidden` wire response.

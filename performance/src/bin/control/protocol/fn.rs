@@ -108,19 +108,10 @@ pub(crate) fn build_server_config(
         Err(error) => return Err(format!("cannot read {key_path}: {error}")),
     };
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13, &TLS12];
-    let mut config: ServerConfig =
-        match ServerConfig::builder_with_provider(Arc::new(default_provider()))
-            .with_protocol_versions(versions)
-        {
-            Ok(builder) => match builder
-                .with_no_client_auth()
-                .with_single_cert(certificates, key)
-            {
-                Ok(config) => config,
-                Err(error) => return Err(error.to_string()),
-            },
-            Err(error) => return Err(error.to_string()),
-        };
+    let mut config: ServerConfig = ServerConfig::builder_with_protocol_versions(versions)
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .map_err(|error: Error| error.to_string())?;
     config.alpn_protocols = vec![alpn.to_vec()];
     Ok(config)
 }
@@ -298,7 +289,7 @@ pub(crate) async fn serve_http1(mut stream: Box<dyn Transport>) -> Result<(), St
     }
 }
 
-/// Serves one HTTP/2 connection until it closes.
+/// Serves one HTTP/2 connection and returns any protocol or I/O error.
 ///
 /// # Arguments
 ///
@@ -306,12 +297,9 @@ pub(crate) async fn serve_http1(mut stream: Box<dyn Transport>) -> Result<(), St
 ///
 /// # Returns
 ///
-/// - `Result<(), String>` - Nothing, or the reason the connection failed.
-pub(crate) async fn serve_http2(stream: Box<dyn Transport>) -> Result<(), String> {
-    let mut connection: Http2Connection = match handshake(stream).await {
-        Ok(connection) => connection,
-        Err(error) => return Err(error.to_string()),
-    };
+/// - `Result<(), Box<dyn error::Error>>` - Nothing, or the connection error.
+async fn serve_http2_inner(stream: Box<dyn Transport>) -> Result<(), Box<dyn error::Error>> {
+    let mut connection: Http2Connection = handshake(stream).await?;
     while let Some(result) = connection.accept().await {
         let (request, mut respond) = match result {
             Ok(pair) => pair,
@@ -326,21 +314,29 @@ pub(crate) async fn serve_http2(stream: Box<dyn Transport>) -> Result<(), String
             .map(|value: &str| value.to_owned());
         let body: Vec<u8> = read_h2_body(request.into_body()).await?;
         let answer: Answer = answer_for(&path, &query, tag.as_deref(), &body);
-        let response: Response<()> = match Response::builder()
-            .status(STATUS_OK)
-            .header(CONTENT_LENGTH, answer.body.len())
-            .body(())
-        {
-            Ok(response) => response,
-            Err(error) => return Err(error.to_string()),
-        };
-        let mut send_body: SendStream<Bytes> = match respond.send_response(response, false) {
-            Ok(stream) => stream,
-            Err(_) => continue,
-        };
+        let mut response: Response<()> = Response::new(());
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(answer.body.len()));
+        let mut send_body: SendStream<Bytes> = respond.send_response(response, false)?;
         let _: bool = send_body.send_data(Bytes::from(answer.body), true).is_ok();
     }
     Ok(())
+}
+
+/// Serves one HTTP/2 connection until it closes.
+///
+/// # Arguments
+///
+/// - `Box<dyn Transport>` - The accepted connection.
+///
+/// # Returns
+///
+/// - `Result<(), String>` - Nothing, or the reason the connection failed.
+pub(crate) async fn serve_http2(stream: Box<dyn Transport>) -> Result<(), String> {
+    serve_http2_inner(stream)
+        .await
+        .map_err(|error: Box<dyn error::Error>| error.to_string())
 }
 
 /// Reads the body of one HTTP/2 request.
@@ -396,14 +392,10 @@ pub(crate) async fn serve_http3_connection(connection: Connection) -> Result<(),
             .map(|value: &str| value.to_owned());
         let body: Vec<u8> = read_h3_body(&mut stream).await?;
         let answer: Answer = answer_for(&path, &query, tag.as_deref(), &body);
-        let response: Response<()> = match Response::builder()
-            .status(STATUS_OK)
-            .header(CONTENT_LENGTH, answer.body.len())
-            .body(())
-        {
-            Ok(response) => response,
-            Err(error) => return Err(error.to_string()),
-        };
+        let mut response: Response<()> = Response::new(());
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(answer.body.len()));
         let _: Result<(), StreamError> = stream.send_response(response).await;
         let _: Result<(), StreamError> = stream.send_data(Bytes::from(answer.body)).await;
         let _: Result<(), StreamError> = stream.finish().await;

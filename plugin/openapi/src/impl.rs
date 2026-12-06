@@ -19,10 +19,80 @@ impl OpenApiOperation {
             summary: summary.into(),
             description: None,
             operation_id: None,
+            deprecated: false,
             tags: Vec::new(),
             parameters: Vec::new(),
+            request_body: None,
             responses: BTreeMap::new(),
         }
+    }
+
+    /// Sets a detailed operation description.
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Detailed Markdown description.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated operation.
+    pub fn with_description<D>(mut self, description: D) -> Self
+    where
+        D: Into<String>,
+    {
+        self.set_description(Some(description.into()));
+        self
+    }
+
+    /// Sets the OpenAPI `operationId`.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Unique operation identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated operation.
+    pub fn with_operation_id<I>(mut self, operation_id: I) -> Self
+    where
+        I: Into<String>,
+    {
+        self.set_operation_id(Some(operation_id.into()));
+        self
+    }
+
+    /// Marks whether this operation is deprecated.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Deprecation flag.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated operation.
+    pub fn with_deprecated(mut self, deprecated: bool) -> Self {
+        self.set_deprecated(deprecated);
+        self
+    }
+
+    /// Sets a required request body media type with a default object schema.
+    ///
+    /// # Arguments
+    ///
+    /// - `C` - Media type string (for example `"application/json"`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated operation.
+    pub fn with_request_body<C>(mut self, content_type: C) -> Self
+    where
+        C: Into<String>,
+    {
+        let media_type: String = content_type.into();
+        let mut content: Map<String, Value> = Map::new();
+        let _: Option<Value> = content.insert(media_type, default_object_schema());
+        self.set_request_body(Some(json!({ "required": true, "content": content })));
+        self
     }
 
     /// Attaches a tag label to this operation.
@@ -191,6 +261,102 @@ impl OpenApiSpec {
             self.get_mut_paths().entry(path.into()).or_default();
         let _: Option<OpenApiOperation> =
             entry.insert(method.as_ref().trim().to_ascii_lowercase(), operation);
+        self
+    }
+
+    /// Builds an [`OpenApiSpec`] populated automatically from all `#[openapi]` macro registrations.
+    ///
+    /// Reads static `inventory` metadata once at startup with zero runtime request overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `T` - API title.
+    /// - `V` - API version.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Populated OpenAPI 3.1.0 specification.
+    pub fn from_inventory<T, V>(title: T, version: V) -> Self
+    where
+        T: Into<String>,
+        V: Into<String>,
+    {
+        Self::new(title, version).with_discovered_routes()
+    }
+
+    /// Merges all compile-time `#[openapi]` route registrations into this specification.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated OpenAPI 3.1.0 specification.
+    pub fn with_discovered_routes(mut self) -> Self {
+        let endpoints: Vec<&'static OpenApiEndpointMeta> = collect_openapi_endpoints();
+        for meta in endpoints {
+            let norm_path: String = normalize_openapi_path(meta.get_path());
+            let inferred_path_params: Vec<String> = extract_openapi_path_params(&norm_path);
+            let mut op: OpenApiOperation = OpenApiOperation::new(meta.get_summary());
+            if let Some(desc) = meta.try_get_description() {
+                op = op.with_description(desc);
+            }
+            if let Some(op_id) = meta.try_get_operation_id() {
+                op = op.with_operation_id(op_id);
+            }
+            if meta.get_deprecated() {
+                op = op.with_deprecated(true);
+            }
+            for &tag in meta.get_tags() {
+                op = op.with_tag(tag);
+            }
+            for p_name in &inferred_path_params {
+                op = op.with_parameter(p_name.clone(), OPENAPI_PARAM_IN_PATH, true);
+            }
+            for param in meta.get_parameters() {
+                let loc: String = param.get_location().to_ascii_lowercase();
+                if let Some(existing) =
+                    op.get_mut_parameters()
+                        .iter_mut()
+                        .find(|p: &&mut OpenApiParameter| {
+                            p.get_name() == param.get_name() && p.get_location() == &loc
+                        })
+                {
+                    existing.required = existing.required || param.get_required();
+                    if let Some(desc) = param.try_get_description() {
+                        existing.description = Some(desc.to_owned());
+                    }
+                } else {
+                    op.get_mut_parameters().push(OpenApiParameter {
+                        name: param.get_name().to_owned(),
+                        location: loc,
+                        required: param.get_required(),
+                        description: param.try_get_description().map(str::to_owned),
+                    });
+                }
+            }
+            if let Some(body_ct) = meta.try_get_request_body_content_type() {
+                op = op.with_request_body(body_ct);
+            }
+            if meta.get_responses().is_empty() {
+                op = op.with_response(200, OPENAPI_DEFAULT_RESPONSE_DESC);
+            } else {
+                for resp in meta.get_responses() {
+                    let mut content: BTreeMap<String, Value> = BTreeMap::new();
+                    if let Some(ct) = resp.try_get_content_type() {
+                        let _: Option<Value> =
+                            content.insert(ct.to_owned(), default_object_schema());
+                    }
+                    let _: Option<OpenApiResponse> = op.get_mut_responses().insert(
+                        resp.get_status().to_string(),
+                        OpenApiResponse {
+                            description: resp.get_description().to_owned(),
+                            content,
+                        },
+                    );
+                }
+            }
+            for &method in meta.get_methods() {
+                self = self.with_operation(norm_path.clone(), method, op.clone());
+            }
+        }
         self
     }
 }
@@ -366,6 +532,95 @@ impl OpenApiPlugin {
         let Self { docs_wire, .. } = self;
         docs_wire
     }
+
+    /// Evaluates whether a request matches an OpenAPI endpoint and stashes its wire selector synchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` for unmatched requests, or `None` when handled asynchronously.
+    #[inline(always)]
+    pub(crate) fn try_handle_sync_request(&self, ctx: &mut Context) -> Option<Status> {
+        let Self {
+            config, spec_etag, ..
+        } = self;
+        let method: &Method = ctx.get_request().get_method();
+        if !method.is_get() && !method.is_head() {
+            return Some(Status::Continue);
+        }
+        let path: &str = ctx.get_request().get_path();
+        if path == config.get_spec_path().as_str() {
+            let wire_kind: u8 = if matches_spec_etag(ctx.get_request(), spec_etag) {
+                OPENAPI_WIRE_SPEC_304
+            } else {
+                OPENAPI_WIRE_SPEC_200
+            };
+            stash_openapi_wire_kind(ctx, wire_kind);
+            return None;
+        }
+        if let Some(docs_path) = config.try_get_docs_path()
+            && path == docs_path.as_str()
+        {
+            stash_openapi_wire_kind(ctx, OPENAPI_WIRE_DOCS_200);
+            return None;
+        }
+        Some(Status::Continue)
+    }
+
+    /// Serves the prebuilt OpenAPI specification or HTML documentation wire response for `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` on unmatched routes; `Status::Reject` after sending OpenAPI output.
+    #[inline(always)]
+    pub(crate) async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Self {
+            config,
+            spec_etag,
+            spec_wire,
+            spec_not_modified_wire,
+            docs_wire,
+            ..
+        } = self;
+        if let Some(wire_kind) = take_openapi_wire_kind(ctx) {
+            let wire: &[u8] = match wire_kind {
+                OPENAPI_WIRE_SPEC_304 => spec_not_modified_wire,
+                OPENAPI_WIRE_DOCS_200 => docs_wire,
+                _ => spec_wire,
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return Status::Reject;
+        }
+        let method: &Method = ctx.get_request().get_method();
+        if !method.is_get() && !method.is_head() {
+            return Status::Continue;
+        }
+        let path: &str = ctx.get_request().get_path();
+        if path == config.get_spec_path().as_str() {
+            let wire: &[u8] = if matches_spec_etag(ctx.get_request(), spec_etag) {
+                spec_not_modified_wire
+            } else {
+                spec_wire
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return Status::Reject;
+        }
+        if let Some(docs_path) = config.try_get_docs_path()
+            && path == docs_path.as_str()
+        {
+            let _: Result<(), ResponseError> = stream.try_send(docs_wire).await;
+            return Status::Reject;
+        }
+        Status::Continue
+    }
 }
 
 /// Implements [`ServerHook`] for [`OpenapiHook`].
@@ -400,21 +655,7 @@ impl ServerHook for OpenapiHook {
         let Some(plugin) = OpenApiPlugin::get() else {
             return Some(Status::Continue);
         };
-        let OpenApiPlugin { config, .. } = plugin;
-        let method: &Method = ctx.get_request().get_method();
-        if !method.is_get() && !method.is_head() {
-            return Some(Status::Continue);
-        }
-        let path: &str = ctx.get_request().get_path();
-        if path == config.get_spec_path().as_str() {
-            return None;
-        }
-        if let Some(docs_path) = config.try_get_docs_path()
-            && path == docs_path.as_str()
-        {
-            return None;
-        }
-        Some(Status::Continue)
+        plugin.try_handle_sync_request(ctx)
     }
 
     /// Serves pre-serialized `/openapi.json` (with `304` support) and `/docs` with zero allocations.
@@ -433,34 +674,6 @@ impl ServerHook for OpenapiHook {
         let Some(plugin) = OpenApiPlugin::get() else {
             return Status::Continue;
         };
-        let OpenApiPlugin {
-            config,
-            spec_etag,
-            spec_wire,
-            spec_not_modified_wire,
-            docs_wire,
-            ..
-        } = plugin;
-        let method: &Method = ctx.get_request().get_method();
-        if !method.is_get() && !method.is_head() {
-            return Status::Continue;
-        }
-        let path: &str = ctx.get_request().get_path();
-        if path == config.get_spec_path().as_str() {
-            let wire: &[u8] = if ctx.get_request().matches_if_none_match(spec_etag) {
-                spec_not_modified_wire
-            } else {
-                spec_wire
-            };
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
-            return Status::Reject;
-        }
-        if let Some(docs_path) = config.try_get_docs_path()
-            && path == docs_path.as_str()
-        {
-            let _: Result<(), ResponseError> = stream.try_send(docs_wire).await;
-            return Status::Reject;
-        }
-        Status::Continue
+        plugin.handle_request(stream, ctx).await
     }
 }

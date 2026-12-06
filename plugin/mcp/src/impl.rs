@@ -1319,6 +1319,9 @@ impl McpRegistry {
                 map: RwLock::new(hash_map_xx_hash3_64()),
             }));
         Self {
+            small_tools: Vec::new(),
+            small_resources: Vec::new(),
+            small_prompts: Vec::new(),
             tools: hash_map_xx_hash3_64(),
             resources: hash_map_xx_hash3_64(),
             prompts: hash_map_xx_hash3_64(),
@@ -1349,19 +1352,30 @@ impl McpRegistry {
         Fut: Future<Output = Result<McpToolResult, McpError>> + Send + 'static,
     {
         let Self {
+            small_tools,
             tools,
             tools_list_cache,
             ..
         } = self;
         let key: String = meta.get_name().clone();
         let boxed: McpToolHandler = Arc::new(move |args: Value| Box::pin(handler(args)));
-        tools.insert(
-            key,
-            RegisteredTool {
-                meta,
-                handler: boxed,
-            },
-        );
+        let entry: RegisteredTool = RegisteredTool {
+            meta,
+            handler: boxed,
+        };
+        tools.insert(key.clone(), entry.clone());
+        if tools.len() <= MCP_SMALL_REGISTRY_LIMIT {
+            if let Some((_, slot)) = small_tools
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, RegisteredTool)| existing == &key)
+            {
+                *slot = entry;
+            } else {
+                small_tools.push((key, entry));
+            }
+        } else {
+            small_tools.clear();
+        }
         *tools_list_cache = Arc::new(OnceLock::new());
         self
     }
@@ -1382,19 +1396,30 @@ impl McpRegistry {
         Fut: Future<Output = Result<McpResourceContent, McpError>> + Send + 'static,
     {
         let Self {
+            small_resources,
             resources,
             resources_list_cache,
             ..
         } = self;
         let key: String = meta.get_uri().clone();
         let boxed: McpResourceHandler = Arc::new(move |uri: String| Box::pin(handler(uri)));
-        resources.insert(
-            key,
-            RegisteredResource {
-                meta,
-                handler: boxed,
-            },
-        );
+        let entry: RegisteredResource = RegisteredResource {
+            meta,
+            handler: boxed,
+        };
+        resources.insert(key.clone(), entry.clone());
+        if resources.len() <= MCP_SMALL_REGISTRY_LIMIT {
+            if let Some((_, slot)) = small_resources
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, RegisteredResource)| existing == &key)
+            {
+                *slot = entry;
+            } else {
+                small_resources.push((key, entry));
+            }
+        } else {
+            small_resources.clear();
+        }
         *resources_list_cache = Arc::new(OnceLock::new());
         self
     }
@@ -1415,21 +1440,111 @@ impl McpRegistry {
         Fut: Future<Output = Result<Value, McpError>> + Send + 'static,
     {
         let Self {
+            small_prompts,
             prompts,
             prompts_list_cache,
             ..
         } = self;
         let key: String = meta.get_name().clone();
         let boxed: McpPromptHandler = Arc::new(move |args: Value| Box::pin(handler(args)));
-        prompts.insert(
-            key,
-            RegisteredPrompt {
-                meta,
-                handler: boxed,
-            },
-        );
+        let entry: RegisteredPrompt = RegisteredPrompt {
+            meta,
+            handler: boxed,
+        };
+        prompts.insert(key.clone(), entry.clone());
+        if prompts.len() <= MCP_SMALL_REGISTRY_LIMIT {
+            if let Some((_, slot)) = small_prompts
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, RegisteredPrompt)| existing == &key)
+            {
+                *slot = entry;
+            } else {
+                small_prompts.push((key, entry));
+            }
+        } else {
+            small_prompts.clear();
+        }
         *prompts_list_cache = Arc::new(OnceLock::new());
         self
+    }
+
+    /// Looks up a registered tool by name using linear scan for small registries and `XxHash3_64` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Tool name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&RegisteredTool>` - Registered tool entry if present.
+    #[inline(always)]
+    fn find_tool(&self, name: &str) -> Option<&RegisteredTool> {
+        let Self {
+            small_tools, tools, ..
+        } = self;
+        if !small_tools.is_empty() {
+            for (registered, entry) in small_tools {
+                if registered.as_str() == name {
+                    return Some(entry);
+                }
+            }
+            return None;
+        }
+        tools.get(name)
+    }
+
+    /// Looks up a registered resource by URI using linear scan for small registries and `XxHash3_64` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Resource URI.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&RegisteredResource>` - Registered resource entry if present.
+    #[inline(always)]
+    fn find_resource(&self, uri: &str) -> Option<&RegisteredResource> {
+        let Self {
+            small_resources,
+            resources,
+            ..
+        } = self;
+        if !small_resources.is_empty() {
+            for (registered, entry) in small_resources {
+                if registered.as_str() == uri {
+                    return Some(entry);
+                }
+            }
+            return None;
+        }
+        resources.get(uri)
+    }
+
+    /// Looks up a registered prompt by name using linear scan for small registries and `XxHash3_64` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Prompt name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&RegisteredPrompt>` - Registered prompt entry if present.
+    #[inline(always)]
+    fn find_prompt(&self, name: &str) -> Option<&RegisteredPrompt> {
+        let Self {
+            small_prompts,
+            prompts,
+            ..
+        } = self;
+        if !small_prompts.is_empty() {
+            for (registered, entry) in small_prompts {
+                if registered.as_str() == name {
+                    return Some(entry);
+                }
+            }
+            return None;
+        }
+        prompts.get(name)
     }
 
     /// Removes an active session identifier on `DELETE` teardown.
@@ -1503,14 +1618,14 @@ impl McpRegistry {
         let now: Instant = Instant::now();
         let mut evicted: usize = 0;
         for shard in session_shards.iter() {
-            if let Ok(mut map) = shard.map.write() {
-                if map.is_empty() {
-                    continue;
-                }
-                let before: usize = map.len();
-                map.retain(|_: &u128, seen: &mut Instant| now.duration_since(*seen) <= ttl);
-                evicted += before.saturating_sub(map.len());
+            let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>> =
+                shard.map.write().unwrap_or_else(PoisonError::into_inner);
+            if map.is_empty() {
+                continue;
             }
+            let before: usize = map.len();
+            map.retain(|_: &u128, seen: &mut Instant| now.duration_since(*seen) <= ttl);
+            evicted += before.saturating_sub(map.len());
         }
         if evicted > 0 {
             session_count.fetch_sub(evicted, Ordering::Relaxed);
@@ -1540,20 +1655,13 @@ impl McpRegistry {
         if session_count.load(Ordering::Relaxed) >= max_sessions && ttl_ms > 0 {
             let _: usize = self.purge_expired_sessions(ttl_ms);
         }
-        let mut observed: usize = session_count.load(Ordering::Relaxed);
-        loop {
-            if observed >= max_sessions {
-                return None;
-            }
-            match session_count.compare_exchange_weak(
-                observed,
-                observed + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => observed = actual,
-            }
+        if session_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |observed: usize| {
+                (observed < max_sessions).then_some(observed.wrapping_add(1))
+            })
+            .is_err()
+        {
+            return None;
         }
         let seq: u64 = next_session_seq.fetch_add(1, Ordering::Relaxed);
         let now: Instant = Instant::now();
@@ -1564,10 +1672,11 @@ impl McpRegistry {
             .wrapping_add(u64::from(elapsed.subsec_nanos()));
         let (key, id): (u128, String) = mint_mcp_session_id(*session_seed, seq, nanos);
         let shard_idx: usize = mcp_session_shard_index(key);
-        let Ok(mut map) = session_shards[shard_idx].map.write() else {
-            session_count.fetch_sub(1, Ordering::Relaxed);
-            return None;
-        };
+        let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<u128, Instant>> = session_shards
+            [shard_idx]
+            .map
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         map.insert(key, now);
         Some(id)
     }
@@ -1609,12 +1718,291 @@ impl McpRegistry {
         if Instant::now().duration_since(seen) <= ttl {
             return true;
         }
-        if let Ok(mut map) = session_shards[shard_idx].map.write()
-            && map.remove(&key).is_some()
-        {
-            session_count.fetch_sub(1, Ordering::Relaxed);
-        }
+        let removed: usize = usize::from(
+            session_shards[shard_idx]
+                .map
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key)
+                .is_some(),
+        );
+        session_count.fetch_sub(removed, Ordering::Relaxed);
         false
+    }
+
+    /// Synchronously parses JSON-RPC 2.0 input and resolves synchronous methods or invokes an async handler future.
+    ///
+    /// Keeping envelope parsing out of `async fn` ensures parsed request temporaries do not bloat the future state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a [u8]` - Incoming JSON request bytes.
+    /// - `Option<&str>` - Optional `Mcp-Session-Id` header value.
+    /// - `&McpServerConfig` - Server metadata and session caps.
+    ///
+    /// # Returns
+    ///
+    /// - `McpPreparedDispatch<'a>` - Completed synchronous outcome or pending handler future.
+    pub(crate) fn prepare_dispatch<'a>(
+        &self,
+        raw: &'a [u8],
+        session_id: Option<&str>,
+        config: &McpServerConfig,
+    ) -> McpPreparedDispatch<'a> {
+        let Self {
+            tools,
+            resources,
+            prompts,
+            tools_list_cache,
+            resources_list_cache,
+            prompts_list_cache,
+            ..
+        } = self;
+        let parsed: McpRpcRequest<'a> = match from_slice(raw) {
+            Ok(req) => req,
+            Err(err) => {
+                let code: i64 = if err.is_data() {
+                    MCP_ERR_INVALID_REQUEST
+                } else {
+                    MCP_ERR_PARSE
+                };
+                let msg: &str = if err.is_data() {
+                    MSG_MCP_INVALID_REQUEST
+                } else {
+                    MSG_MCP_PARSE_ERROR
+                };
+                return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                    body: mcp_json_error(&McpRpcId::Null, code, msg),
+                    new_session_id: None,
+                });
+            }
+        };
+        let McpRpcRequest {
+            jsonrpc,
+            method: method_opt,
+            id: id_opt,
+            params,
+        } = parsed;
+        let version_ok: bool = jsonrpc.as_deref() == Some(MCP_JSONRPC_VERSION);
+        let Some(method_cow) = method_opt else {
+            let err_id: &McpRpcId<'a> = id_opt.as_ref().unwrap_or(&McpRpcId::Null);
+            return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                body: mcp_json_error(err_id, MCP_ERR_INVALID_REQUEST, MSG_MCP_INVALID_REQUEST),
+                new_session_id: None,
+            });
+        };
+        let method: &str = method_cow.as_ref();
+        if !version_ok {
+            let err_id: &McpRpcId<'a> = id_opt.as_ref().unwrap_or(&McpRpcId::Null);
+            return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                body: mcp_json_error(err_id, MCP_ERR_INVALID_REQUEST, MSG_MCP_INVALID_REQUEST),
+                new_session_id: None,
+            });
+        }
+        if method != METHOD_INITIALIZE
+            && let Some(sid) = session_id
+            && !self.has_session(sid, config.get_session_ttl_ms())
+        {
+            return McpPreparedDispatch::Ready(McpDispatchOutcome::UnknownSession);
+        }
+        if method == METHOD_NOTIF_INITIALIZED {
+            return McpPreparedDispatch::Ready(McpDispatchOutcome::Accepted);
+        }
+        let Some(id) = id_opt else {
+            return McpPreparedDispatch::Ready(McpDispatchOutcome::Accepted);
+        };
+        match method {
+            METHOD_INITIALIZE => {
+                let Some(new_sid) =
+                    self.create_session(config.get_max_sessions(), config.get_session_ttl_ms())
+                else {
+                    return McpPreparedDispatch::Ready(McpDispatchOutcome::SessionLimitReached);
+                };
+                McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                    body: mcp_json_initialize(&id, config),
+                    new_session_id: Some(new_sid),
+                })
+            }
+            METHOD_PING => McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                body: mcp_json_ping(&id),
+                new_session_id: None,
+            }),
+            METHOD_TOOLS_LIST => {
+                let cached: &[u8] = tools_list_cache.get_or_init(|| {
+                    let mut list: Vec<&McpTool> = Vec::with_capacity(tools.len());
+                    for item in tools.values() {
+                        list.push(&item.meta);
+                    }
+                    to_vec(&McpToolsListResult { tools: &list })
+                        .unwrap_or_default()
+                        .into_boxed_slice()
+                });
+                McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                    body: mcp_json_raw_result(&id, cached),
+                    new_session_id: None,
+                })
+            }
+            METHOD_TOOLS_CALL => {
+                let (name_cow, args_opt): (Cow<'a, str>, Option<Value>) = match params {
+                    McpParsedParams::Named {
+                        name: Some(name),
+                        arguments,
+                    } => (name, arguments),
+                    McpParsedParams::Raw(Value::Object(mut obj)) => {
+                        let Some(Value::String(name_owned)) = obj.remove(KEY_NAME) else {
+                            return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                                body: mcp_json_error(
+                                    &id,
+                                    MCP_ERR_INVALID_PARAMS,
+                                    MSG_MCP_INVALID_PARAMS,
+                                ),
+                                new_session_id: None,
+                            });
+                        };
+                        (Cow::Owned(name_owned), obj.remove(KEY_ARGUMENTS))
+                    }
+                    _ => {
+                        return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                            body: mcp_json_error(
+                                &id,
+                                MCP_ERR_INVALID_PARAMS,
+                                MSG_MCP_INVALID_PARAMS,
+                            ),
+                            new_session_id: None,
+                        });
+                    }
+                };
+                let Some(entry) = self.find_tool(name_cow.as_ref()) else {
+                    return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                        body: mcp_json_error(&id, MCP_ERR_METHOD_NOT_FOUND, MSG_MCP_UNKNOWN_TOOL),
+                        new_session_id: None,
+                    });
+                };
+                let args: Value = args_opt.unwrap_or_else(|| Value::Object(Map::new()));
+                McpPreparedDispatch::ToolCall {
+                    id,
+                    fut: (entry.handler)(args),
+                }
+            }
+            METHOD_RESOURCES_LIST => {
+                let cached: &[u8] = resources_list_cache.get_or_init(|| {
+                    let mut list: Vec<&McpResource> = Vec::with_capacity(resources.len());
+                    for item in resources.values() {
+                        list.push(&item.meta);
+                    }
+                    to_vec(&McpResourcesListResult { resources: &list })
+                        .unwrap_or_default()
+                        .into_boxed_slice()
+                });
+                McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                    body: mcp_json_raw_result(&id, cached),
+                    new_session_id: None,
+                })
+            }
+            METHOD_RESOURCES_READ => {
+                let uri_owned: String = match params {
+                    McpParsedParams::Uri { uri: Some(uri) } => uri,
+                    McpParsedParams::Raw(Value::Object(mut obj)) => {
+                        let Some(Value::String(uri)) = obj.remove(KEY_URI) else {
+                            return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                                body: mcp_json_error(
+                                    &id,
+                                    MCP_ERR_INVALID_PARAMS,
+                                    MSG_MCP_INVALID_PARAMS,
+                                ),
+                                new_session_id: None,
+                            });
+                        };
+                        uri
+                    }
+                    _ => {
+                        return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                            body: mcp_json_error(
+                                &id,
+                                MCP_ERR_INVALID_PARAMS,
+                                MSG_MCP_INVALID_PARAMS,
+                            ),
+                            new_session_id: None,
+                        });
+                    }
+                };
+                let Some(entry) = self.find_resource(uri_owned.as_str()) else {
+                    return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                        body: mcp_json_error(
+                            &id,
+                            MCP_ERR_METHOD_NOT_FOUND,
+                            MSG_MCP_UNKNOWN_RESOURCE,
+                        ),
+                        new_session_id: None,
+                    });
+                };
+                McpPreparedDispatch::ResourceRead {
+                    id,
+                    fut: (entry.handler)(uri_owned),
+                }
+            }
+            METHOD_PROMPTS_LIST => {
+                let cached: &[u8] = prompts_list_cache.get_or_init(|| {
+                    let mut list: Vec<&McpPrompt> = Vec::with_capacity(prompts.len());
+                    for item in prompts.values() {
+                        list.push(&item.meta);
+                    }
+                    to_vec(&McpPromptsListResult { prompts: &list })
+                        .unwrap_or_default()
+                        .into_boxed_slice()
+                });
+                McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                    body: mcp_json_raw_result(&id, cached),
+                    new_session_id: None,
+                })
+            }
+            METHOD_PROMPTS_GET => {
+                let (name_cow, args_opt): (Cow<'a, str>, Option<Value>) = match params {
+                    McpParsedParams::Named {
+                        name: Some(name),
+                        arguments,
+                    } => (name, arguments),
+                    McpParsedParams::Raw(Value::Object(mut obj)) => {
+                        let Some(Value::String(name_owned)) = obj.remove(KEY_NAME) else {
+                            return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                                body: mcp_json_error(
+                                    &id,
+                                    MCP_ERR_INVALID_PARAMS,
+                                    MSG_MCP_INVALID_PARAMS,
+                                ),
+                                new_session_id: None,
+                            });
+                        };
+                        (Cow::Owned(name_owned), obj.remove(KEY_ARGUMENTS))
+                    }
+                    _ => {
+                        return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                            body: mcp_json_error(
+                                &id,
+                                MCP_ERR_INVALID_PARAMS,
+                                MSG_MCP_INVALID_PARAMS,
+                            ),
+                            new_session_id: None,
+                        });
+                    }
+                };
+                let Some(entry) = self.find_prompt(name_cow.as_ref()) else {
+                    return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                        body: mcp_json_error(&id, MCP_ERR_METHOD_NOT_FOUND, MSG_MCP_UNKNOWN_PROMPT),
+                        new_session_id: None,
+                    });
+                };
+                let args: Value = args_opt.unwrap_or_else(|| Value::Object(Map::new()));
+                McpPreparedDispatch::PromptGet {
+                    id,
+                    fut: (entry.handler)(args),
+                }
+            }
+            _ => McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                body: mcp_json_error(&id, MCP_ERR_METHOD_NOT_FOUND, MSG_MCP_METHOD_NOT_FOUND),
+                new_session_id: None,
+            }),
+        }
     }
 
     /// Dispatches one raw MCP JSON-RPC 2.0 request body with session enforcement.
@@ -1634,137 +2022,10 @@ impl McpRegistry {
         session_id: Option<&str>,
         config: &McpServerConfig,
     ) -> McpDispatchOutcome {
-        let Self {
-            tools,
-            resources,
-            prompts,
-            tools_list_cache,
-            resources_list_cache,
-            prompts_list_cache,
-            ..
-        } = self;
-        let parsed: McpRpcRequest<'_> = match from_slice(raw) {
-            Ok(req) => req,
-            Err(err) => {
-                let code: i64 = if err.is_data() {
-                    MCP_ERR_INVALID_REQUEST
-                } else {
-                    MCP_ERR_PARSE
-                };
-                let msg: &str = if err.is_data() {
-                    MSG_MCP_INVALID_REQUEST
-                } else {
-                    MSG_MCP_PARSE_ERROR
-                };
-                return McpDispatchOutcome::Response {
-                    body: mcp_json_error(&McpRpcId::Null, code, msg),
-                    new_session_id: None,
-                };
-            }
-        };
-        let McpRpcRequest {
-            jsonrpc,
-            method: method_opt,
-            id: id_opt,
-            params,
-        } = parsed;
-        let version_ok: bool = jsonrpc.as_deref() == Some(MCP_JSONRPC_VERSION);
-        let Some(method_cow) = method_opt else {
-            let err_id: &McpRpcId<'_> = id_opt.as_ref().unwrap_or(&McpRpcId::Null);
-            return McpDispatchOutcome::Response {
-                body: mcp_json_error(err_id, MCP_ERR_INVALID_REQUEST, MSG_MCP_INVALID_REQUEST),
-                new_session_id: None,
-            };
-        };
-        let method: &str = method_cow.as_ref();
-        if !version_ok {
-            let err_id: &McpRpcId<'_> = id_opt.as_ref().unwrap_or(&McpRpcId::Null);
-            return McpDispatchOutcome::Response {
-                body: mcp_json_error(err_id, MCP_ERR_INVALID_REQUEST, MSG_MCP_INVALID_REQUEST),
-                new_session_id: None,
-            };
-        }
-        if method != METHOD_INITIALIZE
-            && let Some(sid) = session_id
-            && !self.has_session(sid, config.get_session_ttl_ms())
-        {
-            return McpDispatchOutcome::UnknownSession;
-        }
-        if method == METHOD_NOTIF_INITIALIZED {
-            return McpDispatchOutcome::Accepted;
-        }
-        let Some(id) = id_opt else {
-            return McpDispatchOutcome::Accepted;
-        };
-        match method {
-            METHOD_INITIALIZE => {
-                let Some(new_sid) =
-                    self.create_session(config.get_max_sessions(), config.get_session_ttl_ms())
-                else {
-                    return McpDispatchOutcome::SessionLimitReached;
-                };
-                McpDispatchOutcome::Response {
-                    body: mcp_json_initialize(&id, config),
-                    new_session_id: Some(new_sid),
-                }
-            }
-            METHOD_PING => McpDispatchOutcome::Response {
-                body: mcp_json_ping(&id),
-                new_session_id: None,
-            },
-            METHOD_TOOLS_LIST => {
-                let cached: &[u8] = tools_list_cache.get_or_init(|| {
-                    let mut list: Vec<&McpTool> = Vec::with_capacity(tools.len());
-                    for item in tools.values() {
-                        list.push(&item.meta);
-                    }
-                    to_vec(&McpToolsListResult { tools: &list })
-                        .unwrap_or_default()
-                        .into_boxed_slice()
-                });
-                McpDispatchOutcome::Response {
-                    body: mcp_json_raw_result(&id, cached),
-                    new_session_id: None,
-                }
-            }
-            METHOD_TOOLS_CALL => {
-                let (name_cow, args_opt): (Cow<'_, str>, Option<Value>) = match params {
-                    McpParsedParams::Named {
-                        name: Some(name),
-                        arguments,
-                    } => (name, arguments),
-                    McpParsedParams::Raw(Value::Object(mut obj)) => {
-                        let Some(Value::String(name_owned)) = obj.remove(KEY_NAME) else {
-                            return McpDispatchOutcome::Response {
-                                body: mcp_json_error(
-                                    &id,
-                                    MCP_ERR_INVALID_PARAMS,
-                                    MSG_MCP_INVALID_PARAMS,
-                                ),
-                                new_session_id: None,
-                            };
-                        };
-                        (Cow::Owned(name_owned), obj.remove(KEY_ARGUMENTS))
-                    }
-                    _ => {
-                        return McpDispatchOutcome::Response {
-                            body: mcp_json_error(
-                                &id,
-                                MCP_ERR_INVALID_PARAMS,
-                                MSG_MCP_INVALID_PARAMS,
-                            ),
-                            new_session_id: None,
-                        };
-                    }
-                };
-                let Some(entry) = tools.get(name_cow.as_ref()) else {
-                    return McpDispatchOutcome::Response {
-                        body: mcp_json_error(&id, MCP_ERR_METHOD_NOT_FOUND, MSG_MCP_UNKNOWN_TOOL),
-                        new_session_id: None,
-                    };
-                };
-                let args: Value = args_opt.unwrap_or_else(|| Value::Object(Map::new()));
-                let body: Vec<u8> = match (entry.handler)(args).await {
+        match self.prepare_dispatch(raw, session_id, config) {
+            McpPreparedDispatch::Ready(outcome) => outcome,
+            McpPreparedDispatch::ToolCall { id, fut } => {
+                let body: Vec<u8> = match fut.await {
                     Ok(res) => mcp_json_success(&id, &res),
                     Err(McpError::InvalidParams(msg)) => {
                         mcp_json_error(&id, MCP_ERR_INVALID_PARAMS, &msg)
@@ -1779,65 +2040,9 @@ impl McpRegistry {
                     new_session_id: None,
                 }
             }
-            METHOD_RESOURCES_LIST => {
-                let cached: &[u8] = resources_list_cache.get_or_init(|| {
-                    let mut list: Vec<&McpResource> = Vec::with_capacity(resources.len());
-                    for item in resources.values() {
-                        list.push(&item.meta);
-                    }
-                    to_vec(&McpResourcesListResult { resources: &list })
-                        .unwrap_or_default()
-                        .into_boxed_slice()
-                });
-                McpDispatchOutcome::Response {
-                    body: mcp_json_raw_result(&id, cached),
-                    new_session_id: None,
-                }
-            }
-            METHOD_RESOURCES_READ => {
-                let uri_owned: String = match params {
-                    McpParsedParams::Uri { uri: Some(uri) } => uri,
-                    McpParsedParams::Raw(Value::Object(mut obj)) => {
-                        let Some(Value::String(uri)) = obj.remove(KEY_URI) else {
-                            return McpDispatchOutcome::Response {
-                                body: mcp_json_error(
-                                    &id,
-                                    MCP_ERR_INVALID_PARAMS,
-                                    MSG_MCP_INVALID_PARAMS,
-                                ),
-                                new_session_id: None,
-                            };
-                        };
-                        uri
-                    }
-                    _ => {
-                        return McpDispatchOutcome::Response {
-                            body: mcp_json_error(
-                                &id,
-                                MCP_ERR_INVALID_PARAMS,
-                                MSG_MCP_INVALID_PARAMS,
-                            ),
-                            new_session_id: None,
-                        };
-                    }
-                };
-                let Some(entry) = resources.get(uri_owned.as_str()) else {
-                    return McpDispatchOutcome::Response {
-                        body: mcp_json_error(
-                            &id,
-                            MCP_ERR_METHOD_NOT_FOUND,
-                            MSG_MCP_UNKNOWN_RESOURCE,
-                        ),
-                        new_session_id: None,
-                    };
-                };
-                let body: Vec<u8> = match (entry.handler)(uri_owned).await {
-                    Ok(content) => mcp_json_success(
-                        &id,
-                        McpResourceReadResult {
-                            contents: [&content],
-                        },
-                    ),
+            McpPreparedDispatch::ResourceRead { id, fut } => {
+                let body: Vec<u8> = match fut.await {
+                    Ok(content) => mcp_json_resource_read(&id, &content),
                     Err(McpError::InvalidParams(msg)) => {
                         mcp_json_error(&id, MCP_ERR_INVALID_PARAMS, &msg)
                     }
@@ -1851,59 +2056,8 @@ impl McpRegistry {
                     new_session_id: None,
                 }
             }
-            METHOD_PROMPTS_LIST => {
-                let cached: &[u8] = prompts_list_cache.get_or_init(|| {
-                    let mut list: Vec<&McpPrompt> = Vec::with_capacity(prompts.len());
-                    for item in prompts.values() {
-                        list.push(&item.meta);
-                    }
-                    to_vec(&McpPromptsListResult { prompts: &list })
-                        .unwrap_or_default()
-                        .into_boxed_slice()
-                });
-                McpDispatchOutcome::Response {
-                    body: mcp_json_raw_result(&id, cached),
-                    new_session_id: None,
-                }
-            }
-            METHOD_PROMPTS_GET => {
-                let (name_cow, args_opt): (Cow<'_, str>, Option<Value>) = match params {
-                    McpParsedParams::Named {
-                        name: Some(name),
-                        arguments,
-                    } => (name, arguments),
-                    McpParsedParams::Raw(Value::Object(mut obj)) => {
-                        let Some(Value::String(name_owned)) = obj.remove(KEY_NAME) else {
-                            return McpDispatchOutcome::Response {
-                                body: mcp_json_error(
-                                    &id,
-                                    MCP_ERR_INVALID_PARAMS,
-                                    MSG_MCP_INVALID_PARAMS,
-                                ),
-                                new_session_id: None,
-                            };
-                        };
-                        (Cow::Owned(name_owned), obj.remove(KEY_ARGUMENTS))
-                    }
-                    _ => {
-                        return McpDispatchOutcome::Response {
-                            body: mcp_json_error(
-                                &id,
-                                MCP_ERR_INVALID_PARAMS,
-                                MSG_MCP_INVALID_PARAMS,
-                            ),
-                            new_session_id: None,
-                        };
-                    }
-                };
-                let Some(entry) = prompts.get(name_cow.as_ref()) else {
-                    return McpDispatchOutcome::Response {
-                        body: mcp_json_error(&id, MCP_ERR_METHOD_NOT_FOUND, MSG_MCP_UNKNOWN_PROMPT),
-                        new_session_id: None,
-                    };
-                };
-                let args: Value = args_opt.unwrap_or_else(|| Value::Object(Map::new()));
-                let body: Vec<u8> = match (entry.handler)(args).await {
+            McpPreparedDispatch::PromptGet { id, fut } => {
+                let body: Vec<u8> = match fut.await {
                     Ok(rendered) => mcp_json_success(&id, &rendered),
                     Err(McpError::InvalidParams(msg)) => {
                         mcp_json_error(&id, MCP_ERR_INVALID_PARAMS, &msg)
@@ -1918,10 +2072,6 @@ impl McpRegistry {
                     new_session_id: None,
                 }
             }
-            _ => McpDispatchOutcome::Response {
-                body: mcp_json_error(&id, MCP_ERR_METHOD_NOT_FOUND, MSG_MCP_METHOD_NOT_FOUND),
-                new_session_id: None,
-            },
         }
     }
 }
@@ -2038,8 +2188,7 @@ impl ServerHook for McpHook {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::Forbidden.code())
                 .set_body(&[] as &[u8]);
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         let session_id: Option<&str> = request_header_back(req, MCP_SESSION_ID_HEADER);
@@ -2054,24 +2203,21 @@ impl ServerHook for McpHook {
             ctx.get_mut_response()
                 .set_status_code(code)
                 .set_body(&[] as &[u8]);
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         if !req.get_method().is_post() {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
                 .set_body(&[] as &[u8]);
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         if req.get_body().len() > config.get_max_body_size() {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
                 .set_body(&[] as &[u8]);
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         let outcome: McpDispatchOutcome = plugin
@@ -2113,8 +2259,7 @@ impl ServerHook for McpHook {
                     ));
             }
         }
-        let wire: Vec<u8> = ctx.get_mut_response().build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }

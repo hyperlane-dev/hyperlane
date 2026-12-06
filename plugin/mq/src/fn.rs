@@ -9,7 +9,11 @@ use super::*;
 pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_millis() as u64)
+        .map(|dur: Duration| {
+            dur.as_secs()
+                .saturating_mul(1_000)
+                .saturating_add(u64::from(dur.subsec_millis()))
+        })
         .unwrap_or(0)
 }
 
@@ -57,23 +61,6 @@ pub(crate) fn encode_receipt_id(topic_id: u32, seq: u64) -> u64 {
 #[inline(always)]
 pub(crate) fn decode_receipt_topic_id(receipt_id: u64) -> usize {
     (receipt_id >> MQ_RECEIPT_SEQ_BITS) as usize
-}
-
-/// Returns whether a message has passed its optional TTL deadline.
-///
-/// # Arguments
-///
-/// - `&MqMessage` - Message to inspect.
-/// - `u64` - Current Unix timestamp in milliseconds.
-///
-/// # Returns
-///
-/// - `bool` - `true` when `expires_at_ms` is set and `<= now_ms`.
-#[inline(always)]
-pub(crate) fn is_message_expired(message: &MqMessage, now_ms: u64) -> bool {
-    message
-        .get_expires_at_ms()
-        .is_some_and(|deadline: u64| now_ms >= deadline)
 }
 
 /// Formats the dead-letter queue key for `topic` using `config`.

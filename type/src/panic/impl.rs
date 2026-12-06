@@ -42,9 +42,7 @@ impl PanicData {
         } else {
             None
         };
-        if (message.is_none() || message.clone().unwrap_or_default().is_empty())
-            && !default_message.is_empty()
-        {
+        if message.as_deref().is_none_or(str::is_empty) {
             message = Some(default_message);
         }
         let panic: PanicData = PanicData::new(message, None, None);

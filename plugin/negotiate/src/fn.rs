@@ -177,11 +177,18 @@ pub(crate) fn scan_accept_encoding_tokens(value: &str, best: &mut Option<Compres
 /// - `Option<Compress>` - Best supported content coding, or `None`.
 #[inline]
 pub(crate) fn parse_accept_encoding_fast(value: &str) -> Option<Compress> {
-    if value.as_bytes().contains(&BYTE_SEMICOLON) {
-        return Compress::from_accept_encoding(value);
+    let trimmed: &str = trim_http_ows(value);
+    match trimmed.len() {
+        2 if trimmed.eq_ignore_ascii_case(CODING_BR) => return Some(Compress::Br),
+        4 if trimmed.eq_ignore_ascii_case(CODING_GZIP) => return Some(Compress::Gzip),
+        7 if trimmed.eq_ignore_ascii_case(CODING_DEFLATE) => return Some(Compress::Deflate),
+        _ => {}
+    }
+    if trimmed.as_bytes().contains(&BYTE_SEMICOLON) {
+        return Compress::from_accept_encoding(trimmed);
     }
     let mut best: Option<Compress> = None;
-    let _: bool = scan_accept_encoding_tokens(value, &mut best);
+    let _: bool = scan_accept_encoding_tokens(trimmed, &mut best);
     best
 }
 
@@ -298,7 +305,41 @@ fn trim_http_ows(value: &str) -> &str {
     &value[start..end]
 }
 
-/// Evaluates `If-None-Match` against `etag` with a zero-allocation fast path for exact single-value matches.
+/// Evaluates `If-None-Match` against a pre-validated strong `etag` without re-probing headers.
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Values stored under the `if-none-match` request header.
+/// - `&Request` - Incoming HTTP request for multi-value or weak-tag fallback.
+/// - `&str` - Pre-validated strong quoted entity-tag.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `If-None-Match` matches `etag`.
+#[inline]
+pub(crate) fn matches_if_none_match_known_strong(
+    values: &VecDeque<String>,
+    request: &Request,
+    etag: &str,
+) -> bool {
+    if values.len() == 1 {
+        let trimmed: &str = trim_http_ows(values[0].as_str());
+        if trimmed == VARY_WILDCARD || trimmed == etag {
+            return true;
+        }
+        let bytes: &[u8] = trimmed.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0] == BYTE_QUOTE
+            && bytes[bytes.len() - 1] == BYTE_QUOTE
+            && !bytes.contains(&BYTE_COMMA)
+        {
+            return false;
+        }
+    }
+    request.matches_if_none_match(etag)
+}
+
+/// Evaluates `If-None-Match` against `etag` with an `O(1)` missing-header exit and zero-alloc exact match.
 ///
 /// # Arguments
 ///
@@ -311,15 +352,14 @@ fn trim_http_ows(value: &str) -> &str {
 #[inline]
 pub(crate) fn matches_if_none_match_fast(request: &Request, etag: &str) -> bool {
     let headers: &RequestHeaders = request.get_headers();
-    if is_valid_strong_etag(etag.as_bytes())
-        && let Some(values) = headers.get(IF_NONE_MATCH)
-        && values.len() == 1
-        && let Some(first) = values.front()
-    {
-        let trimmed: &str = trim_http_ows(first);
-        if trimmed == VARY_WILDCARD || trimmed == etag {
-            return true;
-        }
+    if headers.is_empty() {
+        return false;
+    }
+    let Some(values) = headers.get(IF_NONE_MATCH) else {
+        return false;
+    };
+    if is_valid_strong_etag(etag.as_bytes()) {
+        return matches_if_none_match_known_strong(values, request, etag);
     }
     request.matches_if_none_match(etag)
 }
@@ -530,6 +570,7 @@ fn xxh3_hash_long_neon(data: &[u8]) -> u64 {
 /// - `&mut [u64; 8]` - Eight 64-bit accumulators.
 /// - `&[u8]` - 64-byte input stripe slice.
 /// - `&[u8]` - 64-byte secret window slice.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline(always)]
 fn xxh3_accumulate_512_scalar(acc: &mut [u64; 8], stripe: &[u8], secret: &[u8]) {
     let (s_words, _): (&[[u8; 8]], &[u8]) = stripe[..64].as_chunks::<8>();
@@ -553,6 +594,7 @@ fn xxh3_accumulate_512_scalar(acc: &mut [u64; 8], stripe: &[u8], secret: &[u8]) 
 /// # Returns
 ///
 /// - `u64` - Bit-exact 64-bit XXH3 digest.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline]
 fn xxh3_hash_long_scalar(data: &[u8]) -> u64 {
     let len: usize = data.len();
@@ -599,14 +641,26 @@ fn xxh3_hash_long_scalar(data: &[u8]) -> u64 {
 /// # Returns
 ///
 /// - `u64` - Bit-exact 64-bit XXH3 digest.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "neon")]
+#[cfg(target_endian = "little")]
 #[inline]
 fn xxh3_hash_long(data: &[u8]) -> u64 {
-    if USE_AARCH64_NEON {
-        #[cfg(target_arch = "aarch64")]
-        #[cfg(target_feature = "neon")]
-        #[cfg(target_endian = "little")]
-        return xxh3_hash_long_neon(data);
-    }
+    xxh3_hash_long_neon(data)
+}
+
+/// Dispatches long-input XXH3 hashing to scalar fallback when ARM64 NEON is unavailable.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input payload slice with `data.len() > 240`.
+///
+/// # Returns
+///
+/// - `u64` - Bit-exact 64-bit XXH3 digest.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline]
+fn xxh3_hash_long(data: &[u8]) -> u64 {
     xxh3_hash_long_scalar(data)
 }
 

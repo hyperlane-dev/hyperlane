@@ -22,6 +22,24 @@ pub struct ProblemDetails {
     pub(crate) extensions: BTreeMap<String, Value>,
 }
 
+/// Borrowed fields passed to [`write_problem_json_into`] to serialize RFC 9457 JSON without cloning.
+pub(crate) struct ProblemJsonParts<'a> {
+    /// Optional cleaned base URI for `<base>/<status>` problem types.
+    pub(crate) type_base: Option<&'a str>,
+    /// Explicit problem `type` URI used when `type_base` is `None`.
+    pub(crate) problem_type: &'a str,
+    /// Human-readable `title`.
+    pub(crate) title: &'a str,
+    /// HTTP status code.
+    pub(crate) status: usize,
+    /// Optional UTF-8 `detail` bytes.
+    pub(crate) detail: Option<&'a [u8]>,
+    /// Optional UTF-8 `instance` bytes.
+    pub(crate) instance: Option<&'a [u8]>,
+    /// Optional custom top-level JSON extension members.
+    pub(crate) extensions: Option<&'a BTreeMap<String, Value>>,
+}
+
 /// Configuration for [`ProblemDetailsPlugin`].
 #[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct ProblemDetailsConfig {

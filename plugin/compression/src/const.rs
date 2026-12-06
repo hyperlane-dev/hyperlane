@@ -46,3 +46,54 @@ pub(crate) const DEFLATE_TOKEN_BYTES: &[u8] = b"deflate";
 
 /// Wildcard `Vary` header value.
 pub(crate) const VARY_WILDCARD: &str = "*";
+
+/// Private context map key stashing a synchronous `413`/`415` reject across `try_handle_sync -> handle`.
+pub(crate) const ATTR_COMPRESSION_REJECT_MAP_KEY: &str = "__hyperlane_plugin_compression_reject";
+
+/// Common exact `Accept-Encoding` fast-path value `"gzip"`.
+pub(crate) const AE_GZIP: &str = "gzip";
+
+/// Common exact `Accept-Encoding` fast-path value `"br"`.
+pub(crate) const AE_BR: &str = "br";
+
+/// Common exact `Accept-Encoding` fast-path value `"deflate"`.
+pub(crate) const AE_DEFLATE: &str = "deflate";
+
+/// Common browser `Accept-Encoding` fast-path value `"gzip, deflate, br"`.
+pub(crate) const AE_GZIP_DEFLATE_BR: &str = "gzip, deflate, br";
+
+/// Common browser `Accept-Encoding` fast-path value `"gzip, deflate, br, zstd"`.
+pub(crate) const AE_GZIP_DEFLATE_BR_ZSTD: &str = "gzip, deflate, br, zstd";
+
+/// Common browser `Accept-Encoding` fast-path value `"br, gzip, deflate"`.
+pub(crate) const AE_BR_GZIP_DEFLATE: &str = "br, gzip, deflate";
+
+/// Common `Accept-Encoding` fast-path value `"gzip, br"`.
+pub(crate) const AE_GZIP_BR: &str = "gzip, br";
+
+/// Common `Accept-Encoding` fast-path value `"br, gzip"`.
+pub(crate) const AE_BR_GZIP: &str = "br, gzip";
+
+/// Common `Accept-Encoding` fast-path value `"gzip, deflate"`.
+pub(crate) const AE_GZIP_DEFLATE: &str = "gzip, deflate";
+
+/// Minimum RFC 1952 gzip frame size (`10`-byte header + `8`-byte CRC32/ISIZE trailer).
+pub(crate) const GZIP_MIN_FRAME_LEN: usize = 18;
+
+/// RFC 1952 gzip header magic byte 0 (`0x1f`).
+pub(crate) const GZIP_ID1: u8 = 0x1f;
+
+/// RFC 1952 gzip header magic byte 1 (`0x8b`).
+pub(crate) const GZIP_ID2: u8 = 0x8b;
+
+/// RFC 1952 gzip DEFLATE compression method byte (`0x08`).
+pub(crate) const GZIP_METHOD_DEFLATE: u8 = 0x08;
+
+/// Stack buffer capacity for decimal formatting of `Content-Length` integers.
+pub(crate) const USIZE_STACK_BUF_LEN: usize = 20;
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// Two-digit ASCII decimal lookup table for branch-light integer formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";

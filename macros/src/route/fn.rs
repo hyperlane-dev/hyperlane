@@ -7,12 +7,12 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream containing route parameters (path)
-/// - `TokenStream` - The struct token stream being decorated
+/// - `proc_macro2::TokenStream` - The attribute token stream containing route parameters (path)
+/// - `proc_macro2::TokenStream` - The struct token stream being decorated
 ///
 /// # Returns
 ///
-/// A `TokenStream` containing the original struct and inventory registration code
+/// - `proc_macro2::TokenStream` - A `TokenStream` containing the original struct and inventory registration code
 ///
 /// # Generated Code
 ///
@@ -20,16 +20,28 @@ use super::*;
 /// - The original struct unchanged
 /// - An `inventory::submit!` block that registers a `HookType` instance
 /// - A handler factory that creates boxed handlers for the struct
-pub(crate) fn route_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let route_attr: RouteAttr = parse_macro_input!(attr as RouteAttr);
+pub(crate) fn route_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let route_attr: RouteAttr = match parse2(attr) {
+        Ok(attr) => attr,
+        Err(err) => return err.to_compile_error(),
+    };
     let path: &Expr = &route_attr.path;
-    let input_struct: ItemStruct = parse_macro_input!(item as ItemStruct);
+    let input_struct: ItemStruct = match parse2(item) {
+        Ok(item) => item,
+        Err(err) => return err.to_compile_error(),
+    };
     let struct_name: &Ident = &input_struct.ident;
-    let gen_code: proc_macro2::TokenStream = quote! {
+    quote! {
         #input_struct
+        impl #struct_name {
+            #[doc(hidden)]
+            pub const __HYPERLANE_ROUTE_PATH: &'static str = #path;
+        }
         ::hyperlane::inventory::submit! {
             ::hyperlane::HookType::Route(#path, || ::hyperlane::Hook::factory::<#struct_name>())
         }
-    };
-    gen_code.into()
+    }
 }

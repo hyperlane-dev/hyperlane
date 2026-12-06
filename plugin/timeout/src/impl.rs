@@ -74,9 +74,9 @@ impl RequestDeadline {
     /// # Returns
     ///
     /// - `Option<Self>` - Request deadline metadata.
-    #[inline]
+    #[inline(always)]
     pub fn from_context(ctx: &Context) -> Option<Self> {
-        ctx.try_get_attribute::<Self, _>(ATTR_REQUEST_DEADLINE)
+        find_deadline_ref(ctx)
     }
 
     /// Returns the remaining duration before expiry (`Duration::ZERO` once expired).
@@ -216,10 +216,17 @@ impl TimeoutPlugin {
         prefix_rules.sort_by_key(|a: &(String, u64)| Reverse(a.0.len()));
         let client_header_lower: String =
             config.get_client_header_name().trim().to_ascii_lowercase();
+        let default_timeout_ms: u64 = config.get_default_timeout_ms();
+        let honor_client_header: bool =
+            config.get_honor_client_header() && !client_header_lower.is_empty();
+        let expose_remaining_header: bool = config.get_expose_remaining_header();
         Self {
             config,
             prefix_rules: prefix_rules.into_boxed_slice(),
             client_header_lower,
+            default_timeout_ms,
+            honor_client_header,
+            expose_remaining_header,
         }
     }
 
@@ -268,12 +275,13 @@ impl TimeoutPlugin {
     #[inline]
     pub fn resolve_budget_ms(&self, request: &Request) -> u64 {
         let Self {
-            config,
             prefix_rules,
             client_header_lower,
+            default_timeout_ms,
+            honor_client_header,
             ..
         } = self;
-        let mut base_ms: u64 = config.get_default_timeout_ms();
+        let mut base_ms: u64 = *default_timeout_ms;
         if !prefix_rules.is_empty() {
             let path: &str = request.get_path();
             for (prefix, ms) in prefix_rules.iter() {
@@ -286,8 +294,8 @@ impl TimeoutPlugin {
         if base_ms == 0 {
             return 0;
         }
-        if config.get_honor_client_header()
-            && !client_header_lower.is_empty()
+        if *honor_client_header
+            && !request.get_headers().is_empty()
             && let Some(values) = request.get_headers().get(client_header_lower.as_str())
             && let Some(raw) = values.back()
             && let Some(client_ms) = parse_timeout_header_ms(raw)
@@ -297,7 +305,7 @@ impl TimeoutPlugin {
         base_ms
     }
 
-    /// Stores [`RequestDeadline`] in `ctx`, reusing any unique existing `Arc` slot in place.
+    /// Stores [`RequestDeadline`] in `ctx`, reusing any unique existing `Arc` slot or pooled key buffer.
     ///
     /// # Arguments
     ///
@@ -305,21 +313,33 @@ impl TimeoutPlugin {
     /// - `RequestDeadline` - Computed request deadline.
     #[inline(always)]
     pub(crate) fn put_deadline(ctx: &mut Context, deadline: RequestDeadline) {
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_REQUEST_DEADLINE_MAP_KEY)
-        {
-            if let Some(any_mut) = Arc::get_mut(slot)
-                && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
-            {
-                *existing = deadline;
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if !attrs.is_empty() {
+            if attrs.len() <= 2 && attrs.capacity() <= 16 {
+                for (k, slot) in attrs.iter_mut() {
+                    if k == ATTR_REQUEST_DEADLINE_MAP_KEY {
+                        if let Some(any_mut) = Arc::get_mut(slot)
+                            && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
+                        {
+                            *existing = deadline;
+                            return;
+                        }
+                        *slot = Arc::new(deadline);
+                        return;
+                    }
+                }
+            } else if let Some(slot) = attrs.get_mut(ATTR_REQUEST_DEADLINE_MAP_KEY) {
+                if let Some(any_mut) = Arc::get_mut(slot)
+                    && let Some(existing) = any_mut.downcast_mut::<RequestDeadline>()
+                {
+                    *existing = deadline;
+                    return;
+                }
+                *slot = Arc::new(deadline);
                 return;
             }
-            *slot = Arc::new(deadline);
-            return;
         }
-        ctx.get_mut_attributes()
-            .insert(ATTR_REQUEST_DEADLINE_MAP_KEY.to_owned(), Arc::new(deadline));
+        ctx.set_attribute(ATTR_REQUEST_DEADLINE, deadline);
     }
 
     /// Applies timeout error status and body onto `response` when a request deadline has expired.
@@ -333,6 +353,38 @@ impl TimeoutPlugin {
             .set_status_code(config.get_timeout_status().code())
             .set_header(CONTENT_TYPE, config.get_timeout_content_type())
             .set_body(config.get_timeout_body().as_slice());
+    }
+
+    /// Evaluates deadline expiration and optional remaining-budget header emission for `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    #[inline(always)]
+    pub(crate) fn apply_response_hook(&self, ctx: &mut Context) {
+        let Some(deadline) = find_deadline_ref(ctx) else {
+            return;
+        };
+        let now: Instant = Instant::now();
+        if now >= deadline.get_deadline() {
+            self.apply_timeout_response(ctx.get_mut_response());
+        } else {
+            let Self {
+                expose_remaining_header,
+                ..
+            } = self;
+            if *expose_remaining_header {
+                let rem_ms: u64 = deadline
+                    .get_deadline()
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+                let mut buf: [u8; 20] = [0u8; 20];
+                let rem_str: &str = format_u64_decimal_stack(rem_ms, &mut buf);
+                ctx.get_mut_response()
+                    .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
+            }
+        }
     }
 }
 
@@ -426,40 +478,7 @@ impl ServerHook for TimeoutResponseHook {
         let Some(plugin) = TimeoutPlugin::get() else {
             return Some(Status::Continue);
         };
-        let Some(deadline) = ctx
-            .get_attributes()
-            .get(ATTR_REQUEST_DEADLINE_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RequestDeadline>())
-            .copied()
-        else {
-            return Some(Status::Continue);
-        };
-        let now: Instant = Instant::now();
-        if now >= deadline.get_deadline() {
-            plugin.apply_timeout_response(ctx.get_mut_response());
-        } else if plugin.get_config().get_expose_remaining_header() {
-            let mut rem_ms: u64 = deadline
-                .get_deadline()
-                .saturating_duration_since(now)
-                .as_millis()
-                .min(u64::MAX as u128) as u64;
-            let mut buf: [u8; 20] = [0u8; 20];
-            let mut pos: usize = buf.len();
-            if rem_ms == 0 {
-                pos -= 1;
-                buf[pos] = b'0';
-            } else {
-                while rem_ms > 0 {
-                    pos -= 1;
-                    buf[pos] = b'0' + ((rem_ms % 10) as u8);
-                    rem_ms /= 10;
-                }
-            }
-            if let Ok(rem_str) = from_utf8(&buf[pos..]) {
-                ctx.get_mut_response()
-                    .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
-            }
-        }
+        plugin.apply_response_hook(ctx);
         Some(Status::Continue)
     }
 

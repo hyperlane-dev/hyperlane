@@ -15,6 +15,35 @@ fn server_error() {
     let other_error: ServerError = ServerError::Other("other error".to_string());
     let new_other_error: ServerError = ServerError::Other("other error".to_string());
     assert_eq!(other_error, new_other_error);
+    let tls_error: ServerError = ServerError::Tls("tls".to_owned());
+    let missing_tls: ServerError = ServerError::MissingTlsForHttp3;
+    let http_read: ServerError = ServerError::HttpRead("read".to_owned());
+    for err in [
+        tcp_bind_error,
+        tls_error,
+        missing_tls,
+        unknown_error,
+        http_read,
+        invalid_http_request_error,
+        other_error,
+    ] {
+        let dbg: String = format!("{err:?}");
+        let dbg_alt: String = format!("{err:#?}");
+        assert_debug_write_errors(&err);
+        let disp: String = format!("{err}");
+        let alt: String = format!("{err:#}");
+        let wid: String = format!("{err:1}");
+        let prec: String = format!("{err:.1}");
+        assert!(!dbg.is_empty());
+        assert!(!dbg_alt.is_empty());
+        assert!(!disp.is_empty());
+        assert!(!alt.is_empty());
+        assert!(!wid.is_empty());
+        assert!(!prec.is_empty());
+        let json: String = serde_json::to_string(&err).unwrap();
+        let back: ServerError = serde_json::from_str(&json).unwrap();
+        assert_eq!(err, back);
+    }
 }
 
 #[test]
@@ -28,4 +57,26 @@ fn route_error() {
     let new_invalid_regex_pattern_error: RouteError =
         RouteError::InvalidRegexPattern("[".to_string());
     assert_eq!(invalid_regex_pattern_error, new_invalid_regex_pattern_error);
+    for err in [
+        empty_pattern_error,
+        duplicate_pattern_error,
+        invalid_regex_pattern_error,
+    ] {
+        let dbg: String = format!("{err:?}");
+        let dbg_alt: String = format!("{err:#?}");
+        assert_debug_write_errors(&err);
+        let disp: String = format!("{err}");
+        let alt: String = format!("{err:#}");
+        let wid: String = format!("{err:1}");
+        let prec: String = format!("{err:.1}");
+        assert!(!dbg.is_empty());
+        assert!(!dbg_alt.is_empty());
+        assert!(!disp.is_empty());
+        assert!(!alt.is_empty());
+        assert!(!wid.is_empty());
+        assert!(!prec.is_empty());
+        let json: String = serde_json::to_string(&err).unwrap();
+        let back: RouteError = serde_json::from_str(&json).unwrap();
+        assert_eq!(err, back);
+    }
 }

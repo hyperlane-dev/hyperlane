@@ -87,21 +87,26 @@ pub(crate) struct HmacSha256Key {
     pub(crate) opad_state: [u32; 8],
 }
 
+/// Zero-sized context attribute marker indicating [`SecurityRequestHook::try_handle_sync`] staged a rejection response.
+pub(crate) struct SecurityRejectPending;
+
 /// Process-wide [`SecurityPlugin`] singleton holding prebuilt headers, guards, and custom rules.
 #[derive(Clone)]
 pub struct SecurityPlugin {
     /// Source security configuration.
     pub(crate) config: SecurityConfig,
     /// Prebuilt `(header_name, header_value)` list applied without per-request allocation.
-    pub(crate) compiled_headers: Arc<Vec<(&'static str, String)>>,
+    pub(crate) compiled_headers: Arc<[(&'static str, String)]>,
     /// Extensible custom security rules evaluated on each incoming request.
-    pub(crate) rules: Arc<Vec<Arc<dyn SecurityRule>>>,
+    pub(crate) rules: Arc<[Arc<dyn SecurityRule>]>,
     /// Precomputed HMAC-SHA256 key states when CSRF protection is enabled.
     pub(crate) csrf_hmac_key: Option<HmacSha256Key>,
     /// Lowercased CSRF request header name for O(1) borrowed map lookup.
     pub(crate) csrf_header_lower: String,
     /// Pre-validated RFC 6265 validity of the configured CSRF cookie name.
     pub(crate) csrf_cookie_name_valid: bool,
+    /// Cached flag indicating whether `X-Powered-By` should be removed from outgoing responses.
+    pub(crate) remove_powered_by: bool,
 }
 
 /// Opt-in request middleware enforcing guards, CSRF checks, custom rules, and applying security headers.

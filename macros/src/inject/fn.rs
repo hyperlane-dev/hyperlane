@@ -8,39 +8,39 @@ use super::*;
 /// # Arguments
 ///
 /// - `&Meta` - The metadata of the macro to apply.
-/// - `TokenStream` - The token stream to apply the macro to.
+/// - `proc_macro2::TokenStream` - The token stream to apply the macro to.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// The resulting token stream after applying the macro.
+/// - `proc_macro2::TokenStream` - The resulting token stream after applying the macro.
 ///
 /// # Panics
 ///
 /// This function will panic if the macro is not found, if the macro format is unsupported,
 /// or if a simple macro is given attributes.
-fn apply_macro(macro_meta: &Meta, item_stream: TokenStream, position: Position) -> TokenStream {
-    let (macro_name, macro_attr): (String, TokenStream) = match macro_meta {
+fn apply_macro(
+    macro_meta: &Meta,
+    item_stream: proc_macro2::TokenStream,
+    position: Position,
+) -> proc_macro2::TokenStream {
+    let (macro_name, macro_attr): (String, proc_macro2::TokenStream) = match macro_meta {
         Meta::Path(path) => match path.get_ident() {
-            Some(ident) => (ident.to_string(), TokenStream::new()),
+            Some(ident) => (ident.to_string(), proc_macro2::TokenStream::new()),
             None => {
                 return Error::new_spanned(path, MACRO_PATH_SHOULD_HAVE_IDENTIFIER)
-                    .to_compile_error()
-                    .into();
+                    .to_compile_error();
             }
         },
         Meta::List(meta_list) => match meta_list.path.get_ident() {
-            Some(ident) => (ident.to_string(), meta_list.tokens.clone().into()),
+            Some(ident) => (ident.to_string(), meta_list.tokens.clone()),
             None => {
                 return Error::new_spanned(&meta_list.path, MACRO_PATH_SHOULD_HAVE_IDENTIFIER)
-                    .to_compile_error()
-                    .into();
+                    .to_compile_error();
             }
         },
         _ => {
-            return Error::new_spanned(macro_meta, UNSUPPORTED_MACRO_FORMAT)
-                .to_compile_error()
-                .into();
+            return Error::new_spanned(macro_meta, UNSUPPORTED_MACRO_FORMAT).to_compile_error();
         }
     };
     for injectable_macro in INJECTABLE_MACROS {
@@ -53,8 +53,7 @@ fn apply_macro(macro_meta: &Meta, item_stream: TokenStream, position: Position) 
                             macro_meta,
                             format!("Macro {macro_name} does not take attributes"),
                         )
-                        .to_compile_error()
-                        .into();
+                        .to_compile_error();
                     }
                     handler(item_stream, position)
                 }
@@ -62,9 +61,7 @@ fn apply_macro(macro_meta: &Meta, item_stream: TokenStream, position: Position) 
             };
         }
     }
-    Error::new_spanned(macro_meta, format!("Unsupported macro: {macro_name}"))
-        .to_compile_error()
-        .into()
+    Error::new_spanned(macro_meta, format!("Unsupported macro: {macro_name}")).to_compile_error()
 }
 
 /// Parses a `response_header(key => value)` meta entry when it uses `HeaderOperation::Set`.
@@ -96,17 +93,17 @@ fn try_parse_set_response_header(meta: &Meta) -> Option<(Expr, Expr)> {
 /// # Arguments
 ///
 /// - `&[(Expr, Expr)]` - Contiguous `(key, value)` expressions in execution order.
-/// - `TokenStream` - The input token stream to inject into.
+/// - `proc_macro2::TokenStream` - The input token stream to inject into.
 /// - `Position` - The position to inject the batched call.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The resulting token stream with one `set_headers_batch` statement.
+/// - `proc_macro2::TokenStream` - The resulting token stream with one `set_headers_batch` statement.
 fn apply_response_header_batch(
     pairs: &[(Expr, Expr)],
-    item_stream: TokenStream,
+    item_stream: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
+) -> proc_macro2::TokenStream {
     inject(position, item_stream, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
         let pair_tokens: Vec<proc_macro2::TokenStream> = pairs
@@ -133,20 +130,23 @@ fn apply_response_header_batch(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The token stream representing the attributes of the macro.
-/// - `TokenStream` - The token stream representing the item to which the macro is applied.
+/// - `proc_macro2::TokenStream` - The token stream representing the attributes of the macro.
+/// - `proc_macro2::TokenStream` - The token stream representing the item to which the macro is applied.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The resulting token stream after applying all the prologue hooks.
-pub(crate) fn prologue_macros_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
+/// - `proc_macro2::TokenStream` - The resulting token stream after applying all the prologue hooks.
+pub(crate) fn prologue_macros_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
     let metas: Punctuated<Meta, Comma> =
-        match Punctuated::<Meta, Token![,]>::parse_terminated.parse(attr) {
+        match Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr) {
             Ok(metas) => metas,
-            Err(error) => return error.to_compile_error().into(),
+            Err(error) => return error.to_compile_error(),
         };
     let meta_list: Vec<&Meta> = metas.iter().collect();
-    let mut current_stream: TokenStream = item;
+    let mut current_stream: proc_macro2::TokenStream = item;
     let mut idx: usize = meta_list.len();
     while idx > 0 {
         if let Some(pair) = try_parse_set_response_header(meta_list[idx - 1]) {
@@ -181,20 +181,23 @@ pub(crate) fn prologue_macros_macro(attr: TokenStream, item: TokenStream) -> Tok
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The token stream representing the attributes of the macro.
-/// - `TokenStream` - The token stream representing the item to which the macro is applied.
+/// - `proc_macro2::TokenStream` - The token stream representing the attributes of the macro.
+/// - `proc_macro2::TokenStream` - The token stream representing the item to which the macro is applied.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The resulting token stream after applying all the epilogue hooks.
-pub(crate) fn epilogue_macros_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
+/// - `proc_macro2::TokenStream` - The resulting token stream after applying all the epilogue hooks.
+pub(crate) fn epilogue_macros_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
     let metas: Punctuated<Meta, Comma> =
-        match Punctuated::<Meta, Token![,]>::parse_terminated.parse(attr) {
+        match Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr) {
             Ok(metas) => metas,
-            Err(error) => return error.to_compile_error().into(),
+            Err(error) => return error.to_compile_error(),
         };
     let meta_list: Vec<&Meta> = metas.iter().collect();
-    let mut current_stream: TokenStream = item;
+    let mut current_stream: proc_macro2::TokenStream = item;
     let mut idx: usize = 0;
     while idx < meta_list.len() {
         if let Some(pair) = try_parse_set_response_header(meta_list[idx]) {

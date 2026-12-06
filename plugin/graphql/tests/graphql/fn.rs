@@ -49,3 +49,312 @@ fn test_graphql_query_mutation_alias_variables_and_dos_caps() {
     };
     assert!(!plugin.execute(&deep, true).get_errors().is_empty());
 }
+
+#[test]
+fn test_graphql_ast_cache_reuses_template_across_variables_and_duplicate_aliases() {
+    let plugin: GraphqlPlugin = GraphqlPlugin::new(GraphqlConfig::default()).with_query(
+        "user",
+        |args: &GraphqlFieldArgs| {
+            let id: i64 = args.arg_i64("id").unwrap_or(0);
+            Ok(json!({ "id": id, "name": "Alice", "secret": "hidden" }))
+        },
+    );
+    let query: &str = "query GetUser($uid: Int) { profile: user(id: $uid) { a: id b: id name } }";
+    let mut vars_one: Map<String, Value> = Map::new();
+    let _: Option<Value> = vars_one.insert("uid".to_owned(), json!(1));
+    let req_one: GraphqlRequest = GraphqlRequest {
+        query: query.to_owned(),
+        operation_name: Some("GetUser".to_owned()),
+        variables: vars_one,
+    };
+    let res_one: GraphqlResponse = plugin.execute(&req_one, true);
+    assert!(res_one.get_errors().is_empty());
+    assert_eq!(
+        res_one.try_get_data().as_ref().unwrap(),
+        &json!({ "profile": { "a": 1, "b": 1, "name": "Alice" } })
+    );
+    let mut vars_two: Map<String, Value> = Map::new();
+    let _: Option<Value> = vars_two.insert("uid".to_owned(), json!(2));
+    let req_two: GraphqlRequest = GraphqlRequest {
+        query: query.to_owned(),
+        operation_name: Some("GetUser".to_owned()),
+        variables: vars_two,
+    };
+    let res_two: GraphqlResponse = plugin.execute(&req_two, true);
+    assert!(res_two.get_errors().is_empty());
+    assert_eq!(
+        res_two.try_get_data().as_ref().unwrap(),
+        &json!({ "profile": { "a": 2, "b": 2, "name": "Alice" } })
+    );
+    let mut post_req: Request = Request::default();
+    post_req
+        .set_method(Method::Post)
+        .set_path("/graphql".to_owned())
+        .set_body(
+            br#"{"query":"query GetUser($uid: Int) { profile: user(id: $uid) { id name } }","variables":{"uid":9}}"#
+                .to_vec(),
+        );
+    let (post_status, post_body): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&post_req);
+    assert_eq!(post_status, HttpStatus::Ok);
+    let post_parsed: Value = from_slice(&post_body).unwrap();
+    assert_eq!(
+        post_parsed["data"],
+        json!({ "profile": { "id": 9, "name": "Alice" } })
+    );
+    let mut bad_post: Request = Request::default();
+    bad_post
+        .set_method(Method::Post)
+        .set_path("/graphql".to_owned())
+        .set_body(b"{bad json".to_vec());
+    let (bad_status, bad_body): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&bad_post);
+    assert_eq!(bad_status, HttpStatus::BadRequest);
+    let bad_parsed: Value = from_slice(&bad_body).unwrap();
+    assert!(!bad_parsed["errors"].as_array().unwrap().is_empty());
+}
+
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+#[test]
+fn test_graphql_parser_values_trivia_errors_and_materialize() {
+    let mut vars: Map<String, Value> = Map::new();
+    let _: Option<Value> = vars.insert("x".to_owned(), json!(10));
+    let parsed: ParsedOperation = parse_graphql_document(
+        "query _Op($x: Int = (1)) { # comment\n _a, b: field_1(s: \"\", esc: \"a\\\"\\\\\\n\\r\\t\\x\", arr: [1, 2], darr: [1, $x, 3], obj: { k: -5, f1: 1.5e+2, f2: 2E-1, b1: true, b2: false, n: null, en: ACTIVE }, dobj: { k: 1, v: $x, z: 2 }) { id } }",
+        &vars,
+        8,
+        32,
+    )
+    .unwrap();
+    assert_eq!(parsed.get_kind(), OperationKind::Query);
+    assert_eq!(parsed.get_name(), "_Op");
+    assert_eq!(parsed.get_selections()[0].response_key(), "_a");
+    assert_eq!(parsed.get_selections()[1].response_key(), "b");
+    let static_only: ParsedOperation =
+        parse_graphql_document("{ a(k: 1, b: \"hi\") { sub } } # eof comment", &vars, 8, 32)
+            .unwrap();
+    assert_eq!(static_only.get_selections()[0].response_key(), "a");
+    let mut pos: usize = 0;
+    let (num_eof, is_dyn): (CachedArgValue, bool) = parse_cached_value(b"42", &mut pos, 4).unwrap();
+    assert!(!is_dyn);
+    assert!(matches!(num_eof, CachedArgValue::Static(_)));
+    let mut bad_utf8_pos: usize = 0;
+    let _: (CachedArgValue, bool) = parse_cached_value(b"\"\xff\"", &mut bad_utf8_pos, 4).unwrap();
+    let mut bad_utf8_esc_pos: usize = 0;
+    let _: (CachedArgValue, bool) =
+        parse_cached_value(b"\"\xff\\n\"", &mut bad_utf8_esc_pos, 4).unwrap();
+    let mut dbl_esc_pos: usize = 0;
+    let _: (CachedArgValue, bool) = parse_cached_value(b"\"\\\\n\"", &mut dbl_esc_pos, 4).unwrap();
+    let mut ident_eof: usize = 0;
+    assert_eq!(parse_ident(b"abc", &mut ident_eof).as_deref(), Some("abc"));
+    assert!(parse_ident(b"   ", &mut ident_eof).is_none());
+    let mut non_ident: usize = 0;
+    assert!(parse_ident(b"9abc", &mut non_ident).is_none());
+    let mut eof_trivia: usize = 0;
+    skip_trivia(b"   ", &mut eof_trivia);
+    assert_eq!(eof_trivia, 3usize);
+    let mut eof_comment: usize = 0;
+    skip_trivia(b"# eof", &mut eof_comment);
+    assert_eq!(eof_comment, 5usize);
+    let invalid_queries: [&str; 26] = [
+        "   ",
+        "123",
+        "subscription { a }",
+        "query",
+        "query Foo",
+        "query Foo x",
+        "query Q($a: Int",
+        "{ a",
+        "{ a b c }",
+        "{ 1 }",
+        "{ a: 1 }",
+        "{ a(",
+        "{ a(1: 2) }",
+        "{ a(x",
+        "{ a(x 1) }",
+        "{ a(x: ",
+        "{ a(x: $1) }",
+        "{ a(x: \"unterminated",
+        "{ a(x: \"trailing\\",
+        "{ a(x: [1",
+        "{ a(x: [[[1]]]) }",
+        "{ a(x: {",
+        "{ a(x: { 1: 2 }) }",
+        "{ a(x: { k",
+        "{ a(x: { k 1 }) }",
+        "{ a(x: @) }",
+    ];
+    for q in invalid_queries {
+        assert!(parse_graphql_document(q, &vars, 2, 2).is_err());
+    }
+    for bad_num in ["{ a(x: 1..2) }", "{ a(x: 1e999) }", "{ a(x: -) }"] {
+        assert!(parse_graphql_document(bad_num, &vars, 4, 4).is_err());
+    }
+}
+
+#[test]
+fn test_graphql_execution_projection_http_and_ast_cache_edges() {
+    let mut cfg: GraphqlConfig = GraphqlConfig::default()
+        .with_endpoint("/gql")
+        .with_max_depth(6)
+        .with_max_fields(200);
+    cfg.set_max_query_bytes(4_096);
+    let plugin: GraphqlPlugin = GraphqlPlugin::new(cfg)
+        .with_query("items", |args: &GraphqlFieldArgs| {
+            let _: &Map<String, Value> = args.get_variables();
+            let _: Option<&Value> = args.arg("arr");
+            let _: Option<&Value> = args.arg("obj");
+            Ok(json!([
+                { "id": 1, "secret": "s1" },
+                { "id": 2, "secret": "s2" }
+            ]))
+        })
+        .with_query("scalar", |_: &GraphqlFieldArgs| Ok(json!(42)))
+        .with_query("fail", |_: &GraphqlFieldArgs| {
+            Err("resolver failed".to_owned())
+        });
+    assert_eq!(plugin.endpoint(), "/gql");
+    let mut vars: Map<String, Value> = Map::new();
+    let _: Option<Value> = vars.insert("v".to_owned(), json!(99));
+    let req: GraphqlRequest = GraphqlRequest {
+        query: "query { items(a: 1, arr: [1, $v], obj: { a: 1, b: $v }, c: 2) { id } scalar { id } fail unknownField }".to_owned(),
+        operation_name: None,
+        variables: vars,
+    };
+    let resp: GraphqlResponse = plugin.execute(&req, true);
+    assert_eq!(resp.get_errors().len(), 2usize);
+    assert_eq!(
+        resp.try_get_data().as_ref().unwrap()["items"],
+        json!([{ "id": 1 }, { "id": 2 }])
+    );
+    assert_eq!(resp.try_get_data().as_ref().unwrap()["scalar"], json!(42));
+    let mut tiny_cfg: GraphqlConfig = GraphqlConfig::default();
+    tiny_cfg.set_max_query_bytes(5);
+    tiny_cfg.set_allow_get(false);
+    let tiny_plugin: GraphqlPlugin = GraphqlPlugin::new(tiny_cfg);
+    let too_big: GraphqlResponse = tiny_plugin.execute(&req, true);
+    assert!(!too_big.get_errors().is_empty());
+    let mut post_no_vars: Request = Request::default();
+    post_no_vars
+        .set_method(Method::Post)
+        .set_path("/gql".to_owned())
+        .set_body(br#"{"query":"{ scalar }"}"#.to_vec());
+    let (s_post, _): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&post_no_vars);
+    assert_eq!(s_post, HttpStatus::Ok);
+    let mut get_missing_q: Request = Request::default();
+    get_missing_q
+        .set_method(Method::Get)
+        .set_path("/gql".to_owned());
+    let (s_get_miss, _): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&get_missing_q);
+    assert_eq!(s_get_miss, HttpStatus::BadRequest);
+    let mut get_ok: Request = Request::default();
+    get_ok.set_method(Method::Get).set_path("/gql".to_owned());
+    let mut q_vals: VecDeque<String> = VecDeque::with_capacity(1);
+    q_vals.push_back("{ scalar }".to_owned());
+    let _: Option<VecDeque<String>> = get_ok.get_mut_querys().insert("query".to_owned(), q_vals);
+    let (s_get_ok, _): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&get_ok);
+    assert_eq!(s_get_ok, HttpStatus::Ok);
+    let (s_get_disallowed, _): (HttpStatus, Vec<u8>) = tiny_plugin.handle_http_request(&get_ok);
+    assert_eq!(s_get_disallowed, HttpStatus::MethodNotAllowed);
+    let mut put_req: Request = Request::default();
+    put_req.set_method(Method::Put).set_path("/gql".to_owned());
+    let (s_put, _): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&put_req);
+    assert_eq!(s_put, HttpStatus::MethodNotAllowed);
+    for idx in 0..1_200usize {
+        let q: String = format!("{{ f{idx}: scalar }}");
+        let _: Arc<CachedOperation> = plugin.ast_cache.get_or_parse(&q, 4, 4).unwrap();
+    }
+    let race_cache: Arc<GraphqlAstCache> = Arc::new(GraphqlAstCache::new());
+    for round in 0..16usize {
+        let mut big_query: String = String::from("{ ");
+        for f in 0..60usize {
+            big_query.push_str(&format!("a{round}_{f}: scalar "));
+        }
+        big_query.push('}');
+        let barrier: Arc<Barrier> = Arc::new(Barrier::new(6));
+        let mut handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(6);
+        for _ in 0..6usize {
+            let c: Arc<GraphqlAstCache> = Arc::clone(&race_cache);
+            let b: Arc<Barrier> = Arc::clone(&barrier);
+            let q_clone: String = big_query.clone();
+            handles.push(thread::spawn(move || {
+                let _: BarrierWaitResult = b.wait();
+                let _: Arc<CachedOperation> = c.get_or_parse(&q_clone, 8, 128).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+    let poison_cache: Arc<GraphqlAstCache> = Arc::new(GraphqlAstCache::new());
+    let target_query: &str = "{ scalar }";
+    let shard_idx: usize = graphql_query_shard_index(target_query);
+    let poison_clone: Arc<GraphqlAstCache> = Arc::clone(&poison_cache);
+    let join_res: thread::Result<()> = thread::spawn(move || {
+        let _guard: RwLockWriteGuard<'_, AstCacheShardState> =
+            poison_clone.shards[shard_idx].state.write().unwrap();
+        panic!("poison shard");
+    })
+    .join();
+    assert!(join_res.is_err());
+    let _: Arc<CachedOperation> = poison_cache.get_or_parse(target_query, 4, 4).unwrap();
+}
+
+#[tokio::test]
+async fn test_graphql_global_singleton_and_hook() {
+    let (mut stream, _client): (Stream, TcpStream) = make_test_stream().await;
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/graphql".to_owned());
+    assert!(GraphqlPlugin::get().is_none());
+    assert_eq!(
+        GraphqlHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let uninit_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        uninit_hook.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let plugin: GraphqlPlugin = GraphqlPlugin::new(GraphqlConfig::default())
+        .with_query("ping", |_: &GraphqlFieldArgs| Ok(json!("pong")));
+    let _: &GraphqlPlugin = GraphqlPlugin::init(plugin);
+    assert!(GraphqlPlugin::get().is_some());
+    let mut other_ctx: Context = Context::default();
+    other_ctx.get_mut_request().set_path("/other".to_owned());
+    assert_eq!(
+        GraphqlHook::try_handle_sync(&mut stream, &mut other_ctx),
+        Some(Status::Continue)
+    );
+    let other_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut other_ctx).await;
+    assert_eq!(
+        other_hook.handle(&mut stream, &mut other_ctx).await,
+        Status::Continue
+    );
+    let mut gql_ctx: Context = Context::default();
+    gql_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/graphql".to_owned())
+        .set_body(br#"{"query":"{ ping }"}"#.to_vec());
+    assert_eq!(
+        GraphqlHook::try_handle_sync(&mut stream, &mut gql_ctx),
+        None
+    );
+    let gql_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_ctx).await;
+    assert_eq!(
+        gql_hook.handle(&mut stream, &mut gql_ctx).await,
+        Status::Reject
+    );
+}

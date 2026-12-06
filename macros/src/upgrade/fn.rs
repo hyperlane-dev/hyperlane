@@ -38,14 +38,14 @@ pub(crate) fn create_protocol_check(
 /// - `$upgrade_type` - The protocol upgrade type identifier as an ident.
 macro_rules! impl_protocol_check_macro {
     ($name:ident, $submit_name:ident, $upgrade_type:ident) => {
-        pub(crate) fn $name(item: TokenStream, position: Position) -> TokenStream {
+        pub(crate) fn $name(
+            item: proc_macro2::TokenStream,
+            position: Position,
+        ) -> proc_macro2::TokenStream {
             inject(
                 position,
                 item,
-                create_protocol_check(&proc_macro2::Ident::new(
-                    stringify!($upgrade_type),
-                    Span::call_site(),
-                )),
+                create_protocol_check(&Ident::new(stringify!($upgrade_type), Span::call_site())),
             )
         }
     };

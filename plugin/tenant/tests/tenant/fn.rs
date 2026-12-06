@@ -49,3 +49,402 @@ fn test_tenant_extraction_registry_and_isolation() {
     health_req.set_path("/healthz".to_owned());
     assert_eq!(plugin.resolve(&health_req), TenantResolution::Exempt);
 }
+
+struct MapResolver;
+
+impl TenantResolver for MapResolver {
+    fn resolve(&self, tenant_id: &str) -> Option<TenantRecord> {
+        match tenant_id {
+            "dyn-ok" => Some(TenantRecord::active("dyn-ok", "pro")),
+            "dyn-ban" => Some(TenantRecord::suspended("dyn-ban")),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn test_tenant_helpers_and_context_lookup() {
+    assert!(!is_valid_tenant_id(""));
+    assert!(!is_valid_tenant_id(&"a".repeat(MAX_TENANT_ID_LEN + 1)));
+    assert!(!is_valid_tenant_id("bad id!"));
+    assert!(is_valid_tenant_id("acme_1-2"));
+    assert_eq!(normalize_prefix(""), "/");
+    assert_eq!(normalize_prefix("///"), "/");
+    assert_eq!(normalize_prefix("/t/"), "/t");
+    assert_eq!(normalize_prefix("t/"), "/t");
+    assert!(path_matches_prefix("/any", "/"));
+    assert!(path_matches_prefix("/healthz", "/healthz"));
+    assert!(path_matches_prefix("/healthz/live", "/healthz"));
+    assert!(!path_matches_prefix("/healthz2", "/healthz"));
+    assert!(!path_matches_prefix("/other", "/healthz"));
+    assert_eq!(
+        extract_subdomain("acme.example.com", ".example.com"),
+        Some("acme")
+    );
+    assert_eq!(
+        extract_subdomain("acme.example.com:8443", ".example.com"),
+        Some("acme")
+    );
+    assert_eq!(extract_subdomain("example.com", ".example.com"), None);
+    assert_eq!(extract_subdomain("acme.other.com", ".example.com"), None);
+    assert_eq!(extract_subdomain("bad!.example.com", ".example.com"), None);
+    assert_eq!(extract_path_tenant("/other/acme", "/t"), None);
+    assert_eq!(extract_path_tenant("/t", "/t"), None);
+    assert_eq!(extract_path_tenant("/t/acme", "/t"), Some("acme"));
+    assert_eq!(extract_path_tenant("/t/acme/orders", "/t"), Some("acme"));
+    assert_eq!(extract_path_tenant("/t/bad!id/orders", "/t"), None);
+    let mut empty_ctx: Context = Context::default();
+    assert!(TenantContext::from_context(&empty_ctx).is_none());
+    assert!(take_tenant_reject(&mut empty_ctx).is_none());
+    let mut small_ctx: Context = Context::default();
+    small_ctx.set_attribute("other", 1u32);
+    assert!(find_tenant_context_ref(&small_ctx).is_none());
+    let sample: TenantContext = TenantContext {
+        tenant_id: "acme".to_owned(),
+        plan: "pro".to_owned(),
+        source: TenantSource::Header,
+    };
+    small_ctx.set_attribute(ATTR_TENANT_CONTEXT, sample.clone());
+    assert_eq!(
+        TenantContext::from_context(&small_ctx),
+        Some(sample.clone())
+    );
+    let mut cap_ctx: Context = Context::default();
+    cap_ctx.get_mut_attributes().reserve(32);
+    cap_ctx.set_attribute("k1", 1u32);
+    assert!(find_tenant_context_ref(&cap_ctx).is_none());
+    cap_ctx.set_attribute(ATTR_TENANT_CONTEXT, sample.clone());
+    assert_eq!(find_tenant_context_ref(&cap_ctx), Some(&sample));
+    let mut big_ctx: Context = Context::default();
+    big_ctx.set_attribute("a", 1u32);
+    big_ctx.set_attribute("b", 2u32);
+    big_ctx.set_attribute("c", 3u32);
+    assert!(find_tenant_context_ref(&big_ctx).is_none());
+    big_ctx.set_attribute(ATTR_TENANT_CONTEXT, sample.clone());
+    assert_eq!(find_tenant_context_ref(&big_ctx), Some(&sample));
+    let mut rej_ctx: Context = Context::default();
+    store_tenant_reject(&mut rej_ctx, TenantRejectKind::Missing);
+    store_tenant_reject(&mut rej_ctx, TenantRejectKind::Unknown);
+    assert_eq!(
+        take_tenant_reject(&mut rej_ctx),
+        Some(TenantRejectKind::Unknown)
+    );
+    rej_ctx.set_attribute("extra", 1u32);
+    assert!(take_tenant_reject(&mut rej_ctx).is_none());
+    store_tenant_reject(&mut rej_ctx, TenantRejectKind::Suspended);
+    assert_eq!(
+        take_tenant_reject(&mut rej_ctx),
+        Some(TenantRejectKind::Suspended)
+    );
+}
+
+#[test]
+fn test_tenant_resolve_and_sync_all_branches() {
+    let mut open_cfg: TenantConfig = TenantConfig::default()
+        .with_base_domain("...")
+        .with_exempt_prefixes(["   "])
+        .with_tenant(TenantRecord::active("flapped", "starter"))
+        .with_tenant(TenantRecord::suspended("flapped"));
+    open_cfg.set_header_name("   ".to_owned());
+    open_cfg.set_default_tenant(Some("fallback".to_owned()));
+    let open_plugin: TenantPlugin = TenantPlugin::new(open_cfg, None);
+    let mut req_no_hdr: Request = Request::default();
+    req_no_hdr.set_path("/items".to_owned());
+    assert_eq!(
+        open_plugin.resolve(&req_no_hdr),
+        TenantResolution::Resolved(TenantContext {
+            tenant_id: "fallback".to_owned(),
+            plan: String::new(),
+            source: TenantSource::Default,
+        })
+    );
+    let mut req_with_hdr: Request = Request::default();
+    put_req_header(&mut req_with_hdr, "x-tenant-id", "ignored");
+    assert_eq!(
+        open_plugin.resolve(&req_with_hdr),
+        TenantResolution::Resolved(TenantContext {
+            tenant_id: "fallback".to_owned(),
+            plan: String::new(),
+            source: TenantSource::Default,
+        })
+    );
+    let mut sync_open_ctx: Context = Context::default();
+    assert_eq!(
+        open_plugin.try_resolve_into_context_sync(&mut sync_open_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        TenantContext::from_context(&sync_open_ctx),
+        Some(TenantContext {
+            tenant_id: "fallback".to_owned(),
+            plan: String::new(),
+            source: TenantSource::Default,
+        })
+    );
+    let mut cfg: TenantConfig = TenantConfig::default()
+        .with_base_domain("app.example.com")
+        .with_path_prefix("/t")
+        .with_require_known(true)
+        .with_exempt_prefixes(["/healthz"])
+        .with_tenant(TenantRecord::active("acme", "ent"))
+        .with_tenant(TenantRecord::suspended("banned"));
+    cfg.set_default_tenant(Some("acme".to_owned()));
+    let resolver: Arc<dyn TenantResolver> = Arc::new(MapResolver);
+    let plugin_default: TenantPlugin = TenantPlugin::new(cfg.clone(), Some(Arc::clone(&resolver)));
+    let mut ctx_sources: Context = Context::default();
+    put_req_header(ctx_sources.get_mut_request(), "x-tenant-id", "bad id!");
+    put_req_header(ctx_sources.get_mut_request(), HOST, "bad!.app.example.com");
+    ctx_sources.get_mut_request().set_path("/other".to_owned());
+    assert_eq!(
+        plugin_default.try_resolve_into_context_sync(&mut ctx_sources),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        TenantContext::from_context(&ctx_sources)
+            .unwrap()
+            .get_source(),
+        TenantSource::Default
+    );
+    put_req_header(ctx_sources.get_mut_request(), "x-tenant-id", "acme");
+    assert_eq!(
+        plugin_default.try_resolve_into_context_sync(&mut ctx_sources),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        TenantContext::from_context(&ctx_sources)
+            .unwrap()
+            .get_source(),
+        TenantSource::Header
+    );
+    let mut ctx_sub: Context = Context::default();
+    ctx_sub.set_attribute("unrelated", 1u32);
+    put_req_header(ctx_sub.get_mut_request(), HOST, "acme.app.example.com");
+    assert_eq!(
+        plugin_default.try_resolve_into_context_sync(&mut ctx_sub),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        TenantContext::from_context(&ctx_sub).unwrap().get_source(),
+        TenantSource::Subdomain
+    );
+    let mut ctx_path: Context = Context::default();
+    ctx_path
+        .get_mut_request()
+        .set_path("/t/acme/orders".to_owned());
+    assert_eq!(
+        plugin_default.try_resolve_into_context_sync(&mut ctx_path),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        TenantContext::from_context(&ctx_path).unwrap().get_source(),
+        TenantSource::PathPrefix
+    );
+    let mut strict_cfg: TenantConfig = cfg;
+    strict_cfg.set_default_tenant(None);
+    let plugin_strict: TenantPlugin = TenantPlugin::new(strict_cfg, Some(resolver));
+    let mut req_missing: Request = Request::default();
+    req_missing.set_path("/no-tenant".to_owned());
+    assert_eq!(
+        plugin_strict.resolve(&req_missing),
+        TenantResolution::Missing
+    );
+    let mut req_dyn_ok: Request = Request::default();
+    put_req_header(&mut req_dyn_ok, "x-tenant-id", "dyn-ok");
+    assert_eq!(
+        plugin_strict.resolve(&req_dyn_ok),
+        TenantResolution::Resolved(TenantContext {
+            tenant_id: "dyn-ok".to_owned(),
+            plan: "pro".to_owned(),
+            source: TenantSource::Header,
+        })
+    );
+    let mut req_dyn_ban: Request = Request::default();
+    put_req_header(&mut req_dyn_ban, "x-tenant-id", "dyn-ban");
+    assert_eq!(
+        plugin_strict.resolve(&req_dyn_ban),
+        TenantResolution::Suspended
+    );
+    let mut req_dyn_miss: Request = Request::default();
+    put_req_header(&mut req_dyn_miss, "x-tenant-id", "dyn-unknown");
+    assert_eq!(
+        plugin_strict.resolve(&req_dyn_miss),
+        TenantResolution::Unknown
+    );
+    let mut ctx_exempt: Context = Context::default();
+    ctx_exempt.get_mut_request().set_path("/healthz".to_owned());
+    assert_eq!(
+        plugin_strict.try_resolve_into_context_sync(&mut ctx_exempt),
+        Some(Status::Continue)
+    );
+    let mut ctx_dyn_ok: Context = Context::default();
+    put_req_header(ctx_dyn_ok.get_mut_request(), "x-tenant-id", "dyn-ok");
+    assert_eq!(
+        plugin_strict.try_resolve_into_context_sync(&mut ctx_dyn_ok),
+        Some(Status::Continue)
+    );
+    let mut ctx_dyn_ban: Context = Context::default();
+    put_req_header(ctx_dyn_ban.get_mut_request(), "x-tenant-id", "dyn-ban");
+    assert_eq!(
+        plugin_strict.try_resolve_into_context_sync(&mut ctx_dyn_ban),
+        None
+    );
+    assert_eq!(
+        take_tenant_reject(&mut ctx_dyn_ban),
+        Some(TenantRejectKind::Suspended)
+    );
+    let mut ctx_static_ban: Context = Context::default();
+    put_req_header(ctx_static_ban.get_mut_request(), "x-tenant-id", "banned");
+    assert_eq!(
+        plugin_strict.try_resolve_into_context_sync(&mut ctx_static_ban),
+        None
+    );
+    assert_eq!(
+        take_tenant_reject(&mut ctx_static_ban),
+        Some(TenantRejectKind::Suspended)
+    );
+    let mut ctx_unknown: Context = Context::default();
+    put_req_header(ctx_unknown.get_mut_request(), "x-tenant-id", "ghost");
+    assert_eq!(
+        plugin_strict.try_resolve_into_context_sync(&mut ctx_unknown),
+        None
+    );
+    assert_eq!(
+        take_tenant_reject(&mut ctx_unknown),
+        Some(TenantRejectKind::Unknown)
+    );
+    let mut ctx_missing: Context = Context::default();
+    ctx_missing.get_mut_request().set_path("/none".to_owned());
+    assert_eq!(
+        plugin_strict.try_resolve_into_context_sync(&mut ctx_missing),
+        None
+    );
+    assert_eq!(
+        take_tenant_reject(&mut ctx_missing),
+        Some(TenantRejectKind::Missing)
+    );
+    let mut ctx_other_hdr: Context = Context::default();
+    put_req_header(ctx_other_hdr.get_mut_request(), "x-other", "val");
+    assert_eq!(
+        plugin_strict.try_resolve_into_context_sync(&mut ctx_other_hdr),
+        None
+    );
+}
+
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+#[tokio::test]
+async fn test_tenant_hook_uninitialized_and_initialized() {
+    let (mut stream, client): (Stream, TcpStream) = make_test_stream().await;
+    let mut ctx: Context = Context::default();
+    assert!(TenantPlugin::get().is_none());
+    assert_eq!(
+        TenantHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let uninit_hook: TenantHook = TenantHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        uninit_hook.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let cfg: TenantConfig = TenantConfig::default()
+        .with_require_known(true)
+        .with_exempt_prefixes(["/healthz"])
+        .with_tenant(TenantRecord::active("acme", "ent"))
+        .with_tenant(TenantRecord::suspended("banned"));
+    let _: &TenantPlugin = TenantPlugin::init_with_resolver(cfg.clone(), Arc::new(MapResolver));
+    let _: &TenantPlugin = TenantPlugin::init(cfg);
+    assert!(TenantPlugin::get().is_some());
+    let mut sync_ok_ctx: Context = Context::default();
+    put_req_header(sync_ok_ctx.get_mut_request(), "x-tenant-id", "acme");
+    assert_eq!(
+        TenantHook::try_handle_sync(&mut stream, &mut sync_ok_ctx),
+        Some(Status::Continue)
+    );
+    let mut stashed_missing: Context = Context::default();
+    assert_eq!(
+        TenantHook::try_handle_sync(&mut stream, &mut stashed_missing),
+        None
+    );
+    let h_miss: TenantHook = TenantHook::new(&mut stream, &mut stashed_missing).await;
+    assert_eq!(
+        h_miss.handle(&mut stream, &mut stashed_missing).await,
+        Status::Reject
+    );
+    let mut stashed_unknown: Context = Context::default();
+    put_req_header(stashed_unknown.get_mut_request(), "x-tenant-id", "ghost");
+    assert_eq!(
+        TenantHook::try_handle_sync(&mut stream, &mut stashed_unknown),
+        None
+    );
+    let h_unk: TenantHook = TenantHook::new(&mut stream, &mut stashed_unknown).await;
+    assert_eq!(
+        h_unk.handle(&mut stream, &mut stashed_unknown).await,
+        Status::Reject
+    );
+    let mut stashed_suspended: Context = Context::default();
+    put_req_header(stashed_suspended.get_mut_request(), "x-tenant-id", "banned");
+    assert_eq!(
+        TenantHook::try_handle_sync(&mut stream, &mut stashed_suspended),
+        None
+    );
+    let h_sus: TenantHook = TenantHook::new(&mut stream, &mut stashed_suspended).await;
+    assert_eq!(
+        h_sus.handle(&mut stream, &mut stashed_suspended).await,
+        Status::Reject
+    );
+    let mut direct_exempt: Context = Context::default();
+    direct_exempt
+        .get_mut_request()
+        .set_path("/healthz".to_owned());
+    let h1: TenantHook = TenantHook::new(&mut stream, &mut direct_exempt).await;
+    assert_eq!(
+        h1.handle(&mut stream, &mut direct_exempt).await,
+        Status::Continue
+    );
+    let mut direct_resolved: Context = Context::default();
+    put_req_header(direct_resolved.get_mut_request(), "x-tenant-id", "acme");
+    let h2: TenantHook = TenantHook::new(&mut stream, &mut direct_resolved).await;
+    assert_eq!(
+        h2.handle(&mut stream, &mut direct_resolved).await,
+        Status::Continue
+    );
+    assert_eq!(
+        TenantContext::from_context(&direct_resolved)
+            .unwrap()
+            .get_tenant_id(),
+        "acme"
+    );
+    let mut direct_missing: Context = Context::default();
+    let h3: TenantHook = TenantHook::new(&mut stream, &mut direct_missing).await;
+    assert_eq!(
+        h3.handle(&mut stream, &mut direct_missing).await,
+        Status::Reject
+    );
+    let mut direct_unknown: Context = Context::default();
+    put_req_header(direct_unknown.get_mut_request(), "x-tenant-id", "ghost");
+    let h4: TenantHook = TenantHook::new(&mut stream, &mut direct_unknown).await;
+    assert_eq!(
+        h4.handle(&mut stream, &mut direct_unknown).await,
+        Status::Reject
+    );
+    let mut direct_suspended: Context = Context::default();
+    put_req_header(direct_suspended.get_mut_request(), "x-tenant-id", "banned");
+    let h5: TenantHook = TenantHook::new(&mut stream, &mut direct_suspended).await;
+    assert_eq!(
+        h5.handle(&mut stream, &mut direct_suspended).await,
+        Status::Reject
+    );
+    drop(stream);
+    drop(client);
+}

@@ -118,67 +118,15 @@ impl CompressMiddleware {
     /// # Returns
     ///
     /// - `Option<Compress>` - The coding, or `None` when the client accepts none.
-    #[inline]
+    #[inline(always)]
     fn negotiated_coding(request: &Request) -> Option<Compress> {
         let headers: &RequestHeaders = request.get_headers();
-        if let Some(values) = headers.get(ACCEPT_ENCODING) {
-            return parse_accept_encoding_values(values);
-        }
-        let mut total_values: usize = 0;
-        let mut total_len: usize = 0;
-        let mut has_qvalue: bool = false;
-        let mut single: Option<&str> = None;
-        for (key, values) in headers {
-            if key.len() != ACCEPT_ENCODING.len() || !key.eq_ignore_ascii_case(ACCEPT_ENCODING) {
-                continue;
-            }
-            for value in values {
-                total_values += 1;
-                total_len = total_len.saturating_add(value.len());
-                if value.as_bytes().contains(&BYTE_SEMICOLON) {
-                    has_qvalue = true;
-                }
-                if total_values == 1 {
-                    single = Some(value.as_str());
-                }
-            }
-        }
-        if total_values == 0 {
+        if headers.is_empty() {
             return None;
         }
-        if total_values == 1 {
-            return single.and_then(parse_accept_encoding_fast);
-        }
-        if !has_qvalue {
-            let mut best: Option<Compress> = None;
-            for (key, values) in headers {
-                if key.len() != ACCEPT_ENCODING.len() || !key.eq_ignore_ascii_case(ACCEPT_ENCODING)
-                {
-                    continue;
-                }
-                for value in values {
-                    if scan_accept_encoding_tokens(value, &mut best) {
-                        return best;
-                    }
-                }
-            }
-            return best;
-        }
-        let mut joined: String = String::with_capacity(total_len + total_values);
-        let mut first: bool = true;
-        for (key, values) in headers {
-            if key.len() != ACCEPT_ENCODING.len() || !key.eq_ignore_ascii_case(ACCEPT_ENCODING) {
-                continue;
-            }
-            for value in values {
-                if !first {
-                    joined.push_str(COMMA);
-                }
-                joined.push_str(value);
-                first = false;
-            }
-        }
-        Compress::from_accept_encoding(&joined)
+        headers
+            .get(ACCEPT_ENCODING)
+            .and_then(parse_accept_encoding_values)
     }
 }
 
@@ -214,33 +162,8 @@ impl ServerHook for CompressMiddleware {
     /// # Returns
     ///
     /// - `Status` - Whether the pipeline continues.
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let response: &Response = ctx.get_response();
-        if has_no_body(response.get_status_code())
-            || response.get_body().len() < Self::config().get_min_length()
-        {
-            return Status::Continue;
-        }
-        let Some(coding) = Self::negotiated_coding(ctx.get_request()) else {
-            return Status::Continue;
-        };
-        let state: u8 = inspect_response_for_compress(ctx.get_response());
-        if state == COMPRESS_STATE_SKIP {
-            return Status::Continue;
-        }
-        let response_mut: &mut Response = ctx.get_mut_response();
-        if state == COMPRESS_STATE_SET_VARY {
-            response_mut.set_headers_batch(&[
-                (CONTENT_ENCODING, coding.as_str()),
-                (VARY, VARY_ACCEPT_ENCODING),
-            ]);
-        } else if state == COMPRESS_STATE_ADD_VARY {
-            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
-            response_mut.add_header(VARY, VARY_ACCEPT_ENCODING);
-        } else {
-            response_mut.set_header(CONTENT_ENCODING, coding.as_str());
-        }
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 
     /// Negotiates content coding synchronously without constructing a future.
@@ -370,7 +293,7 @@ impl EntityTag {
     #[inline]
     pub fn strong(data: &[u8]) -> Self {
         let buf: [u8; 18] = Self::format_strong_bytes(xxhash3_64_oneshot(data));
-        let tag: String = from_utf8(&buf).unwrap_or_default().to_owned();
+        let tag: String = unsafe { String::from_utf8_unchecked(buf.to_vec()) };
         Self(tag)
     }
 
@@ -386,7 +309,7 @@ impl EntityTag {
     #[inline]
     pub fn weak(data: &[u8]) -> Self {
         let buf: [u8; 20] = Self::format_weak_bytes(xxhash3_64_oneshot(data));
-        let tag: String = from_utf8(&buf).unwrap_or_default().to_owned();
+        let tag: String = unsafe { String::from_utf8_unchecked(buf.to_vec()) };
         Self(tag)
     }
 
@@ -460,6 +383,9 @@ impl ConditionalMiddleware {
     #[inline]
     fn existing_etag(response: &Response) -> Option<&str> {
         let headers: &ResponseHeaders = response.get_headers();
+        if headers.is_empty() {
+            return None;
+        }
         if let Some(values) = headers.get(ETAG) {
             return values.back().map(String::as_str);
         }
@@ -504,31 +430,8 @@ impl ServerHook for ConditionalMiddleware {
     /// # Returns
     ///
     /// - `Status` - Whether the pipeline continues.
-    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
-        let method: &Method = ctx.get_request().get_method();
-        if !method.is_get() && !method.is_head() {
-            return Status::Continue;
-        }
-        let status_code: usize = ctx.get_response().get_status_code();
-        if !(200..300).contains(&status_code) || has_no_body(status_code) {
-            return Status::Continue;
-        }
-        let matched: bool = if let Some(existing) = Self::existing_etag(ctx.get_response()) {
-            matches_if_none_match_fast(ctx.get_request(), existing)
-        } else {
-            let digest: u64 = xxhash3_64_oneshot(ctx.get_response().get_body());
-            let buf: [u8; 18] = EntityTag::format_strong_bytes(digest);
-            let etag_str: &str = from_utf8(&buf).unwrap_or_default();
-            let is_match: bool = matches_if_none_match_fast(ctx.get_request(), etag_str);
-            ctx.get_mut_response().set_header(ETAG, etag_str);
-            is_match
-        };
-        if matched {
-            let response: &mut Response = ctx.get_mut_response();
-            response.set_status_code(HttpStatus::NotModified.code());
-            response.get_mut_body().clear();
-        }
-        Status::Continue
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        Self::try_handle_sync(stream, ctx).unwrap_or(Status::Continue)
     }
 
     /// Evaluates conditional validators synchronously without constructing a future.
@@ -551,13 +454,25 @@ impl ServerHook for ConditionalMiddleware {
         if !(200..300).contains(&status_code) || has_no_body(status_code) {
             return Some(Status::Continue);
         }
+        let req_headers: &RequestHeaders = ctx.get_request().get_headers();
+        let inm_values: Option<&VecDeque<String>> = if req_headers.is_empty() {
+            None
+        } else {
+            req_headers.get(IF_NONE_MATCH)
+        };
         let matched: bool = if let Some(existing) = Self::existing_etag(ctx.get_response()) {
-            matches_if_none_match_fast(ctx.get_request(), existing)
+            match inm_values {
+                Some(_) => matches_if_none_match_fast(ctx.get_request(), existing),
+                None => return Some(Status::Continue),
+            }
         } else {
             let digest: u64 = xxhash3_64_oneshot(ctx.get_response().get_body());
             let buf: [u8; 18] = EntityTag::format_strong_bytes(digest);
-            let etag_str: &str = from_utf8(&buf).unwrap_or_default();
-            let is_match: bool = matches_if_none_match_fast(ctx.get_request(), etag_str);
+            let etag_str: &str = unsafe { from_utf8_unchecked(&buf) };
+            let is_match: bool = match inm_values {
+                Some(vals) => matches_if_none_match_known_strong(vals, ctx.get_request(), etag_str),
+                None => false,
+            };
             ctx.get_mut_response().set_header(ETAG, etag_str);
             is_match
         };

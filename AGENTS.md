@@ -1,63 +1,62 @@
 # AGENTS.md — Hyperlane Architecture & Standards
 
-Mandatory architectural, engineering, formatting, verification, and documentation governance rules for all contributors and AI coding agents working in `hyperlane`.
+Mandatory architectural, formatting, coverage, verification, and documentation rules for `hyperlane`.
 
 ---
 
 ## 1. Project Architecture
 
-`hyperlane` is a unified Rust 2024 Cargo workspace (`Cargo.toml`) delivering a cross-platform (Linux, macOS, Windows) multi-protocol asynchronous HTTP server framework (`HTTP/1.x`, `HTTP/2`, `HTTP/3`), standalone HTTP client, procedural macro suite, developer CLI, benchmark harness, and an opt-in plugin ecosystem.
+`hyperlane` is a Rust 2024 Cargo workspace (`Cargo.toml`) delivering a cross-platform multi-protocol async HTTP server (`HTTP/1.x`, `HTTP/2`, `HTTP/3`), standalone HTTP client, procedural macro suite, developer CLI, benchmark harness, and opt-in plugin ecosystem.
 
-- **Root-Cause Redesign Over Patchwork**: Fix architectural, protocol, and transport flaws at their source in core and wire layers rather than layering workarounds in route handlers or plugins.
+- **Root-Cause Redesign Over Patchwork**: Fix architectural, protocol, transport, and performance flaws at their source in core and wire layers rather than layering workarounds in plugins or handlers.
 
-| Crate / Module | Path           | Architectural Responsibility                                                               |
-| :------------- | :------------- | :----------------------------------------------------------------------------------------- |
-| Facade         | `src/`         | Re-exports server core and procedural macros; contains no protocol or middleware logic.    |
-| Constants      | `constant/`    | Zero-dependency canonical HTTP protocol constants shared across the workspace.             |
-| Compression    | `compress/`    | Leaf bounded compression codecs and content-encoding negotiation without runtime coupling. |
-| Wire Types     | `type/`        | RFC-compliant HTTP wire types, parsers, builders, and transport primitives.                |
-| HTTP Client    | `request/`     | Standalone sync and async HTTP client layered on wire types without server-core coupling.  |
-| Server Core    | `core/`        | Multi-protocol async server engine, router, request context, and hook lifecycle.           |
-| Proc Macros    | `macros/`      | Procedural attribute macros for routing, lifecycle hooks, and middleware registration.     |
-| Developer CLI  | `cli/`         | Workspace formatting, project scaffolding, template management, and watch tooling.         |
-| Benchmarks     | `performance/` | Reproducible native and container throughput, latency, and allocation benchmark harness.   |
-| Plugin Suite   | `plugin/*/`    | Opt-in, mutually decoupled framework plugins with zero inter-plugin dependencies.          |
+| Layer         | Path           | Responsibility                                                                        |
+| :------------ | :------------- | :------------------------------------------------------------------------------------ |
+| Facade        | `src/`         | Re-exports server core and procedural macros with no protocol or middleware logic.    |
+| Constants     | `constant/`    | Zero-dependency canonical HTTP constants shared across the workspace.                 |
+| Compression   | `compress/`    | Bounded compression codecs and content-encoding negotiation without runtime coupling. |
+| Wire Types    | `type/`        | RFC-compliant HTTP wire types, parsers, builders, and transport primitives.           |
+| HTTP Client   | `request/`     | Standalone sync and async HTTP client without server-core coupling.                   |
+| Server Core   | `core/`        | Multi-protocol async server engine, router, context, OpenAPI metadata, and hooks.     |
+| Proc Macros   | `macros/`      | Routing, lifecycle, middleware, and zero-runtime-overhead `#[openapi]` macros.        |
+| Developer CLI | `cli/`         | Workspace formatting, project scaffolding, template management, and watch tooling.    |
+| Benchmarks    | `performance/` | Reproducible native and container throughput, latency, and allocation benchmarks.     |
+| Plugin Suite  | `plugin/*/`    | Opt-in, mutually decoupled framework plugins with zero inter-plugin dependencies.     |
 
 ---
 
 ## 2. Core Engineering Standards
 
-### 2.1 Protocol, API & Plugin Architecture Standards
+### 2.1 Protocol, API, Macro & Plugin Standards
 
-- **Strict Acyclic Layering**: Preserve one-way workspace dependency flow from leaf constants and codecs through wire types to server core, client, facade, and independent plugins.
-- **Encapsulation & Visibility**: Keep internal transport, listener, TLS, and protocol modules crate-private, and keep fields on public structs crate-private behind generated accessors.
-- **Wire & Lifecycle Contracts**: Keep route and middleware registration synchronous, propagate server bind failures, maintain strict RFC wire and decompression safety bounds, and send response bytes before rejecting downstream pipelines.
-- **Opt-In Plugin Transparency**: Every plugin MUST remain inactive and transparent when unconfigured, avoid hook-priority collisions, and be registered in `Cargo.toml` and release CI workflows when publishable.
-- **Hygienic Macro Codegen**: Procedural macro expansions MUST use fully qualified crate paths, emit zero `use` statements, and stay free of redundant generated documentation bloat.
+- **Acyclic Layering & Encapsulation**: Keep one-way dependency flow from leaf crates to facade and independent plugins; keep internal transport/protocol modules and public struct fields crate-private behind generated accessors.
+- **Wire & Lifecycle Contracts**: Keep hook registration synchronous, propagate bind failures, enforce strict RFC wire/decompression bounds, and flush response bytes before rejecting downstream hooks.
+- **Opt-In Plugins & Zero-Overhead Macros**: Keep unconfigured plugins transparent, keep macro expansions fully qualified with zero `use` statements, and register `#[openapi]` metadata strictly at compile time with zero runtime QPS cost.
 
-### 2.2 Quality, Tooling & Hygiene Standards
+### 2.2 Quality, Coverage & Hygiene Standards
 
-- **Rust Engineering Standards**: Follow `~/.agents/skills/rust-standards` without exception.
-- **Idempotent Unified Formatting**: Keep workspace formatting layered on `crate-cli` via `hyperlane fmt`, `crate fmt`, and `cargo fmt` with double-run idempotency across Rust and repository text formats.
-- **Pure English & Git Hygiene**: Keep all code, comments, documentation, commits, and PR text pure English per `~/.agents/skills/git-standards`, and never bypass repository git hooks.
-- **Clean Artifacts & Test Hygiene**: Exercise real wire bytes for protocol changes, reclaim all spawned listeners and child processes on exit, and never commit build, certificate, or benchmark outputs.
+- **Rust & Testing Standards**: Follow `~/.agents/skills/rust-standards` and `~/.agents/skills/unit-testing-standards` without exception; exercise real wire bytes and reclaim all test listeners/processes.
+- **100% Coverage & Lowercase CI**: Enforce 100.00% full and incremental line and branch coverage in CI and `.githooks/pre-commit` via `crate coverage`, keep `crate fmt` / `hyperlane fmt` / `cargo fmt` double-run idempotent, and keep all GitHub Actions workflow, job, and step names lowercase.
+- **Pure English & Hook Parity**: Keep code, docs, commits, and PR text pure English per `~/.agents/skills/git-standards`, never commit build/cert/benchmark outputs, and never bypass git hooks.
 
 ---
 
 ## 3. Governance, Skills & Verification
 
-Keep human-facing `README.md`, crate `README.md`, and `plugin/README.md` files strictly free of AI/agent governance per `~/.agents/skills/agents-standards`. Project skills are centralized under `~/.agents/skills/`:
+Keep human-facing `README.md` files strictly free of AI/agent mentions per `~/.agents/skills/agents-standards`. Centralized skills live under `~/.agents/skills/`:
 
 | Skill                     | Directory                                  | Domain                                                              |
 | :------------------------ | :----------------------------------------- | :------------------------------------------------------------------ |
 | `hyperlane`               | `~/.agents/skills/hyperlane`               | Hyperlane architecture, server/wire/plugin standards & release flow |
 | `agents-standards`        | `~/.agents/skills/agents-standards`        | `AGENTS.md`, global skill, and `README.md` governance standards     |
 | `rust-standards`          | `~/.agents/skills/rust-standards`          | Mandatory Rust module layout, typing, linting & safety gates        |
+| `unit-testing-standards`  | `~/.agents/skills/unit-testing-standards`  | Test-first delivery and evidence-based correctness gates            |
 | `git-standards`           | `~/.agents/skills/git-standards`           | Pure-English commits, hook compliance & branch policy               |
 | `gh-pr-creation-workflow` | `~/.agents/skills/gh-pr-creation-workflow` | Pull request creation, CI verification & squash-merge delivery      |
 
 ### Mandatory Pre-Merge Gate Sequence
 
-1. **Formatting**: Run `cargo run -p hyperlane-cli -- fmt` twice, then verify zero diffs with `cargo run -p hyperlane-cli -- fmt --check`, `crate fmt --check`, and `cargo fmt --all -- --check`.
-2. **Static Analysis & Tests**: Pass `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo test --workspace --all-features`, `cargo check --release --workspace --all-features`, and all gates in `~/.agents/skills/rust-standards`, `~/.agents/skills/agents-standards`, and `~/.agents/skills/git-standards`.
-3. **Version Bump & Delivery**: Bump `[workspace.package].version` and internal `[workspace.dependencies]` pins together in `Cargo.toml`, synchronize affected docs (`README.md`, `plugin/README.md`, `AGENTS.md`), and deliver per `~/.agents/skills/git-standards` and `~/.agents/skills/gh-pr-creation-workflow`.
+1. **Format Check**: Run `crate fmt` and `cargo run -p hyperlane-cli -- fmt` twice, then verify `crate fmt --check`, `cargo run -p hyperlane-cli -- fmt --check`, and `cargo fmt --all -- --check`.
+2. **Lint, Test & Build**: Pass `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo test --workspace --all-features`, `cargo check --release --workspace --all-features`, and `python3 ~/.agents/skills/rust-standards/scripts/rust_pre_commit.py .`.
+3. **100% Coverage Gate**: Pass `crate coverage --line-threshold 100 --branch-threshold 100 --inc-line-threshold 100 --inc-branch-threshold 100 --base-ref origin/master --show-missed`.
+4. **Release & Delivery**: Bump `[workspace.package].version` and internal `[workspace.dependencies]` pins together, run `crate sync`, verify docs, and deliver via PR.

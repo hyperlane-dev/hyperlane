@@ -44,8 +44,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, RequestHeaders, Response, ResponseError, ServerHook,
-        Status, Stream,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, RequestHeaders, Response, ResponseError,
+        ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

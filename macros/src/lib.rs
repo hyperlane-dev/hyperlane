@@ -14,6 +14,7 @@ mod hyperlane;
 mod import;
 mod inject;
 mod method;
+mod openapi;
 mod referer;
 mod reject;
 mod request;
@@ -32,20 +33,21 @@ mod tests;
 
 use {
     closed::*, common::*, context::*, filter::*, flush::*, from_stream::*, hook::*, host::*,
-    hyperlane::*, import::*, inject::*, method::*, referer::*, reject::*, request::*,
+    hyperlane::*, import::*, inject::*, method::*, openapi::*, referer::*, reject::*, request::*,
     request_middleware::*, response::*, response_middleware::*, route::*, send::*, stream::*,
     upgrade::*, version::*,
 };
 
 use {
     proc_macro::TokenStream,
-    proc_macro2::Span,
+    proc_macro2::{Span, TokenTree},
     quote::quote,
     syn::{
         Ident, Token,
-        parse::{Parse, ParseStream, Parser, Result},
+        ext::IdentExt,
+        parse::{Parse, ParseBuffer, ParseStream, Parser, Result},
         punctuated::Punctuated,
-        token::Comma,
+        token::{Comma, Paren},
         *,
     },
 };
@@ -122,7 +124,7 @@ use {
 /// ```
 #[proc_macro_attribute]
 pub fn try_get_websocket_request(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_websocket_request_macro(attr, item)
+    try_get_websocket_request_macro(attr.into(), item.into()).into()
 }
 
 /// Wraps function body with HTTP stream processing.
@@ -189,7 +191,7 @@ pub fn try_get_websocket_request(attr: TokenStream, item: TokenStream) -> TokenS
 /// ```
 #[proc_macro_attribute]
 pub fn try_get_http_request(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_http_request_macro(attr, item)
+    try_get_http_request_macro(attr.into(), item.into()).into()
 }
 
 /// Restricts function execution to HTTP GET requests only.
@@ -237,7 +239,7 @@ pub fn try_get_http_request(attr: TokenStream, item: TokenStream) -> TokenStream
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_get_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_get_method_handler(item, Position::Prologue)
+    is_get_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP POST requests only.
@@ -285,7 +287,7 @@ pub fn is_get_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_post_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_post_method_handler(item, Position::Prologue)
+    is_post_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP PUT requests only.
@@ -333,7 +335,7 @@ pub fn is_post_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_put_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_put_method_handler(item, Position::Prologue)
+    is_put_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP DELETE requests only.
@@ -381,7 +383,7 @@ pub fn is_put_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_delete_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_delete_method_handler(item, Position::Prologue)
+    is_delete_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP PATCH requests only.
@@ -429,7 +431,7 @@ pub fn is_delete_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_patch_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_patch_method_handler(item, Position::Prologue)
+    is_patch_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP HEAD requests only.
@@ -477,7 +479,7 @@ pub fn is_patch_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_head_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_head_method_handler(item, Position::Prologue)
+    is_head_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP OPTIONS requests only.
@@ -525,7 +527,7 @@ pub fn is_head_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_options_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_options_method_handler(item, Position::Prologue)
+    is_options_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP CONNECT requests only.
@@ -573,7 +575,7 @@ pub fn is_options_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_connect_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_connect_method_handler(item, Position::Prologue)
+    is_connect_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP TRACE requests only.
@@ -621,7 +623,7 @@ pub fn is_connect_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_trace_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_trace_method_handler(item, Position::Prologue)
+    is_trace_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to unknown HTTP methods only.
@@ -674,7 +676,7 @@ pub fn is_trace_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_unknown_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_unknown_method_handler(item, Position::Prologue)
+    is_unknown_method_handler(item.into(), Position::Prologue).into()
 }
 
 /// Allows function to handle multiple HTTP methods.
@@ -726,7 +728,7 @@ pub fn is_unknown_method(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn methods(attr: TokenStream, item: TokenStream) -> TokenStream {
-    methods_macro(attr, item, Position::Prologue)
+    methods_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP/0.9 requests only.
@@ -774,7 +776,7 @@ pub fn methods(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_http0_9_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_http0_9_version_macro(item, Position::Prologue)
+    is_http0_9_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP/1.0 requests only.
@@ -822,7 +824,7 @@ pub fn is_http0_9_version(_attr: TokenStream, item: TokenStream) -> TokenStream 
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_http1_0_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_http1_0_version_macro(item, Position::Prologue)
+    is_http1_0_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP/1.1 requests only.
@@ -870,7 +872,7 @@ pub fn is_http1_0_version(_attr: TokenStream, item: TokenStream) -> TokenStream 
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_http1_1_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_http1_1_version_macro(item, Position::Prologue)
+    is_http1_1_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP/2 requests only.
@@ -918,7 +920,7 @@ pub fn is_http1_1_version(_attr: TokenStream, item: TokenStream) -> TokenStream 
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_http2_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_http2_version_macro(item, Position::Prologue)
+    is_http2_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP/3 requests only.
@@ -966,7 +968,7 @@ pub fn is_http2_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_http3_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_http3_version_macro(item, Position::Prologue)
+    is_http3_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP/1.1 or higher protocol versions.
@@ -1014,7 +1016,7 @@ pub fn is_http3_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_http1_1_or_higher_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_http1_1_or_higher_version_macro(item, Position::Prologue)
+    is_http1_1_or_higher_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to standard HTTP requests only.
@@ -1062,7 +1064,7 @@ pub fn is_http1_1_or_higher_version(_attr: TokenStream, item: TokenStream) -> To
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_http_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_http_version_macro(item, Position::Prologue)
+    is_http_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to requests with unknown HTTP versions only.
@@ -1110,7 +1112,7 @@ pub fn is_http_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_unknown_version(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_unknown_version_macro(item, Position::Prologue)
+    is_unknown_version_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to WebSocket upgrade requests only.
@@ -1162,7 +1164,7 @@ pub fn is_unknown_version(_attr: TokenStream, item: TokenStream) -> TokenStream 
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_ws_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_ws_upgrade_type_macro(item, Position::Prologue)
+    is_ws_upgrade_type_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to HTTP/2 Cleartext (is_h2c_upgrade_type) requests only.
@@ -1210,7 +1212,7 @@ pub fn is_ws_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenStream 
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_h2c_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_h2c_upgrade_type_macro(item, Position::Prologue)
+    is_h2c_upgrade_type_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to TLS-encrypted requests only.
@@ -1258,7 +1260,7 @@ pub fn is_h2c_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenStream
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_tls_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_tls_upgrade_type_macro(item, Position::Prologue)
+    is_tls_upgrade_type_macro(item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to requests with unknown protocol upgrade types only.
@@ -1306,7 +1308,7 @@ pub fn is_tls_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenStream
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn is_unknown_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    is_unknown_upgrade_type_macro(item, Position::Prologue)
+    is_unknown_upgrade_type_macro(item.into(), Position::Prologue).into()
 }
 
 /// Sets the HTTP status code for the response.
@@ -1356,7 +1358,7 @@ pub fn is_unknown_upgrade_type(_attr: TokenStream, item: TokenStream) -> TokenSt
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn response_status_code(attr: TokenStream, item: TokenStream) -> TokenStream {
-    response_status_code_macro(attr, item, Position::Prologue)
+    response_status_code_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Sets the HTTP reason phrase for the response.
@@ -1406,7 +1408,7 @@ pub fn response_status_code(attr: TokenStream, item: TokenStream) -> TokenStream
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn response_reason_phrase(attr: TokenStream, item: TokenStream) -> TokenStream {
-    response_reason_phrase_macro(attr, item, Position::Prologue)
+    response_reason_phrase_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Sets or replaces a specific HTTP response header.
@@ -1473,7 +1475,7 @@ pub fn response_reason_phrase(attr: TokenStream, item: TokenStream) -> TokenStre
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn response_header(attr: TokenStream, item: TokenStream) -> TokenStream {
-    response_header_macro(attr, item, Position::Prologue)
+    response_header_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Sets the HTTP response body.
@@ -1523,7 +1525,7 @@ pub fn response_header(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn response_body(attr: TokenStream, item: TokenStream) -> TokenStream {
-    response_body_macro(attr, item, Position::Prologue)
+    response_body_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Clears all response headers.
@@ -1573,7 +1575,7 @@ pub fn response_body(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn clear_response_headers(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    clear_response_headers_macro(item, Position::Prologue)
+    clear_response_headers_macro(item.into(), Position::Prologue).into()
 }
 
 /// Sets the HTTP response version.
@@ -1625,7 +1627,7 @@ pub fn clear_response_headers(_attr: TokenStream, item: TokenStream) -> TokenStr
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn response_version(attr: TokenStream, item: TokenStream) -> TokenStream {
-    response_version_macro(attr, item, Position::Prologue)
+    response_version_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Handles closed connection scenarios.
@@ -1673,7 +1675,7 @@ pub fn response_version(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn closed(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    closed_macro(item, Position::Prologue)
+    closed_macro(item.into(), Position::Prologue).into()
 }
 
 /// Filters requests based on a boolean condition.
@@ -1720,7 +1722,7 @@ pub fn closed(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn filter(attr: TokenStream, item: TokenStream) -> TokenStream {
-    filter_macro(attr, item, Position::Prologue)
+    filter_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Rejects requests based on a boolean condition.
@@ -1766,7 +1768,7 @@ pub fn filter(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn reject(attr: TokenStream, item: TokenStream) -> TokenStream {
-    reject_macro(attr, item, Position::Prologue)
+    reject_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to requests with a specific host.
@@ -1815,7 +1817,7 @@ pub fn reject(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn host(attr: TokenStream, item: TokenStream) -> TokenStream {
-    host_macro(attr, item, Position::Prologue)
+    host_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Reject requests that have no host header.
@@ -1866,7 +1868,7 @@ pub fn host(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn reject_host(attr: TokenStream, item: TokenStream) -> TokenStream {
-    reject_host_macro(attr, item, Position::Prologue)
+    reject_host_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Restricts function execution to requests with a specific referer.
@@ -1917,7 +1919,7 @@ pub fn reject_host(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn referer(attr: TokenStream, item: TokenStream) -> TokenStream {
-    referer_macro(attr, item, Position::Prologue)
+    referer_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Reject requests that have a specific referer header.
@@ -1968,7 +1970,7 @@ pub fn referer(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn reject_referer(attr: TokenStream, item: TokenStream) -> TokenStream {
-    reject_referer_macro(attr, item, Position::Prologue)
+    reject_referer_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Executes multiple specified functions before the main handler function.
@@ -2054,7 +2056,7 @@ pub fn reject_referer(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn prologue_hooks(attr: TokenStream, item: TokenStream) -> TokenStream {
-    prologue_hooks_macro(attr, item, Position::Prologue)
+    prologue_hooks_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Executes multiple specified functions after the main handler function.
@@ -2140,7 +2142,7 @@ pub fn prologue_hooks(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn epilogue_hooks(attr: TokenStream, item: TokenStream) -> TokenStream {
-    epilogue_hooks_macro(attr, item, Position::Epilogue)
+    epilogue_hooks_macro(attr.into(), item.into(), Position::Epilogue).into()
 }
 
 /// Extracts the raw request body into a specified variable.
@@ -2209,7 +2211,7 @@ pub fn epilogue_hooks(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_body(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_body_macro(attr, item, Position::Prologue)
+    request_body_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Parses the request body as JSON into a specified variable and type with panic on parsing failure.
@@ -2297,7 +2299,7 @@ pub fn request_body(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_body_json_result(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_body_json_result_macro(attr, item, Position::Prologue)
+    request_body_json_result_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Parses the request body as JSON into a specified variable and type with panic on parsing failure.
@@ -2389,7 +2391,7 @@ pub fn request_body_json_result(attr: TokenStream, item: TokenStream) -> TokenSt
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_body_json(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_body_json_macro(attr, item, Position::Prologue)
+    request_body_json_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific attribute value into a variable wrapped in Option type.
@@ -2470,7 +2472,7 @@ pub fn request_body_json(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_get_attribute(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_attribute_macro(attr, item, Position::Prologue)
+    try_get_attribute_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific attribute value into a variable with panic on missing value.
@@ -2555,7 +2557,7 @@ pub fn try_get_attribute(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn attribute(attr: TokenStream, item: TokenStream) -> TokenStream {
-    attribute_macro(attr, item, Position::Prologue)
+    attribute_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts all attributes into a ThreadSafeAttributeStore variable.
@@ -2626,7 +2628,7 @@ pub fn attribute(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn attributes(attr: TokenStream, item: TokenStream) -> TokenStream {
-    attributes_macro(attr, item, Position::Prologue)
+    attributes_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts panic data into a variable wrapped in Option type.
@@ -2698,7 +2700,7 @@ pub fn attributes(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_get_task_panic_data(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_task_panic_data_macro(attr, item, Position::Prologue)
+    try_get_task_panic_data_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts panic data into a variable with panic on missing value.
@@ -2774,7 +2776,7 @@ pub fn try_get_task_panic_data(attr: TokenStream, item: TokenStream) -> TokenStr
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn task_panic_data(attr: TokenStream, item: TokenStream) -> TokenStream {
-    task_panic_data_macro(attr, item, Position::Prologue)
+    task_panic_data_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts request error data into a variable wrapped in Option type.
@@ -2846,7 +2848,7 @@ pub fn task_panic_data(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_get_request_error_data(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_request_error_data_macro(attr, item, Position::Prologue)
+    try_get_request_error_data_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts request error data into a variable with panic on missing value.
@@ -2922,7 +2924,7 @@ pub fn try_get_request_error_data(attr: TokenStream, item: TokenStream) -> Token
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_error_data(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_error_data_macro(attr, item, Position::Prologue)
+    request_error_data_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific route parameter into a variable wrapped in Option type.
@@ -2994,7 +2996,7 @@ pub fn request_error_data(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_get_route_param(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_route_param_macro(attr, item, Position::Prologue)
+    try_get_route_param_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific route parameter into a variable with panic on missing value.
@@ -3071,7 +3073,7 @@ pub fn try_get_route_param(attr: TokenStream, item: TokenStream) -> TokenStream 
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn route_param(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route_param_macro(attr, item, Position::Prologue)
+    route_param_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts all route parameters into a collection variable.
@@ -3142,7 +3144,7 @@ pub fn route_param(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn route_params(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route_params_macro(attr, item, Position::Prologue)
+    route_params_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific request query parameter into a variable wrapped in Option type.
@@ -3197,7 +3199,7 @@ pub fn route_params(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_get_request_query(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_request_query_macro(attr, item, Position::Prologue)
+    try_get_request_query_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific request query parameter into a variable with panic on missing value.
@@ -3256,7 +3258,7 @@ pub fn try_get_request_query(attr: TokenStream, item: TokenStream) -> TokenStrea
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_query(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_query_macro(attr, item, Position::Prologue)
+    request_query_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts all request query parameters into a RequestQuerys variable.
@@ -3310,7 +3312,7 @@ pub fn request_query(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_querys(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_querys_macro(attr, item, Position::Prologue)
+    request_querys_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific HTTP request header into a variable wrapped in Option type.
@@ -3363,7 +3365,7 @@ pub fn request_querys(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_get_request_header(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_request_header_macro(attr, item, Position::Prologue)
+    try_get_request_header_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific HTTP request header into a variable with panic on missing value.
@@ -3420,7 +3422,7 @@ pub fn try_get_request_header(attr: TokenStream, item: TokenStream) -> TokenStre
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_header(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_header_macro(attr, item, Position::Prologue)
+    request_header_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts all HTTP request headers into a collection variable.
@@ -3472,7 +3474,7 @@ pub fn request_header(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_headers(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_headers_macro(attr, item, Position::Prologue)
+    request_headers_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific cookie value or all cookies into a variable wrapped in Option type.
@@ -3524,7 +3526,7 @@ pub fn request_headers(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_get_request_cookie(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_get_request_cookie_macro(attr, item, Position::Prologue)
+    try_get_request_cookie_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts a specific cookie value or all cookies into a variable with panic on missing value.
@@ -3580,7 +3582,7 @@ pub fn try_get_request_cookie(attr: TokenStream, item: TokenStream) -> TokenStre
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_cookie(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_cookie_macro(attr, item, Position::Prologue)
+    request_cookie_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts all cookies as a raw string into a variable.
@@ -3649,7 +3651,7 @@ pub fn request_cookie(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_cookies(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_cookies_macro(attr, item, Position::Prologue)
+    request_cookies_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts the HTTP request version into a variable.
@@ -3698,7 +3700,7 @@ pub fn request_cookies(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_version(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_version_macro(attr, item, Position::Prologue)
+    request_version_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Extracts the HTTP request path into a variable.
@@ -3747,7 +3749,7 @@ pub fn request_version(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_path(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_path_macro(attr, item, Position::Prologue)
+    request_path_macro(attr.into(), item.into(), Position::Prologue).into()
 }
 
 /// Creates a new instance of a specified type with a given variable name.
@@ -3813,7 +3815,7 @@ pub fn request_path(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn hyperlane(attr: TokenStream, item: TokenStream) -> TokenStream {
-    hyperlane_macro(attr, item)
+    hyperlane_macro(attr.into(), item.into()).into()
 }
 
 /// Registers a function as a route handler.
@@ -3858,7 +3860,7 @@ pub fn hyperlane(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
-    route_macro(attr, item)
+    route_macro(attr.into(), item.into()).into()
 }
 
 /// Registers a function as a request middleware.
@@ -3907,7 +3909,7 @@ pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_middleware_macro(attr, item)
+    request_middleware_macro(attr.into(), item.into()).into()
 }
 
 /// Registers a function as a response middleware.
@@ -3951,7 +3953,7 @@ pub fn request_middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn response_middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
-    response_middleware_macro(attr, item)
+    response_middleware_macro(attr.into(), item.into()).into()
 }
 
 /// Registers a function as a panic hook.
@@ -3998,7 +4000,7 @@ pub fn response_middleware(attr: TokenStream, item: TokenStream) -> TokenStream 
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn task_panic(attr: TokenStream, item: TokenStream) -> TokenStream {
-    task_panic_macro(attr, item)
+    task_panic_macro(attr.into(), item.into()).into()
 }
 
 /// Registers a function as a request error hook.
@@ -4045,7 +4047,7 @@ pub fn task_panic(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn request_error(attr: TokenStream, item: TokenStream) -> TokenStream {
-    request_error_macro(attr, item)
+    request_error_macro(attr.into(), item.into()).into()
 }
 
 /// Injects a list of macros before the decorated function.
@@ -4082,7 +4084,7 @@ pub fn request_error(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn prologue_macros(attr: TokenStream, item: TokenStream) -> TokenStream {
-    prologue_macros_macro(attr, item)
+    prologue_macros_macro(attr.into(), item.into()).into()
 }
 
 /// Injects a list of macros after the decorated function.
@@ -4119,7 +4121,7 @@ pub fn prologue_macros(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn epilogue_macros(attr: TokenStream, item: TokenStream) -> TokenStream {
-    epilogue_macros_macro(attr, item)
+    epilogue_macros_macro(attr.into(), item.into()).into()
 }
 
 /// Automatically tries to send data via stream after function execution.
@@ -4189,7 +4191,7 @@ pub fn epilogue_macros(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_send(attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_send_macro(attr, item, Position::Epilogue)
+    try_send_macro(attr.into(), item.into(), Position::Epilogue).into()
 }
 
 /// Automatically sends data via stream after function execution.
@@ -4263,7 +4265,7 @@ pub fn try_send(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn send(attr: TokenStream, item: TokenStream) -> TokenStream {
-    send_macro(attr, item, Position::Epilogue)
+    send_macro(attr.into(), item.into(), Position::Epilogue).into()
 }
 
 /// Tries to flush the response stream after function execution.
@@ -4311,7 +4313,7 @@ pub fn send(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn try_flush(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    try_flush_macro(item, Position::Prologue)
+    try_flush_macro(item.into(), Position::Prologue).into()
 }
 
 /// Flushes the response stream after function execution.
@@ -4363,7 +4365,7 @@ pub fn try_flush(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn flush(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    flush_macro(item, Position::Prologue)
+    flush_macro(item.into(), Position::Prologue).into()
 }
 
 /// Generates a context reference binding statement.
@@ -4473,7 +4475,7 @@ pub fn flush(_attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   that was previously converted from a reference and is managed by the runtime.
 #[proc_macro]
 pub fn context(input: TokenStream) -> TokenStream {
-    context_macro(input)
+    context_macro(input.into()).into()
 }
 
 /// Imports a path anonymously at the top of the decorated function body.
@@ -4533,5 +4535,25 @@ pub fn context(input: TokenStream) -> TokenStream {
 /// - `TokenStream` - The expanded token stream.
 #[proc_macro_attribute]
 pub fn import(attr: TokenStream, item: TokenStream) -> TokenStream {
-    import_macro(attr, item)
+    import_macro(attr.into(), item.into()).into()
+}
+
+/// Registers compile-time OpenAPI 3.1.0 endpoint metadata with zero runtime overhead.
+///
+/// This attribute macro inspects `impl ServerHook`, `struct`, or `fn` items—automatically
+/// extracting route paths from `#[route(...)]`, doc comments, HTTP method guards, parameter
+/// extractors, JSON body extractors, and response status codes—and registers a static
+/// `OpenApiEndpointMeta` entry via `inventory::submit!` without modifying runtime execution.
+///
+/// # Arguments
+///
+/// - `TokenStream` - Optional OpenAPI metadata overrides (`path`, `method`, `methods`, `summary`, `description`, `operation_id`, `tag`, `tags`, `deprecated`, `param`, `response`, `request_body`).
+/// - `TokenStream` - The decorated `impl ServerHook`, `struct`, or `fn` item.
+///
+/// # Returns
+///
+/// - `TokenStream` - The original item unchanged plus static OpenAPI inventory registration.
+#[proc_macro_attribute]
+pub fn openapi(attr: TokenStream, item: TokenStream) -> TokenStream {
+    openapi_macro(attr.into(), item.into()).into()
 }

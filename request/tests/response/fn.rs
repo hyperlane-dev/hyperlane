@@ -196,3 +196,62 @@ fn test_response_debug_lists_status() {
     assert!(debugged.contains("200"));
     assert!(debugged.contains("OK"));
 }
+
+#[test]
+fn test_response_from_bytes_parsing_edge_cases_and_helpers() {
+    let ws_only: HttpResponse = HttpResponse::from_bytes(b" \t \r\n\r\n");
+    assert_eq!(ws_only.get_status_code(), HttpStatus::Unknown.code());
+    assert_eq!(ws_only.get_reason_phrase(), "Unknown");
+    let leading_tab: HttpResponse = HttpResponse::from_bytes(b" \tHTTP/1.0\t200\tOK \t\r\n\r\n");
+    assert_eq!(*leading_tab.get_version(), HttpVersion::Http1_0);
+    assert_eq!(leading_tab.get_status_code(), 200);
+    assert_eq!(leading_tab.get_reason_phrase(), "OK");
+    let h2_resp: HttpResponse = HttpResponse::from_bytes(b"HTTP/2 200 OK");
+    assert_eq!(*h2_resp.get_version(), HttpVersion::Http2);
+    assert_eq!(h2_resp.get_status_code(), 200);
+    assert!(h2_resp.get_headers().is_empty());
+    let bad_code: HttpResponse = HttpResponse::from_bytes(b"HTTP/1.1 20x OK\r\n\r\n");
+    assert_eq!(bad_code.get_status_code(), HttpStatus::Unknown.code());
+    let overflow_code: HttpResponse =
+        HttpResponse::from_bytes(b"HTTP/1.1 99999999999999999999999999 OK\r\n\r\n");
+    assert_eq!(overflow_code.get_status_code(), HttpStatus::Unknown.code());
+    let multi_space: HttpResponse = HttpResponse::from_bytes(b"HTTP/1.1 502 Bad  Gateway\r\n\r\n");
+    assert_eq!(multi_space.get_reason_phrase(), "Bad Gateway");
+    let tab_reason: HttpResponse = HttpResponse::from_bytes(b"HTTP/1.1 502 Bad\tGateway\r\n\r\n");
+    assert_eq!(tab_reason.get_reason_phrase(), "Bad Gateway");
+    let bad_utf8_reason: HttpResponse = HttpResponse::from_bytes(b"HTTP/1.1 200 \xff\r\n\r\n");
+    assert_eq!(bad_utf8_reason.get_reason_phrase(), "\u{fffd}");
+    let no_final_crlf: HttpResponse = HttpResponse::from_bytes(
+        b"HTTP/1.1 200 OK\r\nMalformedHeader\r\n: val\r\nX-NoSpace:abc\r\nX-Bin: \xff\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-Tail: last",
+    );
+    assert_eq!(no_final_crlf.get_header("x-nospace"), Some("abc"));
+    assert_eq!(no_final_crlf.get_header("x-tail"), Some("last"));
+    assert!(no_final_crlf.get_header("x-bin").is_none());
+    assert_eq!(no_final_crlf.set_cookies(), vec!["a=1", "b=2"]);
+    let trailing_crlf_body: HttpResponse =
+        HttpResponse::from_bytes(b"HTTP/1.1 200 OK\r\n\r\nline1\r\n");
+    assert_eq!(trailing_crlf_body.bytes(), b"line1");
+    let long_key_upper: String = format!("X-{}", "A".repeat(70));
+    let long_key_lower: String = long_key_upper.to_ascii_lowercase();
+    let mut long_headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    long_headers.insert(long_key_lower, "found".to_owned());
+    let mut long_resp: HttpResponse = HttpResponse::default();
+    long_resp.set_headers(long_headers);
+    assert_eq!(long_resp.get_header(&long_key_upper), Some("found"));
+    assert!(long_resp.set_cookies().is_empty());
+    let mut cookie_headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    cookie_headers.insert("set-cookie".to_owned(), "\n=noname\nsid=ok".to_owned());
+    let mut cookie_resp: HttpResponse = HttpResponse::default();
+    cookie_resp.set_headers(cookie_headers);
+    let parsed_cookies: HashMapXxHash3_64<String, String> = cookie_resp.try_get_cookies().unwrap();
+    assert_eq!(parsed_cookies.len(), 1);
+    assert_eq!(parsed_cookies.get("sid").map(String::as_str), Some("ok"));
+    let compressed: Vec<u8> = Compress::Gzip.encode(b"compressed-body", 4096).into_owned();
+    let mut gzip_headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    gzip_headers.insert("content-encoding".to_owned(), "gzip".to_owned());
+    let mut gzip_resp: HttpResponse = HttpResponse::default();
+    gzip_resp.set_headers(gzip_headers);
+    gzip_resp.set_body(compressed);
+    gzip_resp.decode_in_place(4096);
+    assert_eq!(gzip_resp.bytes(), b"compressed-body");
+}

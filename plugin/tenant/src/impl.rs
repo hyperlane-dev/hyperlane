@@ -58,7 +58,7 @@ impl TenantContext {
     /// - `Option<Self>` - Resolved tenant context, if present.
     #[inline]
     pub fn from_context(ctx: &Context) -> Option<Self> {
-        ctx.try_get_attribute::<Self, _>(ATTR_TENANT_CONTEXT)
+        find_tenant_context_ref(ctx).cloned()
     }
 }
 
@@ -234,6 +234,8 @@ impl TenantPlugin {
                         }),
                     ],
                 );
+            } else {
+                let _: Option<[ArcAnySendSync; 4]> = prebuilt_contexts.remove(rec.get_id());
             }
             registry.insert(rec.get_id().clone(), rec.clone());
         }
@@ -306,18 +308,68 @@ impl TenantPlugin {
     /// - `ArcAnySendSync` - Shared [`TenantContext`] attribute value.
     #[inline(always)]
     fn put_tenant_arc(ctx: &mut Context, arc: ArcAnySendSync) {
-        if let Some(slot) = ctx
-            .get_mut_attributes()
-            .get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if !attrs.is_empty()
+            && let Some(slot) = attrs.get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
         {
             *slot = arc;
             return;
         }
-        ctx.get_mut_attributes()
-            .insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), arc);
+        attrs.insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), arc);
     }
 
-    /// Attempts to resolve and attach [`TenantContext`] synchronously without cloning static strings or spawning futures.
+    /// Extracts the raw tenant identifier and matching [`TenantSource`] from `request`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - Compiled tenant plugin instance.
+    /// - `&'a Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(&'a str, TenantSource)>` - Validated tenant slice and extraction source.
+    #[inline(always)]
+    fn extract_tenant<'a>(&'a self, request: &'a Request) -> Option<(&'a str, TenantSource)> {
+        let Self {
+            config,
+            header_lower,
+            dot_base_domain,
+            normalized_path_prefix,
+            ..
+        } = self;
+        let headers: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_headers();
+        if !headers.is_empty() {
+            if !header_lower.is_empty()
+                && let Some(val) = headers
+                    .get(header_lower.as_str())
+                    .and_then(|vals: &VecDeque<String>| vals.back())
+            {
+                let trimmed: &str = val.trim();
+                if is_valid_tenant_id(trimmed) {
+                    return Some((trimmed, TenantSource::Header));
+                }
+            }
+            if let Some(dot_base) = dot_base_domain
+                && let Some(host_val) = headers
+                    .get(HOST)
+                    .and_then(|vals: &VecDeque<String>| vals.back())
+                && let Some(sub) = extract_subdomain(host_val, dot_base)
+            {
+                return Some((sub, TenantSource::Subdomain));
+            }
+        }
+        if let Some(prefix) = normalized_path_prefix
+            && let Some(seg) = extract_path_tenant(request.get_path(), prefix)
+        {
+            return Some((seg, TenantSource::PathPrefix));
+        }
+        if let Some(default_id) = config.try_get_default_tenant() {
+            return Some((default_id.as_str(), TenantSource::Default));
+        }
+        None
+    }
+
+    /// Attempts to resolve and attach [`TenantContext`] synchronously including custom [`TenantResolver`] lookups.
     ///
     /// # Arguments
     ///
@@ -325,89 +377,77 @@ impl TenantPlugin {
     ///
     /// # Returns
     ///
-    /// - `Option<Status>` - `Some(Status::Continue)` when exempt or resolved synchronously; `None` on rejection or custom resolver.
+    /// - `Option<Status>` - `Some(Status::Continue)` when exempt or resolved synchronously; `None` after stashing rejection kind.
     #[inline]
     pub(crate) fn try_resolve_into_context_sync(&self, ctx: &mut Context) -> Option<Status> {
         let Self {
             config,
-            header_lower,
-            dot_base_domain,
-            normalized_path_prefix,
             exempt_prefixes,
             registry,
             prebuilt_contexts,
             resolver,
             ..
         } = self;
-        let outcome: Option<Result<Option<ArcAnySendSync>, TenantContext>> = {
+        let outcome: SyncTenantOutcome = {
             let request: &Request = ctx.get_request();
             let path: &str = request.get_path();
-            if exempt_prefixes
-                .iter()
-                .any(|p: &String| path_matches_prefix(path, p))
+            if !exempt_prefixes.is_empty()
+                && exempt_prefixes
+                    .iter()
+                    .any(|p: &String| path_matches_prefix(path, p))
             {
-                Some(Ok(None))
-            } else {
-                let extracted: Option<(&str, TenantSource)> = if !header_lower.is_empty()
-                    && let Some(val) = request
-                        .get_headers()
-                        .get(header_lower.as_str())
-                        .and_then(|vals: &VecDeque<String>| vals.back())
-                    && is_valid_tenant_id(val.trim())
+                SyncTenantOutcome::Exempt
+            } else if let Some((tenant_id, source)) = self.extract_tenant(request) {
+                if let Some(arcs) = prebuilt_contexts.get(tenant_id) {
+                    let source_idx: usize = match source {
+                        TenantSource::Header => 0,
+                        TenantSource::Subdomain => 1,
+                        TenantSource::PathPrefix => 2,
+                        TenantSource::Default => 3,
+                    };
+                    SyncTenantOutcome::Prebuilt(Arc::clone(&arcs[source_idx]))
+                } else if registry.contains_key(tenant_id) {
+                    SyncTenantOutcome::Reject(TenantRejectKind::Suspended)
+                } else if let Some(custom) = resolver
+                    && let Some(rec) = custom.resolve(tenant_id)
                 {
-                    Some((val.trim(), TenantSource::Header))
-                } else if let Some(dot_base) = dot_base_domain
-                    && let Some(host_val) = request
-                        .get_headers()
-                        .get(HOST)
-                        .and_then(|vals: &VecDeque<String>| vals.back())
-                    && let Some(sub) = extract_subdomain(host_val, dot_base)
-                {
-                    Some((sub, TenantSource::Subdomain))
-                } else if let Some(prefix) = normalized_path_prefix
-                    && let Some(seg) = extract_path_tenant(path, prefix)
-                {
-                    Some((seg, TenantSource::PathPrefix))
-                } else if let Some(default_id) = config.try_get_default_tenant() {
-                    Some((default_id.as_str(), TenantSource::Default))
-                } else {
-                    None
-                };
-                if let Some((tenant_id, source)) = extracted {
-                    if let Some(arcs) = prebuilt_contexts.get(tenant_id) {
-                        let source_idx: usize = match source {
-                            TenantSource::Header => 0,
-                            TenantSource::Subdomain => 1,
-                            TenantSource::PathPrefix => 2,
-                            TenantSource::Default => 3,
-                        };
-                        Some(Ok(Some(Arc::clone(&arcs[source_idx]))))
-                    } else if registry.contains_key(tenant_id)
-                        || resolver.is_some()
-                        || config.get_require_known()
-                    {
-                        None
-                    } else {
-                        Some(Err(TenantContext {
-                            tenant_id: tenant_id.to_owned(),
-                            plan: String::new(),
+                    let TenantRecord { id, status, plan }: TenantRecord = rec;
+                    match status {
+                        TenantStatus::Active => SyncTenantOutcome::Dynamic(TenantContext {
+                            tenant_id: id,
+                            plan,
                             source,
-                        }))
+                        }),
+                        TenantStatus::Suspended => {
+                            SyncTenantOutcome::Reject(TenantRejectKind::Suspended)
+                        }
                     }
+                } else if config.get_require_known() {
+                    SyncTenantOutcome::Reject(TenantRejectKind::Unknown)
                 } else {
-                    None
+                    SyncTenantOutcome::Dynamic(TenantContext {
+                        tenant_id: tenant_id.to_owned(),
+                        plan: String::new(),
+                        source,
+                    })
                 }
+            } else {
+                SyncTenantOutcome::Reject(TenantRejectKind::Missing)
             }
         };
-        match outcome? {
-            Ok(Some(arc)) => {
+        match outcome {
+            SyncTenantOutcome::Exempt => Some(Status::Continue),
+            SyncTenantOutcome::Prebuilt(arc) => {
                 Self::put_tenant_arc(ctx, arc);
                 Some(Status::Continue)
             }
-            Ok(None) => Some(Status::Continue),
-            Err(dynamic_ctx) => {
-                Self::put_tenant_arc(ctx, Arc::new(dynamic_ctx));
+            SyncTenantOutcome::Dynamic(dynamic_ctx) => {
+                ctx.set_attribute(ATTR_TENANT_CONTEXT, dynamic_ctx);
                 Some(Status::Continue)
+            }
+            SyncTenantOutcome::Reject(kind) => {
+                store_tenant_reject(ctx, kind);
+                None
             }
         }
     }
@@ -425,47 +465,20 @@ impl TenantPlugin {
     pub fn resolve(&self, request: &Request) -> TenantResolution {
         let Self {
             config,
-            header_lower,
-            dot_base_domain,
-            normalized_path_prefix,
             exempt_prefixes,
             registry,
             resolver,
             ..
         } = self;
         let path: &str = request.get_path();
-        if exempt_prefixes
-            .iter()
-            .any(|p: &String| path_matches_prefix(path, p))
+        if !exempt_prefixes.is_empty()
+            && exempt_prefixes
+                .iter()
+                .any(|p: &String| path_matches_prefix(path, p))
         {
             return TenantResolution::Exempt;
         }
-        let extracted: Option<(&str, TenantSource)> = if !header_lower.is_empty()
-            && let Some(val) = request
-                .get_headers()
-                .get(header_lower.as_str())
-                .and_then(|vals: &VecDeque<String>| vals.back())
-            && is_valid_tenant_id(val.trim())
-        {
-            Some((val.trim(), TenantSource::Header))
-        } else if let Some(dot_base) = dot_base_domain
-            && let Some(host_val) = request
-                .get_headers()
-                .get(HOST)
-                .and_then(|vals: &VecDeque<String>| vals.back())
-            && let Some(sub) = extract_subdomain(host_val, dot_base)
-        {
-            Some((sub, TenantSource::Subdomain))
-        } else if let Some(prefix) = normalized_path_prefix
-            && let Some(seg) = extract_path_tenant(path, prefix)
-        {
-            Some((seg, TenantSource::PathPrefix))
-        } else if let Some(default_id) = config.try_get_default_tenant() {
-            Some((default_id.as_str(), TenantSource::Default))
-        } else {
-            None
-        };
-        let Some((tenant_id, source)) = extracted else {
+        let Some((tenant_id, source)) = self.extract_tenant(request) else {
             return TenantResolution::Missing;
         };
         if let Some(rec) = registry.get(tenant_id) {
@@ -481,10 +494,11 @@ impl TenantPlugin {
         if let Some(custom) = resolver
             && let Some(rec) = custom.resolve(tenant_id)
         {
-            return match rec.get_status() {
+            let TenantRecord { id, status, plan }: TenantRecord = rec;
+            return match status {
                 TenantStatus::Active => TenantResolution::Resolved(TenantContext {
-                    tenant_id: rec.get_id().clone(),
-                    plan: rec.get_plan().clone(),
+                    tenant_id: id,
+                    plan,
                     source,
                 }),
                 TenantStatus::Suspended => TenantResolution::Suspended,
@@ -553,6 +567,21 @@ impl ServerHook for TenantHook {
         let Some(plugin) = TenantPlugin::get() else {
             return Status::Continue;
         };
+        if let Some(reject_kind) = take_tenant_reject(ctx) {
+            let TenantPlugin {
+                missing_wire,
+                unknown_wire,
+                suspended_wire,
+                ..
+            } = plugin;
+            let wire: &Vec<u8> = match reject_kind {
+                TenantRejectKind::Missing => missing_wire,
+                TenantRejectKind::Unknown => unknown_wire,
+                TenantRejectKind::Suspended => suspended_wire,
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return Status::Reject;
+        }
         match plugin.resolve(ctx.get_request()) {
             TenantResolution::Exempt => Status::Continue,
             TenantResolution::Resolved(tenant_ctx) => {

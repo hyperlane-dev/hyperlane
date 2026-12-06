@@ -95,8 +95,6 @@ pub(crate) struct WsHeartbeatWheel {
     pub(crate) buckets: Box<[Sender<u64>]>,
     /// Rotating phase cursor advanced once per step by the shared background ticker task.
     pub(crate) phase: AtomicUsize,
-    /// Indicates whether the background ticker task is still running.
-    pub(crate) alive: AtomicBool,
 }
 
 /// Partial WebSocket input that must survive selection of an outbound message.

@@ -316,3 +316,260 @@ fn from_accept_encoding_ignores_unknown_parameters() {
         Some(Compress::Gzip)
     );
 }
+
+#[test]
+fn compress_full_branch_and_encode_into_coverage() {
+    assert_eq!("x-gzip".parse::<Compress>().unwrap(), Compress::Gzip);
+    assert_eq!("X-GZIP".parse::<Compress>().unwrap(), Compress::Gzip);
+    assert_eq!(
+        Compress::from_accept_encoding("a, zz, foobar, unknown, x-gzip;flag;q=0.5"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(Compress::from_accept_encoding("gzip;q=0."), None);
+    assert_eq!(Compress::from_accept_encoding("gzip;q=0.a"), None);
+    assert_eq!(
+        Compress::from_accept_encoding("gzip;q=0.25"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(Compress::from_accept_encoding("gzip;q=0.a5"), None);
+    assert_eq!(Compress::from_accept_encoding("gzip;q=0.2a"), None);
+    assert_eq!(
+        Compress::from_accept_encoding("gzip;q=0.255"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(Compress::from_accept_encoding("gzip;q=0.a55"), None);
+    assert_eq!(Compress::from_accept_encoding("gzip;q=0.2a5"), None);
+    assert_eq!(Compress::from_accept_encoding("gzip;q=0.25a"), None);
+    assert_eq!(
+        Compress::from_accept_encoding("gzip;q=1.000"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(Compress::from_accept_encoding("gzip;q=1.0000"), None);
+    let mut mixed_headers: HashMap<String, String, BuildHasherDefault<XxHash3_64>> =
+        HashMap::with_hasher(BuildHasherDefault::default());
+    mixed_headers.insert("Content-Encoding".to_owned(), "br".to_owned());
+    assert_eq!(Compress::from(&mixed_headers), Compress::Br);
+    let payload: Vec<u8> = b"hyperlane encode_into test payload ".repeat(1200);
+    for variant in [
+        Compress::Gzip,
+        Compress::Deflate,
+        Compress::Br,
+        Compress::Unknown,
+    ] {
+        let mut buf: Vec<u8> = Vec::new();
+        assert!(variant.encode_into(&payload, &mut buf));
+        let decoded: Cow<'_, [u8]> = variant.decode(&buf, 65_536);
+        assert_eq!(*decoded, payload);
+    }
+    assert!(Compress::Deflate.decode(&[], 1024).is_empty());
+    assert!(Compress::Br.decode(&[], 1024).is_empty());
+    let truncated_deflate: Vec<u8> = {
+        let full: Cow<'_, [u8]> = Compress::Deflate.encode(b"truncated stream test", 1024);
+        full[..full.len() - 1].to_vec()
+    };
+    assert!(
+        Compress::Deflate
+            .decode(&truncated_deflate, 1024)
+            .is_empty()
+    );
+    let mut incompressible: Vec<u8> = Vec::with_capacity(96_000);
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for _ in 0..96_000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        incompressible.push((state >> 32) as u8);
+    }
+    let br_large: Cow<'_, [u8]> = Compress::Br.encode(&incompressible, 16);
+    assert_eq!(*Compress::Br.decode(&br_large, 16), incompressible);
+    let def_large: Cow<'_, [u8]> = Compress::Deflate.encode(&incompressible, 16);
+    assert_eq!(*Compress::Deflate.decode(&def_large, 16), incompressible);
+}
+
+#[test]
+fn gzip_header_flags_and_error_branches_are_covered() {
+    let payload: &[u8] = b"gzip optional header fields test";
+    let raw_deflate: Cow<'_, [u8]> = Compress::Deflate.encode(payload, 1024);
+    let mut payload_crc: Crc = Crc::new();
+    payload_crc.update(payload);
+    let trailer_crc: [u8; 4] = payload_crc.sum().to_le_bytes();
+    let trailer_isize: [u8; 4] = (payload.len() as u32).to_le_bytes();
+    let mut full_header_gz: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x1e, 0, 0, 0, 0, 0, 255];
+    full_header_gz.extend_from_slice(&3u16.to_le_bytes());
+    full_header_gz.extend_from_slice(b"abc");
+    full_header_gz.extend_from_slice(b"file.txt\0");
+    full_header_gz.extend_from_slice(b"comment\0");
+    let mut hcrc: Crc = Crc::new();
+    hcrc.update(&full_header_gz);
+    full_header_gz.extend_from_slice(&(hcrc.sum() as u16).to_le_bytes());
+    full_header_gz.extend_from_slice(&raw_deflate);
+    full_header_gz.extend_from_slice(&trailer_crc);
+    full_header_gz.extend_from_slice(&trailer_isize);
+    assert_eq!(&*Compress::Gzip.decode(&full_header_gz, 1024), payload);
+    let mut multi: Vec<u8> = full_header_gz.clone();
+    multi.extend_from_slice(&full_header_gz);
+    let mut expected_multi: Vec<u8> = payload.to_vec();
+    expected_multi.extend_from_slice(payload);
+    assert_eq!(*Compress::Gzip.decode(&multi, 1024), expected_multi);
+    let mut short_second: Vec<u8> = full_header_gz.clone();
+    short_second.extend_from_slice(&[0x1f, 0x8b, 0x08]);
+    assert!(Compress::Gzip.decode(&short_second, 1024).is_empty());
+    let mut bad_id1: Vec<u8> = full_header_gz.clone();
+    bad_id1[0] = 0x00;
+    assert!(Compress::Gzip.decode(&bad_id1, 1024).is_empty());
+    let mut bad_id2: Vec<u8> = full_header_gz.clone();
+    bad_id2[1] = 0x00;
+    assert!(Compress::Gzip.decode(&bad_id2, 1024).is_empty());
+    let mut bad_method: Vec<u8> = full_header_gz.clone();
+    bad_method[2] = 0x09;
+    assert!(Compress::Gzip.decode(&bad_method, 1024).is_empty());
+    let mut bad_reserved: Vec<u8> = full_header_gz.clone();
+    bad_reserved[3] = 0x20;
+    assert!(Compress::Gzip.decode(&bad_reserved, 1024).is_empty());
+    let mut trunc_fextra_len: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 255, 0];
+    let mut pad_first: Vec<u8> = Compress::Gzip.encode(b"ok", 64).into_owned();
+    pad_first.extend_from_slice(&trunc_fextra_len);
+    assert!(Compress::Gzip.decode(&pad_first, 1024).is_empty());
+    trunc_fextra_len.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(Compress::Gzip.decode(&trunc_fextra_len, 1024).is_empty());
+    let no_nul_fname: Vec<u8> = vec![
+        0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 255, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h',
+    ];
+    assert!(Compress::Gzip.decode(&no_nul_fname, 1024).is_empty());
+    let no_nul_fcomment: Vec<u8> = vec![
+        0x1f, 0x8b, 0x08, 0x10, 0, 0, 0, 0, 0, 255, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h',
+    ];
+    assert!(Compress::Gzip.decode(&no_nul_fcomment, 1024).is_empty());
+    let mut trunc_fhcrc: Vec<u8> = Compress::Gzip.encode(b"ok", 64).into_owned();
+    trunc_fhcrc.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x02, 0, 0, 0, 0, 0, 255, 0x01]);
+    assert!(Compress::Gzip.decode(&trunc_fhcrc, 1024).is_empty());
+    let mut bad_fhcrc: Vec<u8> = full_header_gz.clone();
+    let fhcrc_pos: usize = 10 + 2 + 3 + 9 + 8;
+    bad_fhcrc[fhcrc_pos] ^= 0xff;
+    assert!(Compress::Gzip.decode(&bad_fhcrc, 1024).is_empty());
+    let mut trunc_trailer: Vec<u8> = full_header_gz.clone();
+    trunc_trailer.pop();
+    assert!(Compress::Gzip.decode(&trunc_trailer, 1024).is_empty());
+    let mut bad_crc: Vec<u8> = full_header_gz.clone();
+    let len_gz: usize = bad_crc.len();
+    bad_crc[len_gz - 8] ^= 0xff;
+    assert!(Compress::Gzip.decode(&bad_crc, 1024).is_empty());
+    let mut bad_isize: Vec<u8> = full_header_gz.clone();
+    bad_isize[len_gz - 1] ^= 0xff;
+    assert!(Compress::Gzip.decode(&bad_isize, 1024).is_empty());
+}
+
+#[test]
+fn brotli_allocator_all_types_and_pool_bounds() {
+    let mut pool: Box<BrotliBufferPool> = Box::default();
+    let mut alloc: BrotliPoolPtr = brotli::BrotliPoolPtr {
+        pool: pool.as_mut(),
+    };
+    let empty_u8: PooledSlice<u8> = Allocator::<u8>::alloc_cell(&mut alloc, 0);
+    assert!(empty_u8.slice().is_empty());
+    Allocator::<u8>::free_cell(&mut alloc, empty_u8);
+    let exact_a: PooledSlice<u8> = Allocator::<u8>::alloc_cell(&mut alloc, 64);
+    Allocator::<u8>::free_cell(&mut alloc, exact_a);
+    let exact_b: PooledSlice<u8> = Allocator::<u8>::alloc_cell(&mut alloc, 64);
+    Allocator::<u8>::free_cell(&mut alloc, exact_b);
+    let oversized: PooledSlice<u8> = Allocator::<u8>::alloc_cell(&mut alloc, 600_000);
+    Allocator::<u8>::free_cell(&mut alloc, oversized);
+    let mut pool_fill: Vec<PooledSlice<u16>> = Vec::new();
+    for _ in 0..20 {
+        pool_fill.push(Allocator::<u16>::alloc_cell(&mut alloc, 16));
+    }
+    for cell in pool_fill {
+        Allocator::<u16>::free_cell(&mut alloc, cell);
+    }
+    let s_i32: PooledSlice<i32> = Allocator::<i32>::alloc_cell(&mut alloc, 8);
+    Allocator::<i32>::free_cell(&mut alloc, s_i32);
+    let s_u32: PooledSlice<u32> = Allocator::<u32>::alloc_cell(&mut alloc, 8);
+    Allocator::<u32>::free_cell(&mut alloc, s_u32);
+    let s_u64: PooledSlice<u64> = Allocator::<u64>::alloc_cell(&mut alloc, 8);
+    Allocator::<u64>::free_cell(&mut alloc, s_u64);
+    let s_cmd: PooledSlice<Command> = Allocator::<Command>::alloc_cell(&mut alloc, 4);
+    Allocator::<Command>::free_cell(&mut alloc, s_cmd);
+    let s_flt: PooledSlice<floatX> = Allocator::<floatX>::alloc_cell(&mut alloc, 4);
+    Allocator::<floatX>::free_cell(&mut alloc, s_flt);
+    let s_v8: PooledSlice<v8> = Allocator::<v8>::alloc_cell(&mut alloc, 4);
+    Allocator::<v8>::free_cell(&mut alloc, s_v8);
+    let s_s16: PooledSlice<s16> = Allocator::<s16>::alloc_cell(&mut alloc, 4);
+    Allocator::<s16>::free_cell(&mut alloc, s_s16);
+    let s_pdf: PooledSlice<PDF> = Allocator::<PDF>::alloc_cell(&mut alloc, 4);
+    Allocator::<PDF>::free_cell(&mut alloc, s_pdf);
+    let s_sc: PooledSlice<StaticCommand> = Allocator::<StaticCommand>::alloc_cell(&mut alloc, 4);
+    Allocator::<StaticCommand>::free_cell(&mut alloc, s_sc);
+    let s_hl: PooledSlice<HistogramLiteral> =
+        Allocator::<HistogramLiteral>::alloc_cell(&mut alloc, 2);
+    Allocator::<HistogramLiteral>::free_cell(&mut alloc, s_hl);
+    let s_hc: PooledSlice<HistogramCommand> =
+        Allocator::<HistogramCommand>::alloc_cell(&mut alloc, 2);
+    Allocator::<HistogramCommand>::free_cell(&mut alloc, s_hc);
+    let s_hd: PooledSlice<HistogramDistance> =
+        Allocator::<HistogramDistance>::alloc_cell(&mut alloc, 2);
+    Allocator::<HistogramDistance>::free_cell(&mut alloc, s_hd);
+    let s_hp: PooledSlice<HistogramPair> = Allocator::<HistogramPair>::alloc_cell(&mut alloc, 2);
+    Allocator::<HistogramPair>::free_cell(&mut alloc, s_hp);
+    let s_ct: PooledSlice<ContextType> = Allocator::<ContextType>::alloc_cell(&mut alloc, 4);
+    Allocator::<ContextType>::free_cell(&mut alloc, s_ct);
+    let s_ht: PooledSlice<HuffmanTree> = Allocator::<HuffmanTree>::alloc_cell(&mut alloc, 4);
+    Allocator::<HuffmanTree>::free_cell(&mut alloc, s_ht);
+    let s_zn: PooledSlice<ZopfliNode> = Allocator::<ZopfliNode>::alloc_cell(&mut alloc, 2);
+    Allocator::<ZopfliNode>::free_cell(&mut alloc, s_zn);
+    let mut cb_pool: Box<BrotliBufferPool> = Box::default();
+    let mut cb_state: BrotliEncoderStateStruct<BrotliPoolPtr> =
+        BrotliEncoderStateStruct::new(brotli::BrotliPoolPtr {
+            pool: cb_pool.as_mut(),
+        });
+    cb_state.params.log_meta_block = true;
+    let mut cb_in_avail: usize = 4;
+    let mut cb_in_off: usize = 0;
+    let mut cb_out_avail: usize = 64;
+    let mut cb_out_off: usize = 0;
+    let mut cb_out: [u8; 64] = [0u8; 64];
+    let mut cb_total: Option<usize> = Some(0);
+    let _: bool = cb_state.compress_stream(
+        BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+        &mut cb_in_avail,
+        b"abcd",
+        &mut cb_in_off,
+        &mut cb_out_avail,
+        &mut cb_out,
+        &mut cb_out_off,
+        &mut cb_total,
+        &mut brotli::noop_metablock_cb,
+    );
+    BrotliEncoderDestroyInstance(&mut cb_state);
+    let mut hc_list: Vec<Vec<HuffmanCode>> = Vec::new();
+    let mut hc_alloc: TypedPoolAlloc<'_, HuffmanCode> =
+        brotli::TypedPoolAlloc { list: &mut hc_list };
+    let s_hcode: PooledSlice<HuffmanCode> = Allocator::<HuffmanCode>::alloc_cell(&mut hc_alloc, 4);
+    Allocator::<HuffmanCode>::free_cell(&mut hc_alloc, s_hcode);
+    let mut small_dup: HashMap<String, String, BuildHasherDefault<XxHash3_64>> =
+        HashMap::with_hasher(BuildHasherDefault::default());
+    small_dup.insert("Content-Encoding".to_owned(), "deflate".to_owned());
+    small_dup.insert("CONTENT-ENCODING".to_owned(), "br".to_owned());
+    small_dup.insert("x-same-len-16-aa".to_owned(), "gzip".to_owned());
+    assert!(matches!(
+        Compress::from(&small_dup),
+        Compress::Deflate | Compress::Br
+    ));
+    small_dup.insert("content-encoding".to_owned(), "gzip".to_owned());
+    assert_eq!(Compress::from(&small_dup), Compress::Gzip);
+    let mut large_hdrs: HashMap<String, String, BuildHasherDefault<XxHash3_64>> =
+        HashMap::with_hasher(BuildHasherDefault::default());
+    for idx in 0..10usize {
+        large_hdrs.insert(format!("x-header-{idx}"), "v".to_owned());
+    }
+    assert_eq!(Compress::from(&large_hdrs), Compress::Unknown);
+    large_hdrs.insert("Content-Encoding".to_owned(), "br".to_owned());
+    assert_eq!(Compress::from(&large_hdrs), Compress::Br);
+    large_hdrs.insert("content-encoding".to_owned(), "gzip".to_owned());
+    assert_eq!(Compress::from(&large_hdrs), Compress::Gzip);
+    let one_mib: Vec<u8> = vec![b'z'; 1 << 20];
+    let one_mib_br: Cow<'_, [u8]> = Compress::Br.encode(&one_mib, 4096);
+    assert_eq!(
+        Compress::Br.decode(&one_mib_br, 4096).as_ref(),
+        one_mib.as_slice()
+    );
+}

@@ -161,10 +161,10 @@ pub fn generate_certificates(target: &Path) -> Result<(), String> {
             return Err(format!("could not create {}: {error}", target.display()));
         }
     }
-    let nonce: u128 = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos(),
-        Err(error) => return Err(format!("could not read the clock: {error}")),
-    };
+    let nonce: u128 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let work: PathBuf = env::temp_dir().join(format!("{CERT_WORK_PREFIX}{}-{nonce}", id()));
     match fs::create_dir(&work) {
         Ok(()) => {}

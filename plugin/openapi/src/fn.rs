@@ -1,5 +1,34 @@
 use super::*;
 
+/// Predicate used by serde to omit `false` boolean fields.
+///
+/// # Arguments
+///
+/// - `&bool` - Reference to boolean flag.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the flag is `false`.
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Builds the default OpenAPI media-type schema entry `{ "schema": { "type": "object" } }`.
+///
+/// # Returns
+///
+/// - `Value` - JSON value describing an object-typed media schema.
+pub(crate) fn default_object_schema() -> Value {
+    let mut inner: Map<String, Value> = Map::new();
+    let _: Option<Value> = inner.insert(
+        OPENAPI_KEY_TYPE.to_owned(),
+        Value::String(OPENAPI_SCHEMA_OBJECT.to_owned()),
+    );
+    let mut outer: Map<String, Value> = Map::new();
+    let _: Option<Value> = outer.insert(OPENAPI_KEY_SCHEMA.to_owned(), Value::Object(inner));
+    Value::Object(outer)
+}
+
 /// Computes a strong quoted `XxHash3_64` ETag for pre-serialized OpenAPI payloads.
 ///
 /// # Arguments
@@ -44,6 +73,84 @@ pub(crate) fn html_escape(input: &str) -> String {
         }
     }
     out
+}
+
+/// Evaluates `If-None-Match` against the precomputed strong `spec_etag` with zero-alloc fast paths.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `&str` - Precomputed strong quoted ETag for the OpenAPI document.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the client's `If-None-Match` matches `spec_etag`.
+#[inline]
+pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
+    let headers: &RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return false;
+    }
+    let Some(values) = headers.get(IF_NONE_MATCH) else {
+        return false;
+    };
+    if values.len() == 1 {
+        let first: &str = values[0].as_str();
+        let raw: &[u8] = first.as_bytes();
+        let mut start: usize = 0;
+        let mut end: usize = raw.len();
+        while start < end && (raw[start] == BYTE_SPACE || raw[start] == BYTE_TAB) {
+            start += 1;
+        }
+        while end > start && (raw[end - 1] == BYTE_SPACE || raw[end - 1] == BYTE_TAB) {
+            end -= 1;
+        }
+        let trimmed: &str = &first[start..end];
+        if trimmed == ETAG_WILDCARD || trimmed == spec_etag {
+            return true;
+        }
+        let tb: &[u8] = trimmed.as_bytes();
+        if tb.len() >= 2
+            && tb[0] == BYTE_QUOTE
+            && tb[tb.len() - 1] == BYTE_QUOTE
+            && !tb.contains(&BYTE_COMMA)
+        {
+            return false;
+        }
+    }
+    request.matches_if_none_match(spec_etag)
+}
+
+/// Stashes the matched OpenAPI prebuilt wire selector in `ctx` so `handle` avoids re-checking path/ETag.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `u8` - Wire selector (`0 = spec_200`, `1 = spec_304`, `2 = docs_200`).
+#[inline(always)]
+pub(crate) fn stash_openapi_wire_kind(ctx: &mut Context, kind: u8) {
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), Arc::new(kind));
+}
+
+/// Consumes any OpenAPI wire selector stashed by `OpenapiHook::try_handle_sync`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<u8>` - Stashed wire selector, if present.
+#[inline(always)]
+pub(crate) fn take_openapi_wire_kind(ctx: &mut Context) -> Option<u8> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    ctx.get_mut_attributes()
+        .remove(ATTR_OPENAPI_WIRE_MAP_KEY)
+        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<u8>().copied())
 }
 
 /// Renders a self-contained zero-CDN HTML interactive OpenAPI viewer pointing at `spec_path`.

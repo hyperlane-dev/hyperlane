@@ -14,7 +14,7 @@ pub(crate) fn create_method_check(
 ) -> impl FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream {
     let method_str: String = method.to_string();
     move |context: &Ident, _: &Ident| {
-        let check_fn: proc_macro2::Ident = Ident::new(&format!("is_{method_str}"), context.span());
+        let check_fn: Ident = Ident::new(&format!("is_{method_str}"), context.span());
         quote! {
             if !#context.get_request().get_method().#check_fn() {
                 return ::hyperlane::Status::Continue;
@@ -30,19 +30,22 @@ pub(crate) fn create_method_check(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute `TokenStream` containing the list of allowed HTTP methods.
-/// - `TokenStream` - The input `TokenStream` representing the handler function.
+/// - `proc_macro2::TokenStream` - The attribute `TokenStream` containing the list of allowed HTTP methods.
+/// - `proc_macro2::TokenStream` - The input `TokenStream` representing the handler function.
 /// - `Position` - The position at which to inject the method check code.
 ///
 /// # Returns
 ///
-/// Returns the expanded `TokenStream` with the methods check code injected.
+/// - `proc_macro2::TokenStream` - Returns the expanded `TokenStream` with the methods check code injected.
 pub(crate) fn methods_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let methods: RequestMethods = parse_macro_input!(attr as RequestMethods);
+) -> proc_macro2::TokenStream {
+    let methods: RequestMethods = match parse2(attr) {
+        Ok(methods) => methods,
+        Err(err) => return err.to_compile_error(),
+    };
     let method_checks: Vec<proc_macro2::TokenStream> = methods
         .methods
         .iter()
@@ -82,14 +85,14 @@ pub(crate) fn methods_macro(
 /// Returns a macro that generates a handler function for the specified HTTP method.
 macro_rules! impl_http_method_macro {
     ($name:ident, $submit_name:ident, $method:ident) => {
-        pub(crate) fn $name(item: TokenStream, position: Position) -> TokenStream {
+        pub(crate) fn $name(
+            item: proc_macro2::TokenStream,
+            position: Position,
+        ) -> proc_macro2::TokenStream {
             inject(
                 position,
                 item,
-                create_method_check(&proc_macro2::Ident::new(
-                    stringify!($method),
-                    Span::call_site(),
-                )),
+                create_method_check(&Ident::new(stringify!($method), Span::call_site())),
             )
         }
     };

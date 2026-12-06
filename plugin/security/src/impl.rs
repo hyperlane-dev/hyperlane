@@ -265,6 +265,7 @@ impl SecurityPlugin {
     /// - `Self` - Compiled security engine.
     pub fn new(config: SecurityConfig, rules: Vec<Arc<dyn SecurityRule>>) -> Self {
         let compiled_headers: Vec<(&'static str, String)> = config.get_headers().compile();
+        let remove_powered_by: bool = config.get_headers().get_remove_powered_by();
         let csrf_hmac_key: Option<HmacSha256Key> = if config.get_csrf().get_enabled() {
             Some(precompute_hmac_sha256_key(config.get_csrf().get_secret()))
         } else {
@@ -275,11 +276,12 @@ impl SecurityPlugin {
             is_valid_cookie_name(config.get_csrf().get_cookie_name());
         Self {
             config,
-            compiled_headers: Arc::new(compiled_headers),
-            rules: Arc::new(rules),
+            compiled_headers: Arc::from(compiled_headers),
+            rules: Arc::from(rules),
             csrf_hmac_key,
             csrf_header_lower,
             csrf_cookie_name_valid,
+            remove_powered_by,
         }
     }
 
@@ -376,7 +378,7 @@ impl SecurityPlugin {
             }
         }
         let csrf: &CsrfConfig = config.get_csrf();
-        if csrf.get_enabled()
+        if let Some(pre) = csrf_hmac_key
             && !is_csrf_safe_method(request.get_method())
             && !csrf
                 .get_exempt_paths()
@@ -397,12 +399,7 @@ impl SecurityPlugin {
             if !constant_time_eq(header_token.as_bytes(), cookie_token.as_bytes()) {
                 return Err(SecurityViolation::CsrfInvalid);
             }
-            let sig_ok: bool = if let Some(pre) = csrf_hmac_key {
-                verify_csrf_token_with_key(pre, header_token)
-            } else {
-                verify_csrf_token(csrf.get_secret(), header_token)
-            };
-            if !sig_ok {
+            if !verify_csrf_token_with_key(pre, header_token) {
                 return Err(SecurityViolation::CsrfInvalid);
             }
         }
@@ -420,33 +417,67 @@ impl SecurityPlugin {
     #[inline]
     pub fn apply_headers(&self, response: &mut Response) {
         let Self {
-            config,
             compiled_headers,
+            remove_powered_by,
             ..
         } = self;
-        let headers_slice: &[(&'static str, String)] = compiled_headers.as_slice();
+        let headers_slice: &[(&'static str, String)] = compiled_headers.as_ref();
         if response.get_headers().is_empty() {
             response.set_headers_batch(headers_slice);
             return;
         }
-        let mut missing: [(&str, &str); 16] = [("", ""); 16];
+        let mut missing: [(&str, &str); 9] = [("", ""); 9];
         let mut missing_len: usize = 0;
         for (name, value) in headers_slice {
             if !response.get_headers().contains_key(*name) {
-                if missing_len < missing.len() {
-                    missing[missing_len] = (*name, value.as_str());
-                    missing_len += 1;
-                } else {
-                    response.set_header(*name, value.as_str());
-                }
+                missing[missing_len] = (*name, value.as_str());
+                missing_len += 1;
             }
         }
         if missing_len > 0 {
             response.set_headers_batch(&missing[..missing_len]);
         }
-        if config.get_headers().get_remove_powered_by() {
+        if *remove_powered_by {
             let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
         }
+    }
+
+    /// Ensures security headers are present on `response` in O(1) when already seeded by [`SecurityRequestHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Response` - Outgoing HTTP response.
+    #[inline]
+    pub(crate) fn ensure_response_headers(&self, response: &mut Response) {
+        let Self {
+            compiled_headers,
+            remove_powered_by,
+            ..
+        } = self;
+        let headers_slice: &[(&'static str, String)] = compiled_headers.as_ref();
+        let resp_headers: &ResponseHeaders = response.get_headers();
+        if headers_slice.is_empty() {
+            if *remove_powered_by && !resp_headers.is_empty() {
+                let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
+            }
+            return;
+        }
+        if resp_headers.is_empty() {
+            response.set_headers_batch(headers_slice);
+            return;
+        }
+        let first_name: &str = headers_slice[0].0;
+        let last_name: &str = headers_slice[headers_slice.len() - 1].0;
+        if resp_headers.len() >= headers_slice.len()
+            && resp_headers.contains_key(first_name)
+            && (headers_slice.len() == 1 || resp_headers.contains_key(last_name))
+        {
+            if *remove_powered_by && resp_headers.len() > headers_slice.len() {
+                let _: Option<VecDeque<String>> = response.get_mut_headers().remove(X_POWERED_BY);
+            }
+            return;
+        }
+        self.apply_headers(response);
     }
 }
 
@@ -481,7 +512,13 @@ impl ServerHook for SecurityRequestHook {
         let Some(plugin) = SecurityPlugin::get() else {
             return Some(Status::Continue);
         };
-        if plugin.inspect_request(ctx).is_err() {
+        if let Err(violation) = plugin.inspect_request(ctx) {
+            let response: &mut Response = ctx.get_mut_response();
+            plugin.apply_headers(response);
+            response
+                .set_status_code(violation.status_code())
+                .set_body(Vec::new());
+            store_security_reject_pending(ctx);
             return None;
         }
         plugin.apply_headers(ctx.get_mut_response());
@@ -503,6 +540,10 @@ impl ServerHook for SecurityRequestHook {
         let Some(plugin) = SecurityPlugin::get() else {
             return Status::Continue;
         };
+        if take_security_reject_pending(ctx) {
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            return Status::Reject;
+        }
         plugin.apply_headers(ctx.get_mut_response());
         if let Err(violation) = plugin.inspect_request(ctx) {
             ctx.get_mut_response()
@@ -546,7 +587,7 @@ impl ServerHook for SecurityResponseHook {
         let Some(plugin) = SecurityPlugin::get() else {
             return Some(Status::Continue);
         };
-        plugin.apply_headers(ctx.get_mut_response());
+        plugin.ensure_response_headers(ctx.get_mut_response());
         Some(Status::Continue)
     }
 

@@ -87,6 +87,15 @@ pub(crate) const RPC_JSON_RESULT_KEY: &[u8] = br#","result":"#;
 /// Static JSON field separator before the `"error"` payload.
 pub(crate) const RPC_JSON_ERROR_KEY: &[u8] = br#","error":"#;
 
+/// Static JSON prefix for dynamic [`crate::RpcError`] objects.
+pub(crate) const RPC_ERR_CODE_PREFIX: &[u8] = br#"{"code":"#;
+
+/// Static JSON separator before [`crate::RpcError::message`].
+pub(crate) const RPC_ERR_MSG_KEY: &[u8] = br#","message":"#;
+
+/// Static JSON separator before optional [`crate::RpcError::data`].
+pub(crate) const RPC_ERR_DATA_KEY: &[u8] = br#","data":"#;
+
 /// Pre-serialized JSON error object for `Invalid Request` (`-32600`).
 pub(crate) const STATIC_ERR_INVALID_REQUEST: &[u8] =
     br#"{"code":-32600,"message":"Invalid Request"}"#;
@@ -111,11 +120,36 @@ pub(crate) const WIRE_HTTP11_200_JSON_PREFIX: &[u8] =
 /// HTTP/1.1 header block terminator (`\r\n\r\n`).
 pub(crate) const WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
 
-/// Stack buffer capacity in bytes for zero-allocation HTTP/1.1 JSON-RPC wire responses.
-pub(crate) const RPC_WIRE_STACK_CAP: usize = 1024;
+/// Maximum HTTP/1.1 response header headroom reserved at the front of pooled wire buffers.
+pub(crate) const RPC_WIRE_HEADER_RESERVE: usize =
+    WIRE_HTTP11_200_JSON_PREFIX.len() + 20 + WIRE_HEADER_END.len();
 
-/// Maximum JSON payload length eligible for stack-buffered single HTTP/1.1 framing.
-pub(crate) const RPC_PAYLOAD_STACK_CAP: usize = 512;
+/// Maximum number of reusable HTTP/1.1 wire buffers cached per worker thread.
+pub(crate) const RPC_WIRE_POOL_MAX_BUFS: usize = 8;
+
+/// Maximum buffer capacity retained in the per-thread wire buffer pool (`16 KiB`).
+pub(crate) const RPC_WIRE_POOL_MAX_CAP: usize = 16 * 1024;
+
+/// Estimated bytes per serialized item when pre-sizing JSON-RPC batch output buffers.
+pub(crate) const RPC_BATCH_ITEM_EST_CAP: usize = 64;
+
+/// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
+pub(crate) const SWAR_LO_BITS: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast ASCII space mask (`0x20` repeated) for control-byte detection.
+pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast ASCII double-quote mask (`0x22` repeated).
+pub(crate) const SWAR_QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+
+/// SWAR broadcast ASCII backslash mask (`0x5C` repeated).
+pub(crate) const SWAR_BSLASH_MASK: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+/// Serde visitor expectation message for JSON-RPC batch arrays.
+pub(crate) const EXPECT_BATCH_SEQ: &str = "JSON-RPC batch array";
 
 /// Multiplicative 64-bit mixing constant for zero-allocation [`FxHasher`].
 pub(crate) const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;

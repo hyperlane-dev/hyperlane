@@ -75,3 +75,22 @@ pub(crate) enum BatchDispatchSlot {
         id: Option<RpcId>,
     },
 }
+
+/// Outcome of bounded streaming deserialization of a JSON-RPC batch array.
+pub(crate) enum BatchParseOutcome<'a> {
+    /// Parsed batch items within the configured `max_batch_size` limit.
+    Items(Vec<BorrowedBatchItem<'a>>),
+    /// Batch array exceeded `max_batch_size` and stopped parsing early.
+    TooLarge,
+}
+
+/// Selector identifying a static prebuilt JSON-RPC error response.
+#[derive(Clone, Copy)]
+pub(crate) enum StaticRpcErrorKind {
+    /// Malformed JSON (`-32700`).
+    ParseError,
+    /// Structurally invalid JSON-RPC request (`-32600`).
+    InvalidRequest,
+    /// Batch array exceeded configured `max_batch_size` (`-32600`).
+    BatchTooLarge,
+}

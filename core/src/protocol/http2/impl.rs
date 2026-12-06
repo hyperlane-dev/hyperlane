@@ -235,6 +235,97 @@ impl H2DirectState {
         io::Error::other(message.to_owned())
     }
 
+    /// Sends one HTTP/2 DATA frame and updates stream progress state.
+    ///
+    /// # Arguments
+    ///
+    /// - `H2BodyBuf` - The payload buffer to transmit.
+    /// - `usize` - Number of payload bytes in the frame.
+    /// - `bool` - Whether this frame completes the response stream.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<usize>` - Number of bytes accepted, or a transport error.
+    #[inline(always)]
+    pub(super) fn send_h2_chunk_and_advance(
+        &mut self,
+        chunk: H2BodyBuf,
+        take: usize,
+        is_final: bool,
+    ) -> io::Result<usize> {
+        let Some(send_stream) = self.get_mut_send_stream().as_mut() else {
+            return Err(self.fail(MISSING_SEND_CAPACITY));
+        };
+        if let Err(error) = send_stream.send_data(chunk, is_final) {
+            return Err(self.fail(&error.to_string()));
+        }
+        self.set_body_len(self.get_body_len() + take);
+        if is_final {
+            self.set_finished(true);
+            let _: Option<h2::SendStream<H2BodyBuf>> = self.get_mut_send_stream().take();
+        }
+        Ok(take)
+    }
+
+    /// Reserves flow-control capacity and sends the next prefix of a body slice.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context for flow-control backpressure.
+    /// - `&[u8]` - The non-empty body bytes to transmit.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - Ready with bytes transmitted, or pending on flow control.
+    #[inline(always)]
+    pub(super) fn poll_send_body_chunk(
+        &mut self,
+        context: &mut task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let announced_len: Option<usize> = self.try_get_announced_len();
+        let body_len: usize = self.get_body_len();
+        let Some(send_stream) = self.get_mut_send_stream().as_mut() else {
+            return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
+        };
+        send_stream.reserve_capacity(bytes.len());
+        match send_stream.poll_capacity(context) {
+            Poll::Ready(capacity) => {
+                let Some(capacity) = capacity.and_then(Result::ok) else {
+                    return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
+                };
+                let take: usize = capacity.min(bytes.len());
+                let is_final: bool = announced_len == Some(body_len + take);
+                let chunk: H2BodyBuf = H2BodyBuf::from_slice(&bytes[..take]);
+                Poll::Ready(self.send_h2_chunk_and_advance(chunk, take, is_final))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Continues draining an in-flight direct response body.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context for flow-control backpressure.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<()>>` - Ready once the in-flight direct response completes.
+    #[inline(always)]
+    pub(super) fn poll_direct_inflight(
+        &mut self,
+        context: &mut task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.poll_drain_pending_body(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(res) => {
+                self.set_direct_inflight(false);
+                Poll::Ready(res)
+            }
+        }
+    }
+
     /// Drains any buffered trailing body bytes extracted after a split head.
     ///
     /// # Arguments
@@ -248,54 +339,33 @@ impl H2DirectState {
         &mut self,
         context: &mut task::Context<'_>,
     ) -> Poll<io::Result<()>> {
-        while self.get_pending_body_offset() < self.get_pending_body().len() {
-            if self.get_suppress_body() {
-                self.get_mut_pending_body().clear();
-                self.set_pending_body_offset(0);
-                return Poll::Ready(Ok(()));
-            }
-            let remaining: usize = self.get_pending_body().len() - self.get_pending_body_offset();
-            let capacity: Poll<Option<Result<usize, h2::Error>>> = {
-                let Some(send_stream) = self.get_mut_send_stream().as_mut() else {
-                    return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
-                };
-                send_stream.reserve_capacity(remaining);
-                send_stream.poll_capacity(context)
-            };
-            match capacity {
-                Poll::Ready(Some(Ok(capacity))) if capacity > 0 => {
-                    let take: usize = capacity.min(remaining);
-                    let start: usize = self.get_pending_body_offset();
-                    let end: usize = start + take;
-                    let new_len: usize = self.get_body_len() + take;
-                    let is_final: bool = self.try_get_announced_len() == Some(new_len);
-                    let chunk: H2BodyBuf =
-                        H2BodyBuf::from_slice(&self.get_pending_body()[start..end]);
-                    let Some(send_stream) = self.get_mut_send_stream().as_mut() else {
-                        return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
-                    };
-                    if let Err(error) = send_stream.send_data(chunk, is_final) {
-                        return Poll::Ready(Err(self.fail(&error.to_string())));
-                    }
-                    self.set_body_len(new_len);
-                    self.set_pending_body_offset(end);
-                    if is_final {
-                        self.set_finished(true);
-                        let _: Option<h2::SendStream<H2BodyBuf>> =
-                            self.get_mut_send_stream().take();
-                    }
+        if self.get_pending_body_offset() >= self.get_pending_body().len() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.get_suppress_body() {
+            self.get_mut_pending_body().clear();
+            self.set_pending_body_offset(0);
+            return Poll::Ready(Ok(()));
+        }
+        let mut pending: Vec<u8> = mem::take(self.get_mut_pending_body());
+        while self.get_pending_body_offset() < pending.len() {
+            let offset: usize = self.get_pending_body_offset();
+            match self.poll_send_body_chunk(context, &pending[offset..]) {
+                Poll::Ready(Ok(take)) => {
+                    self.set_pending_body_offset(offset + take);
                 }
-                Poll::Ready(Some(Ok(_))) => continue,
-                Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Err(self.fail(&error.to_string())));
+                Poll::Ready(Err(error)) => {
+                    self.set_pending_body(pending);
+                    return Poll::Ready(Err(error));
                 }
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
+                Poll::Pending => {
+                    self.set_pending_body(pending);
+                    return Poll::Pending;
                 }
-                Poll::Pending => return Poll::Pending,
             }
         }
-        self.get_mut_pending_body().clear();
+        pending.clear();
+        self.set_pending_body(pending);
         self.set_pending_body_offset(0);
         Poll::Ready(Ok(()))
     }
@@ -321,7 +391,7 @@ impl H2DirectState {
         self.set_announced_len(parsed.announced_len);
         self.set_suppress_body(parsed.suppress_body);
         let Some(mut send_response) = self.get_mut_send_response().take() else {
-            return Err(self.fail("response head already sent"));
+            return Err(self.fail(RESPONSE_HEAD_ALREADY_SENT));
         };
         if parsed.suppress_body {
             if let Err(error) = send_response.send_response(parsed.response, true) {
@@ -335,7 +405,7 @@ impl H2DirectState {
             send_response.send_reset(Reason::INTERNAL_ERROR);
             return Err(self.fail(OVERFLOWING_RESPONSE_BODY));
         }
-        if parsed.announced_len == Some(0) && body_bytes.is_empty() {
+        if parsed.announced_len == Some(0) {
             if let Err(error) = send_response.send_response(parsed.response, true) {
                 return Err(self.fail(&error.to_string()));
             }
@@ -343,39 +413,19 @@ impl H2DirectState {
             self.set_finished(true);
             return Ok(0);
         }
-        let mut send_stream: h2::SendStream<H2BodyBuf> =
+        let send_stream: h2::SendStream<H2BodyBuf> =
             match send_response.send_response(parsed.response, false) {
                 Ok(stream) => stream,
                 Err(error) => return Err(self.fail(&error.to_string())),
             };
         self.set_head_sent(true);
+        self.set_send_stream(Some(send_stream));
         if body_bytes.is_empty() {
-            self.set_send_stream(Some(send_stream));
             return Ok(0);
         }
-        send_stream.reserve_capacity(body_bytes.len());
-        match send_stream.poll_capacity(context) {
-            Poll::Ready(Some(Ok(capacity))) if capacity > 0 => {
-                let take: usize = capacity.min(body_bytes.len());
-                let is_final: bool = self.try_get_announced_len() == Some(take);
-                let chunk: H2BodyBuf = H2BodyBuf::from_slice(&body_bytes[..take]);
-                if let Err(error) = send_stream.send_data(chunk, is_final) {
-                    return Err(self.fail(&error.to_string()));
-                }
-                self.set_body_len(take);
-                if is_final {
-                    self.set_finished(true);
-                } else {
-                    self.set_send_stream(Some(send_stream));
-                }
-                Ok(take)
-            }
-            Poll::Ready(Some(Ok(_))) | Poll::Pending => {
-                self.set_send_stream(Some(send_stream));
-                Ok(0)
-            }
-            Poll::Ready(Some(Err(error))) => Err(self.fail(&error.to_string())),
-            Poll::Ready(None) => Err(self.fail(MISSING_SEND_CAPACITY)),
+        match self.poll_send_body_chunk(context, body_bytes) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Ok(0),
         }
     }
 
@@ -477,6 +527,38 @@ impl fmt::Debug for H2DirectTransport {
 
 /// Inherent implementation of [`H2StreamGuard`].
 impl H2StreamGuard {
+    /// Releases the underlying [`H2DirectState`] owned by a pooled HTTP/2 `Stream`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Pooled stream wrapping an [`H2DirectTransport`].
+    #[inline(always)]
+    fn release_transport(stream: &mut Stream) {
+        let _: Option<()> = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+            .map(|transport: &mut H2DirectTransport| {
+                transport.state.release();
+            });
+    }
+
+    /// Returns a released HTTP/2 `Stream` to [`H2_STREAM_POOL`] when capacity remains.
+    ///
+    /// # Arguments
+    ///
+    /// - `Stream` - Released HTTP/2 stream wrapper.
+    #[inline(always)]
+    fn recycle_stream(mut stream: Stream) {
+        stream.set_closed(false);
+        H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_CONTEXTS {
+                pool.push(stream);
+            }
+        });
+    }
+
     /// Takes a pooled boxed HTTP/2 `Stream` (or allocates one on first use) and binds it to the request stream.
     ///
     /// # Arguments
@@ -502,47 +584,16 @@ impl H2StreamGuard {
             H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
         let stream: Stream = match pooled {
             Some(mut stream) if *stream.get_request_config() == request_config => {
-                if let Some(transport) = stream
+                let _: Option<()> = stream
                     .get_mut_stream()
                     .as_any_mut()
                     .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-                {
-                    transport.reinit(send_response, peers, is_head, recycled_headers);
-                    stream.clear_cached_addrs();
-                    stream.set_closed(false);
-                    return Self {
-                        inner: Some(stream),
-                    };
-                }
-                let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
-                    recycled_headers.clear();
-                    recycled_headers
-                } else {
-                    HeaderMap::new()
-                };
-                Stream::from_transport(
-                    H2DirectTransport::new(
-                        peers,
-                        H2DirectState {
-                            send_response: Some(send_response),
-                            send_stream: None,
-                            pending_head: Vec::new(),
-                            pending_body: Vec::new(),
-                            pending_body_offset: 0,
-                            head_sent: false,
-                            suppress_body: is_head,
-                            is_head,
-                            announced_len: None,
-                            body_len: 0,
-                            finished: false,
-                            failed: false,
-                            direct_inflight: false,
-                            recycled_headers: retained,
-                        },
-                    ),
-                    request_config,
-                    false,
-                )
+                    .map(|transport: &mut H2DirectTransport| {
+                        transport.reinit(send_response, peers, is_head, recycled_headers);
+                    });
+                stream.clear_cached_addrs();
+                stream.set_closed(false);
+                stream
             }
             _ => {
                 let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
@@ -577,7 +628,8 @@ impl H2StreamGuard {
             }
         };
         Self {
-            inner: Some(stream),
+            inner: ManuallyDrop::new(stream),
+            recycled: false,
         }
     }
 
@@ -585,51 +637,37 @@ impl H2StreamGuard {
     ///
     /// # Returns
     ///
-    /// - `Option<&mut Stream>` - The active HTTP/2 stream wrapper, or `None` once finalized.
+    /// - `&mut Stream` - The active HTTP/2 stream wrapper.
     #[inline(always)]
-    pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
-        let Self { inner } = self;
-        inner.as_mut()
+    pub(crate) fn stream_mut(&mut self) -> &mut Stream {
+        let Self { inner, .. } = self;
+        inner
     }
 
     /// Finalizes the HTTP/2 stream if end-of-stream was not yet emitted, then recycles it.
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
-        let Self { inner } = &mut self;
-        let Some(mut stream) = inner.take() else {
-            return;
-        };
-        let already_finished: bool = match stream
+        let Self { inner, recycled } = &mut self;
+        *recycled = true;
+        // SAFETY: `recycled` is `true`, so `Drop::drop` will not access `inner`.
+        let mut stream: Stream = unsafe { ManuallyDrop::take(inner) };
+        let already_finished: bool = stream
             .get_mut_stream()
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-        {
-            Some(transport) if transport.state.finished && !transport.state.failed => {
-                transport.state.release();
-                true
-            }
-            Some(_) => false,
-            None => return,
-        };
+            .is_some_and(|transport: &mut H2DirectTransport| {
+                if transport.state.finished && !transport.state.failed {
+                    transport.state.release();
+                    true
+                } else {
+                    false
+                }
+            });
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            if let Some(transport) = stream
-                .get_mut_stream()
-                .as_any_mut()
-                .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-            {
-                transport.state.release();
-            } else {
-                return;
-            }
+            Self::release_transport(&mut stream);
         }
-        stream.set_closed(false);
-        H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
-            if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push(stream);
-            }
-        });
+        Self::recycle_stream(stream);
     }
 }
 
@@ -637,26 +675,14 @@ impl H2StreamGuard {
 impl Drop for H2StreamGuard {
     /// Resets any unfinished stream and recycles the boxed `Stream` wrapper.
     fn drop(&mut self) {
-        let Self { inner } = self;
-        let Some(mut stream) = inner.take() else {
-            return;
-        };
-        if let Some(transport) = stream
-            .get_mut_stream()
-            .as_any_mut()
-            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-        {
-            transport.state.release();
-        } else {
+        let Self { inner, recycled } = self;
+        if *recycled {
             return;
         }
-        stream.set_closed(false);
-        H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
-            if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push(stream);
-            }
-        });
+        // SAFETY: `recycled` is `false`, so `Drop` owns `inner` exclusively.
+        let mut stream: Stream = unsafe { ManuallyDrop::take(inner) };
+        Self::release_transport(&mut stream);
+        Self::recycle_stream(stream);
     }
 }
 
@@ -738,18 +764,9 @@ impl Transport for H2DirectTransport {
             return Some(Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY))));
         }
         if state.direct_inflight {
-            return Some(match state.poll_drain_pending_body(context) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(res) => {
-                    state.direct_inflight = false;
-                    Poll::Ready(res)
-                }
-            });
+            return Some(state.poll_direct_inflight(context));
         }
-        if state.head_sent
-            || !state.pending_head.is_empty()
-            || state.pending_body_offset < state.pending_body.len()
-        {
+        if state.head_sent || !state.pending_head.is_empty() {
             return None;
         }
         let req_is_head: bool = state.is_head;
@@ -771,18 +788,12 @@ impl Transport for H2DirectTransport {
             Ok(consumed) => consumed,
             Err(error) => return Some(Poll::Ready(Err(error))),
         };
-        if !state.suppress_body && consumed < body.len() {
+        if consumed < body.len() {
             state.pending_body.clear();
             state.pending_body.extend_from_slice(&body[consumed..]);
             state.pending_body_offset = 0;
             state.direct_inflight = true;
-            return Some(match state.poll_drain_pending_body(context) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(res) => {
-                    state.direct_inflight = false;
-                    Poll::Ready(res)
-                }
-            });
+            return Some(state.poll_direct_inflight(context));
         }
         Some(Poll::Ready(Ok(())))
     }
@@ -887,14 +898,8 @@ impl AsyncWrite for H2DirectTransport {
             }
             state.pending_head.extend_from_slice(&bytes[..accepted]);
             let Some(body_start) = find_head_end(&state.pending_head) else {
-                if state.pending_head.len() > RESPONSE_HEAD_MAX {
-                    return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-                }
                 return Poll::Ready(Ok(accepted));
             };
-            if body_start > RESPONSE_HEAD_MAX {
-                return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-            }
             let pending_head: Vec<u8> = mem::take(&mut state.pending_head);
             let consumed_body: usize = match state.emit_head_and_inline_body(
                 context,
@@ -918,45 +923,7 @@ impl AsyncWrite for H2DirectTransport {
         if check_body_budget(state.announced_len, state.body_len, bytes.len()) {
             return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
         }
-        let current_body_len: usize = state.body_len;
-        let announced_len: Option<usize> = state.announced_len;
-        loop {
-            let capacity: Poll<Option<Result<usize, h2::Error>>> = {
-                let Some(send_stream) = state.send_stream.as_mut() else {
-                    return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
-                };
-                send_stream.reserve_capacity(bytes.len());
-                send_stream.poll_capacity(context)
-            };
-            match capacity {
-                Poll::Ready(Some(Ok(capacity))) if capacity > 0 => {
-                    let take: usize = capacity.min(bytes.len());
-                    let new_len: usize = current_body_len + take;
-                    let is_final: bool = announced_len == Some(new_len);
-                    let chunk: H2BodyBuf = H2BodyBuf::from_slice(&bytes[..take]);
-                    let Some(send_stream) = state.send_stream.as_mut() else {
-                        return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
-                    };
-                    if let Err(error) = send_stream.send_data(chunk, is_final) {
-                        return Poll::Ready(Err(state.fail(&error.to_string())));
-                    }
-                    state.body_len = new_len;
-                    if is_final {
-                        state.finished = true;
-                        let _: Option<h2::SendStream<H2BodyBuf>> = state.send_stream.take();
-                    }
-                    return Poll::Ready(Ok(take));
-                }
-                Poll::Ready(Some(Ok(_))) => continue,
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Err(state.fail(&error.to_string())));
-                }
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(state.fail(MISSING_SEND_CAPACITY)));
-                }
-            }
-        }
+        state.poll_send_body_chunk(context, bytes)
     }
 
     /// Flushes any buffered trailing body bytes onto the HTTP/2 stream.
@@ -1010,13 +977,10 @@ impl AsyncWrite for H2DirectTransport {
         {
             return Poll::Ready(Err(state.fail(TRUNCATED_RESPONSE_BODY)));
         }
-        if !state.finished {
-            state.finished = true;
-            if let Some(mut send_stream) = state.send_stream.take()
-                && let Err(error) = send_stream.send_data(H2BodyBuf::empty(), true)
-            {
-                return Poll::Ready(Err(state.fail(&error.to_string())));
-            }
+        if !state.finished
+            && let Err(error) = state.send_h2_chunk_and_advance(H2BodyBuf::empty(), 0, true)
+        {
+            return Poll::Ready(Err(error));
         }
         Poll::Ready(Ok(()))
     }

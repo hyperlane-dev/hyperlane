@@ -215,3 +215,19 @@ fn test_template_error_debug_names_variant() {
     let debugged: String = format!("{error:?}");
     assert!(debugged.contains("InvalidTemplateType"));
 }
+
+#[tokio::test]
+async fn test_execute_template_validation_errors() {
+    let empty_err: TemplateError = execute_template(TemplateType::Controller, "", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_err, TemplateError::IoError(_)));
+    let dash_err: TemplateError = execute_template(TemplateType::Controller, "-bad", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(dash_err, TemplateError::IoError(_)));
+    let model_err: TemplateError = execute_template(TemplateType::Model, "valid_name", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(model_err, TemplateError::InvalidModelSubType(_)));
+}

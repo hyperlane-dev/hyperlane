@@ -43,8 +43,6 @@ pub(crate) struct PoolLookup<'a> {
     pub(crate) port: u16,
     /// Optional proxy identity.
     pub(crate) proxy: Option<&'a Proxy>,
-    /// Optional custom TLS trust store.
-    pub(crate) roots: Option<&'a RootCertStore>,
     /// Precomputed TLS trust store fingerprint.
     pub(crate) root_fp: u64,
     /// Synchronous socket timeout in milliseconds (`0` for async pools).

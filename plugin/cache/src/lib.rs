@@ -25,13 +25,14 @@ use std::{
     borrow::Cow,
     collections::VecDeque,
     future::Future,
+    mem::take,
     pin::Pin,
     str::from_utf8,
     sync::{
         Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {

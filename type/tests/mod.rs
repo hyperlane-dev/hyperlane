@@ -5,6 +5,7 @@ mod attribute;
 mod body;
 mod box_leak;
 mod box_rwlock;
+mod chunked;
 mod content_type;
 mod cookie;
 mod file_extension;
@@ -30,13 +31,15 @@ mod websocket_frame;
 use super::*;
 
 use std::{
-    collections::VecDeque,
+    collections::{VecDeque, hash_map::DefaultHasher},
     fmt::{self, Debug, Formatter},
     future::poll_fn,
-    io::{self, ErrorKind},
+    hash::{Hash, Hasher},
+    io::{self, Cursor, ErrorKind},
     mem,
     net::{IpAddr, SocketAddr},
     num::ParseIntError,
+    panic::panic_any,
     pin::Pin,
     ptr,
     rc::Rc,
@@ -46,6 +49,7 @@ use std::{
         atomic::{self, AtomicBool, AtomicUsize},
     },
     task::{Context, Poll},
+    thread,
 };
 
 use {
@@ -54,7 +58,7 @@ use {
     tokio::{
         io::{
             AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
-            DuplexStream, ReadBuf, duplex,
+            BufReader, DuplexStream, ReadBuf, duplex,
         },
         net::{TcpListener, TcpStream},
         runtime::Handle,

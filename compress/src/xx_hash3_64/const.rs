@@ -28,5 +28,5 @@ pub(crate) const XXH3_SECRET_9_16_HI: u64 = 0xAF56_BC3B_0996_523A;
 /// Pre-XORed default-secret low word for 9..=16 byte XXH3-64 inputs.
 pub(crate) const XXH3_SECRET_9_16_LO: u64 = 0x6782_737B_EA42_39B9;
 
-/// The maximum input length handled by the buffered short-key path.
-pub(crate) const HASH_PREFIX_CAPACITY: usize = 128;
+/// The maximum input length handled by the buffered short- and mid-key path without heap allocation.
+pub(crate) const HASH_PREFIX_CAPACITY: usize = 240;

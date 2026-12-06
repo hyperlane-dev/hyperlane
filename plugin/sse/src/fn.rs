@@ -17,20 +17,6 @@ pub(crate) fn sse_shard_index(topic: &str) -> usize {
     (((h >> 32) ^ h) as usize) & (SSE_SHARD_COUNT - 1)
 }
 
-/// Tests whether an 8-byte word contains any zero byte using SWAR bit-parallel arithmetic.
-///
-/// # Arguments
-///
-/// - `u64` - Input 8-byte word.
-///
-/// # Returns
-///
-/// - `bool` - `true` if any lane equals `0x00`.
-#[inline(always)]
-pub(crate) fn swar_has_zero(word: u64) -> bool {
-    (word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS) != 0
-}
-
 /// Reports whether `bytes` contains any `\r`, `\n`, or NUL byte using 8-byte SWAR scanning.
 ///
 /// # Arguments
@@ -45,7 +31,13 @@ pub(crate) fn has_forbidden_sse_byte(bytes: &[u8]) -> bool {
     let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
     for chunk in chunks {
         let w: u64 = u64::from_ne_bytes(*chunk);
-        if swar_has_zero(w) || swar_has_zero(w ^ SWAR_LF_MASK) || swar_has_zero(w ^ SWAR_CR_MASK) {
+        let lf: u64 = w ^ SWAR_LF_MASK;
+        let cr: u64 = w ^ SWAR_CR_MASK;
+        let mask: u64 = ((w.wrapping_sub(SWAR_LO_ONES) & !w)
+            | (lf.wrapping_sub(SWAR_LO_ONES) & !lf)
+            | (cr.wrapping_sub(SWAR_LO_ONES) & !cr))
+            & SWAR_HI_BITS;
+        if mask != 0 {
             return true;
         }
     }
@@ -78,6 +70,11 @@ pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
             & SWAR_HI_BITS;
         if mask != 0 {
             let base: usize = ci * 8;
+            #[cfg(target_endian = "little")]
+            {
+                return Some(base + ((mask.trailing_zeros() as usize) >> 3));
+            }
+            #[cfg(not(target_endian = "little"))]
             for (j, &b) in chunk.iter().enumerate() {
                 if b == BYTE_LF || b == BYTE_CR {
                     return Some(base + j);
@@ -333,37 +330,70 @@ pub(crate) fn build_initial_sse_head(ctx: &mut Context, retry_ms: u64) -> Vec<u8
 ///
 /// # Returns
 ///
-/// - `Result<SseLoopAction, SseError>` - Next event, heartbeat tick, clean closure, or error.
+/// - `SseLoopAction` - Next event, heartbeat tick, or clean closure.
 pub(crate) async fn next_sse_action(
     subscription: &mut SseSubscription,
     heartbeat: &mut Option<Receiver<u64>>,
-) -> Result<SseLoopAction, SseError> {
+) -> SseLoopAction {
     loop {
         match heartbeat {
             None => match subscription.recv_shared().await {
-                Ok(shared) => return Ok(SseLoopAction::Event(shared)),
+                Ok(shared) => return SseLoopAction::Event(shared),
                 Err(SseError::Lagged(_)) => continue,
-                Err(SseError::ChannelClosed) => return Ok(SseLoopAction::Closed),
-                Err(err) => return Err(err),
+                Err(_) => return SseLoopAction::Closed,
             },
             Some(hb_rx) => {
                 select! {
                     biased;
                     next = subscription.recv_shared() => match next {
-                        Ok(shared) => return Ok(SseLoopAction::Event(shared)),
+                        Ok(shared) => return SseLoopAction::Event(shared),
                         Err(SseError::Lagged(_)) => continue,
-                        Err(SseError::ChannelClosed) => return Ok(SseLoopAction::Closed),
-                        Err(err) => return Err(err),
+                        Err(_) => return SseLoopAction::Closed,
                     },
                     tick = hb_rx.changed() => {
                         if tick.is_ok() {
-                            return Ok(SseLoopAction::Heartbeat);
+                            return SseLoopAction::Heartbeat;
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// Attempts to reap an idle heartbeat wheel when all subscribed SSE streams have disconnected.
+///
+/// # Arguments
+///
+/// - `&Weak<SseHubInner>` - Weak handle to the owning SSE hub.
+/// - `&(Id, u64)` - Runtime-scoped `(runtime_id, heartbeat_ms)` registry key.
+/// - `&Arc<SseHeartbeatWheel>` - Candidate heartbeat wheel to retire.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the wheel was retired and its driver task should exit.
+pub(crate) fn try_reap_idle_wheel(
+    hub: &Weak<SseHubInner>,
+    key: &(Id, u64),
+    wheel: &Arc<SseHeartbeatWheel>,
+) -> bool {
+    let Some(hub_arc) = hub.upgrade() else {
+        wheel.alive.store(false, Ordering::Release);
+        return true;
+    };
+    if let Ok(mut map) = hub_arc.heartbeats.lock()
+        && wheel.total_receivers() == 0
+    {
+        wheel.alive.store(false, Ordering::Release);
+        if map
+            .get(key)
+            .is_some_and(|cur: &Arc<SseHeartbeatWheel>| Arc::ptr_eq(cur, wheel))
+        {
+            let _: Option<Arc<SseHeartbeatWheel>> = map.remove(key);
+        }
+        return true;
+    }
+    false
 }
 
 /// Drives one shared staggered heartbeat wheel until every subscribed SSE stream disconnects.
@@ -386,27 +416,35 @@ pub(crate) async fn drive_sse_heartbeat_wheel(
     let bucket_count: usize = wheel.buckets.len();
     loop {
         let _: Instant = ticker.tick().await;
-        if wheel.total_receivers() == 0 {
-            let Some(hub_arc) = hub.upgrade() else {
-                wheel.alive.store(false, Ordering::Release);
-                return;
-            };
-            if let Ok(mut map) = hub_arc.heartbeats.lock()
-                && wheel.total_receivers() == 0
-            {
-                wheel.alive.store(false, Ordering::Release);
-                if map
-                    .get(&key)
-                    .is_some_and(|cur: &Arc<SseHeartbeatWheel>| Arc::ptr_eq(cur, &wheel))
-                {
-                    let _: Option<Arc<SseHeartbeatWheel>> = map.remove(&key);
-                }
-                return;
-            }
+        if wheel.total_receivers() == 0 && try_reap_idle_wheel(&hub, &key, &wheel) {
+            return;
         }
         let step_idx: usize = wheel.phase.fetch_add(1, Ordering::AcqRel) % bucket_count;
         wheel.buckets[step_idx].send_modify(|tick: &mut u64| {
             *tick = tick.wrapping_add(1);
         });
+    }
+}
+
+/// Evicts `topic` from `hub` when `state` is still registered, has zero subscribers, and holds no replay entries.
+///
+/// # Arguments
+///
+/// - `&SseHubInner` - Owning SSE hub interior.
+/// - `&str` - Topic name.
+/// - `&Arc<TopicState>` - Disconnecting topic state handle.
+pub(crate) fn evict_topic_if_idle(hub: &SseHubInner, topic: &str, state: &Arc<TopicState>) {
+    let shard_idx: usize = sse_shard_index(topic);
+    if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
+        && let Some(current) = write_map.get(topic)
+        && Arc::ptr_eq(current, state)
+        && current.subscribers.load(Ordering::Acquire) == 0
+        && current
+            .ring
+            .lock()
+            .is_ok_and(|ring: MutexGuard<'_, SseTopicRing>| ring.replay.is_empty())
+    {
+        let _: Option<Arc<TopicState>> = write_map.remove(topic);
+        hub.active_topics.fetch_sub(1, Ordering::AcqRel);
     }
 }

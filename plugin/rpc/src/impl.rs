@@ -727,6 +727,160 @@ impl<'de> Deserialize<'de> for BorrowedBatchItem<'de> {
     }
 }
 
+/// Implements [`Visitor`] for [`BoundedBatchSeed`] with early exit above `max_batch_size`.
+impl<'de> Visitor<'de> for BoundedBatchSeed {
+    type Value = BatchParseOutcome<'de>;
+
+    /// Describes the expected JSON-RPC batch array for diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(EXPECT_BATCH_SEQ)
+    }
+
+    /// Streams batch elements up to `max_batch_size`, aborting immediately if another element exists.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Serde sequence access.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, A::Error>` - Parsed items or [`BatchParseOutcome::TooLarge`].
+    #[inline]
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let Self { max_batch_size } = self;
+        let cap: usize = seq.size_hint().unwrap_or(0).min(max_batch_size);
+        let mut items: Vec<BorrowedBatchItem<'de>> = Vec::with_capacity(cap);
+        while items.len() < max_batch_size {
+            let Some(item) = seq.next_element::<BorrowedBatchItem<'de>>()? else {
+                return Ok(BatchParseOutcome::Items(items));
+            };
+            items.push(item);
+        }
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Ok(BatchParseOutcome::TooLarge);
+        }
+        Ok(BatchParseOutcome::Items(items))
+    }
+}
+
+/// Implements [`DeserializeSeed`] for [`BoundedBatchSeed`] streaming directly from a JSON sequence.
+impl<'de> DeserializeSeed<'de> for BoundedBatchSeed {
+    type Value = BatchParseOutcome<'de>;
+
+    /// Deserializes a bounded JSON-RPC batch array.
+    ///
+    /// # Arguments
+    ///
+    /// - `D` - Serde deserializer.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self::Value, D::Error>` - Bounded batch parse outcome.
+    #[inline]
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+/// Inherent bitmask wakeup methods for [`BatchWakeHub`].
+impl BatchWakeHub {
+    /// Creates a [`BatchWakeHub`] sized for `slot_count` active pending slots.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Number of active pending slots.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized zeroed bitmask wakeup hub.
+    #[inline]
+    pub(crate) fn new(slot_count: usize) -> Self {
+        let words: usize = slot_count.div_ceil(64).max(1);
+        let mut vec: Vec<AtomicU64> = Vec::with_capacity(words);
+        for _ in 0..words {
+            vec.push(AtomicU64::new(0));
+        }
+        Self {
+            ready_bits: vec.into_boxed_slice(),
+            parent: Mutex::new(None),
+        }
+    }
+
+    /// Registers or updates the parent task waker if it differs from the stored waker.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Waker` - Current parent task waker.
+    #[inline]
+    pub(crate) fn set_parent_waker(&self, waker: &Waker) {
+        let Self { parent, .. } = self;
+        if let Ok(mut guard) = parent.lock() {
+            match guard.as_mut() {
+                Some(existing) if existing.will_wake(waker) => {}
+                _ => *guard = Some(waker.clone()),
+            }
+        }
+    }
+
+    /// Marks `active_idx` ready and wakes the parent task if registered.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Active pending-slot index to mark ready.
+    #[inline]
+    pub(crate) fn wake_slot(&self, active_idx: usize) {
+        let Self { ready_bits, parent } = self;
+        let word_idx: usize = active_idx >> 6;
+        let bit_mask: u64 = 1u64 << (active_idx & 63);
+        let _: u64 = ready_bits[word_idx].fetch_or(bit_mask, Ordering::Release);
+        let waker_opt: Option<Waker> = parent
+            .lock()
+            .ok()
+            .and_then(|guard: MutexGuard<'_, Option<Waker>>| guard.clone());
+        if let Some(waker) = waker_opt {
+            waker.wake();
+        }
+    }
+}
+
+/// Implements [`Wake`] for [`SlotWaker`], marking only its slot bit in [`BatchWakeHub`].
+impl Wake for SlotWaker {
+    /// Marks this slot ready and wakes the parent batch task.
+    ///
+    /// # Arguments
+    ///
+    /// - `Arc<Self>` - Owned slot waker handle.
+    #[inline]
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    /// Marks this slot ready and wakes the parent batch task without consuming the handle.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Arc<Self>` - Borrowed slot waker handle.
+    #[inline]
+    fn wake_by_ref(self: &Arc<Self>) {
+        let Self { hub, active_idx } = self.as_ref();
+        hub.wake_slot(*active_idx);
+    }
+}
+
 /// Formatting / debug-printing for [`RpcError`].
 impl Display for RpcError {
     /// Formats the [`RpcError`] via the supplied formatter.
@@ -1177,18 +1331,18 @@ impl RpcRouter {
     ///
     /// # Returns
     ///
-    /// - `Result<Option<CompactRpcResponse>, &'static [u8]>` - Compact response (`None` for notification) or prebuilt static error bytes.
+    /// - `Result<Option<CompactRpcResponse>, StaticRpcErrorKind>` - Compact response (`None` for notification) or static error kind.
     #[inline]
     async fn dispatch_single_object(
         &self,
         raw: &[u8],
-    ) -> Result<Option<CompactRpcResponse>, &'static [u8]> {
+    ) -> Result<Option<CompactRpcResponse>, StaticRpcErrorKind> {
         let item: BorrowedBatchItem<'_> = match from_slice(raw) {
             Ok(parsed) => parsed,
-            Err(_) => return Err(PREBUILT_PARSE_ERROR),
+            Err(_) => return Err(StaticRpcErrorKind::ParseError),
         };
         let BorrowedBatchItem::Request(req) = item else {
-            return Err(PREBUILT_INVALID_REQUEST);
+            return Err(StaticRpcErrorKind::InvalidRequest);
         };
         match self.prepare_borrowed_call(req) {
             Ok((handler, params, id_opt)) => {
@@ -1204,6 +1358,57 @@ impl RpcRouter {
             }
             Err(immediate) => Ok(immediate),
         }
+    }
+
+    /// Parses and executes a JSON-RPC batch array (`first_byte == '['`) with bounded early abort and O(K) async polling.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw JSON batch payload bytes.
+    /// - `&RpcConfig` - Batch safety bounds.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Vec<Option<BatchDispatchSlot>>, StaticRpcErrorKind>` - Completed dispatch slots or static error kind.
+    async fn dispatch_batch_slots(
+        &self,
+        raw: &[u8],
+        config: &RpcConfig,
+    ) -> Result<Vec<Option<BatchDispatchSlot>>, StaticRpcErrorKind> {
+        let items: Vec<BorrowedBatchItem<'_>> =
+            match parse_bounded_batch(raw, config.get_max_batch_size()) {
+                Ok(BatchParseOutcome::Items(parsed)) => parsed,
+                Ok(BatchParseOutcome::TooLarge) => return Err(StaticRpcErrorKind::BatchTooLarge),
+                Err(_) => return Err(StaticRpcErrorKind::ParseError),
+            };
+        if items.is_empty() {
+            return Err(StaticRpcErrorKind::InvalidRequest);
+        }
+        let mut slots: Vec<Option<BatchDispatchSlot>> = Vec::with_capacity(items.len());
+        let mut active: Vec<usize> = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                BorrowedBatchItem::Request(req) => match self.prepare_borrowed_call(req) {
+                    Ok((handler, params, id)) => {
+                        active.push(slots.len());
+                        slots.push(Some(BatchDispatchSlot::Pending {
+                            future: handler(params),
+                            id,
+                        }));
+                    }
+                    Err(immediate) => {
+                        slots.push(immediate.map(BatchDispatchSlot::Ready));
+                    }
+                },
+                BorrowedBatchItem::Invalid => {
+                    slots.push(Some(BatchDispatchSlot::Ready(
+                        CompactRpcResponse::static_error(RpcId::Null, STATIC_ERR_INVALID_REQUEST),
+                    )));
+                }
+            }
+        }
+        poll_batch_slots(&mut slots, active).await;
+        Ok(slots)
     }
 
     /// Dispatches one parsed JSON value representing a single JSON-RPC 2.0 call or notification.
@@ -1247,125 +1452,14 @@ impl RpcRouter {
             return match self.dispatch_single_object(raw).await {
                 Ok(Some(compact)) => Some(encode_compact_response(&compact)),
                 Ok(None) => None,
-                Err(static_err) => Some(static_err.to_vec()),
+                Err(kind) => Some(get_static_rpc_error_bytes(kind).to_vec()),
             };
         }
         if first_byte == BYTE_LBRACKET {
-            let items: Vec<BorrowedBatchItem<'_>> = match from_slice(raw) {
-                Ok(parsed) => parsed,
-                Err(_) => return Some(PREBUILT_PARSE_ERROR.to_vec()),
+            return match self.dispatch_batch_slots(raw, config).await {
+                Ok(slots) => encode_ready_batch_slots(&slots),
+                Err(kind) => Some(get_static_rpc_error_bytes(kind).to_vec()),
             };
-            if items.is_empty() {
-                return Some(PREBUILT_INVALID_REQUEST.to_vec());
-            }
-            if items.len() > config.get_max_batch_size() {
-                return Some(PREBUILT_BATCH_TOO_LARGE.to_vec());
-            }
-            let mut slots: Vec<Option<BatchDispatchSlot>> = Vec::with_capacity(items.len());
-            let mut stack_active: [usize; DEFAULT_RPC_MAX_BATCH_SIZE] =
-                [0usize; DEFAULT_RPC_MAX_BATCH_SIZE];
-            let mut stack_active_len: usize = 0;
-            let mut heap_active: Vec<usize> = Vec::new();
-            for item in items {
-                match item {
-                    BorrowedBatchItem::Request(req) => match self.prepare_borrowed_call(req) {
-                        Ok((handler, params, id)) => {
-                            let idx: usize = slots.len();
-                            if stack_active_len < DEFAULT_RPC_MAX_BATCH_SIZE {
-                                stack_active[stack_active_len] = idx;
-                                stack_active_len += 1;
-                            } else {
-                                if heap_active.is_empty() {
-                                    heap_active.extend_from_slice(&stack_active);
-                                }
-                                heap_active.push(idx);
-                            }
-                            slots.push(Some(BatchDispatchSlot::Pending {
-                                future: handler(params),
-                                id,
-                            }));
-                        }
-                        Err(immediate) => {
-                            slots.push(immediate.map(BatchDispatchSlot::Ready));
-                        }
-                    },
-                    BorrowedBatchItem::Invalid => {
-                        slots.push(Some(BatchDispatchSlot::Ready(
-                            CompactRpcResponse::static_error(
-                                RpcId::Null,
-                                STATIC_ERR_INVALID_REQUEST,
-                            ),
-                        )));
-                    }
-                }
-            }
-            if !heap_active.is_empty() {
-                poll_fn(|cx: &mut task::Context<'_>| {
-                    let mut i: usize = 0;
-                    while i < heap_active.len() {
-                        let slot_idx: usize = heap_active[i];
-                        let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
-                        if let Some(BatchDispatchSlot::Pending { future, .. }) = slot_opt
-                            && let Poll::Ready(outcome) = future.as_mut().poll(cx)
-                        {
-                            let ready_slot: Option<BatchDispatchSlot> = match slot_opt.take() {
-                                Some(BatchDispatchSlot::Pending { id: Some(corr), .. }) => {
-                                    let compact: CompactRpcResponse = match outcome {
-                                        Ok(value) => CompactRpcResponse::success(corr, value),
-                                        Err(err) => CompactRpcResponse::failure(corr, err),
-                                    };
-                                    Some(BatchDispatchSlot::Ready(compact))
-                                }
-                                _ => None,
-                            };
-                            *slot_opt = ready_slot;
-                            let _: usize = heap_active.swap_remove(i);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if heap_active.is_empty() {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await;
-            } else if stack_active_len > 0 {
-                poll_fn(|cx: &mut task::Context<'_>| {
-                    let mut i: usize = 0;
-                    while i < stack_active_len {
-                        let slot_idx: usize = stack_active[i];
-                        let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
-                        if let Some(BatchDispatchSlot::Pending { future, .. }) = slot_opt
-                            && let Poll::Ready(outcome) = future.as_mut().poll(cx)
-                        {
-                            let ready_slot: Option<BatchDispatchSlot> = match slot_opt.take() {
-                                Some(BatchDispatchSlot::Pending { id: Some(corr), .. }) => {
-                                    let compact: CompactRpcResponse = match outcome {
-                                        Ok(value) => CompactRpcResponse::success(corr, value),
-                                        Err(err) => CompactRpcResponse::failure(corr, err),
-                                    };
-                                    Some(BatchDispatchSlot::Ready(compact))
-                                }
-                                _ => None,
-                            };
-                            *slot_opt = ready_slot;
-                            stack_active_len -= 1;
-                            stack_active[i] = stack_active[stack_active_len];
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if stack_active_len == 0 {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await;
-            }
-            return encode_ready_batch_slots(&slots);
         }
         if from_slice::<IgnoredAny>(raw).is_ok() {
             Some(PREBUILT_INVALID_REQUEST.to_vec())
@@ -1374,7 +1468,7 @@ impl RpcRouter {
         }
     }
 
-    /// Dispatches `raw` and writes the HTTP/1.1 JSON response directly onto `stream` with zero header-map overhead.
+    /// Dispatches `raw` and writes the HTTP/1.1 JSON response directly onto `stream` using pooled wire buffers.
     ///
     /// # Arguments
     ///
@@ -1389,62 +1483,60 @@ impl RpcRouter {
         config: &RpcConfig,
     ) {
         let Some(first_byte) = first_non_ws_byte(raw) else {
-            let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
-            if let Some(len) = format_http11_json_wire_stack(PREBUILT_PARSE_ERROR, &mut wire_stack)
-            {
-                let _: Result<(), ResponseError> = stream.try_send(&wire_stack[..len]).await;
-            }
+            let wire: &[u8] = get_static_rpc_error_wire(StaticRpcErrorKind::ParseError);
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         };
         if first_byte == BYTE_LBRACE {
             match self.dispatch_single_object(raw).await {
                 Ok(Some(compact)) => {
-                    let mut payload_stack: [u8; RPC_PAYLOAD_STACK_CAP] =
-                        [0u8; RPC_PAYLOAD_STACK_CAP];
-                    if let Some(plen) = write_compact_response_stack(&compact, &mut payload_stack) {
-                        let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
-                        if let Some(wlen) =
-                            format_http11_json_wire_stack(&payload_stack[..plen], &mut wire_stack)
-                        {
-                            let _: Result<(), ResponseError> =
-                                stream.try_send(&wire_stack[..wlen]).await;
-                            return;
-                        }
-                    }
-                    let payload: Vec<u8> = encode_compact_response(&compact);
-                    let wire: Vec<u8> = build_http11_json_wire_vec(&payload);
-                    let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                    let mut buf: Vec<u8> = take_wire_buf(RPC_SINGLE_RESPONSE_CAP);
+                    write_compact_response(&compact, &mut buf);
+                    let start: usize = finalize_http11_json_wire_in_place(&mut buf);
+                    let _: Result<(), ResponseError> = stream.try_send(&buf[start..]).await;
+                    return_wire_buf(buf);
                 }
                 Ok(None) => {
                     let wire: &[u8] =
                         get_prebuilt_empty_wire(&WIRE_204_CACHE, HttpStatus::NoContent);
                     let _: Result<(), ResponseError> = stream.try_send(wire).await;
                 }
-                Err(static_err) => {
-                    let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
-                    if let Some(wlen) = format_http11_json_wire_stack(static_err, &mut wire_stack) {
-                        let _: Result<(), ResponseError> =
-                            stream.try_send(&wire_stack[..wlen]).await;
-                    }
+                Err(kind) => {
+                    let wire: &[u8] = get_static_rpc_error_wire(kind);
+                    let _: Result<(), ResponseError> = stream.try_send(wire).await;
                 }
             }
             return;
         }
-        match self.dispatch_bytes(raw, config).await {
-            Some(payload) => {
-                let mut wire_stack: [u8; RPC_WIRE_STACK_CAP] = [0u8; RPC_WIRE_STACK_CAP];
-                if let Some(wlen) = format_http11_json_wire_stack(&payload, &mut wire_stack) {
-                    let _: Result<(), ResponseError> = stream.try_send(&wire_stack[..wlen]).await;
-                } else {
-                    let wire: Vec<u8> = build_http11_json_wire_vec(&payload);
-                    let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        if first_byte == BYTE_LBRACKET {
+            match self.dispatch_batch_slots(raw, config).await {
+                Ok(slots) => {
+                    let mut buf: Vec<u8> = take_wire_buf(slots.len() * RPC_BATCH_ITEM_EST_CAP);
+                    if write_ready_batch_slots_into(&slots, &mut buf) {
+                        let start: usize = finalize_http11_json_wire_in_place(&mut buf);
+                        let _: Result<(), ResponseError> = stream.try_send(&buf[start..]).await;
+                        return_wire_buf(buf);
+                    } else {
+                        return_wire_buf(buf);
+                        let wire: &[u8] =
+                            get_prebuilt_empty_wire(&WIRE_204_CACHE, HttpStatus::NoContent);
+                        let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                    }
+                }
+                Err(kind) => {
+                    let wire: &[u8] = get_static_rpc_error_wire(kind);
+                    let _: Result<(), ResponseError> = stream.try_send(wire).await;
                 }
             }
-            None => {
-                let wire: &[u8] = get_prebuilt_empty_wire(&WIRE_204_CACHE, HttpStatus::NoContent);
-                let _: Result<(), ResponseError> = stream.try_send(wire).await;
-            }
+            return;
         }
+        let kind: StaticRpcErrorKind = if from_slice::<IgnoredAny>(raw).is_ok() {
+            StaticRpcErrorKind::InvalidRequest
+        } else {
+            StaticRpcErrorKind::ParseError
+        };
+        let wire: &[u8] = get_static_rpc_error_wire(kind);
+        let _: Result<(), ResponseError> = stream.try_send(wire).await;
     }
 }
 
@@ -1533,6 +1625,7 @@ impl ServerHook for RpcHook {
         let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
             && resp.get_version().is_http1_1()
             && resp.get_headers().is_empty()
+            && ctx.get_request().is_enable_keep_alive()
             && (resp.get_reason_phrase().is_empty() || resp.get_reason_phrase().as_str() == OK);
         if !ctx.get_request().get_method().is_post() {
             if can_fast_wire {
@@ -1543,9 +1636,9 @@ impl ServerHook for RpcHook {
             }
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::MethodNotAllowed.code())
-                .set_body(Vec::new());
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                .get_mut_body()
+                .clear();
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         let body: &[u8] = ctx.get_request().get_body();
@@ -1558,9 +1651,9 @@ impl ServerHook for RpcHook {
             }
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
-                .set_body(Vec::new());
-            let wire: Vec<u8> = ctx.get_mut_response().build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                .get_mut_body()
+                .clear();
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }
         if can_fast_wire {
@@ -1584,8 +1677,7 @@ impl ServerHook for RpcHook {
                     .clear();
             }
         }
-        let wire: Vec<u8> = ctx.get_mut_response().build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 

@@ -430,7 +430,7 @@ pub(crate) fn build_replayed_wire(
     out
 }
 
-/// Looks up a header value without cloning using an `O(1)` lowercase fast path.
+/// Looks up a request header value in `O(1)` without cloning using normalized lowercase keys.
 ///
 /// # Arguments
 ///
@@ -440,18 +440,17 @@ pub(crate) fn build_replayed_wire(
 /// # Returns
 ///
 /// - `Option<&'a str>` - Last header value slice if present.
-#[inline]
+#[inline(always)]
 pub(crate) fn find_header_back_ref<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
 ) -> Option<&'a str> {
-    if let Some(vals) = headers.get(lower_name) {
-        return vals.back().map(String::as_str);
+    if headers.is_empty() {
+        return None;
     }
     headers
-        .iter()
-        .find(|(k, _): &(&String, &VecDeque<String>)| k.eq_ignore_ascii_case(lower_name))
-        .and_then(|(_, v): (&String, &VecDeque<String>)| v.back().map(String::as_str))
+        .get(lower_name)
+        .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
 }
 
 /// Validates a client `Idempotency-Key` header value for non-emptiness, length cap, and absence of control bytes.

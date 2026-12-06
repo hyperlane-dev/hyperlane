@@ -28,3 +28,29 @@ pub(crate) const ROOT_SLASH: &str = "/";
 /// Preformatted internal map key for zero-allocation lookup/update of [`TenantContext`].
 pub(crate) const ATTR_TENANT_CONTEXT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_tenant.context\")";
+
+/// Preformatted internal map key for stashing synchronous tenant rejection kind.
+pub(crate) const ATTR_TENANT_REJECT_MAP_KEY: &str = "External(\"hyperlane_plugin_tenant_reject\")";
+
+/// 256-entry branchless lookup table matching valid `[a-zA-Z0-9_-]` tenant identifier bytes.
+pub(crate) const TENANT_ID_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = b'0' as usize;
+    while b <= b'9' as usize {
+        table[b] = true;
+        b += 1;
+    }
+    let mut u: usize = b'A' as usize;
+    while u <= b'Z' as usize {
+        table[u] = true;
+        u += 1;
+    }
+    let mut l: usize = b'a' as usize;
+    while l <= b'z' as usize {
+        table[l] = true;
+        l += 1;
+    }
+    table[b'-' as usize] = true;
+    table[b'_' as usize] = true;
+    table
+};

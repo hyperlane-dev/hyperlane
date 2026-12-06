@@ -300,19 +300,21 @@ impl MaintenancePlugin {
             exempt_prefixes,
             ..
         } = self;
-        for exact in exempt_small.iter() {
-            if exact.as_str() == path {
+        if let Some(set) = exempt_set {
+            if set.contains(path) {
                 return true;
             }
+        } else {
+            for exact in exempt_small.iter() {
+                if exact.as_str() == path {
+                    return true;
+                }
+            }
         }
-        if let Some(set) = exempt_set
-            && set.contains(path)
-        {
-            return true;
-        }
-        exempt_prefixes
-            .iter()
-            .any(|prefix: &String| path_matches_prefix(path, prefix))
+        !exempt_prefixes.is_empty()
+            && exempt_prefixes
+                .iter()
+                .any(|prefix: &String| path_matches_prefix(path, prefix))
     }
 
     /// Reports whether `request` presents a valid bypass secret token.
@@ -331,7 +333,10 @@ impl MaintenancePlugin {
             bypass_tokens,
             ..
         } = self;
-        if bypass_tokens.is_empty() || bypass_header_lower.is_empty() {
+        if bypass_tokens.is_empty()
+            || bypass_header_lower.is_empty()
+            || request.get_headers().is_empty()
+        {
             return false;
         }
         let Some(values) = request.get_headers().get(bypass_header_lower.as_str()) else {
@@ -369,10 +374,10 @@ impl MaintenancePlugin {
         if self.is_path_exempt(request.get_path()) || self.has_valid_bypass_token(request) {
             return MaintenanceDecision::Bypassed;
         }
-        match current {
-            MaintenanceMode::ReadOnly => MaintenanceDecision::RejectReadOnly,
-            MaintenanceMode::Maintenance => MaintenanceDecision::RejectMaintenance,
-            MaintenanceMode::Active => MaintenanceDecision::Allow,
+        if current == MaintenanceMode::ReadOnly {
+            MaintenanceDecision::RejectReadOnly
+        } else {
+            MaintenanceDecision::RejectMaintenance
         }
     }
 
@@ -431,9 +436,13 @@ impl ServerHook for MaintenanceHook {
         let Some(plugin) = MaintenancePlugin::get() else {
             return Some(Status::Continue);
         };
-        match plugin.evaluate(ctx.get_request()) {
+        let decision: MaintenanceDecision = plugin.evaluate(ctx.get_request());
+        match decision {
             MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Some(Status::Continue),
-            MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => None,
+            MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => {
+                ctx.set_attribute(ATTR_MAINTENANCE_REJECT, decision);
+                None
+            }
         }
     }
 
@@ -453,7 +462,16 @@ impl ServerHook for MaintenanceHook {
         let Some(plugin) = MaintenancePlugin::get() else {
             return Status::Continue;
         };
-        let decision: MaintenanceDecision = plugin.evaluate(ctx.get_request());
+        let stashed: Option<MaintenanceDecision> = ctx
+            .try_get_attribute_ref::<MaintenanceDecision, _>(ATTR_MAINTENANCE_REJECT)
+            .copied();
+        let decision: MaintenanceDecision = match stashed {
+            Some(cached) => {
+                ctx.remove_attribute(ATTR_MAINTENANCE_REJECT);
+                cached
+            }
+            None => plugin.evaluate(ctx.get_request()),
+        };
         match decision {
             MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Status::Continue,
             MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => {

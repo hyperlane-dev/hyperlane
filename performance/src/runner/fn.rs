@@ -87,11 +87,9 @@ fn run_silent(program: &str, args: &[String]) -> Result<(), String> {
 ///
 /// - `Result<(), String>` - Success, or the removal error.
 fn remove_path(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
     let file_type: fs::FileType = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("could not inspect {}: {error}", path.display())),
     };
     let result: Result<(), io::Error> = if file_type.is_dir() {
@@ -124,25 +122,13 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
         Ok(entries) => entries,
         Err(error) => return Err(format!("could not read {}: {error}", source.display())),
     };
-    for entry in entries {
-        let entry: fs::DirEntry = match entry {
-            Ok(entry) => entry,
-            Err(error) => return Err(format!("could not read {}: {error}", source.display())),
-        };
+    for entry in entries.flatten() {
         let source_path: PathBuf = entry.path();
         let target_path: PathBuf = target.join(entry.file_name());
-        let file_type: fs::FileType = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) => {
-                return Err(format!(
-                    "could not inspect {}: {error}",
-                    source_path.display()
-                ));
-            }
-        };
-        if file_type.is_dir() {
+        let file_type: Option<fs::FileType> = entry.file_type().ok();
+        if file_type.as_ref().is_some_and(fs::FileType::is_dir) {
             copy_tree(&source_path, &target_path)?;
-        } else if file_type.is_file() {
+        } else if file_type.as_ref().is_some_and(fs::FileType::is_file) {
             match fs::copy(&source_path, &target_path) {
                 Ok(_) => {}
                 Err(error) => {
@@ -174,16 +160,6 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), String> {
 ///
 /// - `Result<(), String>` - Success, or the synchronization error.
 fn sync_harness(config: &Config, context: &Path) -> Result<(), String> {
-    if !config.root.join(DOCKERFILE_PATH).is_file() {
-        return Err(format!(
-            "{} is not a performance source tree; set PERF_ROOT to the checkout's performance directory",
-            config.root.display()
-        ));
-    }
-    let context_real: PathBuf = match fs::canonicalize(context) {
-        Ok(path) => path,
-        Err(error) => return Err(format!("could not resolve {}: {error}", context.display())),
-    };
     let root_real: PathBuf = match fs::canonicalize(&config.root) {
         Ok(path) => path,
         Err(error) => {
@@ -192,6 +168,16 @@ fn sync_harness(config: &Config, context: &Path) -> Result<(), String> {
                 config.root.display()
             ));
         }
+    };
+    if !root_real.join(DOCKERFILE_PATH).is_file() {
+        return Err(format!(
+            "{} is not a performance source tree; set PERF_ROOT to the checkout's performance directory",
+            config.root.display()
+        ));
+    }
+    let context_real: PathBuf = match fs::canonicalize(context) {
+        Ok(path) => path,
+        Err(error) => return Err(format!("could not resolve {}: {error}", context.display())),
     };
     if context_real == root_real {
         return Ok(());
@@ -526,8 +512,7 @@ fn start_server(
     args.push(image.to_owned());
     run_command(DOCKER_PROGRAM, &args)?;
     let mut ready: bool = false;
-    let mut attempt: u32 = 0;
-    while attempt < READY_ATTEMPTS {
+    for _ in 0..READY_ATTEMPTS {
         let log_args: Vec<String> = vec![DOCKER_LOGS.to_owned(), container.to_owned()];
         if let Ok(output) = command_output(DOCKER_PROGRAM, &log_args) {
             let logs: String = format!(
@@ -545,7 +530,6 @@ fn start_server(
             Ok(output) if output.status.success() => {}
             _ => break,
         }
-        attempt += 1;
         sleep(Duration::from_millis(READY_DELAY_MS));
     }
     if ready {
@@ -745,12 +729,24 @@ fn read_generator_output(path: &Path, variant: &str) -> Result<String, String> {
 ///
 /// # Returns
 ///
-/// - `Result<String, String>` - The JSON string, or a serialization error.
-fn json_string(value: &str) -> Result<String, String> {
-    match to_string(value) {
-        Ok(json) => Ok(json),
-        Err(error) => Err(format!("could not serialize measurement metadata: {error}")),
-    }
+/// - `String` - The JSON string.
+fn json_string(value: &str) -> String {
+    to_string(value).unwrap_or_default()
+}
+
+/// Opens the raw measurement file for appending and writes one formatted line.
+///
+/// # Arguments
+///
+/// - `&Path` - The raw JSON Lines file.
+/// - `&[u8]` - The serialized measurement line bytes.
+///
+/// # Returns
+///
+/// - `io::Result<()>` - Success, or an I/O error.
+fn append_line(path: &Path, line: &[u8]) -> io::Result<()> {
+    let mut file: File = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(line)
 }
 
 /// Appends one raw measurement row without reformatting the generator result.
@@ -767,7 +763,7 @@ fn json_string(value: &str) -> Result<String, String> {
 ///
 /// # Returns
 ///
-/// - `Result<(), String>` - Success, or a file or serialization error.
+/// - `Result<(), String>` - Success, or a file error.
 fn append_measurement(
     path: &Path,
     variant: &str,
@@ -777,18 +773,14 @@ fn append_measurement(
     repeat: u32,
     output: &str,
 ) -> Result<(), String> {
-    let variant_json: String = json_string(variant)?;
-    let protocol_json: String = json_string(protocol)?;
-    let mode_json: String = json_string(mode)?;
+    let variant_json: String = json_string(variant);
+    let protocol_json: String = json_string(protocol);
+    let mode_json: String = json_string(mode);
     let line: String = format!(
         "{{\"variant\":{variant_json},\"protocol\":{protocol_json},\"mode\":{mode_json},\"connections\":{connections},\"repeat\":{repeat},\"result\":{result}}}\n",
         result = output.trim()
     );
-    let mut file: File = match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => file,
-        Err(error) => return Err(format!("could not open {}: {error}", path.display())),
-    };
-    match file.write_all(line.as_bytes()) {
+    match append_line(path, line.as_bytes()) {
         Ok(()) => Ok(()),
         Err(error) => Err(format!("could not append {}: {error}", path.display())),
     }
@@ -859,14 +851,8 @@ fn run_pair(
         mode,
         &second_file,
     )?;
-    let _first_status: ExitStatus = match first_child.wait() {
-        Ok(status) => status,
-        Err(error) => return Err(format!("could not wait for {first_loadgen}: {error}")),
-    };
-    let _second_status: ExitStatus = match second_child.wait() {
-        Ok(status) => status,
-        Err(error) => return Err(format!("could not wait for {second_loadgen}: {error}")),
-    };
+    let _: Result<ExitStatus, io::Error> = first_child.wait();
+    let _: Result<ExitStatus, io::Error> = second_child.wait();
     let first_output: String = read_generator_output(&first_file, first)?;
     let second_output: String = read_generator_output(&second_file, second)?;
     let raw_path: PathBuf = config.results.join(RAW_FILE_NAME);

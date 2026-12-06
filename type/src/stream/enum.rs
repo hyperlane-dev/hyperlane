@@ -20,12 +20,7 @@ pub(super) enum StreamTimer {
     /// Reusable Tokio `Sleep` timer used by HTTP/1.1 keep-alive and short sub-second timeouts.
     Sleep(Pin<Box<Sleep>>),
     /// Shared staggered heartbeat receiver used by long-lived idle WebSocket connections.
-    WsHeartbeat {
-        /// Shared phase-bucketed watch receiver firing once per adjusted timeout interval.
-        rx: Receiver<u64>,
-        /// Interval in milliseconds for which `rx` was subscribed.
-        interval_ms: u64,
-    },
+    WsHeartbeat(Receiver<u64>),
 }
 
 /// Outcome of the zero-pool stack-buffer HTTP/1.1 read fast path.

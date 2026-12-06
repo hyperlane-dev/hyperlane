@@ -489,3 +489,68 @@ fn test_cookie_parse_skips_a_pair_whose_name_is_not_a_token() {
     assert_eq!(cookies.get("ok"), Some(&"1".to_string()));
     assert_eq!(cookies.get("session id"), None);
 }
+
+#[test]
+fn test_cookie_error_display_and_builder_edge_cases() {
+    assert_eq!(CookieError::InvalidName.to_string(), "Invalid cookie name");
+    assert_eq!(
+        CookieError::InvalidValue.to_string(),
+        "Invalid cookie value"
+    );
+    assert_eq!(
+        CookieError::InvalidAttribute.to_string(),
+        "Invalid cookie attribute"
+    );
+    assert_eq!(CookieError::Unknown.to_string(), "Unknown cookie error");
+    let mut cookie: CookieBuilder = CookieBuilder::new("sid", "val");
+    cookie.disable_secure().disable_http_only().set_max_age(-42);
+    assert_eq!(cookie.try_get_secure(), Some(false));
+    assert_eq!(cookie.try_get_http_only(), Some(false));
+    assert_eq!(cookie.try_build(), Ok("sid=val; max-age=-42".to_string()));
+    let mut bad_expires: CookieBuilder = CookieBuilder::new("sid", "val");
+    bad_expires.set_expires("Mon; bad");
+    assert_eq!(bad_expires.try_build(), Err(CookieError::InvalidAttribute));
+    let mut bad_same_site: CookieBuilder = CookieBuilder::new("sid", "val");
+    bad_same_site.set_same_site("Lax\r\n");
+    assert_eq!(
+        bad_same_site.try_build(),
+        Err(CookieError::InvalidAttribute)
+    );
+    let parsed: CookieBuilder =
+        CookieBuilder::parse("sid=v;; max-age=abc; unknown=1; UnknownFlag; ");
+    assert_eq!(parsed.get_name(), "sid");
+    assert_eq!(parsed.get_value(), "v");
+    assert_eq!(parsed.try_get_max_age(), None);
+}
+
+#[test]
+fn test_cookie_trim_find_value_find_values_and_parse_edges() {
+    assert!(!is_cookie_name_valid(""));
+    assert_eq!(trim_cookie_slice("   "), "");
+    assert_eq!(trim_cookie_slice("abc   "), "abc");
+    assert_eq!(trim_cookie_slice("\u{00A0}abc"), "abc");
+    assert_eq!(trim_cookie_slice("abc\u{00A0}"), "abc");
+    assert_eq!(Cookie::find_value("a=1", ""), None);
+    assert_eq!(Cookie::find_value("a=1", "bad name"), None);
+    assert_eq!(Cookie::find_value("bare; a=x=y", "a"), Some("x=y"));
+    assert_eq!(Cookie::find_value("a=b\r\nad; a=good", "a"), Some("good"));
+    assert_eq!(Cookie::find_value("a=1; b=2", "c"), None);
+    assert_eq!(Cookie::find_values("a=1", ["", "bad name"]), [None, None]);
+    assert_eq!(
+        Cookie::find_values(
+            "bare; a=1=2; a=dup; b=b\nad; b=ok; c=3",
+            ["a", "bad name", "b"]
+        ),
+        [Some("1=2"), None, Some("ok")]
+    );
+    assert_eq!(
+        Cookie::find_values("a=1; b=2", ["a", "missing"]),
+        [Some("1"), None]
+    );
+    assert!(Cookie::parse("   ").is_empty());
+    let parsed: HashMapXxHash3_64<String, String> =
+        Cookie::parse("flag; a=1=2; a=second; b=val  ; c=\u{00A0}u\u{00A0}");
+    assert_eq!(parsed.get("a"), Some(&"1=2".to_string()));
+    assert_eq!(parsed.get("b"), Some(&"val".to_string()));
+    assert_eq!(parsed.get("c"), Some(&"u".to_string()));
+}

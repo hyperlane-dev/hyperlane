@@ -65,7 +65,7 @@ use std::{
     rc::Rc,
     result::Result,
     slice,
-    str::{FromStr, Split, from_utf8, from_utf8_unchecked},
+    str::{FromStr, from_utf8, from_utf8_unchecked},
     string::FromUtf8Error,
     sync::{
         self, Arc, OnceLock,

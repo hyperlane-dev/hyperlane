@@ -31,6 +31,14 @@ pub const DEFAULT_MAX_KEY_LEN: usize = 256;
 /// Number of lock-striped shards in [`InMemoryIdempotencyStore`] (power of two).
 pub(crate) const IDEMPOTENCY_SHARD_COUNT: usize = 64;
 
+/// Preformatted internal attribute map key for [`crate::IdempotencyInFlightGuard`].
+pub(crate) const ATTR_IDEMPOTENCY_GUARD_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_idempotency_guard\")";
+
+/// Preformatted internal attribute map key stashing a synchronous idempotency rejection or replay.
+pub(crate) const ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_idempotency_pending_reject\")";
+
 /// Default `Content-Type` header emitted on idempotency error responses (`400`/`409`/`422`).
 pub(crate) const ERROR_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 

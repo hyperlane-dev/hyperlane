@@ -55,6 +55,26 @@ impl Hasher for FxHasher {
     }
 }
 
+/// Removes a single-flight disk load entry and wakes any waiting tasks on completion or cancellation.
+impl Drop for StaticInFlightGuard<'_> {
+    /// Evicts this key from the shard's single-flight registry and notifies waiting callers.
+    fn drop(&mut self) {
+        let Self {
+            in_flight,
+            key,
+            notify,
+        } = self;
+        if let Ok(mut map) = in_flight.lock()
+            && map
+                .get(key)
+                .is_some_and(|cur: &Arc<Notify>| Arc::ptr_eq(cur, notify))
+        {
+            let _: Option<Arc<Notify>> = map.remove(key);
+        }
+        notify.notify_waiters();
+    }
+}
+
 /// Prebuilt HTTP/1.1 wire buffer helpers for [`CachedFile`].
 impl CachedFile {
     /// Builds a complete serialized HTTP/1.1 wire buffer for this cached file with `status` and `include_body`.
@@ -77,17 +97,23 @@ impl CachedFile {
             ..
         } = self;
         let mut resp: Response = Response::default();
-        resp.set_status_code(status.code())
-            .set_header(CONTENT_TYPE, *content_type)
-            .set_header(ETAG, etag)
-            .set_header(ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
+        resp.set_status_code(status.code());
+        let mut batch: [(&str, &str); 6] = [("", ""); 6];
+        let mut batch_len: usize = 3;
+        batch[0] = (CONTENT_TYPE, *content_type);
+        batch[1] = (ETAG, etag.as_str());
+        batch[2] = (ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
         if !cache_control.is_empty() {
-            resp.set_header(CACHE_CONTROL, cache_control);
+            batch[batch_len] = (CACHE_CONTROL, cache_control);
+            batch_len += 1;
         }
         if let Some(enc) = *content_encoding {
-            resp.set_header(CONTENT_ENCODING, enc)
-                .set_header(VARY, VARY_ACCEPT_ENCODING);
+            batch[batch_len] = (CONTENT_ENCODING, enc);
+            batch_len += 1;
+            batch[batch_len] = (VARY, VARY_ACCEPT_ENCODING);
+            batch_len += 1;
         }
+        resp.set_headers_batch(&batch[..batch_len]);
         if include_body {
             resp.set_body(bytes.as_ref());
         }
@@ -266,6 +292,8 @@ impl StaticFilesRuntime {
         let cache_shards: Box<[StaticCacheShard; STATIC_CACHE_SHARDS]> =
             Box::new(from_fn(|_: usize| StaticCacheShard {
                 map: RwLock::new(HashMap::default()),
+                misses: RwLock::new(HashMap::default()),
+                in_flight: Mutex::new(HashMap::default()),
             }));
         Ok(Self {
             inner: Arc::new(StaticFilesRuntimeInner {
@@ -273,6 +301,7 @@ impl StaticFilesRuntime {
                 canonical_root,
                 normalized_prefix,
                 cached_bytes: AtomicUsize::new(0),
+                miss_count: AtomicUsize::new(0),
                 cache_shards,
             }),
         })
@@ -345,75 +374,117 @@ impl StaticFilesRuntime {
         Arc::clone(&entry.raw)
     }
 
-    /// Reads one verified canonical file from disk into an immutable [`CachedFile`].
+    /// Looks up a positive hot-cache hit for `cache_key` in `shard_idx`.
     ///
     /// # Arguments
     ///
-    /// - `&Path` - Canonical file path verified inside `canonical_root`.
-    /// - `&'static str` - Resolved MIME content type.
-    /// - `Option<&'static str>` - Optional sidecar `Content-Encoding`.
+    /// - `&str` - Normalized relative URL path.
+    /// - `usize` - Precomputed cache shard index.
+    /// - `u8` - Client `Accept-Encoding` sidecar bitmask.
     ///
     /// # Returns
     ///
-    /// - `Option<Arc<CachedFile>>` - Loaded file payload, or `None` on I/O failure.
-    async fn read_disk_file(
-        disk_path: &Path,
-        content_type: &'static str,
-        content_encoding: Option<&'static str>,
-    ) -> Option<Arc<CachedFile>> {
-        let meta: Metadata = fs::metadata(disk_path).await.ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let modified_ms: u64 = metadata_modified_ms(&meta);
-        let raw_bytes: Vec<u8> = fs::read(disk_path).await.ok()?;
-        let etag: String = compute_file_etag(raw_bytes.len() as u64, modified_ms);
-        Some(Arc::new(CachedFile {
-            bytes: Arc::from(raw_bytes),
-            etag,
-            content_type,
-            content_encoding,
-            wire_ok: OnceLock::new(),
-            wire_head: OnceLock::new(),
-            wire_304: OnceLock::new(),
-        }))
-    }
-
-    /// Probes an optional `.br` or `.gz` sidecar next to `canonical_base`, verifying containment within `canonical_root`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Path` - Canonical uncompressed file path.
-    /// - `&str` - Sidecar extension (`".br"` or `".gz"`).
-    /// - `&'static str` - Resolved base MIME content type.
-    /// - `&'static str` - Corresponding `Content-Encoding` token.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<Arc<CachedFile>>` - Loaded sidecar representation if present and safe.
-    async fn load_sidecar(
+    /// - `Option<Arc<CachedFile>>` - Cached representation if present.
+    #[inline]
+    fn lookup_positive_cache(
         &self,
-        canonical_base: &Path,
-        ext: &str,
-        mime: &'static str,
-        encoding: &'static str,
+        cache_key: &str,
+        shard_idx: usize,
+        enc_mask: u8,
     ) -> Option<Arc<CachedFile>> {
         let Self { inner } = self;
-        let mut sidecar_os: OsString = canonical_base.as_os_str().to_os_string();
-        sidecar_os.push(ext);
-        let sidecar_path: PathBuf = PathBuf::from(sidecar_os);
-        let canon_sidecar: PathBuf = fs::canonicalize(&sidecar_path).await.ok()?;
-        if !canon_sidecar.starts_with(&inner.canonical_root) {
-            return None;
-        }
-        Self::read_disk_file(&canon_sidecar, mime, Some(encoding)).await
+        inner.cache_shards[shard_idx].map.read().ok().and_then(
+            |guard: RwLockReadGuard<'_, StaticCacheShardMap>| {
+                guard.get(cache_key).map(|entry: &Arc<CachedRouteEntry>| {
+                    Self::select_cached_variant(entry, enc_mask)
+                })
+            },
+        )
     }
 
-    /// Resolves and loads a static asset on cache miss, populating the 64-shard hot cache when within budget.
+    /// Reports whether `cache_key` has an unexpired entry in the bounded negative-miss cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized relative URL path.
+    /// - `usize` - Precomputed cache shard index.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when an unexpired negative miss is cached.
+    #[inline]
+    fn is_negative_cache_hit(&self, cache_key: &str, shard_idx: usize) -> bool {
+        let Self { inner } = self;
+        if inner.miss_count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        inner.cache_shards[shard_idx]
+            .misses
+            .read()
+            .ok()
+            .is_some_and(|guard: RwLockReadGuard<'_, StaticMissShardMap>| {
+                guard
+                    .get(cache_key)
+                    .is_some_and(|expires_at: &Instant| Instant::now() < *expires_at)
+            })
+    }
+
+    /// Records a short-TTL negative path miss while enforcing [`STATIC_MAX_NEGATIVE_ENTRIES`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized relative URL path.
+    /// - `usize` - Precomputed cache shard index.
+    fn record_negative_miss(&self, cache_key: &str, shard_idx: usize) {
+        let Self { inner } = self;
+        let now: Instant = Instant::now();
+        let expires_at: Instant = now + STATIC_NEGATIVE_CACHE_TTL;
+        if let Ok(mut misses) = inner.cache_shards[shard_idx].misses.write() {
+            if let Some(existing) = misses.get_mut(cache_key) {
+                *existing = expires_at;
+                return;
+            }
+            if inner.miss_count.load(Ordering::Relaxed) >= STATIC_MAX_NEGATIVE_ENTRIES {
+                let before: usize = misses.len();
+                misses.retain(|_: &String, exp: &mut Instant| now < *exp);
+                let purged: usize = before.saturating_sub(misses.len());
+                if purged > 0 {
+                    inner.miss_count.fetch_sub(purged, Ordering::Relaxed);
+                }
+                if inner.miss_count.load(Ordering::Relaxed) >= STATIC_MAX_NEGATIVE_ENTRIES {
+                    return;
+                }
+            }
+            let _: Option<Instant> = misses.insert(cache_key.to_owned(), expires_at);
+            inner.miss_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Removes `cache_key` from the negative-miss cache after a positive asset load succeeds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized relative URL path.
+    /// - `usize` - Precomputed cache shard index.
+    #[inline]
+    fn clear_negative_miss(&self, cache_key: &str, shard_idx: usize) {
+        let Self { inner } = self;
+        if inner.miss_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Ok(mut misses) = inner.cache_shards[shard_idx].misses.write()
+            && misses.remove(cache_key).is_some()
+        {
+            inner.miss_count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Resolves and loads a static asset on cache miss with single-flight deduplication and single blocking I/O.
     ///
     /// # Arguments
     ///
     /// - `&str` - Validated normalized relative URL path.
+    /// - `bool` - Whether `.` or `//` segments require component normalization.
     /// - `usize` - Precomputed shard index for `cache_key`.
     /// - `u8` - Client `Accept-Encoding` sidecar bitmask.
     ///
@@ -423,68 +494,95 @@ impl StaticFilesRuntime {
     async fn resolve_and_cache_miss(
         &self,
         cache_key: &str,
+        has_special: bool,
         shard_idx: usize,
         enc_mask: u8,
     ) -> Option<Arc<CachedFile>> {
         let Self { inner } = self;
-        let candidate: PathBuf = resolve_safe_path(
-            &inner.canonical_root,
-            cache_key,
-            inner.config.get_allow_dotfiles(),
-        )?;
-        let resolved_base: PathBuf = match fs::metadata(&candidate).await {
-            Ok(meta) if meta.is_dir() => candidate.join(inner.config.get_index_file()),
-            Ok(meta) if meta.is_file() => candidate,
-            _ => match inner.config.get_spa_fallback() {
-                Some(fallback) => inner.canonical_root.join(fallback),
-                None => return None,
-            },
-        };
-        let canonical_base: PathBuf = fs::canonicalize(&resolved_base).await.ok()?;
-        if !canonical_base.starts_with(&inner.canonical_root) {
-            return None;
-        }
-        let mime: &'static str = mime_for_path(&canonical_base);
         let max_cache: usize = inner.config.get_max_cache_bytes();
         let max_file_cache: usize = inner.config.get_max_file_cache_bytes();
         let serve_precompressed: bool = inner.config.get_serve_precompressed();
         if max_cache == 0 {
-            if serve_precompressed
-                && (enc_mask & ENCODING_MASK_BR) != 0
-                && let Some(br_file) = self
-                    .load_sidecar(&canonical_base, SIDECAR_BR_EXT, mime, ENCODING_BR)
-                    .await
-            {
-                return Some(br_file);
-            }
-            if serve_precompressed
-                && (enc_mask & ENCODING_MASK_GZIP) != 0
-                && let Some(gz_file) = self
-                    .load_sidecar(&canonical_base, SIDECAR_GZ_EXT, mime, ENCODING_GZIP)
-                    .await
-            {
-                return Some(gz_file);
-            }
-            return Self::read_disk_file(&canonical_base, mime, None).await;
+            let candidate: PathBuf = join_validated_safe_path(
+                &inner.canonical_root,
+                cache_key,
+                has_special,
+                inner.config.get_allow_dotfiles(),
+            )?;
+            let inner_bg: Arc<StaticFilesRuntimeInner> = Arc::clone(inner);
+            let loaded: Option<CachedRouteEntry> = spawn_blocking(move || {
+                load_route_entry_sync(
+                    &inner_bg.canonical_root,
+                    &candidate,
+                    inner_bg.config.get_index_file(),
+                    inner_bg.config.get_spa_fallback().as_deref(),
+                    serve_precompressed,
+                    false,
+                    enc_mask,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            return loaded.map(|entry: CachedRouteEntry| entry.raw);
         }
-        let raw_file: Arc<CachedFile> = Self::read_disk_file(&canonical_base, mime, None).await?;
-        let br_file: Option<Arc<CachedFile>> = if serve_precompressed {
-            self.load_sidecar(&canonical_base, SIDECAR_BR_EXT, mime, ENCODING_BR)
-                .await
-        } else {
-            None
+        let shard: &StaticCacheShard = &inner.cache_shards[shard_idx];
+        let _guard: StaticInFlightGuard<'_> = loop {
+            let notified: Pin<Box<OwnedNotified>> = {
+                let Ok(mut inflight) = shard.in_flight.lock() else {
+                    return None;
+                };
+                if let Some(existing) = inflight.get(cache_key) {
+                    let mut fut: Pin<Box<OwnedNotified>> =
+                        Box::pin(Arc::clone(existing).notified_owned());
+                    let _: bool = fut.as_mut().enable();
+                    fut
+                } else {
+                    let owned_key: String = cache_key.to_owned();
+                    let leader_notify: Arc<Notify> = Arc::new(Notify::new());
+                    let _: Option<Arc<Notify>> =
+                        inflight.insert(owned_key.clone(), Arc::clone(&leader_notify));
+                    break StaticInFlightGuard {
+                        in_flight: &shard.in_flight,
+                        key: owned_key,
+                        notify: leader_notify,
+                    };
+                }
+            };
+            notified.await;
         };
-        let gz_file: Option<Arc<CachedFile>> = if serve_precompressed {
-            self.load_sidecar(&canonical_base, SIDECAR_GZ_EXT, mime, ENCODING_GZIP)
-                .await
-        } else {
-            None
+        if let Some(hit) = self.lookup_positive_cache(cache_key, shard_idx, enc_mask) {
+            return Some(hit);
+        }
+        if self.is_negative_cache_hit(cache_key, shard_idx) {
+            return None;
+        }
+        let candidate: PathBuf = join_validated_safe_path(
+            &inner.canonical_root,
+            cache_key,
+            has_special,
+            inner.config.get_allow_dotfiles(),
+        )?;
+        let inner_bg: Arc<StaticFilesRuntimeInner> = Arc::clone(inner);
+        let loaded: Option<CachedRouteEntry> = spawn_blocking(move || {
+            load_route_entry_sync(
+                &inner_bg.canonical_root,
+                &candidate,
+                inner_bg.config.get_index_file(),
+                inner_bg.config.get_spa_fallback().as_deref(),
+                serve_precompressed,
+                true,
+                enc_mask,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(entry_val) = loaded else {
+            self.record_negative_miss(cache_key, shard_idx);
+            return None;
         };
-        let entry: Arc<CachedRouteEntry> = Arc::new(CachedRouteEntry {
-            raw: raw_file,
-            br: br_file,
-            gz: gz_file,
-        });
+        let entry: Arc<CachedRouteEntry> = Arc::new(entry_val);
         let entry_bytes: usize = entry.raw.bytes.len()
             + entry
                 .br
@@ -496,22 +594,13 @@ impl StaticFilesRuntime {
                 .map_or(0, |f: &Arc<CachedFile>| f.bytes.len());
         if entry.raw.bytes.len() <= max_file_cache
             && inner.cached_bytes.load(Ordering::Relaxed) + entry_bytes <= max_cache
-            && let Ok(mut guard) = inner.cache_shards[shard_idx].map.write()
+            && let Ok(mut guard) = shard.map.write()
         {
-            if let Some(prev) = guard.insert(cache_key.to_owned(), Arc::clone(&entry)) {
-                let prev_bytes: usize = prev.raw.bytes.len()
-                    + prev
-                        .br
-                        .as_ref()
-                        .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
-                    + prev
-                        .gz
-                        .as_ref()
-                        .map_or(0, |f: &Arc<CachedFile>| f.bytes.len());
-                inner.cached_bytes.fetch_sub(prev_bytes, Ordering::Relaxed);
-            }
+            let _: Option<Arc<CachedRouteEntry>> =
+                guard.insert(cache_key.to_owned(), Arc::clone(&entry));
             inner.cached_bytes.fetch_add(entry_bytes, Ordering::Relaxed);
         }
+        self.clear_negative_miss(cache_key, shard_idx);
         Some(Self::select_cached_variant(&entry, enc_mask))
     }
 
@@ -534,8 +623,11 @@ impl StaticFilesRuntime {
             return None;
         }
         let relative_url: &str = self.strip_mount(request.get_path())?;
-        let safe_rel: Cow<'_, str> =
-            validate_and_decode_relative(relative_url, inner.config.get_allow_dotfiles())?;
+        let (safe_rel, has_special): (Cow<'_, str>, bool) =
+            validate_and_decode_relative_with_special(
+                relative_url,
+                inner.config.get_allow_dotfiles(),
+            )?;
         let cache_key: &str = safe_rel.as_ref();
         let enc_mask: u8 = if inner.config.get_serve_precompressed() {
             get_request_header_back_ref(request, ACCEPT_ENCODING).map_or(0, accept_encoding_mask)
@@ -543,21 +635,19 @@ impl StaticFilesRuntime {
             0
         };
         let shard_idx: usize = static_cache_shard_index(cache_key);
-        let cached_hit: Option<Arc<CachedFile>> = if inner.config.get_max_cache_bytes() > 0 {
-            inner.cache_shards[shard_idx].map.read().ok().and_then(
-                |guard: RwLockReadGuard<'_, StaticCacheShardMap>| {
-                    guard.get(cache_key).map(|entry: &Arc<CachedRouteEntry>| {
-                        Self::select_cached_variant(entry, enc_mask)
-                    })
-                },
-            )
+        let cache_enabled: bool = inner.config.get_max_cache_bytes() > 0;
+        let cached_hit: Option<Arc<CachedFile>> = if cache_enabled {
+            self.lookup_positive_cache(cache_key, shard_idx, enc_mask)
         } else {
             None
         };
         let file: Arc<CachedFile> = if let Some(hit) = cached_hit {
             hit
         } else {
-            self.resolve_and_cache_miss(cache_key, shard_idx, enc_mask)
+            if cache_enabled && self.is_negative_cache_hit(cache_key, shard_idx) {
+                return None;
+            }
+            self.resolve_and_cache_miss(cache_key, has_special, shard_idx, enc_mask)
                 .await?
         };
         Some((file, is_head))
@@ -584,18 +674,22 @@ impl StaticFilesRuntime {
         };
         let cache_control: &str = inner.config.get_cache_control();
         let response: &mut Response = ctx.get_mut_response();
-        response
-            .set_header(CONTENT_TYPE, file.content_type)
-            .set_header(ETAG, &file.etag)
-            .set_header(ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
+        let mut batch: [(&str, &str); 6] = [("", ""); 6];
+        let mut batch_len: usize = 3;
+        batch[0] = (CONTENT_TYPE, file.content_type);
+        batch[1] = (ETAG, file.etag.as_str());
+        batch[2] = (ACCEPT_RANGES, ACCEPT_RANGES_BYTES);
         if !cache_control.is_empty() {
-            response.set_header(CACHE_CONTROL, cache_control);
+            batch[batch_len] = (CACHE_CONTROL, cache_control);
+            batch_len += 1;
         }
         if let Some(enc) = file.content_encoding {
-            response
-                .set_header(CONTENT_ENCODING, enc)
-                .set_header(VARY, VARY_ACCEPT_ENCODING);
+            batch[batch_len] = (CONTENT_ENCODING, enc);
+            batch_len += 1;
+            batch[batch_len] = (VARY, VARY_ACCEPT_ENCODING);
+            batch_len += 1;
         }
+        response.set_headers_batch(&batch[..batch_len]);
         if is_not_modified {
             response.set_status_code(HttpStatus::NotModified.code());
             response.get_mut_body().clear();
@@ -650,7 +744,7 @@ impl StaticFilesRuntime {
         true
     }
 
-    /// Reports whether `request` cannot match any mounted static asset by method or mount prefix.
+    /// Reports whether `request` bypasses static file serving by method, mount, invalid path, or negative-miss cache.
     ///
     /// # Arguments
     ///
@@ -661,10 +755,26 @@ impl StaticFilesRuntime {
     /// - `bool` - `true` when the request definitely bypasses static file serving.
     #[inline(always)]
     pub(crate) fn is_bypassed_sync(&self, request: &Request) -> bool {
+        let Self { inner } = self;
         if !request.get_method().is_get() && !request.get_method().is_head() {
             return true;
         }
-        self.strip_mount(request.get_path()).is_none()
+        let Some(relative_url) = self.strip_mount(request.get_path()) else {
+            return true;
+        };
+        let Some(safe_rel) =
+            validate_and_decode_relative(relative_url, inner.config.get_allow_dotfiles())
+        else {
+            return true;
+        };
+        if inner.config.get_max_cache_bytes() > 0 && inner.miss_count.load(Ordering::Relaxed) > 0 {
+            let cache_key: &str = safe_rel.as_ref();
+            let shard_idx: usize = static_cache_shard_index(cache_key);
+            if self.is_negative_cache_hit(cache_key, shard_idx) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Serves a matching static asset directly to `stream` using zero-copy prebuilt HTTP/1.1 wire buffers when eligible.
@@ -688,28 +798,44 @@ impl StaticFilesRuntime {
             return Status::Continue;
         };
         let resp: &Response = ctx.get_response();
-        let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
+        let can_http1_fast: bool = ctx.get_request().get_version().is_http1_1()
             && resp.get_version().is_http1_1()
-            && resp.get_headers().is_empty()
             && (resp.get_reason_phrase().is_empty() || resp.get_reason_phrase().as_str() == OK);
-        if can_fast_wire {
+        if can_http1_fast {
             let cache_control: &str = inner.config.get_cache_control();
+            let extra_headers: &ResponseHeaders = resp.get_headers();
+            let headers_empty: bool = extra_headers.is_empty();
             let is_not_modified: bool =
                 get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH)
                     .is_some_and(|inm: &str| if_none_match_matches(inm, &file.etag));
             if is_not_modified {
                 let wire: &[u8] = file.get_wire_304(cache_control);
-                let _: Result<(), ResponseError> = stream.try_send(wire).await;
-                return Status::Reject;
-            }
-            if get_request_header_back_ref(ctx.get_request(), RANGE).is_none() {
+                if headers_empty {
+                    let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                    return Status::Reject;
+                }
+                if let Some(spliced) =
+                    splice_extra_headers_into_wire(wire, STATIC_WIRE_STATUS_304, extra_headers)
+                {
+                    let _: Result<(), ResponseError> = stream.try_send(&spliced).await;
+                    return Status::Reject;
+                }
+            } else if get_request_header_back_ref(ctx.get_request(), RANGE).is_none() {
                 let wire: &[u8] = if is_head {
                     file.get_wire_head(cache_control)
                 } else {
                     file.get_wire_ok(cache_control)
                 };
-                let _: Result<(), ResponseError> = stream.try_send(wire).await;
-                return Status::Reject;
+                if headers_empty {
+                    let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                    return Status::Reject;
+                }
+                if let Some(spliced) =
+                    splice_extra_headers_into_wire(wire, STATIC_WIRE_STATUS_200, extra_headers)
+                {
+                    let _: Result<(), ResponseError> = stream.try_send(&spliced).await;
+                    return Status::Reject;
+                }
             }
         }
         self.populate_response(ctx, &file, is_head);

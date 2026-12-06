@@ -347,22 +347,16 @@ impl InMemoryIdempotencyStore {
         let footprint: usize = key.len() + ENTRY_OVERHEAD_BYTES;
         while (inner.entry_count.load(Ordering::Relaxed) >= inner.max_entries
             || inner.total_bytes.load(Ordering::Relaxed) + footprint > inner.max_bytes)
-            && !map.is_empty()
-        {
-            let oldest: Option<String> = map
+            && let Some((evict_key, evict_footprint)) = map
                 .iter()
                 .min_by_key(|(_, slot): &(&String, &IdempotencySlot)| slot.expires_at_ms)
-                .map(|(k, _): (&String, &IdempotencySlot)| k.clone());
-            if let Some(evict_key) = oldest
-                && let Some(removed) = map.remove(&evict_key)
-            {
-                inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-                inner
-                    .total_bytes
-                    .fetch_sub(removed.footprint_bytes, Ordering::Relaxed);
-            } else {
-                break;
-            }
+                .map(|(k, slot): (&String, &IdempotencySlot)| (k.clone(), slot.footprint_bytes))
+        {
+            let _: Option<IdempotencySlot> = map.remove(&evict_key);
+            inner.entry_count.fetch_sub(1, Ordering::Relaxed);
+            inner
+                .total_bytes
+                .fetch_sub(evict_footprint, Ordering::Relaxed);
         }
         map.insert(
             key.to_owned(),
@@ -431,31 +425,24 @@ impl InMemoryIdempotencyStore {
                 }
                 return;
             }
-            if let Some(prev) = map.remove(&key) {
-                inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-                inner
-                    .total_bytes
-                    .fetch_sub(prev.footprint_bytes, Ordering::Relaxed);
-            }
+            let _: Option<IdempotencySlot> = map.remove(&key);
+            inner.entry_count.fetch_sub(1, Ordering::Relaxed);
+            inner
+                .total_bytes
+                .fetch_sub(prev_footprint, Ordering::Relaxed);
         }
         while (inner.entry_count.load(Ordering::Relaxed) >= inner.max_entries
             || inner.total_bytes.load(Ordering::Relaxed) + footprint > inner.max_bytes)
-            && !map.is_empty()
-        {
-            let oldest: Option<String> = map
+            && let Some((evict_key, evict_footprint)) = map
                 .iter()
                 .min_by_key(|(_, slot): &(&String, &IdempotencySlot)| slot.expires_at_ms)
-                .map(|(k, _): (&String, &IdempotencySlot)| k.clone());
-            if let Some(evict_key) = oldest
-                && let Some(removed) = map.remove(&evict_key)
-            {
-                inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-                inner
-                    .total_bytes
-                    .fetch_sub(removed.footprint_bytes, Ordering::Relaxed);
-            } else {
-                break;
-            }
+                .map(|(k, slot): (&String, &IdempotencySlot)| (k.clone(), slot.footprint_bytes))
+        {
+            let _: Option<IdempotencySlot> = map.remove(&evict_key);
+            inner.entry_count.fetch_sub(1, Ordering::Relaxed);
+            inner
+                .total_bytes
+                .fetch_sub(evict_footprint, Ordering::Relaxed);
         }
         map.insert(
             key,
@@ -482,14 +469,13 @@ impl InMemoryIdempotencyStore {
         let Ok(mut map) = inner.shards[idx].map.write() else {
             return;
         };
-        let is_inflight: bool = map
-            .get(key)
-            .is_some_and(|s: &IdempotencySlot| matches!(s.state, IdempotencySlotState::InFlight));
-        if is_inflight && let Some(removed) = map.remove(key) {
+        let inflight_footprint: Option<usize> = map.get(key).and_then(|s: &IdempotencySlot| {
+            matches!(s.state, IdempotencySlotState::InFlight).then_some(s.footprint_bytes)
+        });
+        if let Some(footprint) = inflight_footprint {
+            let _: Option<IdempotencySlot> = map.remove(key);
             inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-            inner
-                .total_bytes
-                .fetch_sub(removed.footprint_bytes, Ordering::Relaxed);
+            inner.total_bytes.fetch_sub(footprint, Ordering::Relaxed);
         }
     }
 }
@@ -720,6 +706,7 @@ impl IdempotencyPlugin {
         store: Arc<dyn IdempotencyStore>,
         local_store: Option<InMemoryIdempotencyStore>,
     ) -> Self {
+        let header_name_lower: String = config.get_header_name().trim().to_ascii_lowercase();
         let mut guarded_method_mask: u16 = 0;
         let mut has_unknown_method: bool = false;
         for m in config.get_methods() {
@@ -751,6 +738,7 @@ impl IdempotencyPlugin {
         );
         Self {
             config,
+            header_name_lower,
             guarded_method_mask,
             has_unknown_method,
             require_prefixes,
@@ -843,9 +831,237 @@ impl IdempotencyPlugin {
         let Self {
             require_prefixes, ..
         } = self;
-        require_prefixes
-            .iter()
-            .any(|prefix: &String| path_matches_prefix(path, prefix))
+        !require_prefixes.is_empty()
+            && require_prefixes
+                .iter()
+                .any(|prefix: &String| path_matches_prefix(path, prefix))
+    }
+
+    /// Returns the pre-lowercased idempotency header name for `O(1)` map lookups.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - Lowercased header key.
+    #[inline(always)]
+    pub(crate) fn header_name_lower(&self) -> &str {
+        let Self {
+            header_name_lower, ..
+        } = self;
+        header_name_lower.as_str()
+    }
+
+    /// Stores an [`IdempotencyInFlightGuard`] directly under the preformatted attribute map key.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `IdempotencyInFlightGuard` - Guard tracking the acquired in-flight key.
+    #[inline(always)]
+    pub(crate) fn put_guard(ctx: &mut Context, guard: IdempotencyInFlightGuard) {
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_IDEMPOTENCY_GUARD_MAP_KEY)
+        {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<IdempotencyInFlightGuard>()
+            {
+                *existing = guard;
+                return;
+            }
+            *slot = Arc::new(guard);
+            return;
+        }
+        ctx.get_mut_attributes()
+            .insert(ATTR_IDEMPOTENCY_GUARD_MAP_KEY.to_owned(), Arc::new(guard));
+    }
+
+    /// Removes and returns an [`IdempotencyInFlightGuard`] from `ctx`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<IdempotencyInFlightGuard>` - Acquired guard when present.
+    #[inline(always)]
+    pub(crate) fn take_guard(ctx: &mut Context) -> Option<IdempotencyInFlightGuard> {
+        if ctx.get_attributes().is_empty() {
+            return None;
+        }
+        let arc: ArcAnySendSync = ctx
+            .get_mut_attributes()
+            .remove(ATTR_IDEMPOTENCY_GUARD_MAP_KEY)?;
+        arc.downcast_ref::<IdempotencyInFlightGuard>().cloned()
+    }
+
+    /// Stashes a synchronous rejection or replay outcome in `ctx` so async `handle` skips re-lookup.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `IdempotencyPendingReject` - Computed rejection or cached replay decision.
+    #[inline(always)]
+    pub(crate) fn put_pending_reject(ctx: &mut Context, reject: IdempotencyPendingReject) {
+        ctx.get_mut_attributes().insert(
+            ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY.to_owned(),
+            Arc::new(reject),
+        );
+    }
+
+    /// Removes and returns a stashed synchronous rejection or replay outcome from `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<IdempotencyPendingReject>` - Stashed decision if `try_handle_sync` produced one.
+    #[inline(always)]
+    pub(crate) fn take_pending_reject(ctx: &mut Context) -> Option<IdempotencyPendingReject> {
+        if ctx.get_attributes().is_empty() {
+            return None;
+        }
+        let arc: ArcAnySendSync = ctx
+            .get_mut_attributes()
+            .remove(ATTR_IDEMPOTENCY_PENDING_REJECT_MAP_KEY)?;
+        arc.downcast_ref::<IdempotencyPendingReject>().cloned()
+    }
+
+    /// Converts an [`IdempotencyLookup`] result into an acquired `(storage_key, fingerprint)` or rejection decision.
+    ///
+    /// # Arguments
+    ///
+    /// - `IdempotencyLookup` - Store acquisition or replay outcome.
+    /// - `u64` - Request payload fingerprint.
+    /// - `F` - Lazy key producer invoked only when acquired.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(String, u64), IdempotencyPendingReject>` - Acquired key/fingerprint or pending reject decision.
+    #[inline(always)]
+    pub(crate) fn classify_lookup<F>(
+        lookup: IdempotencyLookup,
+        fingerprint: u64,
+        make_key: F,
+    ) -> Result<(String, u64), IdempotencyPendingReject>
+    where
+        F: FnOnce() -> String,
+    {
+        match lookup {
+            IdempotencyLookup::Acquired => Ok((make_key(), fingerprint)),
+            IdempotencyLookup::InFlight => Err(IdempotencyPendingReject::InFlight),
+            IdempotencyLookup::FingerprintMismatch => {
+                Err(IdempotencyPendingReject::FingerprintMismatch)
+            }
+            IdempotencyLookup::Replayed(cached) => Err(IdempotencyPendingReject::Replayed(cached)),
+        }
+    }
+
+    /// Sends a prebuilt wire rejection or zero-copy replayed response over `stream`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `IdempotencyPendingReject` - Stashed or freshly computed rejection/replay decision.
+    #[inline]
+    pub(crate) async fn send_pending_reject(
+        &self,
+        stream: &mut Stream,
+        pending: IdempotencyPendingReject,
+    ) {
+        let Self {
+            prebuilt_bad_key_wire,
+            prebuilt_in_flight_wire,
+            prebuilt_mismatch_wire,
+            ..
+        } = self;
+        let _: Result<(), ResponseError> = match pending {
+            IdempotencyPendingReject::BadKey => stream.try_send(prebuilt_bad_key_wire).await,
+            IdempotencyPendingReject::InFlight => stream.try_send(prebuilt_in_flight_wire).await,
+            IdempotencyPendingReject::FingerprintMismatch => {
+                stream.try_send(prebuilt_mismatch_wire).await
+            }
+            IdempotencyPendingReject::Replayed(cached) => {
+                stream.try_send(cached.get_replayed_wire()).await
+            }
+        };
+    }
+
+    /// Synchronously acquires or checks an idempotency key against the built-in sharded store without holding stack buffers across `.await`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&InMemoryIdempotencyStore` - Built-in sharded in-memory store.
+    /// - `&Method` - HTTP request method.
+    /// - `&str` - Request path.
+    /// - `&str` - Validated trimmed client idempotency key.
+    /// - `&[u8]` - Raw request body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(String, u64), IdempotencyPendingReject>` - Acquired `(storage_key, fingerprint)` or rejection/replay decision.
+    #[inline]
+    pub(crate) fn acquire_local_sync(
+        &self,
+        local: &InMemoryIdempotencyStore,
+        method: &Method,
+        path: &str,
+        trimmed_key: &str,
+        body: &[u8],
+    ) -> Result<(String, u64), IdempotencyPendingReject> {
+        let fingerprint: u64 = compute_request_fingerprint(method, path, body);
+        let in_flight_ttl_ms: u64 = self.get_config().get_in_flight_ttl_ms();
+        let mut key_buf: [u8; STACK_STORAGE_KEY_CAP] = [0u8; STACK_STORAGE_KEY_CAP];
+        if let Some(stack_key) = build_storage_key_stack(method, path, trimmed_key, &mut key_buf) {
+            Self::classify_lookup(
+                local.acquire_sync(stack_key, fingerprint, in_flight_ttl_ms),
+                fingerprint,
+                || stack_key.to_owned(),
+            )
+        } else {
+            let owned_key: String = build_storage_key(method, path, trimmed_key);
+            let res: IdempotencyLookup =
+                local.acquire_sync(&owned_key, fingerprint, in_flight_ttl_ms);
+            Self::classify_lookup(res, fingerprint, || owned_key)
+        }
+    }
+
+    /// Synchronously settles an in-flight guard against the built-in sharded in-memory store.
+    ///
+    /// # Arguments
+    ///
+    /// - `&InMemoryIdempotencyStore` - Built-in sharded in-memory store.
+    /// - `IdempotencyInFlightGuard` - Guard removed from request context.
+    /// - `&Context` - Completed request/response context.
+    #[inline]
+    pub(crate) fn settle_local_sync(
+        &self,
+        local: &InMemoryIdempotencyStore,
+        guard: IdempotencyInFlightGuard,
+        ctx: &Context,
+    ) {
+        if !guard.claim_settlement() {
+            return;
+        }
+        let config: &IdempotencyConfig = self.get_config();
+        let status_code: usize = ctx.get_response().get_status_code();
+        let body_len: usize = ctx.get_response().get_body().len();
+        let status_ok: bool =
+            config.get_cache_server_errors() || status_code < NON_CACHEABLE_STATUS_MIN;
+        if status_ok && body_len <= config.get_max_body_bytes() {
+            let stored: Arc<StoredIdempotentResponse> =
+                Arc::new(StoredIdempotentResponse::capture(ctx.get_response()));
+            let fp: u64 = guard.fingerprint();
+            let owned_key: String = match Arc::try_unwrap(guard.inner) {
+                Ok(mut inner) => take(&mut inner.storage_key),
+                Err(arc_inner) => arc_inner.storage_key.clone(),
+            };
+            local.complete_sync(owned_key, fp, stored, config.get_ttl_ms());
+        } else {
+            local.release_sync(guard.storage_key());
+        }
     }
 }
 
@@ -881,8 +1097,12 @@ impl ServerHook for IdempotencyRequestHook {
         let Some(plugin) = IdempotencyPlugin::get() else {
             return Status::Continue;
         };
+        if let Some(pending) = IdempotencyPlugin::take_pending_reject(ctx) {
+            plugin.send_pending_reject(stream, pending).await;
+            return Status::Reject;
+        }
         let config: &IdempotencyConfig = plugin.get_config();
-        let (lookup, acquired_key, fingerprint): (IdempotencyLookup, Option<String>, u64) = {
+        let outcome: Result<(String, u64), IdempotencyPendingReject> = {
             let req: &Request = ctx.get_request();
             let method: &Method = req.get_method();
             if !plugin.is_guarded_method(method) {
@@ -890,94 +1110,56 @@ impl ServerHook for IdempotencyRequestHook {
             }
             let path: &str = req.get_path();
             let raw_key: Option<&str> =
-                find_header_back_ref(req.get_headers(), config.get_header_name());
+                find_header_back_ref(req.get_headers(), plugin.header_name_lower());
             let Some(key_slice) = raw_key else {
                 if plugin.requires_key(path) {
-                    let _: Result<(), ResponseError> =
-                        stream.try_send(&plugin.prebuilt_bad_key_wire).await;
+                    plugin
+                        .send_pending_reject(stream, IdempotencyPendingReject::BadKey)
+                        .await;
                     return Status::Reject;
                 }
                 return Status::Continue;
             };
             let trimmed: &str = key_slice.trim();
             if !is_valid_idempotency_key(trimmed, config.get_max_key_len()) {
-                let _: Result<(), ResponseError> =
-                    stream.try_send(&plugin.prebuilt_bad_key_wire).await;
+                plugin
+                    .send_pending_reject(stream, IdempotencyPendingReject::BadKey)
+                    .await;
                 return Status::Reject;
             }
-            let fingerprint: u64 = compute_request_fingerprint(method, path, req.get_body());
-            let mut key_buf: [u8; STACK_STORAGE_KEY_CAP] = [0u8; STACK_STORAGE_KEY_CAP];
             if let Some(local) = plugin.get_local_store() {
-                if let Some(stack_key) =
-                    build_storage_key_stack(method, path, trimmed, &mut key_buf)
-                {
-                    let res: IdempotencyLookup =
-                        local.acquire_sync(stack_key, fingerprint, config.get_in_flight_ttl_ms());
-                    let owned: Option<String> = if matches!(res, IdempotencyLookup::Acquired) {
-                        Some(stack_key.to_owned())
-                    } else {
-                        None
-                    };
-                    (res, owned, fingerprint)
-                } else {
-                    let owned_key: String = build_storage_key(method, path, trimmed);
-                    let res: IdempotencyLookup =
-                        local.acquire_sync(&owned_key, fingerprint, config.get_in_flight_ttl_ms());
-                    let owned: Option<String> = if matches!(res, IdempotencyLookup::Acquired) {
-                        Some(owned_key)
-                    } else {
-                        None
-                    };
-                    (res, owned, fingerprint)
-                }
+                plugin.acquire_local_sync(local, method, path, trimmed, req.get_body())
             } else {
+                let fingerprint: u64 = compute_request_fingerprint(method, path, req.get_body());
                 let owned_key: String = build_storage_key(method, path, trimmed);
                 let res: IdempotencyLookup = plugin
                     .get_store()
                     .acquire(&owned_key, fingerprint, config.get_in_flight_ttl_ms())
                     .await;
-                let owned: Option<String> = if matches!(res, IdempotencyLookup::Acquired) {
-                    Some(owned_key)
-                } else {
-                    None
-                };
-                (res, owned, fingerprint)
+                IdempotencyPlugin::classify_lookup(res, fingerprint, || owned_key)
             }
         };
-        match lookup {
-            IdempotencyLookup::Acquired => {
-                if let Some(storage_key) = acquired_key {
-                    let guard: IdempotencyInFlightGuard = IdempotencyInFlightGuard {
-                        inner: Arc::new(IdempotencyInFlightGuardInner {
-                            settled: AtomicBool::new(false),
-                            storage_key,
-                            fingerprint,
-                            store: Arc::clone(plugin.get_store()),
-                        }),
-                    };
-                    ctx.set_attribute(ATTR_IDEMPOTENCY_GUARD, guard);
-                }
+        match outcome {
+            Ok((storage_key, fingerprint)) => {
+                let guard: IdempotencyInFlightGuard = IdempotencyInFlightGuard {
+                    inner: Arc::new(IdempotencyInFlightGuardInner {
+                        settled: AtomicBool::new(false),
+                        storage_key,
+                        fingerprint,
+                        store: Arc::clone(plugin.get_store()),
+                    }),
+                };
+                IdempotencyPlugin::put_guard(ctx, guard);
                 Status::Continue
             }
-            IdempotencyLookup::InFlight => {
-                let _: Result<(), ResponseError> =
-                    stream.try_send(&plugin.prebuilt_in_flight_wire).await;
-                Status::Reject
-            }
-            IdempotencyLookup::FingerprintMismatch => {
-                let _: Result<(), ResponseError> =
-                    stream.try_send(&plugin.prebuilt_mismatch_wire).await;
-                Status::Reject
-            }
-            IdempotencyLookup::Replayed(cached) => {
-                let _: Result<(), ResponseError> =
-                    stream.try_send(cached.get_replayed_wire()).await;
+            Err(pending) => {
+                plugin.send_pending_reject(stream, pending).await;
                 Status::Reject
             }
         }
     }
 
-    /// Synchronous fast path avoiding future construction when unconfigured or method is not guarded.
+    /// Synchronous fast path avoiding async futures on unconfigured, unguarded, missing-key, and built-in in-memory acquire paths.
     ///
     /// # Arguments
     ///
@@ -986,23 +1168,52 @@ impl ServerHook for IdempotencyRequestHook {
     ///
     /// # Returns
     ///
-    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed, or `None` when guarded.
+    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed or acquired synchronously, or `None` when async send or custom store is required.
     #[inline(always)]
     fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = IdempotencyPlugin::get() else {
             return Some(Status::Continue);
         };
         let req: &Request = ctx.get_request();
-        if !plugin.is_guarded_method(req.get_method()) {
+        let method: &Method = req.get_method();
+        if !plugin.is_guarded_method(method) {
             return Some(Status::Continue);
         }
-        let config: &IdempotencyConfig = plugin.get_config();
+        let path: &str = req.get_path();
         let raw_key: Option<&str> =
-            find_header_back_ref(req.get_headers(), config.get_header_name());
-        if raw_key.is_none() && !plugin.requires_key(req.get_path()) {
-            return Some(Status::Continue);
+            find_header_back_ref(req.get_headers(), plugin.header_name_lower());
+        let Some(key_slice) = raw_key else {
+            if !plugin.requires_key(path) {
+                return Some(Status::Continue);
+            }
+            IdempotencyPlugin::put_pending_reject(ctx, IdempotencyPendingReject::BadKey);
+            return None;
+        };
+        let trimmed: &str = key_slice.trim();
+        let config: &IdempotencyConfig = plugin.get_config();
+        if !is_valid_idempotency_key(trimmed, config.get_max_key_len()) {
+            IdempotencyPlugin::put_pending_reject(ctx, IdempotencyPendingReject::BadKey);
+            return None;
         }
-        None
+        let local: &InMemoryIdempotencyStore = plugin.get_local_store()?;
+        match plugin.acquire_local_sync(local, method, path, trimmed, req.get_body()) {
+            Ok((storage_key, fingerprint)) => {
+                let guard: IdempotencyInFlightGuard = IdempotencyInFlightGuard {
+                    inner: Arc::new(IdempotencyInFlightGuardInner {
+                        settled: AtomicBool::new(false),
+                        storage_key,
+                        fingerprint,
+                        store: Arc::clone(plugin.get_store()),
+                    }),
+                };
+                IdempotencyPlugin::put_guard(ctx, guard);
+                Some(Status::Continue)
+            }
+            Err(pending) => {
+                IdempotencyPlugin::put_pending_reject(ctx, pending);
+                None
+            }
+        }
     }
 }
 
@@ -1041,12 +1252,13 @@ impl ServerHook for IdempotencyResponseHook {
         if !plugin.is_guarded_method(ctx.get_request().get_method()) {
             return Status::Continue;
         }
-        let Some(guard) =
-            ctx.try_get_attribute::<IdempotencyInFlightGuard, _>(ATTR_IDEMPOTENCY_GUARD)
-        else {
+        let Some(guard) = IdempotencyPlugin::take_guard(ctx) else {
             return Status::Continue;
         };
-        ctx.remove_attribute(ATTR_IDEMPOTENCY_GUARD);
+        if let Some(local) = plugin.get_local_store() {
+            plugin.settle_local_sync(local, guard, ctx);
+            return Status::Continue;
+        }
         if !guard.claim_settlement() {
             return Status::Continue;
         }
@@ -1063,23 +1275,17 @@ impl ServerHook for IdempotencyResponseHook {
                 Ok(mut inner) => take(&mut inner.storage_key),
                 Err(arc_inner) => arc_inner.storage_key.clone(),
             };
-            if let Some(local) = plugin.get_local_store() {
-                local.complete_sync(owned_key, fp, stored, config.get_ttl_ms());
-            } else {
-                plugin
-                    .get_store()
-                    .complete(owned_key, fp, stored, config.get_ttl_ms())
-                    .await;
-            }
-        } else if let Some(local) = plugin.get_local_store() {
-            local.release_sync(guard.storage_key());
+            plugin
+                .get_store()
+                .complete(owned_key, fp, stored, config.get_ttl_ms())
+                .await;
         } else {
             plugin.get_store().release(guard.storage_key()).await;
         }
         Status::Continue
     }
 
-    /// Synchronous fast path avoiding future construction when unconfigured or request had no idempotency guard.
+    /// Synchronous fast path settling built-in sharded store entries directly without constructing an async future.
     ///
     /// # Arguments
     ///
@@ -1088,7 +1294,7 @@ impl ServerHook for IdempotencyResponseHook {
     ///
     /// # Returns
     ///
-    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed, or `None` when a guard must settle.
+    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed or settled synchronously, or `None` for custom async stores.
     #[inline(always)]
     fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = IdempotencyPlugin::get() else {
@@ -1097,9 +1303,18 @@ impl ServerHook for IdempotencyResponseHook {
         if !plugin.is_guarded_method(ctx.get_request().get_method()) {
             return Some(Status::Continue);
         }
-        if ctx
-            .try_get_attribute_ref::<IdempotencyInFlightGuard, _>(ATTR_IDEMPOTENCY_GUARD)
-            .is_none()
+        if ctx.get_attributes().is_empty() {
+            return Some(Status::Continue);
+        }
+        if let Some(local) = plugin.get_local_store() {
+            if let Some(guard) = IdempotencyPlugin::take_guard(ctx) {
+                plugin.settle_local_sync(local, guard, ctx);
+            }
+            return Some(Status::Continue);
+        }
+        if !ctx
+            .get_attributes()
+            .contains_key(ATTR_IDEMPOTENCY_GUARD_MAP_KEY)
         {
             return Some(Status::Continue);
         }

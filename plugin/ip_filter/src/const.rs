@@ -16,6 +16,10 @@ pub(crate) const CIDR_BUCKET_COUNT: usize = 256;
 /// Preformatted internal map key for zero-allocation lookup/update of [`ClientIp`].
 pub(crate) const ATTR_CLIENT_IP_MAP_KEY: &str = "External(\"hyperlane_plugin_client_ip\")";
 
+/// Preformatted internal map key marking a synchronous IP filter rejection.
+pub(crate) const ATTR_IP_FILTER_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_ip_filter_reject\")";
+
 /// Length of the CSR `/8` bucket offset table (`CIDR_BUCKET_COUNT + 1`).
 pub(crate) const CIDR_OFFSET_LEN: usize = CIDR_BUCKET_COUNT + 1;
 

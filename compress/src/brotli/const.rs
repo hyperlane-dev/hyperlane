@@ -1,5 +1,5 @@
-/// Minimum Brotli sliding window size in bits kept above 16 to avoid the 32 MiB H40 hasher table.
-pub(crate) const BROTLI_MIN_WINDOW_BITS: u32 = 17;
+/// Minimum Brotli sliding window size in bits for compact L1-resident small-payload encoding.
+pub(crate) const BROTLI_MIN_WINDOW_BITS: u32 = 10;
 
 /// RFC 7932 window gap subtracted from `1 << lgwin` for backward distance bounds.
 pub(crate) const BROTLI_WINDOW_GAP: usize = 16;
@@ -21,3 +21,6 @@ pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 4096;
 
 /// Stack scratch buffer size used when streaming decoded Brotli output.
 pub(crate) const BROTLI_DECODE_SCRATCH_LEN: usize = 8192;
+
+/// Input byte threshold below which quality-4 Brotli selects the reusable H4 hasher.
+pub(crate) const BROTLI_H4_MAX_SIZE_HINT: usize = 1 << 20;

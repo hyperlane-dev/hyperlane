@@ -16,6 +16,7 @@ pub struct CronMask {
 }
 
 /// Lock-free atomic execution metrics for one registered background job.
+#[repr(align(128))]
 #[derive(Debug, Default)]
 pub struct JobMetrics {
     /// Total started executions.
@@ -81,6 +82,14 @@ pub(crate) struct RegisteredJob {
 pub struct Scheduler {
     /// Registered jobs started when [`Scheduler::start`] is called.
     pub(crate) jobs: Vec<Arc<RegisteredJob>>,
+}
+
+/// RAII guard recording panics and releasing overlap lock when a spawned job exits.
+pub(crate) struct JobRunGuard {
+    /// Executing job metadata and metrics.
+    pub(crate) job: Arc<RegisteredJob>,
+    /// Set to `true` after normal `Ok`/`Err` accounting so unwinding triggers panic accounting.
+    pub(crate) completed: bool,
 }
 
 /// Handle to a running [`Scheduler`] supporting metrics inspection and graceful shutdown.

@@ -48,3 +48,12 @@ pub(crate) const HEADER_CONTENT_LENGTH: &str = "content-length";
 
 /// ASCII forward-slash byte (`/`).
 pub(crate) const ASCII_SLASH: u8 = b'/';
+
+/// Route count threshold above which [`crate::GatewayRuntime`] switches to first-segment hash indexing.
+pub(crate) const GATEWAY_ROUTE_INDEX_THRESHOLD: usize = 4;
+
+/// Stack buffer capacity for zero-allocation formatting of client IP addresses.
+pub(crate) const GATEWAY_PEER_IP_STACK_CAP: usize = 48;
+
+/// Separator used when appending a peer IP onto an existing `X-Forwarded-For` header.
+pub(crate) const XFF_SEPARATOR: &str = ", ";

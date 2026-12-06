@@ -288,3 +288,149 @@ fn test_websocket_frame_is_reserved_opcode() {
     };
     assert!(frame.is_reserved_opcode());
 }
+
+#[test]
+fn test_websocket_frame_decode_edges_and_extended_lengths() {
+    assert!(WebSocketFrame::decode_ws_frame([0x82, 126, 0x00]).is_none());
+    assert!(WebSocketFrame::decode_ws_frame([0x82, 127, 0, 0]).is_none());
+    assert!(WebSocketFrame::decode_ws_frame([0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0]).is_none());
+    assert!(WebSocketFrame::decode_ws_frame([0x82, 0x81, 1, 2]).is_none());
+    assert!(WebSocketFrame::decode_ws_frame([0x81, 0x05, b'a']).is_none());
+    let mut len64_frame: Vec<u8> = vec![0x82, 127];
+    len64_frame.extend_from_slice(&(70000_u64).to_be_bytes());
+    len64_frame.resize(len64_frame.len() + 70000, 0x5A_u8);
+    let (decoded64, consumed64): (WebSocketFrame, usize) =
+        WebSocketFrame::decode_ws_frame(&len64_frame).unwrap();
+    assert_eq!(decoded64.get_payload_data().len(), 70000);
+    assert_eq!(consumed64, 70010);
+    let mask_key: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+    let plain: Vec<u8> = (0_u8..45_u8).collect();
+    let mut masked_wire: Vec<u8> = vec![0x82, 0x80 | 45];
+    masked_wire.extend_from_slice(&mask_key);
+    for (idx, &byte) in plain.iter().enumerate() {
+        masked_wire.push(byte ^ mask_key[idx % 4]);
+    }
+    let (unmasked, used): (WebSocketFrame, usize) =
+        WebSocketFrame::decode_ws_frame(&masked_wire).unwrap();
+    assert_eq!(used, masked_wire.len());
+    assert_eq!(unmasked.get_payload_data(), &plain);
+}
+
+#[test]
+fn test_websocket_frame_decode_checked_edges() {
+    assert_eq!(
+        WebSocketFrame::decode_ws_frame_checked(&[0x81], 1024).unwrap(),
+        None
+    );
+    assert_eq!(
+        WebSocketFrame::decode_ws_frame_checked(&[0x82, 126, 0], 1024).unwrap(),
+        None
+    );
+    assert_eq!(
+        WebSocketFrame::decode_ws_frame_checked(&[0x82, 127, 0, 0], 1024).unwrap(),
+        None
+    );
+    assert!(matches!(
+        WebSocketFrame::decode_ws_frame_checked(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 100], 1024),
+        Err(RequestError::WebSocketPayloadCorrupted(_))
+    ));
+    let mut valid_16: Vec<u8> = vec![0x82, 126];
+    valid_16.extend_from_slice(&(200_u16).to_be_bytes());
+    valid_16.extend_from_slice(&[0x33_u8; 200]);
+    let (frame16, used16): (WebSocketFrame, usize) =
+        WebSocketFrame::decode_ws_frame_checked(&valid_16, 1024)
+            .unwrap()
+            .unwrap();
+    assert_eq!(frame16.get_payload_data().len(), 200);
+    assert_eq!(used16, 204);
+    assert!(matches!(
+        WebSocketFrame::decode_ws_frame_checked(&valid_16, 100),
+        Err(RequestError::WebSocketFrameTooLarge(_))
+    ));
+    let mut valid_64: Vec<u8> = vec![0x82, 127];
+    valid_64.extend_from_slice(&(70000_u64).to_be_bytes());
+    valid_64.resize(valid_64.len() + 70000, 0x77_u8);
+    let (frame64, used64): (WebSocketFrame, usize) =
+        WebSocketFrame::decode_ws_frame_checked(&valid_64, 80000)
+            .unwrap()
+            .unwrap();
+    assert_eq!(frame64.get_payload_data().len(), 70000);
+    assert_eq!(used64, 70010);
+    assert_eq!(
+        WebSocketFrame::decode_ws_frame_checked(&[0x82, 0x81, 1, 2], 1024).unwrap(),
+        None
+    );
+    let mask_key: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD];
+    let mut masked_checked: Vec<u8> = vec![0x81, 0x84];
+    masked_checked.extend_from_slice(&mask_key);
+    for (idx, &byte) in b"test".iter().enumerate() {
+        masked_checked.push(byte ^ mask_key[idx]);
+    }
+    let (frame_masked, used_masked): (WebSocketFrame, usize) =
+        WebSocketFrame::decode_ws_frame_checked(&masked_checked, 1024)
+            .unwrap()
+            .unwrap();
+    assert_eq!(used_masked, 10);
+    assert_eq!(frame_masked.get_payload_data(), b"test");
+}
+
+#[test]
+fn test_websocket_frame_create_frame_list_sha1_accept_key_and_base64_edges() {
+    let empty_frames: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(b"");
+    assert_eq!(empty_frames, vec![vec![0x81, 0x00]]);
+    let invalid_utf8: Vec<u8> = vec![0xFF, 0xFE, 0xFD];
+    let bin_frames: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(&invalid_utf8);
+    assert_eq!(bin_frames.len(), 1);
+    assert_eq!(bin_frames[0][0], 0x82);
+    let medium_text: String = "m".repeat(256);
+    let medium_frames: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(&medium_text);
+    assert_eq!(medium_frames.len(), 1);
+    assert_eq!(medium_frames[0][0], 0x81);
+    assert_eq!(medium_frames[0][1], 126);
+    assert_eq!(medium_frames[0].len(), 260);
+    let mut large_utf8: String = "a".repeat(MAX_FRAME_SIZE - 1);
+    large_utf8.push('🦀');
+    large_utf8.push_str("tail");
+    let utf8_frames: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(large_utf8.as_bytes());
+    assert_eq!(utf8_frames.len(), 2);
+    assert_eq!(utf8_frames[0][0], 0x01);
+    assert_eq!(utf8_frames[1][0], 0x80);
+    let mut large_bin: Vec<u8> = vec![0xFF_u8; MAX_FRAME_SIZE + 200];
+    large_bin[0] = 0xFE;
+    let bin_multi: Vec<Vec<u8>> = WebSocketFrame::create_frame_list(&large_bin);
+    assert_eq!(bin_multi.len(), 2);
+    assert_eq!(bin_multi[0][0], 0x02);
+    assert_eq!(bin_multi[1][0], 0x80);
+    let long_sha1_input: Vec<u8> = vec![b'a'; 128];
+    let sha1_hash: [u8; 20] = WebSocketFrame::sha1(&long_sha1_input);
+    assert_eq!(sha1_hash.len(), 20);
+    assert_eq!(WebSocketFrame::try_generate_accept_key("short"), None);
+    assert_eq!(
+        WebSocketFrame::try_generate_accept_key("0123456789012345678901x="),
+        None
+    );
+    assert_eq!(
+        WebSocketFrame::try_generate_accept_key("0123456789012345678901=x"),
+        None
+    );
+    assert_eq!(
+        WebSocketFrame::try_generate_accept_key("012345678901234567890!=="),
+        None
+    );
+    let slash_plus_key: &str = "0123456789+123456789/1==";
+    assert!(WebSocketFrame::try_generate_accept_key(slash_plus_key).is_some());
+    assert_eq!(
+        WebSocketFrame::generate_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    let long_key: String = "k".repeat(30);
+    assert!(!WebSocketFrame::generate_accept_key(&long_key).is_empty());
+    assert_eq!(
+        WebSocketFrame::try_base64_encode("a"),
+        Some("YQ==".to_string())
+    );
+    assert_eq!(
+        WebSocketFrame::try_base64_encode("abc"),
+        Some("YWJj".to_string())
+    );
+}

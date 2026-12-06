@@ -25,10 +25,37 @@ pub(crate) fn gateway_now_ms() -> u64 {
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
+    if req.get_headers().is_empty() {
+        return None;
+    }
     req.get_headers()
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
+}
+
+/// Extracts the first non-empty path segment after a leading `/` without allocating.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path or normalized prefix.
+///
+/// # Returns
+///
+/// - `&str` - Leading segment slice, or `""` for root `"/"`.
+#[inline(always)]
+pub(crate) fn first_path_segment(path: &str) -> &str {
+    let bytes: &[u8] = path.as_bytes();
+    let start: usize = usize::from(!bytes.is_empty() && bytes[0] == ASCII_SLASH);
+    let rest: &[u8] = &bytes[start..];
+    if rest.is_empty() {
+        return "";
+    }
+    let mut end: usize = 0;
+    while end < rest.len() && rest[end] != ASCII_SLASH {
+        end += 1;
+    }
+    &path[start..start + end]
 }
 
 /// Normalizes a route prefix so segment-boundary matching is canonical.
@@ -257,11 +284,11 @@ pub(crate) fn extract_request_connection_tokens(req: &Request) -> HashSet<String
     tokens
 }
 
-/// Extracts custom lowercased header names listed in upstream response `Connection` headers.
+/// Extracts custom lowercased header names listed in upstream response `Connection` headers in `O(1)`.
 ///
 /// # Arguments
 ///
-/// - `&HashMapXxHash3_64<String, String>` - Upstream response headers.
+/// - `&HashMapXxHash3_64<String, String>` - Upstream response headers (stored lowercased by `http-request`).
 ///
 /// # Returns
 ///
@@ -271,10 +298,8 @@ pub(crate) fn extract_response_connection_tokens(
     headers: &HashMapXxHash3_64<String, String>,
 ) -> HashSet<String> {
     let mut tokens: HashSet<String> = HashSet::new();
-    for (k, val) in headers {
-        if k.len() == CONNECTION.len() && k.eq_ignore_ascii_case(CONNECTION) {
-            collect_custom_connection_tokens(val, &mut tokens);
-        }
+    if let Some(val) = headers.get(CONNECTION) {
+        collect_custom_connection_tokens(val, &mut tokens);
     }
     tokens
 }

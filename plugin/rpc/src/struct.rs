@@ -98,6 +98,28 @@ pub(crate) struct LenientIdVisitor;
 /// Zero-copy streaming visitor decoding [`BorrowedBatchItem`] in a single pass.
 pub(crate) struct BorrowedBatchItemVisitor;
 
+/// Bounded `DeserializeSeed` aborting oversized JSON-RPC batch arrays before allocating beyond `max_batch_size`.
+pub(crate) struct BoundedBatchSeed {
+    /// Maximum allowed items in the JSON-RPC batch array.
+    pub(crate) max_batch_size: usize,
+}
+
+/// Shared bitmask wakeup hub tracking which pending batch futures became ready since the last poll.
+pub(crate) struct BatchWakeHub {
+    /// One bit per pending future slot set atomically on wakeup.
+    pub(crate) ready_bits: Box<[AtomicU64]>,
+    /// Parent task waker notified whenever any slot transitions to ready.
+    pub(crate) parent: Mutex<Option<Waker>>,
+}
+
+/// Per-slot [`Wake`] adapter marking only its own bit in [`BatchWakeHub`] before waking the parent task.
+pub(crate) struct SlotWaker {
+    /// Shared batch wakeup hub.
+    pub(crate) hub: Arc<BatchWakeHub>,
+    /// Dense index into the active pending-slot table.
+    pub(crate) active_idx: usize,
+}
+
 /// Zero-copy borrowed JSON-RPC 2.0 request envelope avoiding intermediate `Value` and `String` allocations.
 pub(crate) struct BorrowedRpcRequest<'a> {
     /// Borrowed protocol version string (must equal `"2.0"`).

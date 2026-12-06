@@ -61,3 +61,178 @@ fn test_maintenance_live_mode_switching_and_bypasses() {
     let lower: String = wire.to_ascii_lowercase();
     assert!(lower.contains("retry-after:120") || lower.contains("retry-after: 120"));
 }
+
+#[test]
+fn test_maintenance_config_builders_large_exempt_set_and_bypass_edges() {
+    let paths: Vec<String> = (0..10usize).map(|i: usize| format!("/exact/{i}")).collect();
+    let cfg: MaintenanceConfig = MaintenanceConfig::default()
+        .with_initial_mode(MaintenanceMode::Maintenance)
+        .with_exempt_paths(paths)
+        .with_exempt_prefixes(["/", "ops/"])
+        .with_retry_after_secs(None)
+        .with_bodies("text/plain", b"down".to_vec(), b"ro".to_vec());
+    let plugin: MaintenancePlugin = MaintenancePlugin::new(cfg);
+    assert_eq!(plugin.get_config().get_content_type(), "text/plain");
+    assert!(plugin.is_path_exempt("/exact/3"));
+    assert!(plugin.is_path_exempt("/anything"));
+    let ro_wire: String = String::from_utf8(
+        plugin
+            .reject_wire(MaintenanceDecision::RejectReadOnly)
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(ro_wire.ends_with("ro"));
+    assert!(!ro_wire.to_ascii_lowercase().contains("retry-after"));
+    let mut no_prefix_paths: Vec<String> = (0..10usize).map(|i: usize| format!("/p/{i}")).collect();
+    no_prefix_paths.push(String::new());
+    let set_only: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_exempt_paths(no_prefix_paths)
+            .with_bypass_tokens("   ", ["secret"]),
+    );
+    assert!(set_only.is_path_exempt("/p/0"));
+    assert!(!set_only.is_path_exempt("/miss"));
+    let mut req: Request = Request::default();
+    req.set_method(Method::Get).set_path("/miss".to_owned());
+    assert!(!set_only.has_valid_bypass_token(&req));
+    let no_tokens: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::ReadOnly)
+            .with_exempt_prefixes(["ops"]),
+    );
+    assert!(!no_tokens.has_valid_bypass_token(&req));
+    assert!(no_tokens.is_path_exempt("/ops"));
+    assert!(no_tokens.is_path_exempt("/ops/info"));
+    assert!(!no_tokens.is_path_exempt("/opsv2"));
+    assert!(!no_tokens.is_path_exempt("/other"));
+    for method in [Method::Get, Method::Head, Method::Options] {
+        let mut ro_req: Request = Request::default();
+        ro_req.set_method(method).set_path("/api".to_owned());
+        assert_eq!(no_tokens.evaluate(&ro_req), MaintenanceDecision::Allow);
+    }
+    let with_token: MaintenancePlugin = MaintenancePlugin::new(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Maintenance)
+            .with_bypass_tokens("X-Bypass", ["secret-123"]),
+    );
+    assert!(!with_token.has_valid_bypass_token(&req));
+    let mut other_hdr: Request = Request::default();
+    other_hdr
+        .set_method(Method::Get)
+        .set_path("/api".to_owned());
+    put_req_header(&mut other_hdr, "x-other", "val");
+    assert!(!with_token.has_valid_bypass_token(&other_hdr));
+    let mut empty_dq: Request = Request::default();
+    empty_dq.set_method(Method::Get).set_path("/api".to_owned());
+    let _: Option<VecDeque<String>> = empty_dq
+        .get_mut_headers()
+        .insert("x-bypass".to_owned(), VecDeque::new());
+    assert!(!with_token.has_valid_bypass_token(&empty_dq));
+    let mut wrong_len: Request = Request::default();
+    wrong_len
+        .set_method(Method::Get)
+        .set_path("/api".to_owned());
+    put_req_header(&mut wrong_len, "x-bypass", "short");
+    assert!(!with_token.has_valid_bypass_token(&wrong_len));
+    let mut wrong_val: Request = Request::default();
+    wrong_val
+        .set_method(Method::Get)
+        .set_path("/api".to_owned());
+    put_req_header(&mut wrong_val, "x-bypass", "secret-999");
+    assert!(!with_token.has_valid_bypass_token(&wrong_val));
+}
+
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+#[tokio::test]
+async fn test_maintenance_global_singleton_and_hook() {
+    let (mut stream, _client): (Stream, TcpStream) = make_test_stream().await;
+    let mut ctx: Context = Context::default();
+    assert!(MaintenancePlugin::get().is_none());
+    assert!(!MaintenancePlugin::switch_global_mode(
+        MaintenanceMode::Maintenance
+    ));
+    assert_eq!(
+        MaintenanceHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let hook_uninit: MaintenanceHook = MaintenanceHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        hook_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let _: &MaintenancePlugin = MaintenancePlugin::init(
+        MaintenanceConfig::default()
+            .with_initial_mode(MaintenanceMode::Active)
+            .with_exempt_paths(["/ok"]),
+    );
+    assert!(MaintenancePlugin::get().is_some());
+    let mut active_ctx: Context = Context::default();
+    active_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/write".to_owned());
+    assert_eq!(
+        MaintenanceHook::try_handle_sync(&mut stream, &mut active_ctx),
+        Some(Status::Continue)
+    );
+    let active_hook: MaintenanceHook = MaintenanceHook::new(&mut stream, &mut active_ctx).await;
+    assert_eq!(
+        active_hook.handle(&mut stream, &mut active_ctx).await,
+        Status::Continue
+    );
+    assert!(MaintenancePlugin::switch_global_mode(
+        MaintenanceMode::ReadOnly
+    ));
+    let mut stashed_ctx: Context = Context::default();
+    stashed_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/write".to_owned());
+    assert_eq!(
+        MaintenanceHook::try_handle_sync(&mut stream, &mut stashed_ctx),
+        None
+    );
+    let stashed_hook: MaintenanceHook = MaintenanceHook::new(&mut stream, &mut stashed_ctx).await;
+    assert_eq!(
+        stashed_hook.handle(&mut stream, &mut stashed_ctx).await,
+        Status::Reject
+    );
+    assert!(MaintenancePlugin::switch_global_mode(
+        MaintenanceMode::Maintenance
+    ));
+    let mut direct_reject_ctx: Context = Context::default();
+    direct_reject_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/blocked".to_owned());
+    let direct_hook: MaintenanceHook =
+        MaintenanceHook::new(&mut stream, &mut direct_reject_ctx).await;
+    assert_eq!(
+        direct_hook
+            .handle(&mut stream, &mut direct_reject_ctx)
+            .await,
+        Status::Reject
+    );
+    let mut exempt_ctx: Context = Context::default();
+    exempt_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/ok".to_owned());
+    assert_eq!(
+        MaintenanceHook::try_handle_sync(&mut stream, &mut exempt_ctx),
+        Some(Status::Continue)
+    );
+}

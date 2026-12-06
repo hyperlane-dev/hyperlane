@@ -550,3 +550,167 @@ fn find_subslice(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .position(|window: &[u8]| window == needle)
         .map(|index: usize| index + from)
 }
+
+#[test]
+fn server_debug_eq_leak_and_handle_hook_variants() {
+    let mut base: Server = Server::default();
+    let dbg: String = format!("{base:?}");
+    let disp: String = format!("{base}");
+    assert!(!dbg.is_empty());
+    assert!(!disp.is_empty());
+    let mut diff_cfg: Server = Server::default();
+    diff_cfg
+        .get_mut_server_config()
+        .set_address("127.0.0.1:9999");
+    assert_ne!(base, diff_cfg);
+    let mut diff_req_cfg: Server = Server::default();
+    diff_req_cfg.get_mut_request_config().set_buffer_size(1234);
+    assert_ne!(base, diff_req_cfg);
+    let mut diff_route: Server = Server::default();
+    diff_route.route::<ContinueOnlyHook>("/a");
+    assert_ne!(base, diff_route);
+    let mut diff_tp_len: Server = Server::default();
+    diff_tp_len.task_panic::<ContinueOnlyHook>();
+    assert_ne!(base, diff_tp_len);
+    let mut diff_re_len: Server = Server::default();
+    diff_re_len.request_error::<ContinueOnlyHook>();
+    assert_ne!(base, diff_re_len);
+    let mut diff_reqm_len: Server = Server::default();
+    diff_reqm_len.request_middleware::<ContinueOnlyHook>();
+    assert_ne!(base, diff_reqm_len);
+    let mut diff_resm_len: Server = Server::default();
+    diff_resm_len.response_middleware::<ContinueOnlyHook>();
+    assert_ne!(base, diff_resm_len);
+    fn make_continue() -> ServerHookHandler {
+        Hook::factory::<ContinueOnlyHook>()
+    }
+    fn make_reject() -> ServerHookHandler {
+        Hook::factory::<RejectOnlyHook>()
+    }
+    base.handle_hook(HookType::TaskPanic(Some(1), make_continue));
+    base.handle_hook(HookType::RequestError(Some(1), make_continue));
+    base.handle_hook(HookType::RequestMiddleware(Some(1), make_continue));
+    base.handle_hook(HookType::Route("/hooked", make_continue));
+    base.handle_hook(HookType::ResponseMiddleware(Some(1), make_continue));
+    let cloned: Server = base.clone();
+    assert_eq!(base, cloned);
+    let mut diff_tp_ptr: Server = base.clone();
+    diff_tp_ptr.get_mut_task_panic()[0] = make_reject();
+    assert_ne!(base, diff_tp_ptr);
+    let mut diff_re_ptr: Server = base.clone();
+    diff_re_ptr.get_mut_request_error()[0] = make_reject();
+    assert_ne!(base, diff_re_ptr);
+    let mut diff_reqm_ptr: Server = base.clone();
+    diff_reqm_ptr.get_mut_request_middleware()[0] = make_reject();
+    assert_ne!(base, diff_reqm_ptr);
+    let mut diff_resm_ptr: Server = base.clone();
+    diff_resm_ptr.get_mut_response_middleware()[0] = make_reject();
+    assert_ne!(base, diff_resm_ptr);
+    unsafe {
+        let leaked_ref: &'static Server = base.leak();
+        assert_eq!(leaked_ref.get_task_panic().len(), 1);
+    }
+    unsafe {
+        let leaked_mut: &'static mut Server = base.leak_mut();
+        assert_eq!(leaked_mut.get_request_error().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn server_error_panic_reject_resolve_and_inline_hook_edges() {
+    let std_listener: TcpListener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr: SocketAddr = std_listener.local_addr().unwrap();
+    let client_sock: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (accepted_std, _): (net::TcpStream, SocketAddr) = std_listener.accept().unwrap();
+    let mut stream: Stream = Stream::new(client_sock, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    let mut server: Server = Server::default();
+    server.request_error::<RejectOnlyHook>();
+    server.request_error::<ContinueOnlyHook>();
+    let err: RequestError = RequestError::InvalidContentLength(HttpStatus::BadRequest);
+    server
+        .handle_request_error(&mut stream, &mut ctx, &err)
+        .await;
+    drop(accepted_std);
+    drop(stream);
+    let mut h1_server: Server = Server::default();
+    h1_server.request_error::<ContinueOnlyHook>();
+    h1_server.task_panic::<ContinueOnlyHook>();
+    h1_server.task_panic::<RejectOnlyHook>();
+    h1_server.task_panic::<ContinueOnlyHook>();
+    h1_server.route::<PanicNowHook>("/panic");
+    let pipeline: CompiledPipeline = CompiledPipeline::from_server(&h1_server);
+    let close_listener: TcpListener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let close_addr: SocketAddr = close_listener.local_addr().unwrap();
+    let close_client: TcpStream = TcpStream::connect(close_addr).await.unwrap();
+    let (close_srv, _): (net::TcpStream, SocketAddr) = close_listener.accept().unwrap();
+    drop(close_srv);
+    let mut close_stream: Stream = Stream::new(close_client, RequestConfig::default(), false);
+    h1_server
+        .serve_h1_connection_stream(&pipeline, &mut close_stream)
+        .await;
+    let panic_listener: TcpListener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let panic_addr: SocketAddr = panic_listener.local_addr().unwrap();
+    let panic_client: TcpStream = TcpStream::connect(panic_addr).await.unwrap();
+    let (mut panic_srv, _): (net::TcpStream, SocketAddr) = panic_listener.accept().unwrap();
+    io::Write::write_all(
+        &mut panic_srv,
+        b"GET /panic HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    drop(panic_srv);
+    let mut panic_stream: Stream = Stream::new(panic_client, RequestConfig::default(), false);
+    h1_server
+        .serve_h1_connection_stream(&pipeline, &mut panic_stream)
+        .await;
+    let proto_listener: TcpListener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proto_addr: SocketAddr = proto_listener.local_addr().unwrap();
+    let proto_client: TcpStream = TcpStream::connect(proto_addr).await.unwrap();
+    let (_proto_srv, _): (net::TcpStream, SocketAddr) = proto_listener.accept().unwrap();
+    let mut proto_stream: Stream = Stream::new(proto_client, RequestConfig::default(), false);
+    let mut proto_ctx: Context = Context::default();
+    proto_ctx.get_mut_request().set_path("/panic".to_owned());
+    h1_server
+        .run_protocol_lifecycle_in_place(
+            &pipeline,
+            &mut proto_stream,
+            &mut proto_ctx,
+            "/panic".to_owned(),
+        )
+        .await;
+    assert!(resolve_quic_bind_addr("127.0.0.1:0").await.is_ok());
+    assert!(resolve_quic_bind_addr("localhost:0").await.is_ok());
+    assert!(resolve_quic_bind_addr("localhost:99999").await.is_err());
+    assert!(first_resolved_addr(iter::empty(), "empty:0").is_err());
+    unregister_inline_hook(0);
+    let dyn_hook: ServerHookHandler = Hook::default_handler();
+    assert!(matches!(
+        lookup_inline_hook(&dyn_hook),
+        CompiledHook::Dynamic(_)
+    ));
+    let mut inline_server: Server = Server::default();
+    assert!(!format!("{inline_server:?}").is_empty());
+    assert!(!format!("{inline_server:#?}").is_empty());
+    assert_debug_write_errors(&inline_server);
+    assert!(!format!("{inline_server}").is_empty());
+    assert!(!format!("{inline_server:#}").is_empty());
+    assert!(!format!("{inline_server:1}").is_empty());
+    assert!(!format!("{inline_server:.1}").is_empty());
+    inline_server.route::<SyncOnlyHook>("/sync");
+    inline_server.route::<OversizedReadyHook>("/big-ready");
+    inline_server.route::<OversizedPendingHook>("/big-pending");
+    inline_server.route::<AlignedPendingHook>("/aligned-pending");
+    let inline_pipeline: CompiledPipeline = CompiledPipeline::from_server(&inline_server);
+    let in_listener: TcpListener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let in_addr: SocketAddr = in_listener.local_addr().unwrap();
+    let in_client: TcpStream = TcpStream::connect(in_addr).await.unwrap();
+    let (_in_srv, _): (net::TcpStream, SocketAddr) = in_listener.accept().unwrap();
+    let mut in_stream: Stream = Stream::new(in_client, RequestConfig::default(), false);
+    for path in ["/sync", "/big-ready", "/big-pending", "/aligned-pending"] {
+        let mut in_ctx: Context = Context::default();
+        in_ctx.get_mut_request().set_path(path.to_owned());
+        let _: bool = inline_pipeline
+            .run_request(&mut in_stream, &mut in_ctx, Some(path.to_owned()))
+            .await;
+    }
+}

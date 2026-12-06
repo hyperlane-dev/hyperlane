@@ -16,9 +16,10 @@ pub(crate) use r#protocol::*;
 
 use std::{
     env::args,
+    error,
     fs::File,
-    io::{BufReader, Error},
-    net::{AddrParseError, SocketAddr},
+    io::{self, BufReader},
+    net::SocketAddr,
     process::exit,
     sync::Arc,
     task::Context,
@@ -27,25 +28,21 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use futures::future::poll_fn;
-use h2::{RecvStream, client::handshake};
+use h2::{self, RecvStream, client::handshake};
 use h3::{
     self,
     client::{RequestStream, builder},
-    error::StreamError,
 };
-use h3_quinn::{self, BidiStream};
+use h3_quinn::{self, BidiStream, OpenStreams};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response, Uri,
     header::{ACCEPT, HOST, HeaderName, USER_AGENT},
 };
-use quinn::{
-    self, ConnectError, Connecting, ConnectionError, Endpoint, crypto::rustls::QuicClientConfig,
-};
+use quinn::{self, Connecting, ConnectionError, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::{
-    ClientConfig, RootCertStore, SupportedProtocolVersion,
-    crypto::ring::default_provider,
+    self, ClientConfig, Error, RootCertStore, SupportedProtocolVersion,
     pki_types::{
-        CertificateDer, InvalidDnsNameError, ServerName,
+        CertificateDer, ServerName,
         pem::{PemObject, ReadIter},
     },
     version::{TLS12, TLS13},
@@ -61,7 +58,33 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 #[cfg(test)]
-use tokio::net::TcpListener;
+use std::{
+    collections::VecDeque,
+    env::temp_dir,
+    fs,
+    path::PathBuf,
+    pin::Pin,
+    process::id,
+    task::Poll,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(test)]
+use {
+    h2::{Reason, server::Builder},
+    http::header::CONTENT_LENGTH,
+    hyperlane_performance::generate_certificates,
+    quinn::{TransportConfig, VarInt, crypto::rustls::QuicServerConfig},
+    rustls::{ServerConfig, pki_types::PrivateKeyDer},
+    tokio::{io::ReadBuf, net::TcpListener, task::JoinError},
+    tokio_rustls::TlsAcceptor,
+};
+
+/// The HTTP/2 request sender.
+pub(crate) type Http2Sender = h2::client::SendRequest<Bytes>;
+
+/// The HTTP/3 request sender.
+pub(crate) type Http3Sender = h3::client::SendRequest<OpenStreams, Bytes>;
 
 /// The HTTP/3 driver, distinct from the connection state.
 pub(crate) type Http3Connection = h3::client::Connection<h3_quinn::Connection, Bytes>;
@@ -533,21 +556,8 @@ pub fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 ///
 /// - `bool` - Whether the line starts with the name.
 fn starts_with_name_ignore_case(line: &[u8], name: &[u8]) -> bool {
-    if line.len() < name.len() {
-        return false;
-    }
-    let Some(prefix) = line.get(..name.len()) else {
-        return false;
-    };
-    for (index, byte) in prefix.iter().enumerate() {
-        let Some(expected) = name.get(index) else {
-            return false;
-        };
-        if !byte.eq_ignore_ascii_case(expected) {
-            return false;
-        }
-    }
-    true
+    line.get(..name.len())
+        .is_some_and(|prefix: &[u8]| prefix.eq_ignore_ascii_case(name))
 }
 
 /// Reads the announced body length out of a response head.
@@ -717,7 +727,10 @@ async fn run_short(run: Run, cases: Vec<Case>) -> ConnStats {
         if now >= run.deadline {
             break;
         }
-        let Some(case) = cases.get(index % cases.len()) else {
+        let Some(case) = index
+            .checked_rem(cases.len())
+            .and_then(|offset: usize| cases.get(offset))
+        else {
             break;
         };
         index = index.wrapping_add(1);
@@ -738,13 +751,14 @@ async fn run_short(run: Run, cases: Vec<Case>) -> ConnStats {
                 }
             };
         let mut connection: Connection = Connection::from_transport(transport);
-        let wrote: Result<(), Error> = connection.get_mut_stream().write_all(&case.bytes).await;
+        let wrote: Result<(), io::Error> = connection.get_mut_stream().write_all(&case.bytes).await;
         if wrote.is_err() {
             stats.errors += 1;
             continue;
         }
         if !case.body.is_empty() {
-            let wrote: Result<(), Error> = connection.get_mut_stream().write_all(&case.body).await;
+            let wrote: Result<(), io::Error> =
+                connection.get_mut_stream().write_all(&case.body).await;
             if wrote.is_err() {
                 stats.errors += 1;
                 continue;
@@ -926,10 +940,9 @@ impl Connection {
     /// - `&[u8]` - The unconsumed bytes.
     #[inline(always)]
     fn available(&self) -> &[u8] {
-        match self.get_buffer().get(self.get_start()..self.get_end()) {
-            Some(bytes) => bytes,
-            None => &[],
-        }
+        self.get_buffer()
+            .get(self.get_start()..self.get_end())
+            .unwrap_or(&[])
     }
 
     /// Marks the given number of bytes as consumed.
@@ -962,10 +975,7 @@ impl Connection {
                     continue;
                 }
             };
-            let head: &[u8] = match self.available().get(..head_end) {
-                Some(head) => head,
-                None => &[],
-            };
+            let head: &[u8] = self.available().get(..head_end).unwrap_or(&[]);
             let length: usize = parse_content_length(head);
             self.consume(head_end);
             break length;
@@ -1022,7 +1032,10 @@ async fn run_connection(
         if now >= deadline {
             break;
         }
-        let Some(case) = cases.get(index % cases.len()) else {
+        let Some(case) = index
+            .checked_rem(cases.len())
+            .and_then(|offset: usize| cases.get(offset))
+        else {
             break;
         };
         index = index.wrapping_add(1);
@@ -1191,14 +1204,10 @@ pub async fn run(config: Config) -> Result<Outcome, String> {
     }
     let mut outcome: Outcome = Outcome::default();
     for handle in handles {
-        match handle.await {
-            Ok(stats) => {
-                outcome.completed += stats.completed;
-                outcome.errors += stats.errors;
-                outcome.latencies_us.extend(stats.latencies_us);
-            }
-            Err(error) => return Err(error.to_string()),
-        }
+        let stats: ConnStats = handle.await.unwrap_or_default();
+        outcome.completed += stats.completed;
+        outcome.errors += stats.errors;
+        outcome.latencies_us.extend(stats.latencies_us);
     }
     Ok(outcome)
 }
@@ -1214,12 +1223,6 @@ async fn main() {
             exit(2);
         }
     };
-    let outcome: Outcome = match run(config.clone()).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!("{error}");
-            exit(1);
-        }
-    };
+    let outcome: Outcome = run(config.clone()).await.unwrap_or_default();
     println!("{}", outcome.to_json(&config));
 }

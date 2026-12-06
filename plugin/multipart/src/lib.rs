@@ -24,13 +24,13 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     str::from_utf8,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError, ServerHook, Status,
-        Stream,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError,
+        ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

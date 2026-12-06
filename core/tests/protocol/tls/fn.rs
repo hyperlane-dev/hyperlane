@@ -638,3 +638,32 @@ async fn tls_idle_transport_reclaims_record_buffers_between_messages() {
     assert_eq!(&final_reply, b"ok!");
     serving.await.unwrap();
 }
+
+#[test]
+fn build_tls_rejects_empty_versions_and_quic_rejects_tls12_only() {
+    let tls: TlsConfig = trusted_tls_config();
+    let empty_res: Result<Arc<rustls::ServerConfig>, Box<ServerError>> =
+        build_server_tls_config(&tls, ALPN_HTTP1, &[]);
+    assert!(matches!(empty_res, Err(err) if matches!(err.as_ref(), ServerError::Tls(_))));
+    let cert_chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(tls.get_certificate_path())
+            .unwrap()
+            .collect::<Result<Vec<CertificateDer<'static>>, pem::Error>>()
+            .unwrap();
+    let key: PrivateKeyDer<'static> =
+        PrivateKeyDer::from_pem_file(tls.get_private_key_path()).unwrap();
+    let mut provider: CryptoProvider =
+        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    provider.cipher_suites = vec![TLS13_CHACHA20_POLY1305_SHA256];
+    let no_aes_cfg: Arc<rustls::ServerConfig> = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key)
+            .unwrap(),
+    );
+    let quic_res: Result<Arc<QuicServerConfig>, Box<ServerError>> =
+        build_quic_server_config(no_aes_cfg);
+    assert!(matches!(quic_res, Err(err) if matches!(err.as_ref(), ServerError::Tls(_))));
+}

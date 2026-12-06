@@ -25,8 +25,10 @@ use std::{
 };
 
 use {
-    hyperlane::{CONTENT_TYPE, Context, HttpStatus, Response, ServerHook, Status, Stream},
+    hyperlane::{
+        CONTENT_TYPE, Context, HttpStatus, Response, ResponseHeaders, ServerHook, Status, Stream,
+    },
     lombok_macros::*,
     serde::{Deserialize, Serialize},
-    serde_json::{Value, to_vec},
+    serde_json::{Error, Value, to_writer},
 };

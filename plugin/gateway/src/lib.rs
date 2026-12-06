@@ -24,7 +24,9 @@ pub(crate) use r#static::*;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    net::SocketAddr,
+    fmt::{self, Write},
+    net::{IpAddr, SocketAddr},
+    str::from_utf8,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -37,7 +39,7 @@ use {
     hyperlane::{
         CONNECTION, Context, HOST, HashMapXxHash3_64, HttpStatus, KEEP_ALIVE, PROXY_AUTHENTICATE,
         PROXY_AUTHORIZATION, Request, Response, ResponseError, ServerHook, Status, Stream, TE,
-        TRANSFER_ENCODING, UPGRADE,
+        TRANSFER_ENCODING, UPGRADE, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };

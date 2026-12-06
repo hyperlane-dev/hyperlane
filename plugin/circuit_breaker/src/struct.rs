@@ -67,20 +67,9 @@ pub(crate) struct WindowBucket {
     pub(crate) failures: AtomicU64,
 }
 
-/// Lock-free runtime state for one compiled route-prefix circuit breaker.
-pub(crate) struct CompiledBreaker {
-    /// Atomic state machine (`STATE_CLOSED` / `STATE_OPEN` / `STATE_HALF_OPEN`).
-    pub(crate) state: AtomicU8,
-    /// `true` when this rule is the `"/"` catch-all prefix.
-    pub(crate) is_catch_all: bool,
-    /// `true` when `bucket_ms == 1000` so `elapsed.as_secs()` yields the slot without division.
-    pub(crate) is_one_sec_bucket: bool,
-    /// Precomputed fast divider for `now_ms / bucket_ms`.
-    pub(crate) bucket_ms_div: FastDiv64,
-    /// Precomputed fast divider for `current_slot % buckets.len()`.
-    pub(crate) bucket_len_div: FastDiv64,
-    /// Monotonic time origin for lock-free millisecond timestamps.
-    pub(crate) epoch: Instant,
+/// Cache-line-isolated mutable state-machine and rejection counters preventing false sharing with read-only rule metadata.
+#[repr(align(64))]
+pub(crate) struct AlignedBreakerCounters {
     /// Monotonic timestamp (ms since `epoch`) when the breaker last opened.
     pub(crate) opened_at_ms: AtomicU64,
     /// Currently active in-flight probe requests in `HalfOpen`.
@@ -91,7 +80,29 @@ pub(crate) struct CompiledBreaker {
     pub(crate) rejected_count: AtomicU64,
     /// Cumulative count of transitions into `Open`.
     pub(crate) tripped_count: AtomicU64,
-    /// Lock-free atomic ring buffer of sliding-window buckets.
+}
+
+/// Lock-free runtime state for one compiled route-prefix circuit breaker.
+pub(crate) struct CompiledBreaker {
+    /// Atomic state machine (`STATE_CLOSED` / `STATE_OPEN` / `STATE_HALF_OPEN`).
+    pub(crate) state: AtomicU8,
+    /// `true` when this rule is the `"/"` catch-all prefix.
+    pub(crate) is_catch_all: bool,
+    /// `true` when `bucket_ms == 1000` so `elapsed.as_secs()` yields the slot without division.
+    pub(crate) is_one_sec_bucket: bool,
+    /// Number of time-slice buckets per stripe (`>= 1`).
+    pub(crate) bucket_count: usize,
+    /// Power-of-two bitmask (`stripe_count - 1`) mapping thread IDs into sharded window stripes.
+    pub(crate) stripe_mask: usize,
+    /// Precomputed fast divider for `now_ms / bucket_ms`.
+    pub(crate) bucket_ms_div: FastDiv64,
+    /// Precomputed fast divider for `current_slot % bucket_count`.
+    pub(crate) bucket_len_div: FastDiv64,
+    /// Monotonic time origin for lock-free millisecond timestamps.
+    pub(crate) epoch: Instant,
+    /// Cache-line-isolated mutable open/half-open/rejection counters.
+    pub(crate) counters: AlignedBreakerCounters,
+    /// Sharded lock-free atomic ring buffer (`stripe_count * bucket_count` cache-line-aligned buckets).
     pub(crate) buckets: Box<[WindowBucket]>,
     /// Normalized prefix string (without trailing slash except `"/"`).
     pub(crate) prefix: String,

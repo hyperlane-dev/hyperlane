@@ -21,8 +21,8 @@ pub async fn execute_fmt(target_root: &Path, check: bool) -> io::Result<Hyperlan
     let workspace_dir: PathBuf = if target_root.is_file() {
         target_root
             .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .filter(|parent: &&Path| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
     } else {
         target_root.to_path_buf()
     };
@@ -30,8 +30,13 @@ pub async fn execute_fmt(target_root: &Path, check: bool) -> io::Result<Hyperlan
     if has_manifest && !is_non_manifest_file {
         run_workspace_cargo_fmt(&workspace_dir, check).await?;
     }
+    let attr_root: &Path = if is_non_manifest_file {
+        target_root
+    } else {
+        workspace_dir.as_path()
+    };
     let (rust_scanned, rust_changed): (usize, Vec<String>) =
-        format_hyperlane_attributes_in_workspace(target_root, check)?;
+        format_hyperlane_attributes_in_workspace(attr_root, check)?;
     let rust_formatted: usize = rust_changed.len();
     if !check && has_manifest && !is_non_manifest_file && rust_formatted > 0 {
         run_workspace_cargo_fmt(&workspace_dir, false).await?;
@@ -117,7 +122,7 @@ fn format_hyperlane_attributes_with_scratch(source: &str, scratch: &mut String) 
             out.push_str(line);
         }
     }
-    if ends_with_newline && !first {
+    if ends_with_newline {
         out.push('\n');
     }
     (out, hits)
@@ -161,7 +166,7 @@ pub fn format_hyperlane_attributes_in_workspace(
     check: bool,
 ) -> io::Result<(usize, Vec<String>)> {
     let mut files: Vec<PathBuf> = Vec::new();
-    collect_rs_files(root, true, &mut files)?;
+    collect_rs_files(root, &mut files)?;
     files.sort();
     let scanned: usize = files.len();
     let mut changed: Vec<String> = Vec::new();
@@ -177,10 +182,8 @@ pub fn format_hyperlane_attributes_in_workspace(
         } else if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
             let (formatted, _): (String, usize) =
                 format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch);
-            if formatted != read_buf {
-                changed.push(file_path.display().to_string());
-                fs::write(&file_path, formatted)?;
-            }
+            changed.push(file_path.display().to_string());
+            fs::write(&file_path, formatted)?;
         }
     }
     if check && !changed.is_empty() {
@@ -226,13 +229,12 @@ async fn run_workspace_cargo_fmt(workspace_dir: &Path, check: bool) -> io::Resul
 /// # Arguments
 ///
 /// - `&Path` - Directory or file path to traverse.
-/// - `bool` - Whether `path` is the top-level target.
 /// - `&mut Vec<PathBuf>` - Output vector of Rust source paths.
 ///
 /// # Returns
 ///
 /// - `io::Result<()>` - Traversal result.
-fn collect_rs_files(path: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     if path.is_file() {
         if path.extension().and_then(OsStr::to_str) == Some(FMT_EXT_RS) {
             out.push(path.to_path_buf());
@@ -240,12 +242,6 @@ fn collect_rs_files(path: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> io::R
         return Ok(());
     }
     if !path.is_dir() {
-        return Ok(());
-    }
-    if !is_root
-        && let Some(name) = path.file_name().and_then(OsStr::to_str)
-        && FMT_SKIP_DIRS.contains(&name)
-    {
         return Ok(());
     }
     for entry_res in fs::read_dir(path)? {
@@ -258,12 +254,14 @@ fn collect_rs_files(path: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> io::R
             file_type.is_dir()
         };
         if is_dir {
-            if let Some(name) = entry.file_name().to_str()
-                && FMT_SKIP_DIRS.contains(&name)
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name: &str| FMT_SKIP_DIRS.contains(&name))
             {
                 continue;
             }
-            collect_rs_files(&child, false, out)?;
+            collect_rs_files(&child, out)?;
         } else if child.extension().and_then(OsStr::to_str) == Some(FMT_EXT_RS) {
             out.push(child);
         }

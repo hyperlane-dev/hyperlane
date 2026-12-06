@@ -33,3 +33,19 @@ pub(crate) const NO_PREFIX_SLOT: u32 = u32::MAX;
 
 /// ASCII forward-slash byte (`/`).
 pub(crate) const ASCII_SLASH: u8 = b'/';
+
+/// Preformatted internal map key matching `Context::set_attribute(ATTR_CONCURRENCY_PERMIT, ...)`.
+pub(crate) const ATTR_CONCURRENCY_PERMIT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_concurrency_permit\")";
+
+/// Private context map key stashing a synchronous 503 shed across `try_handle_sync -> handle`.
+pub(crate) const ATTR_CONCURRENCY_SHED_MAP_KEY: &str = "__hyperlane_plugin_concurrency_shed";
+
+/// Number of cache-line-aligned counter stripes for `total_admitted` and `total_shed` (power of two).
+pub(crate) const COUNTER_STRIPE_COUNT: usize = 32;
+
+/// Maximum recycled `Arc<ConcurrencyPermitInner>` entries retained per thread.
+pub(crate) const PERMIT_POOL_CAP: usize = 16;
+
+/// Maximum recycled `(String, Arc<ConcurrencyPermit>)` context map entries retained per thread.
+pub(crate) const ATTR_ENTRY_POOL_CAP: usize = 8;

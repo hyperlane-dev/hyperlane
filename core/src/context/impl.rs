@@ -571,21 +571,34 @@ impl Context {
         V: AnySendSyncClone,
     {
         let key_str: &str = key.as_ref();
-        let boxed: ArcAnySendSync = Arc::new(value);
         let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
         if let Some(formatted) = Self::try_format_plain_external_key(key_str, &mut stack_buf) {
             let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
             if let Some(existing) = attrs.get_mut(formatted) {
-                *existing = boxed;
+                if let Some(inner) = Arc::get_mut(existing)
+                    && let Some(typed) = inner.downcast_mut::<V>()
+                {
+                    *typed = value;
+                    return self;
+                }
+                *existing = Arc::new(value);
             } else {
                 let mut key_buf: String = take_attr_key_buffer();
                 key_buf.push_str(formatted);
-                attrs.insert(key_buf, boxed);
+                attrs.insert(key_buf, Arc::new(value));
             }
             return self;
         }
         let map_key: String = Attribute::External(key_str.to_owned()).to_string();
-        self.get_mut_attributes().insert(map_key, boxed);
+        let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
+        if let Some(existing) = attrs.get_mut(&map_key)
+            && let Some(inner) = Arc::get_mut(existing)
+            && let Some(typed) = inner.downcast_mut::<V>()
+        {
+            *typed = value;
+            return self;
+        }
+        attrs.insert(map_key, Arc::new(value));
         self
     }
 

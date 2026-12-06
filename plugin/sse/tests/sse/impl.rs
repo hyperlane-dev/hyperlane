@@ -37,3 +37,15 @@ impl AsyncWrite for TestSseTransport {
         Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
+
+impl Iterator for ZeroHintSingleEvent {
+    type Item = SseEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.item.take()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(0))
+    }
+}

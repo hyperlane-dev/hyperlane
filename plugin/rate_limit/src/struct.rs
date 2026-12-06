@@ -65,14 +65,22 @@ pub(crate) struct FastDiv64 {
     pub(crate) is_pow2: bool,
 }
 
+/// Cache-line-aligned atomic counter isolating key-count writes from read-only limiter fields.
+#[repr(align(128))]
+pub(crate) struct PaddedAtomicUsize {
+    /// Underlying tracked key count.
+    pub(crate) value: AtomicUsize,
+}
+
 /// Cache-line-aligned rate-limiter shard preventing cross-thread false sharing.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct RateLimitShard {
     /// Per-shard read-write lock guarding bucket entries.
     pub(crate) map: RwLock<RateLimitShardMap>,
 }
 
-/// Lock-free atomic state for one partition key inside [`ShardedRateLimiter`].
+/// Lock-free atomic state for one partition key inside [`ShardedRateLimiter`], cache-line padded.
+#[repr(align(64))]
 pub(crate) struct BucketEntry {
     /// GCRA theoretical arrival time (ns) or fixed-window packed `(window_id, count)` / window index.
     pub(crate) primary: AtomicU64,
@@ -100,8 +108,8 @@ pub(crate) struct ShardedRateLimiterInner {
     pub(crate) window_div: FastDiv64,
     /// Minimum nanoseconds elapsed before refreshing `BucketEntry::last_seen_ns` to avoid dirtying cache lines.
     pub(crate) last_seen_step_ns: u64,
-    /// Lock-free count of tracked keys across all 64 shards.
-    pub(crate) key_count: AtomicUsize,
+    /// Lock-free count of tracked keys across all 64 shards on its own cache line.
+    pub(crate) key_count: PaddedAtomicUsize,
     /// 64-way cache-aligned lock-striped key tables.
     pub(crate) shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]>,
 }
@@ -162,8 +170,6 @@ pub struct RateLimitPlugin {
     pub(crate) expected_limit: u64,
     /// Partition key extractor.
     pub(crate) key_extractor: Arc<dyn KeyExtractor>,
-    /// When `true`, uses the zero-allocation stack IP extraction fast path directly.
-    pub(crate) use_default_ip_fast_path: bool,
 }
 
 /// Opt-in [`ServerHook`] enforcing configured rate limits and attaching RFC `RateLimit-*` headers.

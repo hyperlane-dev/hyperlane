@@ -44,7 +44,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, COOKIE, Context, CookieBuilder, SET_COOKIE, ServerHook, Status, Stream,
+        ArcAnySendSync, COOKIE, Context, CookieBuilder, RequestHeaders, SET_COOKIE, ServerHook,
+        Status, Stream,
     },
     lombok_macros::*,
 };

@@ -12,6 +12,6 @@ pub struct SecretValue {
 pub struct EnvPlugin {
     /// Optional prefix prepended automatically during key lookups (for example `"HYPERLANE_"`).
     pub(crate) prefix: String,
-    /// Layered key-value store (`.env` defaults merged with OS env and explicit overrides).
-    pub(crate) values: BTreeMap<String, String>,
+    /// Layered O(1) key-value store (`.env` defaults merged with OS env and explicit overrides).
+    pub(crate) values: HashMapXxHash3_64<String, String>,
 }

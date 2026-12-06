@@ -1,5 +1,52 @@
 use super::*;
 
+/// Selects the first socket address from a host resolution iterator.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding resolved socket addresses.
+/// - `&str` - Original bind address string used for error reporting.
+///
+/// # Returns
+///
+/// - `Result<SocketAddr, Box<ServerError>>` - First resolved socket address, or a bind error.
+pub(crate) fn first_resolved_addr<I>(
+    mut addrs: I,
+    bind_address: &str,
+) -> Result<SocketAddr, Box<ServerError>>
+where
+    I: Iterator<Item = SocketAddr>,
+{
+    addrs.next().ok_or_else(|| {
+        Box::new(ServerError::TcpBind(format!(
+            "invalid bind address {bind_address}"
+        )))
+    })
+}
+
+/// Resolves a configured QUIC bind address into a concrete socket address.
+///
+/// # Arguments
+///
+/// - `&str` - Configured bind address string.
+///
+/// # Returns
+///
+/// - `Result<SocketAddr, Box<ServerError>>` - Resolved socket address, or a bind error.
+pub(crate) async fn resolve_quic_bind_addr(
+    bind_address: &str,
+) -> Result<SocketAddr, Box<ServerError>> {
+    match bind_address.parse::<SocketAddr>() {
+        Ok(addr) => Ok(addr),
+        Err(_) => first_resolved_addr(
+            lookup_host(bind_address)
+                .await
+                .map_err(|error: io::Error| Box::new(ServerError::from(error)))?,
+            bind_address,
+        ),
+    }
+}
+
 /// Binds one exclusive UDP socket and constructs one or more CID-steered QUIC endpoints.
 ///
 /// # Arguments
@@ -34,39 +81,82 @@ pub(crate) async fn bind_tcp_listeners(
     let Ok(bind_addr) = bind_address.parse::<SocketAddr>() else {
         let listener: TcpListener = TcpListener::bind(bind_address)
             .await
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
-        SockRef::from(&listener)
-            .set_tcp_nodelay(nodelay)
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+            .map_err(ServerError::from)?;
+        let _: Result<(), io::Error> = SockRef::from(&listener).set_tcp_nodelay(nodelay);
         return Ok(vec![listener]);
     };
     let shard_count: usize = 1;
     let mut listeners: Vec<TcpListener> = Vec::with_capacity(shard_count);
     for _ in 0..shard_count {
         let socket: Socket = Socket::new(Domain::for_address(bind_addr), Type::STREAM, None)
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+            .map_err(ServerError::from)?;
         #[cfg(unix)]
         if bind_addr.port() != 0 {
-            socket
-                .set_reuse_address(true)
-                .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+            socket.set_reuse_address(true).map_err(ServerError::from)?;
         }
         let _: Result<(), io::Error> = socket.set_tcp_nodelay(nodelay);
-        socket
-            .set_nonblocking(true)
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
-        socket
-            .bind(&bind_addr.into())
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        socket.set_nonblocking(true).map_err(ServerError::from)?;
+        socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
         socket
             .listen(TCP_LISTEN_BACKLOG)
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+            .map_err(ServerError::from)?;
         let std_listener: net::TcpListener = socket.into();
-        let listener: TcpListener = TcpListener::from_std(std_listener)
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        let listener: TcpListener =
+            TcpListener::from_std(std_listener).map_err(ServerError::from)?;
         listeners.push(listener);
     }
     Ok(listeners)
+}
+
+/// Handles one result produced by `TcpListener::accept()`, spawning the connection or backing off on fatal errors.
+///
+/// # Arguments
+///
+/// - `&ConnectionEnv` - Shared server state and protocol configuration.
+/// - `Option<SocketAddr>` - Cached local listener address, if known.
+/// - `bool` - Whether the listener serves HTTP/2.
+/// - `&Receiver<()>` - Shutdown signal cloned for multiplexed connections.
+/// - `io::Result<(TcpStream, SocketAddr)>` - Outcome of one accept attempt.
+pub(crate) async fn handle_tcp_accept_result(
+    env: &ConnectionEnv,
+    local: Option<SocketAddr>,
+    is_h2: bool,
+    shutdown_receiver: &Receiver<()>,
+    result: io::Result<(TcpStream, SocketAddr)>,
+) {
+    let (stream, remote): (TcpStream, SocketAddr) = match result {
+        Ok(pair) => pair,
+        Err(error) => {
+            if !matches!(
+                error.kind(),
+                ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::Interrupted
+                    | ErrorKind::WouldBlock
+            ) {
+                sleep(Duration::from_millis(TCP_ACCEPT_BACKOFF_MS)).await;
+            }
+            return;
+        }
+    };
+    let env: ConnectionEnv = env.clone();
+    if !is_h2 {
+        if let Some(tls_config) = env.shared.tls_config.clone() {
+            spawn(async move {
+                serve_h1_tls_connection(env, tls_config, stream).await;
+            });
+        } else {
+            spawn(async move {
+                configure_socket(&stream, &env.shared.server);
+                serve_h1_connection(env, stream).await;
+            });
+        }
+    } else {
+        let conn_shutdown: Receiver<()> = shutdown_receiver.clone();
+        spawn(async move {
+            serve_tcp_connection(env, stream, local, remote, conn_shutdown).await;
+        });
+    }
 }
 
 /// Runs one TCP accept loop on a shared exclusive listener until the shutdown signal fires.
@@ -83,7 +173,6 @@ async fn tcp_accept_loop(
 ) {
     let local: Option<SocketAddr> = tcp_listener.local_addr().ok();
     let is_h2: bool = env.shared.protocol == ServerProtocol::Http2;
-    let has_tls: bool = env.shared.tls_config.is_some();
     loop {
         let accepted: Option<io::Result<(TcpStream, SocketAddr)>> = tokio::select! {
             biased;
@@ -93,39 +182,7 @@ async fn tcp_accept_loop(
         let Some(result) = accepted else {
             break;
         };
-        let (stream, remote): (TcpStream, SocketAddr) = match result {
-            Ok(pair) => pair,
-            Err(error) => {
-                if !matches!(
-                    error.kind(),
-                    ErrorKind::ConnectionAborted
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::Interrupted
-                        | ErrorKind::WouldBlock
-                ) {
-                    sleep(Duration::from_millis(TCP_ACCEPT_BACKOFF_MS)).await;
-                }
-                continue;
-            }
-        };
-        let env: ConnectionEnv = env.clone();
-        if !is_h2 {
-            if has_tls {
-                spawn(async move {
-                    serve_h1_tls_connection(env, stream).await;
-                });
-            } else {
-                spawn(async move {
-                    configure_socket(&stream, &env.shared.server);
-                    serve_h1_connection(env, stream).await;
-                });
-            }
-        } else {
-            let conn_shutdown: Receiver<()> = shutdown_receiver.clone();
-            spawn(async move {
-                serve_tcp_connection(env, stream, local, remote, conn_shutdown).await;
-            });
-        }
+        handle_tcp_accept_result(&env, local, is_h2, &shutdown_receiver, result).await;
     }
     drop(tcp_listener);
 }
@@ -135,16 +192,17 @@ async fn tcp_accept_loop(
 /// # Arguments
 ///
 /// - `ConnectionEnv` - Shared server state, TLS configuration, compiled pipeline, and request limits.
+/// - `Arc<rustls::ServerConfig>` - Pre-validated TLS server configuration for this listener.
 /// - `TcpStream` - Accepted client TCP socket.
-async fn serve_h1_tls_connection(env: ConnectionEnv, stream: TcpStream) {
+pub(crate) async fn serve_h1_tls_connection(
+    env: ConnectionEnv,
+    tls_config: Arc<rustls::ServerConfig>,
+    stream: TcpStream,
+) {
     configure_socket(&stream, &env.shared.server);
-    let Some(tls_config) = env.shared.tls_config.as_ref() else {
-        serve_h1_connection(env, stream).await;
-        return;
-    };
     let handshake: Result<Result<TlsTransport, io::Error>, Elapsed> = Box::pin(bounded_handshake(
         env.shared.request_config,
-        accept_unbuffered_tls(Arc::clone(tls_config), stream),
+        accept_unbuffered_tls(tls_config, stream),
     ))
     .await;
     let Ok(Ok(transport)) = handshake else {
@@ -172,9 +230,7 @@ async fn quic_accept_loop(
     endpoint: Endpoint,
     mut shutdown_receiver: Receiver<()>,
 ) -> Result<(), Box<ServerError>> {
-    let local: SocketAddr = endpoint
-        .local_addr()
-        .map_err(|error: io::Error| ServerError::from(error))?;
+    let local: SocketAddr = endpoint.local_addr().map_err(ServerError::from)?;
     loop {
         let connecting: Option<Incoming> = tokio::select! {
             biased;
@@ -234,26 +290,9 @@ pub(crate) async fn tcp_accept_all(
             Err(remaining) => listeners = remaining,
         }
     }
-    let workers: usize = Handle::current().metrics().num_workers();
-    if listeners.len() == 1 && workers <= 1 {
+    if listeners.len() == 1 {
         let listener: Arc<TcpListener> = Arc::new(listeners.remove(0));
         tcp_accept_loop(env, listener, shutdown_receiver).await;
-    } else if listeners.len() == 1 {
-        let listener: Arc<TcpListener> = Arc::new(listeners.remove(0));
-        let task_count: usize = workers.clamp(1, 8);
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(task_count);
-        for _ in 0..task_count {
-            let shard_env: ConnectionEnv = env.clone();
-            let shard_listener: Arc<TcpListener> = Arc::clone(&listener);
-            let shard_shutdown: Receiver<()> = shutdown_receiver.clone();
-            handles.push(spawn(async move {
-                tcp_accept_loop(shard_env, shard_listener, shard_shutdown).await;
-            }));
-        }
-        drop(listener);
-        for handle in handles {
-            let _: Result<(), JoinError> = handle.await;
-        }
     } else {
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(listeners.len());
         for listener in listeners {
@@ -433,13 +472,12 @@ where
 ///
 /// - `bool` - `true` when the connection negotiated the `h3` identifier.
 pub(crate) fn negotiated_quic_protocol_matches(connection: &quinn::Connection) -> bool {
-    let Some(handshake) = connection.handshake_data() else {
-        return false;
-    };
-    match handshake.downcast::<HandshakeData>() {
-        Ok(data) => data.protocol.as_deref() == Some(ServerProtocol::Http3.get_alpn_protocol()),
-        Err(_) => false,
-    }
+    connection
+        .handshake_data()
+        .and_then(|handshake: Box<dyn Any>| handshake.downcast::<HandshakeData>().ok())
+        .is_some_and(|data: Box<HandshakeData>| {
+            data.protocol.as_deref() == Some(ServerProtocol::Http3.get_alpn_protocol())
+        })
 }
 
 /// Bounds a protocol handshake with the configured read timeout.
@@ -502,7 +540,7 @@ pub(crate) fn configure_socket(stream: &TcpStream, server: &Server) {
 /// # Returns
 ///
 /// - `Builder` - The configured HTTP/2 server handshake builder.
-fn h2_server_builder(request_config: &RequestConfig) -> Builder {
+pub(crate) fn h2_server_builder(request_config: &RequestConfig) -> Builder {
     let max_header_count: usize = request_config.get_max_header_count();
     let max_header_key_size: usize = request_config.get_max_header_key_size();
     let max_header_value_size: usize = request_config.get_max_header_value_size();
@@ -648,13 +686,8 @@ pub(crate) async fn serve_h1_transport(env: ConnectionEnv, transport: TlsTranspo
     let request_config: RequestConfig = env.shared.request_config;
     let mut stream: Stream = Stream::from_transport(transport, request_config, false);
     serve_h1_stream(env, &mut stream).await;
-    let closed: Result<Result<(), io::Error>, Elapsed> =
+    let _: Result<Result<(), io::Error>, Elapsed> =
         bounded_handshake(request_config, stream.get_mut_stream().shutdown()).await;
-    match closed {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {}
-        Err(_) => {}
-    }
 }
 
 /// Runs the keep alive request loop of one HTTP/1.1 connection.

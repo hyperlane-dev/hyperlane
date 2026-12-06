@@ -112,3 +112,12 @@ pub(crate) enum CompiledRegexMatcher {
         has_expand: bool,
     },
 }
+
+/// Stashed redirect response passed from `RewriteHook::try_handle_sync` to `RewriteHook::handle`.
+#[derive(Clone, Debug)]
+pub(crate) enum PendingRedirect {
+    /// Index into [`CompiledRewrite::prebuilt_exact_wires`] for zero-allocation static redirects.
+    PrebuiltExact(usize),
+    /// Pre-serialized HTTP redirect wire bytes.
+    Wire(Vec<u8>),
+}

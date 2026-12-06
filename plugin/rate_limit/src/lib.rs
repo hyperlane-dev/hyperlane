@@ -27,7 +27,7 @@ use std::{
     fmt::{self, Write},
     hash::{BuildHasherDefault, Hasher},
     net::{IpAddr, SocketAddr},
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -37,8 +37,8 @@ use std::{
 
 use {
     hyperlane::{
-        Context, EMPTY_STR, HttpStatus, RETRY_AFTER, Request, Response, ResponseError, ServerHook,
-        Status, Stream, X_FORWARDED_FOR, X_REAL_IP,
+        ArcAnySendSync, Context, HttpStatus, RETRY_AFTER, Request, Response, ResponseError,
+        ServerHook, Status, Stream, X_FORWARDED_FOR, X_REAL_IP,
     },
     lombok_macros::*,
 };

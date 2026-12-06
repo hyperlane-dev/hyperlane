@@ -25,16 +25,17 @@ use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
     ffi::{OsStr, OsString},
-    fs::{Metadata, canonicalize},
+    fs::{File, Metadata, canonicalize, metadata},
     hash::{BuildHasherDefault, Hasher},
-    io,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
+    pin::Pin,
     str::{Split, from_utf8},
     sync::{
-        Arc, OnceLock, RwLock, RwLockReadGuard,
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {
@@ -44,8 +45,12 @@ use {
         CACHE_CONTROL, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, Context, ETAG, FONT_OTF,
         FONT_TTF, FONT_WOFF, FONT_WOFF2, FileExtension, HttpStatus, IF_NONE_MATCH, IMAGE_GIF,
         IMAGE_JPEG, IMAGE_PNG, IMAGE_SVG_XML, IMAGE_WEBP, IMAGE_X_ICON, OK, RANGE, Request,
-        Response, ResponseError, ServerHook, Status, Stream, TEXT_CSS, TEXT_HTML, TEXT_PLAIN, VARY,
-        VIDEO_MP4, VIDEO_WEBM, tokio::fs,
+        Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream, TEXT_CSS, TEXT_HTML,
+        TEXT_PLAIN, VARY, VIDEO_MP4, VIDEO_WEBM,
+        tokio::{
+            sync::{Notify, futures::OwnedNotified},
+            task::spawn_blocking,
+        },
     },
     lombok_macros::*,
 };

@@ -86,6 +86,8 @@ pub(crate) struct H2DirectTransport {
 
 /// RAII guard borrowing a pooled boxed HTTP/2 `Stream` and returning it on drop.
 pub(crate) struct H2StreamGuard {
-    /// Pooled HTTP/2 `Stream` released back to [`H2_STREAM_POOL`] on drop.
-    pub(super) inner: Option<Stream>,
+    /// Pooled HTTP/2 `Stream` released back to [`H2_STREAM_POOL`] on finish or drop.
+    pub(super) inner: ManuallyDrop<Stream>,
+    /// Whether `finish` has already taken and recycled `inner`.
+    pub(super) recycled: bool,
 }

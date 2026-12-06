@@ -160,34 +160,80 @@ impl core::hash::Hasher for XxHash3_64 {
         self.spill_to_raw(&[value]);
     }
 
-    /// Feeds a `u32` in native byte order into the prefix buffer.
+    /// Feeds a `u32` in native byte order into the prefix buffer without branch-ladder overhead.
     ///
     /// # Arguments
     ///
     /// - `u32` - The integer value to hash.
     #[inline(always)]
     fn write_u32(&mut self, value: u32) {
-        self.write(&value.to_ne_bytes());
+        let Self {
+            inner,
+            prefix,
+            prefix_len,
+        } = self;
+        let current_len: usize = *prefix_len;
+        if inner.is_none() && current_len + 4 <= HASH_PREFIX_CAPACITY {
+            // SAFETY: `current_len + 4 <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
+            unsafe {
+                let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
+                ptr::write_unaligned(dst.cast::<u32>(), value);
+            }
+            *prefix_len = current_len + 4;
+            return;
+        }
+        self.spill_to_raw(&value.to_ne_bytes());
     }
 
-    /// Feeds a `u64` in native byte order into the prefix buffer.
+    /// Feeds a `u64` in native byte order into the prefix buffer without branch-ladder overhead.
     ///
     /// # Arguments
     ///
     /// - `u64` - The integer value to hash.
     #[inline(always)]
     fn write_u64(&mut self, value: u64) {
-        self.write(&value.to_ne_bytes());
+        let Self {
+            inner,
+            prefix,
+            prefix_len,
+        } = self;
+        let current_len: usize = *prefix_len;
+        if inner.is_none() && current_len + 8 <= HASH_PREFIX_CAPACITY {
+            // SAFETY: `current_len + 8 <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
+            unsafe {
+                let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
+                ptr::write_unaligned(dst.cast::<u64>(), value);
+            }
+            *prefix_len = current_len + 8;
+            return;
+        }
+        self.spill_to_raw(&value.to_ne_bytes());
     }
 
-    /// Feeds a `usize` in native byte order into the prefix buffer.
+    /// Feeds a `usize` in native byte order into the prefix buffer without branch-ladder overhead.
     ///
     /// # Arguments
     ///
     /// - `usize` - The integer value to hash.
     #[inline(always)]
     fn write_usize(&mut self, value: usize) {
-        self.write(&value.to_ne_bytes());
+        let Self {
+            inner,
+            prefix,
+            prefix_len,
+        } = self;
+        let current_len: usize = *prefix_len;
+        let width: usize = size_of::<usize>();
+        if inner.is_none() && current_len + width <= HASH_PREFIX_CAPACITY {
+            // SAFETY: `current_len + size_of::<usize>() <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
+            unsafe {
+                let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
+                ptr::write_unaligned(dst.cast::<usize>(), value);
+            }
+            *prefix_len = current_len + width;
+            return;
+        }
+        self.spill_to_raw(&value.to_ne_bytes());
     }
 
     /// Reports the same hash irrespective of write boundaries or prefix overflow.

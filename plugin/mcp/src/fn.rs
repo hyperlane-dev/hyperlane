@@ -12,6 +12,9 @@ use super::*;
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
+    if req.get_headers().is_empty() {
+        return None;
+    }
     req.get_headers()
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
@@ -193,6 +196,33 @@ pub(crate) fn push_i64_json(val: i64, out: &mut Vec<u8>) {
     push_u64_json(val.unsigned_abs(), out);
 }
 
+/// Reports whether `bytes` contains any JSON-escapable byte (`< 0x20`, `"` or `\`) using 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - UTF-8 string bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `serde_json` escaping is required.
+#[inline(always)]
+pub(crate) fn has_json_escape_bytes(bytes: &[u8]) -> bool {
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word: u64 = u64::from_ne_bytes(*chunk);
+        let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & !word & SWAR_HIGH_BITS;
+        let xq: u64 = word ^ SWAR_QUOTE_BROADCAST;
+        let is_quote: u64 = xq.wrapping_sub(SWAR_ONES_BROADCAST) & !xq & SWAR_HIGH_BITS;
+        let xb: u64 = word ^ SWAR_BACKSLASH_BROADCAST;
+        let is_bs: u64 = xb.wrapping_sub(SWAR_ONES_BROADCAST) & !xb & SWAR_HIGH_BITS;
+        if ((below_space | is_quote) | is_bs) != 0 {
+            return true;
+        }
+    }
+    rem.iter()
+        .any(|&b: &u8| b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH)
+}
+
 /// Appends a JSON-quoted string directly into `out`, falling back to `serde_json` only when escaping is needed.
 ///
 /// # Arguments
@@ -202,18 +232,13 @@ pub(crate) fn push_i64_json(val: i64, out: &mut Vec<u8>) {
 #[inline]
 pub(crate) fn push_json_str_fast(s: &str, out: &mut Vec<u8>) {
     let bytes: &[u8] = s.as_bytes();
-    if !bytes
-        .iter()
-        .any(|&b: &u8| b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH)
-    {
+    if !has_json_escape_bytes(bytes) {
         out.push(ASCII_QUOTE);
         out.extend_from_slice(bytes);
         out.push(ASCII_QUOTE);
         return;
     }
-    if to_writer(&mut *out, s).is_err() {
-        out.extend_from_slice(MCP_JSON_NULL);
-    }
+    let _: Option<()> = to_writer(&mut *out, s).ok();
 }
 
 /// Appends the serialized JSON representation of [`McpRpcId`] directly into `out`.
@@ -230,9 +255,7 @@ pub(crate) fn push_mcp_id_json(id: &McpRpcId<'_>, out: &mut Vec<u8>) {
         McpRpcId::I64(n) => push_i64_json(*n, out),
         McpRpcId::Str(s) => push_json_str_fast(s.as_ref(), out),
         McpRpcId::Other(v) => {
-            if to_writer(&mut *out, v).is_err() {
-                out.extend_from_slice(MCP_JSON_NULL);
-            }
+            let _: Option<()> = to_writer(&mut *out, v).ok();
         }
     }
 }
@@ -356,6 +379,45 @@ pub(crate) fn mcp_json_initialize(id: &McpRpcId<'_>, config: &McpServerConfig) -
     out
 }
 
+/// Formats a JSON-RPC 2.0 `resources/read` success response directly into one pre-sized `Vec<u8>`.
+///
+/// # Arguments
+///
+/// - `&McpRpcId<'_>` - Request correlation identifier.
+/// - `&McpResourceContent` - Returned resource payload.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Serialized JSON-RPC `resources/read` response.
+#[inline]
+pub(crate) fn mcp_json_resource_read(id: &McpRpcId<'_>, content: &McpResourceContent) -> Vec<u8> {
+    let uri: &str = content.get_uri().as_str();
+    let mime: &str = content.get_mime_type().as_str();
+    let text: &str = content.get_text().as_str();
+    let cap: usize = MCP_WIRE_ENVELOPE_PREFIX.len()
+        + MCP_WIRE_RESULT_SEP.len()
+        + MCP_WIRE_RES_READ_URI.len()
+        + MCP_WIRE_RES_READ_MIME.len()
+        + MCP_WIRE_RES_READ_TEXT.len()
+        + MCP_WIRE_RES_READ_SUFFIX.len()
+        + 32
+        + uri.len()
+        + mime.len()
+        + text.len();
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
+    push_mcp_id_json(id, &mut out);
+    out.extend_from_slice(MCP_WIRE_RESULT_SEP);
+    out.extend_from_slice(MCP_WIRE_RES_READ_URI);
+    push_json_str_fast(uri, &mut out);
+    out.extend_from_slice(MCP_WIRE_RES_READ_MIME);
+    push_json_str_fast(mime, &mut out);
+    out.extend_from_slice(MCP_WIRE_RES_READ_TEXT);
+    push_json_str_fast(text, &mut out);
+    out.extend_from_slice(MCP_WIRE_RES_READ_SUFFIX);
+    out
+}
+
 /// Formats a JSON-RPC 2.0 success envelope for any serializable `result` directly into one `Vec<u8>`.
 ///
 /// # Arguments
@@ -371,7 +433,7 @@ pub(crate) fn mcp_json_success<T>(id: &McpRpcId<'_>, result: T) -> Vec<u8>
 where
     T: Serialize,
 {
-    let mut out: Vec<u8> = Vec::with_capacity(128);
+    let mut out: Vec<u8> = Vec::with_capacity(MCP_TOOL_RESULT_INITIAL_CAP);
     out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
     push_mcp_id_json(id, &mut out);
     out.extend_from_slice(MCP_WIRE_RESULT_SEP);

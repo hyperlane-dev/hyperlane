@@ -25,16 +25,28 @@ where
     let max_body_size: usize = config.get_max_body_size();
     loop {
         read_chunk_line(reader, &mut line, MAX_CHUNK_LINE_BYTES).await?;
-        let size_end: usize = line
-            .iter()
-            .position(|byte: &u8| !byte.is_ascii_hexdigit())
-            .unwrap_or(line.len());
-        let (size, extensions): (&[u8], &[u8]) = line.split_at(size_end);
+        let mut size: usize = 0;
+        let mut size_end: usize = 0;
+        for &byte in &line {
+            let digit: usize = match byte {
+                b'0'..=b'9' => (byte - b'0') as usize,
+                b'a'..=b'f' => (byte - b'a' + 10) as usize,
+                b'A'..=b'F' => (byte - b'A' + 10) as usize,
+                _ => break,
+            };
+            size = size
+                .checked_mul(16)
+                .and_then(|v: usize| v.checked_add(digit))
+                .ok_or(INVALID_CHUNK)?;
+            size_end += 1;
+        }
+        if size_end == 0 {
+            return Err(INVALID_CHUNK);
+        }
+        let extensions: &[u8] = &line[size_end..];
         extension_budget = extension_budget
             .checked_sub(extensions.len())
             .ok_or(CHUNK_METADATA_TOO_LARGE)?;
-        let size: &str = from_utf8(size).map_err(|_| INVALID_CHUNK)?;
-        let size: usize = usize::from_str_radix(size, 16).map_err(|_| INVALID_CHUNK)?;
         validate_chunk_extensions(extensions)?;
         if size == 0 {
             return discard_chunk_trailers(reader, &mut line, config).await;
@@ -115,9 +127,15 @@ where
         if available.is_empty() {
             return Err(INVALID_CHUNK);
         }
+        if available.len() >= remaining + HTTP_BR_BYTES.len() {
+            body.extend_from_slice(&available[..remaining]);
+            if &available[remaining..remaining + HTTP_BR_BYTES.len()] != HTTP_BR_BYTES {
+                return Err(INVALID_CHUNK);
+            }
+            reader.consume(remaining + HTTP_BR_BYTES.len());
+            return Ok(());
+        }
         let consumed: usize = available.len().min(remaining);
-        body.try_reserve(consumed)
-            .map_err(|_| RequestError::ContentLengthTooLarge(HttpStatus::PayloadTooLarge))?;
         body.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
         remaining -= consumed;

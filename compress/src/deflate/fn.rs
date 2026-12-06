@@ -7,15 +7,7 @@ use super::*;
 /// - `&mut flate2::Compress` - The raw DEFLATE compressor state to reset and reuse.
 /// - `&[u8]` - The uncompressed input bytes.
 /// - `&mut Vec<u8>` - The destination buffer to append compressed bytes into.
-///
-/// # Returns
-///
-/// - `bool` - `true` when the stream completed cleanly, `false` on error.
-fn compress_raw_with_state(
-    compressor: &mut flate2::Compress,
-    data: &[u8],
-    out: &mut Vec<u8>,
-) -> bool {
+fn compress_raw_with_state(compressor: &mut flate2::Compress, data: &[u8], out: &mut Vec<u8>) {
     compressor.reset();
     loop {
         let consumed: usize = compressor.total_in() as usize;
@@ -24,17 +16,11 @@ fn compress_raw_with_state(
             let grow: usize = (input.len() / 2).max(DEFLATE_MIN_RESERVE);
             out.reserve(grow);
         }
-        let before_in: u64 = compressor.total_in();
-        let before_out: u64 = compressor.total_out();
-        match compressor.compress_vec(input, out, FlushCompress::Finish) {
-            Ok(Status::StreamEnd) => return true,
-            Ok(Status::Ok | Status::BufError) => {
-                if compressor.total_in() == before_in && compressor.total_out() == before_out {
-                    let grow: usize = out.capacity().max(DEFLATE_MIN_RESERVE);
-                    out.reserve(grow);
-                }
-            }
-            Err(_) => return false,
+        if matches!(
+            compressor.compress_vec(input, out, FlushCompress::Finish),
+            Ok(Status::StreamEnd)
+        ) {
+            return;
         }
     }
 }
@@ -45,20 +31,11 @@ fn compress_raw_with_state(
 ///
 /// - `&[u8]` - The uncompressed input bytes.
 /// - `&mut Vec<u8>` - The destination buffer to append compressed bytes into.
-///
-/// # Returns
-///
-/// - `bool` - `true` when compression succeeded, `false` otherwise.
-pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) {
     DEFLATE_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
-        if let Ok(mut compressor) = cell.try_borrow_mut() {
-            compress_raw_with_state(&mut compressor, data, out)
-        } else {
-            let mut compressor: flate2::Compress =
-                flate2::Compress::new(Compression::new(DEFLATE_DEFAULT_LEVEL), false);
-            compress_raw_with_state(&mut compressor, data, out)
-        }
-    })
+        let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
+        compress_raw_with_state(&mut compressor, data, out);
+    });
 }
 
 /// Decompresses one raw DEFLATE stream from `data` into `out` using a reusable decompressor state.
@@ -81,40 +58,31 @@ fn decompress_raw_with_state(
     decompressor.reset(false);
     let limit: usize = MAX_DECOMPRESSED_BYTES + 1;
     loop {
-        if out.len() > MAX_DECOMPRESSED_BYTES {
-            return None;
-        }
         let max_room: usize = limit - out.len();
         if out.capacity() == out.len() {
             let grow: usize = out
                 .capacity()
                 .clamp(DEFLATE_MIN_RESERVE, DEFLATE_MAX_GROW_STEP)
                 .min(max_room);
-            out.reserve_exact(grow);
+            out.reserve(grow);
         }
         let consumed: usize = decompressor.total_in() as usize;
         let input: &[u8] = &data[consumed..];
         let before_in: u64 = decompressor.total_in();
         let before_out: u64 = decompressor.total_out();
-        match decompressor.decompress_vec(input, out, FlushDecompress::None) {
-            Ok(Status::StreamEnd) => {
-                if out.len() > MAX_DECOMPRESSED_BYTES {
-                    return None;
-                }
-                return Some(decompressor.total_in() as usize);
-            }
-            Ok(Status::Ok | Status::BufError) => {
-                if out.len() > MAX_DECOMPRESSED_BYTES {
-                    return None;
-                }
-                if decompressor.total_in() == before_in
-                    && decompressor.total_out() == before_out
-                    && out.len() < out.capacity()
-                {
-                    return None;
-                }
-            }
-            Err(_) => return None,
+        let status: Status = decompressor
+            .decompress_vec(input, out, FlushDecompress::None)
+            .ok()?;
+        if out.len() > MAX_DECOMPRESSED_BYTES {
+            return None;
+        }
+        if status == Status::StreamEnd {
+            return Some(decompressor.total_in() as usize);
+        }
+        let progress: u64 =
+            (decompressor.total_in() - before_in) | (decompressor.total_out() - before_out);
+        if out.len() < out.capacity() && progress == 0 {
+            return None;
         }
     }
 }
@@ -131,12 +99,8 @@ fn decompress_raw_with_state(
 /// - `Option<usize>` - Number of compressed input bytes consumed, or `None` on error or overflow.
 pub(crate) fn decompress_raw_into(data: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     DEFLATE_DECOMPRESSOR.with(|cell: &RefCell<Decompress>| {
-        if let Ok(mut decompressor) = cell.try_borrow_mut() {
-            decompress_raw_with_state(&mut decompressor, data, out)
-        } else {
-            let mut decompressor: Decompress = Decompress::new(false);
-            decompress_raw_with_state(&mut decompressor, data, out)
-        }
+        let mut decompressor: RefMut<'_, Decompress> = cell.borrow_mut();
+        decompress_raw_with_state(&mut decompressor, data, out)
     })
 }
 
@@ -152,12 +116,8 @@ pub(crate) fn decompress_raw_into(data: &[u8], out: &mut Vec<u8>) -> Option<usiz
 /// - `bool` - `true` when compression succeeded; `false` on error.
 #[inline]
 pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
-    let start_len: usize = out.len();
     out.reserve(data.len().saturating_add(16).max(32));
-    if !compress_raw_into(data, out) {
-        out.truncate(start_len);
-        return false;
-    }
+    compress_raw_into(data, out);
     true
 }
 
@@ -185,9 +145,7 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
         .min(buffer_size.max(16))
         .max(32);
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
-    if !compress_raw_into(data, &mut out) {
-        return Cow::Owned(Vec::new());
-    }
+    compress_raw_into(data, &mut out);
     Cow::Owned(out)
 }
 

@@ -247,7 +247,7 @@ pub(crate) fn parse_rfc7239_element_for(element: &str) -> Option<IpAddr> {
     let bytes: &[u8] = element.as_bytes();
     let len: usize = bytes.len();
     let mut start: usize = 0;
-    while start <= len {
+    loop {
         let mut end: usize = start;
         while end < len && bytes[end] != ASCII_SEMICOLON {
             end += 1;
@@ -279,7 +279,7 @@ pub(crate) fn parse_rfc7239_element_for(element: &str) -> Option<IpAddr> {
     None
 }
 
-/// Looks up a request header's values slice with an `O(1)` lowercase fast path and case-insensitive fallback.
+/// Looks up a request header's values slice in `O(1)` using normalized lowercase header keys.
 ///
 /// # Arguments
 ///
@@ -297,16 +297,7 @@ pub(crate) fn find_header_values<'a>(
     if headers.is_empty() {
         return None;
     }
-    if let Some(vals) = headers.get(lower_name) {
-        return Some(vals);
-    }
-    let target_len: usize = lower_name.len();
-    for (k, v) in headers {
-        if k.len() == target_len && k.eq_ignore_ascii_case(lower_name) {
-            return Some(v);
-        }
-    }
-    None
+    headers.get(lower_name)
 }
 
 /// Peels trusted proxy hops right-to-left from `X-Forwarded-For` header values without allocating.
@@ -451,7 +442,10 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 pub(crate) fn intervals_contain_v4(slice: &[(u32, u32)], bits: u32) -> bool {
     if slice.len() <= CIDR_BUCKET_LINEAR_LIMIT {
         for &(lo, hi) in slice {
-            if bits.wrapping_sub(lo) <= hi - lo {
+            if bits < lo {
+                return false;
+            }
+            if bits <= hi {
                 return true;
             }
         }
@@ -475,7 +469,10 @@ pub(crate) fn intervals_contain_v4(slice: &[(u32, u32)], bits: u32) -> bool {
 pub(crate) fn intervals_contain_v6(slice: &[(u128, u128)], bits: u128) -> bool {
     if slice.len() <= CIDR_BUCKET_LINEAR_LIMIT {
         for &(lo, hi) in slice {
-            if bits.wrapping_sub(lo) <= hi - lo {
+            if bits < lo {
+                return false;
+            }
+            if bits <= hi {
                 return true;
             }
         }

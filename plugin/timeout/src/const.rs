@@ -26,3 +26,15 @@ pub(crate) const ROOT_SLASH: &str = "/";
 /// Preformatted internal map key for zero-allocation lookup/update of [`RequestDeadline`].
 pub(crate) const ATTR_REQUEST_DEADLINE_MAP_KEY: &str =
     "External(\"hyperlane_plugin_timeout.deadline\")";
+
+/// Two-digit ASCII decimal lookup pairs for `00..=99` remaining-budget header formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";

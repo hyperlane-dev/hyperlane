@@ -38,8 +38,9 @@ impl ServerHook for EarlyRejectRoute {
 }
 
 async fn start_server(server: &mut Server) -> Result<(ServerControlHook, u16), String> {
-    let listener: TcpListener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e: io::Error| format!("bind failed: {e}"))?;
+    let listener: TcpListener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e: io::Error| format!("bind failed: {e}"))?;
     let port: u16 = listener
         .local_addr()
         .map_err(|e: io::Error| format!("local_addr failed: {e}"))?
@@ -147,6 +148,31 @@ async fn test_concurrency_end_to_end_hyperlane_server() -> Result<(), String> {
         .request_middleware::<ConcurrencyRequestHook>()
         .response_middleware::<ConcurrencyResponseHook>()
         .route::<EarlyRejectRoute>("/early");
+    let direct_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_addr: SocketAddr = direct_listener.local_addr().unwrap();
+    let direct_client: TcpStream = TcpStream::connect(direct_addr).await.unwrap();
+    let (direct_server, _): (TcpStream, SocketAddr) = direct_listener.accept().await.unwrap();
+    let mut direct_stream: Stream = Stream::new(direct_server, RequestConfig::default(), false);
+    let mut direct_ctx: Context = Context::default();
+    direct_ctx.get_mut_request().set_path("/work".to_owned());
+    let req_uninit: ConcurrencyRequestHook =
+        ConcurrencyRequestHook::new(&mut direct_stream, &mut direct_ctx).await;
+    assert_eq!(
+        req_uninit.handle(&mut direct_stream, &mut direct_ctx).await,
+        Status::Continue
+    );
+    let resp_uninit: ConcurrencyResponseHook =
+        ConcurrencyResponseHook::new(&mut direct_stream, &mut direct_ctx).await;
+    assert_eq!(
+        resp_uninit
+            .handle(&mut direct_stream, &mut direct_ctx)
+            .await,
+        Status::Continue
+    );
+    assert_eq!(
+        ConcurrencyResponseHook::try_handle_sync(&mut direct_stream, &mut direct_ctx),
+        Some(Status::Continue)
+    );
     let (ctrl0, port0): (ServerControlHook, u16) = start_server(&mut unconfigured).await?;
     let resp0: String = send_raw(
         port0,
@@ -160,6 +186,7 @@ async fn test_concurrency_end_to_end_hyperlane_server() -> Result<(), String> {
         "got: {resp0}"
     );
     let cfg: ConcurrencyConfig = ConcurrencyConfig::new(1)
+        .with_exempt_paths(["/healthz"])
         .with_retry_after_secs(2)
         .with_reject_body("text/plain; charset=utf-8", b"overloaded".to_vec());
     let plugin: &ConcurrencyPlugin = ConcurrencyPlugin::init(cfg);
@@ -198,9 +225,448 @@ async fn test_concurrency_end_to_end_hyperlane_server() -> Result<(), String> {
     let r_after: String = send_raw(port, req_slow).await?;
     assert!(r_after.starts_with("HTTP/1.1 200 OK"), "got: {r_after}");
     assert_eq!(plugin.get_limiter().snapshot().get_in_flight(), 0usize);
+    assert_eq!(plugin.get_limiter().snapshot().get_total_shed(), 1u64);
+    let mut exempt_ctx: Context = Context::default();
+    exempt_ctx.get_mut_request().set_path("/healthz".to_owned());
+    assert_eq!(
+        ConcurrencyRequestHook::try_handle_sync(&mut direct_stream, &mut exempt_ctx),
+        Some(Status::Continue)
+    );
+    let req_exempt: ConcurrencyRequestHook =
+        ConcurrencyRequestHook::new(&mut direct_stream, &mut exempt_ctx).await;
+    assert_eq!(
+        req_exempt.handle(&mut direct_stream, &mut exempt_ctx).await,
+        Status::Continue
+    );
+    let mut direct_ok_ctx: Context = Context::default();
+    direct_ok_ctx.get_mut_request().set_path("/ok".to_owned());
+    let req_ok: ConcurrencyRequestHook =
+        ConcurrencyRequestHook::new(&mut direct_stream, &mut direct_ok_ctx).await;
+    assert_eq!(
+        req_ok.handle(&mut direct_stream, &mut direct_ok_ctx).await,
+        Status::Continue
+    );
+    let mut direct_shed_ctx: Context = Context::default();
+    direct_shed_ctx.get_mut_request().set_path("/ok".to_owned());
+    direct_shed_ctx.set_attribute("unrelated", "1".to_owned());
+    let req_shed: ConcurrencyRequestHook =
+        ConcurrencyRequestHook::new(&mut direct_stream, &mut direct_shed_ctx).await;
+    assert_eq!(
+        req_shed
+            .handle(&mut direct_stream, &mut direct_shed_ctx)
+            .await,
+        Status::Reject
+    );
+    let resp_release: ConcurrencyResponseHook =
+        ConcurrencyResponseHook::new(&mut direct_stream, &mut direct_ok_ctx).await;
+    assert_eq!(
+        resp_release
+            .handle(&mut direct_stream, &mut direct_ok_ctx)
+            .await,
+        Status::Continue
+    );
+    let wait_limiter: ConcurrencyLimiter =
+        ConcurrencyLimiter::new(ConcurrencyConfig::new(1).with_wait_timeout_ms(20));
+    let mut wait_ctx: Context = Context::default();
+    wait_ctx.get_mut_request().set_path("/w".to_owned());
+    assert_eq!(
+        ConcurrencyRequestHook::handle_with_limiter(
+            &wait_limiter,
+            &mut direct_stream,
+            &mut wait_ctx
+        )
+        .await,
+        Status::Continue
+    );
+    let mut wait_second_ctx: Context = Context::default();
+    wait_second_ctx.get_mut_request().set_path("/w".to_owned());
+    assert_eq!(
+        ConcurrencyRequestHook::try_handle_sync_with(
+            &wait_limiter,
+            LimiterRef::Shared(Arc::clone(&wait_limiter.inner)),
+            &mut wait_second_ctx,
+        ),
+        None
+    );
+    release_and_recycle_hook_permit(&mut wait_ctx);
+    drop(direct_stream);
+    drop(direct_client);
+    drop(direct_listener);
     ctrl.shutdown().await;
     ctrl.wait().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn test_concurrency_helpers_pools_wait_queues_and_adaptive_edges() {
+    assert_eq!(normalize_prefix("/"), "/");
+    assert_eq!(normalize_prefix("///"), "/");
+    assert_eq!(normalize_prefix("/api/"), "/api");
+    assert!(path_matches_prefix_bytes(b"/any", b"/"));
+    assert!(path_matches_prefix_bytes(b"a", b"a"));
+    assert!(!path_matches_prefix_bytes(b"b", b"a"));
+    assert!(!path_matches_prefix_bytes(b"/ap", b"/api"));
+    assert!(!path_matches_prefix_bytes(b"/api2", b"/api"));
+    assert!(!path_matches_prefix_bytes(b"/apx", b"/api"));
+    assert!(!path_matches_prefix_bytes(b"/xxi", b"/api"));
+    assert!(path_matches_prefix_bytes(b"/api/x", b"/api"));
+    let ctr: AtomicUsize = AtomicUsize::new(1);
+    assert!(try_increment_bounded_from(&ctr, 4, 0));
+    assert_eq!(ctr.load(Ordering::Relaxed), 2);
+    let ewma: AtomicU64 = AtomicU64::new(1);
+    update_ewma_from(&ewma, 1, 1);
+    assert_eq!(ewma.load(Ordering::Relaxed), 1);
+    ewma.store(100, Ordering::Relaxed);
+    update_ewma_from(&ewma, 500, 10);
+    assert!(ewma.load(Ordering::Relaxed) > 100);
+    let eff: AtomicUsize = AtomicUsize::new(4);
+    let adaptive_cfg: AdaptiveShedConfig = AdaptiveShedConfig::new(50, 2);
+    update_effective_limit_from(&eff, 8, adaptive_cfg, 100_000, 6);
+    assert_eq!(eff.load(Ordering::Relaxed), 3);
+    let empty_permit: ConcurrencyPermit = ConcurrencyPermit { inner: None };
+    assert!(empty_permit.is_released());
+    empty_permit.release();
+    drop(empty_permit);
+    let empty_inner: ConcurrencyPermitInner = ConcurrencyPermitInner {
+        limiter: LimiterRef::Empty,
+        sem_permits: None,
+        acquired_at_us_plus_one: 0,
+        prefix_slot: NO_PREFIX_SLOT,
+        released: AtomicBool::new(false),
+    };
+    empty_inner.release_once();
+    let lim_basic: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(4).with_exempt_paths(["/a", "/b", "/c", "/d", "/e"]),
+    );
+    assert_eq!(lim_basic.get_config().get_max_in_flight(), 4);
+    assert!(lim_basic.is_path_exempt("/a"));
+    assert!(!lim_basic.is_path_exempt("/z"));
+    assert!(!lim_basic.has_wait_queue());
+    lim_basic.record_latency_us(10_000);
+    let lim_small_exempt: ConcurrencyLimiter =
+        ConcurrencyLimiter::new(ConcurrencyConfig::new(4).with_exempt_paths(["/ok"]));
+    assert!(!lim_small_exempt.is_path_exempt("/no"));
+    assert!(!lim_small_exempt.is_path_exempt("/longer"));
+    let p_no_wait: ConcurrencyPermit = lim_basic.acquire("/x").await.unwrap();
+    assert!(!p_no_wait.is_released());
+    let mut ctx_attr: Context = Context::default();
+    ctx_attr.set_attribute(ATTR_CONCURRENCY_PERMIT, p_no_wait.clone());
+    assert!(ConcurrencyPermit::from_context(&ctx_attr).is_some());
+    ctx_attr.clear_attribute();
+    p_no_wait.release();
+    assert!(p_no_wait.is_released());
+    let shared_unreleased: Arc<ConcurrencyPermitInner> = Arc::new(ConcurrencyPermitInner {
+        limiter: LimiterRef::Shared(Arc::clone(&lim_basic.inner)),
+        sem_permits: Some(Box::new(Mutex::new(None))),
+        acquired_at_us_plus_one: 0,
+        prefix_slot: 99,
+        released: AtomicBool::new(false),
+    });
+    lim_basic
+        .inner
+        .global_in_flight
+        .value
+        .fetch_add(1, Ordering::Relaxed);
+    let shared_clone: Arc<ConcurrencyPermitInner> = Arc::clone(&shared_unreleased);
+    let wrapper: ConcurrencyPermit = ConcurrencyPermit {
+        inner: Some(shared_unreleased),
+    };
+    drop(wrapper);
+    drop(shared_clone);
+    let poisoned_mutex: Box<Mutex<Option<HeldSemaphorePermits>>> = Box::new(Mutex::new(None));
+    let _: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
+        let _g: MutexGuard<'_, Option<HeldSemaphorePermits>> = poisoned_mutex.lock().unwrap();
+        panic!("poison sem");
+    }));
+    lim_basic
+        .inner
+        .global_in_flight
+        .value
+        .fetch_add(1, Ordering::Relaxed);
+    let poisoned_inner: ConcurrencyPermitInner = ConcurrencyPermitInner {
+        limiter: LimiterRef::Shared(Arc::clone(&lim_basic.inner)),
+        sem_permits: Some(poisoned_mutex),
+        acquired_at_us_plus_one: 0,
+        prefix_slot: NO_PREFIX_SLOT,
+        released: AtomicBool::new(false),
+    };
+    poisoned_inner.release_once();
+    let mut many_permits: Vec<ConcurrencyPermit> = Vec::with_capacity(PERMIT_POOL_CAP + 4);
+    let big_lim: ConcurrencyLimiter =
+        ConcurrencyLimiter::new(ConcurrencyConfig::new(PERMIT_POOL_CAP + 8));
+    for _ in 0..(PERMIT_POOL_CAP + 2) {
+        many_permits.push(big_lim.try_acquire("/p").unwrap());
+    }
+    drop(many_permits);
+    let borrow_arc: Arc<ConcurrencyPermitInner> = Arc::new(ConcurrencyPermitInner {
+        limiter: LimiterRef::Empty,
+        sem_permits: None,
+        acquired_at_us_plus_one: 0,
+        prefix_slot: NO_PREFIX_SLOT,
+        released: AtomicBool::new(true),
+    });
+    let _: Result<(), AccessError> =
+        PERMIT_INNER_POOL.try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
+            let _borrowed: RefMut<'_, Vec<Arc<ConcurrencyPermitInner>>> = cell.borrow_mut();
+            recycle_permit_inner(Arc::clone(&borrow_arc));
+        });
+    let shared_for_pool: Arc<ConcurrencyPermitInner> = Arc::clone(&borrow_arc);
+    let _: Result<(), AccessError> =
+        PERMIT_INNER_POOL.try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
+            cell.borrow_mut().push(Arc::clone(&shared_for_pool));
+        });
+    let fresh_after_shared: ConcurrencyPermit =
+        acquire_pooled_permit(LimiterRef::Empty, None, 0, NO_PREFIX_SLOT);
+    drop(fresh_after_shared);
+    drop(shared_for_pool);
+    drop(borrow_arc);
+    let mut empty_release_ctx: Context = Context::default();
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    empty_release_ctx.set_attribute("other", "1".to_owned());
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    let _: Option<ArcAnySendSync> = empty_release_ctx.get_mut_attributes().insert(
+        ATTR_CONCURRENCY_PERMIT_MAP_KEY.to_owned(),
+        Arc::new("wrong-type".to_owned()),
+    );
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    let shared_permit_arc: Arc<ConcurrencyPermit> = Arc::new(ConcurrencyPermit { inner: None });
+    let _: Option<ArcAnySendSync> = empty_release_ctx.get_mut_attributes().insert(
+        ATTR_CONCURRENCY_PERMIT_MAP_KEY.to_owned(),
+        Arc::clone(&shared_permit_arc) as ArcAnySendSync,
+    );
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    let _: Option<ArcAnySendSync> = empty_release_ctx.get_mut_attributes().insert(
+        ATTR_CONCURRENCY_PERMIT_MAP_KEY.to_owned(),
+        Arc::new(ConcurrencyPermit { inner: None }) as ArcAnySendSync,
+    );
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    let shared_inner2: Arc<ConcurrencyPermitInner> = Arc::new(ConcurrencyPermitInner {
+        limiter: LimiterRef::Empty,
+        sem_permits: None,
+        acquired_at_us_plus_one: 0,
+        prefix_slot: NO_PREFIX_SLOT,
+        released: AtomicBool::new(true),
+    });
+    let _: Option<ArcAnySendSync> = empty_release_ctx.get_mut_attributes().insert(
+        ATTR_CONCURRENCY_PERMIT_MAP_KEY.to_owned(),
+        Arc::new(ConcurrencyPermit {
+            inner: Some(Arc::clone(&shared_inner2)),
+        }) as ArcAnySendSync,
+    );
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    let _: Result<(), AccessError> =
+        PERMIT_ATTR_POOL.try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
+            let mut pool: RefMut<'_, Vec<(String, Arc<ConcurrencyPermit>)>> = cell.borrow_mut();
+            pool.clear();
+            pool.push((
+                ATTR_CONCURRENCY_PERMIT_MAP_KEY.to_owned(),
+                Arc::clone(&shared_permit_arc),
+            ));
+        });
+    insert_hook_permit(
+        &mut empty_release_ctx,
+        LimiterRef::Empty,
+        None,
+        0,
+        NO_PREFIX_SLOT,
+    );
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    let _: Result<(), AccessError> =
+        PERMIT_ATTR_POOL.try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
+            let mut pool: RefMut<'_, Vec<(String, Arc<ConcurrencyPermit>)>> = cell.borrow_mut();
+            pool.push((
+                ATTR_CONCURRENCY_PERMIT_MAP_KEY.to_owned(),
+                Arc::new(ConcurrencyPermit { inner: None }),
+            ));
+        });
+    insert_hook_permit(
+        &mut empty_release_ctx,
+        LimiterRef::Empty,
+        None,
+        0,
+        NO_PREFIX_SLOT,
+    );
+    release_and_recycle_hook_permit(&mut empty_release_ctx);
+    let _: Result<(), AccessError> =
+        PERMIT_ATTR_POOL.try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
+            let mut pool: RefMut<'_, Vec<(String, Arc<ConcurrencyPermit>)>> = cell.borrow_mut();
+            pool.push((
+                ATTR_CONCURRENCY_PERMIT_MAP_KEY.to_owned(),
+                Arc::new(ConcurrencyPermit {
+                    inner: Some(Arc::clone(&shared_inner2)),
+                }),
+            ));
+        });
+    insert_hook_permit(
+        &mut empty_release_ctx,
+        LimiterRef::Empty,
+        None,
+        0,
+        NO_PREFIX_SLOT,
+    );
+    let _: Result<(), AccessError> =
+        PERMIT_ATTR_POOL.try_with(|cell: &RefCell<Vec<(String, Arc<ConcurrencyPermit>)>>| {
+            let _borrowed: RefMut<'_, Vec<(String, Arc<ConcurrencyPermit>)>> = cell.borrow_mut();
+            release_and_recycle_hook_permit(&mut empty_release_ctx);
+        });
+    let mut attr_ctxs: Vec<Context> = Vec::with_capacity(ATTR_ENTRY_POOL_CAP + 2);
+    for _ in 0..(ATTR_ENTRY_POOL_CAP + 2) {
+        let mut c: Context = Context::default();
+        insert_hook_permit(&mut c, LimiterRef::Empty, None, 0, NO_PREFIX_SLOT);
+        attr_ctxs.push(c);
+    }
+    for c in &mut attr_ctxs {
+        release_and_recycle_hook_permit(c);
+    }
+    drop(shared_inner2);
+    drop(shared_permit_arc);
+    let global_wait_adaptive: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(2)
+            .with_wait_timeout_ms(20)
+            .with_adaptive(AdaptiveShedConfig::new(10, 1).with_decrease_percent(50))
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/pwait", 1).with_wait_timeout_ms(20))
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/pnowait", 1)),
+    );
+    assert!(global_wait_adaptive.has_wait_queue());
+    match global_wait_adaptive.try_acquire_for_hook("/pnowait/1") {
+        HookAcquireOutcome::Admitted(sem, ts, slot) => {
+            assert!(ts > 0);
+            let perm: ConcurrencyPermit = acquire_pooled_permit(
+                LimiterRef::Shared(Arc::clone(&global_wait_adaptive.inner)),
+                sem,
+                ts,
+                slot,
+            );
+            perm.release();
+        }
+        HookAcquireOutcome::Shed | HookAcquireOutcome::NeedsWaitQueue => {
+            panic!("expected adaptive prefix admission");
+        }
+    }
+    let gp1: ConcurrencyPermit = global_wait_adaptive.try_acquire("/pwait/1").unwrap();
+    assert_eq!(
+        global_wait_adaptive.try_acquire("/pwait/2").err(),
+        Some(ShedReason::PrefixLimitExceeded)
+    );
+    assert!(matches!(
+        global_wait_adaptive.try_acquire_for_hook("/pwait/2"),
+        HookAcquireOutcome::NeedsWaitQueue
+    ));
+    let gp2: ConcurrencyPermit = global_wait_adaptive.try_acquire("/pnowait/1").unwrap();
+    assert_eq!(
+        global_wait_adaptive.try_acquire("/other").err(),
+        Some(ShedReason::GlobalLimitExceeded)
+    );
+    drop(gp1);
+    drop(gp2);
+    global_wait_adaptive.record_latency_us(100_000);
+    let gp_eff: ConcurrencyPermit = global_wait_adaptive.try_acquire("/other").unwrap();
+    assert_eq!(
+        global_wait_adaptive.try_acquire("/other").err(),
+        Some(ShedReason::GlobalLimitExceeded)
+    );
+    assert!(matches!(
+        global_wait_adaptive.try_acquire_for_hook("/other"),
+        HookAcquireOutcome::Shed
+    ));
+    assert_eq!(
+        global_wait_adaptive.acquire("/other").await.err(),
+        Some(ShedReason::GlobalLimitExceeded)
+    );
+    drop(gp_eff);
+    let global_wait_no_adapt: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(2)
+            .with_wait_timeout_ms(20)
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/pnowait", 1)),
+    );
+    let pn1: ConcurrencyPermit = global_wait_no_adapt.acquire("/pnowait/1").await.unwrap();
+    assert_eq!(
+        global_wait_no_adapt.acquire("/pnowait/2").await.err(),
+        Some(ShedReason::PrefixLimitExceeded)
+    );
+    assert!(matches!(
+        global_wait_no_adapt.try_acquire_for_hook("/pnowait/2"),
+        HookAcquireOutcome::Shed
+    ));
+    drop(pn1);
+    let prefix_only_wait: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(2)
+            .with_adaptive(AdaptiveShedConfig::new(500, 1))
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/pw", 1).with_wait_timeout_ms(80)),
+    );
+    let plain_on_pw: ConcurrencyPermit = prefix_only_wait.acquire("/other").await.unwrap();
+    drop(plain_on_pw);
+    let held_pw: ConcurrencyPermit = prefix_only_wait.acquire("/pw/1").await.unwrap();
+    let ready: Arc<Notify> = Arc::new(Notify::new());
+    let ready_c: Arc<Notify> = Arc::clone(&ready);
+    let pw_clone: ConcurrencyLimiter = prefix_only_wait.clone();
+    let waiter: JoinHandle<Result<ConcurrencyPermit, ShedReason>> = spawn(async move {
+        ready_c.notify_one();
+        pw_clone.acquire("/pw/2").await
+    });
+    ready.notified().await;
+    sleep(Duration::from_millis(15)).await;
+    held_pw.release();
+    let waited_pw: ConcurrencyPermit = waiter.await.unwrap().unwrap();
+    assert_eq!(
+        prefix_only_wait.acquire("/pw/3").await.err(),
+        Some(ShedReason::WaitTimedOut)
+    );
+    let p_glob2: ConcurrencyPermit = prefix_only_wait.try_acquire("/other").unwrap();
+    assert_eq!(
+        prefix_only_wait.acquire("/pw/4").await.err(),
+        Some(ShedReason::GlobalLimitExceeded)
+    );
+    drop(p_glob2);
+    drop(waited_pw);
+    let prefix_only_no_adapt: ConcurrencyLimiter = ConcurrencyLimiter::new(
+        ConcurrencyConfig::new(2)
+            .with_prefix_limit(PrefixConcurrencyLimit::new("/pw", 1).with_wait_timeout_ms(20)),
+    );
+    let p_na: ConcurrencyPermit = prefix_only_no_adapt.try_acquire("/pw/1").unwrap();
+    drop(p_na);
+    match prefix_only_no_adapt.try_acquire_for_hook("/pw/1") {
+        HookAcquireOutcome::Admitted(sem, ts, slot) => {
+            let perm: ConcurrencyPermit = acquire_pooled_permit(
+                LimiterRef::Shared(Arc::clone(&prefix_only_no_adapt.inner)),
+                sem,
+                ts,
+                slot,
+            );
+            perm.release();
+        }
+        HookAcquireOutcome::Shed | HookAcquireOutcome::NeedsWaitQueue => {
+            panic!("expected prefix-wait admission");
+        }
+    }
+    let p_na_acq: ConcurrencyPermit = prefix_only_no_adapt.acquire("/pw/1").await.unwrap();
+    drop(p_na_acq);
+}
+
+#[test]
+fn test_concurrency_wait_queue_hook_sync_fast_path() {
+    let limiter: ConcurrencyLimiter =
+        ConcurrencyLimiter::new(ConcurrencyConfig::new(1).with_wait_timeout_ms(50));
+    match limiter.try_acquire_for_hook("/work") {
+        HookAcquireOutcome::Admitted(sem, ts, slot) => {
+            let permit: ConcurrencyPermit = acquire_pooled_permit(
+                LimiterRef::Shared(Arc::clone(&limiter.inner)),
+                sem,
+                ts,
+                slot,
+            );
+            assert!(matches!(
+                limiter.try_acquire_for_hook("/work"),
+                HookAcquireOutcome::NeedsWaitQueue
+            ));
+            assert_eq!(limiter.snapshot().get_total_shed(), 0u64);
+            permit.release();
+        }
+        HookAcquireOutcome::Shed | HookAcquireOutcome::NeedsWaitQueue => {
+            panic!("expected immediate admission on idle wait-queued limiter");
+        }
+    }
+    assert_eq!(limiter.snapshot().get_in_flight(), 0usize);
 }
 
 #[test]

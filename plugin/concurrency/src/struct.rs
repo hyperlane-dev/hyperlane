@@ -55,7 +55,31 @@ pub struct ConcurrencyConfig {
     pub(crate) reject_body: Vec<u8>,
 }
 
+/// Cache-line-aligned `AtomicUsize` wrapper preventing false sharing across hot counters.
+#[repr(align(64))]
+pub(crate) struct CachePaddedUsize {
+    /// Isolated atomic value.
+    pub(crate) value: AtomicUsize,
+}
+
+/// Cache-line-aligned `AtomicU64` wrapper preventing false sharing across hot counters.
+#[repr(align(64))]
+pub(crate) struct CachePaddedU64 {
+    /// Isolated atomic value.
+    pub(crate) value: AtomicU64,
+}
+
+/// Cache-line-aligned per-thread metric stripe eliminating global `total_admitted`/`total_shed` bouncing.
+#[repr(align(64))]
+pub(crate) struct CounterStripe {
+    /// Cumulative admitted count recorded on this stripe.
+    pub(crate) admitted: AtomicU64,
+    /// Cumulative shed count recorded on this stripe.
+    pub(crate) shed: AtomicU64,
+}
+
 /// Lock-free runtime state for one compiled route-prefix concurrency rule.
+#[repr(align(64))]
 pub(crate) struct CompiledPrefixLimit {
     /// Normalized prefix string (without trailing slash except `"/"`).
     pub(crate) prefix: String,
@@ -91,16 +115,6 @@ pub(crate) struct ConcurrencyLimiterInner {
     pub(crate) has_wait_queue: bool,
     /// Monotonic time origin for compact 64-bit microsecond latency timestamps.
     pub(crate) epoch: Instant,
-    /// Current active global in-flight requests.
-    pub(crate) global_in_flight: AtomicUsize,
-    /// Effective global concurrency ceiling (updated dynamically when adaptive shedding is active).
-    pub(crate) effective_limit: AtomicUsize,
-    /// Lock-free EWMA request latency in microseconds.
-    pub(crate) ewma_latency_us: AtomicU64,
-    /// Total admitted requests since creation.
-    pub(crate) total_admitted: AtomicU64,
-    /// Total shed requests since creation.
-    pub(crate) total_shed: AtomicU64,
     /// Optional global Tokio semaphore created only when `wait_timeout_ms > 0`.
     pub(crate) global_semaphore: Option<Arc<Semaphore>>,
     /// Compiled prefix rules sorted from longest prefix to shortest prefix.
@@ -111,6 +125,14 @@ pub(crate) struct ConcurrencyLimiterInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Cache-line-isolated active global in-flight requests counter.
+    pub(crate) global_in_flight: CachePaddedUsize,
+    /// Cache-line-isolated effective global concurrency ceiling (AIMD adaptive mode).
+    pub(crate) effective_limit: CachePaddedUsize,
+    /// Cache-line-isolated EWMA request latency in microseconds.
+    pub(crate) ewma_latency_us: CachePaddedU64,
+    /// 32-way sharded admitted/shed counters summed only during [`ConcurrencyLimiter::snapshot`].
+    pub(crate) counter_stripes: Box<[CounterStripe; COUNTER_STRIPE_COUNT]>,
 }
 
 /// High-performance lock-free concurrency limiter backing [`ConcurrencyPlugin`].
@@ -122,8 +144,8 @@ pub struct ConcurrencyLimiter {
 
 /// Interior state of an RAII [`ConcurrencyPermit`] guaranteeing single-release semantics.
 pub(crate) struct ConcurrencyPermitInner {
-    /// Owning limiter state.
-    pub(crate) limiter: Arc<ConcurrencyLimiterInner>,
+    /// Owning limiter reference (static singleton or shared `Arc`).
+    pub(crate) limiter: LimiterRef,
     /// Optional boxed semaphore permits (allocated only when wait queuing was used).
     pub(crate) sem_permits: Option<Box<Mutex<Option<HeldSemaphorePermits>>>>,
     /// Acquisition timestamp (`elapsed_us + 1`) when adaptive shedding is enabled, or `0` otherwise.
@@ -140,8 +162,8 @@ pub(crate) struct ConcurrencyPermitInner {
 /// dropping the final reference atomically releases the in-flight slot exactly once.
 #[derive(Clone)]
 pub struct ConcurrencyPermit {
-    /// Shared single-release permit state.
-    pub(crate) inner: Arc<ConcurrencyPermitInner>,
+    /// Shared single-release permit state (`Option` enables lock-free TLS recycling on final drop).
+    pub(crate) inner: Option<Arc<ConcurrencyPermitInner>>,
 }
 
 /// Point-in-time diagnostic counters exported by [`ConcurrencyLimiter::snapshot`].

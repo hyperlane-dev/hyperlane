@@ -1,17 +1,49 @@
 use super::*;
 
-/// Computes a thread-affine shard index from the caller's OS stack address without TLS or atomics.
+/// Returns a collision-free thread-local shard index assigned once round-robin per OS thread.
 ///
 /// # Returns
 ///
 /// - `usize` - Shard index in `0..SHUTDOWN_SHARD_COUNT`.
 #[inline(always)]
 pub(crate) fn shutdown_shard_index() -> usize {
-    let probe: u8 = 0;
-    let addr: usize = (&probe as *const u8) as usize;
-    let folded: u64 = ((addr >> 19) ^ (addr >> 21) ^ (addr >> 23)) as u64;
-    let mixed: u64 = folded.wrapping_mul(SHARD_HASH_MUL);
-    ((mixed >> 59) as usize) & (SHUTDOWN_SHARD_COUNT - 1)
+    LOCAL_SHUTDOWN_SHARD.with(|cell: &Cell<usize>| {
+        let idx: usize = cell.get();
+        if idx < SHUTDOWN_SHARD_COUNT {
+            return idx;
+        }
+        let assigned: usize =
+            NEXT_SHUTDOWN_SHARD.fetch_add(1, Ordering::Relaxed) & (SHUTDOWN_SHARD_COUNT - 1);
+        cell.set(assigned);
+        assigned
+    })
+}
+
+/// Issues a `SeqCst` fence and wakes graceful-drain waiters once a shard drains to zero during shutdown.
+///
+/// # Arguments
+///
+/// - `&ShutdownCore` - Shared coordinator core owning `drained_notify`.
+#[cold]
+#[inline(never)]
+pub(crate) fn notify_drained_cold(core: &ShutdownCore) {
+    fence(Ordering::SeqCst);
+    core.drained_notify.notify_waiters();
+}
+
+/// Awaits a registered Unix signal stream or remains pending on registration error.
+///
+/// # Arguments
+///
+/// - `io::Result<Signal>` - Signal registration outcome.
+#[cfg(unix)]
+pub(crate) async fn wait_unix_signal(sig: io::Result<Signal>) {
+    match sig {
+        Ok(mut stream) => {
+            let _: Option<()> = stream.recv().await;
+        }
+        Err(_) => pending::<()>().await,
+    }
 }
 
 /// Waits for Unix `SIGTERM` when enabled, or remains pending on non-Unix platforms or when disabled.
@@ -24,11 +56,7 @@ pub(crate) async fn wait_sigterm(enabled: bool) {
         pending::<()>().await;
     }
     #[cfg(unix)]
-    {
-        if let Ok(mut sig) = signal(SignalKind::terminate()) {
-            let _: Option<()> = sig.recv().await;
-            return;
-        }
-    }
+    wait_unix_signal(signal(SignalKind::terminate())).await;
+    #[cfg(not(unix))]
     pending::<()>().await;
 }

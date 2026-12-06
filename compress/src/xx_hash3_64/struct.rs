@@ -24,9 +24,9 @@ use super::*;
 pub struct XxHash3_64 {
     /// The boxed streaming state, allocated only when an input outgrows the short prefix.
     pub(super) inner: Option<Box<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>>>,
+    /// Number of initialized bytes in the short input prefix.
+    pub(super) prefix_len: usize,
     /// Short hash input retained without initializing the larger streaming state
     /// or zeroing unused prefix bytes.
     pub(super) prefix: [MaybeUninit<u8>; HASH_PREFIX_CAPACITY],
-    /// Number of initialized bytes in the short input prefix.
-    pub(super) prefix_len: usize,
 }

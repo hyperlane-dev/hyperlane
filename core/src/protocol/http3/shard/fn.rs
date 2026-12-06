@@ -1,5 +1,34 @@
 use super::*;
 
+/// Fills an 8-byte QUIC Connection ID with cryptographic entropy and routes its leading byte to `shard_id`.
+///
+/// # Arguments
+///
+/// - `&dyn SecureRandom` - Cryptographic entropy provider.
+/// - `u8` - Zero-based owning shard index.
+/// - `u8` - Total active shard count.
+/// - `ShardEntropyAbort` - Fatal handler invoked if OS entropy generation fails.
+///
+/// # Returns
+///
+/// - `ConnectionId` - High-entropy 8-byte CID with `cid[0] % shard_count == shard_id`.
+pub(super) fn fill_shard_cid_bytes(
+    secure_random: &dyn SecureRandom,
+    shard_id: u8,
+    shard_count: u8,
+    on_error: ShardEntropyAbort,
+) -> ConnectionId {
+    let mut bytes: [u8; QUIC_SHARD_CID_LEN] = [0; QUIC_SHARD_CID_LEN];
+    if secure_random.fill(&mut bytes).is_err() {
+        on_error();
+    }
+    let count: u16 = u16::from(shard_count.max(1));
+    let buckets: u16 = 256 / count;
+    let bucket: u16 = u16::from(bytes[0]) % buckets;
+    bytes[0] = (bucket * count + u16::from(shard_id)) as u8;
+    ConnectionId::new(&bytes)
+}
+
 /// Computes the target QUIC shard index from a QUIC packet's Destination Connection ID.
 ///
 /// Both RFC 9000 long-header packets (`dcid` starting at byte 6) and short-header 1-RTT
@@ -86,7 +115,7 @@ where
 /// - `Arc<dyn AsyncUdpSocket>` - The exclusively bound OS UDP socket registered on this thread's reactor.
 /// - `Vec<Arc<Mutex<ShardQueueState>>>` - Per-shard inbound datagram queues and buffer pools.
 /// - `Receiver<()>` - Shutdown signal stopping the dispatcher once all endpoints drain.
-async fn run_quic_shard_dispatcher(
+pub(super) async fn run_quic_shard_dispatcher(
     real_socket: Arc<dyn AsyncUdpSocket>,
     queues: Vec<Arc<Mutex<ShardQueueState>>>,
     mut shutdown_rx: Receiver<()>,
@@ -95,7 +124,7 @@ async fn run_quic_shard_dispatcher(
     let buf_size: usize = (seg_count * 1500).max(64 * 1024);
     let mut buffers: Vec<Vec<u8>> = (0..BATCH_SIZE).map(|_: usize| vec![0; buf_size]).collect();
     let mut metas: Vec<RecvMeta> = vec![RecvMeta::default(); BATCH_SIZE];
-    let shard_count: usize = queues.len();
+    let shard_count: usize = queues.len().min(64);
     let mut wakers_to_wake: [Option<Waker>; 64] = [const { None }; 64];
     let mut local_pool: Vec<Vec<u8>> = Vec::with_capacity(QUIC_SHARD_POOL_CAP);
     let max_local_pool: usize = QUIC_SHARD_POOL_CAP.saturating_mul(2);
@@ -135,15 +164,16 @@ async fn run_quic_shard_dispatcher(
                     .unwrap_or_else(|| Vec::with_capacity(total_len.max(QUIC_DATAGRAM_INIT_CAP)));
                 payload.clear();
                 payload.extend_from_slice(slice);
-                let waker: Option<Waker> = if let Ok(mut q) = queues[shard_idx].lock() {
+                let waker: Option<Waker> = {
+                    let mut q: MutexGuard<'_, ShardQueueState> = queues[shard_idx]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     if q.queue.len() < QUIC_SHARD_QUEUE_CAP {
                         q.queue.push_back(ShardDatagram {
                             data: payload,
                             meta: seg_meta,
                         });
-                    } else if local_pool.len() < max_local_pool
-                        && payload.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4
-                    {
+                    } else if payload.capacity() <= QUIC_DATAGRAM_INIT_CAP * 4 {
                         payload.clear();
                         local_pool.push(payload);
                     }
@@ -153,8 +183,6 @@ async fn run_quic_shard_dispatcher(
                         local_pool.extend(q.pool.drain(split..));
                     }
                     q.waker.take()
-                } else {
-                    None
                 };
                 if let Some(waker) = waker {
                     waker.wake();
@@ -166,9 +194,6 @@ async fn run_quic_shard_dispatcher(
         for idx in 0..count {
             let meta: RecvMeta = metas[idx];
             let total_len: usize = meta.len.min(buffers[idx].len());
-            if total_len == 0 {
-                continue;
-            }
             let stride: usize = meta.stride.max(1);
             let mut offset: usize = 0;
             while offset < total_len {
@@ -187,9 +212,7 @@ async fn run_quic_shard_dispatcher(
                     data: payload,
                     meta: seg_meta,
                 });
-                if shard_idx < 64 {
-                    touched_mask |= 1u64 << shard_idx;
-                }
+                touched_mask |= 1u64 << shard_idx;
                 offset = end;
             }
         }
@@ -199,10 +222,10 @@ async fn run_quic_shard_dispatcher(
             let shard_idx: usize = iter_mask.trailing_zeros() as usize;
             iter_mask &= iter_mask - 1;
             let batch: &mut Vec<ShardDatagram> = &mut staged[shard_idx];
-            if batch.is_empty() {
-                continue;
-            }
-            if let Ok(mut q) = queues[shard_idx].lock() {
+            {
+                let mut q: MutexGuard<'_, ShardQueueState> = queues[shard_idx]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let room: usize = QUIC_SHARD_QUEUE_CAP.saturating_sub(q.queue.len());
                 if room > 0 {
                     let take: usize = room.min(batch.len());
@@ -232,24 +255,46 @@ async fn run_quic_shard_dispatcher(
         while mask != 0 {
             let bit: usize = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if let Some(waker) = wakers_to_wake[bit].take() {
-                waker.wake();
-            }
+            let _: Option<()> = wakers_to_wake[bit].take().map(Waker::wake);
         }
     }
     for queue in queues {
-        let waker: Option<Waker> =
-            queue
-                .lock()
-                .ok()
-                .and_then(|mut q: MutexGuard<'_, ShardQueueState>| {
-                    q.closed = true;
-                    q.waker.take()
-                });
+        let waker: Option<Waker> = {
+            let mut q: MutexGuard<'_, ShardQueueState> =
+                queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.closed = true;
+            q.waker.take()
+        };
         if let Some(waker) = waker {
             waker.wake();
         }
     }
+}
+
+/// Runs the dedicated current-thread Tokio reactor hosting the exclusive-UDP shard dispatcher.
+///
+/// # Arguments
+///
+/// - `net::UdpSocket` - Cloned OS UDP socket owned by the dispatcher reactor.
+/// - `Vec<Arc<Mutex<ShardQueueState>>>` - Per-shard inbound datagram queues and buffer pools.
+/// - `Receiver<()>` - Shutdown watch signal stopping the dispatcher loop.
+///
+/// # Returns
+///
+/// - `io::Result<()>` - `Ok(())` on clean shutdown or an I/O setup error.
+fn run_dispatcher_thread(
+    rx_udp: net::UdpSocket,
+    queues: Vec<Arc<Mutex<ShardQueueState>>>,
+    stop_rx: Receiver<()>,
+) -> io::Result<()> {
+    let rx_runtime: runtime::Runtime =
+        runtime::Builder::new_current_thread().enable_io().build()?;
+    rx_runtime.block_on(async move {
+        let rx_rt: Arc<dyn Runtime> = Arc::new(TokioRuntime);
+        let rx_socket: Arc<dyn AsyncUdpSocket> = rx_rt.wrap_udp_socket(rx_udp)?;
+        run_quic_shard_dispatcher(rx_socket, queues, stop_rx).await;
+        Ok(())
+    })
 }
 
 /// Builds a tuned Quinn [`TransportConfig`] sized for high-concurrency HTTP/3 workloads.
@@ -298,16 +343,11 @@ pub(crate) fn create_quic_endpoint_set(
         } else {
             Domain::IPV4
         };
-        let socket: Socket = Socket::new(domain, Type::DGRAM, None)
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        let socket: Socket = Socket::new(domain, Type::DGRAM, None).map_err(ServerError::from)?;
         let _: io::Result<()> = socket.set_recv_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
         let _: io::Result<()> = socket.set_send_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
-        socket
-            .bind(&bind_addr.into())
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
+        socket.set_nonblocking(true).map_err(ServerError::from)?;
         let std_udp: net::UdpSocket = net::UdpSocket::from(socket);
         let endpoint: Endpoint = Endpoint::new(
             EndpointConfig::default(),
@@ -319,7 +359,7 @@ pub(crate) fn create_quic_endpoint_set(
             std_udp,
             Arc::new(TokioRuntime),
         )
-        .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        .map_err(ServerError::from)?;
         return Ok(QuicEndpointSet {
             endpoints: vec![endpoint],
             dispatcher: None,
@@ -327,18 +367,15 @@ pub(crate) fn create_quic_endpoint_set(
         });
     }
     let shard_count: usize = workers.min(64);
-    let std_udp: net::UdpSocket = net::UdpSocket::bind(bind_addr)
-        .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+    let std_udp: net::UdpSocket = net::UdpSocket::bind(bind_addr).map_err(ServerError::from)?;
     let sock_ref: SockRef<'_> = SockRef::from(&std_udp);
     let _: Result<(), io::Error> = sock_ref.set_recv_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
     let _: Result<(), io::Error> = sock_ref.set_send_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
-    let rx_udp: net::UdpSocket = std_udp
-        .try_clone()
-        .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+    let rx_udp: net::UdpSocket = std_udp.try_clone().map_err(ServerError::from)?;
     let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
     let real_socket: Arc<dyn AsyncUdpSocket> = runtime
         .wrap_udp_socket(std_udp)
-        .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        .map_err(ServerError::from)?;
     let mut queues: Vec<Arc<Mutex<ShardQueueState>>> = Vec::with_capacity(shard_count);
     let mut endpoints: Vec<Endpoint> = Vec::with_capacity(shard_count);
     for shard_idx in 0..shard_count {
@@ -372,7 +409,7 @@ pub(crate) fn create_quic_endpoint_set(
             shard_socket,
             Arc::clone(&runtime),
         )
-        .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        .map_err(ServerError::from)?;
         queues.push(queue);
         endpoints.push(endpoint);
     }
@@ -380,16 +417,9 @@ pub(crate) fn create_quic_endpoint_set(
     let dispatcher: thread::JoinHandle<()> = thread::Builder::new()
         .name(QUIC_DISPATCHER_THREAD_NAME.to_owned())
         .spawn(move || {
-            if let Ok(rx_runtime) = runtime::Builder::new_current_thread().enable_io().build() {
-                rx_runtime.block_on(async move {
-                    let rx_rt: Arc<dyn Runtime> = Arc::new(TokioRuntime);
-                    if let Ok(rx_socket) = rx_rt.wrap_udp_socket(rx_udp) {
-                        run_quic_shard_dispatcher(rx_socket, queues, stop_rx).await;
-                    }
-                });
-            }
+            let _: io::Result<()> = run_dispatcher_thread(rx_udp, queues, stop_rx);
         })
-        .map_err(|error: io::Error| Box::new(ServerError::from(error)))?;
+        .map_err(ServerError::from)?;
     Ok(QuicEndpointSet {
         endpoints,
         dispatcher: Some(dispatcher),

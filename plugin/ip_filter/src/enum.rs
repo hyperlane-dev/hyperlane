@@ -54,6 +54,13 @@ pub(crate) enum V4CidrIndex {
     Empty,
     /// Covers all IPv4 addresses (`0.0.0.0/0` or merged equivalent).
     Any,
+    /// Exactly one merged IPv4 `(start, end)` interval checked in two instructions.
+    Single {
+        /// Inclusive interval lower bound.
+        lo: u32,
+        /// Inclusive interval upper bound.
+        hi: u32,
+    },
     /// Up to [`CIDR_INLINE_LIMIT`] sorted disjoint intervals stored inline without heap indirection.
     Inline {
         /// Number of valid intervals in `items`.
@@ -72,6 +79,13 @@ pub(crate) enum V6CidrIndex {
     Empty,
     /// Covers all IPv6 addresses (`::/0` or merged equivalent).
     Any,
+    /// Exactly one merged IPv6 `(start, end)` interval checked without a loop.
+    Single {
+        /// Inclusive interval lower bound.
+        lo: u128,
+        /// Inclusive interval upper bound.
+        hi: u128,
+    },
     /// Up to [`CIDR_INLINE_LIMIT`] sorted disjoint intervals stored inline without heap indirection.
     Inline {
         /// Number of valid intervals in `items`.

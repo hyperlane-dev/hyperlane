@@ -3,3 +3,9 @@ use super::*;
 /// Zero-allocation hash map used inside each hot-file cache shard.
 pub(crate) type StaticCacheShardMap =
     HashMap<String, Arc<CachedRouteEntry>, BuildHasherDefault<FxHasher>>;
+
+/// Bounded negative-miss map storing expiration deadlines for unmatched static URL paths.
+pub(crate) type StaticMissShardMap = HashMap<String, Instant, BuildHasherDefault<FxHasher>>;
+
+/// Single-flight deduplication map tracking in-progress disk loads per cache shard.
+pub(crate) type StaticInFlightMap = HashMap<String, Arc<Notify>, BuildHasherDefault<FxHasher>>;

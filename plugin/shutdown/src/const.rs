@@ -12,6 +12,3 @@ pub(crate) const IN_FLIGHT_MASK: usize = !SHUTDOWN_BIT;
 
 /// Number of cache-line-isolated lock-free in-flight shards (power of two).
 pub(crate) const SHUTDOWN_SHARD_COUNT: usize = 32;
-
-/// Fibonacci golden-ratio multiplier used to map OS thread stacks uniformly onto shards.
-pub(crate) const SHARD_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;

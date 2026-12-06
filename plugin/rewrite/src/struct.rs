@@ -95,6 +95,8 @@ pub(crate) struct CompiledExactTarget {
     pub(crate) preserve_query: bool,
     /// Precomputed flag indicating whether `to` already contains `'?'`.
     pub(crate) has_query: bool,
+    /// Index into [`CompiledRewrite::prebuilt_exact_wires`] for query-free HTTP/1.1 redirects, or [`PREBUILT_WIRE_NONE`].
+    pub(crate) prebuilt_wire_idx: usize,
 }
 
 /// Compiled segment-bounded prefix rule sorted longest-prefix first.
@@ -104,9 +106,11 @@ pub(crate) struct CompiledPrefixRule {
     pub(crate) from: String,
     /// Normalized replacement prefix (empty for pure prefix strip).
     pub(crate) to: String,
+    /// First non-slash byte (`from.as_bytes()[1]`) for 1-cycle mismatch rejection, or `0` for `"/"`.
+    pub(crate) first_byte: u8,
     /// Internal rewrite or redirect action.
     pub(crate) action: RewriteAction,
-    /// Whether to append the original query string on redirects.
+    /// Whether to preserve the incoming query string on redirects.
     pub(crate) preserve_query: bool,
     /// Precomputed flag indicating whether `to` already contains `'?'`.
     pub(crate) to_has_query: bool,
@@ -134,10 +138,22 @@ pub struct CompiledRewrite {
     pub(crate) canonical_https_origin: Option<String>,
     /// Prebuilt `"http://<canonical_host>"` origin string when canonical host is set.
     pub(crate) canonical_http_origin: Option<String>,
+    /// Minimum exact-rule path length for fast out-of-range rejection.
+    pub(crate) exact_min_len: usize,
+    /// Maximum exact-rule path length for fast out-of-range rejection.
+    pub(crate) exact_max_len: usize,
     /// `O(1)` zero-allocation exact-path lookup table.
     pub(crate) exact_map: FxHashMap<String, CompiledExactTarget>,
-    /// Longest-first segment-bounded prefix rewrite rules.
+    /// Prebuilt static HTTP/1.1 redirect wire buffers for exact redirect rules.
+    pub(crate) prebuilt_exact_wires: Box<[Vec<u8>]>,
+    /// Minimum prefix-rule length for fast short-path rejection.
+    pub(crate) prefix_min_len: usize,
+    /// Longest-first segment-bounded prefix rewrite rules (scanned linearly when `<= PREFIX_INDEX_THRESHOLD`).
     pub(crate) prefix_rules: Vec<CompiledPrefixRule>,
+    /// Optional `O(1)` first-segment prefix index built when `prefix_rules.len() > PREFIX_INDEX_THRESHOLD`.
+    pub(crate) prefix_by_segment: Option<FxHashMap<String, Vec<CompiledPrefixRule>>>,
+    /// Root `"/"` or non-leading-slash prefix rules consulted after `prefix_by_segment`.
+    pub(crate) prefix_fallback_rules: Vec<CompiledPrefixRule>,
     /// Precompiled regex rewrite rules (with regex-free fast matchers when applicable).
     pub(crate) regex_rules: Vec<CompiledRegexRule>,
     /// Optional combined `RegexSet` prefilter when `>= 2` general regex rules exist.

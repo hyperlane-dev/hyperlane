@@ -53,13 +53,10 @@ fn build_huffman_tables() -> Vec<[u16; 256]> {
         nodes[cur].sym = sym as u16;
     }
     let mut tables: Vec<[u16; 256]> = Vec::new();
-    let mut node_to_table: HashMap<usize, u16> = HashMap::new();
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    node_to_table.insert(0, 0);
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
     tables.push([HUFFMAN_INVALID; 256]);
-    queue.push_back(0);
-    while let Some(root_node) = queue.pop_front() {
-        let table_idx: usize = node_to_table[&root_node] as usize;
+    queue.push_back((0, 0));
+    while let Some((root_node, table_idx)) = queue.pop_front() {
         for byte_val in 0..256usize {
             let mut cur: usize = root_node;
             let mut entry: u16 = HUFFMAN_INVALID;
@@ -84,17 +81,10 @@ fn build_huffman_tables() -> Vec<[u16; 256]> {
                 }
             }
             if !reached_leaf {
-                let child_table: u16 = match node_to_table.get(&cur) {
-                    Some(&existing) => existing,
-                    None => {
-                        let next_idx: u16 = tables.len() as u16;
-                        node_to_table.insert(cur, next_idx);
-                        tables.push([HUFFMAN_INVALID; 256]);
-                        queue.push_back(cur);
-                        next_idx
-                    }
-                };
-                entry = HUFFMAN_BRANCH_FLAG | (child_table << 8);
+                let next_idx: u16 = tables.len() as u16;
+                tables.push([HUFFMAN_INVALID; 256]);
+                queue.push_back((cur, next_idx as usize));
+                entry = HUFFMAN_BRANCH_FLAG | (next_idx << 8);
             }
             tables[table_idx][byte_val] = entry;
         }
@@ -140,7 +130,7 @@ pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), Requ
         if (entry & HUFFMAN_BRANCH_FLAG) == 0 {
             let consumed: u32 = (entry >> 8) as u32;
             if consumed > avail {
-                if table_idx != 0 || avail > 7 {
+                if table_idx != 0 {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
                 let pad_mask: u64 = !0u64 << (64 - avail);
@@ -155,11 +145,7 @@ pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), Requ
             table_idx = 0;
         } else {
             if avail < 8 {
-                if table_idx != 0 || avail > 7 {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                let pad_mask: u64 = !0u64 << (64 - avail);
-                if (bits & pad_mask) != pad_mask {
+                if table_idx != 0 {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
                 return Ok(());
@@ -287,11 +273,7 @@ fn decode_prefix_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), Reques
 /// - `&mut Vec<u8>` - The destination buffer.
 #[inline(always)]
 fn encode_prefix_int(flags: u8, prefix_bits: u8, mut val: u64, out: &mut Vec<u8>) {
-    let max_prefix: u64 = if prefix_bits == 8 {
-        255
-    } else {
-        (1u64 << prefix_bits) - 1
-    };
+    let max_prefix: u64 = (1u64 << prefix_bits) - 1;
     if val < max_prefix {
         out.push(flags | (val as u8));
         return;
@@ -515,10 +497,9 @@ fn decode_qpack_request_inner(
                 }
                 let (idx_u64, consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 6)?;
                 pos += consumed;
-                let idx: usize = usize::try_from(idx_u64)
-                    .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
-                *QPACK_STATIC_TABLE
-                    .get(idx)
+                *usize::try_from(idx_u64)
+                    .ok()
+                    .and_then(|idx: usize| QPACK_STATIC_TABLE.get(idx))
                     .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?
             } else if (first & 0x40) != 0 {
                 if (first & 0x10) == 0 {
@@ -526,10 +507,9 @@ fn decode_qpack_request_inner(
                 }
                 let (idx_u64, name_consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 4)?;
                 pos += name_consumed;
-                let idx: usize = usize::try_from(idx_u64)
-                    .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
-                let (static_name, _): (&str, &str) = *QPACK_STATIC_TABLE
-                    .get(idx)
+                let (static_name, _): (&str, &str) = *usize::try_from(idx_u64)
+                    .ok()
+                    .and_then(|idx: usize| QPACK_STATIC_TABLE.get(idx))
                     .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
                 let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
                     decode_qpack_string(&payload[pos..], 7, val_scratch)?;
@@ -797,11 +777,7 @@ fn decode_qpack_request_inner(
         }
         let host_out: &mut String = request.get_mut_host();
         host_out.clear();
-        if let Some(auth) = auth_str {
-            host_out.push_str(auth);
-        } else if let Some(host) = host_str {
-            host_out.push_str(host);
-        }
+        host_out.push_str(effective_authority);
         let path_str: &str = target.as_str();
         let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
             Some(q) => (&path_str[..q], &path_str[q + 1..]),
@@ -1153,7 +1129,6 @@ pub(crate) fn encode_h3_response_direct(
         || status_code == HttpStatus::ResetContent.code()
         || status_code == HttpStatus::NotModified.code();
     let suppress_body: bool = is_bodyless_status(status_code, effective_is_head);
-    let hide_length: bool = hides_entity_length(status_code, effective_is_head);
     let body_len: usize = response.get_body().len();
     let resp_headers: &ResponseHeaders = response.get_headers();
     if resp_headers.is_empty() && status_code == HttpStatus::Ok.code() && !is_head_call {
@@ -1198,9 +1173,9 @@ pub(crate) fn encode_h3_response_direct(
                 }
             }
             16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
-                if let Some(val) = values.back()
-                    && !val.parse::<Compress>().unwrap_or_default().is_unknown()
-                {
+                if values.back().is_some_and(|val: &String| {
+                    !val.parse::<Compress>().unwrap_or_default().is_unknown()
+                }) {
                     return None;
                 }
             }
@@ -1235,14 +1210,14 @@ pub(crate) fn encode_h3_response_direct(
         }
         if name.len() == 12 && name.eq_ignore_ascii_case(CONTENT_TYPE) {
             has_content_type = true;
-            if let Some(last_val) = values.back() {
-                is_event_stream = last_val
+            is_event_stream = values.back().is_some_and(|last_val: &String| {
+                last_val
                     .split(SEMICOLON_U8 as char)
                     .next()
                     .unwrap_or(EMPTY_STR)
                     .trim()
-                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
-            }
+                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM)
+            });
         }
         let has_upper: bool = name_bytes.iter().any(|b: &u8| b.is_ascii_uppercase());
         if !has_upper {
@@ -1289,9 +1264,7 @@ pub(crate) fn encode_h3_response_direct(
     } else {
         None
     };
-    if let Some(len) = emit_cl
-        && !hide_length
-    {
+    if let Some(len) = emit_cl {
         if len == 0 {
             out.push(0xC0 | 4);
         } else {
@@ -1346,9 +1319,7 @@ pub(crate) fn encode_h3_response_head(
     let text: &str =
         from_utf8(head).map_err(|error: Utf8Error| ResponseError::Send(error.to_string()))?;
     let mut lines: Split<'_, &'static str> = text.split(CRLF);
-    let status_line: &str = lines
-        .next()
-        .ok_or_else(|| ResponseError::Send(MISSING_RESPONSE_VERSION.to_owned()))?;
+    let status_line: &str = lines.next().unwrap_or(EMPTY_STR);
     let mut parts: SplitWhitespace<'_> = status_line.split_whitespace();
     let version: &str = parts
         .next()

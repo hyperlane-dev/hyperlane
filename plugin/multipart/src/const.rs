@@ -99,3 +99,44 @@ pub(crate) const ERR_FIELD_TOO_LARGE: &str = "form field exceeds max_field_bytes
 
 /// Error display message for disallowed MIME type.
 pub(crate) const ERR_DISALLOWED_MIME: &str = "uploaded file MIME type is disallowed";
+
+/// Preformatted context map key storing the parsed [`crate::ParsedMultipart`] payload.
+pub(crate) const ATTR_PARSED_MULTIPART_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_multipart.form\")";
+
+/// Preformatted context map key stashing a sync-evaluated multipart rejection code across `try_handle_sync -> handle`.
+pub(crate) const ATTR_MULTIPART_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_multipart_reject\")";
+
+/// Compact rejection code mapping to `400 Bad Request`.
+pub(crate) const REJECT_CODE_BAD_REQUEST: u8 = 1;
+
+/// Compact rejection code mapping to `413 Payload Too Large`.
+pub(crate) const REJECT_CODE_TOO_LARGE: u8 = 2;
+
+/// Compact rejection code mapping to `415 Unsupported Media Type`.
+pub(crate) const REJECT_CODE_DISALLOWED_MIME: u8 = 3;
+
+/// Size of the 256-entry Boyer-Moore-Horspool bad-character skip table.
+pub(crate) const BMH_TABLE_LEN: usize = 256;
+
+/// ASCII carriage return byte (`\r`).
+pub(crate) const BYTE_CR: u8 = b'\r';
+
+/// ASCII line feed byte (`\n`).
+pub(crate) const BYTE_LF: u8 = b'\n';
+
+/// ASCII hyphen byte (`-`).
+pub(crate) const BYTE_DASH: u8 = b'-';
+
+/// Line terminator slice (`\r\n`).
+pub(crate) const CRLF_STR: &str = "\r\n";
+
+/// Line terminator bytes (`\r\n`).
+pub(crate) const CRLF_BYTES: &[u8] = b"\r\n";
+
+/// `Content-Disposition` parameter key `"name"`.
+pub(crate) const PARAM_NAME: &str = "name";
+
+/// `Content-Disposition` parameter key `"filename"`.
+pub(crate) const PARAM_FILENAME: &str = "filename";

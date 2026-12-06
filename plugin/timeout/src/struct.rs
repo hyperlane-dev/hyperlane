@@ -58,6 +58,12 @@ pub struct TimeoutPlugin {
     pub(crate) prefix_rules: Box<[(String, u64)]>,
     /// Lowercased inbound timeout header name.
     pub(crate) client_header_lower: String,
+    /// Cached global default timeout budget in milliseconds.
+    pub(crate) default_timeout_ms: u64,
+    /// Cached flag indicating whether inbound client timeout headers may tighten the budget.
+    pub(crate) honor_client_header: bool,
+    /// Cached flag indicating whether `x-timeout-remaining-ms` is emitted on normal responses.
+    pub(crate) expose_remaining_header: bool,
 }
 
 /// Opt-in request middleware attaching a monotonic [`RequestDeadline`] to [`Context`].

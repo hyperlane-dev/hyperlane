@@ -10,3 +10,12 @@ pub const DEFAULT_REJECT_BODY: &[u8] =
 
 /// Root slash path constant.
 pub(crate) const ROOT_SLASH: &str = "/";
+
+/// Private context attribute map key stashing a synchronous 413 reject across `try_handle_sync -> handle`.
+pub(crate) const ATTR_BODY_LIMIT_REJECT_MAP_KEY: &str = "__hyperlane_plugin_body_limit_reject";
+
+/// ASCII forward-slash byte (`/`).
+pub(crate) const ASCII_SLASH: u8 = b'/';
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';

@@ -78,10 +78,16 @@ pub(crate) struct SessionFxHasher {
 pub(crate) struct SessionFxBuildHasher;
 
 /// Cache-line-aligned session shard preventing false sharing between concurrent readers and writers.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct SessionShard {
     /// Lock-protected map of session IDs to stored snapshots.
     pub(crate) map: RwLock<SessionFxHashMap<String, StoredSession>>,
+}
+
+/// Staged verified session identifier handed from `try_handle_sync` to async custom-store `handle`.
+pub(crate) struct PendingSessionId {
+    /// Verified session identifier to load from the custom async [`SessionStore`].
+    pub(crate) sid: String,
 }
 
 /// Mutable per-request session state tracking dirty writes, regeneration, and destruction.

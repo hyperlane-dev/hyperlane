@@ -106,6 +106,8 @@ pub struct CompiledIpFilter {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// `true` when at least one exact exempt path or prefix is configured.
+    pub(crate) has_exemptions: bool,
     /// Pre-serialized HTTP rejection response wire bytes sent without allocating.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
 }

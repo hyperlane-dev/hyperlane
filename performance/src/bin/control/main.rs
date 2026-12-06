@@ -9,12 +9,17 @@
 mod config;
 mod r#protocol;
 
+#[cfg(test)]
+#[path = "../../../tests/control/mod.rs"]
+mod tests;
+
 pub(crate) use config::*;
 pub(crate) use r#protocol::*;
 
-use std::{env::var, io::Error, net::SocketAddr, process::exit, sync::Arc};
+use std::{env::var, error, io, net::SocketAddr, process::exit, sync::Arc};
 
 use bytes::{Buf, Bytes};
+use futures::future::{Either, select};
 use h2::{self, RecvStream, SendStream, server::handshake};
 use h3::{
     self,
@@ -25,8 +30,7 @@ use h3_quinn::{self, BidiStream};
 use http::{HeaderValue, Response, header::CONTENT_LENGTH};
 use quinn::{self, Connection, Endpoint, crypto::rustls::QuicServerConfig};
 use rustls::{
-    ServerConfig, SupportedProtocolVersion,
-    crypto::ring::default_provider,
+    self, Error, ServerConfig, SupportedProtocolVersion,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     version::{TLS12, TLS13},
 };
@@ -34,9 +38,38 @@ use rustls_pki_types::pem;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    signal::ctrl_c,
     spawn,
+    task::JoinHandle,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+
+#[cfg(test)]
+use std::{
+    collections::VecDeque,
+    env::temp_dir,
+    fs,
+    path::PathBuf,
+    pin::Pin,
+    process::id,
+    task::{Context, Poll},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(test)]
+use {
+    futures::future::poll_fn,
+    h2::Reason,
+    h3::client,
+    http::{Method, Request},
+    hyperlane_performance::generate_certificates,
+    quinn::crypto::rustls::QuicClientConfig,
+    rustls::{ClientConfig, RootCertStore},
+    tokio::{
+        io::{DuplexStream, ReadBuf, duplex},
+        time::sleep,
+    },
+};
 
 /// The HTTP/2 server connection, distinct from the QUIC connection.
 pub(crate) type Http2Connection = h2::server::Connection<Box<dyn Transport>, Bytes>;
@@ -103,36 +136,75 @@ async fn serve_stream(
         _ => None,
     };
     println!("hyperlane-performance-control ready on {address} speaking {protocol:?}");
-    loop {
-        let (stream, _): (TcpStream, _) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => return Err(error.to_string()),
-        };
-        let _: Result<(), Error> = stream.set_nodelay(true);
-        let acceptor: Option<TlsAcceptor> = acceptor.clone();
-        spawn(async move {
-            match acceptor {
-                Some(acceptor) => {
-                    let session: TlsStream<TcpStream> = match acceptor.accept(stream).await {
-                        Ok(session) => session,
-                        Err(_) => return,
-                    };
-                    let transport: Box<dyn Transport> = Box::new(session);
-                    let _: Result<(), String> = match protocol {
-                        Protocol::H2c | Protocol::H2Tls => serve_http2(transport).await,
-                        _ => serve_http1(transport).await,
-                    };
+    let mut accept_task: JoinHandle<Result<(), String>> = spawn(async move {
+        loop {
+            let (stream, _): (TcpStream, SocketAddr) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => return Err(error.to_string()),
+            };
+            let _: Result<(), io::Error> = stream.set_nodelay(true);
+            let acceptor: Option<TlsAcceptor> = acceptor.clone();
+            spawn(async move {
+                match acceptor {
+                    Some(acceptor) => {
+                        let session: TlsStream<TcpStream> = match acceptor.accept(stream).await {
+                            Ok(session) => session,
+                            Err(_) => return,
+                        };
+                        let transport: Box<dyn Transport> = Box::new(session);
+                        let _: Result<(), String> = match protocol {
+                            Protocol::H2c | Protocol::H2Tls => serve_http2(transport).await,
+                            _ => serve_http1(transport).await,
+                        };
+                    }
+                    None => {
+                        let transport: Box<dyn Transport> = Box::new(stream);
+                        let _: Result<(), String> = match protocol {
+                            Protocol::H2c | Protocol::H2Tls => serve_http2(transport).await,
+                            _ => serve_http1(transport).await,
+                        };
+                    }
                 }
-                None => {
-                    let transport: Box<dyn Transport> = Box::new(stream);
-                    let _: Result<(), String> = match protocol {
-                        Protocol::H2c | Protocol::H2Tls => serve_http2(transport).await,
-                        _ => serve_http1(transport).await,
-                    };
-                }
-            }
-        });
+            });
+        }
+    });
+    let mut stop_task: JoinHandle<()> = spawn(async move {
+        let _: Result<(), io::Error> = ctrl_c().await;
+    });
+    match select(&mut accept_task, &mut stop_task).await {
+        Either::Left((result, _)) => {
+            stop_task.abort();
+            result.unwrap_or(Ok(()))
+        }
+        Either::Right(_) => {
+            accept_task.abort();
+            Ok(())
+        }
     }
+}
+
+/// Builds the bound QUIC endpoint for HTTP/3 traffic.
+///
+/// # Arguments
+///
+/// - `&str` - The address to bind.
+/// - `&str` - The path of the certificate chain.
+/// - `&str` - The path of the private key.
+///
+/// # Returns
+///
+/// - `Result<Endpoint, Box<dyn error::Error>>` - The bound QUIC endpoint, or the setup error.
+fn build_quic_endpoint(
+    address: &str,
+    certificate: &str,
+    key: &str,
+) -> Result<Endpoint, Box<dyn error::Error>> {
+    let config: ServerConfig = build_server_config(certificate, key, ALPN_HTTP3)?;
+    let quic: QuicServerConfig = QuicServerConfig::try_from(config)?;
+    let bind: SocketAddr = address.parse()?;
+    let endpoint: Endpoint =
+        Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(quic)), bind)?;
+    Ok(endpoint)
 }
 
 /// Serves the HTTP/3 protocol over QUIC.
@@ -154,20 +226,13 @@ async fn serve_http3(
     let (Some(certificate), Some(key)) = (certificate, key) else {
         return Err(ERROR_HTTP3_NEEDS_TLS.to_owned());
     };
-    let config: ServerConfig = build_server_config(&certificate, &key, ALPN_HTTP3)?;
-    let quic: QuicServerConfig = match QuicServerConfig::try_from(config) {
-        Ok(quic) => quic,
-        Err(error) => return Err(error.to_string()),
-    };
-    let bind: SocketAddr = match address.parse() {
-        Ok(bind) => bind,
-        Err(error) => return Err(error.to_string()),
-    };
-    let endpoint: Endpoint =
-        match Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(quic)), bind) {
-            Ok(endpoint) => endpoint,
-            Err(error) => return Err(error.to_string()),
-        };
+    let endpoint: Endpoint = build_quic_endpoint(address, &certificate, &key)
+        .map_err(|error: Box<dyn error::Error>| error.to_string())?;
+    let shutdown_endpoint: Endpoint = endpoint.clone();
+    let shutdown_task: JoinHandle<()> = spawn(async move {
+        let _: Result<(), io::Error> = ctrl_c().await;
+        shutdown_endpoint.close(0u8.into(), QUIC_CLOSE_REASON);
+    });
     println!("hyperlane-performance-control ready on {address} speaking Http3");
     while let Some(incoming) = endpoint.accept().await {
         let connection: Connection = match incoming.await {
@@ -178,6 +243,7 @@ async fn serve_http3(
             let _: Result<(), String> = serve_http3_connection(connection).await;
         });
     }
+    shutdown_task.abort();
     Ok(())
 }
 

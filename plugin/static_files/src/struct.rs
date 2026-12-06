@@ -36,10 +36,24 @@ pub(crate) struct FxHasher {
 }
 
 /// Cache-line-aligned hot-file cache shard avoiding cross-thread false sharing.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct StaticCacheShard {
     /// Per-shard read-write lock guarding cached route entries.
     pub(crate) map: RwLock<StaticCacheShardMap>,
+    /// Per-shard read-write lock guarding short-TTL negative path-miss entries.
+    pub(crate) misses: RwLock<StaticMissShardMap>,
+    /// Per-shard single-flight registry deduplicating concurrent cold disk loads.
+    pub(crate) in_flight: Mutex<StaticInFlightMap>,
+}
+
+/// RAII guard cleaning up a single-flight disk load entry and waking waiting tasks on drop.
+pub(crate) struct StaticInFlightGuard<'a> {
+    /// Owning shard single-flight table.
+    pub(crate) in_flight: &'a Mutex<StaticInFlightMap>,
+    /// Normalized cache key owned by this leader task.
+    pub(crate) key: String,
+    /// Shared notifier woken once the leader finishes or cancels.
+    pub(crate) notify: Arc<Notify>,
 }
 
 /// Immutable cached static file payload stored inside [`StaticFilesRuntime`].
@@ -82,6 +96,8 @@ pub(crate) struct StaticFilesRuntimeInner {
     pub(crate) normalized_prefix: String,
     /// Current cached byte usage across all 64 shards.
     pub(crate) cached_bytes: AtomicUsize,
+    /// Current tracked negative path-miss count across all 64 shards.
+    pub(crate) miss_count: AtomicUsize,
     /// 64-way sharded hot-file memory cache.
     pub(crate) cache_shards: Box<[StaticCacheShard; STATIC_CACHE_SHARDS]>,
 }

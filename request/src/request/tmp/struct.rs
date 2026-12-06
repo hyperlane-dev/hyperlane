@@ -16,5 +16,5 @@ pub struct Tmp {
     #[get(skip)]
     #[get_mut(skip)]
     #[set(skip)]
-    pub(crate) root_cert: Option<RootCertStore>,
+    pub(crate) root_cert: Option<Arc<CachedRootStore>>,
 }

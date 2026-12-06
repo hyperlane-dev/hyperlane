@@ -96,3 +96,30 @@ pub(crate) enum McpParsedParams<'a> {
     /// Fallback raw `Value` used only when `"params"` appeared before `"method"` in JSON key order.
     Raw(Value),
 }
+
+/// Result of synchronous JSON-RPC parsing and method routing before awaiting any async handler.
+pub(crate) enum McpPreparedDispatch<'a> {
+    /// Request resolved synchronously without constructing an async handler future.
+    Ready(McpDispatchOutcome),
+    /// Async `tools/call` handler future paired with its correlation id.
+    ToolCall {
+        /// Request correlation identifier.
+        id: McpRpcId<'a>,
+        /// Invoked tool future.
+        fut: McpToolFuture,
+    },
+    /// Async `resources/read` handler future paired with its correlation id.
+    ResourceRead {
+        /// Request correlation identifier.
+        id: McpRpcId<'a>,
+        /// Invoked resource future.
+        fut: McpResourceFuture,
+    },
+    /// Async `prompts/get` handler future paired with its correlation id.
+    PromptGet {
+        /// Request correlation identifier.
+        id: McpRpcId<'a>,
+        /// Invoked prompt future.
+        fut: McpPromptFuture,
+    },
+}

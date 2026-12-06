@@ -23,6 +23,7 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
+    cell::Cell,
     future::{Future, pending},
     io,
     pin::{Pin, pin},
@@ -34,7 +35,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use hyperlane::tokio::signal::unix::{SignalKind, signal};
+use hyperlane::tokio::signal::unix::{Signal, SignalKind, signal};
 
 use {
     hyperlane::{

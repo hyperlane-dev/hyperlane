@@ -241,6 +241,41 @@ impl HmacSha256Key {
             ipad_state,
             opad_state,
         } = self;
+        if let [a, b, c] = parts {
+            let prefix_len: usize = a.len().saturating_add(b.len());
+            if prefix_len <= 64 {
+                let mut state: [u32; 8] = *ipad_state;
+                let mut block: [u8; 64] = [0u8; 64];
+                block[..a.len()].copy_from_slice(a);
+                block[a.len()..prefix_len].copy_from_slice(b);
+                let total_len: usize = prefix_len.saturating_add(c.len());
+                if total_len < 56 {
+                    block[prefix_len..total_len].copy_from_slice(c);
+                    block[total_len] = 0x80;
+                    let bit_len: u64 = (64u64.wrapping_add(total_len as u64)).wrapping_mul(8);
+                    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+                    sha256_compress(&mut state, &block);
+                    let inner_digest: [u8; 32] = sha256_state_to_bytes(&state);
+                    return hmac_finish_outer(*opad_state, &inner_digest);
+                }
+                if total_len >= 64 {
+                    let fill: usize = 64 - prefix_len;
+                    block[prefix_len..64].copy_from_slice(&c[..fill]);
+                    sha256_compress(&mut state, &block);
+                    let inner_digest: [u8; 32] = sha256_finish_from(state, 128, &c[fill..]);
+                    return hmac_finish_outer(*opad_state, &inner_digest);
+                }
+                block[prefix_len..total_len].copy_from_slice(c);
+                block[total_len] = 0x80;
+                sha256_compress(&mut state, &block);
+                let mut tail1: [u8; 64] = [0u8; 64];
+                let bit_len: u64 = (64u64.wrapping_add(total_len as u64)).wrapping_mul(8);
+                tail1[56..64].copy_from_slice(&bit_len.to_be_bytes());
+                sha256_compress(&mut state, &tail1);
+                let inner_digest: [u8; 32] = sha256_state_to_bytes(&state);
+                return hmac_finish_outer(*opad_state, &inner_digest);
+            }
+        }
         let mut inner: Sha256State = Sha256State::from_block_midstate(*ipad_state);
         for part in parts {
             inner.update(part);
@@ -552,8 +587,9 @@ impl WebhookEvent {
     /// # Returns
     ///
     /// - `Option<Self>` - Verified event metadata when present.
+    #[inline]
     pub fn from_context(ctx: &Context) -> Option<Self> {
-        ctx.try_get_attribute::<Self, _>(ATTR_WEBHOOK_EVENT)
+        find_webhook_event_ref(ctx).cloned()
     }
 }
 
@@ -655,18 +691,16 @@ impl ReplayNonceCache {
         if purged > 0 {
             inner.count.fetch_sub(purged, Ordering::Relaxed);
         }
-        while inner.count.load(Ordering::Relaxed) >= inner.max_entries && !map.is_empty() {
-            let oldest: Option<[u8; 32]> = map
+        while inner.count.load(Ordering::Relaxed) >= inner.max_entries {
+            let Some(evict) = map
                 .iter()
                 .min_by_key(|(_, exp): &(&[u8; 32], &u64)| **exp)
-                .map(|(k, _): (&[u8; 32], &u64)| *k);
-            if let Some(evict) = oldest
-                && map.remove(&evict).is_some()
-            {
-                inner.count.fetch_sub(1, Ordering::Relaxed);
-            } else {
+                .map(|(k, _): (&[u8; 32], &u64)| *k)
+            else {
                 break;
-            }
+            };
+            let _: Option<u64> = map.remove(&evict);
+            inner.count.fetch_sub(1, Ordering::Relaxed);
         }
         map.insert(digest, expires_next);
         inner.count.fetch_add(1, Ordering::Relaxed);
@@ -676,6 +710,85 @@ impl ReplayNonceCache {
 
 /// Inherent verification logic for one precompiled [`CompiledEndpoint`].
 impl CompiledEndpoint {
+    /// Verifies a `Hex` or `Base64` signature header with optional prefix and timestamp validation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RequestHeaders` - Incoming HTTP request headers.
+    /// - `&[u8]` - Raw HTTP request body bytes.
+    /// - `u64` - Current Unix epoch seconds.
+    /// - `&str` - Raw signature header value.
+    /// - `Option<&str>` - Optional literal signature prefix.
+    /// - `bool` - `true` for Base64 decoding, `false` for Hex decoding.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(&str, Option<u64>, [u8; 32]), WebhookRejectReason>` - Matched secret ID, timestamp, and digest.
+    fn verify_encoded_signature(
+        &self,
+        headers: &RequestHeaders,
+        body: &[u8],
+        now_secs: u64,
+        raw_sig_header: &str,
+        sig_prefix: Option<&str>,
+        is_base64: bool,
+    ) -> Result<(&str, Option<u64>, [u8; 32]), WebhookRejectReason> {
+        let Self {
+            secrets,
+            timestamp_header,
+            timestamp_payload_separator,
+            tolerance_secs,
+            ..
+        } = self;
+        let trimmed_sig: &str = raw_sig_header.trim();
+        let stripped: &str = match sig_prefix {
+            Some(p) => trimmed_sig
+                .strip_prefix(p)
+                .ok_or(WebhookRejectReason::MalformedSignature)?,
+            None => trimmed_sig,
+        };
+        let provided: [u8; 32] = if is_base64 {
+            decode_base64_32(stripped).ok_or(WebhookRejectReason::MalformedSignature)?
+        } else {
+            decode_hex_32(stripped).ok_or(WebhookRejectReason::MalformedSignature)?
+        };
+        let (raw_ts_opt, ts_val_opt): (Option<&str>, Option<u64>) =
+            match timestamp_header.as_deref() {
+                Some(ts_hdr) => {
+                    let raw_ts: &str = find_header_back_ref(headers, ts_hdr)
+                        .map(str::trim)
+                        .ok_or(WebhookRejectReason::MissingTimestamp)?;
+                    let parsed: u64 = raw_ts
+                        .parse::<u64>()
+                        .map_err(|_| WebhookRejectReason::MissingTimestamp)?;
+                    if *tolerance_secs > 0
+                        && !is_timestamp_within_skew(parsed, now_secs, *tolerance_secs)
+                    {
+                        return Err(WebhookRejectReason::TimestampOutOfRange);
+                    }
+                    (Some(raw_ts), Some(parsed))
+                }
+                None => (None, None),
+            };
+        let mut matched: Option<(&str, [u8; 32])> = None;
+        for secret in secrets {
+            let expected: [u8; 32] = match (raw_ts_opt, timestamp_payload_separator.as_deref()) {
+                (Some(ts_s), Some(sep)) => {
+                    secret
+                        .key
+                        .sign_parts(&[ts_s.as_bytes(), sep.as_bytes(), body])
+                }
+                _ => secret.key.sign(body),
+            };
+            if constant_time_eq(&expected, &provided) && matched.is_none() {
+                matched = Some((secret.id.as_str(), expected));
+            }
+        }
+        let (secret_id, digest): (&str, [u8; 32]) =
+            matched.ok_or(WebhookRejectReason::InvalidSignature)?;
+        Ok((secret_id, ts_val_opt, digest))
+    }
+
     /// Verifies headers and body for this endpoint against `now_secs` and `replay_cache`.
     ///
     /// # Arguments
@@ -700,8 +813,6 @@ impl CompiledEndpoint {
             signature_header,
             scheme,
             secrets,
-            timestamp_header,
-            timestamp_payload_separator,
             id_header,
             tolerance_secs,
             replay_ttl_secs,
@@ -715,11 +826,6 @@ impl CompiledEndpoint {
         let Some(raw_sig_header) = find_header_back_ref(headers, signature_header) else {
             return Err(WebhookRejectReason::MissingSignature);
         };
-        let delivery_id: Option<&str> = id_header
-            .as_deref()
-            .and_then(|h: &str| find_header_back_ref(headers, h))
-            .map(str::trim)
-            .filter(|s: &&str| !s.is_empty());
         let (matched_secret_id, verified_ts, verified_digest): (&str, Option<u64>, [u8; 32]) =
             match scheme {
                 WebhookScheme::StripeTimestamped { version } => {
@@ -784,62 +890,28 @@ impl CompiledEndpoint {
                         matched.ok_or(WebhookRejectReason::InvalidSignature)?;
                     (secret_id, Some(ts_val), digest)
                 }
-                WebhookScheme::Hex { prefix: sig_prefix }
-                | WebhookScheme::Base64 { prefix: sig_prefix } => {
-                    let trimmed_sig: &str = raw_sig_header.trim();
-                    let stripped: &str = match sig_prefix.as_deref() {
-                        Some(p) => trimmed_sig
-                            .strip_prefix(p)
-                            .ok_or(WebhookRejectReason::MalformedSignature)?,
-                        None => trimmed_sig,
-                    };
-                    let provided: [u8; 32] = match scheme {
-                        WebhookScheme::Hex { .. } => decode_hex_32(stripped)
-                            .ok_or(WebhookRejectReason::MalformedSignature)?,
-                        WebhookScheme::Base64 { .. } => decode_base64_32(stripped)
-                            .ok_or(WebhookRejectReason::MalformedSignature)?,
-                        WebhookScheme::StripeTimestamped { .. } => {
-                            return Err(WebhookRejectReason::MalformedSignature);
-                        }
-                    };
-                    let (raw_ts_opt, ts_val_opt): (Option<&str>, Option<u64>) =
-                        match timestamp_header.as_deref() {
-                            Some(ts_hdr) => {
-                                let raw_ts: &str = find_header_back_ref(headers, ts_hdr)
-                                    .map(str::trim)
-                                    .ok_or(WebhookRejectReason::MissingTimestamp)?;
-                                let parsed: u64 = raw_ts
-                                    .parse::<u64>()
-                                    .map_err(|_| WebhookRejectReason::MissingTimestamp)?;
-                                if *tolerance_secs > 0
-                                    && !is_timestamp_within_skew(parsed, now_secs, *tolerance_secs)
-                                {
-                                    return Err(WebhookRejectReason::TimestampOutOfRange);
-                                }
-                                (Some(raw_ts), Some(parsed))
-                            }
-                            None => (None, None),
-                        };
-                    let mut matched: Option<(&str, [u8; 32])> = None;
-                    for secret in secrets {
-                        let expected: [u8; 32] =
-                            match (raw_ts_opt, timestamp_payload_separator.as_deref()) {
-                                (Some(ts_s), Some(sep)) => {
-                                    secret
-                                        .key
-                                        .sign_parts(&[ts_s.as_bytes(), sep.as_bytes(), body])
-                                }
-                                _ => secret.key.sign(body),
-                            };
-                        if constant_time_eq(&expected, &provided) && matched.is_none() {
-                            matched = Some((secret.id.as_str(), expected));
-                        }
-                    }
-                    let (secret_id, digest): (&str, [u8; 32]) =
-                        matched.ok_or(WebhookRejectReason::InvalidSignature)?;
-                    (secret_id, ts_val_opt, digest)
-                }
+                WebhookScheme::Hex { prefix: sig_prefix } => self.verify_encoded_signature(
+                    headers,
+                    body,
+                    now_secs,
+                    raw_sig_header,
+                    sig_prefix.as_deref(),
+                    false,
+                )?,
+                WebhookScheme::Base64 { prefix: sig_prefix } => self.verify_encoded_signature(
+                    headers,
+                    body,
+                    now_secs,
+                    raw_sig_header,
+                    sig_prefix.as_deref(),
+                    true,
+                )?,
             };
+        let delivery_id: Option<&str> = id_header
+            .as_deref()
+            .and_then(|h: &str| find_header_back_ref(headers, h))
+            .map(str::trim)
+            .filter(|s: &&str| !s.is_empty());
         if *replay_ttl_secs > 0 {
             let nonce_bytes: &[u8] = match delivery_id {
                 Some(id) => id.as_bytes(),
@@ -924,7 +996,7 @@ impl WebhookVerifier {
         let prebuilt_too_large_wire: Vec<u8> =
             build_reject_wire(HttpStatus::PayloadTooLarge, BODY_TOO_LARGE);
         Self {
-            endpoints: Arc::new(endpoints),
+            endpoints: Arc::from(endpoints),
             replay_cache,
             prebuilt_unauthorized_wire,
             prebuilt_replay_wire,
@@ -944,6 +1016,13 @@ impl WebhookVerifier {
     #[inline]
     pub(crate) fn match_endpoint(&self, path: &str) -> Option<&CompiledEndpoint> {
         let Self { endpoints, .. } = self;
+        if let [single] = endpoints.as_ref() {
+            return if path_matches_prefix(path, &single.prefix) {
+                Some(single)
+            } else {
+                None
+            };
+        }
         endpoints
             .iter()
             .find(|ep: &&CompiledEndpoint| path_matches_prefix(path, &ep.prefix))
@@ -1156,10 +1235,13 @@ impl ServerHook for WebhookHook {
         let Some(plugin) = WebhookPlugin::get() else {
             return Some(Status::Continue);
         };
-        if plugin.get_verifier().verify_context_hook(ctx).is_ok() {
-            return Some(Status::Continue);
+        match plugin.get_verifier().verify_context_hook(ctx) {
+            Ok(()) => Some(Status::Continue),
+            Err(reason) => {
+                store_webhook_reject_reason(ctx, reason);
+                None
+            }
         }
-        None
     }
 
     /// Verifies matched inbound webhooks in constant time and short-circuits invalid/replayed requests.
@@ -1178,6 +1260,10 @@ impl ServerHook for WebhookHook {
             return Status::Continue;
         };
         let verifier: &WebhookVerifier = plugin.get_verifier();
+        if let Some(reason) = take_webhook_reject_reason(ctx) {
+            let _: Result<(), ResponseError> = stream.try_send(verifier.reject_wire(reason)).await;
+            return Status::Reject;
+        }
         match verifier.verify_context_hook(ctx) {
             Ok(()) => Status::Continue,
             Err(reason) => {

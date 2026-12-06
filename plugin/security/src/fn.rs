@@ -74,9 +74,7 @@ pub fn issue_csrf_token(secret: &[u8], nonce: &str) -> String {
     let mut out: String = String::with_capacity(nonce.len() + 1 + sig_bytes.len());
     out.push_str(nonce);
     out.push('.');
-    if let Ok(sig) = from_utf8(&sig_bytes) {
-        out.push_str(sig);
-    }
+    out.push_str(from_utf8(&sig_bytes).unwrap_or_default());
     out
 }
 
@@ -120,11 +118,15 @@ pub fn has_path_traversal(path: &str) -> bool {
     let mut start: usize = chunks.len() * 8;
     for (ci, chunk) in chunks.iter().enumerate() {
         let w: u64 = u64::from_ne_bytes(*chunk);
-        if swar_has_zero(w)
-            || swar_has_zero(w ^ SWAR_DOT_MASK)
-            || swar_has_zero(w ^ SWAR_PCT_MASK)
-            || swar_has_zero(w ^ SWAR_BSLASH_MASK)
-        {
+        let d: u64 = w ^ SWAR_DOT_MASK;
+        let p: u64 = w ^ SWAR_PCT_MASK;
+        let b: u64 = w ^ SWAR_BSLASH_MASK;
+        let hit: u64 = ((w.wrapping_sub(SWAR_LO_ONES) & !w)
+            | (d.wrapping_sub(SWAR_LO_ONES) & !d)
+            | (p.wrapping_sub(SWAR_LO_ONES) & !p)
+            | (b.wrapping_sub(SWAR_LO_ONES) & !b))
+            & SWAR_HI_BITS;
+        if hit != 0 {
             start = ci * 8;
             break;
         }
@@ -169,20 +171,6 @@ pub fn has_path_traversal(path: &str) -> bool {
         i += 1;
     }
     false
-}
-
-/// Tests whether an 8-byte word contains any zero byte using SWAR bit-parallel arithmetic.
-///
-/// # Arguments
-///
-/// - `u64` - Input 8-byte word.
-///
-/// # Returns
-///
-/// - `bool` - `true` if any lane equals `0x00`.
-#[inline(always)]
-pub(crate) fn swar_has_zero(word: u64) -> bool {
-    (word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS) != 0
 }
 
 /// Converts eight SHA-256 state words into a 32-byte big-endian digest array.
@@ -413,14 +401,20 @@ pub(crate) fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
 /// - `&[u8; 64]` - 512-bit input block array.
 #[inline]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    if USE_AARCH64_SHA2 {
-        #[cfg(target_arch = "aarch64")]
-        #[cfg(target_feature = "sha2")]
-        #[cfg(target_endian = "little")]
-        sha256_compress_aarch64(state, block);
-    } else {
-        sha256_compress_scalar(state, block);
-    }
+    let _: fn(&mut [u32; 8], &[u8; 64]) = sha256_compress_scalar;
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    sha256_compress_aarch64(state, block);
+    #[cfg(not(target_arch = "aarch64"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_feature = "sha2"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(not(target_endian = "little"))]
+    sha256_compress_scalar(state, block);
 }
 
 /// Precomputes SHA-256 ipad and opad midstates for `key`.
@@ -585,6 +579,50 @@ pub(crate) fn find_cookie_value<'a>(
     if !target_valid || raw_cookie.is_empty() {
         return None;
     }
+    if raw_cookie.is_ascii() {
+        let bytes: &[u8] = raw_cookie.as_bytes();
+        let target: &[u8] = target_name.as_bytes();
+        let target_len: usize = target.len();
+        let len: usize = bytes.len();
+        let mut pos: usize = 0;
+        while pos < len {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+            let pair_start: usize = pos;
+            let mut pair_end: usize = pos;
+            while pair_end < len && bytes[pair_end] != BYTE_SEMICOLON {
+                pair_end += 1;
+            }
+            if pair_end - pair_start > target_len
+                && &bytes[pair_start..pair_start + target_len] == target
+            {
+                let mut eq_pos: usize = pair_start + target_len;
+                while eq_pos < pair_end && bytes[eq_pos].is_ascii_whitespace() {
+                    eq_pos += 1;
+                }
+                if eq_pos < pair_end && bytes[eq_pos] == BYTE_EQUALS {
+                    let mut val_start: usize = eq_pos + 1;
+                    while val_start < pair_end && bytes[val_start].is_ascii_whitespace() {
+                        val_start += 1;
+                    }
+                    let mut val_end: usize = pair_end;
+                    while val_end > val_start && bytes[val_end - 1].is_ascii_whitespace() {
+                        val_end -= 1;
+                    }
+                    let val_bytes: &[u8] = &bytes[val_start..val_end];
+                    if !val_bytes.iter().any(|&b: &u8| b <= 0x1F || b == 0x7F) {
+                        return Some(&raw_cookie[val_start..val_end]);
+                    }
+                }
+            }
+            pos = if pair_end < len { pair_end + 1 } else { len };
+        }
+        return None;
+    }
     for part in raw_cookie.split(COOKIE_PAIR_DELIMITER) {
         let trimmed: &'a str = part.trim();
         if trimmed.is_empty() {
@@ -602,6 +640,38 @@ pub(crate) fn find_cookie_value<'a>(
         }
     }
     None
+}
+
+/// Stashes a zero-allocation marker in `ctx` indicating a rejection response was staged synchronously.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Incoming request context.
+#[inline(always)]
+pub(crate) fn store_security_reject_pending(ctx: &mut Context) {
+    let marker: ArcAnySendSync =
+        Arc::clone(SECURITY_REJECT_MARKER.get_or_init(|| Arc::new(SecurityRejectPending)));
+    ctx.get_mut_attributes()
+        .insert(ATTR_SECURITY_REJECT_MAP_KEY.to_owned(), marker);
+}
+
+/// Removes and reports whether a synchronous rejection response was staged on `ctx`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Incoming request context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `try_handle_sync` already inspected and staged the rejection response.
+#[inline(always)]
+pub(crate) fn take_security_reject_pending(ctx: &mut Context) -> bool {
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
+    ctx.get_mut_attributes()
+        .remove(ATTR_SECURITY_REJECT_MAP_KEY)
+        .is_some()
 }
 
 /// Borrows the last value of request header `lower_name` (or falls back to case-insensitive stack lookup).
@@ -629,13 +699,12 @@ pub(crate) fn get_request_header_back_ref<'a>(
         for (dst, &src) in stack_buf.iter_mut().zip(lower_name.as_bytes().iter()) {
             *dst = src.to_ascii_lowercase();
         }
-        if let Ok(lower) = from_utf8(&stack_buf[..lower_name.len()]) {
-            return request
-                .get_headers()
-                .get(lower)
-                .and_then(|values: &VecDeque<String>| values.back())
-                .map(String::as_str);
-        }
+        let lower: &str = from_utf8(&stack_buf[..lower_name.len()]).unwrap_or_default();
+        return request
+            .get_headers()
+            .get(lower)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .map(String::as_str);
     }
     None
 }

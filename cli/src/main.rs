@@ -2,7 +2,7 @@
 
 use hyperlane_cli::*;
 
-use std::{env::current_dir, path::PathBuf, process::exit};
+use std::{path::PathBuf, process::exit};
 
 /// Parses the command line arguments and dispatches the selected sub-command.
 #[tokio::main]
@@ -60,16 +60,7 @@ async fn main() {
             }
         }
         CommandType::Fmt => {
-            let target_root: PathBuf = match args.get_fmt_path() {
-                Some(path) => path,
-                None => match current_dir() {
-                    Ok(dir) => dir,
-                    Err(error) => {
-                        log::error!("fmt failed to resolve working directory: {error}");
-                        exit(1);
-                    }
-                },
-            };
+            let target_root: PathBuf = args.get_fmt_path().unwrap_or_else(|| PathBuf::from("."));
             match execute_fmt(&target_root, args.get_fmt_check()).await {
                 Ok(report) => {
                     log::info!(

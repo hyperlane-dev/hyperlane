@@ -26,11 +26,12 @@ use std::{
     cell::RefCell,
     fmt::{self, Debug, Formatter},
     fs::{File, OpenOptions},
-    io::{self, BufWriter, Write, stdout},
+    io::{self, BufWriter, Stdout, Write, stdout},
+    str::from_utf8,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, RecvError, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, RecvError, SendError, SyncSender, TrySendError, sync_channel},
     },
     thread::{Builder, JoinHandle},
     thread_local,
@@ -42,5 +43,5 @@ use {
         ArcAnySendSync, CONNECT, Context, DELETE, GET, HEAD, Method, OPTIONS, PATCH, POST, PUT,
         ServerHook, Status, Stream, TRACE,
     },
-    log::{Level, Metadata, Record, SetLoggerError, log_enabled, set_logger, set_max_level},
+    log::{Level, Metadata, Record, SetLoggerError, max_level, set_logger, set_max_level},
 };

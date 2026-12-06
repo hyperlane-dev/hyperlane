@@ -31,6 +31,15 @@ pub enum AuthError {
     Forbidden,
 }
 
+/// Synchronous authentication rejection category stashed between `try_handle_sync` and `handle`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AuthRejectKind {
+    /// Reject with prebuilt `401 Unauthorized`.
+    Unauthorized,
+    /// Reject with prebuilt `403 Forbidden`.
+    Forbidden,
+}
+
 /// Zero-allocation field discriminator used when deserializing [`crate::JwtClaims`] JSON keys.
 pub(crate) enum JwtClaimField {
     /// Standard `"sub"` claim.

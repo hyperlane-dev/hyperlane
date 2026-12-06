@@ -46,3 +46,236 @@ fn test_canary_deterministic_bucketing_distribution_and_override() {
         Some("canary")
     );
 }
+
+#[test]
+fn test_canary_helpers_rules_context_reuse_and_response_headers() {
+    let b1: u16 = bucket_basis_points("exp-a", "user-1");
+    let b2: u16 = bucket_basis_points("exp-a", "user-1");
+    assert_eq!(b1, b2);
+    assert!(b1 < BASIS_POINTS_MAX);
+    assert_eq!(
+        find_cookie_slice("flagonly; other=1; uid = u42 ", "uid"),
+        Some("u42")
+    );
+    assert_eq!(find_cookie_slice("other=1; flagonly", "uid"), None);
+    assert_eq!(normalize_prefix(""), "/");
+    assert_eq!(normalize_prefix("/"), "/");
+    assert_eq!(normalize_prefix("shop/"), "/shop");
+    assert_eq!(normalize_prefix("/shop/"), "/shop");
+    assert!(path_matches_prefix("/any", "/"));
+    assert!(path_matches_prefix("a", "a"));
+    assert!(!path_matches_prefix("b", "a"));
+    assert!(!path_matches_prefix("/sh", "/shop"));
+    assert!(!path_matches_prefix("/shop2", "/shop"));
+    assert!(path_matches_prefix("/shop/x", "/shop"));
+    assert!(!path_matches_prefix("/shoX", "/shop"));
+    assert!(!path_matches_prefix("/xxxp", "/shop"));
+    assert!(path_matches_prefix("/shop", "/shop"));
+    let mut resp: Response = Response::default();
+    merge_vary_header(&mut resp, "");
+    assert!(!resp.get_headers().contains_key(VARY));
+    merge_vary_header(&mut resp, "x-user-id");
+    merge_vary_header(&mut resp, "X-User-Id");
+    merge_vary_header(&mut resp, "accept-encoding");
+    assert_eq!(resp.get_headers().get(VARY).unwrap().len(), 2);
+    let mut star_resp: Response = Response::default();
+    star_resp.set_header(VARY, "*");
+    merge_vary_header(&mut star_resp, "x-user-id");
+    assert_eq!(star_resp.get_headers().get(VARY).unwrap().len(), 1);
+    let empty_plugin: CanaryPlugin = CanaryPlugin::new(CanaryConfig::default());
+    let mut empty_ctx: Context = Context::default();
+    empty_ctx.get_mut_request().set_path("/none".to_owned());
+    assert!(empty_plugin.evaluate(empty_ctx.get_request()).is_none());
+    empty_plugin.evaluate_into_context(&mut empty_ctx);
+    assert!(CanaryDecision::from_context(&empty_ctx).is_none());
+    let catch_all_plugin: CanaryPlugin = CanaryPlugin::new(
+        CanaryConfig::default()
+            .with_experiment(ExperimentRule::new("global", "/", "fallback").with_variant("zero", 0))
+            .with_sticky_header(""),
+    );
+    let mut req_no_hdr: Request = Request::default();
+    req_no_hdr.set_path("/anything".to_owned());
+    let d_no_hdr: CanaryDecision = catch_all_plugin.evaluate(&req_no_hdr).unwrap();
+    assert_eq!(d_no_hdr.get_variant(), "fallback");
+    let mut multi_cfg: CanaryConfig = CanaryConfig::default()
+        .with_experiment(
+            ExperimentRule::new("api-exp", "/api", "api-default")
+                .with_variant("zero", 0)
+                .with_variant("tiny", 1)
+                .with_variant("v1", 9_999),
+        )
+        .with_experiment(ExperimentRule::new("root-exp", "/", "root-default"))
+        .with_sticky_header("x-uid")
+        .with_sticky_cookie("sid");
+    multi_cfg.set_override_header(Some("x-ov".to_owned()));
+    let multi_plugin: CanaryPlugin = CanaryPlugin::new(multi_cfg);
+    let mut cookie_req: Request = Request::default();
+    cookie_req.set_path("/api/orders".to_owned());
+    put_req_header(&mut cookie_req, "x-ov", "   ");
+    put_req_header(&mut cookie_req, COOKIE, "sid=sess-1");
+    let d_cookie: CanaryDecision = multi_plugin.evaluate(&cookie_req).unwrap();
+    assert_eq!(d_cookie.get_variant(), "v1");
+    let mut fallback_req: Request = Request::default();
+    fallback_req.set_path("/other".to_owned());
+    put_req_header(&mut fallback_req, COOKIE, "other=9");
+    let d_fallback: CanaryDecision = multi_plugin.evaluate(&fallback_req).unwrap();
+    assert_eq!(d_fallback.get_variant(), "root-default");
+    let mut no_cookie_req: Request = Request::default();
+    no_cookie_req.set_path("/other".to_owned());
+    put_req_header(&mut no_cookie_req, "x-misc", "1");
+    assert_eq!(
+        multi_plugin.evaluate(&no_cookie_req).unwrap().get_variant(),
+        "root-default"
+    );
+    let mut no_ov_cfg: CanaryConfig = CanaryConfig::default()
+        .with_experiment(
+            ExperimentRule::new("strict", "/strict", "strict-default").with_variant("v1", 10_000),
+        )
+        .with_sticky_header("");
+    no_ov_cfg.set_override_header(None);
+    no_ov_cfg.set_emit_vary(false);
+    let no_ov_plugin: CanaryPlugin = CanaryPlugin::new(no_ov_cfg);
+    let mut ctx_unmatched: Context = Context::default();
+    ctx_unmatched.get_mut_request().set_path("/miss".to_owned());
+    assert!(no_ov_plugin.evaluate(ctx_unmatched.get_request()).is_none());
+    no_ov_plugin.evaluate_into_context(&mut ctx_unmatched);
+    assert!(CanaryDecision::from_context(&ctx_unmatched).is_none());
+    let mut ctx_no_ov: Context = Context::default();
+    ctx_no_ov.get_mut_request().set_path("/strict/a".to_owned());
+    put_req_header(ctx_no_ov.get_mut_request(), "x-any", "1");
+    assert_eq!(
+        no_ov_plugin
+            .evaluate(ctx_no_ov.get_request())
+            .unwrap()
+            .get_variant(),
+        "v1"
+    );
+    no_ov_plugin.evaluate_into_context(&mut ctx_no_ov);
+    assert_eq!(
+        CanaryDecision::from_context(&ctx_no_ov)
+            .unwrap()
+            .get_variant(),
+        "v1"
+    );
+    no_ov_plugin.apply_response_headers(&mut ctx_no_ov);
+    assert!(!ctx_no_ov.get_response().get_headers().contains_key(VARY));
+    let mut ctx_reuse: Context = Context::default();
+    ctx_reuse.get_mut_request().set_path("/other".to_owned());
+    multi_plugin.evaluate_into_context(&mut ctx_reuse);
+    assert_eq!(
+        CanaryDecision::from_context(&ctx_reuse)
+            .unwrap()
+            .get_variant(),
+        "root-default"
+    );
+    put_req_header(ctx_reuse.get_mut_request(), "x-ov", "   ");
+    put_req_header(ctx_reuse.get_mut_request(), "x-uid", "u-1");
+    ctx_reuse.get_mut_request().set_path("/api/1".to_owned());
+    multi_plugin.evaluate_into_context(&mut ctx_reuse);
+    assert_eq!(
+        CanaryDecision::from_context(&ctx_reuse)
+            .unwrap()
+            .get_variant(),
+        "v1"
+    );
+    let long_variant: String = "v".repeat(80);
+    put_req_header(ctx_reuse.get_mut_request(), "x-ov", &long_variant);
+    multi_plugin.evaluate_into_context(&mut ctx_reuse);
+    assert_eq!(
+        CanaryDecision::from_context(&ctx_reuse)
+            .unwrap()
+            .get_variant(),
+        &long_variant
+    );
+    ctx_reuse
+        .get_mut_response()
+        .set_header(VARY, "accept-encoding");
+    multi_plugin.apply_response_headers(&mut ctx_reuse);
+    assert_eq!(
+        ctx_reuse
+            .get_response()
+            .get_headers()
+            .get("x-variant")
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some(long_variant.as_str())
+    );
+    let shared_arc: ArcAnySendSync = Arc::clone(
+        ctx_reuse
+            .get_attributes()
+            .get(ATTR_CANARY_DECISION_MAP_KEY)
+            .unwrap(),
+    );
+    let _: Option<VecDeque<String>> = ctx_reuse.get_mut_request().get_mut_headers().remove("x-ov");
+    let _: Option<VecDeque<String>> = ctx_reuse
+        .get_mut_request()
+        .get_mut_headers()
+        .remove("x-uid");
+    put_req_header(ctx_reuse.get_mut_request(), COOKIE, "sid=abc");
+    multi_plugin.evaluate_into_context(&mut ctx_reuse);
+    drop(shared_arc);
+    let _: Option<ArcAnySendSync> = ctx_reuse.get_mut_attributes().insert(
+        ATTR_CANARY_DECISION_MAP_KEY.to_owned(),
+        Arc::new("wrong-type".to_owned()),
+    );
+    let _: Option<VecDeque<String>> = ctx_reuse.get_mut_request().get_mut_headers().remove(COOKIE);
+    put_req_header(ctx_reuse.get_mut_request(), "x-other", "1");
+    multi_plugin.evaluate_into_context(&mut ctx_reuse);
+    put_req_header(ctx_reuse.get_mut_request(), COOKIE, "nope=1");
+    multi_plugin.evaluate_into_context(&mut ctx_reuse);
+    let mut ctx_no_attr: Context = Context::default();
+    multi_plugin.apply_response_headers(&mut ctx_no_attr);
+    ctx_no_attr.set_attribute("other", "1".to_owned());
+    multi_plugin.apply_response_headers(&mut ctx_no_attr);
+    let mut no_var_hdr_cfg: CanaryConfig = CanaryConfig::default();
+    no_var_hdr_cfg.set_variant_response_header(String::new());
+    let no_var_hdr_plugin: CanaryPlugin = CanaryPlugin::new(no_var_hdr_cfg);
+    no_var_hdr_plugin.apply_response_headers(&mut ctx_reuse);
+}
+
+#[tokio::test]
+async fn test_canary_hooks_uninitialized_and_initialized() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request().set_path("/shop/item".to_owned());
+    assert!(CanaryPlugin::get().is_none());
+    let req_uninit: CanaryRequestHook = CanaryRequestHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        req_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let resp_uninit: CanaryResponseHook = CanaryResponseHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        resp_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let _: &CanaryPlugin = CanaryPlugin::init(
+        CanaryConfig::default()
+            .with_experiment(ExperimentRule::new("shop", "/shop", "v1").with_variant("v2", 10_000)),
+    );
+    let req_hook: CanaryRequestHook = CanaryRequestHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        req_hook.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let resp_hook: CanaryResponseHook = CanaryResponseHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        resp_hook.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        ctx.get_response()
+            .get_headers()
+            .get("x-variant")
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some("v2")
+    );
+    drop(stream);
+    drop(client);
+    drop(listener);
+}

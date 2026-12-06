@@ -29,6 +29,27 @@ pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 /// Preformatted internal map key for zero-allocation lookup of request entry timestamp.
 pub(crate) const ATTR_AUDIT_START_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.start\")";
 
+/// Preformatted internal map key for zero-allocation lookup of audit actor attribute.
+pub(crate) const ATTR_AUDIT_ACTOR_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.actor\")";
+
+/// Preformatted internal map key for zero-allocation lookup of audit action attribute.
+pub(crate) const ATTR_AUDIT_ACTION_MAP_KEY: &str = "External(\"hyperlane_plugin_audit.action\")";
+
+/// Two-digit ASCII decimal lookup table for branch-light unsigned integer formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// Microseconds per second for fast 64-bit latency computation.
+pub(crate) const MICROS_PER_SECOND: u64 = 1_000_000;
+
+/// Milliseconds per second for fast 64-bit monotonic wall-clock offset computation.
+pub(crate) const MILLIS_PER_SECOND: u64 = 1_000;
+
+/// Stack buffer capacity for pre-assembling lock-free audit hash suffix fields.
+pub(crate) const AUDIT_SUFFIX_STACK_CAP: usize = 512;
+
+/// ASCII forward-slash byte (`/`).
+pub(crate) const ASCII_SLASH: u8 = b'/';
+
 /// Initial SHA-256 hash values (FIPS 180-4).
 pub(crate) const SHA256_H0: [u32; 8] = [
     0x6a09_e667,

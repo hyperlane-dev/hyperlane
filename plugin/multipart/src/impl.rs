@@ -284,20 +284,13 @@ impl MultipartPlugin {
             extract_boundary(content_type).ok_or(MultipartError::MissingBoundary)?;
         let boundary_bytes: &[u8] = boundary.as_bytes();
         let mut delim_stack: [u8; 72] = [0u8; 72];
-        let delim_heap: Vec<u8>;
-        let delim: &[u8] = if boundary_bytes.len() <= 70 {
-            delim_stack[0] = b'-';
-            delim_stack[1] = b'-';
-            delim_stack[2..2 + boundary_bytes.len()].copy_from_slice(boundary_bytes);
-            &delim_stack[..2 + boundary_bytes.len()]
-        } else {
-            let mut vec: Vec<u8> = Vec::with_capacity(boundary_bytes.len() + 2);
-            vec.extend_from_slice(DOUBLE_DASH);
-            vec.extend_from_slice(boundary_bytes);
-            delim_heap = vec;
-            &delim_heap
-        };
-        let first_pos: usize = find_bytes(body, delim).ok_or(MultipartError::MalformedBody)?;
+        delim_stack[0] = BYTE_DASH;
+        delim_stack[1] = BYTE_DASH;
+        delim_stack[2..2 + boundary_bytes.len()].copy_from_slice(boundary_bytes);
+        let delim: &[u8] = &delim_stack[..2 + boundary_bytes.len()];
+        let skip_table: [u8; BMH_TABLE_LEN] = build_bmh_skip_table(delim);
+        let first_pos: usize =
+            find_bytes_bmh(body, delim, &skip_table).ok_or(MultipartError::MalformedBody)?;
         let mut cursor: usize = first_pos + delim.len();
         let mut parsed: ParsedMultipart = ParsedMultipart::default();
         let mut part_count: usize = 0;
@@ -305,9 +298,9 @@ impl MultipartPlugin {
             if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == DOUBLE_DASH {
                 break;
             }
-            if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == b"\r\n" {
+            if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == CRLF_BYTES {
                 cursor += 2;
-            } else if cursor < body.len() && body[cursor] == b'\n' {
+            } else if cursor < body.len() && body[cursor] == BYTE_LF {
                 cursor += 1;
             } else {
                 return Err(MultipartError::MalformedBody);
@@ -317,32 +310,32 @@ impl MultipartPlugin {
                 return Err(MultipartError::TooManyParts);
             }
             let remaining: &[u8] = &body[cursor..];
-            let next_rel: usize =
-                find_bytes(remaining, delim).ok_or(MultipartError::MalformedBody)?;
+            let next_rel: usize = find_bytes_bmh(remaining, delim, &skip_table)
+                .ok_or(MultipartError::MalformedBody)?;
             let mut part_slice: &[u8] = &remaining[..next_rel];
-            if part_slice.ends_with(b"\r\n") {
+            if part_slice.ends_with(CRLF_BYTES) {
                 part_slice = &part_slice[..part_slice.len() - 2];
-            } else if part_slice.ends_with(b"\n") {
+            } else if part_slice.last() == Some(&BYTE_LF) {
                 part_slice = &part_slice[..part_slice.len() - 1];
             }
             let header_end: usize =
-                find_bytes(part_slice, CRLF_CRLF).ok_or(MultipartError::MalformedBody)?;
+                find_crlf_crlf(part_slice).ok_or(MultipartError::MalformedBody)?;
             let head_str: &str =
                 from_utf8(&part_slice[..header_end]).map_err(|_| MultipartError::MalformedBody)?;
             let payload: &[u8] = &part_slice[header_end + CRLF_CRLF.len()..];
-            let mut field_name: String = String::new();
-            let mut raw_filename: Option<String> = None;
-            let mut declared_ct: Option<String> = None;
-            for line in head_str.split("\r\n") {
+            let mut field_name: &str = "";
+            let mut raw_filename: Option<&str> = None;
+            let mut declared_ct: Option<&str> = None;
+            for line in head_str.split(CRLF_STR) {
                 if let Some((k, v)) = line.split_once(':') {
                     let key_trim: &str = k.trim();
                     let val_trim: &str = v.trim();
                     if key_trim.eq_ignore_ascii_case(HEADER_CONTENT_DISPOSITION) {
-                        let (n, f): (String, Option<String>) = parse_content_disposition(val_trim);
+                        let (n, f): (&str, Option<&str>) = parse_content_disposition(val_trim);
                         field_name = n;
                         raw_filename = f;
                     } else if key_trim.eq_ignore_ascii_case(HEADER_CONTENT_TYPE_LOWER) {
-                        declared_ct = Some(val_trim.to_owned());
+                        declared_ct = Some(val_trim);
                     }
                 }
             }
@@ -356,20 +349,20 @@ impl MultipartPlugin {
                 if config.get_max_file_bytes() > 0 && payload.len() > config.get_max_file_bytes() {
                     return Err(MultipartError::FileTooLarge);
                 }
-                let effective_mime: String = if config.get_sniff_mime()
+                let effective_mime: &str = if config.get_sniff_mime()
                     && let Some(sniffed) = sniff_magic_mime(payload)
                 {
-                    sniffed.to_owned()
+                    sniffed
                 } else {
-                    declared_ct.unwrap_or_else(|| MIME_OCTET_STREAM.to_owned())
+                    declared_ct.unwrap_or(MIME_OCTET_STREAM)
                 };
-                if !self.is_mime_allowed(&effective_mime) {
+                if !self.is_mime_allowed(effective_mime) {
                     return Err(MultipartError::DisallowedMime);
                 }
                 parsed.files.push(UploadedFile {
-                    field_name,
-                    filename: sanitize_filename(&fname),
-                    content_type: effective_mime,
+                    field_name: field_name.to_owned(),
+                    filename: sanitize_filename(fname),
+                    content_type: effective_mime.to_owned(),
                     data: payload.to_vec(),
                 });
             } else {
@@ -380,11 +373,35 @@ impl MultipartPlugin {
                 let text: String = from_utf8(payload)
                     .map_err(|_| MultipartError::MalformedBody)?
                     .to_owned();
-                parsed.fields.push((field_name, text));
+                parsed.fields.push((field_name.to_owned(), text));
             }
             cursor += next_rel + delim.len();
         }
         Ok(parsed)
+    }
+
+    /// Selects the prebuilt HTTP error wire slice corresponding to a compact rejection code.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Compact rejection code from [`reject_code_for_error`].
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Prebuilt HTTP/1.1 error wire bytes.
+    #[inline(always)]
+    pub(crate) fn wire_for_reject_code(&self, code: u8) -> &[u8] {
+        let Self {
+            bad_request_wire,
+            too_large_wire,
+            disallowed_mime_wire,
+            ..
+        } = self;
+        match code {
+            REJECT_CODE_TOO_LARGE => too_large_wire,
+            REJECT_CODE_DISALLOWED_MIME => disallowed_mime_wire,
+            _ => bad_request_wire,
+        }
     }
 }
 
@@ -420,25 +437,28 @@ impl ServerHook for MultipartHook {
         let Some(plugin) = MultipartPlugin::get() else {
             return Some(Status::Continue);
         };
-        let is_multipart: bool = ctx
-            .get_request()
+        let req: &Request = ctx.get_request();
+        let Some(ct) = req
             .get_headers()
             .get(CONTENT_TYPE)
             .and_then(|vals: &VecDeque<String>| vals.back())
-            .is_some_and(|ct: &String| {
-                let t: &str = ct.trim();
-                t.len() >= MULTIPART_FORM_DATA_PREFIX.len()
-                    && t.as_bytes()[..MULTIPART_FORM_DATA_PREFIX.len()]
-                        .eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX.as_bytes())
-            });
-        if !is_multipart {
+            .map(String::as_str)
+        else {
+            return Some(Status::Continue);
+        };
+        if !is_multipart_content_type(ct) {
             return Some(Status::Continue);
         }
-        let Ok(form) = plugin.parse_request(ctx.get_request()) else {
-            return None;
-        };
-        ctx.set_attribute(ATTR_PARSED_MULTIPART, form);
-        Some(Status::Continue)
+        match plugin.parse_bytes(ct, req.get_body()) {
+            Ok(form) => {
+                put_parsed_multipart(ctx, form);
+                Some(Status::Continue)
+            }
+            Err(err) => {
+                stash_multipart_reject(ctx, reject_code_for_error(err));
+                None
+            }
+        }
     }
 
     /// Fast-path skips non-multipart requests and parses/validates `multipart/form-data` payloads into [`Context`].
@@ -457,49 +477,32 @@ impl ServerHook for MultipartHook {
         let Some(plugin) = MultipartPlugin::get() else {
             return Status::Continue;
         };
-        let is_multipart: bool = ctx
-            .get_request()
+        if let Some(code) = take_multipart_reject(ctx) {
+            let _: Result<(), ResponseError> =
+                stream.try_send(plugin.wire_for_reject_code(code)).await;
+            return Status::Reject;
+        }
+        let req: &Request = ctx.get_request();
+        let Some(ct) = req
             .get_headers()
             .get(CONTENT_TYPE)
             .and_then(|vals: &VecDeque<String>| vals.back())
-            .is_some_and(|ct: &String| {
-                let t: &str = ct.trim();
-                t.len() >= MULTIPART_FORM_DATA_PREFIX.len()
-                    && t.as_bytes()[..MULTIPART_FORM_DATA_PREFIX.len()]
-                        .eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX.as_bytes())
-            });
-        if !is_multipart {
+            .map(String::as_str)
+        else {
+            return Status::Continue;
+        };
+        if !is_multipart_content_type(ct) {
             return Status::Continue;
         }
-        match plugin.parse_request(ctx.get_request()) {
+        match plugin.parse_bytes(ct, req.get_body()) {
             Ok(form) => {
-                ctx.set_attribute(ATTR_PARSED_MULTIPART, form);
+                put_parsed_multipart(ctx, form);
                 Status::Continue
             }
-            Err(
-                MultipartError::TotalTooLarge
-                | MultipartError::TooManyParts
-                | MultipartError::TooManyFiles
-                | MultipartError::FileTooLarge
-                | MultipartError::FieldTooLarge,
-            ) => {
-                let MultipartPlugin { too_large_wire, .. } = plugin;
-                let _: Result<(), ResponseError> = stream.try_send(too_large_wire).await;
-                Status::Reject
-            }
-            Err(MultipartError::DisallowedMime) => {
-                let MultipartPlugin {
-                    disallowed_mime_wire,
-                    ..
-                } = plugin;
-                let _: Result<(), ResponseError> = stream.try_send(disallowed_mime_wire).await;
-                Status::Reject
-            }
-            Err(MultipartError::MissingBoundary | MultipartError::MalformedBody) => {
-                let MultipartPlugin {
-                    bad_request_wire, ..
-                } = plugin;
-                let _: Result<(), ResponseError> = stream.try_send(bad_request_wire).await;
+            Err(err) => {
+                let code: u8 = reject_code_for_error(err);
+                let _: Result<(), ResponseError> =
+                    stream.try_send(plugin.wire_for_reject_code(code)).await;
                 Status::Reject
             }
         }

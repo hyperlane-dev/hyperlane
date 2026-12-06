@@ -14,6 +14,7 @@ mod context;
 mod error;
 mod hook;
 mod listener;
+mod openapi;
 mod protocol;
 mod route;
 mod server;
@@ -28,6 +29,7 @@ pub use {
     context::*,
     error::*,
     hook::*,
+    openapi::*,
     route::*,
     server::*,
 };
@@ -37,7 +39,7 @@ pub use {
     inventory,
 };
 
-pub(crate) use {listener::*, protocol::*, tls::*};
+pub(crate) use {listener::*, protocol::*, route::FastAsciiClass, tls::*};
 
 use std::{
     any::Any,
@@ -50,7 +52,7 @@ use std::{
     hash::{Hash, Hasher},
     io::{self, ErrorKind, IoSlice, IoSliceMut, Write, stderr, stdout},
     marker::PhantomPinned,
-    mem::{self, MaybeUninit},
+    mem::{self, ManuallyDrop, MaybeUninit},
     net::{self, SocketAddr},
     num::ParseIntError,
     panic::AssertUnwindSafe,
@@ -59,7 +61,7 @@ use std::{
     ptr, slice,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
-        self, Arc, Mutex, MutexGuard, OnceLock,
+        self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize},
     },
     task::{self, Poll, Waker},
@@ -77,7 +79,6 @@ use {
     http::{
         self, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
         request::Parts,
-        status::InvalidStatusCode,
         uri::{Authority, Scheme},
     },
     inventory::collect,
@@ -104,15 +105,17 @@ use {
                     TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, TLS13_AES_128_GCM_SHA256,
                     TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
                 },
-                default_provider,
             },
         },
         pki_types::{
             CertificateDer, PrivateKeyDer,
             pem::{self, PemObject},
         },
-        server::{ServerSessionMemoryCache, UnbufferedServerConnection},
-        unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus},
+        server::{ServerConnectionData, ServerSessionMemoryCache, UnbufferedServerConnection},
+        unbuffered::{
+            AppDataRecord, ConnectionState, EncodeError, EncodeTlsData, EncryptError, ReadTraffic,
+            UnbufferedStatus, WriteTraffic,
+        },
         version::{TLS12, TLS13},
     },
     serde::{Deserialize, Serialize},
@@ -121,7 +124,10 @@ use {
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
         net::{TcpListener, TcpStream, lookup_host},
         runtime, spawn,
-        sync::watch::{Receiver, Sender, channel, error::SendError},
+        sync::watch::{
+            self, Receiver, Sender, channel,
+            error::{RecvError, SendError},
+        },
         task::{JoinError, JoinHandle, spawn_blocking},
         time::{Sleep, error::Elapsed, sleep, timeout},
     },
@@ -129,6 +135,30 @@ use {
 
 #[cfg(not(target_os = "linux"))]
 use tokio::runtime::Handle;
+
+#[cfg(all(test, not(target_os = "linux")))]
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+#[cfg(test)]
+use {
+    h2::client::{self, ResponseFuture, SendRequest},
+    quinn::{ConnectionError, crypto::rustls::QuicClientConfig},
+    rustls::{
+        ClientConfig, RootCertStore, client::UnbufferedClientConnection, crypto::GetRandomFailed,
+        pki_types::ServerName,
+    },
+    std::{
+        net::{IpAddr, UdpSocket},
+        panic::catch_unwind,
+        path::PathBuf,
+        task::Wake,
+    },
+    tokio::{
+        io::{DuplexStream, duplex},
+        sync::Notify,
+    },
+    tokio_rustls::{TlsConnector, client::TlsStream},
+};
 
 #[cfg(target_os = "linux")]
 use {

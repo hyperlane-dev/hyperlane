@@ -132,6 +132,7 @@ impl InMemoryAuditSink {
         let cap: usize = capacity.max(1);
         Self {
             capacity: cap,
+            count: AtomicUsize::new(0),
             records: Mutex::new(VecDeque::with_capacity(cap.min(256))),
         }
     }
@@ -154,12 +155,10 @@ impl InMemoryAuditSink {
     /// # Returns
     ///
     /// - `usize` - Current buffer length.
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        let Self { records, .. } = self;
-        match records.lock() {
-            Ok(guard) => guard.len(),
-            Err(_) => 0,
-        }
+        let Self { count, .. } = self;
+        count.load(Ordering::Relaxed)
     }
 
     /// Reports whether zero records are buffered.
@@ -167,15 +166,17 @@ impl InMemoryAuditSink {
     /// # Returns
     ///
     /// - `bool` - `true` when empty.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Clears all buffered records from memory.
     pub fn clear(&self) {
-        let Self { records, .. } = self;
+        let Self { count, records, .. } = self;
         if let Ok(mut guard) = records.lock() {
             guard.clear();
+            count.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -189,7 +190,10 @@ impl AuditSink for InMemoryAuditSink {
     /// - `AuditRecord` - Finalized audit event.
     fn record(&self, event: AuditRecord) {
         let Self {
-            capacity, records, ..
+            capacity,
+            count,
+            records,
+            ..
         } = self;
         let evicted: Option<AuditRecord> = if let Ok(mut guard) = records.lock() {
             let old: Option<AuditRecord> = if guard.len() >= *capacity {
@@ -198,6 +202,7 @@ impl AuditSink for InMemoryAuditSink {
                 None
             };
             guard.push_back(event);
+            count.store(guard.len(), Ordering::Relaxed);
             old
         } else {
             None
@@ -359,34 +364,80 @@ impl AuditPlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
-        let capture_headers_lower: Box<[String]> = config
-            .get_capture_headers()
-            .iter()
-            .map(|h: &String| h.trim().to_ascii_lowercase())
-            .filter(|h: &String| !h.is_empty())
-            .collect::<Vec<String>>()
-            .into_boxed_slice();
-        let redact_headers_lower: Box<[String]> = config
+        let redact_headers_lower: Vec<String> = config
             .get_redact_headers()
             .iter()
             .map(|h: &String| h.trim().to_ascii_lowercase())
             .filter(|h: &String| !h.is_empty())
-            .collect::<Vec<String>>()
+            .collect();
+        let capture_headers: Box<[(String, bool)]> = config
+            .get_capture_headers()
+            .iter()
+            .map(|h: &String| h.trim().to_ascii_lowercase())
+            .filter(|h: &String| !h.is_empty())
+            .map(|h: String| {
+                let redacted: bool = redact_headers_lower
+                    .iter()
+                    .any(|r: &String| r.as_str() == h.as_str());
+                (h, redacted)
+            })
+            .collect::<Vec<(String, bool)>>()
             .into_boxed_slice();
         let request_id_header_lower: String =
             config.get_request_id_header().trim().to_ascii_lowercase();
+        let mutations_only: bool = config.get_mutations_only();
+        let epoch_instant: Instant = Instant::now();
+        let epoch_unix_ms: u64 = current_unix_ms();
         Self {
-            config,
+            mutations_only,
             include_prefixes,
             exclude_prefixes,
-            capture_headers_lower,
-            redact_headers_lower,
+            capture_headers,
             request_id_header_lower,
-            seq: AtomicU64::new(1),
-            last_hash: Mutex::new(AUDIT_GENESIS_BYTES),
+            epoch_instant,
+            epoch_unix_ms,
+            chain: AlignedChainState {
+                inner: Mutex::new(AuditChainHead {
+                    seq: 1,
+                    last_hash: AUDIT_GENESIS_BYTES,
+                }),
+            },
             sink,
             memory_sink,
         }
+    }
+
+    /// Initializes `slot` once with an in-memory [`AuditPlugin`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Target initialization cell.
+    /// - `AuditConfig` - Audit configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin.
+    pub(crate) fn init_in(slot: &OnceLock<Self>, config: AuditConfig) -> &Self {
+        slot.get_or_init(|| Self::new(config))
+    }
+
+    /// Initializes `slot` once with a custom-sink [`AuditPlugin`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Target initialization cell.
+    /// - `AuditConfig` - Audit configuration.
+    /// - `Arc<dyn AuditSink>` - Custom audit sink.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin.
+    pub(crate) fn init_with_sink_in(
+        slot: &OnceLock<Self>,
+        config: AuditConfig,
+        sink: Arc<dyn AuditSink>,
+    ) -> &Self {
+        slot.get_or_init(|| Self::with_sink(config, sink))
     }
 
     /// Initializes the global [`AuditPlugin`] singleton with an in-memory ring-buffer sink.
@@ -399,7 +450,7 @@ impl AuditPlugin {
     ///
     /// - `&'static Self` - Reference to the global plugin.
     pub fn init(config: AuditConfig) -> &'static Self {
-        AUDIT_PLUGIN.get_or_init(|| Self::new(config))
+        Self::init_in(&AUDIT_PLUGIN, config)
     }
 
     /// Initializes the global [`AuditPlugin`] singleton with a custom [`AuditSink`].
@@ -413,7 +464,7 @@ impl AuditPlugin {
     ///
     /// - `&'static Self` - Reference to the global plugin.
     pub fn init_with_sink(config: AuditConfig, sink: Arc<dyn AuditSink>) -> &'static Self {
-        AUDIT_PLUGIN.get_or_init(|| Self::with_sink(config, sink))
+        Self::init_with_sink_in(&AUDIT_PLUGIN, config, sink)
     }
 
     /// Returns the initialized global [`AuditPlugin`], if configured.
@@ -445,21 +496,25 @@ impl AuditPlugin {
     /// # Returns
     ///
     /// - `bool` - `true` when this request should be audited.
-    #[inline]
+    #[inline(always)]
     pub fn should_audit(&self, request: &Request) -> bool {
         let Self {
-            config,
+            mutations_only,
             include_prefixes,
             exclude_prefixes,
             ..
         } = self;
-        if config.get_mutations_only() && !is_mutating_method(request.get_method()) {
+        if *mutations_only && !is_mutating_method(request.get_method()) {
             return false;
         }
+        if exclude_prefixes.is_empty() && include_prefixes.is_empty() {
+            return true;
+        }
         let path: &str = request.get_path();
-        if exclude_prefixes
-            .iter()
-            .any(|p: &String| path_matches_prefix(path, p))
+        if !exclude_prefixes.is_empty()
+            && exclude_prefixes
+                .iter()
+                .any(|p: &String| path_matches_prefix(path, p))
         {
             return false;
         }
@@ -485,29 +540,56 @@ impl AuditPlugin {
     #[inline]
     fn build_record_for_context(&self, ctx: &Context) -> AuditRecord {
         let Self {
-            capture_headers_lower,
-            redact_headers_lower,
+            capture_headers,
             request_id_header_lower,
-            seq,
-            last_hash,
+            epoch_instant,
+            epoch_unix_ms,
+            chain,
             ..
         } = self;
         let request: &Request = ctx.get_request();
-        let latency_us: u64 = ctx
-            .get_attributes()
-            .get(ATTR_AUDIT_START_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
-            .map(|started: &Instant| started.elapsed().as_micros() as u64)
-            .unwrap_or(0);
-        let actor_ref: &str = ctx
-            .try_get_attribute_ref::<String, _>(ATTR_AUDIT_ACTOR)
-            .map(String::as_str)
-            .unwrap_or(ANONYMOUS_ACTOR);
-        let action_ref: &str = ctx
-            .try_get_attribute_ref::<String, _>(ATTR_AUDIT_ACTION)
-            .map(String::as_str)
-            .unwrap_or_default();
-        let request_id_ref: &str = if request_id_header_lower.is_empty() {
+        let now: Instant = Instant::now();
+        let since_epoch: Duration = now.saturating_duration_since(*epoch_instant);
+        let timestamp_ms: u64 = epoch_unix_ms
+            .wrapping_add(since_epoch.as_secs().wrapping_mul(MILLIS_PER_SECOND))
+            .wrapping_add(u64::from(since_epoch.subsec_millis()));
+        let attrs_len: usize = ctx.get_attributes().len();
+        let mut latency_us: u64 = 0;
+        let mut actor_ref: &str = ANONYMOUS_ACTOR;
+        let mut action_ref: &str = EMPTY_STR;
+        if attrs_len > 0 {
+            let mut found_start: bool = false;
+            if let Some(started) = ctx
+                .get_attributes()
+                .get(ATTR_AUDIT_START_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Instant>())
+            {
+                found_start = true;
+                let elapsed: Duration = now.saturating_duration_since(*started);
+                latency_us = elapsed
+                    .as_secs()
+                    .wrapping_mul(MICROS_PER_SECOND)
+                    .wrapping_add(u64::from(elapsed.subsec_micros()));
+            }
+            if !(attrs_len == 1 && found_start) {
+                if let Some(actor) = ctx
+                    .get_attributes()
+                    .get(ATTR_AUDIT_ACTOR_MAP_KEY)
+                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+                {
+                    actor_ref = actor.as_str();
+                }
+                if let Some(action) = ctx
+                    .get_attributes()
+                    .get(ATTR_AUDIT_ACTION_MAP_KEY)
+                    .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+                {
+                    action_ref = action.as_str();
+                }
+            }
+        }
+        let req_headers_empty: bool = request.get_headers().is_empty();
+        let request_id_ref: &str = if req_headers_empty || request_id_header_lower.is_empty() {
             EMPTY_STR
         } else {
             request
@@ -517,18 +599,15 @@ impl AuditPlugin {
                 .map(String::as_str)
                 .unwrap_or_default()
         };
-        let headers: Vec<(String, String)> = if capture_headers_lower.is_empty() {
+        let headers: Vec<(String, String)> = if req_headers_empty || capture_headers.is_empty() {
             Vec::new()
         } else {
-            let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers_lower.len());
-            for name in capture_headers_lower.iter() {
+            let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers.len());
+            for (name, is_redacted) in capture_headers.iter() {
                 if let Some(vals) = request.get_headers().get(name.as_str())
                     && let Some(val) = vals.back()
                 {
-                    let redacted: bool = redact_headers_lower
-                        .iter()
-                        .any(|r: &String| r.as_str() == name.as_str());
-                    let out_val: String = if redacted {
+                    let out_val: String = if *is_redacted {
                         REDACTED_VALUE.to_owned()
                     } else {
                         val.clone()
@@ -538,38 +617,86 @@ impl AuditPlugin {
             }
             list
         };
-        let method_str: String = request.get_method().to_string();
+        let method_ref: &str = method_as_str(request.get_method());
         let path_ref: &str = request.get_path();
         let status_code: usize = ctx.get_response().get_status_code();
-        let sequence: u64 = seq.fetch_add(1, Ordering::Relaxed);
-        let timestamp_ms: u64 = current_unix_ms();
-        let (prev_bytes, digest_bytes): ([u8; 64], [u8; 64]) =
-            if let Ok(mut prev_guard) = last_hash.lock() {
-                let prev: [u8; 64] = *prev_guard;
-                let digest: [u8; 64] = compute_record_hash_bytes(
-                    (sequence, timestamp_ms, status_code),
-                    &prev,
-                    (&method_str, path_ref),
-                    (actor_ref, action_ref, request_id_ref),
-                );
-                *prev_guard = digest;
-                (prev, digest)
+        let mut status_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+        let status_bytes: &[u8] = format_u64_bytes(status_code as u64, &mut status_buf);
+        let suffix_len: usize = 6
+            + method_ref.len()
+            + path_ref.len()
+            + status_bytes.len()
+            + actor_ref.len()
+            + action_ref.len()
+            + request_id_ref.len();
+        let mut suffix_stack: [u8; AUDIT_SUFFIX_STACK_CAP] = [0u8; AUDIT_SUFFIX_STACK_CAP];
+        let mut suffix_heap: Vec<u8> = Vec::new();
+        let suffix_slice: &[u8] = if suffix_len <= AUDIT_SUFFIX_STACK_CAP {
+            let mut pos: usize = 0;
+            suffix_stack[pos] = AUDIT_FIELD_SEP;
+            pos += 1;
+            suffix_stack[pos..pos + method_ref.len()].copy_from_slice(method_ref.as_bytes());
+            pos += method_ref.len();
+            suffix_stack[pos] = AUDIT_FIELD_SEP;
+            pos += 1;
+            suffix_stack[pos..pos + path_ref.len()].copy_from_slice(path_ref.as_bytes());
+            pos += path_ref.len();
+            suffix_stack[pos] = AUDIT_FIELD_SEP;
+            pos += 1;
+            suffix_stack[pos..pos + status_bytes.len()].copy_from_slice(status_bytes);
+            pos += status_bytes.len();
+            suffix_stack[pos] = AUDIT_FIELD_SEP;
+            pos += 1;
+            suffix_stack[pos..pos + actor_ref.len()].copy_from_slice(actor_ref.as_bytes());
+            pos += actor_ref.len();
+            suffix_stack[pos] = AUDIT_FIELD_SEP;
+            pos += 1;
+            suffix_stack[pos..pos + action_ref.len()].copy_from_slice(action_ref.as_bytes());
+            pos += action_ref.len();
+            suffix_stack[pos] = AUDIT_FIELD_SEP;
+            pos += 1;
+            suffix_stack[pos..pos + request_id_ref.len()]
+                .copy_from_slice(request_id_ref.as_bytes());
+            &suffix_stack[..suffix_len]
+        } else {
+            suffix_heap.reserve(suffix_len);
+            suffix_heap.push(AUDIT_FIELD_SEP);
+            suffix_heap.extend_from_slice(method_ref.as_bytes());
+            suffix_heap.push(AUDIT_FIELD_SEP);
+            suffix_heap.extend_from_slice(path_ref.as_bytes());
+            suffix_heap.push(AUDIT_FIELD_SEP);
+            suffix_heap.extend_from_slice(status_bytes);
+            suffix_heap.push(AUDIT_FIELD_SEP);
+            suffix_heap.extend_from_slice(actor_ref.as_bytes());
+            suffix_heap.push(AUDIT_FIELD_SEP);
+            suffix_heap.extend_from_slice(action_ref.as_bytes());
+            suffix_heap.push(AUDIT_FIELD_SEP);
+            suffix_heap.extend_from_slice(request_id_ref.as_bytes());
+            suffix_heap.as_slice()
+        };
+        let mut ts_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+        let ts_bytes: &[u8] = format_u64_bytes(timestamp_ms, &mut ts_buf);
+        let (sequence, prev_bytes, digest_bytes): (u64, [u8; 64], [u8; 64]) =
+            if let Ok(mut head) = chain.inner.lock() {
+                let seq_val: u64 = head.seq;
+                head.seq = seq_val.wrapping_add(1);
+                let prev: [u8; 64] = head.last_hash;
+                let digest: [u8; 64] =
+                    compute_record_hash_with_suffix(seq_val, ts_bytes, &prev, suffix_slice);
+                head.last_hash = digest;
+                (seq_val, prev, digest)
             } else {
                 let prev: [u8; 64] = AUDIT_GENESIS_BYTES;
-                let digest: [u8; 64] = compute_record_hash_bytes(
-                    (sequence, timestamp_ms, status_code),
-                    &prev,
-                    (&method_str, path_ref),
-                    (actor_ref, action_ref, request_id_ref),
-                );
-                (prev, digest)
+                let digest: [u8; 64] =
+                    compute_record_hash_with_suffix(1, ts_bytes, &prev, suffix_slice);
+                (1, prev, digest)
             };
         let prev_hash: String = from_utf8(&prev_bytes).unwrap_or_default().to_owned();
         let entry_hash: String = from_utf8(&digest_bytes).unwrap_or_default().to_owned();
         AuditRecord {
             sequence,
             timestamp_ms,
-            method: method_str,
+            method: method_ref.to_owned(),
             path: path_ref.to_owned(),
             status_code,
             latency_us,

@@ -117,8 +117,26 @@ impl CompressionPlugin {
             .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
             .set_body(DEFAULT_DECOMPRESS_LIMIT_BODY);
         let limit_wire: Vec<u8> = r413.build();
+        let decompress_requests: bool = config.get_decompress_requests();
+        let reject_unknown_encoding: bool = config.get_reject_unknown_encoding();
+        let max_decompressed_bytes: usize = config.get_max_decompressed_bytes();
+        let compress_responses: bool = config.get_compress_responses();
+        let min_body_bytes: usize = config.get_min_body_bytes();
+        let enable_brotli: bool = config.get_enable_brotli();
+        let enable_gzip: bool = config.get_enable_gzip();
+        let enable_deflate: bool = config.get_enable_deflate();
+        let any_codec_enabled: bool = enable_brotli || enable_gzip;
+        let any_codec_enabled: bool = any_codec_enabled || enable_deflate;
         Self {
-            config,
+            decompress_requests,
+            reject_unknown_encoding,
+            max_decompressed_bytes,
+            compress_responses,
+            min_body_bytes,
+            enable_brotli,
+            enable_gzip,
+            enable_deflate,
+            any_codec_enabled,
             skip_mime_lower,
             unsupported_wire,
             limit_wire,
@@ -158,8 +176,16 @@ impl CompressionPlugin {
     ///
     /// - `Result<bool, HttpStatus>` - `Ok(true)` if decompressed, `Ok(false)` if untouched, or `Err(413 | 415)`.
     pub fn decompress_request(&self, request: &mut Request) -> Result<bool, HttpStatus> {
-        let Self { config, .. } = self;
-        if !config.get_decompress_requests() || request.get_body().is_empty() {
+        let Self {
+            decompress_requests,
+            reject_unknown_encoding,
+            max_decompressed_bytes,
+            ..
+        } = self;
+        if !*decompress_requests
+            || request.get_body().is_empty()
+            || request.get_headers().is_empty()
+        {
             return Ok(false);
         }
         let codec: Compress = {
@@ -170,20 +196,28 @@ impl CompressionPlugin {
             else {
                 return Ok(false);
             };
-            let trimmed: &str = raw.trim();
+            let trimmed: &str = raw.trim_ascii();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(CONTENT_ENCODING_IDENTITY) {
                 return Ok(false);
             }
             trimmed.parse::<Compress>().unwrap_or_default()
         };
         if codec.is_unknown() {
-            if config.get_reject_unknown_encoding() {
+            if *reject_unknown_encoding {
                 return Err(HttpStatus::UnsupportedMediaType);
             }
             return Ok(false);
         }
-        let decoded: Cow<'_, [u8]> = codec.decode(request.get_body(), DEFAULT_DECODE_BUFFER_SIZE);
-        let max_bytes: usize = config.get_max_decompressed_bytes();
+        let max_bytes: usize = *max_decompressed_bytes;
+        if codec == Compress::Gzip && gzip_trailer_exceeds_limit(request.get_body(), max_bytes) {
+            return Err(HttpStatus::PayloadTooLarge);
+        }
+        let decode_buf_hint: usize = if max_bytes > 0 {
+            DEFAULT_DECODE_BUFFER_SIZE.min(max_bytes.max(64))
+        } else {
+            DEFAULT_DECODE_BUFFER_SIZE
+        };
+        let decoded: Cow<'_, [u8]> = codec.decode(request.get_body(), decode_buf_hint);
         if max_bytes > 0 && decoded.len() > max_bytes {
             return Err(HttpStatus::PayloadTooLarge);
         }
@@ -191,11 +225,23 @@ impl CompressionPlugin {
         let new_len: usize = owned.len();
         request.set_body(owned);
         let _: Option<VecDeque<String>> = request.get_mut_headers().remove(CONTENT_ENCODING);
-        let mut cl_deque: VecDeque<String> = VecDeque::with_capacity(1);
-        cl_deque.push_back(new_len.to_string());
-        let _: Option<VecDeque<String>> = request
-            .get_mut_headers()
-            .insert(CONTENT_LENGTH.to_owned(), cl_deque);
+        let mut len_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
+        let len_str: &str = format_usize_stack(new_len, &mut len_buf);
+        if let Some(existing) = request.get_mut_headers().get_mut(CONTENT_LENGTH) {
+            if let Some(slot) = existing.front_mut() {
+                slot.clear();
+                slot.push_str(len_str);
+                existing.truncate(1);
+            } else {
+                existing.push_back(len_str.to_owned());
+            }
+        } else {
+            let mut cl_deque: VecDeque<String> = VecDeque::with_capacity(1);
+            cl_deque.push_back(len_str.to_owned());
+            let _: Option<VecDeque<String>> = request
+                .get_mut_headers()
+                .insert(CONTENT_LENGTH.to_owned(), cl_deque);
+        }
         Ok(true)
     }
 
@@ -211,42 +257,50 @@ impl CompressionPlugin {
     #[inline]
     pub fn apply_response_compression(&self, ctx: &mut Context) -> bool {
         let Self {
-            config,
+            compress_responses,
+            min_body_bytes,
+            enable_brotli,
+            enable_gzip,
+            enable_deflate,
+            any_codec_enabled,
             skip_mime_lower,
             ..
         } = self;
-        if !config.get_compress_responses() {
+        if !*compress_responses || !*any_codec_enabled {
             return false;
         }
         let response: &Response = ctx.get_response();
         if status_has_no_body(response.get_status_code())
-            || response.get_body().len() < config.get_min_body_bytes()
+            || response.get_body().len() < *min_body_bytes
         {
             return false;
         }
         let resp_headers: &ResponseHeaders = response.get_headers();
-        if resp_headers.contains_key(CONTENT_ENCODING) {
-            return false;
-        }
-        if let Some(cc) = resp_headers
-            .get(CACHE_CONTROL)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-            && has_no_transform(cc)
-        {
-            return false;
-        }
-        if let Some(ct) = resp_headers
-            .get(CONTENT_TYPE)
-            .and_then(|vals: &VecDeque<String>| vals.back())
-            && is_mime_excluded(ct, skip_mime_lower)
-        {
-            return false;
+        if !resp_headers.is_empty() {
+            if resp_headers.contains_key(CONTENT_ENCODING) {
+                return false;
+            }
+            if let Some(cc) = resp_headers
+                .get(CACHE_CONTROL)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+                && has_no_transform(cc)
+            {
+                return false;
+            }
+            if !skip_mime_lower.is_empty()
+                && let Some(ct) = resp_headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|vals: &VecDeque<String>| vals.back())
+                && is_mime_excluded(ct, skip_mime_lower)
+            {
+                return false;
+            }
         }
         let Some(coding) = negotiate_response_coding(
             ctx.get_request(),
-            config.get_enable_brotli(),
-            config.get_enable_gzip(),
-            config.get_enable_deflate(),
+            *enable_brotli,
+            *enable_gzip,
+            *enable_deflate,
         ) else {
             return false;
         };
@@ -283,6 +337,9 @@ impl ServerHook for CompressionRequestHook {
 
     /// Synchronously decompresses valid inbound request bodies and bypasses uncompressed traffic without async futures.
     ///
+    /// Stashes any `413`/`415` rejection status in `ctx` before returning `None` so [`CompressionRequestHook::handle`]
+    /// transmits the prebuilt error wire directly without running decompression a second time.
+    ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Connection stream.
@@ -296,10 +353,16 @@ impl ServerHook for CompressionRequestHook {
         let Some(plugin) = CompressionPlugin::get() else {
             return Some(Status::Continue);
         };
-        if plugin.decompress_request(ctx.get_mut_request()).is_ok() {
-            return Some(Status::Continue);
+        match plugin.decompress_request(ctx.get_mut_request()) {
+            Ok(_) => Some(Status::Continue),
+            Err(status) => {
+                ctx.get_mut_attributes().insert(
+                    ATTR_COMPRESSION_REJECT_MAP_KEY.to_owned(),
+                    compression_reject_token(status),
+                );
+                None
+            }
         }
-        None
     }
 
     /// Decompresses inbound compressed request bodies with size and codec safety guards.
@@ -318,6 +381,25 @@ impl ServerHook for CompressionRequestHook {
         let Some(plugin) = CompressionPlugin::get() else {
             return Status::Continue;
         };
+        if !ctx.get_attributes().is_empty()
+            && let Some(raw) = ctx
+                .get_mut_attributes()
+                .remove(ATTR_COMPRESSION_REJECT_MAP_KEY)
+            && let Some(status) = raw.downcast_ref::<HttpStatus>().copied()
+        {
+            let CompressionPlugin {
+                unsupported_wire,
+                limit_wire,
+                ..
+            } = plugin;
+            let wire: &[u8] = if status == HttpStatus::UnsupportedMediaType {
+                unsupported_wire
+            } else {
+                limit_wire
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return Status::Reject;
+        }
         match plugin.decompress_request(ctx.get_mut_request()) {
             Ok(_) => Status::Continue,
             Err(HttpStatus::UnsupportedMediaType) => {

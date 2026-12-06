@@ -260,6 +260,28 @@ impl SseEvent {
         self
     }
 
+    /// Estimates the encoded wire length of this SSE frame to avoid intermediate buffer growth.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Upper-bound byte capacity for single-line payloads.
+    #[inline(always)]
+    fn estimated_encoded_len(&self) -> usize {
+        let Self {
+            id,
+            event,
+            data,
+            retry,
+            comment,
+        } = self;
+        data.len()
+            + id.as_ref().map_or(0, |s: &String| s.len() + 6)
+            + event.as_ref().map_or(0, |s: &String| s.len() + 8)
+            + comment.as_ref().map_or(0, |s: &String| s.len() + 4)
+            + if retry.is_some() { 28 } else { 0 }
+            + 8
+    }
+
     /// Encodes this event directly into `out` using SWAR line-break scanning with zero intermediate allocations.
     ///
     /// # Arguments
@@ -275,13 +297,7 @@ impl SseEvent {
             comment,
         } = self;
         out.clear();
-        let est: usize = data.len()
-            + id.as_ref().map_or(0, |s: &String| s.len() + 6)
-            + event.as_ref().map_or(0, |s: &String| s.len() + 8)
-            + comment.as_ref().map_or(0, |s: &String| s.len() + 4)
-            + if retry.is_some() { 28 } else { 0 }
-            + 16;
-        out.reserve(est);
+        out.reserve(self.estimated_encoded_len());
         if let Some(comment_text) = comment.as_deref() {
             out.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
             write_sanitized_sse_bytes(comment_text, out);
@@ -311,8 +327,8 @@ impl SseEvent {
                     None => {
                         out.extend_from_slice(data_prefix);
                         out.extend_from_slice(rest);
-                        out.push(BYTE_LF);
-                        break;
+                        out.extend_from_slice(SSE_DOUBLE_LF);
+                        return;
                     }
                     Some(pos) => {
                         out.extend_from_slice(data_prefix);
@@ -355,9 +371,6 @@ impl SseEvent {
         let mut pos: usize = 0;
         if let Some(comment_text) = comment.as_deref() {
             let pfx: &[u8] = SSE_COMMENT_PREFIX.as_bytes();
-            if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
-                return None;
-            }
             buf[pos..pos + pfx.len()].copy_from_slice(pfx);
             pos = write_sanitized_sse_slice(comment_text, buf, pos + pfx.len())?;
             if pos >= SSE_EVENT_STACK_CAP {
@@ -459,7 +472,7 @@ impl SseEvent {
     ///
     /// - `Vec<u8>` - Complete SSE frame terminated by `\n\n`.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::with_capacity(self.get_data().len() + 64);
+        let mut out: Vec<u8> = Vec::with_capacity(self.estimated_encoded_len());
         self.encode_into(&mut out);
         out
     }
@@ -493,7 +506,15 @@ impl SharedSseEvent {
     pub(crate) fn encoded_bytes(&self) -> &[u8] {
         let Self { event, encoded } = self;
         encoded
-            .get_or_init(|| event.encode().into_boxed_slice())
+            .get_or_init(|| {
+                let mut stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
+                if let Some(len) = event.encode_into_stack(&mut stack) {
+                    return Box::from(&stack[..len]);
+                }
+                let mut scratch: SseScratchBuf = take_sse_coalesce_buf();
+                event.encode_into(&mut scratch.buf);
+                Box::from(scratch.buf.as_slice())
+            })
             .as_ref()
     }
 }
@@ -522,6 +543,7 @@ impl SseTopicRing {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             entries: VecDeque::new(),
+            replay: VecDeque::new(),
             head_seq: 0,
             next_seq: 0,
             subscribers: 0,
@@ -530,7 +552,23 @@ impl SseTopicRing {
         }
     }
 
-    /// Reclaims any front entries already read by all subscribers and frees empty backing storage.
+    /// Appends `(seq, shared)` to the bounded replay history while respecting `replay_cap`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Assigned event sequence number.
+    /// - `Arc<SharedSseEvent>` - Event handle to retain for `Last-Event-ID` resume.
+    /// - `usize` - Maximum replay entries retained.
+    #[inline(always)]
+    pub(crate) fn push_replay(&mut self, seq: u64, event: Arc<SharedSseEvent>, replay_cap: usize) {
+        let Self { replay, .. } = self;
+        if replay.len() >= replay_cap {
+            let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
+        }
+        replay.push_back((seq, event));
+    }
+
+    /// Reclaims any front entries already read by all subscribers while retaining bounded buffer capacity.
     #[inline]
     fn reclaim_consumed_front(&mut self) {
         let Self {
@@ -548,8 +586,8 @@ impl SseTopicRing {
         *head_seq = entries
             .front()
             .map_or(*next_seq, |entry: &SseRingEntry| entry.seq);
-        if entries.is_empty() && entries.capacity() > 0 {
-            *entries = VecDeque::new();
+        if entries.is_empty() && entries.capacity() > SSE_RING_MAX_RETAIN_CAP {
+            entries.shrink_to(SSE_RING_MAX_RETAIN_CAP);
         }
     }
 
@@ -587,6 +625,7 @@ impl SseTopicRing {
             subscribers,
             capacity,
             closed,
+            ..
         } = self;
         if *subscribers == 0 || *closed {
             return false;
@@ -636,6 +675,23 @@ impl SseTopicRing {
             *cursor = *head_seq;
             return Some(Err(SseError::Lagged(skipped)));
         }
+        if *cursor == *head_seq {
+            let Some(mut front) = entries.pop_front() else {
+                if *closed {
+                    return Some(Err(SseError::ChannelClosed));
+                }
+                return None;
+            };
+            front.unread = front.unread.saturating_sub(1);
+            *cursor += 1;
+            if front.unread == 0 {
+                self.reclaim_consumed_front();
+                return Some(Ok(front.event));
+            }
+            let event: Arc<SharedSseEvent> = Arc::clone(&front.event);
+            entries.push_front(front);
+            return Some(Ok(event));
+        }
         if *cursor >= *next_seq {
             if *closed {
                 return Some(Err(SseError::ChannelClosed));
@@ -646,13 +702,10 @@ impl SseTopicRing {
         let event: Arc<SharedSseEvent> = Arc::clone(&entries[offset].event);
         entries[offset].unread = entries[offset].unread.saturating_sub(1);
         *cursor += 1;
-        if offset == 0 && entries[0].unread == 0 {
-            self.reclaim_consumed_front();
-        }
         Some(Ok(event))
     }
 
-    /// Unregisters a disconnecting subscriber and releases unread references it will never consume.
+    /// Unregisters a disconnecting subscriber and releases unread references and empty backing storage.
     ///
     /// # Arguments
     ///
@@ -675,13 +728,22 @@ impl SseTopicRing {
             }
             self.reclaim_consumed_front();
         }
+        let Self { entries, .. } = self;
+        if entries.is_empty() && entries.capacity() > 0 {
+            *entries = VecDeque::new();
+        }
     }
 
     /// Marks the ring closed so idle subscribers wake and observe [`SseError::ChannelClosed`].
     #[inline]
     pub(crate) fn close(&mut self) {
-        let Self { closed, .. } = self;
+        let Self {
+            entries, closed, ..
+        } = self;
         *closed = true;
+        if entries.is_empty() && entries.capacity() > 0 {
+            *entries = VecDeque::new();
+        }
     }
 }
 
@@ -822,6 +884,79 @@ impl SseHub {
         &inner.config
     }
 
+    /// Looks up or inserts the [`TopicState`] without cloning its `Arc<str>` key for publish paths.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Topic name.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Arc<TopicState>, SseError>` - Shared topic state, or [`SseError::TopicLimitReached`].
+    #[inline]
+    fn get_or_create_topic_state(&self, topic_name: &str) -> Result<Arc<TopicState>, SseError> {
+        let Self { inner } = self;
+        let shard_idx: usize = sse_shard_index(topic_name);
+        let shard: &RwLock<SseShardMap> = &inner.shards[shard_idx].map;
+        if let Ok(read_map) = shard.read()
+            && let Some(existing_state) = read_map.get(topic_name)
+        {
+            return Ok(Arc::clone(existing_state));
+        }
+        self.get_or_create_topic(topic_name)
+            .map(|(_, state): (Arc<str>, Arc<TopicState>)| state)
+    }
+
+    /// Inserts or retrieves the shared topic key and [`TopicState`] under the shard write lock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Topic name.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(Arc<str>, Arc<TopicState>), SseError>` - Shared topic key and state, or error.
+    pub(crate) fn get_or_create_topic_write(
+        &self,
+        topic_name: &str,
+    ) -> Result<(Arc<str>, Arc<TopicState>), SseError> {
+        let Self { inner } = self;
+        let shard_idx: usize = sse_shard_index(topic_name);
+        let shard: &RwLock<SseShardMap> = &inner.shards[shard_idx].map;
+        let Ok(mut write_map) = shard.write() else {
+            return Err(SseError::ChannelClosed);
+        };
+        if let Some((existing_key, existing_state)) = write_map.get_key_value(topic_name) {
+            return Ok((Arc::clone(existing_key), Arc::clone(existing_state)));
+        }
+        let max_topics: usize = inner.config.get_max_topics();
+        if inner
+            .active_topics
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur: usize| {
+                if cur < max_topics {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            })
+            .is_err()
+        {
+            return Err(SseError::TopicLimitReached);
+        }
+        let chan_cap: usize = inner.config.get_channel_capacity().max(1);
+        let state: Arc<TopicState> = Arc::new(TopicState {
+            subscribers: AtomicUsize::new(0),
+            next_seq: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+            ring: Mutex::new(SseTopicRing::new(chan_cap)),
+        });
+        let topic_key: Arc<str> = Arc::from(topic_name);
+        let _: Option<Arc<TopicState>> =
+            write_map.insert(Arc::clone(&topic_key), Arc::clone(&state));
+        Ok((topic_key, state))
+    }
+
     /// Looks up or inserts the shared topic key and [`TopicState`] using read-fast sharding.
     ///
     /// # Arguments
@@ -844,39 +979,59 @@ impl SseHub {
         {
             return Ok((Arc::clone(existing_key), Arc::clone(existing_state)));
         }
-        let Ok(mut write_map) = shard.write() else {
-            return Err(SseError::ChannelClosed);
-        };
-        if let Some((existing_key, existing_state)) = write_map.get_key_value(topic_name) {
-            return Ok((Arc::clone(existing_key), Arc::clone(existing_state)));
+        self.get_or_create_topic_write(topic_name)
+    }
+
+    /// Publishes one event into an already-resolved [`TopicState`] under a single ring lock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&SseHubInner` - Owning hub interior.
+    /// - `&TopicState` - Resolved target topic state.
+    /// - `SseEvent` - Event to stamp and enqueue.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Assigned monotonic sequence identifier.
+    #[inline]
+    fn publish_to_state(inner: &SseHubInner, state: &TopicState, mut event: SseEvent) -> u64 {
+        let seq: u64 = inner.next_seq.fetch_add(1, Ordering::Relaxed);
+        let replay_cap: usize = inner.config.get_replay_capacity();
+        let has_subs: bool = state.subscribers.load(Ordering::Acquire) > 0;
+        if replay_cap == 0 && !has_subs {
+            return seq;
         }
-        let max_topics: usize = inner.config.get_max_topics();
-        let mut current: usize = inner.active_topics.load(Ordering::Acquire);
-        loop {
-            if current >= max_topics {
-                return Err(SseError::TopicLimitReached);
-            }
-            match inner.active_topics.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
+        let SseEvent { id, .. } = &mut event;
+        if id.is_none() {
+            *id = Some(format_u64_string(seq));
         }
-        let chan_cap: usize = inner.config.get_channel_capacity().max(1);
-        let state: Arc<TopicState> = Arc::new(TopicState {
-            subscribers: AtomicUsize::new(0),
-            notify: Notify::new(),
-            ring: Mutex::new(SseTopicRing::new(chan_cap)),
-            replay: Mutex::new(VecDeque::new()),
-        });
-        let topic_key: Arc<str> = Arc::from(topic_name);
-        let _: Option<Arc<TopicState>> =
-            write_map.insert(Arc::clone(&topic_key), Arc::clone(&state));
-        Ok((topic_key, state))
+        let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
+        let pushed: bool = state
+            .ring
+            .lock()
+            .is_ok_and(|mut ring: MutexGuard<'_, SseTopicRing>| {
+                if replay_cap > 0 {
+                    if has_subs {
+                        ring.push_replay(seq, Arc::clone(&shared), replay_cap);
+                        let ok: bool = ring.push(shared);
+                        if ok {
+                            state.next_seq.store(ring.next_seq, Ordering::Release);
+                        }
+                        return ok;
+                    }
+                    ring.push_replay(seq, shared, replay_cap);
+                    return false;
+                }
+                let ok: bool = ring.push(shared);
+                if ok {
+                    state.next_seq.store(ring.next_seq, Ordering::Release);
+                }
+                ok
+            });
+        if pushed {
+            state.notify.notify_waiters();
+        }
+        seq
     }
 
     /// Publishes an event to `topic`, assigning a monotonic id if absent and appending to replay history.
@@ -889,55 +1044,21 @@ impl SseHub {
     /// # Returns
     ///
     /// - `Result<u64, SseError>` - Assigned sequence identifier, or [`SseError::TopicLimitReached`].
-    pub fn publish<T>(&self, topic: T, mut event: SseEvent) -> Result<u64, SseError>
+    pub fn publish<T>(&self, topic: T, event: SseEvent) -> Result<u64, SseError>
     where
         T: Into<String>,
     {
         let Self { inner } = self;
         let topic_name: String = topic.into();
-        let (_, state): (Arc<str>, Arc<TopicState>) = self.get_or_create_topic(&topic_name)?;
-        let seq: u64 = inner.next_seq.fetch_add(1, Ordering::Relaxed);
-        let replay_cap: usize = inner.config.get_replay_capacity();
-        let has_subs: bool = state.subscribers.load(Ordering::Acquire) > 0;
-        if replay_cap == 0 && !has_subs {
-            return Ok(seq);
+        let shard_idx: usize = sse_shard_index(&topic_name);
+        if let Ok(read_map) = inner.shards[shard_idx].map.read()
+            && let Some(existing_state) = read_map.get(topic_name.as_str())
+        {
+            return Ok(Self::publish_to_state(inner, existing_state, event));
         }
-        let SseEvent { id, .. } = &mut event;
-        if id.is_none() {
-            *id = Some(format_u64_string(seq));
-        }
-        let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
-        if replay_cap > 0 {
-            if has_subs {
-                if let Ok(mut replay) = state.replay.lock() {
-                    if replay.len() >= replay_cap {
-                        let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
-                    }
-                    replay.push_back((seq, Arc::clone(&shared)));
-                }
-                let pushed: bool = state
-                    .ring
-                    .lock()
-                    .is_ok_and(|mut ring: MutexGuard<'_, SseTopicRing>| ring.push(shared));
-                if pushed {
-                    state.notify.notify_waiters();
-                }
-            } else if let Ok(mut replay) = state.replay.lock() {
-                if replay.len() >= replay_cap {
-                    let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
-                }
-                replay.push_back((seq, shared));
-            }
-        } else {
-            let pushed: bool = state
-                .ring
-                .lock()
-                .is_ok_and(|mut ring: MutexGuard<'_, SseTopicRing>| ring.push(shared));
-            if pushed {
-                state.notify.notify_waiters();
-            }
-        }
-        Ok(seq)
+        let (_, state): (Arc<str>, Arc<TopicState>) =
+            self.get_or_create_topic_write(&topic_name)?;
+        Ok(Self::publish_to_state(inner, &state, event))
     }
 
     /// Publishes a batch of events to `topic` in order, returning the last assigned sequence id.
@@ -962,7 +1083,7 @@ impl SseHub {
             return Ok(None);
         };
         let topic_name: String = topic.into();
-        let (_, state): (Arc<str>, Arc<TopicState>) = self.get_or_create_topic(&topic_name)?;
+        let state: Arc<TopicState> = self.get_or_create_topic_state(&topic_name)?;
         let replay_cap: usize = inner.config.get_replay_capacity();
         let has_subs: bool = state.subscribers.load(Ordering::Acquire) > 0;
         let exact_batch_base: Option<u64> = if upper == Some(lower) && lower > 0 {
@@ -970,17 +1091,12 @@ impl SseHub {
         } else {
             None
         };
-        let mut replay_guard: Option<MutexGuard<'_, SseReplayQueue>> = if replay_cap > 0 {
-            state.replay.lock().ok()
-        } else {
-            None
-        };
-        let mut ring_guard: Option<MutexGuard<'_, SseTopicRing>> = if has_subs {
+        let mut ring_guard: Option<MutexGuard<'_, SseTopicRing>> = if replay_cap > 0 || has_subs {
             state.ring.lock().ok()
         } else {
             None
         };
-        let mut pushed_any: bool = false;
+        let mut latest_ring_seq: Option<u64> = None;
         let mut idx: u64 = 0;
         let mut last_seq: u64 = 0;
         let mut current: Option<SseEvent> = Some(first_event);
@@ -991,34 +1107,32 @@ impl SseHub {
             };
             idx += 1;
             last_seq = seq;
-            if replay_cap > 0 || has_subs {
+            if let Some(ring) = ring_guard.as_mut() {
                 let SseEvent { id, .. } = &mut event;
                 if id.is_none() {
                     *id = Some(format_u64_string(seq));
                 }
                 let shared: Arc<SharedSseEvent> = Arc::new(SharedSseEvent::new(event));
-                if let Some(ring) = ring_guard.as_mut() {
-                    if let Some(replay) = replay_guard.as_mut() {
-                        if replay.len() >= replay_cap {
-                            let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
-                        }
-                        replay.push_back((seq, Arc::clone(&shared)));
+                if replay_cap > 0 {
+                    if has_subs {
+                        ring.push_replay(seq, Arc::clone(&shared), replay_cap);
+                    } else {
+                        ring.push_replay(seq, shared, replay_cap);
+                        current = iter.next();
+                        continue;
                     }
-                    if ring.push(shared) {
-                        pushed_any = true;
-                    }
-                } else if let Some(replay) = replay_guard.as_mut() {
-                    if replay.len() >= replay_cap {
-                        let _: Option<(u64, Arc<SharedSseEvent>)> = replay.pop_front();
-                    }
-                    replay.push_back((seq, shared));
+                }
+                if ring.push(shared) {
+                    latest_ring_seq = Some(ring.next_seq);
                 }
             }
             current = iter.next();
         }
+        if let Some(next_seq) = latest_ring_seq {
+            state.next_seq.store(next_seq, Ordering::Release);
+        }
         drop(ring_guard);
-        drop(replay_guard);
-        if pushed_any {
+        if latest_ring_seq.is_some() {
             state.notify.notify_waiters();
         }
         Ok(Some(last_seq))
@@ -1047,29 +1161,31 @@ impl SseHub {
         let after_seq: Option<u64> = parse_last_event_id(last_event_id);
         let (topic_key, state): (Arc<str>, Arc<TopicState>) =
             self.get_or_create_topic(&topic_name)?;
-        let cursor: u64 = match state.ring.lock() {
-            Ok(mut ring) => ring.subscribe(),
+        let (cursor, replayed): (u64, Option<Box<SseReplayBatch>>) = match state.ring.lock() {
+            Ok(mut ring) => {
+                let next_cursor: u64 = ring.subscribe();
+                let mut batch: Option<Box<SseReplayBatch>> = None;
+                if let Some(last_id) = after_seq {
+                    let start_idx: usize = ring
+                        .replay
+                        .partition_point(|(seq, _): &(u64, Arc<SharedSseEvent>)| *seq <= last_id);
+                    let count: usize = ring.replay.len().saturating_sub(start_idx);
+                    if count > 0 {
+                        let mut items: Vec<Arc<SharedSseEvent>> = Vec::with_capacity(count);
+                        for (_, ev) in ring.replay.range(start_idx..) {
+                            items.push(Arc::clone(ev));
+                        }
+                        batch = Some(Box::new(SseReplayBatch {
+                            items: items.into_boxed_slice(),
+                            next: 0,
+                        }));
+                    }
+                }
+                (next_cursor, batch)
+            }
             Err(_) => return Err(SseError::ChannelClosed),
         };
         state.subscribers.fetch_add(1, Ordering::Release);
-        let mut replayed: Option<Box<SseReplayBatch>> = None;
-        if let Some(last_id) = after_seq
-            && let Ok(replay) = state.replay.lock()
-        {
-            let start_idx: usize =
-                replay.partition_point(|(seq, _): &(u64, Arc<SharedSseEvent>)| *seq <= last_id);
-            let count: usize = replay.len().saturating_sub(start_idx);
-            if count > 0 {
-                let mut items: Vec<Arc<SharedSseEvent>> = Vec::with_capacity(count);
-                for (_, ev) in replay.range(start_idx..) {
-                    items.push(Arc::clone(ev));
-                }
-                replayed = Some(Box::new(SseReplayBatch {
-                    items: items.into_boxed_slice(),
-                    next: 0,
-                }));
-            }
-        }
         Ok(SseSubscription {
             topic: topic_key,
             state,
@@ -1099,6 +1215,7 @@ impl SseHub {
             inner.active_topics.fetch_sub(1, Ordering::AcqRel);
             if let Ok(mut ring) = state.ring.lock() {
                 ring.close();
+                state.closed.store(true, Ordering::Release);
             }
             state.notify.notify_waiters();
             return true;
@@ -1197,6 +1314,32 @@ impl SseSubscription {
         Some(item)
     }
 
+    /// Attempts to receive one live event from `state` without registering a waiter.
+    ///
+    /// # Arguments
+    ///
+    /// - `&TopicState` - Topic delivery state.
+    /// - `&mut u64` - Subscriber delivery cursor.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Result<Arc<SharedSseEvent>, SseError>>` - Ready event/error, or `None` if idle.
+    #[inline]
+    fn try_recv_live_state(
+        state: &TopicState,
+        cursor: &mut u64,
+    ) -> Option<Result<Arc<SharedSseEvent>, SseError>> {
+        if *cursor >= state.next_seq.load(Ordering::Acquire)
+            && !state.closed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        match state.ring.lock() {
+            Ok(mut ring) => ring.try_pop(cursor),
+            Err(_) => Some(Err(SseError::ChannelClosed)),
+        }
+    }
+
     /// Receives the next shared event handle without cloning the underlying `SseEvent`.
     ///
     /// # Returns
@@ -1207,13 +1350,10 @@ impl SseSubscription {
             return Ok(shared);
         }
         let Self { state, cursor, .. } = self;
+        if let Some(res) = Self::try_recv_live_state(state, cursor) {
+            return res;
+        }
         loop {
-            if let Some(res) = match state.ring.lock() {
-                Ok(mut ring) => ring.try_pop(cursor),
-                Err(_) => Some(Err(SseError::ChannelClosed)),
-            } {
-                return res;
-            }
             let notified: Notified<'_> = state.notify.notified();
             let mut pinned: Pin<&mut Notified<'_>> = pin!(notified);
             pinned.as_mut().enable();
@@ -1235,10 +1375,7 @@ impl SseSubscription {
     #[inline]
     fn try_recv_live(&mut self) -> Option<Result<Arc<SharedSseEvent>, SseError>> {
         let Self { state, cursor, .. } = self;
-        match state.ring.lock() {
-            Ok(mut ring) => ring.try_pop(cursor),
-            Err(_) => Some(Err(SseError::ChannelClosed)),
-        }
+        Self::try_recv_live_state(state, cursor)
     }
 
     /// Attempts to receive an already-queued shared event without awaiting for wire batch coalescing.
@@ -1263,13 +1400,9 @@ impl SseSubscription {
     ///
     /// # Returns
     ///
-    /// - `Result<bool, SseError>` - `Ok(true)` if the topic closed after draining, `Ok(false)` otherwise.
+    /// - `bool` - `true` if the topic closed after draining, `false` otherwise.
     #[inline]
-    pub(crate) fn drain_queued_into(
-        &mut self,
-        out: &mut Vec<u8>,
-        max_bytes: usize,
-    ) -> Result<bool, SseError> {
+    pub(crate) fn drain_queued_into(&mut self, out: &mut Vec<u8>, max_bytes: usize) -> bool {
         while out.len() < max_bytes {
             let Some(ev) = self.pop_replayed() else {
                 break;
@@ -1277,22 +1410,21 @@ impl SseSubscription {
             out.extend_from_slice(ev.encoded_bytes());
         }
         if out.len() >= max_bytes {
-            return Ok(false);
+            return false;
         }
         let Self { state, cursor, .. } = self;
         let Ok(mut ring) = state.ring.lock() else {
-            return Ok(true);
+            return true;
         };
         while out.len() < max_bytes {
             match ring.try_pop(cursor) {
                 Some(Ok(ev)) => out.extend_from_slice(ev.encoded_bytes()),
                 Some(Err(SseError::Lagged(_))) => continue,
-                Some(Err(SseError::ChannelClosed)) => return Ok(true),
-                Some(Err(err)) => return Err(err),
+                Some(Err(_)) => return true,
                 None => break,
             }
         }
-        Ok(false)
+        false
     }
 
     /// Receives the next event (draining `Last-Event-ID` replay entries before live broadcasts).
@@ -1317,32 +1449,15 @@ impl Drop for SseSubscription {
             cursor,
             ..
         } = self;
+        let mut has_replay: bool = false;
         if let Ok(mut ring) = state.ring.lock() {
             ring.unsubscribe(*cursor);
+            has_replay = !ring.replay.is_empty();
         }
-        if state.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 {
+        if state.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 || has_replay {
             return;
         }
-        if state
-            .replay
-            .lock()
-            .is_ok_and(|replay: MutexGuard<'_, SseReplayQueue>| !replay.is_empty())
-        {
-            return;
-        }
-        let shard_idx: usize = sse_shard_index(topic);
-        if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
-            && let Some(current) = write_map.get(topic.as_ref())
-            && Arc::ptr_eq(current, state)
-            && current.subscribers.load(Ordering::Acquire) == 0
-            && current
-                .replay
-                .lock()
-                .is_ok_and(|replay: MutexGuard<'_, SseReplayQueue>| replay.is_empty())
-        {
-            let _: Option<Arc<TopicState>> = write_map.remove(topic.as_ref());
-            hub.active_topics.fetch_sub(1, Ordering::AcqRel);
-        }
+        evict_topic_if_idle(hub, topic, state);
     }
 }
 
@@ -1426,16 +1541,14 @@ impl SseStream {
         if pfx.len() + comment.len() + 2 <= SSE_COMMENT_STACK_CAP {
             let mut stack: [u8; SSE_COMMENT_STACK_CAP] = [0u8; SSE_COMMENT_STACK_CAP];
             stack[..pfx.len()].copy_from_slice(pfx);
-            if let Some(pos) = write_sanitized_sse_slice(comment, &mut stack, pfx.len())
-                && pos + 2 <= SSE_COMMENT_STACK_CAP
-            {
-                stack[pos] = BYTE_LF;
-                stack[pos + 1] = BYTE_LF;
-                return stream
-                    .try_send(&stack[..pos + 2])
-                    .await
-                    .map_err(|err: ResponseError| SseError::Transport(err.to_string()));
-            }
+            let pos: usize =
+                write_sanitized_sse_slice(comment, &mut stack, pfx.len()).unwrap_or(pfx.len());
+            stack[pos] = BYTE_LF;
+            stack[pos + 1] = BYTE_LF;
+            return stream
+                .try_send(&stack[..pos + 2])
+                .await
+                .map_err(|err: ResponseError| SseError::Transport(err.to_string()));
         }
         let mut buf: Vec<u8> = Vec::with_capacity(comment.len() + 4);
         buf.extend_from_slice(pfx);
@@ -1473,7 +1586,7 @@ impl SseStream {
         scratch.buf.extend_from_slice(second.encoded_bytes());
         drop(second);
         let closed_after: bool =
-            subscription.drain_queued_into(&mut scratch.buf, SSE_COALESCE_MAX_BYTES)?;
+            subscription.drain_queued_into(&mut scratch.buf, SSE_COALESCE_MAX_BYTES);
         stream
             .try_send(&scratch.buf)
             .await
@@ -1508,11 +1621,10 @@ impl SseStream {
                         break;
                     }
                     Some(Err(SseError::Lagged(_))) => continue,
-                    Some(Err(SseError::ChannelClosed)) => {
+                    Some(Err(_)) => {
                         closed_after = true;
                         break;
                     }
-                    Some(Err(err)) => return Err(err),
                     None => break,
                 }
             }
@@ -1583,7 +1695,7 @@ impl SseStream {
             None
         };
         loop {
-            match next_sse_action(&mut subscription, &mut heartbeat).await? {
+            match next_sse_action(&mut subscription, &mut heartbeat).await {
                 SseLoopAction::Event(shared) => {
                     if Self::send_coalesced_events(stream, &mut subscription, shared).await? {
                         stream.set_closed(true);

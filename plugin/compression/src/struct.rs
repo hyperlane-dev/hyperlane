@@ -34,8 +34,24 @@ pub struct CompressionConfig {
 /// Precompiled compression engine backing [`CompressionRequestHook`] and [`CompressionResponseHook`].
 #[derive(Clone, Debug)]
 pub struct CompressionPlugin {
-    /// Retained configuration.
-    pub(crate) config: CompressionConfig,
+    /// Cached flag controlling inbound request decompression.
+    pub(crate) decompress_requests: bool,
+    /// Cached flag controlling unknown inbound encoding rejection.
+    pub(crate) reject_unknown_encoding: bool,
+    /// Cached upper bound on decompressed inbound request payload bytes.
+    pub(crate) max_decompressed_bytes: usize,
+    /// Cached flag controlling outgoing response negotiation.
+    pub(crate) compress_responses: bool,
+    /// Cached minimum outgoing response body size eligible for compression.
+    pub(crate) min_body_bytes: usize,
+    /// Cached Brotli enablement flag.
+    pub(crate) enable_brotli: bool,
+    /// Cached Gzip enablement flag.
+    pub(crate) enable_gzip: bool,
+    /// Cached Deflate enablement flag.
+    pub(crate) enable_deflate: bool,
+    /// Cached flag set when at least one response codec is enabled.
+    pub(crate) any_codec_enabled: bool,
     /// Lowercased excluded MIME prefixes.
     pub(crate) skip_mime_lower: Box<[String]>,
     /// Prebuilt `415 Unsupported Media Type` wire response.

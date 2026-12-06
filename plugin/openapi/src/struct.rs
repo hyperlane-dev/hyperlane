@@ -59,12 +59,19 @@ pub struct OpenApiOperation {
     /// Optional unique operation identifier.
     #[serde(rename = "operationId", skip_serializing_if = "Option::is_none")]
     pub(crate) operation_id: Option<String>,
+    /// Optional deprecation marker.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[get(type(copy))]
+    pub(crate) deprecated: bool,
     /// Grouping tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tags: Vec<String>,
     /// Operation parameters.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parameters: Vec<OpenApiParameter>,
+    /// Optional request body OpenAPI object.
+    #[serde(rename = "requestBody", skip_serializing_if = "Option::is_none")]
+    pub(crate) request_body: Option<Value>,
     /// Responses keyed by status code string (for example `"200"`).
     pub(crate) responses: BTreeMap<String, OpenApiResponse>,
 }

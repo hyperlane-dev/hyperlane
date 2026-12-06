@@ -38,6 +38,85 @@ pub(crate) fn return_tls_buffer(buf: Vec<u8>) {
     });
 }
 
+/// Encodes a pending rustls handshake or control record into `out_buf`, growing up to `max_out`.
+///
+/// # Arguments
+///
+/// - `EncodeTlsData<'_, ServerConnectionData>` - Pending rustls record encoder.
+/// - `&mut Vec<u8>` - Destination ciphertext buffer.
+/// - `&mut usize` - Current valid byte count in `out_buf`.
+/// - `usize` - Maximum permitted buffer length.
+///
+/// # Returns
+///
+/// - `io::Result<()>` - `Ok(())` once the record has been copied into `out_buf`.
+#[inline(always)]
+pub(super) fn encode_tls_data_into(
+    mut enc: EncodeTlsData<'_, ServerConnectionData>,
+    out_buf: &mut Vec<u8>,
+    out_len: &mut usize,
+    max_out: usize,
+) -> io::Result<()> {
+    if out_buf.is_empty() {
+        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+    }
+    let first: Result<usize, EncodeError> = enc.encode(&mut out_buf[*out_len..]);
+    let written: usize = if let Err(EncodeError::InsufficientSize(need)) = first {
+        let next_len: usize = out_len.saturating_add(need.required_size);
+        if next_len > max_out {
+            return Err(io::Error::other(TLS_OUTGOING_BUFFER_EXCEEDED));
+        }
+        out_buf.resize(next_len, 0);
+        enc.encode(&mut out_buf[*out_len..])
+            .map_err(io::Error::other)?
+    } else {
+        first.map_err(io::Error::other)?
+    };
+    *out_len += written;
+    Ok(())
+}
+
+/// Doubles `in_buf` up to [`TLS_MAX_INCOMING_BUFFER`], returning an error when already at capacity.
+///
+/// # Arguments
+///
+/// - `&mut Vec<u8>` - Incoming ciphertext buffer to expand.
+///
+/// # Returns
+///
+/// - `io::Result<()>` - `Ok(())` when expanded, or an error when the safety cap is reached.
+#[inline(always)]
+pub(super) fn grow_incoming_tls_buf(in_buf: &mut Vec<u8>) -> io::Result<()> {
+    if in_buf.len() >= TLS_MAX_INCOMING_BUFFER {
+        return Err(io::Error::other(TLS_INCOMING_BUFFER_EXCEEDED));
+    }
+    let next_len: usize = (in_buf.len() * 2).min(TLS_MAX_INCOMING_BUFFER);
+    in_buf.resize(next_len, 0);
+    Ok(())
+}
+
+/// Drains all available application-data records from `rt` into `plain_buf`.
+///
+/// # Arguments
+///
+/// - `ReadTraffic<'_, '_, ServerConnectionData>` - Active rustls plaintext reader.
+/// - `&mut Vec<u8>` - Destination plaintext buffer.
+///
+/// # Returns
+///
+/// - `io::Result<bool>` - `Ok(true)` once all available records have been copied.
+#[inline(always)]
+fn drain_handshake_read_traffic(
+    mut rt: ReadTraffic<'_, '_, ServerConnectionData>,
+    plain_buf: &mut Vec<u8>,
+) -> io::Result<bool> {
+    while let Some(rec) = rt.next_record() {
+        let app: AppDataRecord<'_> = rec.map_err(io::Error::other)?;
+        plain_buf.extend_from_slice(app.payload);
+    }
+    Ok(true)
+}
+
 /// Runs the TLS server handshake over `tcp` using [`UnbufferedServerConnection`] and pooled buffers.
 ///
 /// # Arguments
@@ -65,22 +144,10 @@ where
     let result: Result<(), io::Error> = loop {
         let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut in_buf[..in_len]);
         let outcome: Result<bool, io::Error> = match state {
-            Ok(ConnectionState::EncodeTlsData(mut enc)) => loop {
-                match enc.encode(&mut out_buf[out_len..]) {
-                    Ok(written) => {
-                        out_len += written;
-                        break Ok(false);
-                    }
-                    Err(EncodeError::InsufficientSize(need)) => {
-                        let required: usize = out_len + need.required_size;
-                        if required > TLS_MAX_INCOMING_BUFFER * 2 {
-                            break Err(io::Error::other("tls handshake output too large"));
-                        }
-                        out_buf.resize(required, 0);
-                    }
-                    Err(error) => break Err(io::Error::other(format!("{error:?}"))),
-                }
-            },
+            Ok(ConnectionState::EncodeTlsData(enc)) => {
+                encode_tls_data_into(enc, &mut out_buf, &mut out_len, TLS_MAX_INCOMING_BUFFER * 2)
+                    .map(|()| false)
+            }
             Ok(ConnectionState::TransmitTlsData(transmit)) => {
                 let write_res: Result<(), io::Error> = tcp.write_all(&out_buf[..out_len]).await;
                 out_len = 0;
@@ -92,17 +159,16 @@ where
                     in_buf.copy_within(discard..in_len, 0);
                     in_len -= discard;
                 }
-                if in_len == in_buf.len() {
-                    if in_buf.len() >= TLS_MAX_INCOMING_BUFFER {
-                        break Err(io::Error::other("tls handshake record too large"));
-                    }
-                    in_buf.resize((in_buf.len() * 2).min(TLS_MAX_INCOMING_BUFFER), 0);
+                if in_len == in_buf.len()
+                    && let Err(error) = grow_incoming_tls_buf(&mut in_buf)
+                {
+                    break Err(error);
                 }
                 match tcp.read(&mut in_buf[in_len..]).await {
                     Ok(0) => {
                         break Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "tls handshake eof",
+                            TLS_HANDSHAKE_EOF,
                         ));
                     }
                     Ok(n) => {
@@ -113,48 +179,28 @@ where
                 }
             }
             Ok(ConnectionState::WriteTraffic(_)) => Ok(true),
-            Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                let mut err: Option<io::Error> = None;
-                while let Some(rec) = rt.next_record() {
-                    match rec {
-                        Ok(app) => plain_buf.extend_from_slice(app.payload),
-                        Err(error) => {
-                            err = Some(io::Error::other(error));
-                            break;
-                        }
-                    }
-                }
-                match err {
-                    Some(error) => Err(error),
-                    None => Ok(true),
-                }
+            Ok(ConnectionState::ReadTraffic(rt)) => {
+                drain_handshake_read_traffic(rt, &mut plain_buf)
             }
             Ok(ConnectionState::ReadEarlyData(mut red)) => {
                 while red.next_record().is_some() {}
                 Ok(false)
             }
-            Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => Err(io::Error::new(
+            Ok(_) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "tls closed during handshake",
+                TLS_HANDSHAKE_CLOSED,
             )),
             Err(error) => {
-                if discard > 0 {
-                    in_buf.copy_within(discard..in_len, 0);
-                    in_len -= discard;
-                }
-                // Best-effort flush any fatal TLS alert so peers see the alert reason cleanly.
                 let UnbufferedStatus {
                     state: alert_state, ..
-                } = conn.process_tls_records(&mut []);
-                if let Ok(ConnectionState::EncodeTlsData(mut enc)) = alert_state
-                    && let Ok(n) = enc.encode(&mut out_buf[out_len..])
-                {
-                    out_len += n;
+                } = conn.process_tls_records(&mut in_buf[discard..in_len]);
+                if let Ok(ConnectionState::EncodeTlsData(mut enc)) = alert_state {
+                    let written: usize = enc.encode(&mut out_buf[out_len..]).unwrap_or(0);
+                    out_len += written;
                     let _: Result<(), io::Error> = tcp.write_all(&out_buf[..out_len]).await;
                 }
                 break Err(io::Error::other(error));
             }
-            Ok(_) => Err(io::Error::other("unsupported tls handshake state")),
         };
         if discard > 0 {
             in_buf.copy_within(discard..in_len, 0);

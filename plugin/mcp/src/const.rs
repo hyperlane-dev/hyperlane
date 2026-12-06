@@ -217,3 +217,36 @@ pub(crate) const ASCII_BACKSLASH: u8 = b'\\';
 
 /// ASCII closing brace byte (`}`).
 pub(crate) const ASCII_RBRACE: u8 = b'}';
+
+/// Maximum registered tool/resource/prompt count scanned linearly before hashing.
+pub(crate) const MCP_SMALL_REGISTRY_LIMIT: usize = 6;
+
+/// Initial capacity in bytes pre-allocated for JSON-RPC tool/prompt result serialization.
+pub(crate) const MCP_TOOL_RESULT_INITIAL_CAP: usize = 256;
+
+/// JSON prefix introducing `{"contents":[{"uri":` in a `resources/read` result.
+pub(crate) const MCP_WIRE_RES_READ_URI: &[u8] = br#"{"contents":[{"uri":"#;
+
+/// JSON separator introducing `"mimeType":` in a `resources/read` result.
+pub(crate) const MCP_WIRE_RES_READ_MIME: &[u8] = br#","mimeType":"#;
+
+/// JSON separator introducing `"text":` in a `resources/read` result.
+pub(crate) const MCP_WIRE_RES_READ_TEXT: &[u8] = br#","text":"#;
+
+/// Closing brackets completing a `resources/read` envelope.
+pub(crate) const MCP_WIRE_RES_READ_SUFFIX: &[u8] = b"}]}}";
+
+/// SWAR high-bit mask for 8-byte parallel JSON string escape scanning.
+pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of `0x20` for `< 0x20` control byte detection.
+pub(crate) const SWAR_SPACE_BROADCAST: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR broadcast of `0x01` for exact byte-equality detection.
+pub(crate) const SWAR_ONES_BROADCAST: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast of `b'"'` (`0x22`) for JSON quote detection.
+pub(crate) const SWAR_QUOTE_BROADCAST: u64 = 0x2222_2222_2222_2222;
+
+/// SWAR broadcast of `b'\\'` (`0x5c`) for JSON backslash detection.
+pub(crate) const SWAR_BACKSLASH_BROADCAST: u64 = 0x5c5c_5c5c_5c5c_5c5c;

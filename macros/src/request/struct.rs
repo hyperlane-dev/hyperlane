@@ -112,8 +112,10 @@ pub(crate) struct MultiCookieData {
 /// Used to store parsed cookies variables from macro input.
 /// Supports both single and multiple variables.
 pub(crate) struct MultiCookiesData {
-    /// Vector of cookies variables.
-    pub(crate) variables: Vec<Ident>,
+    /// First cookies variable identifier.
+    pub(crate) first: Ident,
+    /// Additional cookies variable identifiers cloned from the first.
+    pub(crate) rest: Vec<Ident>,
 }
 
 /// Container for request version data.

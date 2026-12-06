@@ -20,6 +20,33 @@ pub(crate) const PREFIX_BEARER: &str = "bearer ";
 pub(crate) const ATTR_AUTH_PRINCIPAL_MAP_KEY: &str =
     "External(\"hyperlane_plugin_auth_principal\")";
 
+/// Private context map key stashing a synchronous auth rejection across `try_handle_sync -> handle`.
+pub(crate) const ATTR_AUTH_REJECT_MAP_KEY: &str = "__hyperlane_plugin_auth_reject";
+
+/// ASCII opening brace byte (`{`).
+pub(crate) const ASCII_LBRACE: u8 = b'{';
+
+/// ASCII opening bracket byte (`[`).
+pub(crate) const ASCII_LBRACKET: u8 = b'[';
+
+/// ASCII space byte (`0x20`).
+pub(crate) const ASCII_SPACE: u8 = b' ';
+
+/// ASCII horizontal tab byte (`\t`).
+pub(crate) const ASCII_TAB: u8 = b'\t';
+
+/// ASCII line feed byte (`\n`).
+pub(crate) const ASCII_LF: u8 = b'\n';
+
+/// ASCII carriage return byte (`\r`).
+pub(crate) const ASCII_CR: u8 = b'\r';
+
+/// ASCII digit nine byte (`9`).
+pub(crate) const ASCII_NINE: u8 = b'9';
+
+/// ASCII DEL control byte (`0x7F`).
+pub(crate) const ASCII_DEL: u8 = 0x7F;
+
 /// Prefix for HTTP `Authorization: Basic <base64>` headers.
 pub(crate) const PREFIX_BASIC: &str = "basic ";
 
@@ -61,6 +88,30 @@ pub(crate) const CLAIM_JTI: &str = "jti";
 
 /// JSON field name for JWT RBAC roles claim (`roles`).
 pub(crate) const CLAIM_ROLES: &str = "roles";
+
+/// Byte slice for JWT `sub` claim key.
+pub(crate) const CLAIM_BYTES_SUB: &[u8] = b"sub";
+
+/// Byte slice for JWT `iss` claim key.
+pub(crate) const CLAIM_BYTES_ISS: &[u8] = b"iss";
+
+/// Byte slice for JWT `aud` claim key.
+pub(crate) const CLAIM_BYTES_AUD: &[u8] = b"aud";
+
+/// Byte slice for JWT `jti` claim key.
+pub(crate) const CLAIM_BYTES_JTI: &[u8] = b"jti";
+
+/// Byte slice for JWT `exp` claim key.
+pub(crate) const CLAIM_BYTES_EXP: &[u8] = b"exp";
+
+/// Byte slice for JWT `nbf` claim key.
+pub(crate) const CLAIM_BYTES_NBF: &[u8] = b"nbf";
+
+/// Byte slice for JWT `iat` claim key.
+pub(crate) const CLAIM_BYTES_IAT: &[u8] = b"iat";
+
+/// Byte slice for JWT `roles` claim key.
+pub(crate) const CLAIM_BYTES_ROLES: &[u8] = b"roles";
 
 /// Serde visitor expectation message for [`crate::JwtClaims`].
 pub(crate) const EXPECTING_JWT_CLAIMS: &str = "a JWT claims JSON object";

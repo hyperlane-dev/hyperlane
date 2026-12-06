@@ -1,8 +1,133 @@
 use super::*;
 
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+async fn read_available(client: &mut TcpStream) -> String {
+    let mut buf: [u8; 4096] = [0u8; 4096];
+    let n: usize = client.read(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+fn set_req_headers(req: &mut Request, key: &str, values: &[&str]) {
+    let list: VecDeque<String> = values.iter().map(|v: &&str| (*v).to_owned()).collect();
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_owned(), list);
+}
+
 #[test]
-fn test_openapi_spec_serialization_etag_and_docs_wire() {
-    let spec: OpenApiSpec = OpenApiSpec::new("Orders API", "2.1.0")
+fn test_openapi_macro_inventory_discovery_and_core_render() {
+    inventory::submit! {
+        OpenApiEndpointMeta::new("/inventory-items/{id}", &["GET"], "Inventory item")
+            .with_operation_id(None)
+            .with_parameters(&[
+                OpenApiParamMeta::new("id", "path", false, Some("Numeric item ID")),
+                OpenApiParamMeta::new("id", "query", false, None),
+                OpenApiParamMeta::new("filter", "query", false, None),
+                OpenApiParamMeta::new("filter", "query", false, None),
+                OpenApiParamMeta::new("filter", "query", true, Some("Merged filter")),
+            ])
+            .with_responses(&[])
+    }
+    let spec: OpenApiSpec = OpenApiSpec::from_inventory("Macro API", "1.2.3");
+    let user_ops: &BTreeMap<String, OpenApiOperation> =
+        spec.get_paths().get("/macro-users/{id}").unwrap();
+    let get_user: &OpenApiOperation = user_ops.get("get").unwrap();
+    assert_eq!(get_user.get_summary(), "Fetch user profile by numeric ID");
+    assert_eq!(
+        get_user.try_get_description().as_deref(),
+        Some("Returns the serialized user record for the given identifier.")
+    );
+    assert_eq!(
+        get_user.try_get_operation_id().as_deref(),
+        Some("MacroUserRoute")
+    );
+    assert_eq!(get_user.get_tags(), &vec!["users".to_owned()]);
+    assert!(
+        get_user
+            .get_parameters()
+            .iter()
+            .any(|p: &OpenApiParameter| {
+                p.get_name() == "id" && p.get_location() == "path" && p.get_required()
+            })
+    );
+    assert!(
+        get_user
+            .get_parameters()
+            .iter()
+            .any(|p: &OpenApiParameter| {
+                p.get_name() == "expand" && p.get_location() == "query" && !p.get_required()
+            })
+    );
+    assert!(
+        get_user
+            .get_parameters()
+            .iter()
+            .any(|p: &OpenApiParameter| {
+                p.get_name() == "x-trace-id" && p.get_location() == "header" && !p.get_required()
+            })
+    );
+    assert!(
+        get_user
+            .get_parameters()
+            .iter()
+            .any(|p: &OpenApiParameter| {
+                p.get_name() == "session" && p.get_location() == "cookie" && !p.get_required()
+            })
+    );
+    assert!(get_user.get_responses().contains_key("200"));
+    assert!(get_user.get_responses().contains_key("404"));
+    let order_ops: &BTreeMap<String, OpenApiOperation> =
+        spec.get_paths().get("/macro-orders").unwrap();
+    let post_order: &OpenApiOperation = order_ops.get("post").unwrap();
+    assert_eq!(post_order.get_summary(), "Create a new order");
+    assert!(post_order.get_deprecated());
+    assert!(post_order.try_get_request_body().is_some());
+    assert!(post_order.get_responses().contains_key("201"));
+    let inv_ops: &BTreeMap<String, OpenApiOperation> =
+        spec.get_paths().get("/inventory-items/{id}").unwrap();
+    let get_inv: &OpenApiOperation = inv_ops.get("get").unwrap();
+    assert!(get_inv.try_get_operation_id().is_none());
+    assert!(get_inv.get_responses().contains_key("200"));
+    let id_path: &OpenApiParameter = get_inv
+        .get_parameters()
+        .iter()
+        .find(|p: &&OpenApiParameter| p.get_name() == "id" && p.get_location() == "path")
+        .unwrap();
+    assert!(id_path.get_required());
+    assert_eq!(
+        id_path.try_get_description().as_deref(),
+        Some("Numeric item ID")
+    );
+    let filter_param: &OpenApiParameter = get_inv
+        .get_parameters()
+        .iter()
+        .find(|p: &&OpenApiParameter| p.get_name() == "filter" && p.get_location() == "query")
+        .unwrap();
+    assert!(filter_param.get_required());
+    assert_eq!(
+        filter_param.try_get_description().as_deref(),
+        Some("Merged filter")
+    );
+    let raw_json: String = render_openapi_json("Core API", "9.9.9");
+    assert!(raw_json.contains("\"openapi\":\"3.1.0\""));
+    assert!(raw_json.contains("\"/macro-users/{id}\""));
+    assert!(raw_json.contains("\"/macro-orders\""));
+    assert!(raw_json.contains("\"deprecated\":true"));
+}
+
+#[test]
+fn test_openapi_spec_serialization_html_escape_and_etag_matching() {
+    let spec: OpenApiSpec = OpenApiSpec::new("Orders & <API> \"v2\" 'pro'", "2.1.0")
         .with_description("High-throughput order processing service")
         .with_server("https://api.example.com")
         .with_operation(
@@ -14,15 +139,256 @@ fn test_openapi_spec_serialization_etag_and_docs_wire() {
                 .with_response(200, "Order found")
                 .with_response(404, "Order not found"),
         );
-    let plugin: OpenApiPlugin = OpenApiPlugin::new(OpenApiConfig::from_spec(spec));
-    assert!(plugin.get_spec_etag().starts_with('"'));
+    let config: OpenApiConfig = OpenApiConfig::from_spec(spec)
+        .with_spec_path("/custom/openapi.json")
+        .with_docs_path(Some("/custom/docs".to_owned()));
+    let plugin: OpenApiPlugin = OpenApiPlugin::new(config);
+    let etag: &str = plugin.get_spec_etag();
+    assert!(etag.starts_with('"'));
     let spec_wire: String = String::from_utf8(plugin.get_spec_wire().to_vec()).unwrap();
     assert!(spec_wire.starts_with("HTTP/1.1 200 OK"));
     assert!(spec_wire.contains("\"openapi\":\"3.1.0\""));
-    assert!(spec_wire.contains("Orders API"));
     assert!(spec_wire.contains("/orders/{id}"));
     let docs_wire: String = String::from_utf8(plugin.get_docs_wire().to_vec()).unwrap();
     assert!(docs_wire.starts_with("HTTP/1.1 200 OK"));
     assert!(docs_wire.contains("text/html"));
-    assert!(docs_wire.contains("/openapi.json"));
+    assert!(docs_wire.contains("&amp;"));
+    assert!(docs_wire.contains("&lt;API&gt;"));
+    assert!(docs_wire.contains("&quot;v2&quot;"));
+    assert!(docs_wire.contains("&#39;pro&#39;"));
+    assert!(docs_wire.contains("/custom/openapi.json"));
+    let empty_req: Request = Request::default();
+    assert!(!matches_spec_etag(&empty_req, etag));
+    let mut no_inm_req: Request = Request::default();
+    set_req_headers(&mut no_inm_req, "accept", &["application/json"]);
+    assert!(!matches_spec_etag(&no_inm_req, etag));
+    let mut exact_ws_req: Request = Request::default();
+    let exact_ws_val: String = format!(" \t{etag}\t ");
+    set_req_headers(&mut exact_ws_req, IF_NONE_MATCH, &[exact_ws_val.as_str()]);
+    assert!(matches_spec_etag(&exact_ws_req, etag));
+    let mut wildcard_req: Request = Request::default();
+    set_req_headers(&mut wildcard_req, IF_NONE_MATCH, &[" * "]);
+    assert!(matches_spec_etag(&wildcard_req, etag));
+    let mut only_ws_req: Request = Request::default();
+    set_req_headers(&mut only_ws_req, IF_NONE_MATCH, &[" \t "]);
+    assert!(!matches_spec_etag(&only_ws_req, etag));
+    let mut empty_val_req: Request = Request::default();
+    set_req_headers(&mut empty_val_req, IF_NONE_MATCH, &[""]);
+    assert!(!matches_spec_etag(&empty_val_req, etag));
+    let mut short_req: Request = Request::default();
+    set_req_headers(&mut short_req, IF_NONE_MATCH, &["x"]);
+    assert!(!matches_spec_etag(&short_req, etag));
+    let mut weak_match_req: Request = Request::default();
+    let weak_val: String = format!("W/{etag}");
+    set_req_headers(&mut weak_match_req, IF_NONE_MATCH, &[weak_val.as_str()]);
+    assert!(matches_spec_etag(&weak_match_req, etag));
+    let mut unclosed_quote_req: Request = Request::default();
+    set_req_headers(&mut unclosed_quote_req, IF_NONE_MATCH, &["\"unclosed"]);
+    assert!(!matches_spec_etag(&unclosed_quote_req, etag));
+    let mut single_mismatch_req: Request = Request::default();
+    set_req_headers(
+        &mut single_mismatch_req,
+        IF_NONE_MATCH,
+        &["\"different-etag\""],
+    );
+    assert!(!matches_spec_etag(&single_mismatch_req, etag));
+    let mut comma_match_req: Request = Request::default();
+    let comma_val: String = format!("\"other\", {etag}");
+    set_req_headers(&mut comma_match_req, IF_NONE_MATCH, &[comma_val.as_str()]);
+    assert!(matches_spec_etag(&comma_match_req, etag));
+    let mut multi_header_req: Request = Request::default();
+    set_req_headers(&mut multi_header_req, IF_NONE_MATCH, &["\"other\"", etag]);
+    assert!(matches_spec_etag(&multi_header_req, etag));
+}
+
+#[tokio::test]
+async fn test_openapi_plugin_request_paths_and_global_hook() {
+    let (mut stream, mut client): (Stream, TcpStream) = make_test_stream().await;
+    let mut uninit_ctx: Context = Context::default();
+    assert!(OpenApiPlugin::get().is_none());
+    assert_eq!(
+        OpenapiHook::try_handle_sync(&mut stream, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let uninit_hook: OpenapiHook = OpenapiHook::new(&mut stream, &mut uninit_ctx).await;
+    assert_eq!(
+        uninit_hook.handle(&mut stream, &mut uninit_ctx).await,
+        Status::Continue
+    );
+    let no_docs_plugin: OpenApiPlugin =
+        OpenApiPlugin::new(OpenApiConfig::default().with_docs_path(None));
+    let mut no_docs_ctx: Context = Context::default();
+    no_docs_ctx.get_mut_request().set_method(Method::Get);
+    no_docs_ctx.get_mut_request().set_path("/docs".to_owned());
+    assert_eq!(
+        no_docs_plugin.try_handle_sync_request(&mut no_docs_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        no_docs_plugin
+            .handle_request(&mut stream, &mut no_docs_ctx)
+            .await,
+        Status::Continue
+    );
+    let mut post_ctx: Context = Context::default();
+    post_ctx.get_mut_request().set_method(Method::Post);
+    post_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    assert_eq!(
+        no_docs_plugin.try_handle_sync_request(&mut post_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        no_docs_plugin
+            .handle_request(&mut stream, &mut post_ctx)
+            .await,
+        Status::Continue
+    );
+    let mut head_other_ctx: Context = Context::default();
+    head_other_ctx.get_mut_request().set_method(Method::Head);
+    head_other_ctx
+        .get_mut_request()
+        .set_path("/unrelated".to_owned());
+    assert_eq!(
+        no_docs_plugin.try_handle_sync_request(&mut head_other_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        no_docs_plugin
+            .handle_request(&mut stream, &mut head_other_ctx)
+            .await,
+        Status::Continue
+    );
+    let global: &'static OpenApiPlugin = OpenApiPlugin::init(OpenApiConfig::default());
+    assert!(OpenApiPlugin::get().is_some());
+    let mut spec_200_ctx: Context = Context::default();
+    spec_200_ctx.get_mut_request().set_method(Method::Get);
+    spec_200_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    assert_eq!(
+        OpenapiHook::try_handle_sync(&mut stream, &mut spec_200_ctx),
+        None
+    );
+    let hook_200: OpenapiHook = OpenapiHook::new(&mut stream, &mut spec_200_ctx).await;
+    assert_eq!(
+        hook_200.handle(&mut stream, &mut spec_200_ctx).await,
+        Status::Reject
+    );
+    let resp_200: String = read_available(&mut client).await;
+    assert!(resp_200.starts_with("HTTP/1.1 200 OK"));
+    let mut spec_304_ctx: Context = Context::default();
+    spec_304_ctx.get_mut_request().set_method(Method::Head);
+    spec_304_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    set_req_headers(
+        spec_304_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        &[global.get_spec_etag()],
+    );
+    assert_eq!(
+        OpenapiHook::try_handle_sync(&mut stream, &mut spec_304_ctx),
+        None
+    );
+    let hook_304: OpenapiHook = OpenapiHook::new(&mut stream, &mut spec_304_ctx).await;
+    assert_eq!(
+        hook_304.handle(&mut stream, &mut spec_304_ctx).await,
+        Status::Reject
+    );
+    let resp_304: String = read_available(&mut client).await;
+    assert!(resp_304.starts_with("HTTP/1.1 304 Not Modified"));
+    let mut docs_ctx: Context = Context::default();
+    docs_ctx.get_mut_request().set_method(Method::Get);
+    docs_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_DOCS_PATH.to_owned());
+    assert_eq!(
+        OpenapiHook::try_handle_sync(&mut stream, &mut docs_ctx),
+        None
+    );
+    let hook_docs: OpenapiHook = OpenapiHook::new(&mut stream, &mut docs_ctx).await;
+    assert_eq!(
+        hook_docs.handle(&mut stream, &mut docs_ctx).await,
+        Status::Reject
+    );
+    let resp_docs: String = read_available(&mut client).await;
+    assert!(resp_docs.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_docs.contains("text/html"));
+    let mut miss_docs_ctx: Context = Context::default();
+    miss_docs_ctx.get_mut_request().set_method(Method::Get);
+    miss_docs_ctx
+        .get_mut_request()
+        .set_path("/not-docs".to_owned());
+    assert_eq!(
+        OpenapiHook::try_handle_sync(&mut stream, &mut miss_docs_ctx),
+        Some(Status::Continue)
+    );
+    let mut direct_spec_200_ctx: Context = Context::default();
+    direct_spec_200_ctx
+        .get_mut_request()
+        .set_method(Method::Get);
+    direct_spec_200_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    let _: Option<ArcAnySendSync> = direct_spec_200_ctx
+        .get_mut_attributes()
+        .insert("unrelated".to_owned(), Arc::new(1u8));
+    let direct_hook_1: OpenapiHook = OpenapiHook::new(&mut stream, &mut direct_spec_200_ctx).await;
+    assert_eq!(
+        direct_hook_1
+            .handle(&mut stream, &mut direct_spec_200_ctx)
+            .await,
+        Status::Reject
+    );
+    let direct_resp_1: String = read_available(&mut client).await;
+    assert!(direct_resp_1.starts_with("HTTP/1.1 200 OK"));
+    let mut direct_spec_304_ctx: Context = Context::default();
+    direct_spec_304_ctx
+        .get_mut_request()
+        .set_method(Method::Head);
+    direct_spec_304_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    set_req_headers(
+        direct_spec_304_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        &[global.get_spec_etag()],
+    );
+    let direct_hook_2: OpenapiHook = OpenapiHook::new(&mut stream, &mut direct_spec_304_ctx).await;
+    assert_eq!(
+        direct_hook_2
+            .handle(&mut stream, &mut direct_spec_304_ctx)
+            .await,
+        Status::Reject
+    );
+    let direct_resp_2: String = read_available(&mut client).await;
+    assert!(direct_resp_2.starts_with("HTTP/1.1 304 Not Modified"));
+    let mut direct_docs_ctx: Context = Context::default();
+    direct_docs_ctx.get_mut_request().set_method(Method::Get);
+    direct_docs_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_DOCS_PATH.to_owned());
+    let direct_hook_3: OpenapiHook = OpenapiHook::new(&mut stream, &mut direct_docs_ctx).await;
+    assert_eq!(
+        direct_hook_3
+            .handle(&mut stream, &mut direct_docs_ctx)
+            .await,
+        Status::Reject
+    );
+    let direct_resp_3: String = read_available(&mut client).await;
+    assert!(direct_resp_3.starts_with("HTTP/1.1 200 OK"));
+    let mut direct_miss_ctx: Context = Context::default();
+    direct_miss_ctx.get_mut_request().set_method(Method::Get);
+    direct_miss_ctx
+        .get_mut_request()
+        .set_path("/not-matched".to_owned());
+    let direct_hook_4: OpenapiHook = OpenapiHook::new(&mut stream, &mut direct_miss_ctx).await;
+    assert_eq!(
+        direct_hook_4
+            .handle(&mut stream, &mut direct_miss_ctx)
+            .await,
+        Status::Continue
+    );
 }

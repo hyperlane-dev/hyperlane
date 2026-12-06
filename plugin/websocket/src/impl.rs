@@ -1977,10 +1977,12 @@ impl<B> BroadcastType<B>
 where
     B: BroadcastTypeTrait,
 {
-    /// Slow-path formatter handling non-string identifiers or keys exceeding [`STACK_KEY_BUF_LEN`].
+    /// Slow-path formatter for point-to-point keys exceeding [`STACK_KEY_BUF_LEN`] or non-byte-fast identifiers.
     ///
     /// # Arguments
     ///
+    /// - `&B` - Ordered smaller identifier.
+    /// - `&B` - Ordered larger identifier.
     /// - `F` - Closure receiving the formatted room key.
     ///
     /// # Returns
@@ -1988,60 +1990,63 @@ where
     /// - `R` - Value returned by `op`.
     #[cold]
     #[inline(never)]
-    fn with_key_slow<R, F>(&self, op: F) -> R
+    fn with_pair_key_slow<R, F>(first_key: &B, second_key: &B, op: F) -> R
     where
         F: FnOnce(&str) -> R,
     {
-        match self {
-            BroadcastType::PointToPoint(key1, key2) => {
-                let (first_key, second_key): (&B, &B) = if key1 <= key2 {
-                    (key1, key2)
-                } else {
-                    (key2, key1)
-                };
-                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
-                let mut writer: StackKeyWriter<'_> = StackKeyWriter {
-                    buf: &mut stack,
-                    len: 0,
-                };
-                let fits: bool = writer.write_str(POINT_TO_POINT_PREFIX).is_ok()
-                    && first_key.write_broadcast_key(&mut writer).is_ok()
-                    && writer.write_char('-').is_ok()
-                    && second_key.write_broadcast_key(&mut writer).is_ok();
-                if fits {
-                    let written: usize = writer.len;
-                    if let Ok(key) = from_utf8(&stack[..written]) {
-                        return op(key);
-                    }
-                }
-                let mut key: String = String::with_capacity(STACK_KEY_BUF_LEN * 2);
-                key.push_str(POINT_TO_POINT_PREFIX);
-                let _: fmt::Result = first_key.write_broadcast_key(&mut key);
-                key.push('-');
-                let _: fmt::Result = second_key.write_broadcast_key(&mut key);
-                op(&key)
-            }
-            BroadcastType::PointToGroup(group_key) => {
-                let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
-                let mut writer: StackKeyWriter<'_> = StackKeyWriter {
-                    buf: &mut stack,
-                    len: 0,
-                };
-                let fits: bool = writer.write_str(POINT_TO_GROUP_PREFIX).is_ok()
-                    && group_key.write_broadcast_key(&mut writer).is_ok();
-                if fits {
-                    let written: usize = writer.len;
-                    if let Ok(key) = from_utf8(&stack[..written]) {
-                        return op(key);
-                    }
-                }
-                let mut key: String = String::with_capacity(STACK_KEY_BUF_LEN * 2);
-                key.push_str(POINT_TO_GROUP_PREFIX);
-                let _: fmt::Result = group_key.write_broadcast_key(&mut key);
-                op(&key)
-            }
-            BroadcastType::Unknown => op(EMPTY_STR),
+        let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+        let prefix: &[u8] = POINT_TO_POINT_PREFIX.as_bytes();
+        stack[..prefix.len()].copy_from_slice(prefix);
+        let mut writer: StackKeyWriter<'_> = StackKeyWriter {
+            buf: &mut stack,
+            len: prefix.len(),
+        };
+        let fits: bool = first_key.write_broadcast_key(&mut writer).is_ok()
+            && writer.write_char('-').is_ok()
+            && second_key.write_broadcast_key(&mut writer).is_ok();
+        if fits {
+            let written: usize = writer.len;
+            return op(from_utf8(&stack[..written]).unwrap_or_default());
         }
+        let mut key: String = String::with_capacity(STACK_KEY_BUF_LEN * 2);
+        key.push_str(POINT_TO_POINT_PREFIX);
+        let _: fmt::Result = first_key.write_broadcast_key(&mut key);
+        key.push('-');
+        let _: fmt::Result = second_key.write_broadcast_key(&mut key);
+        op(&key)
+    }
+
+    /// Slow-path formatter for point-to-group keys exceeding [`STACK_KEY_BUF_LEN`] or non-byte-fast identifiers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&B` - Group identifier.
+    /// - `F` - Closure receiving the formatted room key.
+    ///
+    /// # Returns
+    ///
+    /// - `R` - Value returned by `op`.
+    #[cold]
+    #[inline(never)]
+    fn with_group_key_slow<R, F>(group_key: &B, op: F) -> R
+    where
+        F: FnOnce(&str) -> R,
+    {
+        let mut stack: [u8; STACK_KEY_BUF_LEN] = [0u8; STACK_KEY_BUF_LEN];
+        let prefix: &[u8] = POINT_TO_GROUP_PREFIX.as_bytes();
+        stack[..prefix.len()].copy_from_slice(prefix);
+        let mut writer: StackKeyWriter<'_> = StackKeyWriter {
+            buf: &mut stack,
+            len: prefix.len(),
+        };
+        if group_key.write_broadcast_key(&mut writer).is_ok() {
+            let written: usize = writer.len;
+            return op(from_utf8(&stack[..written]).unwrap_or_default());
+        }
+        let mut key: String = String::with_capacity(STACK_KEY_BUF_LEN * 2);
+        key.push_str(POINT_TO_GROUP_PREFIX);
+        let _: fmt::Result = group_key.write_broadcast_key(&mut key);
+        op(&key)
     }
 
     /// Formats this broadcast type's key into a stack buffer when it fits and passes the `&str` to `op`.
@@ -2069,9 +2074,7 @@ where
                     if total <= STACK_KEY_BUF_LEN {
                         stack[..p_len].copy_from_slice(prefix);
                         stack[p_len..total].copy_from_slice(group_bytes);
-                        if let Ok(key) = from_utf8(&stack[..total]) {
-                            return op(key);
-                        }
+                        return op(from_utf8(&stack[..total]).unwrap_or_default());
                     }
                 } else if let Some(written) = group_key.write_broadcast_bytes(&mut stack[p_len..]) {
                     stack[..p_len].copy_from_slice(prefix);
@@ -2079,7 +2082,7 @@ where
                         return op(key);
                     }
                 }
-                self.with_key_slow(op)
+                Self::with_group_key_slow(group_key, op)
             }
             BroadcastType::PointToPoint(key1, key2) => {
                 let (first_key, second_key): (&B, &B) = if key1 <= key2 {
@@ -2102,9 +2105,7 @@ where
                         stack[p1..p2].copy_from_slice(a);
                         stack[p2] = BYTE_DASH;
                         stack[p2 + 1..total].copy_from_slice(b);
-                        if let Ok(key) = from_utf8(&stack[..total]) {
-                            return op(key);
-                        }
+                        return op(from_utf8(&stack[..total]).unwrap_or_default());
                     }
                 } else if let Some(w1) = first_key.write_broadcast_bytes(&mut stack[p1..]) {
                     let p2: usize = p1 + w1;
@@ -2118,7 +2119,7 @@ where
                         }
                     }
                 }
-                self.with_key_slow(op)
+                Self::with_pair_key_slow(first_key, second_key, op)
             }
             BroadcastType::Unknown => op(EMPTY_STR),
         }
@@ -2680,7 +2681,7 @@ impl WsRoomRing {
         }
     }
 
-    /// Reclaims leading frames consumed by every subscriber and releases empty backing storage.
+    /// Reclaims leading frames consumed by every subscriber while retaining bounded ring capacity.
     #[inline]
     fn reclaim_consumed_front(&mut self) {
         let Self {
@@ -2698,8 +2699,8 @@ impl WsRoomRing {
         *head_seq = entries
             .front()
             .map_or(*next_seq, |entry: &WsRoomEntry| entry.seq);
-        if entries.is_empty() && entries.capacity() > 0 {
-            *entries = VecDeque::new();
+        if entries.is_empty() && entries.capacity() > WS_RING_MAX_RETAIN_CAP {
+            entries.shrink_to(WS_RING_MAX_RETAIN_CAP);
         }
     }
 
@@ -2822,6 +2823,14 @@ impl WsRoomRing {
             }
             self.reclaim_consumed_front();
         }
+        let Self {
+            entries: post_entries,
+            subscribers: post_subscribers,
+            ..
+        } = self;
+        if *post_subscribers == 0 && post_entries.capacity() > 0 {
+            *post_entries = VecDeque::new();
+        }
     }
 }
 
@@ -2859,6 +2868,38 @@ impl SparseWsHubInner {
         Self { shards: cloned }
     }
 
+    /// Returns an existing room from `write_map` or inserts a newly created zero-ring room.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut WsShardMap` - Locked writable shard room map.
+    /// - `&str` - Room key.
+    /// - `usize` - Maximum unread message capacity for newly created rooms.
+    ///
+    /// # Returns
+    ///
+    /// - `(Arc<str>, Arc<WsRoom>)` - Existing or newly inserted room key and room handle.
+    pub(crate) fn subscribe_or_insert_in_map(
+        write_map: &mut WsShardMap,
+        key: &str,
+        capacity: usize,
+    ) -> (Arc<str>, Arc<WsRoom>) {
+        if let Some((existing_key, existing_room)) = write_map.get_key_value(key) {
+            return (Arc::clone(existing_key), Arc::clone(existing_room));
+        }
+        let created_key: Arc<str> = Arc::from(key);
+        let created_room: Arc<WsRoom> = Arc::new(WsRoom {
+            subscribers: AtomicUsize::new(0),
+            next_seq: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+            ring: Mutex::new(WsRoomRing::new(capacity)),
+        });
+        let _: Option<Arc<WsRoom>> =
+            write_map.insert(Arc::clone(&created_key), Arc::clone(&created_room));
+        (created_key, created_room)
+    }
+
     /// Subscribes a connection to `key`, creating a zero-ring room on demand.
     ///
     /// # Arguments
@@ -2879,23 +2920,13 @@ impl SparseWsHubInner {
         {
             (Arc::clone(existing_key), Arc::clone(existing_room))
         } else if let Ok(mut write_map) = shard.write() {
-            if let Some((existing_key, existing_room)) = write_map.get_key_value(key) {
-                (Arc::clone(existing_key), Arc::clone(existing_room))
-            } else {
-                let created_key: Arc<str> = Arc::from(key);
-                let created_room: Arc<WsRoom> = Arc::new(WsRoom {
-                    subscribers: AtomicUsize::new(0),
-                    notify: Notify::new(),
-                    ring: Mutex::new(WsRoomRing::new(capacity)),
-                });
-                let _: Option<Arc<WsRoom>> =
-                    write_map.insert(Arc::clone(&created_key), Arc::clone(&created_room));
-                (created_key, created_room)
-            }
+            Self::subscribe_or_insert_in_map(&mut write_map, key, capacity)
         } else {
             let created_key: Arc<str> = Arc::from(key);
             let created_room: Arc<WsRoom> = Arc::new(WsRoom {
                 subscribers: AtomicUsize::new(0),
+                next_seq: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
                 notify: Notify::new(),
                 ring: Mutex::new(WsRoomRing::new(capacity)),
             });
@@ -2965,13 +2996,37 @@ impl SparseWsHubInner {
         let delivered: usize = room
             .ring
             .lock()
-            .map(|mut ring: MutexGuard<'_, WsRoomRing>| ring.push(frame))
+            .map(|mut ring: MutexGuard<'_, WsRoomRing>| {
+                let count: usize = ring.push(frame);
+                if count > 0 {
+                    room.next_seq.store(ring.next_seq, Ordering::Release);
+                }
+                count
+            })
             .unwrap_or(0);
         if delivered > 0 {
             room.notify.notify_waiters();
             return Some(delivered);
         }
         None
+    }
+
+    /// Evicts `key` from its shard map when `room` is still registered and has zero active subscribers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Room key to check for eviction.
+    /// - `&Arc<WsRoom>` - Expected room handle to verify pointer identity before removal.
+    pub(crate) fn evict_room_if_idle(&self, key: &str, room: &Arc<WsRoom>) {
+        let Self { shards } = self;
+        let shard_idx: usize = ws_shard_index(key);
+        if let Ok(mut write_map) = shards[shard_idx].map.write()
+            && let Some(current) = write_map.get(key)
+            && Arc::ptr_eq(current, room)
+            && current.subscribers.load(Ordering::Acquire) == 0
+        {
+            let _: Option<Arc<WsRoom>> = write_map.remove(key);
+        }
     }
 
     /// Counts total active rooms across all shards for diagnostics.
@@ -3086,6 +3141,10 @@ impl SparseWsSubscription {
     #[inline]
     pub(crate) fn try_recv(&mut self) -> Option<WsRoomRecv> {
         let Self { room, cursor, .. } = self;
+        if *cursor >= room.next_seq.load(Ordering::Acquire) && !room.closed.load(Ordering::Acquire)
+        {
+            return None;
+        }
         match room.ring.lock() {
             Ok(mut ring) => ring.try_pop(cursor),
             Err(_) => Some(WsRoomRecv::Closed),
@@ -3160,14 +3219,7 @@ impl Drop for SparseWsSubscription {
         if room.subscribers.fetch_sub(1, Ordering::AcqRel) > 1 {
             return;
         }
-        let shard_idx: usize = ws_shard_index(key);
-        if let Ok(mut write_map) = hub.shards[shard_idx].map.write()
-            && let Some(current) = write_map.get(key.as_ref())
-            && Arc::ptr_eq(current, room)
-            && current.subscribers.load(Ordering::Acquire) == 0
-        {
-            let _: Option<Arc<WsRoom>> = write_map.remove(key.as_ref());
-        }
+        hub.evict_room_if_idle(key.as_ref(), room);
     }
 }
 
@@ -3182,10 +3234,17 @@ impl Clone for WebSocket {
         let Self {
             broadcast_map,
             sparse_hub,
+            has_legacy_rooms,
         } = self;
+        let legacy: bool = has_legacy_rooms.load(Ordering::Acquire);
         Self {
-            broadcast_map: broadcast_map.clone(),
+            broadcast_map: if legacy {
+                broadcast_map.clone()
+            } else {
+                BroadcastMap::default()
+            },
             sparse_hub: sparse_hub.clone(),
+            has_legacy_rooms: AtomicBool::new(legacy),
         }
     }
 }
@@ -3205,6 +3264,7 @@ impl Debug for WebSocket {
         let Self {
             broadcast_map,
             sparse_hub,
+            ..
         } = self;
         formatter
             .debug_struct(WS_DEBUG_STRUCT_NAME)
@@ -3228,6 +3288,61 @@ impl WebSocket {
         Self::default()
     }
 
+    /// Returns a reference to the legacy [`BroadcastMap`], marking legacy room probing active.
+    ///
+    /// # Returns
+    ///
+    /// - `&BroadcastMap<Vec<u8>>` - Reference to the internal legacy broadcast map.
+    #[inline(always)]
+    pub fn get_broadcast_map(&self) -> &BroadcastMap<Vec<u8>> {
+        let Self {
+            broadcast_map,
+            has_legacy_rooms,
+            ..
+        } = self;
+        if !has_legacy_rooms.load(Ordering::Relaxed) {
+            has_legacy_rooms.store(true, Ordering::Release);
+        }
+        broadcast_map
+    }
+
+    /// Returns a mutable reference to the legacy [`BroadcastMap`], marking legacy room probing active.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut BroadcastMap<Vec<u8>>` - Mutable reference to the internal legacy broadcast map.
+    #[inline(always)]
+    pub fn get_mut_broadcast_map(&mut self) -> &mut BroadcastMap<Vec<u8>> {
+        let Self {
+            broadcast_map,
+            has_legacy_rooms,
+            ..
+        } = self;
+        *has_legacy_rooms.get_mut() = true;
+        broadcast_map
+    }
+
+    /// Replaces the internal legacy [`BroadcastMap`], marking legacy room probing active.
+    ///
+    /// # Arguments
+    ///
+    /// - `BroadcastMap<Vec<u8>>` - Replacement broadcast map instance.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Self` - Mutable reference to `self` for chaining.
+    #[inline(always)]
+    pub fn set_broadcast_map(&mut self, val: BroadcastMap<Vec<u8>>) -> &mut Self {
+        let Self {
+            broadcast_map,
+            has_legacy_rooms,
+            ..
+        } = self;
+        *broadcast_map = val;
+        *has_legacy_rooms.get_mut() = true;
+        self
+    }
+
     /// Retrieves the current receiver count for a given broadcast type.
     ///
     /// # Type Parameters
@@ -3249,11 +3364,16 @@ impl WebSocket {
         let Self {
             broadcast_map,
             sparse_hub,
+            has_legacy_rooms,
         } = self;
+        let check_legacy: bool = has_legacy_rooms.load(Ordering::Acquire);
         broadcast_type.with_key(|key: &str| {
-            sparse_hub
-                .receiver_count(key)
-                .saturating_add(broadcast_map.receiver_count(key).unwrap_or(0))
+            let legacy_count: usize = if check_legacy {
+                broadcast_map.receiver_count(key).unwrap_or(0)
+            } else {
+                0
+            };
+            sparse_hub.receiver_count(key).saturating_add(legacy_count)
         })
     }
 
@@ -3305,6 +3425,31 @@ impl WebSocket {
         count.clamp(1, usize::MAX) - 1
     }
 
+    /// Combines sparse-hub and legacy broadcast delivery outcomes into a unified result.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<usize>` - Sparse-hub delivered count if any active sparse subscribers existed.
+    /// - `Result<Option<usize>, SendError<Vec<u8>>>` - Legacy broadcast-map delivery result.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<usize>, SendError<Vec<u8>>>` - Combined delivered count, `None`, or `SendError`.
+    #[inline]
+    pub(crate) fn merge_legacy_send_result(
+        sparse_sent: Option<usize>,
+        legacy_res: Result<Option<usize>, SendError<Vec<u8>>>,
+    ) -> Result<Option<usize>, SendError<Vec<u8>>> {
+        match legacy_res {
+            Ok(Some(legacy_count)) => Ok(Some(sparse_sent.unwrap_or(0) + legacy_count)),
+            Ok(None) => Ok(sparse_sent),
+            Err(err) => match sparse_sent {
+                Some(sparse_count) => Ok(Some(sparse_count)),
+                None => Err(err),
+            },
+        }
+    }
+
     /// Sends raw owned bytes to both the sparse room hub and legacy broadcast map for `key`.
     ///
     /// # Arguments
@@ -3324,20 +3469,13 @@ impl WebSocket {
         let Self {
             broadcast_map,
             sparse_hub,
+            has_legacy_rooms,
         } = self;
         let sparse_sent: Option<usize> = sparse_hub.try_send_payload(key, &data);
-        let legacy_exists: bool = broadcast_map.receiver_count(key).is_some();
-        if !legacy_exists {
+        if !has_legacy_rooms.load(Ordering::Acquire) {
             return Ok(sparse_sent);
         }
-        match broadcast_map.try_send(key, data) {
-            Ok(Some(legacy_count)) => Ok(Some(sparse_sent.unwrap_or(0) + legacy_count)),
-            Ok(None) => Ok(sparse_sent),
-            Err(err) => match sparse_sent {
-                Some(sparse_count) => Ok(Some(sparse_count)),
-                None => Err(err),
-            },
-        }
+        Self::merge_legacy_send_result(sparse_sent, broadcast_map.try_send(key, data))
     }
 
     /// Sends a borrowed payload slice to `key` without cloning when no legacy broadcast channel exists.
@@ -3355,19 +3493,14 @@ impl WebSocket {
         let Self {
             broadcast_map,
             sparse_hub,
+            has_legacy_rooms,
         } = self;
         let sparse_sent: Option<usize> = sparse_hub.try_send_payload(key, data);
-        if broadcast_map.receiver_count(key).is_none() {
+        if !has_legacy_rooms.load(Ordering::Acquire) || broadcast_map.receiver_count(key).is_none()
+        {
             return Ok(sparse_sent);
         }
-        match broadcast_map.try_send(key, data.to_vec()) {
-            Ok(Some(legacy_count)) => Ok(Some(sparse_sent.unwrap_or(0) + legacy_count)),
-            Ok(None) => Ok(sparse_sent),
-            Err(err) => match sparse_sent {
-                Some(sparse_count) => Ok(Some(sparse_count)),
-                None => Err(err),
-            },
-        }
+        Self::merge_legacy_send_result(sparse_sent, broadcast_map.try_send(key, data.to_vec()))
     }
 
     /// Sends data to all active receivers for a given broadcast type.
@@ -3611,14 +3744,15 @@ impl WebSocket {
         let Self {
             broadcast_map,
             sparse_hub,
+            has_legacy_rooms,
         } = self;
-        let legacy_choice: Option<(String, Receiver<Vec<u8>>)> =
-            broadcast_type.with_key(|key: &str| {
+        if has_legacy_rooms.load(Ordering::Acquire)
+            && let Some((legacy_key, legacy_rx)) = broadcast_type.with_key(|key: &str| {
                 broadcast_map
                     .subscribe(key)
                     .map(|rx: Receiver<Vec<u8>>| (key.to_owned(), rx))
-            });
-        if let Some((legacy_key, legacy_rx)) = legacy_choice {
+            })
+        {
             drop(broadcast_type);
             Box::pin(self.run_legacy_connection(
                 stream,
@@ -3656,10 +3790,14 @@ impl WebSocket {
                     self.try_send_by_key(&sub.key, body);
             }
         }
-        let key: Arc<str> = Arc::clone(&sub.key);
-        drop(sub);
-        if broadcast_map.receiver_count(key.as_ref()) == Some(0) {
-            let _: Option<Broadcast<Vec<u8>>> = broadcast_map.unsubscribe(key.as_ref());
+        if has_legacy_rooms.load(Ordering::Acquire) {
+            let key: Arc<str> = Arc::clone(&sub.key);
+            drop(sub);
+            if broadcast_map.receiver_count(key.as_ref()) == Some(0) {
+                let _: Option<Broadcast<Vec<u8>>> = broadcast_map.unsubscribe(key.as_ref());
+            }
+        } else {
+            drop(sub);
         }
         stream.set_closed(true);
     }
@@ -3694,6 +3832,7 @@ impl WebSocketPlugin {
     /// # Returns
     ///
     /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         WEBSOCKET_PLUGIN.get()
     }
@@ -3703,7 +3842,9 @@ impl WebSocketPlugin {
     /// # Returns
     ///
     /// - `&WebSocket` - Shared WebSocket hub.
+    #[inline(always)]
     pub fn get_websocket(&self) -> &WebSocket {
-        &self.websocket
+        let Self { websocket } = self;
+        websocket
     }
 }

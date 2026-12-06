@@ -77,11 +77,8 @@ fn group_rows(rows: Vec<MeasurementRow>) -> Cells {
 ///
 /// # Returns
 ///
-/// - `f64` - The median, or zero for an empty slice.
+/// - `f64` - The median.
 fn median(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
     let mut sorted: Vec<f64> = values.to_vec();
     sorted.sort_by(|first: &f64, second: &f64| first.total_cmp(second));
     let middle: usize = sorted.len() / 2;
@@ -101,18 +98,12 @@ fn median(values: &[f64]) -> f64 {
 ///
 /// # Returns
 ///
-/// - `(f64, f64)` - The minimum and maximum, or zeroes for an empty slice.
+/// - `(f64, f64)` - The minimum and maximum.
 fn extrema(values: &[f64]) -> (f64, f64) {
-    let Some(first) = values.first() else {
-        return (0.0, 0.0);
-    };
-    let mut minimum: f64 = *first;
-    let mut maximum: f64 = *first;
-    for value in values.iter().copied() {
-        minimum = minimum.min(value);
-        maximum = maximum.max(value);
-    }
-    (minimum, maximum)
+    values.iter().copied().fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(minimum, maximum): (f64, f64), value: f64| (minimum.min(value), maximum.max(value)),
+    )
 }
 
 /// Formats one variant's absolute measurements.
@@ -234,9 +225,7 @@ pub fn render_report(path: &Path) -> Result<String, String> {
             cell.protocol, cell.mode, cell.connections
         ));
         for variant in [BASELINE_VARIANT, CANDIDATE_VARIANT, CONTROL_VARIANT] {
-            if let Some(results) = variants.get(variant)
-                && !results.is_empty()
-            {
+            if let Some(results) = variants.get(variant) {
                 report.push_str(&describe(variant, results));
             }
         }

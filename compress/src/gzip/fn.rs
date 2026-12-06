@@ -11,8 +11,7 @@ use super::*;
 ///
 /// - `Option<usize>` - Byte offset where the raw DEFLATE stream begins, or `None` if malformed.
 fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
-    let header_end: usize = offset.checked_add(GZIP_HEADER_LEN)?;
-    if header_end > data.len() {
+    if data.len() - offset < GZIP_HEADER_LEN {
         return None;
     }
     if data[offset] != GZIP_ID1
@@ -25,29 +24,28 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
     if flags & GZIP_FLAG_RESERVED != 0 {
         return None;
     }
-    let mut pos: usize = header_end;
+    let mut pos: usize = offset + GZIP_HEADER_LEN;
     if flags & GZIP_FLAG_FEXTRA != 0 {
-        let len_end: usize = pos.checked_add(2)?;
-        if len_end > data.len() {
+        if data.len() - pos < 2 {
             return None;
         }
         let extra_len: usize = usize::from(u16::from_le_bytes([data[pos], data[pos + 1]]));
-        pos = len_end.checked_add(extra_len)?;
-        if pos > data.len() {
+        pos += 2;
+        if data.len() - pos < extra_len {
             return None;
         }
+        pos += extra_len;
     }
     if flags & GZIP_FLAG_FNAME != 0 {
         let nul_offset: usize = data[pos..].iter().position(|byte: &u8| *byte == 0)?;
-        pos = pos.checked_add(nul_offset)?.checked_add(1)?;
+        pos += nul_offset + 1;
     }
     if flags & GZIP_FLAG_FCOMMENT != 0 {
         let nul_offset: usize = data[pos..].iter().position(|byte: &u8| *byte == 0)?;
-        pos = pos.checked_add(nul_offset)?.checked_add(1)?;
+        pos += nul_offset + 1;
     }
     if flags & GZIP_FLAG_FHCRC != 0 {
-        let crc_end: usize = pos.checked_add(2)?;
-        if crc_end > data.len() {
+        if data.len() - pos < 2 {
             return None;
         }
         let mut header_crc: Crc = Crc::new();
@@ -56,7 +54,7 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
         if stored_crc != header_crc.sum() as u16 {
             return None;
         }
-        pos = crc_end;
+        pos += 2;
     }
     Some(pos)
 }
@@ -76,15 +74,14 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
 #[inline]
 pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
-    let start_len: usize = out.len();
-    out.reserve(data.len().saturating_add(framing_overhead));
+    let reserve_hint: usize = (data.len() >> 1)
+        .saturating_add(framing_overhead)
+        .max(framing_overhead.saturating_add(64));
+    out.reserve(reserve_hint);
     out.extend_from_slice(&GZIP_DEFAULT_HEADER);
     let mut crc: Crc = Crc::new();
     crc.update(data);
-    if !deflate::compress_raw_into(data, out) {
-        out.truncate(start_len);
-        return false;
-    }
+    deflate::compress_raw_into(data, out);
     out.extend_from_slice(&crc.sum().to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     true
@@ -108,15 +105,12 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 ///   is returned.
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
-    let initial_capacity: usize = data
-        .len()
+    let initial_capacity: usize = (data.len() >> 1)
         .saturating_add(framing_overhead)
         .min(buffer_size.max(framing_overhead))
-        .max(framing_overhead);
+        .max(framing_overhead.saturating_add(64));
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
-    if !encode_into(data, &mut out) {
-        return Cow::Owned(Vec::new());
-    }
+    let _: bool = encode_into(data, &mut out);
     Cow::Owned(out)
 }
 
@@ -175,12 +169,10 @@ pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
             return Cow::Owned(Vec::new());
         };
         let trailer_start: usize = deflate_start + consumed;
-        let Some(trailer_end) = trailer_start.checked_add(GZIP_TRAILER_LEN) else {
-            return Cow::Owned(Vec::new());
-        };
-        if trailer_end > data_len {
+        if data_len - trailer_start < GZIP_TRAILER_LEN {
             return Cow::Owned(Vec::new());
         }
+        let trailer_end: usize = trailer_start + GZIP_TRAILER_LEN;
         let expected_crc: u32 = u32::from_le_bytes([
             data[trailer_start],
             data[trailer_start + 1],

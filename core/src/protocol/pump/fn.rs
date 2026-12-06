@@ -125,41 +125,6 @@ pub(crate) fn return_target_buffer(mut buffer: String) {
     });
 }
 
-/// Takes a recycled route parameter key/value pair from the worker-local pool.
-///
-/// # Returns
-///
-/// - `(String, String)` - A pair of cleared strings retaining previous capacity.
-pub(crate) fn take_route_param_entry() -> (String, String) {
-    ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
-        let mut pair: (String, String) = pool.borrow_mut().pop().unwrap_or_default();
-        pair.0.clear();
-        pair.1.clear();
-        pair
-    })
-}
-
-/// Returns a route parameter key/value pair to the worker-local pool.
-///
-/// # Arguments
-///
-/// - `(String, String)` - The key/value strings to recycle.
-pub(crate) fn return_route_param_entry(mut pair: (String, String)) {
-    if pair.0.capacity() > MAX_POOLED_STRING_CAPACITY
-        || pair.1.capacity() > MAX_POOLED_STRING_CAPACITY
-    {
-        return;
-    }
-    pair.0.clear();
-    pair.1.clear();
-    ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
-        let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
-        if pool.len() < MAX_POOLED_PROTOCOL_HEADERS {
-            pool.push(pair);
-        }
-    });
-}
-
 /// Returns multiple drained route parameter pairs in a single thread-local borrow.
 ///
 /// # Arguments
@@ -245,23 +210,16 @@ where
 {
     let mut deadline: Pin<&mut Option<Sleep>> = pin!(None);
     poll_fn(|context: &mut task::Context<'_>| {
-        if deadline.is_none() {
-            if let Poll::Ready(value) = future.as_mut().poll(context) {
-                return Poll::Ready(Some(value));
-            }
-            deadline.set(Some(sleep(duration)));
-            if let Some(timer) = deadline.as_mut().as_pin_mut()
-                && timer.poll(context).is_ready()
-            {
-                return Poll::Ready(None);
-            }
-            return Poll::Pending;
-        }
         if let Poll::Ready(value) = future.as_mut().poll(context) {
             return Poll::Ready(Some(value));
         }
-        if let Some(timer) = deadline.as_mut().as_pin_mut()
-            && timer.poll(context).is_ready()
+        if deadline.is_none() {
+            deadline.set(Some(sleep(duration)));
+        }
+        if deadline
+            .as_mut()
+            .as_pin_mut()
+            .is_some_and(|timer: Pin<&mut Sleep>| timer.poll(context).is_ready())
         {
             return Poll::Ready(None);
         }

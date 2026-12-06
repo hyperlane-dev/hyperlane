@@ -3,9 +3,17 @@ use super::*;
 /// A pooled slice wrapper backed by a reusable `Vec<T>` for Brotli allocator traits.
 pub(crate) struct PooledSlice<T>(pub(crate) Vec<T>);
 
-/// Zero-sized Brotli allocator backed by a thread-local typed buffer pool.
-#[derive(Default)]
-pub(crate) struct BrotliTlAlloc;
+/// Borrowed Brotli encoder allocator backed by a stable thread-local buffer pool pointer.
+pub(crate) struct BrotliPoolPtr {
+    /// Non-null pointer to the exclusively borrowed thread-local [`BrotliBufferPool`].
+    pub(crate) pool: *mut BrotliBufferPool,
+}
+
+/// Borrowed typed Brotli allocator backed by a single already-borrowed free-list.
+pub(crate) struct TypedPoolAlloc<'a, T> {
+    /// Mutable handle to the typed buffer free-list.
+    pub(crate) list: &'a mut Vec<Vec<T>>,
+}
 
 /// Thread-local typed buffer pools recycled across Brotli encode and decode calls.
 #[derive(Default)]
@@ -50,5 +58,14 @@ pub(crate) struct BrotliBufferPool {
     pub(crate) buf_huffman_code: Vec<Vec<HuffmanCode>>,
 }
 
-/// RAII guard that destroys a `BrotliEncoderStateStruct` on drop so all buffers return to the pool.
-pub(crate) struct BrotliEncoderGuard(pub(crate) BrotliEncoderStateStruct<BrotliTlAlloc>);
+/// Combined thread-local Brotli workspace holding buffer pools, reusable H4 hasher, and scratch buffers.
+pub(crate) struct BrotliWorkspace {
+    /// Heap-pinned typed free-lists reused across encode and decode calls.
+    pub(crate) pool: Box<BrotliBufferPool>,
+    /// Cached H4 encoder hasher avoiding repeated 512 KiB table zeroing across small/medium payloads.
+    pub(crate) cached_hasher: UnionHasher<BrotliPoolPtr>,
+    /// Streaming output scratch buffer for Brotli encoding.
+    pub(crate) encode_scratch: Box<[u8]>,
+    /// Streaming output scratch buffer for Brotli decoding.
+    pub(crate) decode_scratch: Box<[u8]>,
+}

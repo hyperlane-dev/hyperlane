@@ -1,4 +1,4 @@
-name: Performance
+name: performance
 
 on:
   push:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   measure:
-    name: Measure
+    name: measure
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -30,17 +30,17 @@ jobs:
       PERF_ROOT: ${{ github.workspace }}/performance
       PERF_COOLDOWN_SHORT: '20'
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Install rust-toolchain
+      - name: install rust-toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
 
-      - name: Resolve the baseline
+      - name: resolve the baseline
         id: baseline
         run: |
           set -e
@@ -48,14 +48,14 @@ jobs:
           echo "Baseline commit: $BASE"
           echo "base=$BASE" >> $GITHUB_OUTPUT
 
-      - name: Build the baseline context
+      - name: build the baseline context
         run: |
           set -e
           mkdir -p "${{ runner.temp }}/baseline"
           git archive "${{ steps.baseline.outputs.base }}" | tar -x -C "${{ runner.temp }}/baseline"
           ls "${{ runner.temp }}/baseline"
 
-      - name: Build the images
+      - name: build the images
         run: |
           set -e
           cargo fetch
@@ -63,18 +63,18 @@ jobs:
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- build candidate .
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- build baseline "${{ runner.temp }}/baseline"
 
-      - name: Measure
+      - name: measure
         run: |
           set -e
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- bench candidate baseline
 
-      - name: Report
+      - name: report
         run: |
           set -e
           set -o pipefail
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- report | tee "${{ github.workspace }}/performance/results/report.txt"
 
-      - name: Upload the measurements
+      - name: upload the measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:

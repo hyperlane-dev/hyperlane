@@ -47,13 +47,12 @@ impl ShutdownConfig {
 /// Drop implementation for [`ShutdownGuard`].
 impl Drop for ShutdownGuard {
     /// Decrements the owning shard's lock-free in-flight counter and wakes drain waiters upon reaching zero.
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         let Self { shard } = self;
         let prev: usize = shard.state.fetch_sub(1, Ordering::Release);
         if prev == (SHUTDOWN_BIT | 1) {
-            fence(Ordering::SeqCst);
-            shard.core.drained_notify.notify_waiters();
+            notify_drained_cold(&shard.core);
         }
     }
 }
@@ -147,7 +146,7 @@ impl ShutdownCoordinator {
     /// # Returns
     ///
     /// - `&ShutdownConfig` - Active configuration.
-    #[inline]
+    #[inline(always)]
     pub fn get_config(&self) -> &ShutdownConfig {
         let Self { inner } = self;
         &inner.core.config
@@ -158,7 +157,7 @@ impl ShutdownCoordinator {
     /// # Returns
     ///
     /// - `bool` - `true` once shutdown has started.
-    #[inline]
+    #[inline(always)]
     pub fn is_shutting_down(&self) -> bool {
         let Self { inner } = self;
         inner.core.shards_armed.load(Ordering::Acquire)
@@ -184,19 +183,15 @@ impl ShutdownCoordinator {
     /// # Returns
     ///
     /// - `Option<ShutdownGuard>` - Active guard, or `None` once shutdown has been triggered.
-    #[inline]
+    #[inline(always)]
     pub fn enter(&self) -> Option<ShutdownGuard> {
         let Self { inner } = self;
         let shard: &Arc<ShutdownShard> = &inner.shards[shutdown_shard_index()];
-        if (shard.state.load(Ordering::Relaxed) & SHUTDOWN_BIT) != 0 {
-            return None;
-        }
         let prev: usize = shard.state.fetch_add(1, Ordering::Acquire);
         if (prev & SHUTDOWN_BIT) != 0 {
             let undo: usize = shard.state.fetch_sub(1, Ordering::Release);
             if undo == (SHUTDOWN_BIT | 1) {
-                fence(Ordering::SeqCst);
-                shard.core.drained_notify.notify_waiters();
+                notify_drained_cold(&shard.core);
             }
             return None;
         }
@@ -217,9 +212,8 @@ impl ShutdownCoordinator {
             total_in_flight = total_in_flight.saturating_add(prev & IN_FLIGHT_MASK);
         }
         inner.core.shards_armed.store(true, Ordering::Release);
-        if !inner.core.triggered.swap(true, Ordering::AcqRel) {
-            inner.core.shutdown_notify.notify_waiters();
-        }
+        inner.core.triggered.store(true, Ordering::Release);
+        inner.core.shutdown_notify.notify_waiters();
         if total_in_flight == 0 {
             inner.core.drained_notify.notify_waiters();
         }
@@ -228,9 +222,6 @@ impl ShutdownCoordinator {
     /// Waits asynchronously until [`ShutdownCoordinator::trigger`] is invoked.
     pub async fn wait_triggered(&self) {
         let Self { inner } = self;
-        if inner.core.triggered.load(Ordering::Acquire) {
-            return;
-        }
         let mut notified: Pin<&mut Notified<'_>> = pin!(inner.core.shutdown_notify.notified());
         notified.as_mut().enable();
         if inner.core.triggered.load(Ordering::Acquire) {
@@ -313,13 +304,7 @@ impl ShutdownCoordinator {
             let handle_sigterm: bool = coordinator.get_config().get_handle_sigterm();
             select! {
                 _ = coordinator.wait_triggered() => {}
-                _ = async {
-                    if handle_sigint {
-                        let _: io::Result<()> = ctrl_c().await;
-                    } else {
-                        pending::<()>().await;
-                    }
-                } => {}
+                _ = ctrl_c(), if handle_sigint => {}
                 _ = wait_sigterm(handle_sigterm) => {}
             }
             coordinator.execute_shutdown(Some(control)).await
@@ -347,6 +332,7 @@ impl ShutdownPlugin {
     /// # Returns
     ///
     /// - `Option<&'static Self>` - Reference to the global plugin, or `None`.
+    #[inline(always)]
     pub fn get() -> Option<&'static Self> {
         SHUTDOWN_PLUGIN.get()
     }
@@ -356,6 +342,7 @@ impl ShutdownPlugin {
     /// # Returns
     ///
     /// - `&ShutdownCoordinator` - Active shutdown coordinator.
+    #[inline(always)]
     pub fn get_coordinator(&self) -> &ShutdownCoordinator {
         &self.coordinator
     }

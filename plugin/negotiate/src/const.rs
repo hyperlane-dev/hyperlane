@@ -49,13 +49,6 @@ pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
 /// Maximum input length delegated directly to stack-buffered `XxHash3_64`.
 pub(crate) const XXH3_SHORT_LIMIT: usize = 128;
 
-/// Whether ARM64 little-endian NEON acceleration is available at compile time.
-pub(crate) const USE_AARCH64_NEON: bool = cfg!(all(
-    target_arch = "aarch64",
-    target_feature = "neon",
-    target_endian = "little"
-));
-
 /// Maximum input length handled by the XXH3 medium-key algorithm.
 pub(crate) const XXH3_MID_LIMIT: usize = 240;
 

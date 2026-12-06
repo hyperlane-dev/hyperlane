@@ -59,3 +59,72 @@ impl ServerHook for TestWsEchoHook {
         Status::Continue
     }
 }
+
+impl ServerHook for TestWsRejectHook {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, ctx: &mut Context) -> Status {
+        let body: Vec<u8> = ctx.get_request().get_body().clone();
+        ctx.get_mut_response().set_body(body);
+        Status::Reject
+    }
+}
+
+impl ServerHook for TestWsGoodbyeHook {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, ctx: &mut Context) -> Status {
+        ctx.get_mut_response().set_body(b"bye");
+        Status::Continue
+    }
+}
+
+impl ServerHook for TestWsBreakLegacySendHook {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, ctx: &mut Context) -> Status {
+        if let Some(ws) = ctx.try_get_attribute::<Arc<WebSocket>, _>("ws")
+            && let Some(key) = ctx.try_get_attribute::<String, _>("key")
+        {
+            let _: Option<Broadcast<Vec<u8>>> = ws.get_broadcast_map().unsubscribe(&key);
+            let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+            drop(dead_rx);
+        }
+        ctx.get_mut_response().set_body(b"boom");
+        Status::Continue
+    }
+}
+
+impl ServerHook for TestWsBreakSparseSendHook {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, ctx: &mut Context) -> Status {
+        if let Some(ws) = ctx.try_get_attribute::<Arc<WebSocket>, _>("ws")
+            && let Some(key) = ctx.try_get_attribute::<String, _>("key")
+        {
+            if let Some(hub) = ws.sparse_hub.inner.get() {
+                let idx: usize = ws_shard_index(&key);
+                if let Ok(map) = hub.shards[idx].map.read()
+                    && let Some(room) = map.get(key.as_str())
+                {
+                    room.closed.store(true, Ordering::Release);
+                    if let Ok(mut ring) = room.ring.lock() {
+                        ring.closed = true;
+                    }
+                }
+            }
+            let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+            drop(dead_rx);
+        }
+        ctx.get_mut_response().set_body(b"boom");
+        Status::Continue
+    }
+}

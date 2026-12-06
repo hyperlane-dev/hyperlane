@@ -47,7 +47,7 @@ pub(crate) struct FxHasher {
 }
 
 /// Cache-line-aligned SSE topic shard avoiding cross-thread false sharing.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct SseShard {
     /// Per-shard read-write lock guarding active topic states.
     pub(crate) map: RwLock<SseShardMap>,
@@ -75,6 +75,8 @@ pub(crate) struct SseRingEntry {
 pub(crate) struct SseTopicRing {
     /// Unread live entries (`VecDeque::new()` — zero heap bytes when idle or fully drained).
     pub(crate) entries: VecDeque<SseRingEntry>,
+    /// Lazily grown bounded FIFO replay buffer storing `(sequence_id, shared_event)`.
+    pub(crate) replay: SseReplayQueue,
     /// Sequence number of `entries.front()`, or `next_seq` when empty.
     pub(crate) head_seq: u64,
     /// Next sequence number assigned on publish.
@@ -107,12 +109,14 @@ pub(crate) struct SseScratchBuf {
 pub(crate) struct TopicState {
     /// Lock-free active subscriber count avoiding ring lock probes when no subscribers exist.
     pub(crate) subscribers: AtomicUsize,
+    /// Lock-free published sequence watermark allowing `try_recv_live` to skip mutex locks when caught up.
+    pub(crate) next_seq: AtomicU64,
+    /// Lock-free topic-closed flag mirroring `SseTopicRing::closed`.
+    pub(crate) closed: AtomicBool,
     /// Zero-allocation intrusive waiter list waking idle subscribers on publish or topic close.
     pub(crate) notify: Notify,
-    /// Lazily allocated, auto-reclaiming bounded live delivery ring.
+    /// Single mutex protecting both the live delivery ring and bounded replay buffer.
     pub(crate) ring: Mutex<SseTopicRing>,
-    /// Lazily grown bounded FIFO replay buffer storing `(sequence_id, shared_event)`.
-    pub(crate) replay: Mutex<SseReplayQueue>,
 }
 
 /// Shared sharded interior state of an [`SseHub`].

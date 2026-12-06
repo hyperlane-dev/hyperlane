@@ -30,7 +30,8 @@ pub fn build_server_tls_config(
     let private_key: PrivateKeyDer<'static> =
         PrivateKeyDer::from_pem_file(tls.get_private_key_path())
             .map_err(|error: pem::Error| ServerError::Tls(tls_error_string(&error)))?;
-    let mut provider: CryptoProvider = default_provider();
+    let mut provider: CryptoProvider =
+        (**rustls::ServerConfig::builder().crypto_provider()).clone();
     let preferred_suites: [SupportedCipherSuite; 9] = [
         TLS13_AES_128_GCM_SHA256,
         TLS13_AES_256_GCM_SHA384,
@@ -53,9 +54,7 @@ pub fn build_server_tls_config(
     server_config.alpn_protocols = vec![alpn.to_vec()];
     server_config.ignore_client_order = true;
     server_config.session_storage = ServerSessionMemoryCache::new(8192);
-    if let Ok(ticketer) = Ticketer::new() {
-        server_config.ticketer = ticketer;
-    }
+    server_config.ticketer = Ticketer::new().unwrap_or(server_config.ticketer);
     Ok(Arc::new(server_config))
 }
 
@@ -98,6 +97,28 @@ pub fn build_quic_tls_config(
 ) -> Result<Arc<rustls::ServerConfig>, Box<ServerError>> {
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13];
     build_server_tls_config(tls, ServerProtocol::Http3.get_alpn_protocol(), versions)
+}
+
+/// Builds a QUIC server configuration from an already validated rustls server configuration.
+///
+/// # Arguments
+///
+/// - `Arc<rustls::ServerConfig>` - Validated rustls server configuration.
+///
+/// # Returns
+///
+/// - `Result<Arc<QuicServerConfig>, Box<ServerError>>` - The QUIC server configuration, or
+///   a TLS error when no QUIC initial cipher suite is enabled.
+pub(crate) fn build_quic_server_config(
+    tls_config: Arc<rustls::ServerConfig>,
+) -> Result<Arc<QuicServerConfig>, Box<ServerError>> {
+    QuicServerConfig::try_from(tls_config)
+        .map(Arc::new)
+        .map_err(|error: NoInitialCipherSuite| {
+            Box::new(ServerError::Tls(format!(
+                "no compatible cipher suite for quic: {error}"
+            )))
+        })
 }
 
 /// Renders a PEM error into the server error payload.

@@ -532,12 +532,11 @@ impl Response {
         while values.len() > 1 {
             values.pop_back();
         }
-        if values.is_empty() {
-            values.push_back(String::new());
-        }
         if let Some(slot) = values.front_mut() {
             slot.clear();
-            slot.push_str(value.as_ref());
+            slot.push_str(value);
+        } else {
+            values.push_back(value.to_owned());
         }
         self.get_mut_headers().insert(name, values);
         self
@@ -995,11 +994,9 @@ impl Response {
             // replaced, so a response that announces the same status over and
             // over stops allocating for it.
             let phrase: &'static str = HttpStatus::phrase_ref(status_code);
-            if self.get_reason_phrase().as_str() != phrase {
-                let stored: &mut String = self.get_mut_reason_phrase();
-                stored.clear();
-                stored.push_str(phrase);
-            }
+            let stored: &mut String = self.get_mut_reason_phrase();
+            stored.clear();
+            stored.push_str(phrase);
         }
         if INCLUDE_BODY
             && self.get_headers().is_empty()
@@ -1110,14 +1107,13 @@ impl Response {
                 }
                 12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
                     has_content_type = true;
-                    if let Some(value) = values.back() {
-                        is_event_stream = value
-                            .split(SEMICOLON)
-                            .next()
-                            .unwrap_or(EMPTY_STR)
-                            .trim()
-                            .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
-                    }
+                    let value: &String = &values[values.len() - 1];
+                    is_event_stream = value
+                        .split(SEMICOLON)
+                        .next()
+                        .unwrap_or(EMPTY_STR)
+                        .trim()
+                        .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
                 }
                 16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
                     compress_type = values
@@ -1364,7 +1360,7 @@ impl Response {
             for (key, value) in pairs {
                 let (mut name, mut values): (String, VecDeque<String>) = pool
                     .pop()
-                    .unwrap_or_else(|| (String::new(), VecDeque::new()));
+                    .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
                 name.clear();
                 name.push_str(key);
                 if values.len() == 1 {

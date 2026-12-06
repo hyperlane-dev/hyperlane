@@ -22,11 +22,17 @@ pub const GRPC_FRAME_HEADER_LEN: usize = 5;
 /// Default decompression scratch buffer size.
 pub(crate) const GRPC_DECOMPRESS_BUF_SIZE: usize = 4096;
 
-/// Fast-path stack buffer capacity for direct HTTP/1.1 gRPC wire assembly of small messages.
-pub(crate) const GRPC_WIRE_FAST_STACK_CAP: usize = 512;
+/// Compact stack buffer capacity for direct HTTP/1.1 gRPC wire assembly keeping futures inline.
+pub(crate) const GRPC_WIRE_STACK_CAP: usize = 256;
 
-/// Stack buffer capacity for direct HTTP/1.1 gRPC wire assembly without heap allocation.
-pub(crate) const GRPC_WIRE_STACK_CAP: usize = 4096;
+/// First RFC 1952 gzip magic header byte (`0x1f`).
+pub(crate) const GZIP_MAGIC_0: u8 = 0x1f;
+
+/// Second RFC 1952 gzip magic header byte (`0x8b`).
+pub(crate) const GZIP_MAGIC_1: u8 = 0x8b;
+
+/// Minimum byte length of a valid RFC 1952 gzip member (10-byte header + 8-byte trailer).
+pub(crate) const GZIP_MIN_LEN: usize = 18;
 
 /// Maximum registered method count scanned linearly in [`GrpcRouter`] before hashing.
 pub(crate) const GRPC_SMALL_METHODS_LIMIT: usize = 4;
@@ -49,10 +55,6 @@ pub(crate) const GRPC_LEN_STACK_BUF: usize = 20;
 /// Prebuilt HTTP/1.1 gRPC response wire prefix up to the `grpc-status` code.
 pub(crate) const GRPC_WIRE_PREFIX: &[u8] =
     b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-type: application/grpc\r\ngrpc-status: ";
-
-/// Prebuilt HTTP/2 gRPC response wire prefix up to the `grpc-status` code.
-pub(crate) const GRPC_WIRE_H2_PREFIX: &[u8] =
-    b"HTTP/2 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: ";
 
 /// Prebuilt HTTP/1.1 header segment introducing `content-length`.
 pub(crate) const GRPC_WIRE_CL: &[u8] = b"\r\ncontent-length: ";

@@ -8,29 +8,34 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The path to import anonymously.
-/// - `TokenStream` - The function item to be modified.
+/// - `proc_macro2::TokenStream` - The path to import anonymously.
+/// - `proc_macro2::TokenStream` - The function item to be modified.
 ///
 /// # Returns
 ///
-/// Returns the expanded `TokenStream` with the anonymous import injected.
-pub(crate) fn import_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let path: Path = match parse(attr) {
+/// - `proc_macro2::TokenStream` - Returns the expanded `TokenStream` with the anonymous import injected.
+pub(crate) fn import_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let path: Path = match parse2(attr) {
         Ok(path) => path,
-        Err(error) => return error.to_compile_error().into(),
+        Err(error) => return error.to_compile_error(),
     };
-    let input_fn: ItemFn = parse_macro_input!(item as ItemFn);
+    let input_fn: ItemFn = match parse2(item) {
+        Ok(item) => item,
+        Err(error) => return error.to_compile_error(),
+    };
     let attrs: &Vec<Attribute> = &input_fn.attrs;
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let stmts: &Vec<Stmt> = &input_fn.block.stmts;
-    let gen_code: proc_macro2::TokenStream = quote! {
+    quote! {
         #(#attrs)*
         #vis #sig {
             #[allow(unused_imports)]
             use #path as _;
             #(#stmts)*
         }
-    };
-    gen_code.into()
+    }
 }

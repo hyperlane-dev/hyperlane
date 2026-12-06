@@ -35,8 +35,6 @@ pub(crate) fn prepare_h2_request(
     let mut host_count: usize = 0;
     let mut host_val: Option<&str> = None;
     let mut host_invalid: bool = false;
-    let mut colon_authority_val: Option<&str> = None;
-    let mut colon_authority_invalid: bool = false;
     let mut header_count: usize = 0;
     let mut header_error: Option<RequestError> = None;
     let target_headers: &mut RequestHeaders = request.get_mut_headers();
@@ -47,18 +45,6 @@ pub(crate) fn prepare_h2_request(
             let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
             for (name, value) in parts.headers.iter() {
                 let key: &str = name.as_str();
-                if key.starts_with(PSEUDO_HEADER_PREFIX) {
-                    if key == COLON_AUTHORITY
-                        && colon_authority_val.is_none()
-                        && !colon_authority_invalid
-                    {
-                        match value.to_str() {
-                            Ok(val) => colon_authority_val = Some(val),
-                            Err(_) => colon_authority_invalid = true,
-                        }
-                    }
-                    continue;
-                }
                 if is_forbidden_h2_header(key, value.as_bytes()) {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
@@ -72,8 +58,8 @@ pub(crate) fn prepare_h2_request(
                         match value.to_str() {
                             Ok(val_str) => match parse_ascii_length(val_str) {
                                 Ok(parsed) => {
-                                    if parsed > max_body_size
-                                        && max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                                        && parsed > max_body_size
                                     {
                                         cl_error = Some(RequestError::ContentLengthTooLarge(
                                             HttpStatus::PayloadTooLarge,
@@ -113,8 +99,8 @@ pub(crate) fn prepare_h2_request(
                     continue;
                 };
                 header_count += 1;
-                if header_count > max_header_count
-                    && max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
+                if max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
+                    && header_count > max_header_count
                 {
                     if header_error.is_none() {
                         header_error = Some(RequestError::TooManyHeaders(
@@ -123,16 +109,16 @@ pub(crate) fn prepare_h2_request(
                     }
                     continue;
                 }
-                if key.len() > max_header_key_size
-                    && max_header_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
+                if max_header_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
+                    && key.len() > max_header_key_size
                 {
                     if header_error.is_none() {
                         header_error = Some(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
                     }
                     continue;
                 }
-                if val_str.len() > max_header_value_size
-                    && max_header_value_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
+                if max_header_value_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
+                    && val_str.len() > max_header_value_size
                 {
                     if header_error.is_none() {
                         header_error =
@@ -155,7 +141,7 @@ pub(crate) fn prepare_h2_request(
     write_request_target(raw_path, raw_query, target);
     let max_path_size: usize = config.get_max_path_size();
     let mut deferred_error: Option<RequestError> =
-        if target.len() > max_path_size && max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
+        if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
             Some(RequestError::PathTooLong(HttpStatus::URITooLong))
         } else {
             None
@@ -163,11 +149,7 @@ pub(crate) fn prepare_h2_request(
     let authority: Option<&str> = uri
         .authority()
         .map(|authority: &Authority| authority.as_str());
-    let effective_host: Option<&str> = if host_count > 0 {
-        host_val
-    } else {
-        colon_authority_val
-    };
+    let effective_host: Option<&str> = if host_count > 0 { host_val } else { None };
     if deferred_error.is_none() {
         let authority_bad: bool = match authority {
             Some(val) => !is_valid_authority_value(val),
@@ -183,7 +165,6 @@ pub(crate) fn prepare_h2_request(
         };
         let host_bad: bool = host_count > 1
             || host_invalid
-            || (host_count == 0 && colon_authority_invalid)
             || authority_bad
             || effective_host_bad
             || authority_mismatch;
@@ -197,16 +178,8 @@ pub(crate) fn prepare_h2_request(
         if !request.get_querys().is_empty() {
             request.get_mut_querys().clear();
         }
-        let (clean_path, clean_query): (&str, &str) = match raw_path.find(HASH) {
-            Some(hash_index) => (&raw_path[..hash_index], EMPTY_STR),
-            None => match raw_query {
-                Some(query) => match query.find(HASH) {
-                    Some(hash_index) => (raw_path, &query[..hash_index]),
-                    None => (raw_path, query),
-                },
-                None => (raw_path, EMPTY_STR),
-            },
-        };
+        let clean_path: &str = raw_path;
+        let clean_query: &str = raw_query.unwrap_or(EMPTY_STR);
         if !clean_query.is_empty() {
             fill_request_querys(clean_query, request.get_mut_querys());
         }
@@ -343,9 +316,6 @@ pub(crate) fn is_valid_authority_value(value: &str) -> bool {
         }
     }
     let (host, port): (&str, Option<&str>) = split_authority_port(value);
-    if host.is_empty() {
-        return false;
-    }
     if host.starts_with('[') {
         let Some(inner) = host
             .strip_prefix('[')
@@ -429,13 +399,7 @@ pub fn check_request_authority(headers: &HeaderMap, uri: &Uri) -> Result<(), Req
             Ok(value) => Some(value),
             Err(_) => return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest)),
         },
-        None => match headers.get(COLON_AUTHORITY) {
-            Some(value) => match value.to_str() {
-                Ok(value) => Some(value),
-                Err(_) => return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest)),
-            },
-            None => None,
-        },
+        None => None,
     };
     if let Some(authority) = authority
         && !is_valid_authority_value(authority)

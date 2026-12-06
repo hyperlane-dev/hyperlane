@@ -26,6 +26,8 @@ pub struct EtagPlugin {
     pub(crate) validator: Option<Arc<dyn EtagValidator>>,
     /// Prebuilt `412 Precondition Failed` wire response.
     pub(crate) precondition_failed_wire: Vec<u8>,
+    /// Precomputed ETag value for empty response bodies avoiding redundant hashing.
+    pub(crate) empty_etag: String,
 }
 
 /// Opt-in request middleware enforcing `If-Match` preconditions (`412 Precondition Failed`).

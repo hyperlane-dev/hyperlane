@@ -178,3 +178,515 @@ fn test_cors_invalid_allow_headers_does_not_reflect_client_headers() {
         None
     );
 }
+
+#[tokio::test]
+async fn test_cors_sync_fast_path_for_non_preflight_options_and_wildcard() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let mut uninit_ctx: Context = Context::default();
+    assert!(CorsPlugin::get().is_none());
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let req_uninit: CorsRequestHook = CorsRequestHook::new(&mut stream, &mut uninit_ctx).await;
+    assert_eq!(
+        req_uninit.handle(&mut stream, &mut uninit_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        CorsResponseHook::try_handle_sync(&mut stream, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let resp_uninit: CorsResponseHook = CorsResponseHook::new(&mut stream, &mut uninit_ctx).await;
+    assert_eq!(
+        resp_uninit.handle(&mut stream, &mut uninit_ctx).await,
+        Status::Continue
+    );
+    let _: &CorsPlugin = CorsPlugin::init(CorsConfig::permissive());
+    let mut opt_ctx: Context = Context::default();
+    opt_ctx
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://client.example".to_owned()]),
+        );
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut opt_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        opt_ctx
+            .get_response()
+            .try_get_header_back(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .as_deref(),
+        Some("*")
+    );
+    let mut empty_opt_ctx: Context = Context::default();
+    empty_opt_ctx.get_mut_request().set_method(Method::Options);
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut empty_opt_ctx),
+        Some(Status::Continue)
+    );
+    let mut no_origin_pre: Context = Context::default();
+    no_origin_pre
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+            VecDeque::from(["POST".to_owned()]),
+        );
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut no_origin_pre),
+        Some(Status::Continue)
+    );
+    no_origin_pre
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["   ".to_owned()]));
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut no_origin_pre),
+        Some(Status::Continue)
+    );
+    let mut get_ctx: Context = Context::default();
+    get_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://client.example".to_owned()]),
+        );
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut get_ctx),
+        Some(Status::Continue)
+    );
+    let req_get: CorsRequestHook = CorsRequestHook::new(&mut stream, &mut get_ctx).await;
+    assert_eq!(
+        req_get.handle(&mut stream, &mut get_ctx).await,
+        Status::Continue
+    );
+    let resp_get: CorsResponseHook = CorsResponseHook::new(&mut stream, &mut get_ctx).await;
+    assert_eq!(
+        resp_get.handle(&mut stream, &mut get_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        CorsResponseHook::try_handle_sync(&mut stream, &mut get_ctx),
+        Some(Status::Continue)
+    );
+    let mut preflight_ctx: Context = Context::default();
+    preflight_ctx
+        .get_mut_request()
+        .set_method(Method::Options)
+        .set_version(HttpVersion::Http1_1)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://client.example".to_owned()]),
+        );
+    preflight_ctx.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    assert_eq!(
+        CorsRequestHook::try_handle_sync(&mut stream, &mut preflight_ctx),
+        None
+    );
+    let req_fast_pre: CorsRequestHook = CorsRequestHook::new(&mut stream, &mut preflight_ctx).await;
+    assert_eq!(
+        req_fast_pre.handle(&mut stream, &mut preflight_ctx).await,
+        Status::Reject
+    );
+    let mut slow_pre_ctx: Context = Context::default();
+    slow_pre_ctx
+        .get_mut_request()
+        .set_method(Method::Options)
+        .set_version(HttpVersion::Http1_1)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://client.example".to_owned()]),
+        );
+    slow_pre_ctx.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    slow_pre_ctx
+        .get_mut_response()
+        .set_header("x-preexisting", "1");
+    let req_slow_pre: CorsRequestHook = CorsRequestHook::new(&mut stream, &mut slow_pre_ctx).await;
+    assert_eq!(
+        req_slow_pre.handle(&mut stream, &mut slow_pre_ctx).await,
+        Status::Reject
+    );
+    let custom_fast: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::custom(|_: &str| true))
+            .with_allow_headers(["*"])
+            .with_allow_private_network(true),
+    );
+    let mut fp_ctx: Context = Context::default();
+    fp_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http1_1);
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        None
+    );
+    fp_ctx
+        .get_mut_request()
+        .set_method(Method::Options)
+        .set_version(HttpVersion::Http1_0);
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        None
+    );
+    fp_ctx.get_mut_request().set_version(HttpVersion::Http1_1);
+    fp_ctx.get_mut_response().set_header("x-a", "1");
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        None
+    );
+    fp_ctx.get_mut_response().clear_headers();
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        None
+    );
+    fp_ctx.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        None
+    );
+    fp_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["   ".to_owned()]));
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        None
+    );
+    fp_ctx.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://bad\r\n.example".to_owned()]),
+    );
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        Some(false)
+    );
+    fp_ctx.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://good.example".to_owned()]),
+    );
+    fp_ctx.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_HEADERS.to_owned(),
+        VecDeque::from(["x-one".to_owned()]),
+    );
+    fp_ctx.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK.to_owned(),
+        VecDeque::from(["true".to_owned()]),
+    );
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        Some(true)
+    );
+    let long_origin: String = format!("https://{}.example", "a".repeat(PREFLIGHT_WIRE_STACK_CAP));
+    fp_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([long_origin]));
+    assert_eq!(
+        custom_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        Some(true)
+    );
+    let fixed_fast: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::custom(|_: &str| true))
+            .with_allow_headers(["content-type"])
+            .with_allow_private_network(false),
+    );
+    assert_eq!(
+        fixed_fast
+            .try_send_fast_preflight(&mut stream, &fp_ctx)
+            .await,
+        Some(true)
+    );
+    drop(stream);
+    drop(client);
+    drop(listener);
+}
+
+#[test]
+fn test_cors_helpers_allow_origin_variants_and_all_preflight_branches() {
+    let empty_req: Request = Request::default();
+    assert_eq!(request_header_back(&empty_req, ORIGIN), None);
+    assert!(!ends_with_ignore_ascii_case("a", ".example.com"));
+    assert_eq!(extract_origin_host("no-scheme"), "");
+    assert_eq!(extract_origin_host("https://[::1]:8080/p"), "[::1]");
+    assert_eq!(extract_origin_host("https://[::1"), "");
+    assert_eq!(extract_origin_host("https://a.com:80/p"), "a.com");
+    let mut vary_resp: Response = Response::default();
+    let _: Option<VecDeque<String>> = vary_resp
+        .get_mut_headers()
+        .insert(VARY.to_owned(), VecDeque::new());
+    merge_vary_header(&mut vary_resp, VARY_ORIGIN);
+    merge_vary_header(&mut vary_resp, "origin");
+    merge_vary_header(&mut vary_resp, VARY_PREFLIGHT_METHOD);
+    assert_eq!(
+        vary_resp.try_get_header_back(VARY).as_deref(),
+        Some("Origin, Access-Control-Request-Method")
+    );
+    let mut opts_empty_ctx: Context = Context::default();
+    opts_empty_ctx.get_mut_request().set_method(Method::Options);
+    let any_cors: CompiledCors = CompiledCors::compile(CorsConfig::default());
+    assert!(!any_cors.apply_request(&mut opts_empty_ctx));
+    assert!(should_mirror_request_headers(&[]));
+    assert!(is_valid_cors_header_value("a\tb"));
+    assert!(!is_valid_cors_header_value("a\rb"));
+    assert!(!is_valid_cors_header_value("a\x7fb"));
+    assert_eq!(format!("{:?}", AllowOrigin::Any), DEBUG_ALLOW_ORIGIN_ANY);
+    let exact_many_list: Vec<String> = (0..10usize)
+        .map(|i: usize| format!("https://host{i}.example.com"))
+        .collect();
+    let mut exact_inputs: Vec<String> = exact_many_list.clone();
+    exact_inputs.push("   ".to_owned());
+    let long_allowed: String =
+        format!("https://{}.example.com", "b".repeat(ORIGIN_LOWER_STACK_CAP));
+    exact_inputs.push(long_allowed.clone());
+    let exact_policy: AllowOrigin = AllowOrigin::exact(exact_inputs);
+    assert!(format!("{exact_policy:?}").contains(DEBUG_ALLOW_ORIGIN_EXACT));
+    assert!(!exact_policy.is_allowed("   "));
+    assert!(exact_policy.is_allowed("https://host0.example.com"));
+    assert!(!exact_policy.is_allowed("https://missing.example.com"));
+    assert!(exact_policy.is_allowed("https://HOST0.example.com"));
+    assert!(exact_policy.is_allowed(&long_allowed.to_ascii_uppercase()));
+    let suffix_policy: AllowOrigin = AllowOrigin::suffix([".example.com", "bare.test", "   "]);
+    assert!(format!("{suffix_policy:?}").contains(DEBUG_ALLOW_ORIGIN_SUFFIX));
+    assert!(!suffix_policy.is_allowed("no-scheme"));
+    assert!(suffix_policy.is_allowed("https://example.com"));
+    assert!(suffix_policy.is_allowed("https://sub.example.com"));
+    assert!(suffix_policy.is_allowed("https://bare.test"));
+    let custom_policy: AllowOrigin = AllowOrigin::custom(|o: &str| !o.is_empty());
+    assert!(format!("{custom_policy:?}").contains(DEBUG_ALLOW_ORIGIN_CUSTOM));
+    let invalid_cfg: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_methods(["GET\r\nBAD"])
+            .with_expose_headers(["X-Bad\r\nHdr"])
+            .with_max_age_secs(None)
+            .with_allow_origin(exact_policy.clone()),
+    );
+    assert!(invalid_cfg.get_config().try_get_max_age_secs().is_none());
+    let mut empty_origin_res: Option<&str> = invalid_cfg.resolve_origin("   ");
+    assert_eq!(empty_origin_res, None);
+    empty_origin_res = invalid_cfg.resolve_origin("https://host0.example.com");
+    assert_eq!(empty_origin_res, Some("https://host0.example.com"));
+    let small_exact: CompiledCors = CompiledCors::compile(CorsConfig::strict(["https://a.io"]));
+    assert_eq!(small_exact.resolve_origin("https://b.io"), None);
+    let any_expose: CompiledCors =
+        CompiledCors::compile(CorsConfig::permissive().with_expose_headers(["x-exp"]));
+    let mut ctx_any: Context = Context::default();
+    any_expose.apply_non_preflight(&mut ctx_any);
+    ctx_any
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["   ".to_owned()]));
+    any_expose.apply_non_preflight(&mut ctx_any);
+    ctx_any.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://c.io".to_owned()]),
+    );
+    any_expose.apply_non_preflight(&mut ctx_any);
+    assert_eq!(
+        ctx_any
+            .get_response()
+            .try_get_header_back(ACCESS_CONTROL_EXPOSE_HEADERS)
+            .as_deref(),
+        Some("x-exp")
+    );
+    any_expose.apply_non_preflight(&mut ctx_any);
+    any_expose.ensure_response_headers(&mut ctx_any);
+    let custom_all: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::custom(|o: &str| !o.starts_with("deny")))
+            .with_allow_credentials(true)
+            .with_expose_headers(["x-exp"])
+            .with_allow_methods(["GET", "POST"])
+            .with_allow_headers(["x-fixed"])
+            .with_max_age_secs(Some(30))
+            .with_allow_private_network(true),
+    );
+    let mut ctx_np: Context = Context::default();
+    ctx_np
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["deny-me".to_owned()]));
+    custom_all.apply_non_preflight(&mut ctx_np);
+    let long_ok: String = format!("https://{}.io", "z".repeat(ORIGIN_LOWER_STACK_CAP));
+    ctx_np
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([long_ok.clone()]));
+    custom_all.apply_non_preflight(&mut ctx_np);
+    custom_all.apply_non_preflight(&mut ctx_np);
+    let mut ctx_bad_val: Context = Context::default();
+    ctx_bad_val.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://bad\r\n.io".to_owned()]),
+    );
+    let no_cred_custom: CompiledCors = CompiledCors::compile(
+        CorsConfig::default()
+            .with_allow_origin(AllowOrigin::custom(|_: &str| true))
+            .with_allow_credentials(false)
+            .with_allow_methods(Vec::<String>::new())
+            .with_allow_headers(["x-fixed"])
+            .with_max_age_secs(None),
+    );
+    no_cred_custom.apply_non_preflight(&mut ctx_bad_val);
+    let mut ctx_np_nonempty: Context = Context::default();
+    ctx_np_nonempty.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://ok.io".to_owned()]),
+    );
+    ctx_np_nonempty.get_mut_response().set_header("x-init", "1");
+    no_cred_custom.apply_non_preflight(&mut ctx_np_nonempty);
+    let mut pre_no_origin: Context = Context::default();
+    pre_no_origin
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+            VecDeque::from(["POST".to_owned()]),
+        );
+    assert!(!custom_all.apply_request(&mut pre_no_origin));
+    pre_no_origin
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from(["deny-me".to_owned()]));
+    assert!(!custom_all.apply_request(&mut pre_no_origin));
+    let mut pre_wild: Context = Context::default();
+    pre_wild
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://ok.io".to_owned()]),
+        );
+    pre_wild.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    let wild_mirror: CompiledCors = CompiledCors::compile(CorsConfig::permissive());
+    assert!(wild_mirror.apply_request(&mut pre_wild));
+    pre_wild.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_HEADERS.to_owned(),
+        VecDeque::from(["bad\r\nhdr".to_owned()]),
+    );
+    pre_wild.get_mut_response().clear_headers();
+    assert!(wild_mirror.apply_request(&mut pre_wild));
+    let mut pre_bad_orig: Context = Context::default();
+    pre_bad_orig
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://bad\r\n.io".to_owned()]),
+        );
+    pre_bad_orig.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    assert!(no_cred_custom.apply_request(&mut pre_bad_orig));
+    let mut pre_long: Context = Context::default();
+    pre_long
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([long_ok]));
+    pre_long.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    pre_long.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK.to_owned(),
+        VecDeque::from(["true".to_owned()]),
+    );
+    pre_long.get_mut_response().set_header("x-pre", "1");
+    assert!(custom_all.apply_request(&mut pre_long));
+    assert!(custom_all.apply_request(&mut pre_long));
+    let mut pre_nonempty_min: Context = Context::default();
+    pre_nonempty_min
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://ok.io".to_owned()]),
+        );
+    pre_nonempty_min.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+        VecDeque::from(["POST".to_owned()]),
+    );
+    pre_nonempty_min.get_mut_request().get_mut_headers().insert(
+        ACCESS_CONTROL_REQUEST_HEADERS.to_owned(),
+        VecDeque::from(["x-req".to_owned()]),
+    );
+    pre_nonempty_min.get_mut_response().set_header("x-pre", "1");
+    let min_wild: CompiledCors = CompiledCors::compile(
+        CorsConfig::permissive()
+            .with_allow_methods(Vec::<String>::new())
+            .with_max_age_secs(None),
+    );
+    assert!(min_wild.apply_request(&mut pre_nonempty_min));
+    assert!(min_wild.apply_request(&mut pre_nonempty_min));
+    let mut pre_nonempty_no_req_hdrs: Context = Context::default();
+    pre_nonempty_no_req_hdrs
+        .get_mut_request()
+        .set_method(Method::Options)
+        .get_mut_headers()
+        .insert(
+            ORIGIN.to_owned(),
+            VecDeque::from(["https://ok.io".to_owned()]),
+        );
+    pre_nonempty_no_req_hdrs
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(
+            ACCESS_CONTROL_REQUEST_METHOD.to_owned(),
+            VecDeque::from(["POST".to_owned()]),
+        );
+    pre_nonempty_no_req_hdrs
+        .get_mut_response()
+        .set_header("x-pre", "1");
+    assert!(min_wild.apply_request(&mut pre_nonempty_no_req_hdrs));
+}

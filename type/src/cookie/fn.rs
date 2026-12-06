@@ -1,5 +1,32 @@
 use super::*;
 
+/// Trims leading and trailing whitespace using an ASCII fast path with Unicode fallback.
+///
+/// # Arguments
+///
+/// - `&str` - Input string slice.
+///
+/// # Returns
+///
+/// - `&str` - Trimmed slice matching `str::trim`.
+#[inline(always)]
+pub(crate) fn trim_cookie_slice(input: &str) -> &str {
+    let bytes: &[u8] = input.as_bytes();
+    let mut start: usize = 0;
+    let mut end: usize = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if start < end && (bytes[start] >= 0x80 || bytes[end - 1] >= 0x80) {
+        return input[start..end].trim();
+    }
+    // SAFETY: `start` and `end` only advance past single-byte ASCII characters.
+    unsafe { from_utf8_unchecked(&bytes[start..end]) }
+}
+
 /// Reports whether a cookie name may appear in a `Set-Cookie` header.
 ///
 /// RFC 6265 Section 4.1.1 takes the name from the token production of
@@ -15,8 +42,18 @@ use super::*;
 /// # Returns
 ///
 /// - `bool` - `true` when the name is a token.
+#[inline(always)]
 pub fn is_cookie_name_valid(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(is_token_byte)
+    let bytes: &[u8] = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    for &byte in bytes {
+        if !is_token_byte(byte) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Reports whether a cookie value may appear in a `Set-Cookie` header.
@@ -37,10 +74,14 @@ pub fn is_cookie_name_valid(name: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when the value may appear in a header.
+#[inline(always)]
 pub fn is_cookie_value_valid(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte: u8| !is_control_byte(byte) && !is_value_terminator(byte))
+    for &byte in value.as_bytes() {
+        if COOKIE_VALUE_FORBIDDEN_LUT[byte as usize] {
+            return false;
+        }
+    }
+    true
 }
 
 /// Reports whether a cookie attribute value may appear in a `Set-Cookie`
@@ -57,10 +98,14 @@ pub fn is_cookie_value_valid(value: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when the attribute value may appear in a header.
+#[inline(always)]
 pub fn is_cookie_attribute_valid(attribute: &str) -> bool {
-    attribute
-        .bytes()
-        .all(|byte: u8| !is_control_byte(byte) && byte != SEMICOLON_U8)
+    for &byte in attribute.as_bytes() {
+        if is_control_byte(byte) || byte == SEMICOLON_U8 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Reports whether a byte is a control byte.
@@ -72,8 +117,9 @@ pub fn is_cookie_attribute_valid(attribute: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when the byte is a control byte.
+#[inline(always)]
 pub fn is_control_byte(byte: u8) -> bool {
-    (COOKIE_CTL_FIRST..=COOKIE_CTL_LAST).contains(&byte) || byte == COOKIE_DELETE
+    byte <= COOKIE_CTL_LAST || byte == COOKIE_DELETE
 }
 
 /// Reports whether a byte may appear in a token.
@@ -85,22 +131,7 @@ pub fn is_control_byte(byte: u8) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when the byte may appear in a token.
+#[inline(always)]
 pub fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || COOKIE_TOKEN_PUNCTUATION.contains(byte as char)
-}
-
-/// Reports whether a byte would end the cookie pair or make it ambiguous.
-///
-/// # Arguments
-///
-/// - `u8` - The byte to check.
-///
-/// # Returns
-///
-/// - `bool` - `true` when the byte may not appear in a cookie value.
-pub fn is_value_terminator(byte: u8) -> bool {
-    byte == COOKIE_VALUE_FORBIDDEN_SEMICOLON
-        || byte == COOKIE_VALUE_FORBIDDEN_COMMA
-        || byte == COOKIE_VALUE_FORBIDDEN_QUOTE
-        || byte == COOKIE_VALUE_FORBIDDEN_BACKSLASH
+    COOKIE_TOKEN_LUT[byte as usize]
 }

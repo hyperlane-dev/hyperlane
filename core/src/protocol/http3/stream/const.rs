@@ -157,3 +157,9 @@ pub(crate) const H3_MAX_SKIP_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Maximum continuation bytes permitted in a QPACK 6-bit prefix integer before overflow.
 pub(crate) const H3_MAX_QPACK_INT_CONTINUATIONS: u8 = 10;
+
+/// Debug struct label for [`H3DirectTransport`].
+pub(super) const H3_DIRECT_TRANSPORT_DEBUG_NAME: &str = "H3DirectTransport";
+
+/// Debug field name for peer addresses on [`H3DirectTransport`].
+pub(super) const H3_DIRECT_TRANSPORT_PEERS_FIELD: &str = "peers";

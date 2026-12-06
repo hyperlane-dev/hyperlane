@@ -18,26 +18,41 @@ impl Default for Tmp {
 
 /// Inherent implementation of [`Tmp`].
 impl Tmp {
-    /// Borrows the custom TLS root certificate store if custom roots were configured.
+    /// Borrows the custom cached TLS root certificate store if custom roots were configured.
     ///
     /// # Returns
     ///
-    /// - `Option<&RootCertStore>` - Custom trust store, or `None` for default WebPKI roots.
+    /// - `Option<&CachedRootStore>` - Custom cached trust store, or `None` for default WebPKI roots.
     #[inline(always)]
-    pub(crate) fn root_cert_ref(&self) -> Option<&RootCertStore> {
+    pub(crate) fn root_cert_ref(&self) -> Option<&CachedRootStore> {
         let Self { root_cert, .. } = self;
-        root_cert.as_ref()
+        root_cert.as_deref()
     }
 
-    /// Lazily initializes the TLS root store from bundled Mozilla roots and returns a mutable handle.
+    /// Returns the precomputed TLS trust store fingerprint (`0` for bundled Mozilla roots).
     ///
     /// # Returns
     ///
-    /// - `&mut RootCertStore` - Mutable custom root certificate store.
-    pub(crate) fn root_cert_or_init(&mut self) -> &mut RootCertStore {
+    /// - `u64` - Cached trust store fingerprint.
+    #[inline(always)]
+    pub(crate) fn root_cert_fingerprint(&self) -> u64 {
         let Self { root_cert, .. } = self;
-        root_cert.get_or_insert_with(|| RootCertStore {
-            roots: TLS_SERVER_ROOTS.to_vec(),
-        })
+        root_cert
+            .as_deref()
+            .map_or(0, |cached: &CachedRootStore| cached.fingerprint)
+    }
+
+    /// Lazily initializes the shared custom TLS root store from bundled Mozilla roots and adds PEM certificates.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw PEM-encoded certificate bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<usize, RequestError>` - Number of certificates added, or an error on invalid PEM input.
+    pub(crate) fn add_root_cert_pem(&mut self, pem_bytes: &[u8]) -> Result<usize, RequestError> {
+        let Self { root_cert, .. } = self;
+        add_pem_certs_to_cached_store(root_cert, pem_bytes)
     }
 }

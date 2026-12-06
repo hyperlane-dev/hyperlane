@@ -47,4 +47,260 @@ async fn test_timeout_future_helper() {
     })
     .await;
     assert_eq!(slow, Err(TimeoutError::DeadlineExceeded));
+    let empty_ctx: Context = Context::default();
+    let no_deadline: Result<u32, TimeoutError> = timeout_future(&empty_ctx, async { 9u32 }).await;
+    assert_eq!(no_deadline, Ok(9));
+    let mut expired_ctx: Context = Context::default();
+    expired_ctx.set_attribute(
+        ATTR_REQUEST_DEADLINE,
+        RequestDeadline::from_instant(Instant::now(), 0),
+    );
+    let immediate_err: Result<u32, TimeoutError> =
+        timeout_future(&expired_ctx, async { 1u32 }).await;
+    assert_eq!(immediate_err, Err(TimeoutError::DeadlineExceeded));
+}
+
+#[test]
+fn test_timeout_helpers_formatting_deadline_and_attrs() {
+    assert_eq!(
+        format!("{}", TimeoutError::DeadlineExceeded),
+        ERR_DEADLINE_EXCEEDED
+    );
+    assert_eq!(normalize_prefix(""), "/");
+    assert_eq!(normalize_prefix("///"), "/");
+    assert_eq!(normalize_prefix("/api/"), "/api");
+    assert_eq!(normalize_prefix("api/"), "/api");
+    assert!(path_matches_prefix("/anything", "/"));
+    assert!(path_matches_prefix("/api", "/api"));
+    assert!(path_matches_prefix("/api/v1", "/api"));
+    assert!(!path_matches_prefix("/apiv1", "/api"));
+    assert!(!path_matches_prefix("/other", "/api"));
+    assert_eq!(parse_ascii_u64(b""), None);
+    assert_eq!(parse_ascii_u64(b"+"), None);
+    assert_eq!(parse_ascii_u64(b"+42"), Some(42));
+    assert_eq!(parse_ascii_u64(b"12x"), None);
+    assert_eq!(parse_ascii_u64(b"999999999999999999999"), None);
+    assert_eq!(parse_ascii_u64(b"18446744073709551616"), None);
+    assert_eq!(parse_timeout_header_ms(""), None);
+    assert_eq!(parse_timeout_header_ms("   "), None);
+    assert_eq!(parse_timeout_header_ms("0"), None);
+    assert_eq!(parse_timeout_header_ms("0ms"), None);
+    assert_eq!(parse_timeout_header_ms("0s"), None);
+    assert_eq!(parse_timeout_header_ms("250ms"), Some(250));
+    assert_eq!(parse_timeout_header_ms("badms"), None);
+    assert_eq!(parse_timeout_header_ms("bads"), None);
+    assert_eq!(parse_timeout_header_ms("bad"), None);
+    let mut buf: [u8; 20] = [0u8; 20];
+    assert_eq!(format_u64_decimal_stack(0, &mut buf), "0");
+    assert_eq!(format_u64_decimal_stack(7, &mut buf), "7");
+    assert_eq!(format_u64_decimal_stack(42, &mut buf), "42");
+    assert_eq!(format_u64_decimal_stack(105, &mut buf), "105");
+    assert_eq!(format_u64_decimal_stack(1234, &mut buf), "1234");
+    assert_eq!(
+        format_u64_decimal_stack(u64::MAX, &mut buf),
+        "18446744073709551615"
+    );
+    let active_deadline: RequestDeadline = RequestDeadline::from_instant(Instant::now(), 5_000);
+    assert!(!active_deadline.is_expired());
+    assert!(active_deadline.elapsed() < Duration::from_secs(5));
+    let zero_deadline: RequestDeadline = RequestDeadline::from_instant(Instant::now(), 0);
+    assert!(zero_deadline.is_expired());
+    let mut small_ctx: Context = Context::default();
+    assert!(find_deadline_ref(&small_ctx).is_none());
+    small_ctx.set_attribute("other", 1u32);
+    assert!(find_deadline_ref(&small_ctx).is_none());
+    TimeoutPlugin::put_deadline(&mut small_ctx, active_deadline);
+    assert_eq!(find_deadline_ref(&small_ctx), Some(active_deadline));
+    TimeoutPlugin::put_deadline(&mut small_ctx, zero_deadline);
+    assert_eq!(find_deadline_ref(&small_ctx), Some(zero_deadline));
+    let pinned_small: ArcAnySendSync = Arc::clone(
+        small_ctx
+            .get_attributes()
+            .get(ATTR_REQUEST_DEADLINE_MAP_KEY)
+            .unwrap(),
+    );
+    TimeoutPlugin::put_deadline(&mut small_ctx, active_deadline);
+    drop(pinned_small);
+    assert_eq!(find_deadline_ref(&small_ctx), Some(active_deadline));
+    let _: Option<ArcAnySendSync> = small_ctx
+        .get_mut_attributes()
+        .insert(ATTR_REQUEST_DEADLINE_MAP_KEY.to_owned(), Arc::new(99u32));
+    TimeoutPlugin::put_deadline(&mut small_ctx, zero_deadline);
+    assert_eq!(find_deadline_ref(&small_ctx), Some(zero_deadline));
+    let mut cap_ctx: Context = Context::default();
+    cap_ctx.get_mut_attributes().reserve(32);
+    cap_ctx.set_attribute("k1", 1u32);
+    assert!(find_deadline_ref(&cap_ctx).is_none());
+    TimeoutPlugin::put_deadline(&mut cap_ctx, active_deadline);
+    assert_eq!(find_deadline_ref(&cap_ctx), Some(active_deadline));
+    let mut big_ctx: Context = Context::default();
+    big_ctx.set_attribute("a", 1u32);
+    big_ctx.set_attribute("b", 2u32);
+    big_ctx.set_attribute("c", 3u32);
+    assert!(find_deadline_ref(&big_ctx).is_none());
+    TimeoutPlugin::put_deadline(&mut big_ctx, active_deadline);
+    assert_eq!(find_deadline_ref(&big_ctx), Some(active_deadline));
+    TimeoutPlugin::put_deadline(&mut big_ctx, zero_deadline);
+    assert_eq!(find_deadline_ref(&big_ctx), Some(zero_deadline));
+    let pinned_big: ArcAnySendSync = Arc::clone(
+        big_ctx
+            .get_attributes()
+            .get(ATTR_REQUEST_DEADLINE_MAP_KEY)
+            .unwrap(),
+    );
+    TimeoutPlugin::put_deadline(&mut big_ctx, active_deadline);
+    drop(pinned_big);
+    assert_eq!(find_deadline_ref(&big_ctx), Some(active_deadline));
+    let _: Option<ArcAnySendSync> = big_ctx
+        .get_mut_attributes()
+        .insert(ATTR_REQUEST_DEADLINE_MAP_KEY.to_owned(), Arc::new(77u32));
+    TimeoutPlugin::put_deadline(&mut big_ctx, zero_deadline);
+    assert_eq!(find_deadline_ref(&big_ctx), Some(zero_deadline));
+}
+
+#[test]
+fn test_timeout_config_and_response_variants() {
+    let mut empty_hdr_cfg: TimeoutConfig = TimeoutConfig::default()
+        .with_default_timeout_ms(5_000)
+        .with_honor_client_header(true);
+    empty_hdr_cfg.set_client_header_name("   ".to_owned());
+    let plugin_empty_hdr: TimeoutPlugin = TimeoutPlugin::new(empty_hdr_cfg);
+    assert_eq!(
+        plugin_empty_hdr.get_config().get_default_timeout_ms(),
+        5_000
+    );
+    let mut req_with_hdr: Request = Request::default();
+    put_req_header(&mut req_with_hdr, "x-request-timeout", "100ms");
+    assert_eq!(plugin_empty_hdr.resolve_budget_ms(&req_with_hdr), 5_000);
+    let no_honor_plugin: TimeoutPlugin = TimeoutPlugin::new(
+        TimeoutConfig::default()
+            .with_default_timeout_ms(5_000)
+            .with_honor_client_header(false),
+    );
+    assert_eq!(no_honor_plugin.resolve_budget_ms(&req_with_hdr), 5_000);
+    let default_plugin: TimeoutPlugin =
+        TimeoutPlugin::new(TimeoutConfig::default().with_default_timeout_ms(5_000));
+    let mut other_hdr_req: Request = Request::default();
+    put_req_header(&mut other_hdr_req, "x-other", "1");
+    assert_eq!(default_plugin.resolve_budget_ms(&other_hdr_req), 5_000);
+    let mut empty_dq_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = empty_dq_req
+        .get_mut_headers()
+        .insert("x-request-timeout".to_owned(), VecDeque::new());
+    assert_eq!(default_plugin.resolve_budget_ms(&empty_dq_req), 5_000);
+    let mut invalid_hdr_req: Request = Request::default();
+    put_req_header(&mut invalid_hdr_req, "x-request-timeout", "not-a-number");
+    assert_eq!(default_plugin.resolve_budget_ms(&invalid_hdr_req), 5_000);
+    let mut ctx_no_expose: Context = Context::default();
+    default_plugin.apply_response_hook(&mut ctx_no_expose);
+    ctx_no_expose.set_attribute(
+        ATTR_REQUEST_DEADLINE,
+        RequestDeadline::from_instant(Instant::now(), 5_000),
+    );
+    default_plugin.apply_response_hook(&mut ctx_no_expose);
+    assert!(
+        ctx_no_expose
+            .get_response()
+            .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
+            .is_none()
+    );
+    let expose_plugin: TimeoutPlugin =
+        TimeoutPlugin::new(TimeoutConfig::default().with_expose_remaining_header(true));
+    let mut ctx_expose: Context = Context::default();
+    ctx_expose.set_attribute(
+        ATTR_REQUEST_DEADLINE,
+        RequestDeadline::from_instant(Instant::now(), 5_000),
+    );
+    expose_plugin.apply_response_hook(&mut ctx_expose);
+    assert!(
+        ctx_expose
+            .get_response()
+            .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
+            .is_some()
+    );
+    let mut ctx_expired: Context = Context::default();
+    ctx_expired.set_attribute(
+        ATTR_REQUEST_DEADLINE,
+        RequestDeadline::from_instant(Instant::now(), 0),
+    );
+    expose_plugin.apply_response_hook(&mut ctx_expired);
+    assert_eq!(
+        ctx_expired.get_response().get_status_code(),
+        HttpStatus::GatewayTimeout.code()
+    );
+}
+
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+#[tokio::test]
+async fn test_timeout_hooks_uninitialized_and_initialized() {
+    let (mut stream, client): (Stream, TcpStream) = make_test_stream().await;
+    let mut ctx: Context = Context::default();
+    assert!(TimeoutPlugin::get().is_none());
+    assert_eq!(
+        TimeoutRequestHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let req_hook_uninit: TimeoutRequestHook = TimeoutRequestHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        req_hook_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        TimeoutResponseHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let resp_hook_uninit: TimeoutResponseHook =
+        TimeoutResponseHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        resp_hook_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let _: &TimeoutPlugin = TimeoutPlugin::init(
+        TimeoutConfig::default()
+            .with_default_timeout_ms(5_000)
+            .with_prefix_timeout("/off", 0)
+            .with_expose_remaining_header(true),
+    );
+    assert!(TimeoutPlugin::get().is_some());
+    let mut off_ctx: Context = Context::default();
+    off_ctx.get_mut_request().set_path("/off/stream".to_owned());
+    assert_eq!(
+        TimeoutRequestHook::try_handle_sync(&mut stream, &mut off_ctx),
+        Some(Status::Continue)
+    );
+    assert!(RequestDeadline::from_context(&off_ctx).is_none());
+    let mut active_ctx: Context = Context::default();
+    active_ctx.get_mut_request().set_path("/api".to_owned());
+    let req_hook: TimeoutRequestHook = TimeoutRequestHook::new(&mut stream, &mut active_ctx).await;
+    assert_eq!(
+        req_hook.handle(&mut stream, &mut active_ctx).await,
+        Status::Continue
+    );
+    assert!(RequestDeadline::from_context(&active_ctx).is_some());
+    let resp_hook: TimeoutResponseHook =
+        TimeoutResponseHook::new(&mut stream, &mut active_ctx).await;
+    assert_eq!(
+        resp_hook.handle(&mut stream, &mut active_ctx).await,
+        Status::Continue
+    );
+    assert!(
+        active_ctx
+            .get_response()
+            .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
+            .is_some()
+    );
+    drop(stream);
+    drop(client);
 }

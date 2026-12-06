@@ -9,15 +9,13 @@ use super::*;
 /// # Returns
 ///
 /// - `bool` - `true` when syntactically valid.
-#[inline]
+#[inline(always)]
 pub fn is_valid_tenant_id(id: &str) -> bool {
     let bytes: &[u8] = id.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_TENANT_ID_LEN {
         return false;
     }
-    bytes
-        .iter()
-        .all(|b: &u8| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    bytes.iter().all(|&b: &u8| TENANT_ID_LUT[b as usize])
 }
 
 /// Normalizes a path prefix by ensuring a leading `/` and trimming trailing `/`.
@@ -31,7 +29,7 @@ pub fn is_valid_tenant_id(id: &str) -> bool {
 /// - `String` - Normalized prefix.
 pub(crate) fn normalize_prefix(raw: &str) -> String {
     let trimmed: &str = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+    if trimmed.is_empty() {
         return ROOT_SLASH.to_owned();
     }
     if trimmed.starts_with('/') {
@@ -75,9 +73,10 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// - `Option<&'a str>` - Extracted subdomain label when valid.
 #[inline]
 pub(crate) fn extract_subdomain<'a>(host: &'a str, dot_base_domain: &str) -> Option<&'a str> {
-    let host_no_port: &'a str = match host.trim().split_once(':') {
+    let trimmed: &'a str = host.trim();
+    let host_no_port: &'a str = match trimmed.split_once(':') {
         Some((h, _)) => h,
-        None => host.trim(),
+        None => trimmed,
     };
     if host_no_port.len() <= dot_base_domain.len() {
         return None;
@@ -87,10 +86,10 @@ pub(crate) fn extract_subdomain<'a>(host: &'a str, dot_base_domain: &str) -> Opt
         return None;
     }
     let sub: &'a str = &host_no_port[..split_idx];
-    if sub.contains('.') || !is_valid_tenant_id(sub) {
-        None
-    } else {
+    if is_valid_tenant_id(sub) {
         Some(sub)
+    } else {
+        None
     }
 }
 
@@ -135,4 +134,81 @@ pub(crate) fn build_error_wire(status: HttpStatus, body: &[u8]) -> Vec<u8> {
         .set_header(CONTENT_TYPE, DEFAULT_TENANT_ERROR_CONTENT_TYPE)
         .set_body(body);
     resp.build()
+}
+
+/// Borrows the resolved [`TenantContext`] from `ctx` avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&TenantContext>` - Borrowed resolved tenant context, if present.
+#[inline(always)]
+pub(crate) fn find_tenant_context_ref(ctx: &Context) -> Option<&TenantContext> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 && attrs.capacity() <= 16 {
+        for (k, v) in attrs.iter() {
+            if k == ATTR_TENANT_CONTEXT_MAP_KEY {
+                return v.downcast_ref::<TenantContext>();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTR_TENANT_CONTEXT_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TenantContext>())
+}
+
+/// Stashes a zero-allocation static reject marker in `ctx` so async `handle` skips re-resolution.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Incoming request context.
+/// - `TenantRejectKind` - Rejection category determined synchronously.
+#[inline(always)]
+pub(crate) fn store_tenant_reject(ctx: &mut Context, kind: TenantRejectKind) {
+    let marker: &'static ArcAnySendSync = match kind {
+        TenantRejectKind::Missing => {
+            TENANT_REJECT_MISSING.get_or_init(|| Arc::new(TenantRejectKind::Missing))
+        }
+        TenantRejectKind::Unknown => {
+            TENANT_REJECT_UNKNOWN.get_or_init(|| Arc::new(TenantRejectKind::Unknown))
+        }
+        TenantRejectKind::Suspended => {
+            TENANT_REJECT_SUSPENDED.get_or_init(|| Arc::new(TenantRejectKind::Suspended))
+        }
+    };
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if !attrs.is_empty()
+        && let Some(slot) = attrs.get_mut(ATTR_TENANT_REJECT_MAP_KEY)
+    {
+        *slot = Arc::clone(marker);
+        return;
+    }
+    attrs.insert(ATTR_TENANT_REJECT_MAP_KEY.to_owned(), Arc::clone(marker));
+}
+
+/// Removes and returns any synchronous tenant rejection kind stashed in `ctx`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Incoming request context.
+///
+/// # Returns
+///
+/// - `Option<TenantRejectKind>` - Stashed rejection category, if present.
+#[inline(always)]
+pub(crate) fn take_tenant_reject(ctx: &mut Context) -> Option<TenantRejectKind> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    attrs
+        .remove(ATTR_TENANT_REJECT_MAP_KEY)
+        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<TenantRejectKind>().copied())
 }

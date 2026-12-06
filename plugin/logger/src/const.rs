@@ -4,6 +4,9 @@ pub const DEFAULT_LOGGER_CHANNEL_CAPACITY: usize = 16_384;
 /// Default buffer size in bytes for the background buffered file writer.
 pub(crate) const LOGGER_FILE_BUFFER_BYTES: usize = 64 * 1024;
 
+/// Default buffer size in bytes for the background buffered console writer.
+pub(crate) const LOGGER_STDOUT_BUFFER_BYTES: usize = 16 * 1024;
+
 /// Background writer thread name.
 pub(crate) const LOGGER_WRITER_THREAD_NAME: &str = "hyperlane-logger";
 
@@ -46,6 +49,9 @@ pub(crate) const ERROR_FILE_ALREADY_SET: &str = "the log file was already set";
 
 /// Error reported when a global `log` implementation was already installed.
 pub(crate) const ERROR_LOGGER_ALREADY_INSTALLED: &str = "a logger was already installed";
+
+/// Error reported when the background logger writer thread fails to spawn.
+pub(crate) const ERROR_SPAWN_WRITER_THREAD: &str = "failed to spawn logger writer thread";
 
 /// Replacement sequence emitted for carriage returns in log records.
 pub(crate) const ESCAPED_CR: &str = "\\r";
@@ -121,3 +127,12 @@ pub(crate) const ASCII_QUOTE: u8 = b'"';
 
 /// ASCII backslash byte (`\`).
 pub(crate) const ASCII_BACKSLASH: u8 = b'\\';
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// Stack buffer capacity for formatting `u128` decimal integers without allocation.
+pub(crate) const INT_STACK_BUF_LEN: usize = 40;
+
+/// Latency unit suffix emitted on HTTP access log lines.
+pub(crate) const ACCESS_LOG_MS_SUFFIX: &str = "ms";

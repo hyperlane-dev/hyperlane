@@ -1,19 +1,19 @@
 use super::*;
 
-fn temporary_directory() -> PathBuf {
+fn temporary_directory(label: &str) -> PathBuf {
     let nonce: u128 = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos(),
         Err(error) => panic!("{error}"),
     };
     env::temp_dir().join(format!(
-        "hyperlane-performance-certificates-{}-{nonce}",
+        "hyperlane-performance-certificates-{label}-{}-{nonce}",
         id()
     ))
 }
 
 #[test]
 fn generates_a_verified_certificate_chain() {
-    let directory: PathBuf = temporary_directory();
+    let directory: PathBuf = temporary_directory("verified");
     match generate_certificates(&directory) {
         Ok(()) => {}
         Err(error) => panic!("{error}"),
@@ -70,4 +70,15 @@ fn generates_a_verified_certificate_chain() {
         Ok(()) => {}
         Err(error) => panic!("{error}"),
     }
+}
+
+#[test]
+fn rejects_certificate_target_under_a_file() {
+    let base: PathBuf = temporary_directory("blocker");
+    fs::create_dir_all(&base).unwrap();
+    let blocker: PathBuf = base.join("blocker");
+    fs::write(&blocker, b"x").unwrap();
+    let result: Result<(), String> = generate_certificates(&blocker.join("certs"));
+    let _: Result<(), io::Error> = fs::remove_dir_all(&base);
+    assert!(result.is_err());
 }

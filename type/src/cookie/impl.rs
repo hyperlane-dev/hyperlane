@@ -79,10 +79,10 @@ impl CookieBuilder {
         C: AsRef<str>,
     {
         let mut cookie_builder: Self = Self::default();
-        let mut parts: Split<'_, char> = cookie.as_ref().split(SEMICOLON_U8 as char);
-        let Some(first_part) = parts.next() else {
-            return cookie_builder;
-        };
+        let cookie_ref: &str = cookie.as_ref();
+        let (first_part, rest): (&str, &str) = cookie_ref
+            .split_once(SEMICOLON_U8 as char)
+            .unwrap_or((cookie_ref, EMPTY_STR));
         let name_value_pair: &str = first_part.trim();
         if let Some((name, value)) = name_value_pair.split_once(EQUAL_U8 as char) {
             let name: &str = name.trim();
@@ -92,7 +92,10 @@ impl CookieBuilder {
                 cookie_builder.set_value(value);
             }
         }
-        for part in parts {
+        if rest.is_empty() {
+            return cookie_builder;
+        }
+        for part in rest.split(SEMICOLON_U8 as char) {
             let part: &str = part.trim();
             if part.is_empty() {
                 continue;
@@ -421,25 +424,109 @@ impl Cookie {
     /// - `Option<&'a str>` - Borrowed cookie value slice if found and valid.
     #[inline]
     pub fn find_value<'a>(cookie: &'a str, target_name: &str) -> Option<&'a str> {
-        if target_name.is_empty() || !is_cookie_name_valid(target_name) {
+        let target_bytes: &[u8] = target_name.as_bytes();
+        if target_bytes.is_empty() || !is_cookie_name_valid(target_name) {
             return None;
         }
-        for part in cookie.split(SEMICOLON_U8 as char) {
-            let trimmed: &str = part.trim();
-            if trimmed.is_empty() {
-                continue;
+        let bytes: &[u8] = cookie.as_bytes();
+        let len: usize = bytes.len();
+        let mut pos: usize = 0;
+        while pos < len {
+            let seg_start: usize = pos;
+            let mut eq_pos: Option<usize> = None;
+            while pos < len && bytes[pos] != SEMICOLON_U8 {
+                if bytes[pos] == EQUAL_U8 && eq_pos.is_none() {
+                    eq_pos = Some(pos);
+                }
+                pos += 1;
             }
-            if let Some((name, value)) = trimmed.split_once(EQUAL_U8 as char) {
-                let name: &str = name.trim();
-                if name == target_name {
-                    let value: &str = value.trim();
-                    if !value.bytes().any(is_control_byte) {
-                        return Some(value);
+            let seg_end: usize = pos;
+            if pos < len {
+                pos += 1;
+            }
+            if let Some(eq_idx) = eq_pos {
+                let raw_name: &str = trim_cookie_slice(&cookie[seg_start..eq_idx]);
+                if raw_name.as_bytes() == target_bytes {
+                    let raw_val: &str = trim_cookie_slice(&cookie[eq_idx + 1..seg_end]);
+                    if !raw_val.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                        return Some(raw_val);
                     }
                 }
             }
         }
         None
+    }
+
+    /// Finds the first valid cookie values matching all `target_names` in a single byte pass.
+    ///
+    /// Applies the exact same RFC 6265 validation and first-match precedence as [`Cookie::find_value`]
+    /// while scanning the `Cookie` header only once and stopping early once every target is found.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a str` - Raw `Cookie` header string.
+    /// - `[&str; N]` - Target cookie names to extract.
+    ///
+    /// # Returns
+    ///
+    /// - `[Option<&'a str>; N]` - Borrowed cookie value slices aligned with `target_names`.
+    #[inline]
+    pub fn find_values<'a, const N: usize>(
+        cookie: &'a str,
+        target_names: [&str; N],
+    ) -> [Option<&'a str>; N] {
+        let mut results: [Option<&'a str>; N] = [None; N];
+        let mut valid_mask: [bool; N] = [false; N];
+        let mut remaining: usize = 0;
+        let mut idx: usize = 0;
+        while idx < N {
+            if is_cookie_name_valid(target_names[idx]) {
+                valid_mask[idx] = true;
+                remaining += 1;
+            }
+            idx += 1;
+        }
+        if remaining == 0 {
+            return results;
+        }
+        let bytes: &[u8] = cookie.as_bytes();
+        let len: usize = bytes.len();
+        let mut pos: usize = 0;
+        while pos < len {
+            let seg_start: usize = pos;
+            let mut eq_pos: Option<usize> = None;
+            while pos < len && bytes[pos] != SEMICOLON_U8 {
+                if bytes[pos] == EQUAL_U8 && eq_pos.is_none() {
+                    eq_pos = Some(pos);
+                }
+                pos += 1;
+            }
+            let seg_end: usize = pos;
+            if pos < len {
+                pos += 1;
+            }
+            if let Some(eq_idx) = eq_pos {
+                let raw_name: &[u8] = trim_cookie_slice(&cookie[seg_start..eq_idx]).as_bytes();
+                let mut k_idx: usize = 0;
+                while k_idx < N {
+                    if valid_mask[k_idx]
+                        && results[k_idx].is_none()
+                        && raw_name == target_names[k_idx].as_bytes()
+                    {
+                        let raw_val: &str = trim_cookie_slice(&cookie[eq_idx + 1..seg_end]);
+                        if !raw_val.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                            results[k_idx] = Some(raw_val);
+                            remaining -= 1;
+                            if remaining == 0 {
+                                return results;
+                            }
+                        }
+                    }
+                    k_idx += 1;
+                }
+            }
+        }
+        results
     }
 
     /// Parses a `Cookie` header string into a collection of key-value pairs.
@@ -463,31 +550,43 @@ impl Cookie {
     where
         C: AsRef<str>,
     {
-        let cookie_ref: &str = cookie.as_ref();
-        if cookie_ref.trim().is_empty() {
+        let cookie_ref: &str = trim_cookie_slice(cookie.as_ref());
+        if cookie_ref.is_empty() {
             return hash_map_xx_hash3_64();
         }
-        let estimated: usize = cookie_ref
-            .as_bytes()
-            .iter()
-            .filter(|byte: &&u8| **byte == SEMICOLON_U8)
-            .count()
-            + 1;
+        let bytes: &[u8] = cookie_ref.as_bytes();
+        let len: usize = bytes.len();
         let mut cookies: HashMapXxHash3_64<String, String> =
-            HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
-        for part in cookie_ref.split(SEMICOLON_U8 as char) {
-            let part: &str = part.trim();
-            if part.is_empty() {
-                continue;
+            HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default());
+        let mut pos: usize = 0;
+        while pos < len {
+            let seg_start: usize = pos;
+            let mut eq_pos: Option<usize> = None;
+            while pos < len && bytes[pos] != SEMICOLON_U8 {
+                if bytes[pos] == EQUAL_U8 && eq_pos.is_none() {
+                    eq_pos = Some(pos);
+                }
+                pos += 1;
             }
-            if let Some((name, value)) = part.split_once(EQUAL_U8 as char) {
-                let name: &str = name.trim();
-                let value: &str = value.trim();
-                if is_cookie_name_valid(name)
-                    && !value.bytes().any(is_control_byte)
-                    && !cookies.contains_key(name)
-                {
+            let seg_end: usize = pos;
+            if pos < len {
+                pos += 1;
+            }
+            if let Some(eq_idx) = eq_pos {
+                let name: &str = trim_cookie_slice(&cookie_ref[seg_start..eq_idx]);
+                if !is_cookie_name_valid(name) {
+                    continue;
+                }
+                let value: &str = trim_cookie_slice(&cookie_ref[eq_idx + 1..seg_end]);
+                if value.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                    continue;
+                }
+                if cookies.is_empty() {
                     cookies.insert(name.to_owned(), value.to_owned());
+                } else {
+                    cookies
+                        .entry(name.to_owned())
+                        .or_insert_with(|| value.to_owned());
                 }
             }
         }

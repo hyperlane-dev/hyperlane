@@ -103,37 +103,22 @@ impl HttpResponse {
         let reason_phrase: String = if reason_bytes.is_empty() {
             HttpStatus::Unknown.to_string()
         } else {
-            let needs_ws_collapse: bool = reason_bytes.windows(2).any(|pair: &[u8]| {
-                pair[0] == TAB_U8
-                    || pair[1] == TAB_U8
-                    || (pair[0] == SPACE_U8 && pair[1] == SPACE_U8)
-            }) || reason_bytes[0] == TAB_U8;
+            let needs_ws_collapse: bool = reason_bytes.contains(&TAB_U8)
+                || reason_bytes
+                    .windows(2)
+                    .any(|pair: &[u8]| pair[0] == SPACE_U8 && pair[1] == SPACE_U8);
             if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
                 reason_str.to_owned()
             } else {
                 let mut result: String = String::with_capacity(reason_bytes.len());
-                let mut r_pos: usize = 0;
-                let mut first_word: bool = true;
-                while r_pos < reason_bytes.len() {
-                    while r_pos < reason_bytes.len()
-                        && (reason_bytes[r_pos] == SPACE_U8 || reason_bytes[r_pos] == TAB_U8)
-                    {
-                        r_pos += 1;
+                for word in reason_bytes.split(|b: &u8| *b == SPACE_U8 || *b == TAB_U8) {
+                    if word.is_empty() {
+                        continue;
                     }
-                    let w_start: usize = r_pos;
-                    while r_pos < reason_bytes.len()
-                        && reason_bytes[r_pos] != SPACE_U8
-                        && reason_bytes[r_pos] != TAB_U8
-                    {
-                        r_pos += 1;
+                    if !result.is_empty() {
+                        result.push(' ');
                     }
-                    if r_pos > w_start {
-                        if !first_word {
-                            result.push(' ');
-                        }
-                        first_word = false;
-                        result.push_str(&String::from_utf8_lossy(&reason_bytes[w_start..r_pos]));
-                    }
+                    result.push_str(&String::from_utf8_lossy(word));
                 }
                 result
             }

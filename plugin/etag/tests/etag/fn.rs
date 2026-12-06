@@ -45,3 +45,419 @@ fn test_etag_generation_304_and_if_match_412() {
     put_req_header(&mut put_stale, IF_MATCH, "\"0000000000000000\"");
     assert!(!plugin.check_if_match(&put_stale));
 }
+
+struct MissingValidator;
+
+impl EtagValidator for MissingValidator {
+    fn current_etag(&self, _: &Request) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn test_etag_helpers_weak_if_match_and_prefixes() {
+    let weak: String = compute_etag(b"hello", EtagStrength::Weak);
+    assert!(weak.starts_with("W/\""));
+    assert_eq!(weak.len(), 20usize);
+    assert!(matches_if_match_strong("*", Some("\"abc\"")));
+    assert!(!matches_if_match_strong("*", None));
+    assert!(!matches_if_match_strong("\"abc\"", None));
+    assert!(!matches_if_match_strong("W/\"abc\"", Some("W/\"abc\"")));
+    assert!(matches_if_match_strong(
+        "W/\"abc\", \"def\"",
+        Some("\"def\"")
+    ));
+    assert!(!matches_if_match_strong(
+        "\"abc\", \"ghi\"",
+        Some("\"def\"")
+    ));
+    assert!(status_has_no_body(100));
+    assert!(status_has_no_body(204));
+    assert!(status_has_no_body(304));
+    assert!(!status_has_no_body(200));
+    assert_eq!(normalize_prefix("/"), "/");
+    assert_eq!(normalize_prefix("///"), "/");
+    assert_eq!(normalize_prefix("/api/"), "/api");
+    assert_eq!(normalize_prefix("api/"), "/api");
+    assert!(path_matches_prefix("/anything", "/"));
+    assert!(path_matches_prefix("/api", "/api"));
+    assert!(path_matches_prefix("/api/items", "/api"));
+    assert!(!path_matches_prefix("/apiv2", "/api"));
+    assert!(!path_matches_prefix("/other", "/api"));
+}
+
+#[test]
+fn test_etag_check_if_match_all_branches() {
+    let tag: String = compute_etag(b"payload", EtagStrength::Strong);
+    let validator: Arc<dyn EtagValidator> = Arc::new(FixedValidator { tag: tag.clone() });
+    let mut disabled_cfg: EtagConfig = EtagConfig::default();
+    disabled_cfg.set_enforce_if_match(false);
+    let disabled_plugin: EtagPlugin = EtagPlugin::new(disabled_cfg, Some(Arc::clone(&validator)));
+    let mut put_req: Request = Request::default();
+    put_req
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    put_req_header(&mut put_req, IF_MATCH, "\"wrong\"");
+    assert!(disabled_plugin.check_if_match(&put_req));
+    let no_val_plugin: EtagPlugin = EtagPlugin::new(EtagConfig::default(), None);
+    assert!(no_val_plugin.check_if_match(&put_req));
+    let exempt_cfg: EtagConfig =
+        EtagConfig::default().with_exempt_prefixes(["", "  ", "/exempt/", "internal"]);
+    let plugin: EtagPlugin = EtagPlugin::new(exempt_cfg, Some(Arc::clone(&validator)));
+    for method in [Method::Get, Method::Head, Method::Options] {
+        let mut safe_req: Request = Request::default();
+        safe_req.set_method(method).set_path("/items".to_owned());
+        put_req_header(&mut safe_req, IF_MATCH, "\"wrong\"");
+        assert!(plugin.check_if_match(&safe_req));
+    }
+    let mut no_hdr_put: Request = Request::default();
+    no_hdr_put
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    assert!(plugin.check_if_match(&no_hdr_put));
+    let mut other_hdr_put: Request = Request::default();
+    other_hdr_put
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    put_req_header(&mut other_hdr_put, "x-other", "1");
+    assert!(plugin.check_if_match(&other_hdr_put));
+    let mut empty_dq_put: Request = Request::default();
+    empty_dq_put
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    let _: Option<VecDeque<String>> = empty_dq_put
+        .get_mut_headers()
+        .insert(IF_MATCH.to_owned(), VecDeque::new());
+    assert!(plugin.check_if_match(&empty_dq_put));
+    let mut exempt_put: Request = Request::default();
+    exempt_put
+        .set_method(Method::Put)
+        .set_path("/exempt/item".to_owned());
+    put_req_header(&mut exempt_put, IF_MATCH, "\"wrong\"");
+    assert!(plugin.check_if_match(&exempt_put));
+    let mut internal_put: Request = Request::default();
+    internal_put
+        .set_method(Method::Put)
+        .set_path("/internal/item".to_owned());
+    put_req_header(&mut internal_put, IF_MATCH, "\"wrong\"");
+    assert!(plugin.check_if_match(&internal_put));
+    assert!(!plugin.check_if_match(&put_req));
+    let missing_plugin: EtagPlugin =
+        EtagPlugin::new(EtagConfig::default(), Some(Arc::new(MissingValidator)));
+    assert!(!missing_plugin.check_if_match(&put_req));
+}
+
+#[test]
+fn test_etag_apply_response_all_branches() {
+    let strong_cfg: EtagConfig = EtagConfig::default()
+        .with_strength(EtagStrength::Strong)
+        .with_min_body_bytes(0)
+        .with_exempt_prefixes(["/skip"]);
+    let plugin: EtagPlugin = EtagPlugin::new(strong_cfg, None);
+    let mut post_ctx: Context = Context::default();
+    post_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/items".to_owned());
+    post_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"abc");
+    assert!(!plugin.apply_response(&mut post_ctx));
+    let mut skip_ctx: Context = Context::default();
+    skip_ctx
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_path("/skip/1".to_owned());
+    skip_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"abc");
+    assert!(!plugin.apply_response(&mut skip_ctx));
+    let mut not_found_ctx: Context = Context::default();
+    not_found_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    not_found_ctx
+        .get_mut_response()
+        .set_status_code(404)
+        .set_body(b"abc");
+    assert!(!plugin.apply_response(&mut not_found_ctx));
+    let mut no_content_ctx: Context = Context::default();
+    no_content_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    no_content_ctx.get_mut_response().set_status_code(204);
+    assert!(!plugin.apply_response(&mut no_content_ctx));
+    let mut existing_no_hdr_ctx: Context = Context::default();
+    existing_no_hdr_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    existing_no_hdr_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(ETAG, "\"precomputed\"");
+    assert!(!plugin.apply_response(&mut existing_no_hdr_ctx));
+    let mut existing_miss_ctx: Context = Context::default();
+    existing_miss_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    put_req_header(
+        existing_miss_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        "\"other\"",
+    );
+    existing_miss_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(ETAG, "\"precomputed\"");
+    assert!(!plugin.apply_response(&mut existing_miss_ctx));
+    let mut existing_hit_ctx: Context = Context::default();
+    existing_hit_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    put_req_header(
+        existing_hit_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        "\"precomputed\"",
+    );
+    existing_hit_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(ETAG, "\"precomputed\"")
+        .set_body(b"data");
+    assert!(plugin.apply_response(&mut existing_hit_ctx));
+    assert_eq!(existing_hit_ctx.get_response().get_status_code(), 304);
+    let mut other_resp_hdr_ctx: Context = Context::default();
+    other_resp_hdr_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    other_resp_hdr_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body(b"hello");
+    assert!(!plugin.apply_response(&mut other_resp_hdr_ctx));
+    assert!(
+        other_resp_hdr_ctx
+            .get_response()
+            .try_get_header_back(ETAG)
+            .is_some()
+    );
+    let empty_tag: String = compute_etag(&[], EtagStrength::Strong);
+    let mut empty_no_hdr_ctx: Context = Context::default();
+    empty_no_hdr_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    empty_no_hdr_ctx.get_mut_response().set_status_code(200);
+    assert!(!plugin.apply_response(&mut empty_no_hdr_ctx));
+    assert_eq!(
+        empty_no_hdr_ctx
+            .get_response()
+            .try_get_header_back(ETAG)
+            .as_deref(),
+        Some(empty_tag.as_str())
+    );
+    let mut empty_hit_ctx: Context = Context::default();
+    empty_hit_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    put_req_header(empty_hit_ctx.get_mut_request(), IF_NONE_MATCH, &empty_tag);
+    empty_hit_ctx.get_mut_response().set_status_code(200);
+    assert!(plugin.apply_response(&mut empty_hit_ctx));
+    assert_eq!(empty_hit_ctx.get_response().get_status_code(), 304);
+    let mut empty_miss_ctx: Context = Context::default();
+    empty_miss_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    put_req_header(empty_miss_ctx.get_mut_request(), IF_NONE_MATCH, "\"other\"");
+    empty_miss_ctx.get_mut_response().set_status_code(200);
+    assert!(!plugin.apply_response(&mut empty_miss_ctx));
+    let mut strong_miss_ctx: Context = Context::default();
+    strong_miss_ctx
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_path("/items".to_owned());
+    put_req_header(
+        strong_miss_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        "\"other\"",
+    );
+    strong_miss_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"strong-body");
+    assert!(!plugin.apply_response(&mut strong_miss_ctx));
+    let weak_cfg: EtagConfig = EtagConfig::default()
+        .with_strength(EtagStrength::Weak)
+        .with_min_body_bytes(4);
+    let weak_plugin: EtagPlugin = EtagPlugin::new(weak_cfg, None);
+    let mut small_ctx: Context = Context::default();
+    small_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    small_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"ab");
+    assert!(!weak_plugin.apply_response(&mut small_ctx));
+    let weak_body: &[u8] = b"weak-body-data";
+    let weak_tag: String = compute_etag(weak_body, EtagStrength::Weak);
+    let mut weak_no_hdr_ctx: Context = Context::default();
+    weak_no_hdr_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    weak_no_hdr_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(weak_body);
+    assert!(!weak_plugin.apply_response(&mut weak_no_hdr_ctx));
+    assert_eq!(
+        weak_no_hdr_ctx
+            .get_response()
+            .try_get_header_back(ETAG)
+            .as_deref(),
+        Some(weak_tag.as_str())
+    );
+    let mut weak_miss_ctx: Context = Context::default();
+    weak_miss_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    put_req_header(weak_miss_ctx.get_mut_request(), IF_NONE_MATCH, "\"other\"");
+    weak_miss_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(weak_body);
+    assert!(!weak_plugin.apply_response(&mut weak_miss_ctx));
+    let mut weak_hit_ctx: Context = Context::default();
+    weak_hit_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    put_req_header(weak_hit_ctx.get_mut_request(), IF_NONE_MATCH, &weak_tag);
+    weak_hit_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(weak_body);
+    assert!(weak_plugin.apply_response(&mut weak_hit_ctx));
+    assert_eq!(weak_hit_ctx.get_response().get_status_code(), 304);
+}
+
+async fn make_test_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+#[tokio::test]
+async fn test_etag_global_singleton_and_hooks() {
+    let (mut stream, _client): (Stream, TcpStream) = make_test_stream().await;
+    let mut ctx: Context = Context::default();
+    assert!(EtagPlugin::get().is_none());
+    assert_eq!(
+        EtagRequestHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let req_hook_uninit: EtagRequestHook = EtagRequestHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        req_hook_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        EtagResponseHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let resp_hook_uninit: EtagResponseHook = EtagResponseHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        resp_hook_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let expected: String = compute_etag(b"entity", EtagStrength::Strong);
+    let validator: Arc<dyn EtagValidator> = Arc::new(FixedValidator {
+        tag: expected.clone(),
+    });
+    let _: &EtagPlugin = EtagPlugin::init_with_validator(EtagConfig::default(), validator);
+    let _: &EtagPlugin = EtagPlugin::init(EtagConfig::default());
+    assert!(EtagPlugin::get().is_some());
+    let mut ok_ctx: Context = Context::default();
+    ok_ctx
+        .get_mut_request()
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    put_req_header(ok_ctx.get_mut_request(), IF_MATCH, &expected);
+    assert_eq!(
+        EtagRequestHook::try_handle_sync(&mut stream, &mut ok_ctx),
+        Some(Status::Continue)
+    );
+    let ok_hook: EtagRequestHook = EtagRequestHook::new(&mut stream, &mut ok_ctx).await;
+    assert_eq!(
+        ok_hook.handle(&mut stream, &mut ok_ctx).await,
+        Status::Continue
+    );
+    let mut stashed_ctx: Context = Context::default();
+    stashed_ctx
+        .get_mut_request()
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    put_req_header(stashed_ctx.get_mut_request(), IF_MATCH, "\"stale\"");
+    assert_eq!(
+        EtagRequestHook::try_handle_sync(&mut stream, &mut stashed_ctx),
+        None
+    );
+    let stashed_hook: EtagRequestHook = EtagRequestHook::new(&mut stream, &mut stashed_ctx).await;
+    assert_eq!(
+        stashed_hook.handle(&mut stream, &mut stashed_ctx).await,
+        Status::Reject
+    );
+    let mut direct_reject_ctx: Context = Context::default();
+    direct_reject_ctx
+        .get_mut_request()
+        .set_method(Method::Put)
+        .set_path("/items".to_owned());
+    put_req_header(direct_reject_ctx.get_mut_request(), IF_MATCH, "\"stale\"");
+    let direct_hook: EtagRequestHook =
+        EtagRequestHook::new(&mut stream, &mut direct_reject_ctx).await;
+    assert_eq!(
+        direct_hook
+            .handle(&mut stream, &mut direct_reject_ctx)
+            .await,
+        Status::Reject
+    );
+    let mut resp_ctx: Context = Context::default();
+    resp_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/items".to_owned());
+    resp_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(b"entity");
+    let resp_hook: EtagResponseHook = EtagResponseHook::new(&mut stream, &mut resp_ctx).await;
+    assert_eq!(
+        resp_hook.handle(&mut stream, &mut resp_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        resp_ctx.get_response().try_get_header_back(ETAG).as_deref(),
+        Some(expected.as_str())
+    );
+}

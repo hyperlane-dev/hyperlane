@@ -3,8 +3,29 @@ set -euo pipefail
 
 export PYTHONDONTWRITEBYTECODE=1
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
-python3 - "$REPO_ROOT" <<'PY'
+if [[ ! -f "$REPO_ROOT/Cargo.toml" ]]; then
+    exit 0
+fi
+
+STAGED_ANY="$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACMR || true)"
+if [[ -z "$STAGED_ANY" ]]; then
+    exit 0
+fi
+
+cd "$REPO_ROOT"
+
+if ! command -v crate >/dev/null 2>&1; then
+    echo "pre-commit (.githooks/hyperlane): 'crate' (crate-cli) not found on PATH. Install with: cargo install crate-cli" >&2
+    exit 1
+fi
+
+echo "pre-commit (.githooks/hyperlane): building hyperlane-cli ..."
+cargo build --release -p hyperlane-cli
+HYPERLANE_BIN="$REPO_ROOT/target/release/hyperlane"
+
+python3 - "$REPO_ROOT" "$HYPERLANE_BIN" <<'PY'
 import os
 import shutil
 import subprocess
@@ -12,8 +33,11 @@ import sys
 from pathlib import Path
 
 repo = Path(sys.argv[1]).resolve()
-if not (repo / "Cargo.toml").is_file():
-    sys.exit(0)
+hyperlane_bin = sys.argv[2]
+crate_bin = shutil.which("crate")
+if crate_bin is None:
+    print("pre-commit (.githooks/hyperlane): 'crate' not found on PATH", file=sys.stderr)
+    sys.exit(1)
 
 
 def git_nul(*args: str) -> set[str]:
@@ -26,36 +50,14 @@ def git_nul(*args: str) -> set[str]:
     return {os.fsdecode(part) for part in out.split(b"\0") if part}
 
 
-staged = git_nul("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
-if not staged:
-    sys.exit(0)
-
 pre_dirty = git_nul("diff", "--name-only", "-z")
 
-env = dict(os.environ)
-extra_bins = [str(Path.home() / ".cargo" / "bin"), str(Path.home() / ".local" / "bin")]
-path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-for bin_dir in reversed(extra_bins):
-    if bin_dir not in path_parts:
-        path_parts.insert(0, bin_dir)
-env["PATH"] = os.pathsep.join(path_parts)
-
-for cmd_name, install_hint in (
-    ("crate", "cargo install crate-cli"),
-    ("hyperlane", "cargo install hyperlane-cli"),
-):
-    binary = shutil.which(cmd_name, path=env["PATH"])
-    if binary is None:
-        print(
-            f"pre-commit (.githooks/hyperlane): '{cmd_name}' not found on PATH. "
-            f"Install with: {install_hint}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    print(f"pre-commit (.githooks/hyperlane): running {cmd_name} fmt ...", flush=True)
-    result = subprocess.run([binary, "fmt"], cwd=str(repo), env=env)
-    if result.returncode != 0:
-        sys.exit(result.returncode)
+print("pre-commit (.githooks/hyperlane): running crate fmt + hyperlane fmt (double-pass) ...", flush=True)
+for _ in range(2):
+    for binary in (crate_bin, hyperlane_bin):
+        result = subprocess.run([binary, "fmt"], cwd=str(repo))
+        if result.returncode != 0:
+            sys.exit(result.returncode)
 
 post_dirty = git_nul("diff", "--name-only", "-z")
 to_stage = sorted(
@@ -91,3 +93,34 @@ if [[ "${GLOBAL_PRE_COMMIT_ACTIVE:-0}" != "1" ]]; then
         fi
     fi
 fi
+
+echo "pre-commit (.githooks/hyperlane): [ci check] verifying formatting ..."
+crate fmt --check
+"$HYPERLANE_BIN" fmt --check
+cargo fmt --all -- --check
+
+echo "pre-commit (.githooks/hyperlane): [ci clippy] running clippy (-D warnings) ..."
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+echo "pre-commit (.githooks/hyperlane): [ci tests] running workspace tests ..."
+cargo test --workspace --all-features
+
+if git rev-parse --verify origin/master >/dev/null 2>&1; then
+    BASE_REF="origin/master"
+elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+    BASE_REF="HEAD~1"
+else
+    BASE_REF="HEAD"
+fi
+
+echo "pre-commit (.githooks/hyperlane): [ci coverage] enforcing 100% full & incremental line/branch coverage (base: $BASE_REF) ..."
+crate coverage \
+    --line-threshold 100 \
+    --branch-threshold 100 \
+    --inc-line-threshold 100 \
+    --inc-branch-threshold 100 \
+    --base-ref "$BASE_REF" \
+    --show-missed
+
+echo "pre-commit (.githooks/hyperlane): [ci build] checking release workspace build ..."
+cargo check --release --workspace --all-features

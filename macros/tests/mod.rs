@@ -1,4 +1,10 @@
 mod common;
+mod hooks;
+mod inject;
+mod openapi;
+mod request;
+mod response;
+mod stream;
 
 use super::*;
 
