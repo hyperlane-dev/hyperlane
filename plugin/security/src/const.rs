@@ -68,13 +68,6 @@ pub(crate) const MSG_PATH_TRAVERSAL: &str = "path traversal sequence rejected";
 /// Violation message when CSRF token is missing or invalid.
 pub(crate) const MSG_CSRF_INVALID: &str = "invalid or missing CSRF token";
 
-/// Whether ARMv8 little-endian `sha2` hardware acceleration is available at compile time.
-pub(crate) const USE_AARCH64_SHA2: bool = cfg!(all(
-    target_arch = "aarch64",
-    target_feature = "sha2",
-    target_endian = "little"
-));
-
 /// SHA-256 initial hash state `H0..H7` per FIPS 180-4.
 pub(crate) const SHA256_INIT: [u32; 8] = [
     0x6a09_e667,
@@ -171,6 +164,16 @@ pub(crate) const BYTE_UPPER_E: u8 = b'E';
 
 /// ASCII horizontal tab byte.
 pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// ASCII semicolon byte separating cookie pairs in a `Cookie` header.
+pub(crate) const BYTE_SEMICOLON: u8 = b';';
+
+/// ASCII equals byte separating cookie name and value.
+pub(crate) const BYTE_EQUALS: u8 = b'=';
+
+/// Preformatted internal attribute map key marking a stashed security rejection.
+pub(crate) const ATTR_SECURITY_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_security_reject\")";
 
 /// SHA-256 round constants `K[0..64]` per FIPS 180-4.
 pub(crate) const SHA256_K: [u32; 64] = [

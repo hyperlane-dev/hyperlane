@@ -374,3 +374,57 @@ fn request_get_body_form_decodes_url_encoded() {
     assert_eq!(form.get("a"), Some(&"1".to_string()));
     assert_eq!(form.get("b"), Some(&"two".to_string()));
 }
+
+#[test]
+fn multipart_and_form_edge_cases_cover_all_branches() {
+    let boundary_with_escapes: Option<String> = MultipartFormData::get_boundary(
+        "multipart/form-data; foo=a\\b; note=\"a\\\"b\"; boundary=abc; charset=utf-8",
+    );
+    assert_eq!(boundary_with_escapes, Some("abc".to_string()));
+    assert_eq!(MultipartFormData::parse(b"", "b"), None);
+    assert_eq!(MultipartFormData::parse(b"x", "longboundary"), None);
+    assert_eq!(MultipartFormData::parse(b"----x", "ab"), None);
+    assert_eq!(MultipartFormData::parse(b"--b", "b"), None);
+    assert_eq!(
+        MultipartFormData::parse(b"prefix--b\r\n--b--", "b"),
+        Some(Vec::new())
+    );
+    let body_edges: &[u8] = concat!(
+        "--b\r\n",
+        "--b\r\n",
+        "\r\n",
+        ": emptykey\r\n",
+        "Content-Disposition: form-data; bareparam; extra=1; name=\"k\"; filename=\"f.txt\"\r\n",
+        "X-Custom-Header: val\r\n",
+        "\r\n",
+        "payload\r\n",
+        "--b\r\n",
+        "Content-Disposition: form-data; name=\"onlyheaders\"\r\n",
+        "--b--"
+    )
+    .as_bytes();
+    let parts: Vec<BodyPart> = MultipartFormData::parse(body_edges, "b").unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        parts[0].try_get_header("X-Custom-Header"),
+        Some(&"val".to_string())
+    );
+    let long_upper_header: String = format!("X-{}", "A".repeat(70));
+    assert_eq!(parts[0].try_get_header(&long_upper_header), None);
+    assert_eq!(parts[1].try_get_name(), Some(&"onlyheaders".to_string()));
+    assert_eq!(parts[1].try_get_data(), None);
+    let mut too_many_parts: Vec<u8> = Vec::new();
+    for idx in 0..=1024_usize {
+        too_many_parts.extend_from_slice(
+            format!("--b\r\nContent-Disposition: form-data; name=\"p{idx}\"\r\n\r\nv\r\n")
+                .as_bytes(),
+        );
+    }
+    too_many_parts.extend_from_slice(b"--b--");
+    assert_eq!(MultipartFormData::parse(&too_many_parts, "b"), None);
+    let form: HashMapXxHash3_64<String, String> =
+        MultipartFormData::parse_url_encoded("=skip&a=%2f&b=foo%2&c=%FF%FE");
+    assert_eq!(form.get("a"), Some(&"/".to_string()));
+    assert_eq!(form.get("b"), Some(&"foo%2".to_string()));
+    assert_eq!(form.get("c"), Some(&"\u{FFFD}\u{FFFD}".to_string()));
+}

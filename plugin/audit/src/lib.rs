@@ -19,19 +19,29 @@ pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
 
 pub(crate) use r#static::*;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::{
+    aarch64::{
+        uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8,
+        vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    },
+    is_aarch64_feature_detected,
+};
+
 use std::{
     collections::VecDeque,
     str::from_utf8,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {
     hyperlane::{
-        AUTHORIZATION, ArcAnySendSync, COOKIE, Context, Method, Request, ServerHook, Status, Stream,
+        AUTHORIZATION, ArcAnySendSync, CONNECT, COOKIE, Context, DELETE, GET, HEAD, Method,
+        OPTIONS, PATCH, POST, PUT, Request, ServerHook, Status, Stream, TRACE,
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},

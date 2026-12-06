@@ -33,8 +33,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, Context, Request, Response, ResponseHeaders, SERVER_TIMING, ServerHook,
-        Status, Stream, X_REQUEST_ID,
+        ArcAnySendSync, Context, RequestHeaders, Response, ResponseHeaders, SERVER_TIMING,
+        ServerHook, Status, Stream, X_REQUEST_ID,
     },
     lombok_macros::*,
 };

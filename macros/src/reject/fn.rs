@@ -6,21 +6,24 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - A code block that returns a boolean value.
-/// - `TokenStream` - The function to which the attribute is applied.
+/// - `proc_macro2::TokenStream` - A code block that returns a boolean value.
+/// - `proc_macro2::TokenStream` - The function to which the attribute is applied.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The modified function wrapped with a conditional check;
+/// - `proc_macro2::TokenStream` - The modified function wrapped with a conditional check;
 ///   if the condition evaluates to `true`, the function returns early,
 ///   otherwise the original function body is executed.
 pub(crate) fn reject_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let condition: Expr = parse_macro_input!(attr as Expr);
+) -> proc_macro2::TokenStream {
+    let condition: Expr = match parse2(attr) {
+        Ok(expr) => expr,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |_: &Ident, _: &Ident| {
         quote! {
             if #condition {

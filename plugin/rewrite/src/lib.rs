@@ -34,8 +34,8 @@ use std::{
 
 use {
     hyperlane::{
-        Context, FORWARDED, HOST, HttpStatus, LOCATION, OK, RequestHeaders, RequestQuerys,
-        Response, ResponseError, ServerHook, Status, Stream, X_FORWARDED_PROTO,
+        ArcAnySendSync, Context, FORWARDED, HOST, HttpStatus, LOCATION, OK, RequestHeaders,
+        RequestQuerys, Response, ResponseError, ServerHook, Status, Stream, X_FORWARDED_PROTO,
     },
     lombok_macros::*,
     regex::{Error, NoExpand, Regex, RegexSet},

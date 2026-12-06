@@ -31,9 +31,6 @@ pub(crate) const KW_FALSE: &str = "false";
 /// GraphQL null literal.
 pub(crate) const KW_NULL: &str = "null";
 
-/// Error message for malformed JSON request body.
-pub(crate) const ERR_INVALID_JSON: &str = "invalid GraphQL JSON payload";
-
 /// Error message for missing query text.
 pub(crate) const ERR_MISSING_QUERY: &str = "missing GraphQL query string";
 
@@ -48,10 +45,6 @@ pub(crate) const ERR_DEPTH_EXCEEDED: &str = "GraphQL query exceeds maximum nesti
 
 /// Error message when query exceeds configured max field complexity.
 pub(crate) const ERR_COMPLEXITY_EXCEEDED: &str = "GraphQL query exceeds maximum field count";
-
-/// Error message for unsupported HTTP method on the GraphQL endpoint.
-pub(crate) const ERR_METHOD_NOT_ALLOWED: &str =
-    "only GET and POST are supported on GraphQL endpoint";
 
 /// Error message for unexpected end of GraphQL value.
 pub(crate) const ERR_UNEXPECTED_EOF_VALUE: &str = "unexpected end of GraphQL value";
@@ -103,3 +96,24 @@ pub(crate) const ERR_EXPECTED_ARG_COLON: &str = "expected ':' after argument nam
 
 /// Error message for missing operation keyword or brace.
 pub(crate) const ERR_EXPECTED_OPERATION: &str = "expected operation keyword or '{'";
+
+/// Number of lock-striped shards in [`crate::GraphqlAstCache`] (power of two).
+pub(crate) const GRAPHQL_AST_CACHE_SHARDS: usize = 16;
+
+/// Maximum cached parsed query templates per shard (`16 * 64 = 1024` total).
+pub(crate) const GRAPHQL_AST_SHARD_MAX_ENTRIES: usize = 64;
+
+/// Initial capacity in bytes pre-allocated for GraphQL JSON response serialization.
+pub(crate) const GRAPHQL_JSON_INITIAL_CAP: usize = 256;
+
+/// Pre-serialized JSON response bytes for malformed HTTP POST JSON payloads.
+pub(crate) const JSON_ERR_INVALID_JSON: &[u8] =
+    br#"{"errors":[{"message":"invalid GraphQL JSON payload"}]}"#;
+
+/// Pre-serialized JSON response bytes for missing HTTP GET `query` parameter.
+pub(crate) const JSON_ERR_MISSING_QUERY: &[u8] =
+    br#"{"errors":[{"message":"missing GraphQL query string"}]}"#;
+
+/// Pre-serialized JSON response bytes for disallowed HTTP methods on the GraphQL endpoint.
+pub(crate) const JSON_ERR_METHOD_NOT_ALLOWED: &[u8] =
+    br#"{"errors":[{"message":"only GET and POST are supported on GraphQL endpoint"}]}"#;

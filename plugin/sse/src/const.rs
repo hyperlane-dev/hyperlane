@@ -126,3 +126,9 @@ pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 
 /// Static zero string for decimal formatting fast path.
 pub(crate) const ZERO_STR: &str = "0";
+
+/// Double line-feed terminator appended at the end of a single-line SSE frame.
+pub(crate) const SSE_DOUBLE_LF: &[u8] = b"\n\n";
+
+/// Maximum drained `VecDeque` slot capacity retained inside an active [`SseTopicRing`] to avoid per-message reallocations.
+pub(crate) const SSE_RING_MAX_RETAIN_CAP: usize = 64;

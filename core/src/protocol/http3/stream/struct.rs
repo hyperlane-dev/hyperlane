@@ -82,7 +82,9 @@ pub(crate) struct H3DirectTransport {
 /// RAII guard borrowing a pooled boxed HTTP/3 `Stream` and returning it on drop.
 pub(crate) struct H3StreamGuard {
     /// Pooled HTTP/3 `Stream` released back to [`H3_STREAM_POOL`] on drop.
-    pub(super) inner: Option<Stream>,
+    pub(super) inner: ManuallyDrop<Stream>,
+    /// Whether `finish` has already released and recycled `inner`.
+    pub(super) recycled: bool,
 }
 
 /// Shared per-connection atomic flags tracking peer-initiated HTTP/3 critical streams.

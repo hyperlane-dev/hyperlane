@@ -69,40 +69,24 @@ async fn ensure_directory(path: &Path) -> Result<(), TemplateError> {
 async fn write_mod_rs(path: &Path, modules: &[&str]) -> Result<(), TemplateError> {
     let mut content: String = String::new();
     for module in modules {
-        let mod_name: String = if module.starts_with("r#") {
-            module.to_string()
-        } else {
-            format!("r#{module}")
-        };
-        content.push_str(&format!("mod {mod_name};\n"));
+        content.push_str(&format!("mod r#{module};\n"));
     }
     content.push('\n');
     let mut pub_use_parts: Vec<String> = Vec::new();
     for module in modules {
-        let raw_name: &str = if let Some(stripped) = module.strip_prefix("r#") {
-            stripped
-        } else {
-            module
-        };
-        let mod_name: String = if module.starts_with("r#") {
-            module.to_string()
-        } else {
-            format!("r#{module}")
-        };
-        if raw_name == MODULE_NAME_CONST || raw_name == MODULE_NAME_STATIC {
+        let mod_name: String = format!("r#{module}");
+        if *module == MODULE_NAME_CONST
+            || *module == MODULE_NAME_STATIC
+            || *module == MODULE_NAME_STRUCT
+        {
             pub_use_parts.push(mod_name);
-        } else if raw_name == MODULE_NAME_ENUM || raw_name == MODULE_NAME_FN {
+        } else if *module == MODULE_NAME_ENUM || *module == MODULE_NAME_FN {
             pub_use_parts.push(format!("{mod_name}::*"));
-        } else if raw_name == MODULE_NAME_STRUCT {
-            pub_use_parts.push(mod_name);
         }
     }
-    if !pub_use_parts.is_empty() {
-        content.push_str(PUB_USE_PREFIX);
-        content.push_str(&pub_use_parts.join(", "));
-        content.push_str("};\n");
-    }
-    content.push('\n');
+    content.push_str(PUB_USE_PREFIX);
+    content.push_str(&pub_use_parts.join(", "));
+    content.push_str("};\n\n");
     content.push_str(KEYWORD_FILE_HEADER);
     write(path, content).await?;
     Ok(())
@@ -376,27 +360,17 @@ async fn create_model_template(
 /// - `Result<(), TemplateError>` - `Ok(())` when safe, or an invalid-input error.
 fn validate_component_name(component_name: &str) -> Result<(), TemplateError> {
     if component_name.is_empty()
-        || component_name.contains('/')
-        || component_name.contains('\\')
-        || component_name.contains('\0')
+        || component_name.starts_with('-')
         || !component_name
             .bytes()
             .all(|byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-        || component_name.starts_with('-')
     {
         return Err(TemplateError::IoError(io::Error::new(
             ErrorKind::InvalidInput,
             ERROR_INVALID_COMPONENT_NAME,
         )));
     }
-    let mut components: Components<'_> = Path::new(component_name).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
-        _ => Err(TemplateError::IoError(io::Error::new(
-            ErrorKind::InvalidInput,
-            ERROR_INVALID_COMPONENT_NAME,
-        ))),
-    }
+    Ok(())
 }
 
 /// Execute template generation
@@ -416,6 +390,11 @@ pub async fn execute_template(
     model_sub_type: Option<ModelSubType>,
 ) -> Result<(), TemplateError> {
     validate_component_name(component_name)?;
+    if template_type == TemplateType::Model && model_sub_type.is_none() {
+        return Err(TemplateError::InvalidModelSubType(
+            ERROR_MISSING_MODEL_SUB_TYPE.to_string(),
+        ));
+    }
     let config: TemplateConfig =
         TemplateConfig::new(template_type, component_name.to_string(), model_sub_type);
     let base_path: PathBuf = PathBuf::from(&config.base_directory);
@@ -454,9 +433,7 @@ pub async fn execute_template(
             create_repository_template(&target_dir, &config.component_name).await?
         }
         TemplateType::Model => {
-            let sub_type: ModelSubType = config.model_sub_type.ok_or_else(|| {
-                TemplateError::InvalidModelSubType(ERROR_MISSING_MODEL_SUB_TYPE.to_string())
-            })?;
+            let sub_type: ModelSubType = config.model_sub_type.unwrap_or(ModelSubType::Application);
             create_model_template(&target_dir, &config.component_name, &sub_type).await?;
         }
     }

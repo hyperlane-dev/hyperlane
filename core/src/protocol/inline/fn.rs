@@ -16,9 +16,9 @@ fn registry() -> &'static sync::RwLock<HashMap<usize, InlineStartFn>> {
 /// - `usize` - The raw `Arc` pointer address of the handler.
 /// - `InlineStartFn` - The monomorphized inline starter.
 pub(crate) fn register_inline_hook(key: usize, start: InlineStartFn) {
-    if let Ok(mut map) = registry().write() {
-        map.insert(key, start);
-    }
+    let mut map: RwLockWriteGuard<'_, HashMap<usize, InlineStartFn>> =
+        registry().write().unwrap_or_else(PoisonError::into_inner);
+    map.insert(key, start);
 }
 
 /// Removes an inline initializer when its handler `Arc` is dropped.
@@ -30,9 +30,9 @@ pub(crate) fn unregister_inline_hook(key: usize) {
     if key == 0 {
         return;
     }
-    if let Ok(mut map) = registry().write() {
-        map.remove(&key);
-    }
+    let mut map: RwLockWriteGuard<'_, HashMap<usize, InlineStartFn>> =
+        registry().write().unwrap_or_else(PoisonError::into_inner);
+    map.remove(&key);
 }
 
 /// Resolves a [`ServerHookHandler`] into a compiled inline or dynamic hook.
@@ -46,9 +46,9 @@ pub(crate) fn unregister_inline_hook(key: usize) {
 /// - `CompiledHook` - An inline hook when registered by [`Hook::factory`], or dynamic fallback.
 pub(crate) fn lookup_inline_hook(handler: &ServerHookHandler) -> CompiledHook {
     let key: usize = Arc::as_ptr(handler) as *const () as usize;
-    if let Ok(map) = registry().read()
-        && let Some(&init) = map.get(&key)
-    {
+    let map: RwLockReadGuard<'_, HashMap<usize, InlineStartFn>> =
+        registry().read().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&init) = map.get(&key) {
         return CompiledHook::Inline(init);
     }
     CompiledHook::Dynamic(Arc::clone(handler))

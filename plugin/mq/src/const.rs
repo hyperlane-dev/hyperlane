@@ -22,6 +22,9 @@ pub(crate) const MQ_GROUP_UNSET: usize = usize::MAX;
 /// Lock-free direct topic lookup table capacity before spilling to overflow vector.
 pub(crate) const MQ_FAST_TOPIC_SLOTS: usize = 1024;
 
+/// Maximum payload length stored inline inside an in-flight lease backup without heap allocation.
+pub(crate) const MQ_INLINE_PAYLOAD_CAP: usize = 32;
+
 /// Number of lower bits reserved for per-receipt sequence inside `receipt_id`.
 pub(crate) const MQ_RECEIPT_SEQ_BITS: u32 = 40;
 

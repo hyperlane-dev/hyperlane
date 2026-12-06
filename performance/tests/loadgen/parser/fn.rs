@@ -154,3 +154,88 @@ async fn excludes_warmup_requests_from_throughput() {
     assert!(stats.completed > 0);
     assert_eq!(stats.completed as usize, stats.latencies_us.len());
 }
+
+#[test]
+fn covers_all_config_flags_and_error_cases() {
+    let args: Vec<String> = vec![
+        "--addr".to_owned(),
+        "127.0.0.1:9100".to_owned(),
+        "--protocol".to_owned(),
+        "h3".to_owned(),
+        "--mode".to_owned(),
+        "short".to_owned(),
+        "--ca".to_owned(),
+        "/tmp/ca.pem".to_owned(),
+        "--rate".to_owned(),
+        "50".to_owned(),
+        "--connections".to_owned(),
+        "4".to_owned(),
+        "--duration".to_owned(),
+        "2".to_owned(),
+        "--warmup".to_owned(),
+        "1".to_owned(),
+    ];
+    let config: Config = Config::from_args(&args).unwrap();
+    assert_eq!(config.get_address(), "127.0.0.1:9100");
+    assert_eq!(config.get_protocol(), Protocol::Http3);
+    assert_eq!(config.get_mode(), Mode::Short);
+    assert_eq!(config.get_ca_path(), Some(&"/tmp/ca.pem".to_owned()));
+    assert_eq!(config.get_rate_per_sec(), 50);
+    assert_eq!(config.get_connections(), 4);
+    assert_eq!(config.get_duration_secs(), 2);
+    assert_eq!(config.get_warmup_secs(), 1);
+    let missing_flags: [&str; 8] = [
+        "--addr",
+        "--protocol",
+        "--mode",
+        "--ca",
+        "--rate",
+        "--connections",
+        "--duration",
+        "--warmup",
+    ];
+    for flag in missing_flags {
+        assert!(Config::from_args(&[flag.to_owned()]).is_err());
+    }
+    let bad_pairs: [(&str, &str); 6] = [
+        ("--protocol", "ftp"),
+        ("--mode", "pipeline"),
+        ("--rate", "abc"),
+        ("--rate", "0"),
+        ("--duration", "abc"),
+        ("--warmup", "abc"),
+    ];
+    for (flag, value) in bad_pairs {
+        assert!(Config::from_args(&[flag.to_owned(), value.to_owned()]).is_err());
+    }
+}
+
+#[test]
+fn covers_outcome_percentile_subsequence_and_header_edge_cases() {
+    let mut zero_cfg: Config = Config::default();
+    zero_cfg.set_duration_secs(0);
+    let empty_outcome: Outcome = Outcome::default();
+    let empty_json: String = empty_outcome.to_json(&zero_cfg);
+    assert!(empty_json.contains("\"rps\":0.0"));
+    assert!(empty_json.contains("\"mean_us\":0.0"));
+    assert!(empty_json.contains("\"max_us\":0"));
+    let populated: Outcome = Outcome {
+        completed: 10,
+        errors: 2,
+        latencies_us: vec![10, 20, 30],
+    };
+    let ok_cfg: Config = Config::default();
+    let populated_json: String = populated.to_json(&ok_cfg);
+    assert!(populated_json.contains("\"requests\":10"));
+    assert!(populated_json.contains("\"errors\":2"));
+    assert!(populated_json.contains("\"max_us\":30"));
+    assert_eq!(percentile(&[10, 20], 2.0), 0);
+    assert_eq!(percentile(&[10, 20], 1.1), 20);
+    assert_eq!(find_subsequence(b"abc", b""), None);
+    assert_eq!(parse_content_length(b"HTTP/1.1 200 OK"), 0);
+    assert_eq!(
+        parse_content_length(b"HTTP/1.1 200 OK\r\nContent-Length-Extra: 5\r\n\r\n"),
+        0
+    );
+    assert_eq!(parse_content_length(b"Content-Length:\t 42"), 42);
+}

@@ -3,19 +3,21 @@ mod concurrency;
 use super::*;
 
 use std::{
+    any::Any,
     hint::black_box,
     io,
-    net::TcpListener,
+    net::SocketAddr,
+    panic::{AssertUnwindSafe, catch_unwind},
     str::{Utf8Error, from_utf8},
-    sync::Arc,
+    sync::MutexGuard,
 };
 
 use hyperlane::{
-    Server, ServerConfig, ServerControlHook, ServerError, ServerProtocol,
+    RequestConfig, Server, ServerConfig, ServerControlHook, ServerError, ServerProtocol,
     tokio::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
+        net::{TcpListener, TcpStream},
         spawn,
         sync::Notify,
         task::{JoinError, JoinHandle},

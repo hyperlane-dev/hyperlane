@@ -131,7 +131,8 @@ impl EnvPlugin {
     ///
     /// - `Result<Self, EnvError>` - Loaded environment configuration or syntax error.
     pub fn from_dotenv_str(content: &str) -> Result<Self, EnvError> {
-        let values: BTreeMap<String, String> = parse_dotenv(content)?;
+        let mut values: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
+        parse_dotenv_into_map(content, &mut values)?;
         Ok(Self {
             prefix: String::new(),
             values,
@@ -192,9 +193,8 @@ impl EnvPlugin {
     pub fn merge_dotenv_file(&mut self, path: &Path) -> Result<&mut Self, EnvError> {
         let content: String =
             fs::read_to_string(path).map_err(|e: io::Error| EnvError::Io(e.to_string()))?;
-        let parsed: BTreeMap<String, String> = parse_dotenv(&content)?;
         let Self { values, .. } = self;
-        values.extend(parsed);
+        parse_dotenv_into_map(&content, values)?;
         Ok(self)
     }
 
@@ -258,9 +258,12 @@ impl EnvPlugin {
     /// # Returns
     ///
     /// - `Option<&str>` - Stored string value if present.
-    #[inline]
+    #[inline(always)]
     pub fn get_str(&self, key: &str) -> Option<&str> {
         let Self { prefix, values } = self;
+        if values.is_empty() {
+            return None;
+        }
         if prefix.is_empty() {
             return values.get(key).map(String::as_str);
         }
@@ -269,9 +272,8 @@ impl EnvPlugin {
             let mut stack: [u8; ENV_KEY_STACK_CAP] = [0u8; ENV_KEY_STACK_CAP];
             stack[..prefix.len()].copy_from_slice(prefix.as_bytes());
             stack[prefix.len()..total].copy_from_slice(key.as_bytes());
-            if let Ok(resolved) = from_utf8(&stack[..total]) {
-                return values.get(resolved).map(String::as_str);
-            }
+            let resolved: &str = from_utf8(&stack[..total]).unwrap_or_default();
+            return values.get(resolved).map(String::as_str);
         }
         let resolved: String = self.full_key(key);
         values.get(&resolved).map(String::as_str)
@@ -286,6 +288,7 @@ impl EnvPlugin {
     /// # Returns
     ///
     /// - `Result<String, EnvError>` - String value or missing error.
+    #[inline]
     pub fn require_string(&self, key: &str) -> Result<String, EnvError> {
         self.get_str(key)
             .map(str::to_owned)
@@ -301,6 +304,7 @@ impl EnvPlugin {
     /// # Returns
     ///
     /// - `Result<SecretValue, EnvError>` - Secret wrapper or missing error.
+    #[inline]
     pub fn require_secret(&self, key: &str) -> Result<SecretValue, EnvError> {
         self.require_string(key).map(SecretValue::new)
     }
@@ -314,6 +318,7 @@ impl EnvPlugin {
     /// # Returns
     ///
     /// - `Result<Option<T>, EnvError>` - Parsed value if set, `Ok(None)` if absent, or parse error.
+    #[inline]
     pub fn get_parse<T>(&self, key: &str) -> Result<Option<T>, EnvError>
     where
         T: FromStr,
@@ -323,7 +328,7 @@ impl EnvPlugin {
             return Ok(None);
         };
         let parsed: T = raw
-            .trim()
+            .trim_ascii()
             .parse::<T>()
             .map_err(|e: T::Err| EnvError::Parse {
                 key: self.full_key(key),
@@ -341,28 +346,46 @@ impl EnvPlugin {
     /// # Returns
     ///
     /// - `Result<Option<bool>, EnvError>` - Parsed bool, `None` when absent, or parse error.
+    #[inline]
     pub fn get_bool(&self, key: &str) -> Result<Option<bool>, EnvError> {
         let Some(raw) = self.get_str(key) else {
             return Ok(None);
         };
-        let trimmed: &str = raw.trim();
-        if trimmed.eq_ignore_ascii_case(BOOL_TRUE)
-            || trimmed == "1"
-            || trimmed.eq_ignore_ascii_case("yes")
-            || trimmed.eq_ignore_ascii_case("on")
-        {
-            Ok(Some(true))
-        } else if trimmed.eq_ignore_ascii_case(BOOL_FALSE)
-            || trimmed == "0"
-            || trimmed.eq_ignore_ascii_case("no")
-            || trimmed.eq_ignore_ascii_case("off")
-        {
-            Ok(Some(false))
-        } else {
-            Err(EnvError::Parse {
+        let trimmed: &str = raw.trim_ascii();
+        let parsed: Option<bool> = match trimmed.len() {
+            1 => match trimmed.as_bytes()[0] {
+                b'1' => Some(true),
+                b'0' => Some(false),
+                _ => None,
+            },
+            2 => {
+                if trimmed.eq_ignore_ascii_case(BOOL_ON) {
+                    Some(true)
+                } else if trimmed.eq_ignore_ascii_case(BOOL_NO) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            3 => {
+                if trimmed.eq_ignore_ascii_case(BOOL_YES) {
+                    Some(true)
+                } else if trimmed.eq_ignore_ascii_case(BOOL_OFF) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            4 if trimmed.eq_ignore_ascii_case(BOOL_TRUE) => Some(true),
+            5 if trimmed.eq_ignore_ascii_case(BOOL_FALSE) => Some(false),
+            _ => None,
+        };
+        match parsed {
+            Some(flag) => Ok(Some(flag)),
+            None => Err(EnvError::Parse {
                 key: self.full_key(key),
                 reason: ERR_INVALID_BOOL.to_owned(),
-            })
+            }),
         }
     }
 
@@ -375,27 +398,28 @@ impl EnvPlugin {
     /// # Returns
     ///
     /// - `Result<Option<Duration>, EnvError>` - Parsed duration, `None` when absent, or parse error.
+    #[inline]
     pub fn get_duration(&self, key: &str) -> Result<Option<Duration>, EnvError> {
         let Some(raw) = self.get_str(key) else {
             return Ok(None);
         };
-        let t: &str = raw.trim();
-        let dur: Option<Duration> = if let Some(s) = t.strip_suffix("ms") {
-            s.trim().parse::<u64>().ok().map(Duration::from_millis)
-        } else if let Some(s) = t.strip_suffix('s') {
-            s.trim().parse::<u64>().ok().map(Duration::from_secs)
-        } else if let Some(s) = t.strip_suffix('m') {
-            s.trim()
-                .parse::<u64>()
-                .ok()
-                .map(|v: u64| Duration::from_secs(v.saturating_mul(60)))
-        } else if let Some(s) = t.strip_suffix('h') {
-            s.trim()
-                .parse::<u64>()
-                .ok()
-                .map(|v: u64| Duration::from_secs(v.saturating_mul(3600)))
+        let t: &str = raw.trim_ascii();
+        let bytes: &[u8] = t.as_bytes();
+        let len: usize = bytes.len();
+        let dur: Option<Duration> = if len == 0 {
+            None
         } else {
-            t.parse::<u64>().ok().map(Duration::from_secs)
+            match bytes[len - 1] {
+                b's' if len >= 2 && bytes[len - 2] == b'm' => {
+                    parse_u64_ascii(t[..len - 2].trim_ascii()).map(Duration::from_millis)
+                }
+                b's' => parse_u64_ascii(t[..len - 1].trim_ascii()).map(Duration::from_secs),
+                b'm' => parse_u64_ascii(t[..len - 1].trim_ascii())
+                    .map(|v: u64| Duration::from_secs(v.saturating_mul(60))),
+                b'h' => parse_u64_ascii(t[..len - 1].trim_ascii())
+                    .map(|v: u64| Duration::from_secs(v.saturating_mul(3600))),
+                _ => parse_u64_ascii(t).map(Duration::from_secs),
+            }
         };
         match dur {
             Some(d) => Ok(Some(d)),

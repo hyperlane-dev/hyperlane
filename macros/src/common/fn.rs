@@ -4,17 +4,20 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `F` - Function to generate code inserted before, receiving context and stream idents.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with inserted code.
-fn inject_at_start<F>(input: TokenStream, before_fn: F) -> TokenStream
+/// - `proc_macro2::TokenStream` - The expanded token stream with inserted code.
+fn inject_at_start<F>(input: proc_macro2::TokenStream, before_fn: F) -> proc_macro2::TokenStream
 where
     F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
 {
-    let input_fn: ItemFn = parse_macro_input!(input as ItemFn);
+    let input_fn: ItemFn = match parse2(input) {
+        Ok(item) => item,
+        Err(err) => return err.to_compile_error(),
+    };
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let block: &Block = &input_fn.block;
@@ -24,18 +27,17 @@ where
             Ok(stream) => {
                 let before_code: proc_macro2::TokenStream = before_fn(&context, &stream);
                 let stmts: &Vec<Stmt> = &block.stmts;
-                let gen_code: proc_macro2::TokenStream = quote! {
+                quote! {
                     #(#attrs)*
                     #vis #sig {
                         #before_code
                         #(#stmts)*
                     }
-                };
-                gen_code.into()
+                }
             }
-            Err(err) => err.to_compile_error().into(),
+            Err(err) => err.to_compile_error(),
         },
-        Err(err) => err.to_compile_error().into(),
+        Err(err) => err.to_compile_error(),
     }
 }
 
@@ -43,17 +45,20 @@ where
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The input `TokenStream` to process.
+/// - `proc_macro2::TokenStream` - The input `TokenStream` to process.
 /// - `F` - A closure that takes context and stream identifiers and returns a `TokenStream` to be inserted at the end of the method.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with inserted code.
-fn inject_at_end<F>(input: TokenStream, after_fn: F) -> TokenStream
+/// - `proc_macro2::TokenStream` - The expanded token stream with inserted code.
+fn inject_at_end<F>(input: proc_macro2::TokenStream, after_fn: F) -> proc_macro2::TokenStream
 where
     F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
 {
-    let input_fn: ItemFn = parse_macro_input!(input as ItemFn);
+    let input_fn: ItemFn = match parse2(input) {
+        Ok(item) => item,
+        Err(err) => return err.to_compile_error(),
+    };
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let block: &Block = &input_fn.block;
@@ -86,7 +91,7 @@ where
                         _ => quote! { #stmt },
                     })
                     .collect();
-                let gen_code: proc_macro2::TokenStream = match tail_expr {
+                match tail_expr {
                     Some(expr) if matches!(sig.output, ReturnType::Default) => quote! {
                         #(#attrs)*
                         #vis #sig {
@@ -119,12 +124,11 @@ where
                             #after_code
                         }
                     },
-                };
-                gen_code.into()
+                }
             }
-            Err(err) => err.to_compile_error().into(),
+            Err(err) => err.to_compile_error(),
         },
-        Err(err) => err.to_compile_error().into(),
+        Err(err) => err.to_compile_error(),
     }
 }
 
@@ -133,13 +137,17 @@ where
 /// # Arguments
 ///
 /// - `Position` - The position at which to inject the code (`Prologue` or `Epilogue`).
-/// - `TokenStream` - The input `TokenStream` of the method to modify.
+/// - `proc_macro2::TokenStream` - The input `TokenStream` of the method to modify.
 /// - `F` - A closure that generates the code to be injected, based on the method's context and stream identifiers.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - Returns the modified `TokenStream` with the injected code.
-pub(crate) fn inject<F>(position: Position, input: TokenStream, hook: F) -> TokenStream
+/// - `proc_macro2::TokenStream` - Returns the modified `TokenStream` with the injected code.
+pub(crate) fn inject<F>(
+    position: Position,
+    input: proc_macro2::TokenStream,
+    hook: F,
+) -> proc_macro2::TokenStream
 where
     F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
 {

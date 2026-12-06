@@ -8,15 +8,24 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream, containing the variable and type name.
-/// - `TokenStream` - The input token stream to process, typically an `async fn`.
+/// - `proc_macro2::TokenStream` - The attribute token stream, containing the variable and type name.
+/// - `proc_macro2::TokenStream` - The input token stream to process, typically an `async fn`.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with server initialization.
-pub(crate) fn hyperlane_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let multi_hyperlane: MultiHyperlaneAttr = parse_macro_input!(attr as MultiHyperlaneAttr);
-    let input_fn: ItemFn = parse_macro_input!(item as ItemFn);
+/// - `proc_macro2::TokenStream` - The expanded token stream with server initialization.
+pub(crate) fn hyperlane_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let multi_hyperlane: MultiHyperlaneAttr = match parse2(attr) {
+        Ok(attr) => attr,
+        Err(err) => return err.to_compile_error(),
+    };
+    let input_fn: ItemFn = match parse2(item) {
+        Ok(item) => item,
+        Err(err) => return err.to_compile_error(),
+    };
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let block: &Block = &input_fn.block;
@@ -38,12 +47,11 @@ pub(crate) fn hyperlane_macro(attr: TokenStream, item: TokenStream) -> TokenStre
             });
         }
     }
-    let gen_code: proc_macro2::TokenStream = quote! {
+    quote! {
         #(#attrs)*
         #vis #sig {
             #(#init_statements)*
             #(#stmts)*
         }
-    };
-    gen_code.into()
+    }
 }

@@ -14,7 +14,7 @@ pub(crate) fn create_version_check(
 ) -> impl FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream {
     let version_str: String = version.to_string();
     move |context: &Ident, _: &Ident| {
-        let check_fn: proc_macro2::Ident = Ident::new(&format!("is_{version_str}"), context.span());
+        let check_fn: Ident = Ident::new(&format!("is_{version_str}"), context.span());
         quote! {
             if !#context.get_request().get_version().#check_fn() {
                 return ::hyperlane::Status::Continue;
@@ -35,14 +35,14 @@ pub(crate) fn create_version_check(
 /// - `$version` - The HTTP version identifier as an ident.
 macro_rules! impl_version_check_macro {
     ($name:ident, $submit_name:ident, $version:ident) => {
-        pub(crate) fn $name(item: TokenStream, position: Position) -> TokenStream {
+        pub(crate) fn $name(
+            item: proc_macro2::TokenStream,
+            position: Position,
+        ) -> proc_macro2::TokenStream {
             inject(
                 position,
                 item,
-                create_version_check(&proc_macro2::Ident::new(
-                    stringify!($version),
-                    Span::call_site(),
-                )),
+                create_version_check(&Ident::new(stringify!($version), Span::call_site())),
             )
         }
     };

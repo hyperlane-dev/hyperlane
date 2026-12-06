@@ -5,6 +5,16 @@ pub const ATTR_ORIGINAL_PATH: &str = "hyperlane_plugin_rewrite_original_path";
 pub(crate) const ATTR_ORIGINAL_PATH_MAP_KEY: &str =
     "External(\"hyperlane_plugin_rewrite_original_path\")";
 
+/// Preformatted internal context map key stashing a prepared redirect wire across `try_handle_sync -> handle`.
+pub(crate) const ATTR_REWRITE_REDIRECT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_rewrite_redirect\")";
+
+/// SWAR broadcast mask for ASCII forward slash (`'/'`, `0x2F`).
+pub(crate) const SWAR_SLASH_MASK: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+
+/// Maximum prefix rule count evaluated linearly before promoting to `O(1)` first-segment indexing.
+pub(crate) const PREFIX_INDEX_THRESHOLD: usize = 4;
+
 /// Scheme string denoting HTTPS traffic.
 pub(crate) const SCHEME_HTTPS: &str = "https";
 
@@ -59,6 +69,9 @@ pub(crate) const SWAR_LF_MASK: u64 = 0x0a0a_0a0a_0a0a_0a0a;
 
 /// SWAR broadcast mask for ASCII CR (`0x0D`).
 pub(crate) const SWAR_CR_MASK: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+
+/// Sentinel index indicating an exact rule has no prebuilt HTTP/1.1 redirect wire.
+pub(crate) const PREBUILT_WIRE_NONE: usize = usize::MAX;
 
 /// Stack buffer capacity in bytes for zero-allocation HTTP/1.1 redirect wire serialization.
 pub(crate) const REDIRECT_WIRE_STACK_CAP: usize = 512;

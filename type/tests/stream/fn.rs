@@ -1170,3 +1170,749 @@ async fn websocket_short_read_timeout_emits_ping_then_times_out() {
     assert_eq!(n, 2);
     assert_eq!(ping, PING_FRAME);
 }
+
+#[tokio::test]
+async fn test_transport_default_methods_and_stream_formatting() {
+    let (_client, server): (DuplexStream, DuplexStream) = duplex(64);
+    let mut transport: TestTransport = TestTransport::new(server);
+    assert!(transport.as_any_mut().is_none());
+    assert!(!transport.supports_direct_response());
+    let mut response: Response = Response::default();
+    let direct_res: Option<Poll<io::Result<()>>> = poll_fn(|cx: &mut Context<'_>| {
+        Poll::Ready(Pin::new(&mut transport).poll_write_response(cx, &mut response, false))
+    })
+    .await;
+    assert!(direct_res.is_none());
+    let stream: Stream = Stream::from_transport(transport, RequestConfig::default(), false);
+    let display_text: String = format!("{stream}");
+    let debug_text: String = format!("{stream:?}");
+    let pretty_text: String = format!("{stream:#?}");
+    assert!(!display_text.is_empty());
+    assert!(!debug_text.is_empty());
+    assert!(!pretty_text.is_empty());
+    struct FailWriter(usize);
+    impl fmt::Write for FailWriter {
+        fn write_str(&mut self, _s: &str) -> fmt::Result {
+            if self.0 == 0 {
+                return Err(fmt::Error);
+            }
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+    let mut limit: usize = 0;
+    loop {
+        let mut writer: FailWriter = FailWriter(limit);
+        if fmt::write(&mut writer, format_args!("{stream:?}")).is_ok() {
+            break;
+        }
+        limit += 1;
+    }
+}
+
+#[tokio::test]
+async fn test_stream_conversions_cached_addrs_send_and_direct_response() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound: SocketAddr = listener.local_addr().unwrap();
+    let _client: TcpStream = TcpStream::connect(bound).await.unwrap();
+    let (server, _peer): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let mut tcp_stream: Stream = Stream::new(server, RequestConfig::default(), false);
+    let p1: SocketAddr = tcp_stream.get_peer_addr().unwrap();
+    let p2: SocketAddr = tcp_stream.get_peer_addr().unwrap();
+    assert_eq!(p1, p2);
+    let l1: SocketAddr = tcp_stream.get_local_addr().unwrap();
+    let l2: SocketAddr = tcp_stream.get_local_addr().unwrap();
+    assert_eq!(l1, l2);
+    tcp_stream.clear_cached_addrs();
+    assert_eq!(tcp_stream.get_peer_addr().unwrap(), p1);
+    assert_eq!(tcp_stream.get_local_addr().unwrap(), l1);
+    let ref_addr: usize = usize::from(&tcp_stream);
+    let mut_addr: usize = usize::from(&mut tcp_stream);
+    assert_eq!(ref_addr, mut_addr);
+    let via_ref: &Stream = tcp_stream.as_ref();
+    assert_eq!(via_ref as *const Stream as usize, ref_addr);
+    let via_mut: &mut Stream = tcp_stream.as_mut();
+    assert_eq!(via_mut as *const Stream as usize, ref_addr);
+    let leaked: &'static Stream = unsafe { tcp_stream.leak() };
+    assert_eq!(leaked as *const Stream as usize, ref_addr);
+    let leaked_mut: &'static mut Stream = unsafe { tcp_stream.leak_mut() };
+    assert_eq!(leaked_mut as *const Stream as usize, ref_addr);
+    let (mut client_dup, server_dup): (DuplexStream, DuplexStream) = duplex(65536);
+    client_dup
+        .write_all(b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut stream: Stream = Stream::from_transport(
+        TestTransport::new(server_dup),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(stream.get_request_target_slice(), None);
+    let _: Request = stream.try_get_http_request().await.unwrap();
+    assert_eq!(stream.get_request_target_slice(), Some("/one"));
+    stream.send(b"part1").await;
+    let big_chunk: Vec<u8> = vec![b'x'; PIPELINED_WRITE_FLUSH_THRESHOLD + 8];
+    stream.send(&big_chunk).await;
+    stream.send_list([b"a".as_slice(), b"b".as_slice()]).await;
+    stream.flush().await;
+    let mut resp: Response = Response::default();
+    resp.set_body(b"small");
+    assert!(stream.try_send_response(&mut resp).await.is_ok());
+    assert!(stream.try_send_response_head(&mut resp).await.is_ok());
+    let mut big_resp: Response = Response::default();
+    big_resp.set_body(vec![b'z'; PIPELINED_WRITE_FLUSH_THRESHOLD + 8]);
+    assert!(stream.try_send_response(&mut big_resp).await.is_ok());
+    let mut big_head_resp: Response = Response::default();
+    big_head_resp.set_header("x-big", "y".repeat(PIPELINED_WRITE_FLUSH_THRESHOLD + 8));
+    assert!(
+        stream
+            .try_send_response_head(&mut big_head_resp)
+            .await
+            .is_ok()
+    );
+    let _: Request = stream.try_get_http_request().await.unwrap();
+    assert!(stream.try_send_response(&mut resp).await.is_ok());
+    assert!(stream.try_send_response_head(&mut resp).await.is_ok());
+    stream.shutdown().await.unwrap();
+    let (_c_closed, s_closed): (DuplexStream, DuplexStream) = duplex(64);
+    let mut closed_stream: Stream =
+        Stream::from_transport(TestTransport::new(s_closed), RequestConfig::default(), true);
+    assert!(closed_stream.try_send_response(&mut resp).await.is_err());
+    assert!(
+        closed_stream
+            .try_send_response_head(&mut resp)
+            .await
+            .is_err()
+    );
+    let (_c_dir, s_dir): (DuplexStream, DuplexStream) = duplex(256);
+    let mut dir_stream: Stream = Stream::from_transport(
+        DirectResponseTransport::new(s_dir, false, true),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(dir_stream.try_send_response(&mut resp).await.is_ok());
+    let (_c_dir_h, s_dir_h): (DuplexStream, DuplexStream) = duplex(256);
+    let mut dir_head_stream: Stream = Stream::from_transport(
+        DirectResponseTransport::new(s_dir_h, false, true),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(
+        dir_head_stream
+            .try_send_response_head(&mut resp)
+            .await
+            .is_ok()
+    );
+    let (_c_fb, s_fb): (DuplexStream, DuplexStream) = duplex(4096);
+    let mut fb_stream: Stream = Stream::from_transport(
+        DirectResponseTransport::new(s_fb, true, false),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(fb_stream.try_send_response(&mut resp).await.is_ok());
+    assert!(fb_stream.try_send_response_head(&mut resp).await.is_ok());
+    let mut fail_transport: Box<dyn Transport> = Box::new(FailingTransport);
+    let mut fail_reader: PooledReader<'_> = PooledReader::new(&mut fail_transport, Vec::new(), 64);
+    assert!(fail_reader.fill_buf().await.is_err());
+    let mut fail_stream: Stream =
+        Stream::from_transport(FailingTransport, RequestConfig::default(), false);
+    assert!(fail_stream.try_get_http_request().await.is_err());
+}
+
+#[tokio::test]
+async fn test_stream_http_paths_incomplete_head_leftover_continue_and_fallback() {
+    let (mut client_eof, server_eof): (DuplexStream, DuplexStream) = duplex(64);
+    client_eof.shutdown().await.unwrap();
+    let mut eof_stream: Stream = Stream::from_transport(
+        TestTransport::new(server_eof),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(matches!(
+        eof_stream.try_get_http_request().await,
+        Err(RequestError::ClientClosedConnection(_))
+    ));
+    let mut low_stream: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([Ok(
+            b"GET /low HTTP/1.1\r\nHost: ex\r\n\r\n".to_vec(),
+        )])),
+        RequestConfig::low_security(),
+        false,
+    );
+    assert_eq!(
+        low_stream.try_get_http_request().await.unwrap().get_path(),
+        "/low"
+    );
+    let mut err2_stream: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"GET /err2 ".to_vec()),
+            Err(io::Error::other("second read fail")),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(err2_stream.try_get_http_request().await.is_err());
+    let mut inc_fixed_body: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"POST /inc ".to_vec()),
+            Ok(b"HTTP/1.1\r\nHost: ex\r\nContent-Length: 4\r\n\r\nabcdGET /next HTTP/1.1\r\nHost: ex\r\n\r\n".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    let r1: Request = inc_fixed_body.try_get_http_request().await.unwrap();
+    assert_eq!(r1.get_body(), b"abcd");
+    let r2: Request = inc_fixed_body.try_get_http_request().await.unwrap();
+    assert_eq!(r2.get_path(), "/next");
+    let mut inc_fixed_exact: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"GET /exact ".to_vec()),
+            Ok(b"HTTP/1.1\r\nHost: ex\r\n\r\n".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        inc_fixed_exact
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_path(),
+        "/exact"
+    );
+    let mut inc_fixed_partial: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"POST /part ".to_vec()),
+            Ok(b"HTTP/1.1\r\nHost: ex\r\nContent-Length: 6\r\n\r\nab".to_vec()),
+            Ok(b"cdef".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        inc_fixed_partial
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"abcdef"
+    );
+    let mut inc_chunked: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"POST /ch ".to_vec()),
+            Ok(b"HTTP/1.1\r\nHost: ex\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()),
+            Ok(b"2\r\nhi\r\n0\r\n\r\n".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        inc_chunked.try_get_http_request().await.unwrap().get_body(),
+        b"hi"
+    );
+    let mut fast_chunked_zero_avail: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"POST /c0 HTTP/1.1\r\nHost: ex\r\nExpect: \"a\\\"b\", a\\b, 100-continue, other\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()),
+            Ok(b"2\r\nok\r\n0\r\n\r\n".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        fast_chunked_zero_avail
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"ok"
+    );
+    let mut continue_fixed: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"POST /cf HTTP/1.1\r\nHost: ex\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n".to_vec()),
+            Ok(b"body".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        continue_fixed
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"body"
+    );
+    let mut pipe_leftover: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"GET /1 HTTP/1.1\r\nHost: ex\r\n\r\nPOST /2 HTTP/1.1\r\nHost: ex\r\nContent-Length: 3\r\n\r\nabcPOST /3 HTTP/1.1\r\nHost: ex\r\nContent-Length: 5\r\n\r\nhe".to_vec()),
+            Ok(b"lloPOST /4 HTTP/1.1\r\nHost: ex\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        pipe_leftover
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_path(),
+        "/1"
+    );
+    assert_eq!(
+        pipe_leftover
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"abc"
+    );
+    assert_eq!(
+        pipe_leftover
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"hello"
+    );
+    assert_eq!(
+        pipe_leftover
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"x"
+    );
+    let mut pipe_chunked_leftover: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([Ok(
+            b"GET /p1 HTTP/1.1\r\nHost: ex\r\n\r\nPOST /p2 HTTP/1.1\r\nHost: ex\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\n"
+                .to_vec(),
+        )])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        pipe_chunked_leftover
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_path(),
+        "/p1"
+    );
+    assert_eq!(
+        pipe_chunked_leftover
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"z"
+    );
+    let mut fallback_stream: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"POST /fb ".to_vec()),
+            Ok(b"HTTP/1.1\r\nHost: ex\r\n".to_vec()),
+            Ok(b"Content-Length: 4\r\n\r\ndata".to_vec()),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        fallback_stream
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_body(),
+        b"data"
+    );
+    let mut fallback_low: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"GET /fblow ".to_vec()),
+            Ok(b"HTTP/1.1\r\n".to_vec()),
+            Ok(b"Host: ex\r\n\r\n".to_vec()),
+        ])),
+        RequestConfig::low_security(),
+        false,
+    );
+    assert_eq!(
+        fallback_low
+            .try_get_http_request()
+            .await
+            .unwrap()
+            .get_path(),
+        "/fblow"
+    );
+}
+
+#[tokio::test]
+async fn test_stream_pool_helpers_and_timer_reset() {
+    COMPRESS_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().clear());
+    let _: Vec<u8> = take_compress_buffer();
+    return_compress_buffer(Vec::new());
+    return_compress_buffer(Vec::with_capacity(DEFAULT_BUFFER_SIZE * 8 + 1));
+    for _ in 0..=B_16 {
+        return_compress_buffer(Vec::with_capacity(64));
+    }
+    let reused_comp: Vec<u8> = take_compress_buffer();
+    assert!(reused_comp.capacity() >= 64);
+    COMPRESS_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().clear());
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    for _ in 0..=MAX_POOLED_HEADER_ENTRIES {
+        return_header_entry(("k".to_string(), VecDeque::from(["v".to_string()])));
+    }
+    return_header_entries(vec![(
+        "extra".to_string(),
+        VecDeque::from(["v".to_string()]),
+    )]);
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    let big_key: String = String::with_capacity(MAX_POOLED_HEADER_STRING_CAPACITY + 16);
+    let big_deque: VecDeque<String> = VecDeque::with_capacity(MAX_POOLED_HEADER_VALUE_CAPACITY + 4);
+    let big_val: String = String::with_capacity(MAX_POOLED_HEADER_STRING_CAPACITY + 16);
+    let mut batch: Vec<(String, VecDeque<String>)> = vec![
+        (big_key, VecDeque::new()),
+        ("ok".to_string(), big_deque),
+        ("ok1".to_string(), VecDeque::from([big_val.clone()])),
+        (
+            "ok2".to_string(),
+            VecDeque::from(["small".to_string(), big_val]),
+        ),
+        (
+            "ok3".to_string(),
+            VecDeque::from(["a".to_string(), "b".to_string()]),
+        ),
+    ];
+    for idx in 0..=MAX_POOLED_HEADER_ENTRIES {
+        batch.push((format!("k{idx}"), VecDeque::from(["v".to_string()])));
+    }
+    return_header_entries(batch);
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    let mut timer_slot: Option<Pin<Box<Sleep>>> = None;
+    let mut first_polled: bool = false;
+    let mut fut1: Pin<&mut _> = pin!(poll_fn(|cx: &mut Context<'_>| {
+        if !first_polled {
+            first_polled = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(1_usize)
+        }
+    }));
+    assert_eq!(
+        poll_with_timeout(fut1.as_mut(), &mut timer_slot, Duration::from_secs(10)).await,
+        Some(1)
+    );
+    let mut fut2: Pin<&mut _> = pin!(poll_fn(|_cx: &mut Context<'_>| -> Poll<()> {
+        Poll::Pending
+    }));
+    assert_eq!(
+        poll_with_timeout(fut2.as_mut(), &mut timer_slot, Duration::from_millis(5)).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_stream_websocket_close_fragments_errors_drain_and_heartbeat() {
+    let (_c_closed, s_closed): (DuplexStream, DuplexStream) = duplex(64);
+    let mut closed_ws: Stream =
+        Stream::from_transport(TestTransport::new(s_closed), RequestConfig::default(), true);
+    assert!(closed_ws.try_get_websocket_request().await.is_err());
+    let mut fail_ws: Stream =
+        Stream::from_transport(FailingTransport, RequestConfig::default(), false);
+    assert!(fail_ws.try_get_websocket_request().await.is_err());
+    let mut cfg_short: RequestConfig = RequestConfig::default();
+    cfg_short.set_read_timeout_ms(60);
+    let mut after_http_ws: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"GET /ws ".to_vec()),
+            Ok(b"HTTP/1.1\r\n".to_vec()),
+            Ok(b"Host: ex\r\n\r\n\x89\x02hi\x8A\x00\x81\x02ok".to_vec()),
+        ])),
+        cfg_short,
+        false,
+    );
+    let _: Request = after_http_ws.try_get_http_request().await.unwrap();
+    after_http_ws
+        .try_send(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        after_http_ws.try_get_websocket_request().await.unwrap(),
+        b"ok"
+    );
+    let mut slice_check: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(b"GET /slice HTTP/1.1\r\nHost: ex\r\n\r\n".to_vec()),
+            Ok(vec![0x81, 0x01, b'x']),
+        ])),
+        RequestConfig::low_security(),
+        false,
+    );
+    let _: Request = slice_check.try_get_http_request().await.unwrap();
+    assert_eq!(slice_check.get_request_target_slice(), Some("/slice"));
+    assert_eq!(slice_check.try_get_websocket_request().await.unwrap(), b"x");
+    assert_eq!(slice_check.get_request_target_slice(), None);
+    let ws_err_payloads: [Vec<u8>; 10] = [
+        vec![0xC1, 0x00],
+        vec![0x88, 0x00],
+        vec![0x88, 0x01, 0x00],
+        vec![0x88, 0x02, 0x03, 0xED],
+        vec![0x88, 0x02, 0x03, 0xE8],
+        vec![0x88, 0x02, 0x03, 0xEF],
+        vec![0x88, 0x02, 0x0B, 0xB8],
+        vec![0x88, 0x03, 0x03, 0xE8, 0xFF],
+        vec![0x81, 0x01, 0xFF],
+        vec![0x80, 0x01, b'a'],
+    ];
+    for frame in ws_err_payloads {
+        let mut s: Stream = Stream::from_transport(
+            ScriptedReadTransport::new(VecDeque::from([Ok(frame)])),
+            RequestConfig::low_security(),
+            false,
+        );
+        assert!(s.try_get_websocket_request().await.is_err());
+    }
+    let mut bin_and_pong: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x8A, 0x00]),
+            Ok(vec![0x82, 0x02, 0xFF, 0xFE]),
+        ])),
+        RequestConfig::low_security(),
+        false,
+    );
+    assert_eq!(
+        bin_and_pong.try_get_websocket_request().await.unwrap(),
+        vec![0xFF, 0xFE]
+    );
+    let mut buffered_ping_and_bad_cont: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([Ok(vec![
+            0x81, 0x01, b'a', 0x89, 0x01, b'p', 0x8A, 0x00, 0x80, 0x01, b'z',
+        ])])),
+        RequestConfig::low_security(),
+        false,
+    );
+    assert_eq!(
+        buffered_ping_and_bad_cont
+            .try_get_websocket_request()
+            .await
+            .unwrap(),
+        b"a"
+    );
+    assert!(
+        buffered_ping_and_bad_cont
+            .try_get_websocket_request()
+            .await
+            .is_err()
+    );
+    let mut frag_text: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x01, 0x02, b'h', b'e']),
+            Ok(vec![0x00, 0x01, b'l']),
+            Ok(vec![0x80, 0x02, b'l', b'o']),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert_eq!(
+        frag_text.try_get_websocket_request().await.unwrap(),
+        b"hello"
+    );
+    let mut frag_low_bin: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x02, 0x01, 0xFF]),
+            Ok(vec![0x80, 0x01, 0xFE]),
+        ])),
+        RequestConfig::low_security(),
+        false,
+    );
+    assert_eq!(
+        frag_low_bin.try_get_websocket_request().await.unwrap(),
+        vec![0xFF, 0xFE]
+    );
+    let mut frag_bad_utf8: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x01, 0x01, 0xC3]),
+            Ok(vec![0x80, 0x01, 0x28]),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(frag_bad_utf8.try_get_websocket_request().await.is_err());
+    let mut frag_double_data: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x01, 0x01, b'a']),
+            Ok(vec![0x81, 0x01, b'b']),
+        ])),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(frag_double_data.try_get_websocket_request().await.is_err());
+    let mut small_cfg: RequestConfig = RequestConfig::default();
+    small_cfg.set_max_body_size(4);
+    let mut frag_too_large: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x01, 0x03, b'a', b'b', b'c']),
+            Ok(vec![0x80, 0x03, b'd', b'e', b'f']),
+        ])),
+        small_cfg,
+        false,
+    );
+    assert!(frag_too_large.try_get_websocket_request().await.is_err());
+    let mut unread_cap_stream: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![
+                0x82, 126, 0x00, 0xFF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            ]),
+            Ok(vec![0x00]),
+        ])),
+        small_cfg,
+        false,
+    );
+    let mut cap_low: RequestConfig = RequestConfig::default();
+    cap_low.set_max_body_size(4);
+    let mut big_partial: Vec<u8> = vec![0x82, 0x04, 1, 2, 3, 4];
+    big_partial.extend_from_slice(&[0x82, 126, 0x01, 0x00]);
+    big_partial.extend_from_slice(&[0xAA_u8; 20]);
+    let mut over_cap_stream: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([Ok(big_partial), Ok(vec![0x00])])),
+        cap_low,
+        false,
+    );
+    assert_eq!(
+        over_cap_stream.try_get_websocket_request().await.unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    assert!(over_cap_stream.try_get_websocket_request().await.is_err());
+    assert!(unread_cap_stream.try_get_websocket_request().await.is_err());
+    let mut partial_mid_cursor: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x81, 0x01, b'a', 0x81, 0x01, b'b', 0x81, 0x03, b'x']),
+            Ok(vec![b'y', b'z']),
+        ])),
+        RequestConfig::low_security(),
+        false,
+    );
+    assert_eq!(
+        partial_mid_cursor
+            .try_get_websocket_request()
+            .await
+            .unwrap(),
+        b"a"
+    );
+    assert_eq!(
+        partial_mid_cursor
+            .try_get_websocket_request()
+            .await
+            .unwrap(),
+        b"b"
+    );
+    assert_eq!(
+        partial_mid_cursor
+            .try_get_websocket_request()
+            .await
+            .unwrap(),
+        b"xyz"
+    );
+    let large_len: usize = MAX_POOLED_READ_BUFFER_SIZE + 16;
+    let mut drain_wire: Vec<u8> = vec![0x82, 127];
+    drain_wire.extend_from_slice(&(large_len as u64).to_be_bytes());
+    drain_wire.resize(drain_wire.len() + large_len, 0x42_u8);
+    drain_wire.extend_from_slice(&[0x81, 0x02, b'o', b'k']);
+    let mut drain_stream: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([
+            Ok(vec![0x81, 0x01, b'1']),
+            Ok(drain_wire[..100].to_vec()),
+            Ok(drain_wire[100..].to_vec()),
+        ])),
+        RequestConfig::low_security(),
+        false,
+    );
+    assert_eq!(
+        drain_stream.try_get_websocket_request().await.unwrap(),
+        b"1"
+    );
+    assert_eq!(
+        drain_stream
+            .try_get_websocket_request()
+            .await
+            .unwrap()
+            .len(),
+        large_len
+    );
+    assert_eq!(
+        drain_stream.try_get_websocket_request().await.unwrap(),
+        b"ok"
+    );
+    let mut short_ready_ws: Stream = Stream::from_transport(
+        ScriptedReadTransport::new(VecDeque::from([Ok(vec![0x81, 0x01, b'w'])])),
+        cfg_short,
+        false,
+    );
+    assert_eq!(
+        short_ready_ws.try_get_websocket_request().await.unwrap(),
+        b"w"
+    );
+    let mut wheel_cfg: RequestConfig = RequestConfig::default();
+    wheel_cfg.set_read_timeout_ms(2000);
+    let (mut c_w1, s_w1): (DuplexStream, DuplexStream) = duplex(256);
+    let mut w1: Stream = Stream::from_transport(TestTransport::new(s_w1), wheel_cfg, false);
+    c_w1.write_all(&[0x81, 0x01, b'1']).await.unwrap();
+    assert_eq!(w1.try_get_websocket_request().await.unwrap(), b"1");
+    c_w1.write_all(&[0x81, 0x01, b'2']).await.unwrap();
+    assert_eq!(w1.try_get_websocket_request().await.unwrap(), b"2");
+    let (mut c_w2, s_w2): (DuplexStream, DuplexStream) = duplex(256);
+    let mut w2: Stream = Stream::from_transport(TestTransport::new(s_w2), wheel_cfg, false);
+    let w2_ping_task: JoinHandle<Result<Vec<u8>, RequestError>> =
+        spawn(async move { w2.try_get_websocket_request().await });
+    let mut ping_w2: [u8; 2] = [0u8; 2];
+    timeout(Duration::from_secs(3), c_w2.read_exact(&mut ping_w2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ping_w2, PING_FRAME);
+    c_w2.write_all(&[0x81, 0x01, b'3']).await.unwrap();
+    assert_eq!(w2_ping_task.await.unwrap().unwrap(), b"3");
+    let w1_reuse_task: JoinHandle<Result<Vec<u8>, RequestError>> =
+        spawn(async move { w1.try_get_websocket_request().await });
+    let mut ping_w1: [u8; 2] = [0u8; 2];
+    timeout(Duration::from_secs(3), c_w1.read_exact(&mut ping_w1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ping_w1, PING_FRAME);
+    c_w1.write_all(&[0x81, 0x01, b'a']).await.unwrap();
+    assert_eq!(w1_reuse_task.await.unwrap().unwrap(), b"a");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ws_heartbeat_wheel_revive_and_cleanup() {
+    let mut toctou_cfg: RequestConfig = RequestConfig::default();
+    toctou_cfg.set_read_timeout_ms(2002);
+    let (mut c_toctou, s_toctou): (DuplexStream, DuplexStream) = duplex(128);
+    let mut toctou_stream: Stream =
+        Stream::from_transport(TestTransport::new(s_toctou), toctou_cfg, false);
+    c_toctou.write_all(&[0x81, 0x01, b't']).await.unwrap();
+    assert_eq!(
+        toctou_stream.try_get_websocket_request().await.unwrap(),
+        b"t"
+    );
+    let registry: &'static WsHeartbeatRegistry = WS_HEARTBEAT_WHEELS.get().unwrap();
+    let key: (Id, u64) = (Handle::current().id(), 1001);
+    let rx_revived: Receiver<u64> = {
+        let guard: sync::MutexGuard<'_, HashMap<(Id, u64), Arc<WsHeartbeatWheel>>> =
+            registry.lock().unwrap();
+        drop(toctou_stream);
+        thread::sleep(Duration::from_millis(90));
+        guard.get(&key).unwrap().subscribe_staggered()
+    };
+    sleep(Duration::from_millis(90)).await;
+    drop(rx_revived);
+    for _ in 0..40 {
+        let still_present: bool = registry.lock().unwrap().contains_key(&key);
+        if !still_present {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!registry.lock().unwrap().contains_key(&key));
+}

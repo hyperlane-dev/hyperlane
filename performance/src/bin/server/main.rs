@@ -6,12 +6,16 @@
 mod r#alloc;
 mod config;
 
+#[cfg(test)]
+#[path = "../../../tests/server/mod.rs"]
+mod tests;
+
 pub(crate) use config::*;
 
 #[cfg(feature = "alloc-count")]
 pub(crate) use r#alloc::*;
 
-use std::{collections::VecDeque, env::var, process::exit};
+use std::{collections::VecDeque, env::var, io::Error, process::exit};
 
 #[cfg(feature = "alloc-count")]
 use std::{
@@ -24,6 +28,7 @@ use hyperlane::{
     Context, ResponseError, Server, ServerConfig, ServerControlHook, ServerHook, ServerProtocol,
     Status, Stream, TlsConfig,
 };
+use tokio::signal::ctrl_c;
 
 #[cfg(feature = "alloc-count")]
 use tokio::{spawn, time::sleep};
@@ -323,6 +328,8 @@ pub async fn serve() -> Result<(), String> {
     println!("hyperlane-performance-server ready on {address} speaking {protocol:?}");
     #[cfg(feature = "alloc-count")]
     spawn_watchdog();
+    let _: Result<(), Error> = ctrl_c().await;
+    hook.shutdown().await;
     hook.wait().await;
     Ok(())
 }

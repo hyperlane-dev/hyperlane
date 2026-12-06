@@ -16,6 +16,10 @@ exclude.workspace = true
 name = "hyperlane"
 path = "src/main.rs"
 
+[[test]]
+name = "cli_bin"
+path = "tests/bin/main.rs"
+
 [dependencies]
 log = { workspace = true }
 tokio = { workspace = true }

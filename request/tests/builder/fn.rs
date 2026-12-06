@@ -264,3 +264,112 @@ fn test_builder_debug_lists_url() {
     let debugged: String = format!("{builder:?}");
     assert!(debugged.contains("http://debug.test/"));
 }
+
+struct FailingSerialize;
+
+impl Serialize for FailingSerialize {
+    fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        Err(ser::Error::custom("intentional serialization failure"))
+    }
+}
+
+#[test]
+fn test_builder_query_cookie_and_json_edge_branches() {
+    let mut b_no_frag: RequestBuilder = RequestBuilder::new();
+    let r1: HttpRequest = b_no_frag
+        .get("http://a.test/p")
+        .query("k1", "v1")
+        .query("k2", "v2")
+        .build();
+    assert_eq!(r1.get_url(), "http://a.test/p?k1=v1&k2=v2");
+    let mut b_q_end: RequestBuilder = RequestBuilder::new();
+    let r2: HttpRequest = b_q_end.get("http://a.test/p?").query("k1", "v1").build();
+    assert_eq!(r2.get_url(), "http://a.test/p?k1=v1");
+    let mut b_amp_end: RequestBuilder = RequestBuilder::new();
+    let r3: HttpRequest = b_amp_end
+        .get("http://a.test/p?a=1&")
+        .query("b", "2")
+        .build();
+    assert_eq!(r3.get_url(), "http://a.test/p?a=1&b=2");
+    let mut b_pairs_plain: RequestBuilder = RequestBuilder::new();
+    let r4: HttpRequest = b_pairs_plain
+        .get("http://a.test/p")
+        .query_pairs([("a", "1"), ("b", "2")])
+        .build();
+    assert_eq!(r4.get_url(), "http://a.test/p?a=1&b=2");
+    let mut b_pairs_q_end: RequestBuilder = RequestBuilder::new();
+    let r5: HttpRequest = b_pairs_q_end
+        .get("http://a.test/p?")
+        .query_pairs([("a", "1")])
+        .build();
+    assert_eq!(r5.get_url(), "http://a.test/p?a=1");
+    let mut b_pairs_amp_end: RequestBuilder = RequestBuilder::new();
+    let r6: HttpRequest = b_pairs_amp_end
+        .get("http://a.test/p?x=0&")
+        .query_pairs([("a", "1")])
+        .build();
+    assert_eq!(r6.get_url(), "http://a.test/p?x=0&a=1");
+    let mut b_cookie_empty: RequestBuilder = RequestBuilder::new();
+    b_cookie_empty
+        .get("http://a.test/")
+        .header("cookie", "")
+        .cookie("a", "1");
+    assert_eq!(
+        b_cookie_empty
+            .build()
+            .get_headers()
+            .get("cookie")
+            .map(String::as_str),
+        Some("a=1")
+    );
+    let mut b_cookie_mixed: RequestBuilder = RequestBuilder::new();
+    b_cookie_mixed
+        .get("http://a.test/")
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("Cookie".to_owned(), "old=0".to_owned());
+    let r_mixed: HttpRequest = b_cookie_mixed.cookie("new", "1").build();
+    assert_eq!(
+        r_mixed.get_headers().get("cookie").map(String::as_str),
+        Some("old=0; new=1")
+    );
+    let mut b_cookie_mixed_empty: RequestBuilder = RequestBuilder::new();
+    b_cookie_mixed_empty
+        .get("http://a.test/")
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("Cookie".to_owned(), String::new());
+    let r_mixed_empty: HttpRequest = b_cookie_mixed_empty.cookie("only", "2").build();
+    assert_eq!(
+        r_mixed_empty
+            .get_headers()
+            .get("cookie")
+            .map(String::as_str),
+        Some("only=2")
+    );
+    let mut b_fail_json: RequestBuilder = RequestBuilder::new();
+    let r_fail: HttpRequest = b_fail_json
+        .post("http://a.test/")
+        .body_json(&FailingSerialize)
+        .build();
+    assert!(r_fail.get_body().as_slice().is_empty());
+    let mut b_try_fail: RequestBuilder = RequestBuilder::new();
+    assert!(b_try_fail.try_body_json(&FailingSerialize).is_err());
+    let mut b_try_preset: RequestBuilder = RequestBuilder::new();
+    b_try_preset
+        .post("http://a.test/")
+        .header("Content-Type", "application/merge-patch+json")
+        .try_body_json(&json!({"ok": true}))
+        .unwrap();
+    let r_preset: HttpRequest = b_try_preset.build();
+    assert_eq!(
+        r_preset
+            .get_headers()
+            .get("content-type")
+            .map(String::as_str),
+        Some("application/merge-patch+json")
+    );
+}

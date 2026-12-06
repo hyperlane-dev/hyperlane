@@ -4,21 +4,21 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with status code setting.
+/// - `proc_macro2::TokenStream` - The expanded token stream with status code setting.
 pub(crate) fn response_status_code_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let value: Expr = match parse(attr) {
+) -> proc_macro2::TokenStream {
+    let value: Expr = match parse2(attr) {
         Ok(v) => v,
-        Err(err) => return err.to_compile_error().into(),
+        Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
@@ -32,21 +32,21 @@ pub(crate) fn response_status_code_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with reason phrase setting.
+/// - `proc_macro2::TokenStream` - The expanded token stream with reason phrase setting.
 pub(crate) fn response_reason_phrase_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let value: Expr = match parse(attr) {
+) -> proc_macro2::TokenStream {
+    let value: Expr = match parse2(attr) {
         Ok(v) => v,
-        Err(err) => return err.to_compile_error().into(),
+        Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
@@ -60,19 +60,22 @@ pub(crate) fn response_reason_phrase_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with header operation.
+/// - `proc_macro2::TokenStream` - The expanded token stream with header operation.
 pub(crate) fn response_header_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let header_data: ResponseHeaderData = parse_macro_input!(attr as ResponseHeaderData);
+) -> proc_macro2::TokenStream {
+    let header_data: ResponseHeaderData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     let key: Expr = header_data.key;
     let value: Expr = header_data.value;
     let operation: HeaderOperation = header_data.operation;
@@ -97,19 +100,22 @@ pub(crate) fn response_header_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with body setting.
+/// - `proc_macro2::TokenStream` - The expanded token stream with body setting.
 pub(crate) fn response_body_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let body_data: ResponseBodyData = parse_macro_input!(attr as ResponseBodyData);
+) -> proc_macro2::TokenStream {
+    let body_data: ResponseBodyData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     let body: Expr = body_data.body;
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
@@ -123,14 +129,16 @@ pub(crate) fn response_body_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with header operation.
-pub(crate) fn clear_response_headers_macro(item: TokenStream, position: Position) -> TokenStream {
+/// - `proc_macro2::TokenStream` - The expanded token stream with header operation.
+pub(crate) fn clear_response_headers_macro(
+    item: proc_macro2::TokenStream,
+    position: Position,
+) -> proc_macro2::TokenStream {
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
         quote! {
@@ -143,21 +151,21 @@ pub(crate) fn clear_response_headers_macro(item: TokenStream, position: Position
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with version setting.
+/// - `proc_macro2::TokenStream` - The expanded token stream with version setting.
 pub(crate) fn response_version_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let value: Expr = match parse(attr) {
+) -> proc_macro2::TokenStream {
+    let value: Expr = match parse2(attr) {
         Ok(v) => v,
-        Err(err) => return err.to_compile_error().into(),
+        Err(err) => return err.to_compile_error(),
     };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);

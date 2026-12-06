@@ -38,8 +38,25 @@ pub struct AuditRecord {
 pub struct InMemoryAuditSink {
     /// Maximum retained records before oldest eviction.
     pub(crate) capacity: usize,
+    /// Lock-free count of currently buffered records for O(1) `len`/`is_empty`.
+    pub(crate) count: AtomicUsize,
     /// Guarded ring buffer of recent records.
     pub(crate) records: Mutex<VecDeque<AuditRecord>>,
+}
+
+/// Mutable sequence and previous-hash chain tip protected as one atomic critical section.
+pub(crate) struct AuditChainHead {
+    /// Next monotonically increasing sequence number (`1`, `2`, ...).
+    pub(crate) seq: u64,
+    /// Previous record's 64-byte ASCII hex SHA-256 chain hash.
+    pub(crate) last_hash: [u8; 64],
+}
+
+/// Cache-line-aligned wrapper isolating mutable chain lock state from read-only plugin configuration.
+#[repr(align(64))]
+pub(crate) struct AlignedChainState {
+    /// Short critical section guarding sequence assignment and hash chaining.
+    pub(crate) inner: Mutex<AuditChainHead>,
 }
 
 /// Configuration for [`AuditPlugin`].
@@ -65,22 +82,22 @@ pub struct AuditConfig {
 
 /// Compiled tamper-evident audit engine backing [`AuditRequestHook`] and [`AuditResponseHook`].
 pub struct AuditPlugin {
-    /// Retained configuration.
-    pub(crate) config: AuditConfig,
+    /// Cached flag indicating whether only mutating HTTP methods are audited.
+    pub(crate) mutations_only: bool,
     /// Normalized include prefixes.
     pub(crate) include_prefixes: Box<[String]>,
     /// Normalized exclude prefixes.
     pub(crate) exclude_prefixes: Box<[String]>,
-    /// Lowercased capture headers.
-    pub(crate) capture_headers_lower: Box<[String]>,
-    /// Lowercased redacted header names.
-    pub(crate) redact_headers_lower: Box<[String]>,
+    /// Pre-resolved `(lowercased_header_name, is_redacted)` capture rules.
+    pub(crate) capture_headers: Box<[(String, bool)]>,
     /// Lowercased request ID header name.
     pub(crate) request_id_header_lower: String,
-    /// Next sequence number counter.
-    pub(crate) seq: AtomicU64,
-    /// Previous record hash protected by a short critical section.
-    pub(crate) last_hash: Mutex<[u8; 64]>,
+    /// Monotonic time anchor captured when the plugin was built.
+    pub(crate) epoch_instant: Instant,
+    /// Unix epoch timestamp in milliseconds corresponding to `epoch_instant`.
+    pub(crate) epoch_unix_ms: u64,
+    /// Cache-line-isolated hash chain tip and sequence counter.
+    pub(crate) chain: AlignedChainState,
     /// Active sink receiving finalized audit events.
     pub(crate) sink: Arc<dyn AuditSink>,
     /// Optional reference to the built-in in-memory sink for direct snapshots.

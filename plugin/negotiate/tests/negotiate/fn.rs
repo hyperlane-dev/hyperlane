@@ -336,12 +336,21 @@ async fn extends_a_variance_the_response_already_declares() -> Result<(), String
 
 #[tokio::test]
 async fn installs_a_configuration_once() -> Result<(), String> {
-    let config: CompressConfig = CompressConfig::new(DEFAULT_MIN_LENGTH);
-    let first: Result<(), String> = CompressMiddleware::init(config);
+    assert!(CompressMiddleware::get().is_none());
+    let mut cfg_mut: CompressConfig = CompressConfig::new(128);
+    let _: &mut CompressConfig = cfg_mut.set_min_length(512);
+    assert_eq!(cfg_mut.get_min_length(), 512);
+    let cfg_with: CompressConfig = cfg_mut.with_min_length(DEFAULT_MIN_LENGTH);
+    assert_eq!(cfg_with.get_min_length(), DEFAULT_MIN_LENGTH);
+    let first: Result<(), String> = CompressMiddleware::init(cfg_with);
     if first.is_err() {
         return Err("the first configuration must be accepted".to_owned());
     }
-    let second: Result<(), String> = CompressMiddleware::init(config);
+    assert_eq!(
+        CompressMiddleware::get().map(CompressConfig::get_min_length),
+        Some(DEFAULT_MIN_LENGTH)
+    );
+    let second: Result<(), String> = CompressMiddleware::init(cfg_with);
     if second.is_ok() {
         return Err("a second configuration must be refused".to_owned());
     }
@@ -578,5 +587,224 @@ fn test_matches_if_none_match_fast_matches_request_on_malformed_etags_and_ows() 
     assert_eq!(
         matches_if_none_match_fast(&valid_req, "\"abc\""),
         valid_req.matches_if_none_match("\"abc\"")
+    );
+}
+
+#[test]
+fn test_negotiate_headers_accept_encoding_entity_tag_and_etag_matching() {
+    assert!(has_no_body(100));
+    assert!(has_no_body(204));
+    assert!(has_no_body(205));
+    assert!(has_no_body(304));
+    assert!(!has_no_body(200));
+    let mut empty_resp: Response = Response::default();
+    assert_eq!(
+        inspect_response_for_compress(&empty_resp),
+        COMPRESS_STATE_SET_VARY
+    );
+    empty_resp.set_header("x-len-16-header!", "1");
+    empty_resp.set_header("x-len-13-hdr!", "1");
+    empty_resp.set_header("x-len-12-hdr", "1");
+    empty_resp.set_header("date", "Mon");
+    empty_resp.set_header(CACHE_CONTROL, "public, max-age=60");
+    empty_resp.set_header(CONTENT_TYPE, "text/plain; charset=utf-8");
+    empty_resp.set_header("x-extra", "val");
+    assert_eq!(
+        inspect_response_for_compress(&empty_resp),
+        COMPRESS_STATE_SET_VARY
+    );
+    let mut vary_star_resp: Response = Response::default();
+    vary_star_resp.set_header(VARY, "*");
+    assert_eq!(
+        inspect_response_for_compress(&vary_star_resp),
+        COMPRESS_STATE_VARY_OK
+    );
+    let mut vary_dup_resp: Response = Response::default();
+    vary_dup_resp.get_mut_headers().insert(
+        "vary".to_owned(),
+        VecDeque::from(["Accept-Encoding".to_owned()]),
+    );
+    vary_dup_resp.get_mut_headers().insert(
+        "VARY".to_owned(),
+        VecDeque::from(["Accept-Encoding".to_owned()]),
+    );
+    assert_eq!(
+        inspect_response_for_compress(&vary_dup_resp),
+        COMPRESS_STATE_VARY_OK
+    );
+    let mut vary_other_resp: Response = Response::default();
+    vary_other_resp.set_header(VARY, "Origin");
+    assert_eq!(
+        inspect_response_for_compress(&vary_other_resp),
+        COMPRESS_STATE_ADD_VARY
+    );
+    assert_eq!(parse_accept_encoding_fast(" \t*\t "), Some(Compress::Br));
+    assert_eq!(parse_accept_encoding_fast("a"), None);
+    assert_eq!(parse_accept_encoding_fast("xx"), None);
+    assert_eq!(parse_accept_encoding_fast("xxxx"), None);
+    assert_eq!(parse_accept_encoding_fast("xxxxxxx"), None);
+    assert_eq!(parse_accept_encoding_fast("a, xx, br"), Some(Compress::Br));
+    assert_eq!(parse_accept_encoding_fast("x-gzip"), Some(Compress::Gzip));
+    assert_eq!(parse_accept_encoding_fast("abcdef"), None);
+    assert_eq!(
+        parse_accept_encoding_fast("gzip, deflate"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        parse_accept_encoding_fast("identity, deflate"),
+        Some(Compress::Deflate)
+    );
+    assert_eq!(parse_accept_encoding_fast("abcdefg, xxxx"), None);
+    assert_eq!(parse_accept_encoding_values(&VecDeque::new()), None);
+    let multi_fast_br: VecDeque<String> = VecDeque::from(["gzip".to_owned(), "br".to_owned()]);
+    assert_eq!(
+        parse_accept_encoding_values(&multi_fast_br),
+        Some(Compress::Br)
+    );
+    let multi_fast_deflate: VecDeque<String> =
+        VecDeque::from(["identity".to_owned(), "deflate".to_owned()]);
+    assert_eq!(
+        parse_accept_encoding_values(&multi_fast_deflate),
+        Some(Compress::Deflate)
+    );
+    let multi_q_stack: VecDeque<String> =
+        VecDeque::from(["gzip;q=0.5".to_owned(), "br;q=0.9".to_owned()]);
+    assert_eq!(
+        parse_accept_encoding_values(&multi_q_stack),
+        Some(Compress::Br)
+    );
+    let long_seg: String = format!("identity;q=0.1, {}", "zz, ".repeat(80));
+    let multi_q_heap: VecDeque<String> = VecDeque::from([long_seg, "gzip;q=0.8".to_owned()]);
+    assert_eq!(
+        parse_accept_encoding_values(&multi_q_heap),
+        Some(Compress::Gzip)
+    );
+    let strong_a: EntityTag = EntityTag::strong(b"hello");
+    let strong_b: EntityTag = EntityTag::strong(b"hello");
+    let strong_c: EntityTag = EntityTag::strong(b"world");
+    let weak_a: EntityTag = EntityTag::weak(b"hello");
+    assert!(!strong_a.is_weak());
+    assert!(weak_a.is_weak());
+    assert_eq!(strong_a.opaque_tag(), weak_a.opaque_tag());
+    assert!(strong_a.weak_eq(&weak_a));
+    assert!(strong_a.strong_eq(&strong_b));
+    assert!(!strong_a.strong_eq(&strong_c));
+    assert!(!strong_a.strong_eq(&weak_a));
+    assert!(!weak_a.strong_eq(&strong_a));
+    let empty_req: Request = Request::default();
+    assert!(!matches_if_none_match_fast(&empty_req, "\"abc\""));
+    let mut no_inm_req: Request = Request::default();
+    no_inm_req
+        .get_mut_headers()
+        .insert("host".to_owned(), VecDeque::from(["localhost".to_owned()]));
+    assert!(!matches_if_none_match_fast(&no_inm_req, "\"abc\""));
+    let mut del_etag_req: Request = Request::default();
+    del_etag_req
+        .get_mut_headers()
+        .insert(IF_NONE_MATCH.to_owned(), VecDeque::from(["*".to_owned()]));
+    assert!(!matches_if_none_match_fast(&del_etag_req, "\"a\x7fb\""));
+    assert!(matches_if_none_match_fast(&del_etag_req, "\"abc\""));
+    let mut ows_empty_req: Request = Request::default();
+    ows_empty_req.get_mut_headers().insert(
+        IF_NONE_MATCH.to_owned(),
+        VecDeque::from([" \t ".to_owned()]),
+    );
+    assert!(!matches_if_none_match_fast(&ows_empty_req, "\"abc\""));
+    let mut comma_inm_req: Request = Request::default();
+    comma_inm_req.get_mut_headers().insert(
+        IF_NONE_MATCH.to_owned(),
+        VecDeque::from(["\"x\", \"abc\"".to_owned()]),
+    );
+    assert!(matches_if_none_match_fast(&comma_inm_req, "\"abc\""));
+    let mut multi_inm_req: Request = Request::default();
+    multi_inm_req.get_mut_headers().insert(
+        IF_NONE_MATCH.to_owned(),
+        VecDeque::from(["\"x\"".to_owned(), "\"abc\"".to_owned()]),
+    );
+    assert!(matches_if_none_match_fast(&multi_inm_req, "\"abc\""));
+    let mut unclosed_inm_req: Request = Request::default();
+    unclosed_inm_req.get_mut_headers().insert(
+        IF_NONE_MATCH.to_owned(),
+        VecDeque::from(["\"unclosed".to_owned()]),
+    );
+    assert!(!matches_if_none_match_fast(&unclosed_inm_req, "\"abc\""));
+    let mut weak_inm_req: Request = Request::default();
+    weak_inm_req.get_mut_headers().insert(
+        IF_NONE_MATCH.to_owned(),
+        VecDeque::from(["W/\"abc\"".to_owned()]),
+    );
+    assert!(matches_if_none_match_fast(&weak_inm_req, "\"abc\""));
+}
+
+#[tokio::test]
+async fn test_negotiate_direct_hook_edge_cases() {
+    let listener: tokio::net::TcpListener =
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let _client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let mut empty_hdr_ctx: Context = Context::default();
+    empty_hdr_ctx.get_mut_request().set_method(Method::Get);
+    empty_hdr_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body("x".repeat(512));
+    assert_eq!(
+        CompressMiddleware::try_handle_sync(&mut stream, &mut empty_hdr_ctx),
+        Some(Status::Continue)
+    );
+    assert!(!empty_hdr_ctx.get_response().has_header(CONTENT_ENCODING));
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut empty_hdr_ctx),
+        Some(Status::Continue)
+    );
+    assert!(empty_hdr_ctx.get_response().has_header(ETAG));
+    let mut vary_ok_ctx: Context = Context::default();
+    vary_ok_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .get_mut_headers()
+        .insert(
+            ACCEPT_ENCODING.to_owned(),
+            VecDeque::from(["gzip".to_owned()]),
+        );
+    vary_ok_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_header(VARY, VARY_ACCEPT_ENCODING)
+        .set_body("x".repeat(512));
+    assert_eq!(
+        CompressMiddleware::try_handle_sync(&mut stream, &mut vary_ok_ctx),
+        Some(Status::Continue)
+    );
+    assert!(vary_ok_ctx.get_response().has_header(CONTENT_ENCODING));
+    let mut upper_etag_ctx: Context = Context::default();
+    upper_etag_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .get_mut_headers()
+        .insert(
+            IF_NONE_MATCH.to_owned(),
+            VecDeque::from(["\"upper\"".to_owned()]),
+        );
+    upper_etag_ctx
+        .get_mut_response()
+        .set_status_code(HttpStatus::Ok.code())
+        .set_header("date", "Mon")
+        .set_body("body");
+    upper_etag_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .insert("ETag".to_owned(), VecDeque::from(["\"upper\"".to_owned()]));
+    assert_eq!(
+        ConditionalMiddleware::try_handle_sync(&mut stream, &mut upper_etag_ctx),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        upper_etag_ctx.get_response().get_status_code(),
+        HttpStatus::NotModified.code()
     );
 }

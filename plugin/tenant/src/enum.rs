@@ -37,3 +37,26 @@ pub enum TenantResolution {
     /// Extracted tenant ID is suspended (`403 Forbidden`).
     Suspended,
 }
+
+/// Stashed synchronous tenant rejection kind passed from `try_handle_sync` to async `handle`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TenantRejectKind {
+    /// Request carried no valid tenant identifier (`400 Bad Request`).
+    Missing,
+    /// Extracted tenant ID was not found (`404 Not Found`).
+    Unknown,
+    /// Extracted tenant ID is suspended (`403 Forbidden`).
+    Suspended,
+}
+
+/// Internal synchronous resolution outcome produced by [`TenantPlugin::try_resolve_into_context_sync`].
+pub(crate) enum SyncTenantOutcome {
+    /// Path is exempt from tenant enforcement.
+    Exempt,
+    /// Matched a prebuilt static active [`TenantContext`] without allocation.
+    Prebuilt(ArcAnySendSync),
+    /// Resolved a dynamic active [`TenantContext`] via custom resolver or open mode.
+    Dynamic(TenantContext),
+    /// Request must be rejected asynchronously with prebuilt error wire bytes.
+    Reject(TenantRejectKind),
+}

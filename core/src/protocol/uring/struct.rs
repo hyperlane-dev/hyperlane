@@ -122,3 +122,55 @@ pub(crate) struct UringTcpTransport {
     /// Real local and remote socket addresses captured at `Accept` time.
     pub(crate) peers: StreamPeers,
 }
+
+/// Immutable per-worker configuration shared across `io_uring` CQE dispatch cycles.
+pub(crate) struct UringWorkerConfig {
+    /// Shared server state, compiled pipeline, and TLS configuration.
+    pub(crate) env: ConnectionEnv,
+    /// Shared exclusively bound TCP listener file descriptor.
+    pub(crate) listener_fd: RawFd,
+    /// Local listener socket address.
+    pub(crate) local_addr: SocketAddr,
+    /// Optional IP time-to-live value applied to accepted sockets.
+    pub(crate) configured_ttl: Option<u32>,
+    /// Whether the listener socket is IPv6.
+    pub(crate) is_v6: bool,
+    /// Whether this worker serves HTTP/1.1 TLS connections.
+    pub(crate) is_tls: bool,
+    /// Owning worker thread identifier.
+    pub(crate) owner_thread: thread::ThreadId,
+}
+
+/// Startup parameters passed to an `io_uring` worker thread.
+pub(crate) struct UringWorkerStart {
+    /// Shared server state, compiled pipeline, and TLS configuration.
+    pub(crate) env: ConnectionEnv,
+    /// Shared exclusively bound TCP listener file descriptor.
+    pub(crate) listener_fd: RawFd,
+    /// Local listener socket address.
+    pub(crate) local_addr: SocketAddr,
+    /// Shared wakeup channel for Tokio futures and graceful shutdown.
+    pub(crate) wake_state: Arc<UringWakeState>,
+    /// Parent Tokio runtime handle entered so user hooks can call Tokio APIs.
+    pub(crate) tokio_handle: Handle,
+    /// Number of concurrent `Accept` SQEs armed on this worker.
+    pub(crate) accept_slot_count: usize,
+    /// Startup readiness channel reporting whether `io_uring` initialized.
+    pub(crate) ready_tx: SyncSender<bool>,
+}
+
+/// Dependency-injected OS hooks used by [`try_serve_uring_tcp_with`] for deterministic testing.
+pub(crate) struct UringServeHooks<FAddr, FStd, FEfd, FSpawn, FRecover> {
+    /// Whether the host kernel permits `io_uring_setup`.
+    pub(crate) uring_available: bool,
+    /// Resolves the bound listener's local socket address.
+    pub(crate) local_addr: FAddr,
+    /// Converts the Tokio listener into a standard blocking/nonblocking listener.
+    pub(crate) into_std: FStd,
+    /// Allocates a nonblocking close-on-exec `eventfd`.
+    pub(crate) create_eventfd: FEfd,
+    /// Spawns one named `io_uring` worker thread.
+    pub(crate) spawn_worker: FSpawn,
+    /// Recovers a Tokio listener when falling back to Tokio accept loops.
+    pub(crate) recover_listener: FRecover,
+}

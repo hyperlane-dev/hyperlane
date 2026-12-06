@@ -219,13 +219,8 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         let remaining: usize = total_len - offset;
         let mut frame_size: usize = remaining.min(MAX_FRAME_SIZE);
         if is_valid_utf8 && frame_size < remaining {
-            while frame_size > 0
-                && (data[offset + frame_size] & WS_UTF8_CONT_MASK) == WS_UTF8_CONT_PREFIX
-            {
+            while (data[offset + frame_size] & WS_UTF8_CONT_MASK) == WS_UTF8_CONT_PREFIX {
                 frame_size -= 1;
-            }
-            if frame_size == 0 {
-                frame_size = remaining.min(MAX_FRAME_SIZE);
             }
         }
         let opcode: u8 = if is_first_frame {
@@ -241,12 +236,9 @@ pub(crate) fn append_ws_server_frames(data: &[u8], out: &mut Vec<u8>) {
         out.push(fin | opcode);
         if frame_size < WS_LEN_SHORT_LIMIT {
             out.push(frame_size as u8);
-        } else if frame_size <= usize::from(u16::MAX) {
+        } else {
             out.push(WS_LEN_EXT16);
             out.extend_from_slice(&(frame_size as u16).to_be_bytes());
-        } else {
-            out.push(WS_LEN_EXT64);
-            out.extend_from_slice(&(frame_size as u64).to_be_bytes());
         }
         let end: usize = offset + frame_size;
         out.extend_from_slice(&data[offset..end]);
@@ -327,10 +319,12 @@ pub(crate) fn return_ws_coalesce_buf(mut buf: Vec<u8>) {
 pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
     let total_len: usize = data.len();
     if total_len == 0 {
-        return Arc::from(WS_EMPTY_TEXT_FRAME.as_slice());
+        return Arc::clone(
+            WS_EMPTY_TEXT_FRAME_ARC.get_or_init(|| Arc::from(WS_EMPTY_TEXT_FRAME.as_slice())),
+        );
     }
     let hdr_len: usize = if total_len < WS_LEN_SHORT_LIMIT { 2 } else { 4 };
-    if total_len <= MAX_FRAME_SIZE && hdr_len + total_len <= WS_FRAME_STACK_CAP {
+    if hdr_len + total_len <= WS_FRAME_STACK_CAP {
         let opcode: u8 = if data.is_ascii() || from_utf8(data).is_ok() {
             WS_OPCODE_TEXT
         } else {

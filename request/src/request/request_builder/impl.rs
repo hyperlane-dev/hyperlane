@@ -183,13 +183,13 @@ impl RequestBuilder {
         K: AsRef<str>,
         V: AsRef<str>,
     {
-        let current: String = self.get_request().get_url().clone();
-        let (base, fragment): (&str, Option<&str>) = match current.split_once(URL_FRAGMENT) {
-            Some((prefix, frag)) => (prefix, Some(frag)),
-            None => (current.as_str(), None),
-        };
-        let sep: char = if base.contains(URL_QUERY) {
-            if base.ends_with(URL_QUERY) || base.ends_with('&') {
+        let key_ref: &str = key.as_ref();
+        let val_ref: &str = value.as_ref();
+        let url: &mut String = &mut self.get_mut_request().url;
+        let frag_pos: Option<usize> = url.find(URL_FRAGMENT);
+        let tail_fragment: Option<String> = frag_pos.map(|pos: usize| url.split_off(pos));
+        let sep: char = if url.contains(URL_QUERY) {
+            if url.ends_with(URL_QUERY) || url.ends_with('&') {
                 '\0'
             } else {
                 '&'
@@ -197,21 +197,16 @@ impl RequestBuilder {
         } else {
             URL_QUERY
         };
-        let mut updated: String = String::with_capacity(
-            current.len() + key.as_ref().len() * 3 + value.as_ref().len() * 3 + 2,
-        );
-        updated.push_str(base);
+        url.reserve(key_ref.len() + val_ref.len() + 2);
         if sep != '\0' {
-            updated.push(sep);
+            url.push(sep);
         }
-        push_percent_encoded(key.as_ref(), &mut updated);
-        updated.push('=');
-        push_percent_encoded(value.as_ref(), &mut updated);
-        if let Some(frag) = fragment {
-            updated.push(URL_FRAGMENT);
-            updated.push_str(frag);
+        push_percent_encoded(key_ref, url);
+        url.push('=');
+        push_percent_encoded(val_ref, url);
+        if let Some(frag) = tail_fragment {
+            url.push_str(&frag);
         }
-        self.get_mut_request().set_url(updated);
         self
     }
 
@@ -230,8 +225,28 @@ impl RequestBuilder {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        let url: &mut String = &mut self.get_mut_request().url;
+        let frag_pos: Option<usize> = url.find(URL_FRAGMENT);
+        let tail_fragment: Option<String> = frag_pos.map(|pos: usize| url.split_off(pos));
+        let mut has_query: bool = url.contains(URL_QUERY);
         for (key, value) in pairs {
-            self.query(key, value);
+            let key_ref: &str = key.as_ref();
+            let val_ref: &str = value.as_ref();
+            url.reserve(key_ref.len() + val_ref.len() + 2);
+            if has_query {
+                if !url.ends_with(URL_QUERY) && !url.ends_with('&') {
+                    url.push('&');
+                }
+            } else {
+                url.push(URL_QUERY);
+                has_query = true;
+            }
+            push_percent_encoded(key_ref, url);
+            url.push('=');
+            push_percent_encoded(val_ref, url);
+        }
+        if let Some(frag) = tail_fragment {
+            url.push_str(&frag);
         }
         self
     }
@@ -333,18 +348,37 @@ impl RequestBuilder {
         K: AsRef<str>,
         V: AsRef<str>,
     {
-        let pair: String = format!("{}={}", name.as_ref(), value.as_ref());
-        let existing: Option<String> = self
-            .get_request()
-            .get_headers()
-            .iter()
-            .find(|(k, _): &(&String, &String)| k.eq_ignore_ascii_case(COOKIE))
-            .map(|(_, v): (&String, &String)| v.clone());
-        let merged: String = match existing {
-            Some(prev) if !prev.is_empty() => format!("{prev}; {pair}"),
-            _ => pair,
+        let name_ref: &str = name.as_ref();
+        let value_ref: &str = value.as_ref();
+        let headers: &mut HashMap<String, String> = self.get_mut_request().get_mut_headers();
+        if let Some(existing) = headers.get_mut(COOKIE) {
+            existing.reserve(name_ref.len() + value_ref.len() + 3);
+            if !existing.is_empty() {
+                existing.push_str("; ");
+            }
+            existing.push_str(name_ref);
+            existing.push('=');
+            existing.push_str(value_ref);
+            return self;
+        }
+        let found_key: Option<String> = headers
+            .keys()
+            .find(|k: &&String| k.eq_ignore_ascii_case(COOKIE))
+            .cloned();
+        let mut merged: String = if let Some(prev_key) = found_key {
+            let mut prev: String = headers.remove(&prev_key).unwrap_or_default();
+            prev.reserve(name_ref.len() + value_ref.len() + 3);
+            if !prev.is_empty() {
+                prev.push_str("; ");
+            }
+            prev
+        } else {
+            String::with_capacity(name_ref.len() + value_ref.len() + 1)
         };
-        self.get_mut_request().set_header(COOKIE, merged);
+        merged.push_str(name_ref);
+        merged.push('=');
+        merged.push_str(value_ref);
+        headers.insert(COOKIE.to_owned(), merged);
         self
     }
 
@@ -518,8 +552,10 @@ impl RequestBuilder {
     ///
     /// - `Result<&mut Self, RequestError>` - Updated builder or an error when PEM parsing fails.
     pub fn root_cert_pem(&mut self, pem_bytes: &[u8]) -> Result<&mut Self, RequestError> {
-        let roots: &mut RootCertStore = self.get_mut_request().get_mut_tmp().root_cert_or_init();
-        let _: usize = add_pem_certs_to_store(roots, pem_bytes)?;
+        let _: usize = self
+            .get_mut_request()
+            .get_mut_tmp()
+            .add_root_cert_pem(pem_bytes)?;
         Ok(self)
     }
 

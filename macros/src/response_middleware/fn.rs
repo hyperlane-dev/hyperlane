@@ -7,8 +7,8 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute `TokenStream`, which can optionally specify an `order`.
-/// - `TokenStream` - The input token stream representing the struct to be registered as a middleware.
+/// - `proc_macro2::TokenStream` - The attribute `TokenStream`, which can optionally specify an `order`.
+/// - `proc_macro2::TokenStream` - The input token stream representing the struct to be registered as a middleware.
 ///
 /// # Note
 ///
@@ -16,17 +16,25 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with the middleware registration.
-pub(crate) fn response_middleware_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let attr_args: OrderAttr = parse_macro_input!(attr as OrderAttr);
+/// - `proc_macro2::TokenStream` - The expanded token stream with the middleware registration.
+pub(crate) fn response_middleware_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let attr_args: OrderAttr = match parse2(attr) {
+        Ok(args) => args,
+        Err(err) => return err.to_compile_error(),
+    };
     let order: proc_macro2::TokenStream = expr_to_isize(&attr_args.order);
-    let input_struct: ItemStruct = parse_macro_input!(item as ItemStruct);
+    let input_struct: ItemStruct = match parse2(item) {
+        Ok(item) => item,
+        Err(err) => return err.to_compile_error(),
+    };
     let struct_name: &Ident = &input_struct.ident;
-    let gen_code: proc_macro2::TokenStream = quote! {
+    quote! {
         #input_struct
         ::hyperlane::inventory::submit! {
             ::hyperlane::HookType::ResponseMiddleware(#order, || ::hyperlane::Hook::factory::<#struct_name>())
         }
-    };
-    gen_code.into()
+    }
 }

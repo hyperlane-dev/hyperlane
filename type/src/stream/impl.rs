@@ -287,7 +287,6 @@ impl WsHeartbeatWheel {
         Self {
             buckets: buckets.into_boxed_slice(),
             phase: AtomicUsize::new(0),
-            alive: AtomicBool::new(true),
         }
     }
 
@@ -557,9 +556,6 @@ impl Stream {
         self.set_leftover_end(0);
         let mut pre_parsed_framing: Option<RequestFraming> = None;
         if start >= end {
-            if !buffer.is_empty() {
-                return_read_buffer(buffer);
-            }
             self.flush_write_buffer_io().await?;
             let read_cap: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
                 STACK_READ_BUF_SIZE
@@ -695,7 +691,7 @@ impl Stream {
         }
         // Direct leftover slice fast path: serve complete pipelined requests straight from
         // `buffer[start..end]` without constructing `PooledReader` or touching the socket.
-        if pre_parsed_framing.is_none() && start < end {
+        if pre_parsed_framing.is_none() {
             let buffered_slice: &[u8] = &buffer[start..end];
             let Stream {
                 line_buffer,
@@ -710,25 +706,7 @@ impl Stream {
                 Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end)) => {
                     *line_target_start = t_start;
                     *line_target_end = t_end;
-                    let body_start: usize = start + consumed;
-                    let avail: usize = end - body_start;
-                    if content_size <= avail {
-                        if content_size > 0 {
-                            let body: &mut Vec<u8> = request.get_mut_body();
-                            body.clear();
-                            body.extend_from_slice(&buffer[body_start..body_start + content_size]);
-                        }
-                        let next_start: usize = body_start + content_size;
-                        if next_start < end {
-                            self.set_leftover(buffer);
-                            self.set_leftover_start(next_start);
-                            self.set_leftover_end(end);
-                        } else {
-                            return_read_buffer(buffer);
-                        }
-                        return Ok(());
-                    }
-                    start = body_start;
+                    start += consumed;
                     pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
                 }
                 Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
@@ -845,74 +823,40 @@ impl Stream {
                 line_buffer.clear();
                 *line_target_start = 0;
                 *line_target_end = 0;
-                let filled_len: usize = future::poll_fn(|cx: &mut Context<'_>| {
-                    Pin::new(&mut reader).poll_fill_buf(cx).map_ok(<[u8]>::len)
-                })
-                .await?;
-                if filled_len == 0 {
-                    return Err(RequestError::ClientClosedConnection(HttpStatus::BadRequest));
-                }
-                let fast_framing: Option<RequestFraming> = {
-                    let slice: &[u8] = &reader.get_buffer()[reader.get_start()..reader.get_end()];
-                    match request.parse_http_head_from_slice(slice, &config, line_buffer)? {
-                        Some((framing, consumed, t_start, t_end)) => {
-                            *line_target_start = t_start;
-                            *line_target_end = t_end;
-                            Pin::new(&mut reader).consume(consumed);
-                            Some(framing)
-                        }
-                        None => None,
-                    }
+                let max_request_line: usize = if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE
+                {
+                    usize::MAX
+                } else {
+                    max_path_size.saturating_add(HTTP_REQUEST_LINE_OVERHEAD)
                 };
-                match fast_framing {
-                    Some(framing) => framing,
-                    None => {
-                        let max_request_line: usize =
-                            if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
-                                usize::MAX
-                            } else {
-                                max_path_size.saturating_add(HTTP_REQUEST_LINE_OVERHEAD)
-                            };
-                        let line_len: usize = read_http_line_bounded(
-                            &mut reader,
-                            line_buffer,
-                            max_request_line,
-                            RequestError::RequestTooLong(HttpStatus::URITooLong),
-                        )
-                        .await?;
-                        if line_len == 0 {
-                            return Err(RequestError::ClientClosedConnection(
-                                HttpStatus::BadRequest,
-                            ));
-                        }
-                        let (method, path, version): (Method, &str, HttpVersion) =
-                            Request::get_http_first_line(line_buffer)?;
-                        Request::check_http_path_size(path, max_path_size)?;
-                        let (query_index, hash_index): (Option<usize>, Option<usize>) =
-                            Request::find_path_separators(path);
-                        let query: &str = Request::get_http_query(path, query_index, hash_index);
-                        let max_query_count: usize =
-                            if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
-                                usize::MAX
-                            } else {
-                                HTTP_MAX_QUERY_PARAM_COUNT
-                            };
-                        Request::fill_http_querys(
-                            query,
-                            request.get_mut_querys(),
-                            max_query_count,
-                        )?;
-                        let path_slice: &str =
-                            Request::get_http_path(path, query_index, hash_index);
-                        request.get_mut_path().push_str(path_slice);
-                        request.set_version(version);
-                        let framing: RequestFraming = request
-                            .get_http_headers(&mut reader, &config, header_line_buffer)
-                            .await?;
-                        request.set_method(method);
-                        framing
-                    }
-                }
+                let _: usize = read_http_line_bounded(
+                    &mut reader,
+                    line_buffer,
+                    max_request_line,
+                    RequestError::RequestTooLong(HttpStatus::URITooLong),
+                )
+                .await?;
+                let (method, path, version): (Method, &str, HttpVersion) =
+                    Request::get_http_first_line(line_buffer)?;
+                Request::check_http_path_size(path, max_path_size)?;
+                let (query_index, hash_index): (Option<usize>, Option<usize>) =
+                    Request::find_path_separators(path);
+                let query: &str = Request::get_http_query(path, query_index, hash_index);
+                let max_query_count: usize = if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE
+                {
+                    usize::MAX
+                } else {
+                    HTTP_MAX_QUERY_PARAM_COUNT
+                };
+                Request::fill_http_querys(query, request.get_mut_querys(), max_query_count)?;
+                let path_slice: &str = Request::get_http_path(path, query_index, hash_index);
+                request.get_mut_path().push_str(path_slice);
+                request.set_version(version);
+                let framing: RequestFraming = request
+                    .get_http_headers(&mut reader, &config, header_line_buffer)
+                    .await?;
+                request.set_method(method);
+                framing
             }
         };
         match framing {
@@ -1058,7 +1002,7 @@ impl Stream {
             let Stream { read_timer, .. } = self;
             match mem::replace(read_timer, StreamTimer::None) {
                 StreamTimer::Sleep(sleep) => Some(sleep),
-                StreamTimer::None | StreamTimer::WsHeartbeat { .. } => None,
+                StreamTimer::None | StreamTimer::WsHeartbeat(_) => None,
             }
         };
         let outcome: Option<Result<(), RequestError>> = {
@@ -1150,11 +1094,6 @@ impl Stream {
                 buffer: unread,
                 ..WebSocketReadState::default()
             })));
-        } else if !self.get_leftover().is_empty() {
-            let leftover: Vec<u8> = mem::take(self.get_mut_leftover());
-            self.set_leftover_start(0);
-            self.set_leftover_end(0);
-            return_read_buffer(leftover);
         }
         let read_timeout_ms: u64 = self.get_request_config().get_read_timeout_ms();
         let adjusted_timeout_opt: Option<u64> =
@@ -1164,24 +1103,17 @@ impl Stream {
                 Some((read_timeout_ms >> 1) + (read_timeout_ms & 1))
             };
         loop {
-            if self.try_get_websocket_state().is_some() {
-                let parsed: Result<WebSocketParseStep, RequestError> =
-                    self.try_parse_websocket_request();
-                match self.reset_websocket_state_on_error(parsed)? {
-                    WebSocketParseStep::Message(body) => return Ok(body),
-                    WebSocketParseStep::Ping(payload) => {
-                        let send_res: Result<(), RequestError> =
-                            Box::pin(self.send_ws_pong(&payload)).await;
-                        self.reset_websocket_state_on_error(send_res)?;
-                        continue;
-                    }
-                    WebSocketParseStep::NeedMore => {}
-                    WebSocketParseStep::Eof => {
-                        return self.reset_websocket_state_on_error(Err(
-                            RequestError::IncompleteWebSocketFrame(HttpStatus::BadRequest),
-                        ));
-                    }
+            let parsed: Result<WebSocketParseStep, RequestError> =
+                self.try_parse_websocket_request();
+            match self.reset_websocket_state_on_error(parsed)? {
+                WebSocketParseStep::Message(body) => return Ok(body),
+                WebSocketParseStep::Ping(payload) => {
+                    let send_res: Result<(), RequestError> =
+                        Box::pin(self.send_ws_pong(&payload)).await;
+                    self.reset_websocket_state_on_error(send_res)?;
+                    continue;
                 }
+                WebSocketParseStep::NeedMore | WebSocketParseStep::Eof => {}
             }
             let step: Result<WebSocketParseStep, RequestError> =
                 self.read_next_websocket_step(adjusted_timeout_opt).await;
@@ -1296,7 +1228,7 @@ impl Stream {
             let Stream { read_timer, .. } = self;
             match mem::replace(read_timer, StreamTimer::None) {
                 StreamTimer::Sleep(sleep) => Some(sleep),
-                StreamTimer::None | StreamTimer::WsHeartbeat { .. } => None,
+                StreamTimer::None | StreamTimer::WsHeartbeat(_) => None,
             }
         };
         let outcome: Option<Result<WebSocketParseStep, RequestError>> = {
@@ -1368,7 +1300,7 @@ impl Stream {
             return Box::pin(self.read_ws_step_short_timeout(Duration::from_millis(timeout_ms)))
                 .await;
         }
-        let timed_out: bool = {
+        {
             let Stream {
                 stream,
                 request_config,
@@ -1377,30 +1309,6 @@ impl Stream {
                 read_timer,
                 ..
             } = self;
-            let hb_rx: Option<&mut Receiver<u64>> = match adjusted_timeout_opt {
-                None => {
-                    if !matches!(read_timer, StreamTimer::None) {
-                        *read_timer = StreamTimer::None;
-                    }
-                    None
-                }
-                Some(timeout_ms) => {
-                    let needs_subscribe: bool = !matches!(
-                        read_timer,
-                        StreamTimer::WsHeartbeat { interval_ms, .. } if *interval_ms == timeout_ms
-                    );
-                    if needs_subscribe {
-                        *read_timer = StreamTimer::WsHeartbeat {
-                            rx: subscribe_ws_heartbeat(timeout_ms),
-                            interval_ms: timeout_ms,
-                        };
-                    }
-                    match read_timer {
-                        StreamTimer::WsHeartbeat { rx, .. } => Some(rx),
-                        StreamTimer::None | StreamTimer::Sleep(_) => None,
-                    }
-                }
-            };
             let mut reading: Pin<&mut _> = pin!(future::poll_fn(|cx: &mut Context<'_>| {
                 poll_websocket_transport_step(
                     stream,
@@ -1410,21 +1318,32 @@ impl Stream {
                     cx,
                 )
             }));
-            match hb_rx {
-                None => return reading.await,
-                Some(rx) => {
+            let Some(timeout_ms) = adjusted_timeout_opt else {
+                return reading.await;
+            };
+            match read_timer {
+                StreamTimer::WsHeartbeat(rx) => {
                     select! {
                         biased;
                         step = reading.as_mut() => return step,
-                        tick = rx.changed() => tick.is_ok(),
+                        _ = rx.changed() => {}
                     }
                 }
+                slot => {
+                    let mut rx: Receiver<u64> = subscribe_ws_heartbeat(timeout_ms);
+                    select! {
+                        biased;
+                        step = reading.as_mut() => {
+                            *slot = StreamTimer::WsHeartbeat(rx);
+                            return step;
+                        }
+                        _ = rx.changed() => {}
+                    }
+                    *slot = StreamTimer::WsHeartbeat(rx);
+                }
             }
-        };
-        if timed_out {
-            return Box::pin(self.handle_ws_heartbeat_tick()).await;
         }
-        Ok(WebSocketParseStep::NeedMore)
+        Box::pin(self.handle_ws_heartbeat_tick()).await
     }
 
     /// Sends data over the stream.

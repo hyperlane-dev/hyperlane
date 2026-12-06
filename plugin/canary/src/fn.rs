@@ -10,11 +10,30 @@ use super::*;
 /// # Returns
 ///
 /// - `u16` - Bucket value in `0..10_000`.
-#[inline]
+#[inline(always)]
 pub fn bucket_basis_points(experiment: &str, subject: &str) -> u16 {
     let mut hasher: XxHash3_64 = XxHash3_64::default();
     hasher.write(experiment.as_bytes());
-    hasher.write(&[0xffu8]);
+    hasher.write_u8(BUCKET_HASH_SEP);
+    hasher.write(subject.as_bytes());
+    let digest: u64 = hasher.finish();
+    (digest % u64::from(BASIS_POINTS_MAX)) as u16
+}
+
+/// Computes a deterministic basis-point bucket using a pre-concatenated `experiment || 0xff` prefix.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Precomputed `experiment.as_bytes()` followed by [`BUCKET_HASH_SEP`].
+/// - `&str` - Sticky bucketing subject key.
+///
+/// # Returns
+///
+/// - `u16` - Bucket value in `0..10_000`.
+#[inline(always)]
+pub(crate) fn bucket_basis_points_prefixed(hash_prefix: &[u8], subject: &str) -> u16 {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(hash_prefix);
     hasher.write(subject.as_bytes());
     let digest: u64 = hasher.finish();
     (digest % u64::from(BASIS_POINTS_MAX)) as u16
@@ -32,12 +51,13 @@ pub fn bucket_basis_points(experiment: &str, subject: &str) -> u16 {
 /// - `Option<&'a str>` - Cookie value slice when present.
 #[inline]
 pub(crate) fn find_cookie_slice<'a>(raw_cookie: &'a str, cookie_name: &str) -> Option<&'a str> {
+    let target: &[u8] = cookie_name.as_bytes();
     for pair in raw_cookie.split(';') {
-        let trimmed: &'a str = pair.trim();
+        let trimmed: &'a str = pair.trim_ascii();
         if let Some((k, v)) = trimmed.split_once('=')
-            && k.trim() == cookie_name
+            && k.trim_ascii().as_bytes() == target
         {
-            return Some(v.trim());
+            return Some(v.trim_ascii());
         }
     }
     None
@@ -54,7 +74,7 @@ pub(crate) fn find_cookie_slice<'a>(raw_cookie: &'a str, cookie_name: &str) -> O
 /// - `String` - Normalized prefix.
 pub(crate) fn normalize_prefix(raw: &str) -> String {
     let trimmed: &str = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+    if trimmed.is_empty() {
         return ROOT_SLASH.to_owned();
     }
     if trimmed.starts_with('/') {
@@ -74,16 +94,24 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when matched.
-#[inline]
+#[inline(always)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == ROOT_SLASH {
+    let p_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = p_bytes.len();
+    if plen == 1 && p_bytes[0] == ASCII_SLASH {
         return true;
     }
-    if let Some(rest) = path.strip_prefix(prefix) {
-        rest.is_empty() || rest.starts_with('/')
-    } else {
-        false
+    let path_bytes: &[u8] = path.as_bytes();
+    if path_bytes.len() < plen {
+        return false;
     }
+    if path_bytes.len() > plen && path_bytes[plen] != ASCII_SLASH {
+        return false;
+    }
+    if path_bytes[plen - 1] != p_bytes[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == p_bytes
 }
 
 /// Ensures `header_name` is listed in the `Vary` response header using the pooled header path.
@@ -100,7 +128,7 @@ pub(crate) fn merge_vary_header(response: &mut Response, header_name: &str) {
     if let Some(slot) = response.get_headers().get(VARY) {
         let present: bool = slot.iter().any(|v: &String| {
             v.split(',').any(|tok: &str| {
-                let t: &str = tok.trim();
+                let t: &str = tok.trim_ascii();
                 t == "*" || t.eq_ignore_ascii_case(header_name)
             })
         });

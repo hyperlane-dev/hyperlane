@@ -193,3 +193,20 @@ fn test_http_version_memory_size() {
     let unknown_size: usize = mem::size_of_val(&HttpVersion::Unknown("test".to_string()));
     assert_eq!(http11_size, unknown_size);
 }
+
+#[test]
+fn test_http_version_as_str_and_from_str_all_variants() {
+    let cases: [(&str, HttpVersion); 6] = [
+        (HTTP_VERSION_0_9, HttpVersion::Http0_9),
+        (HTTP_VERSION_1_0, HttpVersion::Http1_0),
+        (HTTP_VERSION_1_1, HttpVersion::Http1_1),
+        (HTTP_VERSION_2, HttpVersion::Http2),
+        (HTTP_VERSION_3, HttpVersion::Http3),
+        ("HTTP/4.0", HttpVersion::Unknown("HTTP/4.0".to_string())),
+    ];
+    for (text, expected) in cases {
+        let parsed: HttpVersion = text.parse::<HttpVersion>().unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.as_str(), text);
+    }
+}

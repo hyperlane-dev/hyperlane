@@ -21,8 +21,8 @@ pub(crate) struct RouteTrieNode {
     pub(super) static_map: HashMapXxHash3_64<String, usize>,
     /// Dynamic parameter child edges `(param_name, child_idx)` in deterministic pattern order.
     pub(super) dynamic_children: Vec<(String, usize)>,
-    /// Regex segment child edges `(param_name, compiled_regex, child_idx)` in deterministic pattern order.
-    pub(super) regex_children: Vec<(String, Regex, usize)>,
+    /// Regex segment child edges `(param_name, compiled_regex, fast_ascii_class, child_idx)` in deterministic pattern order.
+    pub(super) regex_children: Vec<(String, Regex, Option<FastAsciiClass>, usize)>,
     /// Terminal route hook stored when a pattern ends at this node.
     pub(super) leaf: Option<CompiledHook>,
 }

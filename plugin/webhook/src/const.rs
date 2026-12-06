@@ -114,12 +114,20 @@ pub(crate) const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Whether ARMv8 little-endian `sha2` hardware acceleration is available at compile time.
-pub(crate) const USE_AARCH64_SHA2: bool = cfg!(all(
-    target_arch = "aarch64",
-    target_feature = "sha2",
-    target_endian = "little"
-));
+/// FIPS 180-4 SHA-256 round constants partitioned into four 16-word compile-time blocks for unrolled scalar compression.
+pub(crate) const SHA256_K_BLOCKS: [[u32; 16]; 4] = {
+    let mut blocks: [[u32; 16]; 4] = [[0u32; 16]; 4];
+    let mut g: usize = 0;
+    while g < 4 {
+        let mut i: usize = 0;
+        while i < 16 {
+            blocks[g][i] = SHA256_K[g * 16 + i];
+            i += 1;
+        }
+        g += 1;
+    }
+    blocks
+};
 
 /// Lowercase hexadecimal encoding table.
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -157,6 +165,10 @@ pub(crate) const STRIPE_TIMESTAMP_SEP: &[u8] = b".";
 
 /// Preformatted [`Context`] external attribute map key for [`ATTR_WEBHOOK_EVENT`].
 pub(crate) const ATTR_WEBHOOK_EVENT_MAP_KEY: &str = "External(\"hyperlane_plugin_webhook_event\")";
+
+/// Preformatted [`Context`] internal map key stashing synchronous webhook rejection reasons.
+pub(crate) const ATTR_WEBHOOK_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_webhook_reject\")";
 
 /// Maximum Stripe signature candidates stored on the stack without heap allocation.
 pub(crate) const STRIPE_STACK_CANDIDATES: usize = 8;

@@ -1,5 +1,87 @@
 use super::*;
 
+/// Returns a cloned preallocated rejection token for `status` without heap allocation.
+///
+/// # Arguments
+///
+/// - `HttpStatus` - Rejection HTTP status (`415` or `413`).
+///
+/// # Returns
+///
+/// - `ArcAnySendSync` - Shared static marker token.
+#[inline(always)]
+pub(crate) fn compression_reject_token(status: HttpStatus) -> ArcAnySendSync {
+    match status {
+        HttpStatus::UnsupportedMediaType => Arc::clone(
+            COMPRESSION_REJECT_415_TOKEN
+                .get_or_init(|| Arc::new(HttpStatus::UnsupportedMediaType) as ArcAnySendSync),
+        ),
+        _ => Arc::clone(
+            COMPRESSION_REJECT_413_TOKEN
+                .get_or_init(|| Arc::new(HttpStatus::PayloadTooLarge) as ArcAnySendSync),
+        ),
+    }
+}
+
+/// Formats `value` as ASCII base-10 digits into a stack buffer with zero heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Unsigned integer to format.
+/// - `&mut [u8; USIZE_STACK_BUF_LEN]` - Stack byte buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed decimal slice inside `buf`.
+#[inline(always)]
+pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; USIZE_STACK_BUF_LEN]) -> &str {
+    let mut pos: usize = USIZE_STACK_BUF_LEN;
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+    }
+    if value < 10 {
+        pos -= 1;
+        buf[pos] = ASCII_ZERO + (value as u8);
+    } else {
+        let pair: usize = value * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+    }
+    from_utf8(&buf[pos..]).unwrap_or_default()
+}
+
+/// Checks whether a valid RFC 1952 gzip frame's trailer `ISIZE` already exceeds `max_bytes`.
+///
+/// For any valid gzip stream whose total decompressed length is `<= max_bytes < 2^32`, the last
+/// member's `ISIZE` is bounded above by `max_bytes`, enabling O(1) `413` rejection before expansion.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Compressed gzip request body bytes.
+/// - `usize` - Configured maximum decompressed byte limit (`0` = unlimited).
+///
+/// # Returns
+///
+/// - `bool` - `true` when the declared gzip trailer size strictly exceeds `max_bytes`.
+#[inline(always)]
+pub(crate) fn gzip_trailer_exceeds_limit(body: &[u8], max_bytes: usize) -> bool {
+    if max_bytes == 0 || body.len() < GZIP_MIN_FRAME_LEN {
+        return false;
+    }
+    if body[0] != GZIP_ID1 || body[1] != GZIP_ID2 || body[2] != GZIP_METHOD_DEFLATE {
+        return false;
+    }
+    let len: usize = body.len();
+    let isize_val: usize =
+        u32::from_le_bytes([body[len - 4], body[len - 3], body[len - 2], body[len - 1]]) as usize;
+    isize_val > max_bytes
+}
+
 /// Reports whether an HTTP status code carries no message body.
 ///
 /// # Arguments
@@ -27,8 +109,8 @@ pub(crate) fn status_has_no_body(status: usize) -> bool {
 #[inline]
 pub(crate) fn is_mime_excluded(content_type: &str, excluded_prefixes: &[String]) -> bool {
     let media: &str = match content_type.split_once(';') {
-        Some((head, _)) => head.trim(),
-        None => content_type.trim(),
+        Some((head, _)) => head.trim_ascii(),
+        None => content_type.trim_ascii(),
     };
     for prefix in excluded_prefixes {
         if media.len() >= prefix.len()
@@ -51,9 +133,10 @@ pub(crate) fn is_mime_excluded(content_type: &str, excluded_prefixes: &[String])
 /// - `bool` - `true` when `no-transform` is present.
 #[inline]
 pub(crate) fn has_no_transform(cache_control: &str) -> bool {
-    cache_control
-        .split(',')
-        .any(|dir: &str| dir.trim().eq_ignore_ascii_case(CACHE_CONTROL_NO_TRANSFORM))
+    cache_control.split(',').any(|dir: &str| {
+        dir.trim_ascii()
+            .eq_ignore_ascii_case(CACHE_CONTROL_NO_TRANSFORM)
+    })
 }
 
 /// Reports whether `haystack` contains lowercase ASCII `needle` ignoring ASCII case.
@@ -79,6 +162,9 @@ pub(crate) fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Negotiates the preferred [`Compress`] algorithm from a request's `Accept-Encoding` header.
 ///
+/// Uses an O(1) fast path for canonical browser `Accept-Encoding` headers before falling back
+/// to full RFC 9110 quality-value negotiation.
+///
 /// # Arguments
 ///
 /// - `&Request` - Incoming HTTP request.
@@ -96,8 +182,47 @@ pub(crate) fn negotiate_response_coding(
     enable_gzip: bool,
     enable_deflate: bool,
 ) -> Option<Compress> {
+    if request.get_headers().is_empty() {
+        return None;
+    }
     let values: &VecDeque<String> = request.get_headers().get(ACCEPT_ENCODING)?;
-    let raw: &str = values.back()?;
+    let raw: &str = values.back()?.trim_ascii();
+    match raw {
+        AE_GZIP => return enable_gzip.then_some(Compress::Gzip),
+        AE_BR => return enable_br.then_some(Compress::Br),
+        AE_DEFLATE => return enable_deflate.then_some(Compress::Deflate),
+        AE_GZIP_DEFLATE_BR | AE_GZIP_DEFLATE_BR_ZSTD | AE_BR_GZIP_DEFLATE => {
+            if enable_br {
+                return Some(Compress::Br);
+            }
+            if enable_gzip {
+                return Some(Compress::Gzip);
+            }
+            if enable_deflate {
+                return Some(Compress::Deflate);
+            }
+            return None;
+        }
+        AE_GZIP_BR | AE_BR_GZIP => {
+            if enable_br {
+                return Some(Compress::Br);
+            }
+            if enable_gzip {
+                return Some(Compress::Gzip);
+            }
+            return None;
+        }
+        AE_GZIP_DEFLATE => {
+            if enable_gzip {
+                return Some(Compress::Gzip);
+            }
+            if enable_deflate {
+                return Some(Compress::Deflate);
+            }
+            return None;
+        }
+        _ => {}
+    }
     let negotiated: Compress = Compress::from_accept_encoding(raw)?;
     match negotiated {
         Compress::Br if enable_br => Some(Compress::Br),
@@ -126,7 +251,7 @@ pub(crate) fn ensure_vary_accept_encoding(response: &mut Response) {
     if let Some(slot) = response.get_headers().get(VARY) {
         let already: bool = slot.iter().any(|v: &String| {
             v.split(',').any(|tok: &str| {
-                let t: &str = tok.trim();
+                let t: &str = tok.trim_ascii();
                 t == VARY_WILDCARD || t.eq_ignore_ascii_case(VARY_ACCEPT_ENCODING)
             })
         });

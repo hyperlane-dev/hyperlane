@@ -22,3 +22,24 @@ pub(crate) enum QueuedMessage {
     /// Reference-counted message shared across fan-out consumer groups and in-flight leases.
     Shared(Arc<MqMessage>),
 }
+
+/// Inline-or-heap payload backup avoiding per-delivery allocations for small messages.
+pub(crate) enum BackupPayload {
+    /// Inline byte buffer avoiding heap allocation and unused-byte zeroing for payloads up to [`MQ_INLINE_PAYLOAD_CAP`] bytes.
+    Inline {
+        /// Number of initialized payload bytes stored in `bytes`.
+        len: u8,
+        /// Uninitialized-tail inline payload buffer.
+        bytes: [MaybeUninit<u8>; MQ_INLINE_PAYLOAD_CAP],
+    },
+    /// Heap-allocated payload buffer for larger messages.
+    Heap(Vec<u8>),
+}
+
+/// Message storage inside an active in-flight lease avoiding redundant topic/header clones.
+pub(crate) enum InFlightMessage {
+    /// Compact single-group backup omitting the owning topic string and empty header map.
+    Compact(InFlightBackup),
+    /// Reference-counted message shared across multi-group fan-out.
+    Shared(Arc<MqMessage>),
+}

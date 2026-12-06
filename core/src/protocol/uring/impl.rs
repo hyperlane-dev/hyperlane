@@ -149,7 +149,7 @@ impl UringReactor {
     /// # Arguments
     ///
     /// - `[squeue::Entry; 2]` - The send and dependent close entries.
-    fn push_linked_pair(&mut self, entries: [squeue::Entry; 2]) {
+    pub(crate) fn push_linked_pair(&mut self, entries: [squeue::Entry; 2]) {
         let Self {
             ring,
             pending_submissions,
@@ -922,9 +922,6 @@ impl AsyncWrite for UringTcpTransport {
                             continue;
                         }
                         let take: usize = data.len().min(room - copied);
-                        if take == 0 {
-                            break;
-                        }
                         slot.pending_write.extend_from_slice(&data[..take]);
                         copied += take;
                         if copied == room {
@@ -1062,7 +1059,6 @@ impl AsyncWrite for UringTcpTransport {
                 return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
             }
             let mut link_staged: bool = false;
-            let mut still_pending: bool = false;
             {
                 let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
@@ -1082,35 +1078,28 @@ impl AsyncWrite for UringTcpTransport {
                 }
                 if slot.send_staged && !slot.send_inflight {
                     link_staged = true;
-                    still_pending = true;
                 } else {
                     let active: bool = slot.send_inflight || !slot.pending_write.is_empty();
                     let buffered: bool = slot.write_pos < slot.write_len;
                     if active || buffered {
                         slot.flush_pending = true;
-                        still_pending = true;
                     } else if slot.shutdown_done {
                         return Poll::Ready(Ok(()));
+                    } else {
+                        // SAFETY: Every send completed and the slot still owns this live TCP descriptor.
+                        return if unsafe { shutdown(slot.fd, SHUT_WR) } < 0 {
+                            Poll::Ready(Err(io::Error::last_os_error()))
+                        } else {
+                            slot.shutdown_done = true;
+                            Poll::Ready(Ok(()))
+                        };
                     }
                 }
             }
             if link_staged {
                 reactor.flush_staged_send_for_shutdown(slot_id);
-                return Poll::Pending;
             }
-            if still_pending {
-                return Poll::Pending;
-            }
-            let Some(Some(slot)) = reactor.slots.get_mut(slot_id) else {
-                return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
-            };
-            // SAFETY: Every send completed and the slot still owns this live TCP descriptor.
-            if unsafe { shutdown(slot.fd, SHUT_WR) } < 0 {
-                Poll::Ready(Err(io::Error::last_os_error()))
-            } else {
-                slot.shutdown_done = true;
-                Poll::Ready(Ok(()))
-            }
+            Poll::Pending
         })
     }
 }

@@ -12,18 +12,12 @@ impl ConnectionIdGenerator for ShardCidGenerator {
             shard_id,
             shard_count,
         } = self;
-        let mut bytes: [u8; QUIC_SHARD_CID_LEN] = [0; QUIC_SHARD_CID_LEN];
-        let secure_random: &dyn SecureRandom =
-            *SHARD_SECURE_RANDOM.get_or_init(|| default_provider().secure_random);
-        if secure_random.fill(&mut bytes).is_err() {
-            // This trait cannot report entropy errors; never return a predictable CID.
-            abort();
-        }
-        let count: u16 = u16::from((*shard_count).max(1));
-        let buckets: u16 = 256 / count;
-        let bucket: u16 = u16::from(bytes[0]) % buckets;
-        bytes[0] = (bucket * count + u16::from(*shard_id)) as u8;
-        ConnectionId::new(&bytes)
+        let secure_random: &dyn SecureRandom = *SHARD_SECURE_RANDOM.get_or_init(|| {
+            rustls::ServerConfig::builder()
+                .crypto_provider()
+                .secure_random
+        });
+        fill_shard_cid_bytes(secure_random, *shard_id, *shard_count, abort)
     }
 
     /// Returns the fixed 8-byte Connection ID length.
@@ -57,7 +51,7 @@ impl fmt::Debug for ShardUdpSocket {
     ///
     /// - `fmt::Result` - The formatting result.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("ShardUdpSocket").finish()
+        formatter.debug_struct(SHARD_UDP_SOCKET_DEBUG_NAME).finish()
     }
 }
 
@@ -118,9 +112,8 @@ impl AsyncUdpSocket for ShardUdpSocket {
         if max_take == 0 {
             return Poll::Ready(Ok(0));
         }
-        let Ok(mut state) = queue.lock() else {
-            return Poll::Ready(Err(io::Error::other("quic shard queue poisoned")));
-        };
+        let mut state: MutexGuard<'_, ShardQueueState> =
+            queue.lock().unwrap_or_else(PoisonError::into_inner);
         let mut delivered: usize = 0;
         while delivered < max_take {
             let Some(mut datagram) = state.queue.pop_front() else {
@@ -144,7 +137,7 @@ impl AsyncUdpSocket for ShardUdpSocket {
             if state.closed {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
-                    "quic shard dispatcher stopped",
+                    QUIC_SHARD_DISPATCHER_STOPPED,
                 )));
             }
             if state

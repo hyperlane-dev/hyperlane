@@ -253,23 +253,13 @@ impl TokenBucket {
             .saturating_mul(NANOS_PER_SECOND)
             .saturating_add(u64::from(elapsed.subsec_nanos()));
         let max_tat: u64 = elapsed_ns.saturating_add(*burst_tolerance_ns);
-        let mut observed: u64 = tat_ns.load(Ordering::Relaxed);
-        loop {
-            let base: u64 = observed.max(elapsed_ns);
-            let next_tat: u64 = base.saturating_add(*emission_interval_ns);
-            if next_tat > max_tat {
-                return false;
-            }
-            match tat_ns.compare_exchange_weak(
-                observed,
-                next_tat,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => observed = actual,
-            }
-        }
+        tat_ns
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |observed: u64| {
+                let base: u64 = observed.max(elapsed_ns);
+                let next_tat: u64 = base.saturating_add(*emission_interval_ns);
+                (next_tat <= max_tat).then_some(next_tat)
+            })
+            .is_ok()
     }
 }
 
@@ -411,17 +401,21 @@ impl CompiledRoute {
                     return None;
                 }
                 let mut slot: usize = cursor.fetch_add(1, Ordering::Relaxed) % total_weight;
+                let mut chosen: Option<&UpstreamRuntime> = None;
                 for candidate in upstreams.iter() {
                     if !candidate.is_available_lazy(&mut now_cache) {
                         continue;
                     }
                     let w: usize = candidate.weight.max(1) as usize;
-                    if slot < w {
-                        return Some(candidate);
+                    if chosen.is_none() {
+                        if slot < w {
+                            chosen = Some(candidate);
+                        } else {
+                            slot -= w;
+                        }
                     }
-                    slot -= w;
                 }
-                None
+                chosen
             }
             LoadBalanceStrategy::PowerOfTwoChoices => {
                 let tick: usize = cursor.fetch_add(1, Ordering::Relaxed);
@@ -452,6 +446,76 @@ impl CompiledRoute {
                 }
             }
         }
+    }
+}
+
+/// Releases tracked active connection count on completion or future cancellation.
+impl Drop for ActiveConnGuard<'_> {
+    /// Decrements the tracked upstream `active_conns` counter when present.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { counter } = self;
+        if let Some(c) = counter {
+            c.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Implements [`fmt::Write`] for [`StackIpFmt`].
+impl Write for StackIpFmt {
+    /// Appends UTF-8 bytes from `s` into the fixed stack buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Formatted chunk.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - `Ok(())` when it fits within capacity.
+    #[inline(always)]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Self { buf, len } = self;
+        let bytes: &[u8] = s.as_bytes();
+        let next: usize = *len + bytes.len();
+        if next > buf.len() {
+            return Err(fmt::Error);
+        }
+        buf[*len..next].copy_from_slice(bytes);
+        *len = next;
+        Ok(())
+    }
+}
+
+/// Stack formatting helper for [`StackIpFmt`].
+impl StackIpFmt {
+    /// Formats `ip` into a stack buffer with zero heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Peer IP address.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Populated stack buffer.
+    #[inline(always)]
+    pub(crate) fn from_ip(ip: IpAddr) -> Self {
+        let mut out: Self = Self {
+            buf: [0u8; GATEWAY_PEER_IP_STACK_CAP],
+            len: 0,
+        };
+        let _: fmt::Result = write!(&mut out, "{ip}");
+        out
+    }
+
+    /// Returns the formatted IP string slice.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - Borrowed IP text.
+    #[inline(always)]
+    pub(crate) fn as_str(&self) -> &str {
+        let Self { buf, len } = self;
+        from_utf8(&buf[..*len]).unwrap_or("")
     }
 }
 
@@ -515,6 +579,10 @@ impl GatewayRuntime {
                 }
                 let weighted_ring_mod: FastModU64 = FastModU64::new(weighted_ring_vec.len());
                 let limiter: Option<TokenBucket> = route.get_rate_limit().map(TokenBucket::new);
+                let tracks_active_conns: bool = matches!(
+                    route.get_strategy(),
+                    LoadBalanceStrategy::LeastConnections | LoadBalanceStrategy::PowerOfTwoChoices
+                );
                 CompiledRoute {
                     route: route.clone(),
                     normalized_prefix,
@@ -526,6 +594,7 @@ impl GatewayRuntime {
                     weighted_ring_mod,
                     cursor: AtomicUsize::new(0),
                     limiter,
+                    tracks_active_conns,
                 }
             })
             .collect();
@@ -539,9 +608,31 @@ impl GatewayRuntime {
                         .cmp(&a.normalized_host.is_some())
                 })
         });
+        let mut segment_routes: Option<Arc<HashMapXxHash3_64<String, Box<[usize]>>>> = None;
+        let mut root_routes: Arc<[usize]> = Arc::from(Vec::new());
+        if compiled.len() > GATEWAY_ROUTE_INDEX_THRESHOLD {
+            let mut buckets: HashMapXxHash3_64<String, Vec<usize>> = hash_map_xx_hash3_64();
+            let mut roots: Vec<usize> = Vec::new();
+            for (idx, item) in compiled.iter().enumerate() {
+                let seg: &str = first_path_segment(&item.normalized_prefix);
+                if seg.is_empty() {
+                    roots.push(idx);
+                } else {
+                    buckets.entry(seg.to_owned()).or_default().push(idx);
+                }
+            }
+            let mut frozen: HashMapXxHash3_64<String, Box<[usize]>> = hash_map_xx_hash3_64();
+            for (seg, list) in buckets {
+                frozen.insert(seg, list.into_boxed_slice());
+            }
+            segment_routes = Some(Arc::new(frozen));
+            root_routes = Arc::from(roots);
+        }
         Self {
             config,
             routes: Arc::from(compiled),
+            segment_routes,
+            root_routes,
             interceptors: Arc::from(Vec::new()),
             any_host_route,
         }
@@ -563,6 +654,8 @@ impl GatewayRuntime {
         let Self {
             config,
             routes,
+            segment_routes,
+            root_routes,
             interceptors,
             any_host_route,
         } = self;
@@ -571,6 +664,8 @@ impl GatewayRuntime {
         Self {
             config,
             routes,
+            segment_routes,
+            root_routes,
             interceptors: Arc::from(list),
             any_host_route,
         }
@@ -598,7 +693,50 @@ impl GatewayRuntime {
     /// - `Option<&CompiledRoute>` - Best matching route, or `None`.
     #[inline]
     pub(crate) fn match_route(&self, host: Option<&str>, path: &str) -> Option<&CompiledRoute> {
-        let Self { routes, .. } = self;
+        let Self {
+            routes,
+            segment_routes,
+            root_routes,
+            ..
+        } = self;
+        if routes.is_empty() {
+            return None;
+        }
+        if let Some(index) = segment_routes {
+            let seg: &str = first_path_segment(path);
+            if !seg.is_empty()
+                && let Some(candidates) = index.get(seg)
+            {
+                for &idx in candidates.iter() {
+                    let compiled: &CompiledRoute = &routes[idx];
+                    if !path_matches_prefix(path, &compiled.normalized_prefix) {
+                        continue;
+                    }
+                    if let Some(ref required_host) = compiled.normalized_host {
+                        let matches_host: bool = host.is_some_and(|incoming: &str| {
+                            incoming.trim().eq_ignore_ascii_case(required_host.as_str())
+                        });
+                        if !matches_host {
+                            continue;
+                        }
+                    }
+                    return Some(compiled);
+                }
+            }
+            for &idx in root_routes.iter() {
+                let compiled: &CompiledRoute = &routes[idx];
+                if let Some(ref required_host) = compiled.normalized_host {
+                    let matches_host: bool = host.is_some_and(|incoming: &str| {
+                        incoming.trim().eq_ignore_ascii_case(required_host.as_str())
+                    });
+                    if !matches_host {
+                        continue;
+                    }
+                }
+                return Some(compiled);
+            }
+            return None;
+        }
         for compiled in routes.iter() {
             if !path_matches_prefix(path, &compiled.normalized_prefix) {
                 continue;
@@ -673,19 +811,25 @@ impl GatewayRuntime {
         true
     }
 
-    /// Forwards `ctx` using an already-matched [`CompiledRoute`], avoiding duplicate route scans.
+    /// Synchronously validates limits, runs `before_forward` interceptors, and builds the upstream [`HttpRequest`].
+    ///
+    /// Keeping all temporary header maps and builders in this synchronous helper avoids retaining them across `.await`.
     ///
     /// # Arguments
     ///
-    /// - `&CompiledRoute` - Matched gateway route.
-    /// - `&mut Context` - Request and response context.
+    /// - `&'a CompiledRoute` - Matched gateway route.
+    /// - `&mut Context` - Incoming request and outgoing response context.
     /// - `Option<&str>` - Optional client IP address for `X-Forwarded-For`.
-    pub(crate) async fn forward_matched(
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(HttpRequest, &'a UpstreamRuntime)>` - Built upstream request and chosen node, or `None` when short-circuited.
+    pub(crate) fn prepare_upstream_request<'a>(
         &self,
-        compiled: &CompiledRoute,
+        compiled: &'a CompiledRoute,
         ctx: &mut Context,
         peer_ip: Option<&str>,
-    ) {
+    ) -> Option<(HttpRequest, &'a UpstreamRuntime)> {
         let Self { interceptors, .. } = self;
         if let Some(limiter) = &compiled.limiter
             && !limiter.try_acquire()
@@ -693,19 +837,19 @@ impl GatewayRuntime {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::TooManyRequests.code())
                 .set_body(&[] as &[u8]);
-            return;
+            return None;
         }
         if ctx.get_request().get_body().len() > self.get_config().get_max_body_size() {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::PayloadTooLarge.code())
                 .set_body(&[] as &[u8]);
-            return;
+            return None;
         }
         let Some(upstream) = compiled.select_upstream_ref() else {
             ctx.get_mut_response()
                 .set_status_code(HttpStatus::ServiceUnavailable.code())
                 .set_body(&[] as &[u8]);
-            return;
+            return None;
         };
         let target_url: String = build_upstream_url_from_request(
             &upstream.base_url,
@@ -715,7 +859,7 @@ impl GatewayRuntime {
         );
         for interceptor in interceptors.iter() {
             if !interceptor.before_forward(ctx, &target_url) {
-                return;
+                return None;
             }
         }
         let req: &Request = ctx.get_request();
@@ -727,10 +871,17 @@ impl GatewayRuntime {
         let extra_hop: HashSet<String> = extract_request_connection_tokens(req);
         let mut forward_headers: HashMap<String, String> =
             HashMap::with_capacity(req.get_headers().len() + 3);
+        let mut original_host: Option<&str> = None;
+        let mut has_xfh: bool = false;
+        let mut has_xfp: bool = false;
         for (name, values) in req.get_headers() {
-            if (name.len() == HOST.len() && name.eq_ignore_ascii_case(HOST))
-                || (name.len() == HEADER_CONTENT_LENGTH.len()
-                    && name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH))
+            let name_len: usize = name.len();
+            if name_len == HOST.len() && name.eq_ignore_ascii_case(HOST) {
+                original_host = values.back().map(String::as_str);
+                continue;
+            }
+            if (name_len == HEADER_CONTENT_LENGTH.len()
+                && name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH))
                 || is_hop_by_hop_header(name, &extra_hop)
             {
                 continue;
@@ -741,6 +892,11 @@ impl GatewayRuntime {
                 } else {
                     name.clone()
                 };
+                if key == HEADER_X_FORWARDED_HOST {
+                    has_xfh = true;
+                } else if key == HEADER_X_FORWARDED_PROTO {
+                    has_xfp = true;
+                }
                 forward_headers.insert(key, last.clone());
             }
         }
@@ -751,20 +907,20 @@ impl GatewayRuntime {
                 if prev.is_empty() {
                     prev.push_str(client_ip);
                 } else {
-                    prev.reserve(2 + client_ip.len());
-                    prev.push_str(", ");
+                    prev.reserve(XFF_SEPARATOR.len() + client_ip.len());
+                    prev.push_str(XFF_SEPARATOR);
                     prev.push_str(client_ip);
                 }
             } else {
                 forward_headers.insert(HEADER_X_FORWARDED_FOR.to_owned(), client_ip.to_owned());
             }
         }
-        if let Some(original_host) = request_header_back(req, HOST)
-            && !forward_headers.contains_key(HEADER_X_FORWARDED_HOST)
+        if let Some(host_val) = original_host
+            && !has_xfh
         {
-            forward_headers.insert(HEADER_X_FORWARDED_HOST.to_owned(), original_host.to_owned());
+            forward_headers.insert(HEADER_X_FORWARDED_HOST.to_owned(), host_val.to_owned());
         }
-        if !forward_headers.contains_key(HEADER_X_FORWARDED_PROTO) {
+        if !has_xfp {
             forward_headers.insert(HEADER_X_FORWARDED_PROTO.to_owned(), PROTO_HTTP.to_owned());
         }
         let mut builder: RequestBuilder = RequestBuilder::new();
@@ -779,10 +935,23 @@ impl GatewayRuntime {
         if compiled.route.get_use_http2() {
             builder.http2_only();
         }
-        let mut upstream_req: HttpRequest = builder.build();
-        upstream.active_conns.fetch_add(1, Ordering::Relaxed);
-        let send_res: Result<HttpResponse, RequestError> = upstream_req.send_async().await;
-        upstream.active_conns.fetch_sub(1, Ordering::Relaxed);
+        Some((builder.build(), upstream))
+    }
+
+    /// Applies the upstream response or failure onto `ctx` and invokes `after_forward` interceptors synchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&UpstreamRuntime` - Upstream node that handled the request.
+    /// - `Result<HttpResponse, RequestError>` - Outcome of the upstream exchange.
+    /// - `&mut Context` - Active response context.
+    pub(crate) fn apply_upstream_outcome(
+        &self,
+        upstream: &UpstreamRuntime,
+        send_res: Result<HttpResponse, RequestError>,
+        ctx: &mut Context,
+    ) {
+        let Self { interceptors, .. } = self;
         match send_res {
             Ok(resp) => {
                 let status_code: usize = resp.get_status_code();
@@ -824,6 +993,75 @@ impl GatewayRuntime {
                     .set_body(&[] as &[u8]);
             }
         }
+    }
+
+    /// Forwards `ctx` using an already-matched [`CompiledRoute`], keeping future state minimal across `.await`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledRoute` - Matched gateway route.
+    /// - `&mut Context` - Request and response context.
+    /// - `Option<&str>` - Optional client IP address for `X-Forwarded-For`.
+    pub(crate) async fn forward_matched(
+        &self,
+        compiled: &CompiledRoute,
+        ctx: &mut Context,
+        peer_ip: Option<&str>,
+    ) {
+        let Some((mut upstream_req, upstream)) =
+            self.prepare_upstream_request(compiled, ctx, peer_ip)
+        else {
+            return;
+        };
+        let send_res: Result<HttpResponse, RequestError> = {
+            let _conn_guard: ActiveConnGuard<'_> = if compiled.tracks_active_conns {
+                upstream.active_conns.fetch_add(1, Ordering::Relaxed);
+                ActiveConnGuard {
+                    counter: Some(&upstream.active_conns),
+                }
+            } else {
+                ActiveConnGuard { counter: None }
+            };
+            upstream_req.send_async().await
+        };
+        self.apply_upstream_outcome(upstream, send_res, ctx);
+    }
+
+    /// Forwards `ctx` using a stack-formatted peer [`IpAddr`], avoiding heap `String` allocation across `.await`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledRoute` - Matched gateway route.
+    /// - `&mut Context` - Request and response context.
+    /// - `Option<IpAddr>` - Optional peer IP address.
+    pub(crate) async fn forward_matched_ip(
+        &self,
+        compiled: &CompiledRoute,
+        ctx: &mut Context,
+        peer_ip: Option<IpAddr>,
+    ) {
+        let prepared: Option<(HttpRequest, &UpstreamRuntime)> = match peer_ip {
+            Some(ip) => {
+                let formatted: StackIpFmt = StackIpFmt::from_ip(ip);
+                self.prepare_upstream_request(compiled, ctx, Some(formatted.as_str()))
+            }
+            None => self.prepare_upstream_request(compiled, ctx, None),
+        };
+        let Some((mut upstream_req, upstream)) = prepared else {
+            return;
+        };
+        let send_res: Result<HttpResponse, RequestError> = {
+            let _conn_guard: ActiveConnGuard<'_> = if compiled.tracks_active_conns {
+                upstream.active_conns.fetch_add(1, Ordering::Relaxed);
+                ActiveConnGuard {
+                    counter: Some(&upstream.active_conns),
+                }
+            } else {
+                ActiveConnGuard { counter: None }
+            };
+            upstream_req.send_async().await
+        };
+        self.apply_upstream_outcome(upstream, send_res, ctx);
     }
 }
 
@@ -935,13 +1173,11 @@ impl ServerHook for GatewayHook {
         let Some(compiled) = runtime.match_route_for_ctx(ctx) else {
             return Status::Continue;
         };
-        let peer_ip: Option<String> = stream
+        let peer_ip: Option<IpAddr> = stream
             .get_peer_addr()
             .ok()
-            .map(|addr: SocketAddr| addr.ip().to_string());
-        runtime
-            .forward_matched(compiled, ctx, peer_ip.as_deref())
-            .await;
+            .map(|addr: SocketAddr| addr.ip());
+        runtime.forward_matched_ip(compiled, ctx, peer_ip).await;
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }

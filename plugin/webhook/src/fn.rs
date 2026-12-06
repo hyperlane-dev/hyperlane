@@ -101,10 +101,7 @@ pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
 /// - `Option<[u8; 32]>` - Decoded 32-byte digest.
 #[inline]
 pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
-    let raw: &[u8] = hex_str.trim().as_bytes();
-    if raw.len() != 64 {
-        return None;
-    }
+    let raw: &[u8; 64] = hex_str.trim().as_bytes().try_into().ok()?;
     let mut out: [u8; 32] = [0u8; 32];
     let mut err: u8 = 0;
     for i in 0..32usize {
@@ -206,7 +203,49 @@ pub fn decode_base64_32(encoded: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using ARMv8 `sha2` SIMD instructions.
+/// Executes 16 ARMv8 `sha2` compression rounds and schedules the next 16 message words.
+///
+/// # Arguments
+///
+/// - `&mut uint32x4_t` - Working state vector `(a, b, c, d)`.
+/// - `&mut uint32x4_t` - Working state vector `(e, f, g, h)`.
+/// - `&mut [uint32x4_t; 4]` - Rolling 16-word message schedule vectors `(m0, m1, m2, m3)`.
+/// - `*const u32` - Pointer to the 16 round constants for this group.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) unsafe fn sha256_aarch64_rounds_16(
+    abcd: &mut uint32x4_t,
+    efgh: &mut uint32x4_t,
+    msg: &mut [uint32x4_t; 4],
+    k: *const u32,
+) {
+    unsafe {
+        let t0: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k));
+        let prev0: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t0);
+        *efgh = vsha256h2q_u32(*efgh, prev0, t0);
+        msg[0] = vsha256su1q_u32(vsha256su0q_u32(msg[0], msg[1]), msg[2], msg[3]);
+        let t1: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(4)));
+        let prev1: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t1);
+        *efgh = vsha256h2q_u32(*efgh, prev1, t1);
+        msg[1] = vsha256su1q_u32(vsha256su0q_u32(msg[1], msg[2]), msg[3], msg[0]);
+        let t2: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(8)));
+        let prev2: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t2);
+        *efgh = vsha256h2q_u32(*efgh, prev2, t2);
+        msg[2] = vsha256su1q_u32(vsha256su0q_u32(msg[2], msg[3]), msg[0], msg[1]);
+        let t3: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(12)));
+        let prev3: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t3);
+        *efgh = vsha256h2q_u32(*efgh, prev3, t3);
+        msg[3] = vsha256su1q_u32(vsha256su0q_u32(msg[3], msg[0]), msg[1], msg[2]);
+    }
+}
+
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using fully unrolled ARMv8 `sha2` SIMD instructions.
 ///
 /// # Arguments
 ///
@@ -223,48 +262,29 @@ pub(crate) fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut abcd: uint32x4_t = abcd0;
         let mut efgh: uint32x4_t = efgh0;
         let ptr: *const u8 = block.as_ptr();
-        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
-        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
-        let mut m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
-        let mut m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+        let mut msg: [uint32x4_t; 4] = [
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
+        ];
         let k: *const u32 = SHA256_K.as_ptr();
-        let mut r: usize = 0;
-        while r < 48 {
-            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
-            let prev0: uint32x4_t = abcd;
-            abcd = vsha256hq_u32(abcd, efgh, t0);
-            efgh = vsha256h2q_u32(efgh, prev0, t0);
-            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
-            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
-            let prev1: uint32x4_t = abcd;
-            abcd = vsha256hq_u32(abcd, efgh, t1);
-            efgh = vsha256h2q_u32(efgh, prev1, t1);
-            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
-            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
-            let prev2: uint32x4_t = abcd;
-            abcd = vsha256hq_u32(abcd, efgh, t2);
-            efgh = vsha256h2q_u32(efgh, prev2, t2);
-            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
-            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
-            let prev3: uint32x4_t = abcd;
-            abcd = vsha256hq_u32(abcd, efgh, t3);
-            efgh = vsha256h2q_u32(efgh, prev3, t3);
-            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
-            r += 16;
-        }
-        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
         let prev12: uint32x4_t = abcd;
         abcd = vsha256hq_u32(abcd, efgh, t12);
         efgh = vsha256h2q_u32(efgh, prev12, t12);
-        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
         let prev13: uint32x4_t = abcd;
         abcd = vsha256hq_u32(abcd, efgh, t13);
         efgh = vsha256h2q_u32(efgh, prev13, t13);
-        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
         let prev14: uint32x4_t = abcd;
         abcd = vsha256hq_u32(abcd, efgh, t14);
         efgh = vsha256h2q_u32(efgh, prev14, t14);
-        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
         let prev15: uint32x4_t = abcd;
         abcd = vsha256hq_u32(abcd, efgh, t15);
         efgh = vsha256h2q_u32(efgh, prev15, t15);
@@ -347,7 +367,50 @@ pub(crate) fn sha256_expand_16(w: &mut [u32; 16]) {
     w[15] = sha256_w_next(w[15], w[0], w[8], w[13]);
 }
 
-/// Compresses one 64-byte FIPS 180-4 SHA-256 block using an unrolled rolling-16 scalar schedule.
+/// Executes 16 fully unrolled register-rotating scalar SHA-256 rounds with compile-time constants.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Working registers `[a, b, c, d, e, f, g, h]`.
+/// - `&[u32; 16]` - Current 16-word message schedule window.
+/// - `&[u32; 16]` - 16 round constants for this block.
+#[inline(always)]
+pub(crate) fn sha256_rounds_16(regs: &mut [u32; 8], w: &[u32; 16], k: &[u32; 16]) {
+    let mut a: u32 = regs[0];
+    let mut b: u32 = regs[1];
+    let mut c: u32 = regs[2];
+    let mut d: u32 = regs[3];
+    let mut e: u32 = regs[4];
+    let mut f: u32 = regs[5];
+    let mut g: u32 = regs[6];
+    let mut h: u32 = regs[7];
+    sha256_step((a, b, c, &mut d), (e, f, g, &mut h), w[0], k[0]);
+    sha256_step((h, a, b, &mut c), (d, e, f, &mut g), w[1], k[1]);
+    sha256_step((g, h, a, &mut b), (c, d, e, &mut f), w[2], k[2]);
+    sha256_step((f, g, h, &mut a), (b, c, d, &mut e), w[3], k[3]);
+    sha256_step((e, f, g, &mut h), (a, b, c, &mut d), w[4], k[4]);
+    sha256_step((d, e, f, &mut g), (h, a, b, &mut c), w[5], k[5]);
+    sha256_step((c, d, e, &mut f), (g, h, a, &mut b), w[6], k[6]);
+    sha256_step((b, c, d, &mut e), (f, g, h, &mut a), w[7], k[7]);
+    sha256_step((a, b, c, &mut d), (e, f, g, &mut h), w[8], k[8]);
+    sha256_step((h, a, b, &mut c), (d, e, f, &mut g), w[9], k[9]);
+    sha256_step((g, h, a, &mut b), (c, d, e, &mut f), w[10], k[10]);
+    sha256_step((f, g, h, &mut a), (b, c, d, &mut e), w[11], k[11]);
+    sha256_step((e, f, g, &mut h), (a, b, c, &mut d), w[12], k[12]);
+    sha256_step((d, e, f, &mut g), (h, a, b, &mut c), w[13], k[13]);
+    sha256_step((c, d, e, &mut f), (g, h, a, &mut b), w[14], k[14]);
+    sha256_step((b, c, d, &mut e), (f, g, h, &mut a), w[15], k[15]);
+    regs[0] = a;
+    regs[1] = b;
+    regs[2] = c;
+    regs[3] = d;
+    regs[4] = e;
+    regs[5] = f;
+    regs[6] = g;
+    regs[7] = h;
+}
+
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block using a fully unrolled 64-round scalar schedule.
 ///
 /// # Arguments
 ///
@@ -373,120 +436,22 @@ pub(crate) fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
         u32::from_be_bytes([block[56], block[57], block[58], block[59]]),
         u32::from_be_bytes([block[60], block[61], block[62], block[63]]),
     ];
-    let mut a: u32 = state[0];
-    let mut b: u32 = state[1];
-    let mut c: u32 = state[2];
-    let mut d: u32 = state[3];
-    let mut e: u32 = state[4];
-    let mut f: u32 = state[5];
-    let mut g: u32 = state[6];
-    let mut h: u32 = state[7];
-    let mut round: usize = 0;
-    while round < 64 {
-        if round > 0 {
-            sha256_expand_16(&mut w);
-        }
-        sha256_step((a, b, c, &mut d), (e, f, g, &mut h), w[0], SHA256_K[round]);
-        sha256_step(
-            (h, a, b, &mut c),
-            (d, e, f, &mut g),
-            w[1],
-            SHA256_K[round + 1],
-        );
-        sha256_step(
-            (g, h, a, &mut b),
-            (c, d, e, &mut f),
-            w[2],
-            SHA256_K[round + 2],
-        );
-        sha256_step(
-            (f, g, h, &mut a),
-            (b, c, d, &mut e),
-            w[3],
-            SHA256_K[round + 3],
-        );
-        sha256_step(
-            (e, f, g, &mut h),
-            (a, b, c, &mut d),
-            w[4],
-            SHA256_K[round + 4],
-        );
-        sha256_step(
-            (d, e, f, &mut g),
-            (h, a, b, &mut c),
-            w[5],
-            SHA256_K[round + 5],
-        );
-        sha256_step(
-            (c, d, e, &mut f),
-            (g, h, a, &mut b),
-            w[6],
-            SHA256_K[round + 6],
-        );
-        sha256_step(
-            (b, c, d, &mut e),
-            (f, g, h, &mut a),
-            w[7],
-            SHA256_K[round + 7],
-        );
-        sha256_step(
-            (a, b, c, &mut d),
-            (e, f, g, &mut h),
-            w[8],
-            SHA256_K[round + 8],
-        );
-        sha256_step(
-            (h, a, b, &mut c),
-            (d, e, f, &mut g),
-            w[9],
-            SHA256_K[round + 9],
-        );
-        sha256_step(
-            (g, h, a, &mut b),
-            (c, d, e, &mut f),
-            w[10],
-            SHA256_K[round + 10],
-        );
-        sha256_step(
-            (f, g, h, &mut a),
-            (b, c, d, &mut e),
-            w[11],
-            SHA256_K[round + 11],
-        );
-        sha256_step(
-            (e, f, g, &mut h),
-            (a, b, c, &mut d),
-            w[12],
-            SHA256_K[round + 12],
-        );
-        sha256_step(
-            (d, e, f, &mut g),
-            (h, a, b, &mut c),
-            w[13],
-            SHA256_K[round + 13],
-        );
-        sha256_step(
-            (c, d, e, &mut f),
-            (g, h, a, &mut b),
-            w[14],
-            SHA256_K[round + 14],
-        );
-        sha256_step(
-            (b, c, d, &mut e),
-            (f, g, h, &mut a),
-            w[15],
-            SHA256_K[round + 15],
-        );
-        round += 16;
-    }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
+    let mut regs: [u32; 8] = *state;
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[0]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[1]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[2]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[3]);
+    state[0] = state[0].wrapping_add(regs[0]);
+    state[1] = state[1].wrapping_add(regs[1]);
+    state[2] = state[2].wrapping_add(regs[2]);
+    state[3] = state[3].wrapping_add(regs[3]);
+    state[4] = state[4].wrapping_add(regs[4]);
+    state[5] = state[5].wrapping_add(regs[5]);
+    state[6] = state[6].wrapping_add(regs[6]);
+    state[7] = state[7].wrapping_add(regs[7]);
 }
 
 /// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state`, dispatching to ARMv8 `sha2` SIMD when available.
@@ -497,14 +462,20 @@ pub(crate) fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
 /// - `&[u8; 64]` - 512-bit input block.
 #[inline]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    if USE_AARCH64_SHA2 {
-        #[cfg(target_arch = "aarch64")]
-        #[cfg(target_feature = "sha2")]
-        #[cfg(target_endian = "little")]
-        sha256_compress_aarch64(state, block);
-    } else {
-        sha256_compress_scalar(state, block);
-    }
+    let _: fn(&mut [u32; 8], &[u8; 64]) = sha256_compress_scalar;
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    sha256_compress_aarch64(state, block);
+    #[cfg(not(target_arch = "aarch64"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_feature = "sha2"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(not(target_endian = "little"))]
+    sha256_compress_scalar(state, block);
 }
 
 /// Converts eight big-endian SHA-256 state words into a 32-byte digest array.
@@ -545,6 +516,14 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
 pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, data: &[u8]) -> [u8; 32] {
     let total_bytes: u64 = prefix_bytes.wrapping_add(data.len() as u64);
     let bit_len: u64 = total_bytes.wrapping_mul(8);
+    if data.len() < 56 {
+        let mut tail0: [u8; 64] = [0u8; 64];
+        tail0[..data.len()].copy_from_slice(data);
+        tail0[data.len()] = 0x80;
+        tail0[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(&mut state, &tail0);
+        return sha256_state_to_bytes(&state);
+    }
     let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
     for block in blocks {
         sha256_compress(&mut state, block);
@@ -601,7 +580,7 @@ pub(crate) fn is_timestamp_within_skew(timestamp: u64, now_secs: u64, tolerance_
     timestamp.abs_diff(now_secs) <= tolerance_secs
 }
 
-/// Looks up a header value without cloning using an `O(1)` lowercase fast path.
+/// Looks up a canonical lowercase header value in `O(1)` time without linear fallback scans.
 ///
 /// # Arguments
 ///
@@ -611,18 +590,18 @@ pub(crate) fn is_timestamp_within_skew(timestamp: u64, now_secs: u64, tolerance_
 /// # Returns
 ///
 /// - `Option<&'a str>` - Last header value slice if present.
-#[inline]
+#[inline(always)]
 pub(crate) fn find_header_back_ref<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
 ) -> Option<&'a str> {
-    if let Some(vals) = headers.get(lower_name) {
-        return vals.back().map(String::as_str);
+    if headers.is_empty() {
+        return None;
     }
     headers
-        .iter()
-        .find(|(k, _): &(&String, &VecDeque<String>)| k.eq_ignore_ascii_case(lower_name))
-        .and_then(|(_, v): (&String, &VecDeque<String>)| v.back().map(String::as_str))
+        .get(lower_name)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
 }
 
 /// Normalizes a path prefix by stripping trailing slashes while preserving `"/"`.
@@ -671,7 +650,7 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == BYTE_SLASH
 }
 
-/// Stores `event` in `ctx` under [`ATTR_WEBHOOK_EVENT`] reusing any existing slot allocation in-place.
+/// Stores `event` in `ctx` under [`ATTR_WEBHOOK_EVENT`] reusing existing slots or pooled key buffers.
 ///
 /// # Arguments
 ///
@@ -679,7 +658,10 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// - `WebhookEvent` - Verified webhook delivery metadata.
 #[inline]
 pub(crate) fn store_webhook_event_attr(ctx: &mut Context, event: WebhookEvent) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_WEBHOOK_EVENT_MAP_KEY) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if !attrs.is_empty()
+        && let Some(slot) = attrs.get_mut(ATTR_WEBHOOK_EVENT_MAP_KEY)
+    {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<WebhookEvent>()
         {
@@ -687,10 +669,90 @@ pub(crate) fn store_webhook_event_attr(ctx: &mut Context, event: WebhookEvent) {
             return;
         }
         *slot = Arc::new(event);
-    } else {
-        ctx.get_mut_attributes()
-            .insert(ATTR_WEBHOOK_EVENT_MAP_KEY.to_owned(), Arc::new(event));
+        return;
     }
+    ctx.set_attribute(ATTR_WEBHOOK_EVENT, event);
+}
+
+/// Borrows the verified [`WebhookEvent`] from `ctx` avoiding SipHash on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&WebhookEvent>` - Borrowed verified event metadata when present.
+#[inline(always)]
+pub(crate) fn find_webhook_event_ref(ctx: &Context) -> Option<&WebhookEvent> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 && attrs.capacity() <= 16 {
+        for (k, v) in attrs.iter() {
+            if k == ATTR_WEBHOOK_EVENT_MAP_KEY {
+                return v.downcast_ref::<WebhookEvent>();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTR_WEBHOOK_EVENT_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<WebhookEvent>())
+}
+
+/// Stashes a zero-allocation static reject marker in `ctx` so async `handle` skips re-running HMAC-SHA256.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `WebhookRejectReason` - Rejection classification determined synchronously.
+#[inline(always)]
+pub(crate) fn store_webhook_reject_reason(ctx: &mut Context, reason: WebhookRejectReason) {
+    let marker: &'static ArcAnySendSync = match reason {
+        WebhookRejectReason::BodyTooLarge => {
+            WEBHOOK_REJECT_TOO_LARGE.get_or_init(|| Arc::new(WebhookRejectReason::BodyTooLarge))
+        }
+        WebhookRejectReason::ReplayDetected => {
+            WEBHOOK_REJECT_REPLAY.get_or_init(|| Arc::new(WebhookRejectReason::ReplayDetected))
+        }
+        WebhookRejectReason::MissingSignature
+        | WebhookRejectReason::MalformedSignature
+        | WebhookRejectReason::MissingTimestamp
+        | WebhookRejectReason::TimestampOutOfRange
+        | WebhookRejectReason::InvalidSignature => {
+            WEBHOOK_REJECT_UNAUTH.get_or_init(|| Arc::new(WebhookRejectReason::InvalidSignature))
+        }
+    };
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if !attrs.is_empty()
+        && let Some(slot) = attrs.get_mut(ATTR_WEBHOOK_REJECT_MAP_KEY)
+    {
+        *slot = Arc::clone(marker);
+        return;
+    }
+    attrs.insert(ATTR_WEBHOOK_REJECT_MAP_KEY.to_owned(), Arc::clone(marker));
+}
+
+/// Removes and returns any synchronous webhook rejection reason stashed in `ctx`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<WebhookRejectReason>` - Stashed rejection reason, if present.
+#[inline(always)]
+pub(crate) fn take_webhook_reject_reason(ctx: &mut Context) -> Option<WebhookRejectReason> {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    attrs
+        .remove(ATTR_WEBHOOK_REJECT_MAP_KEY)
+        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<WebhookRejectReason>().copied())
 }
 
 /// Builds a pre-serialized static rejection HTTP wire buffer.

@@ -70,6 +70,48 @@ impl H3DirectState {
         io::Error::other(message.to_owned())
     }
 
+    /// Marks the QUIC send stream finished and releases its handle.
+    #[inline(always)]
+    pub(super) fn mark_finished(&mut self) {
+        self.set_finished(true);
+        let _: Option<SendStream> = self.get_mut_send_stream().take();
+    }
+
+    /// Drains an in-flight direct response wire buffer and finalizes completion state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<()>>` - Ready once drained or failed, or pending on backpressure.
+    #[inline(always)]
+    pub(super) fn poll_direct_inflight(
+        &mut self,
+        context: &mut task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.poll_drain_pending_wire(context) {
+            Poll::Pending => {
+                self.set_direct_inflight(true);
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => {
+                self.set_direct_inflight(false);
+                if self.get_direct_complete() {
+                    self.mark_finished();
+                }
+                self.set_direct_complete(false);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.set_direct_inflight(false);
+                self.set_direct_complete(false);
+                Poll::Ready(Err(error))
+            }
+        }
+    }
+
     /// Attempts to write all remaining bytes in `pending_wire` onto the QUIC send stream.
     ///
     /// # Arguments
@@ -96,9 +138,6 @@ impl H3DirectState {
                 return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
             };
             match Pin::new(stream).poll_write(context, &pending_wire[start..]) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
-                }
                 Poll::Ready(Ok(written)) => {
                     *pending_wire_offset += written;
                 }
@@ -159,9 +198,8 @@ impl H3DirectState {
         match self.poll_drain_pending_wire(context) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) => {
-                if is_complete && !self.get_finished() {
-                    self.set_finished(true);
-                    let _: Option<SendStream> = self.get_mut_send_stream().take();
+                if is_complete {
+                    self.mark_finished();
                 }
                 Poll::Ready(Ok(consumed))
             }
@@ -241,6 +279,79 @@ unsafe impl Sync for H3DirectTransport {}
 
 /// Inherent implementation of [`H3StreamGuard`].
 impl H3StreamGuard {
+    /// Allocates a fresh boxed HTTP/3 `Stream` wrapping a direct transport.
+    ///
+    /// # Arguments
+    ///
+    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
+    /// - `RequestConfig` - The active request limits for the stream.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    ///
+    /// # Returns
+    ///
+    /// - `Stream` - The newly constructed direct HTTP/3 stream wrapper.
+    #[inline(always)]
+    fn new_stream(
+        send_stream: SendStream,
+        peers: StreamPeers,
+        request_config: RequestConfig,
+        is_head: bool,
+    ) -> Stream {
+        Stream::from_transport(
+            H3DirectTransport::new(
+                peers,
+                H3DirectState {
+                    send_stream: Some(send_stream),
+                    pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                    pending_wire_offset: 0,
+                    pending_head: Vec::new(),
+                    head_sent: false,
+                    suppress_body: is_head,
+                    is_head,
+                    announced_len: None,
+                    body_len: 0,
+                    finished: false,
+                    failed: false,
+                    direct_inflight: false,
+                    direct_complete: false,
+                },
+            ),
+            request_config,
+            false,
+        )
+    }
+
+    /// Releases the inner [`H3DirectTransport`] handles inside a pooled `Stream`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The pooled HTTP/3 stream wrapper.
+    #[inline(always)]
+    fn release_transport(stream: &mut Stream) {
+        let _: Option<()> = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+            .map(|transport: &mut H3DirectTransport| transport.state.release());
+    }
+
+    /// Returns a released HTTP/3 `Stream` back to the worker-local pool when capacity remains.
+    ///
+    /// # Arguments
+    ///
+    /// - `Stream` - The released stream wrapper to recycle.
+    #[inline(always)]
+    fn recycle_stream(mut stream: Stream) {
+        stream.set_closed(false);
+        H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
+            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_CONTEXTS {
+                pool.push(stream);
+            }
+        });
+    }
+
     /// Takes a pooled boxed HTTP/3 `Stream` (or allocates one on first use) and binds it to the send stream.
     ///
     /// # Arguments
@@ -264,66 +375,22 @@ impl H3StreamGuard {
             H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
         let stream: Stream = match pooled {
             Some(mut stream) if *stream.get_request_config() == request_config => {
-                if let Some(transport) = stream
+                let _: Option<()> = stream
                     .get_mut_stream()
                     .as_any_mut()
                     .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-                {
-                    transport.reinit(send_stream, peers, is_head);
-                    stream.clear_cached_addrs();
-                    stream.set_closed(false);
-                    return Self {
-                        inner: Some(stream),
-                    };
-                }
-                Stream::from_transport(
-                    H3DirectTransport::new(
-                        peers,
-                        H3DirectState {
-                            send_stream: Some(send_stream),
-                            pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
-                            pending_wire_offset: 0,
-                            pending_head: Vec::new(),
-                            head_sent: false,
-                            suppress_body: is_head,
-                            is_head,
-                            announced_len: None,
-                            body_len: 0,
-                            finished: false,
-                            failed: false,
-                            direct_inflight: false,
-                            direct_complete: false,
-                        },
-                    ),
-                    request_config,
-                    false,
-                )
+                    .map(|transport: &mut H3DirectTransport| {
+                        transport.reinit(send_stream, peers, is_head);
+                    });
+                stream.clear_cached_addrs();
+                stream.set_closed(false);
+                stream
             }
-            _ => Stream::from_transport(
-                H3DirectTransport::new(
-                    peers,
-                    H3DirectState {
-                        send_stream: Some(send_stream),
-                        pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
-                        pending_wire_offset: 0,
-                        pending_head: Vec::new(),
-                        head_sent: false,
-                        suppress_body: is_head,
-                        is_head,
-                        announced_len: None,
-                        body_len: 0,
-                        finished: false,
-                        failed: false,
-                        direct_inflight: false,
-                        direct_complete: false,
-                    },
-                ),
-                request_config,
-                false,
-            ),
+            _ => Self::new_stream(send_stream, peers, request_config, is_head),
         };
         Self {
-            inner: Some(stream),
+            inner: ManuallyDrop::new(stream),
+            recycled: false,
         }
     }
 
@@ -331,51 +398,32 @@ impl H3StreamGuard {
     ///
     /// # Returns
     ///
-    /// - `Option<&mut Stream>` - The active HTTP/3 stream wrapper, or `None` once finalized.
+    /// - `&mut Stream` - The active HTTP/3 stream wrapper.
     #[inline(always)]
-    pub(crate) fn stream_mut(&mut self) -> Option<&mut Stream> {
-        let Self { inner } = self;
-        inner.as_mut()
+    pub(crate) fn stream_mut(&mut self) -> &mut Stream {
+        let Self { inner, .. } = self;
+        inner
     }
 
     /// Finalizes the QUIC send stream if not yet finished, then recycles the pooled `Stream`.
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
-        let Self { inner } = &mut self;
-        let Some(mut stream) = inner.take() else {
-            return;
-        };
-        let already_finished: bool = match stream
+        let Self { inner, recycled } = &mut self;
+        *recycled = true;
+        // SAFETY: `recycled` is now `true`, so `Drop` will not touch `inner`.
+        let mut stream: Stream = unsafe { ManuallyDrop::take(inner) };
+        let already_finished: bool = stream
             .get_mut_stream()
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-        {
-            Some(transport) if transport.state.finished && !transport.state.failed => {
-                transport.state.release();
-                true
-            }
-            Some(_) => false,
-            None => return,
-        };
+            .is_some_and(|transport: &mut H3DirectTransport| {
+                transport.state.finished && !transport.state.failed
+            });
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            if let Some(transport) = stream
-                .get_mut_stream()
-                .as_any_mut()
-                .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-            {
-                transport.state.release();
-            } else {
-                return;
-            }
         }
-        stream.set_closed(false);
-        H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
-            if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push(stream);
-            }
-        });
+        Self::release_transport(&mut stream);
+        Self::recycle_stream(stream);
     }
 }
 
@@ -383,26 +431,14 @@ impl H3StreamGuard {
 impl Drop for H3StreamGuard {
     /// Resets any unfinished stream and recycles the boxed `Stream` wrapper.
     fn drop(&mut self) {
-        let Self { inner } = self;
-        let Some(mut stream) = inner.take() else {
-            return;
-        };
-        if let Some(transport) = stream
-            .get_mut_stream()
-            .as_any_mut()
-            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-        {
-            transport.state.release();
-        } else {
+        let Self { inner, recycled } = self;
+        if *recycled {
             return;
         }
-        stream.set_closed(false);
-        H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
-            if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push(stream);
-            }
-        });
+        // SAFETY: `recycled` is `false`, so `Drop` owns `inner` exclusively.
+        let mut stream: Stream = unsafe { ManuallyDrop::take(inner) };
+        Self::release_transport(&mut stream);
+        Self::recycle_stream(stream);
     }
 }
 
@@ -419,8 +455,8 @@ impl fmt::Debug for H3DirectTransport {
     /// - `fmt::Result` - The formatting result.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("H3DirectTransport")
-            .field("peers", &self.peers)
+            .debug_struct(H3_DIRECT_TRANSPORT_DEBUG_NAME)
+            .field(H3_DIRECT_TRANSPORT_PEERS_FIELD, &self.peers)
             .finish()
     }
 }
@@ -505,27 +541,10 @@ impl Transport for H3DirectTransport {
             return Some(Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY))));
         }
         if state.direct_inflight {
-            return Some(match state.poll_drain_pending_wire(context) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(())) => {
-                    state.direct_inflight = false;
-                    if state.direct_complete && !state.finished {
-                        state.finished = true;
-                        let _: Option<SendStream> = state.send_stream.take();
-                    }
-                    state.direct_complete = false;
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(Err(error)) => {
-                    state.direct_inflight = false;
-                    state.direct_complete = false;
-                    Poll::Ready(Err(error))
-                }
-            });
+            return Some(state.poll_direct_inflight(context));
         }
         if state.head_sent
             || !state.pending_head.is_empty()
-            || state.pending_wire_offset < state.pending_wire.len()
             || response.get_body().len() > MAX_POOLED_BUFFER_CAPACITY
         {
             return None;
@@ -554,22 +573,8 @@ impl Transport for H3DirectTransport {
             state.body_len = body.len();
         }
         state.pending_wire_offset = 0;
-        let is_complete: bool = meta.suppress_body || state.announced_len == Some(body.len());
-        Some(match state.poll_drain_pending_wire(context) {
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {
-                if is_complete && !state.finished {
-                    state.finished = true;
-                    let _: Option<SendStream> = state.send_stream.take();
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => {
-                state.direct_inflight = true;
-                state.direct_complete = is_complete;
-                Poll::Pending
-            }
-        })
+        state.direct_complete = meta.suppress_body || state.announced_len == Some(body.len());
+        Some(state.poll_direct_inflight(context))
     }
 }
 
@@ -667,14 +672,8 @@ impl AsyncWrite for H3DirectTransport {
             }
             state.pending_head.extend_from_slice(&bytes[..accepted]);
             let Some(body_start) = find_head_end(&state.pending_head) else {
-                if state.pending_head.len() > RESPONSE_HEAD_MAX {
-                    return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-                }
                 return Poll::Ready(Ok(accepted));
             };
-            if body_start > RESPONSE_HEAD_MAX {
-                return Poll::Ready(Err(state.fail(RESPONSE_HEAD_TOO_LONG)));
-            }
             let pending_head: Vec<u8> = mem::take(&mut state.pending_head);
             return state.poll_emit_head(
                 context,
@@ -701,9 +700,8 @@ impl AsyncWrite for H3DirectTransport {
         match state.poll_drain_pending_wire(context) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) => {
-                if is_complete && !state.finished {
-                    state.finished = true;
-                    let _: Option<SendStream> = state.send_stream.take();
+                if is_complete {
+                    state.mark_finished();
                 }
                 Poll::Ready(Ok(accepted))
             }

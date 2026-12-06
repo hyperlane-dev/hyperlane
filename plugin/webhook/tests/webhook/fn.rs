@@ -29,8 +29,9 @@ impl ServerHook for WebhookEchoRoute {
 }
 
 async fn start_server(server: &mut Server) -> Result<(ServerControlHook, u16), String> {
-    let listener: TcpListener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e: io::Error| format!("bind failed: {e}"))?;
+    let listener: TcpListener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e: io::Error| format!("bind failed: {e}"))?;
     let port: u16 = listener
         .local_addr()
         .map_err(|e: io::Error| format!("local_addr failed: {e}"))?
@@ -267,6 +268,15 @@ async fn test_webhook_end_to_end_hyperlane_server() -> Result<(), String> {
     ctrl0.wait().await;
     assert!(resp0.starts_with("HTTP/1.1 200 OK"), "got: {resp0}");
     assert!(resp0.ends_with("unverified"), "got: {resp0}");
+    let (mut direct_stream, direct_client): (Stream, TcpStream) = make_direct_stream().await;
+    let mut uninit_ctx: Context = Context::default();
+    let uninit_hook: WebhookHook = WebhookHook::new(&mut direct_stream, &mut uninit_ctx).await;
+    assert_eq!(
+        uninit_hook
+            .handle(&mut direct_stream, &mut uninit_ctx)
+            .await,
+        Status::Continue
+    );
     let cfg: WebhookConfig = WebhookConfig::default().with_endpoint(WebhookEndpoint::stripe(
         "/webhooks/stripe",
         vec![WebhookSecret::new(
@@ -315,7 +325,449 @@ async fn test_webhook_end_to_end_hyperlane_server() -> Result<(), String> {
     );
     ctrl.shutdown().await;
     ctrl.wait().await;
+    let mut direct_ok_ctx: Context = Context::default();
+    direct_ok_ctx
+        .get_mut_request()
+        .set_path("/unmatched".to_owned());
+    let direct_ok_hook: WebhookHook =
+        WebhookHook::new(&mut direct_stream, &mut direct_ok_ctx).await;
+    assert_eq!(
+        direct_ok_hook
+            .handle(&mut direct_stream, &mut direct_ok_ctx)
+            .await,
+        Status::Continue
+    );
+    let mut direct_err_ctx: Context = Context::default();
+    direct_err_ctx
+        .get_mut_request()
+        .set_path("/webhooks/stripe".to_owned());
+    let direct_err_hook: WebhookHook =
+        WebhookHook::new(&mut direct_stream, &mut direct_err_ctx).await;
+    assert_eq!(
+        direct_err_hook
+            .handle(&mut direct_stream, &mut direct_err_ctx)
+            .await,
+        Status::Reject
+    );
+    drop(direct_stream);
+    drop(direct_client);
     Ok(())
+}
+
+async fn make_direct_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    (
+        Stream::new(server_tcp, RequestConfig::default(), false),
+        client,
+    )
+}
+
+#[test]
+fn test_webhook_scalar_sha256_streaming_and_helpers() {
+    let mut scalar_state: [u32; 8] = SHA256_INIT;
+    let mut abc_block: [u8; 64] = [0u8; 64];
+    abc_block[0] = b'a';
+    abc_block[1] = b'b';
+    abc_block[2] = b'c';
+    abc_block[3] = 0x80;
+    abc_block[56..64].copy_from_slice(&(24u64).to_be_bytes());
+    sha256_compress_scalar(&mut scalar_state, &abc_block);
+    assert_eq!(sha256_state_to_bytes(&scalar_state), sha256(b"abc"));
+    let mut st: Sha256State = Sha256State::default();
+    st.update(&[b'a'; 10]);
+    st.update(&[b'a'; 10]);
+    st.update(&[b'a'; 108]);
+    let d128: [u8; 32] = st.finalize();
+    assert_eq!(d128, sha256(&[b'a'; 128]));
+    let mut st58: Sha256State = Sha256State::new();
+    st58.update(&[b'b'; 58]);
+    assert_eq!(st58.finalize(), sha256(&[b'b'; 58]));
+    let mut hasher: DigestIdentityHasher = DigestIdentityHasher::default();
+    hasher.write(&[1u8; 16]);
+    assert_ne!(hasher.finish(), 0u64);
+    hasher.write(&[2u8; 10]);
+    assert_ne!(hasher.finish(), 0u64);
+    hasher.write(&[1u8, 2u8, 3u8]);
+    assert_eq!(hasher.finish(), 0x010203u64);
+    let key: HmacSha256Key = HmacSha256Key::new(b"secret");
+    assert!(format!("{key:?}").contains(DEBUG_REDACTED));
+    let sec: WebhookSecret = WebhookSecret::new("k1", b"secret".to_vec());
+    assert!(format!("{sec:?}").contains(DEBUG_REDACTED));
+    assert_eq!(
+        key.sign_parts(&[b"hello ", b"world"]),
+        key.sign(b"hello world")
+    );
+    let long_a: [u8; 40] = [b'a'; 40];
+    let long_b: [u8; 30] = [b'b'; 30];
+    let mut concat_ab: Vec<u8> = Vec::new();
+    concat_ab.extend_from_slice(&long_a);
+    concat_ab.extend_from_slice(&long_b);
+    concat_ab.push(b'c');
+    assert_eq!(
+        key.sign_parts(&[&long_a, &long_b, b"c"]),
+        key.sign(&concat_ab)
+    );
+    let mid_c: [u8; 47] = [b'c'; 47];
+    let mut concat_mid: Vec<u8> = Vec::new();
+    concat_mid.extend_from_slice(b"1234567890.");
+    concat_mid.extend_from_slice(&mid_c);
+    assert_eq!(
+        key.sign_parts(&[b"1234567890", b".", &mid_c]),
+        key.sign(&concat_mid)
+    );
+    assert!(constant_time_eq(b"0123456789", b"0123456789"));
+    assert!(!constant_time_eq(b"0123456789", b"0123456780"));
+    assert_eq!(decode_hex_32("short"), None);
+    assert_eq!(decode_hex_32(&"z".repeat(64)), None);
+    assert_eq!(decode_base64_32("short"), None);
+    assert_eq!(decode_base64_32(&"A".repeat(44)), None);
+    assert_eq!(decode_base64_32(&"!".repeat(43)), None);
+    assert_eq!(decode_base64_32(&format!("{}B", "A".repeat(42))), None);
+    let empty_hdrs: RequestHeaders = RequestHeaders::default();
+    assert_eq!(find_header_back_ref(&empty_hdrs, "x"), None);
+    assert_eq!(normalize_prefix("/"), "/");
+    assert_eq!(normalize_prefix("   "), "/");
+    assert_eq!(normalize_prefix("/hooks/"), "/hooks");
+    assert!(path_matches_prefix("/any", "/"));
+    assert!(!path_matches_prefix("/h", "/hooks"));
+    assert!(!path_matches_prefix("/other", "/hooks"));
+    assert!(path_matches_prefix("/hooks", "/hooks"));
+    assert!(path_matches_prefix("/hooks/a", "/hooks"));
+    assert!(!path_matches_prefix("/hooks2", "/hooks"));
+    let ev: WebhookEvent = WebhookEvent {
+        endpoint_prefix: "/w".to_owned(),
+        secret_id: "s1".to_owned(),
+        timestamp: Some(1),
+        delivery_id: Some("d1".to_owned()),
+        body_len: 2,
+        verified: true,
+    };
+    let mut ctx: Context = Context::default();
+    assert!(find_webhook_event_ref(&ctx).is_none());
+    assert!(take_webhook_reject_reason(&mut ctx).is_none());
+    ctx.set_attribute("other", 1u32);
+    assert!(find_webhook_event_ref(&ctx).is_none());
+    assert!(take_webhook_reject_reason(&mut ctx).is_none());
+    store_webhook_event_attr(&mut ctx, ev.clone());
+    assert_eq!(find_webhook_event_ref(&ctx), Some(&ev));
+    store_webhook_event_attr(&mut ctx, ev.clone());
+    let pinned: ArcAnySendSync = Arc::clone(
+        ctx.get_attributes()
+            .get(ATTR_WEBHOOK_EVENT_MAP_KEY)
+            .unwrap(),
+    );
+    store_webhook_event_attr(&mut ctx, ev.clone());
+    drop(pinned);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_WEBHOOK_EVENT_MAP_KEY.to_owned(), Arc::new(5u32));
+    store_webhook_event_attr(&mut ctx, ev.clone());
+    let mut cap_ctx: Context = Context::default();
+    cap_ctx.get_mut_attributes().reserve(32);
+    cap_ctx.set_attribute("k", 1u32);
+    assert!(find_webhook_event_ref(&cap_ctx).is_none());
+    store_webhook_event_attr(&mut cap_ctx, ev.clone());
+    assert_eq!(find_webhook_event_ref(&cap_ctx), Some(&ev));
+    let mut big_ctx: Context = Context::default();
+    big_ctx.set_attribute("a", 1u32);
+    big_ctx.set_attribute("b", 2u32);
+    big_ctx.set_attribute("c", 3u32);
+    assert!(find_webhook_event_ref(&big_ctx).is_none());
+    store_webhook_event_attr(&mut big_ctx, ev.clone());
+    assert_eq!(find_webhook_event_ref(&big_ctx), Some(&ev));
+    let mut rej_ctx: Context = Context::default();
+    store_webhook_reject_reason(&mut rej_ctx, WebhookRejectReason::BodyTooLarge);
+    store_webhook_reject_reason(&mut rej_ctx, WebhookRejectReason::ReplayDetected);
+    assert_eq!(
+        take_webhook_reject_reason(&mut rej_ctx),
+        Some(WebhookRejectReason::ReplayDetected)
+    );
+    rej_ctx.set_attribute("extra", 1u32);
+    store_webhook_reject_reason(&mut rej_ctx, WebhookRejectReason::MissingSignature);
+    assert_eq!(
+        take_webhook_reject_reason(&mut rej_ctx),
+        Some(WebhookRejectReason::InvalidSignature)
+    );
+}
+
+#[test]
+fn test_webhook_replay_cache_and_endpoint_edge_cases() {
+    let cache: ReplayNonceCache = ReplayNonceCache::new(2);
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    assert!(cache.check_and_insert([1u8; 32], 100, 0));
+    let mut d0_a: [u8; 32] = [0u8; 32];
+    d0_a[1] = 1;
+    let mut d0_b: [u8; 32] = [0u8; 32];
+    d0_b[1] = 2;
+    let mut d0_c: [u8; 32] = [0u8; 32];
+    d0_c[1] = 3;
+    let mut d0_d: [u8; 32] = [0u8; 32];
+    d0_d[1] = 4;
+    let mut d1_a: [u8; 32] = [1u8; 32];
+    d1_a[1] = 1;
+    assert!(cache.check_and_insert(d0_a, 100, 10));
+    assert!(!cache.check_and_insert(d0_a, 105, 10));
+    assert!(cache.check_and_insert(d0_a, 120, 10));
+    assert!(cache.check_and_insert(d0_b, 120, 50));
+    assert!(cache.check_and_insert(d0_c, 135, 50));
+    assert!(cache.check_and_insert(d0_d, 136, 50));
+    assert!(cache.check_and_insert(d1_a, 136, 50));
+    assert!(!cache.is_empty());
+    let poisoned_cache: ReplayNonceCache = ReplayNonceCache::new(4);
+    let poisoned_clone: ReplayNonceCache = poisoned_cache.clone();
+    let _: Result<(), Box<dyn Any + Send>> = thread::spawn(move || {
+        let _g: MutexGuard<'_, ReplayShardMap> = poisoned_clone.inner.shards[0].map.lock().unwrap();
+        panic!("intentional poison");
+    })
+    .join();
+    assert!(poisoned_cache.check_and_insert([0u8; 32], 100, 10));
+    let body: &[u8] = b"payload";
+    let now: u64 = 1_750_000_000;
+    let stripe_ep: WebhookEndpoint =
+        WebhookEndpoint::stripe("/stripe", vec![WebhookSecret::new("s1", b"k1".to_vec())])
+            .with_secret(WebhookSecret::new("s2", b"k1".to_vec()))
+            .with_tolerance_secs(0)
+            .with_replay_ttl_secs(0)
+            .with_max_body_bytes(16);
+    let single_verifier: WebhookVerifier = WebhookVerifier::new(
+        WebhookConfig::default()
+            .with_replay_max_entries(8)
+            .with_endpoint(stripe_ep),
+    );
+    assert!(single_verifier.get_replay_cache().is_empty());
+    assert!(
+        !single_verifier
+            .reject_wire(WebhookRejectReason::BodyTooLarge)
+            .is_empty()
+    );
+    let mut unmatched_ctx: Context = Context::default();
+    unmatched_ctx
+        .get_mut_request()
+        .set_path("/other".to_owned());
+    assert_eq!(
+        single_verifier.verify_context_at(&mut unmatched_ctx, now),
+        Ok(None)
+    );
+    assert_eq!(single_verifier.verify_context(&mut unmatched_ctx), Ok(None));
+    assert_eq!(
+        single_verifier.verify_context_hook(&mut unmatched_ctx),
+        Ok(())
+    );
+    let mut big_body_ctx: Context = Context::default();
+    big_body_ctx
+        .get_mut_request()
+        .set_path("/stripe".to_owned())
+        .set_body(vec![b'x'; 32]);
+    assert_eq!(
+        single_verifier.verify_context_at(&mut big_body_ctx, now),
+        Err(WebhookRejectReason::BodyTooLarge)
+    );
+    let mut no_sig_ctx: Context = Context::default();
+    no_sig_ctx
+        .get_mut_request()
+        .set_path("/stripe".to_owned())
+        .set_body(body.to_vec());
+    assert_eq!(
+        single_verifier.verify_context_at(&mut no_sig_ctx, now),
+        Err(WebhookRejectReason::MissingSignature)
+    );
+    let mut no_ts_ctx: Context = no_sig_ctx.clone();
+    no_ts_ctx.get_mut_request().get_mut_headers().insert(
+        HEADER_STRIPE_SIGNATURE.to_owned(),
+        VecDeque::from(["no_equals,v0=abc".to_owned()]),
+    );
+    assert_eq!(
+        single_verifier.verify_context_at(&mut no_ts_ctx, now),
+        Err(WebhookRejectReason::MissingTimestamp)
+    );
+    let mut no_v1_ctx: Context = no_sig_ctx.clone();
+    no_v1_ctx.get_mut_request().get_mut_headers().insert(
+        HEADER_STRIPE_SIGNATURE.to_owned(),
+        VecDeque::from([format!("t={now},t=999,v1=badhex")]),
+    );
+    assert_eq!(
+        single_verifier.verify_context_at(&mut no_v1_ctx, now),
+        Err(WebhookRejectReason::MalformedSignature)
+    );
+    let ts_s: String = now.to_string();
+    let good_mac: [u8; 32] = HmacSha256Key::new(b"k1").sign_parts(&[ts_s.as_bytes(), b".", body]);
+    let good_hex: String = encode_hex_32(&good_mac);
+    let dummy_hex: String = encode_hex_32(&[0x22u8; 32]);
+    let mut many_v1: String = format!("t={ts_s}");
+    for _ in 0..STRIPE_STACK_CANDIDATES {
+        many_v1.push_str(",v1=");
+        many_v1.push_str(&dummy_hex);
+    }
+    many_v1.push_str(",v1=");
+    many_v1.push_str(&dummy_hex);
+    many_v1.push_str(",v1=");
+    many_v1.push_str(&good_hex);
+    many_v1.push_str(",v1=");
+    many_v1.push_str(&good_hex);
+    let mut extra_ctx: Context = no_sig_ctx.clone();
+    extra_ctx.get_mut_request().get_mut_headers().insert(
+        HEADER_STRIPE_SIGNATURE.to_owned(),
+        VecDeque::from([many_v1]),
+    );
+    assert!(
+        single_verifier
+            .verify_context(&mut extra_ctx)
+            .unwrap()
+            .is_some()
+    );
+    assert!(single_verifier.verify_context_hook(&mut extra_ctx).is_ok());
+    let mut stack_dup_ctx: Context = no_sig_ctx;
+    stack_dup_ctx.get_mut_request().get_mut_headers().insert(
+        HEADER_STRIPE_SIGNATURE.to_owned(),
+        VecDeque::from([format!("t={ts_s},v1={good_hex},v1={good_hex}")]),
+    );
+    assert!(
+        single_verifier
+            .verify_context_at(&mut stack_dup_ctx, now)
+            .unwrap()
+            .is_some()
+    );
+    let multi_cfg: WebhookConfig = WebhookConfig::default()
+        .with_endpoint(
+            WebhookEndpoint::github(
+                "/gh",
+                vec![
+                    WebhookSecret::new("g1", b"gk".to_vec()),
+                    WebhookSecret::new("g2", b"gk".to_vec()),
+                ],
+            )
+            .with_timestamp_header("X-Ts", Some(".".to_owned()))
+            .with_tolerance_secs(60)
+            .with_replay_ttl_secs(0),
+        )
+        .with_endpoint(
+            WebhookEndpoint::new(
+                "/raw",
+                "x-sig",
+                WebhookScheme::Hex { prefix: None },
+                vec![WebhookSecret::new("r1", b"rk".to_vec())],
+            )
+            .with_timestamp_header("X-Ts", None)
+            .with_tolerance_secs(0)
+            .with_replay_ttl_secs(0),
+        )
+        .with_endpoint(
+            WebhookEndpoint::stripe(
+                "/stripe-ts",
+                vec![WebhookSecret::new("st1", b"sk".to_vec())],
+            )
+            .with_tolerance_secs(60)
+            .with_replay_ttl_secs(0),
+        )
+        .with_endpoint(
+            WebhookEndpoint::shopify("/shop", vec![WebhookSecret::new("sh1", b"shk".to_vec())])
+                .with_tolerance_secs(60)
+                .with_replay_ttl_secs(0),
+        );
+    let multi_verifier: WebhookVerifier = WebhookVerifier::new(multi_cfg);
+    let mut gh_bad_prefix: Context = Context::default();
+    gh_bad_prefix
+        .get_mut_request()
+        .set_path("/gh".to_owned())
+        .set_body(body.to_vec());
+    gh_bad_prefix.get_mut_request().get_mut_headers().insert(
+        HEADER_GITHUB_SIGNATURE_256.to_owned(),
+        VecDeque::from(["wrong=abc".to_owned()]),
+    );
+    assert_eq!(
+        multi_verifier.verify_context_at(&mut gh_bad_prefix, now),
+        Err(WebhookRejectReason::MalformedSignature)
+    );
+    let mut gh_bad_hex: Context = gh_bad_prefix.clone();
+    gh_bad_hex.get_mut_request().get_mut_headers().insert(
+        HEADER_GITHUB_SIGNATURE_256.to_owned(),
+        VecDeque::from(["sha256=nothex".to_owned()]),
+    );
+    assert_eq!(
+        multi_verifier.verify_context_at(&mut gh_bad_hex, now),
+        Err(WebhookRejectReason::MalformedSignature)
+    );
+    let gh_mac: [u8; 32] = HmacSha256Key::new(b"gk").sign_parts(&[ts_s.as_bytes(), b".", body]);
+    let mut gh_no_ts: Context = gh_bad_prefix.clone();
+    gh_no_ts.get_mut_request().get_mut_headers().insert(
+        HEADER_GITHUB_SIGNATURE_256.to_owned(),
+        VecDeque::from([format!("sha256={}", encode_hex_32(&gh_mac))]),
+    );
+    assert_eq!(
+        multi_verifier.verify_context_at(&mut gh_no_ts, now),
+        Err(WebhookRejectReason::MissingTimestamp)
+    );
+    let mut gh_bad_ts: Context = gh_no_ts.clone();
+    gh_bad_ts
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-ts".to_owned(), VecDeque::from(["nan".to_owned()]));
+    assert_eq!(
+        multi_verifier.verify_context_at(&mut gh_bad_ts, now),
+        Err(WebhookRejectReason::MissingTimestamp)
+    );
+    let mut gh_old_ts: Context = gh_no_ts.clone();
+    gh_old_ts
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-ts".to_owned(), VecDeque::from(["10".to_owned()]));
+    assert_eq!(
+        multi_verifier.verify_context_at(&mut gh_old_ts, now),
+        Err(WebhookRejectReason::TimestampOutOfRange)
+    );
+    let mut gh_ok: Context = gh_no_ts;
+    gh_ok
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-ts".to_owned(), VecDeque::from([ts_s.clone()]));
+    gh_ok.get_mut_request().get_mut_headers().insert(
+        HEADER_GITHUB_DELIVERY.to_owned(),
+        VecDeque::from(["   ".to_owned()]),
+    );
+    assert!(
+        multi_verifier
+            .verify_context_at(&mut gh_ok, now)
+            .unwrap()
+            .is_some()
+    );
+    let _: Result<Option<WebhookEvent>, WebhookRejectReason> =
+        multi_verifier.verify_context(&mut gh_ok);
+    let mut raw_ctx: Context = Context::default();
+    raw_ctx
+        .get_mut_request()
+        .set_path("/raw".to_owned())
+        .set_body(body.to_vec());
+    raw_ctx.get_mut_request().get_mut_headers().insert(
+        "x-sig".to_owned(),
+        VecDeque::from([encode_hex_32(&[0x99u8; 32])]),
+    );
+    raw_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert("x-ts".to_owned(), VecDeque::from([ts_s]));
+    assert_eq!(
+        multi_verifier.verify_context_at(&mut raw_ctx, now),
+        Err(WebhookRejectReason::InvalidSignature)
+    );
+    let mut shop_bad: Context = Context::default();
+    shop_bad
+        .get_mut_request()
+        .set_path("/shop".to_owned())
+        .set_body(body.to_vec());
+    shop_bad.get_mut_request().get_mut_headers().insert(
+        HEADER_SHOPIFY_HMAC_SHA256.to_owned(),
+        VecDeque::from(["bad_b64".to_owned()]),
+    );
+    assert_eq!(
+        multi_verifier.verify_context(&mut shop_bad),
+        Err(WebhookRejectReason::MalformedSignature)
+    );
 }
 
 #[test]

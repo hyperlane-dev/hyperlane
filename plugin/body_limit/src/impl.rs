@@ -183,8 +183,12 @@ impl BodyLimitPlugin {
             .set_header(CONTENT_TYPE, config.get_reject_content_type())
             .set_body(config.get_reject_body().clone());
         let prebuilt_reject_wire: Vec<u8> = resp.build();
+        let default_max_bytes: usize = config.get_default_max_bytes();
+        let check_content_length: bool = config.get_check_content_length();
         Self {
             config,
+            default_max_bytes,
+            check_content_length,
             prefix_rules: prefix_rules.into_boxed_slice(),
             mime_rules: mime_rules.into_boxed_slice(),
             prebuilt_reject_wire,
@@ -250,10 +254,10 @@ impl BodyLimitPlugin {
     /// # Returns
     ///
     /// - `usize` - Effective limit in bytes (`0` means unlimited).
-    #[inline]
+    #[inline(always)]
     pub fn effective_limit(&self, request: &Request) -> usize {
         let Self {
-            config,
+            default_max_bytes,
             prefix_rules,
             mime_rules,
             ..
@@ -278,7 +282,7 @@ impl BodyLimitPlugin {
                 }
             }
         }
-        config.get_default_max_bytes()
+        *default_max_bytes
     }
 
     /// Evaluates whether `request` satisfies its effective body size limit.
@@ -290,9 +294,12 @@ impl BodyLimitPlugin {
     /// # Returns
     ///
     /// - `BodyLimitDecision` - Allow or Reject decision with observed size.
-    #[inline]
+    #[inline(always)]
     pub fn evaluate(&self, request: &Request) -> BodyLimitDecision {
-        let Self { config, .. } = self;
+        let Self {
+            check_content_length,
+            ..
+        } = self;
         let limit: usize = self.effective_limit(request);
         if limit == 0 {
             return BodyLimitDecision::Allow { limit_bytes: 0 };
@@ -304,7 +311,7 @@ impl BodyLimitPlugin {
                 observed_bytes: body_len,
             };
         }
-        if config.get_check_content_length()
+        if *check_content_length
             && let Some(declared) = parse_content_length(request)
             && declared > limit
         {
@@ -336,6 +343,9 @@ impl ServerHook for BodyLimitHook {
 
     /// Synchronously enforces request body size limits on admitted/unconfigured paths without async futures.
     ///
+    /// Stashes synchronous `413` rejections in `ctx` before returning `None` so [`BodyLimitHook::handle`]
+    /// transmits the prebuilt wire immediately without re-evaluating limits or `Content-Length`.
+    ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Connection stream.
@@ -351,7 +361,13 @@ impl ServerHook for BodyLimitHook {
         };
         match plugin.evaluate(ctx.get_request()) {
             BodyLimitDecision::Allow { .. } => Some(Status::Continue),
-            BodyLimitDecision::Reject { .. } => None,
+            BodyLimitDecision::Reject { .. } => {
+                ctx.get_mut_attributes().insert(
+                    ATTR_BODY_LIMIT_REJECT_MAP_KEY.to_owned(),
+                    body_limit_reject_token(),
+                );
+                None
+            }
         }
     }
 
@@ -371,6 +387,16 @@ impl ServerHook for BodyLimitHook {
         let Some(plugin) = BodyLimitPlugin::get() else {
             return Status::Continue;
         };
+        if !ctx.get_attributes().is_empty()
+            && ctx
+                .get_mut_attributes()
+                .remove(ATTR_BODY_LIMIT_REJECT_MAP_KEY)
+                .is_some()
+        {
+            let _: Result<(), ResponseError> =
+                stream.try_send(plugin.get_prebuilt_reject_wire()).await;
+            return Status::Reject;
+        }
         match plugin.evaluate(ctx.get_request()) {
             BodyLimitDecision::Allow { .. } => Status::Continue,
             BodyLimitDecision::Reject { .. } => {

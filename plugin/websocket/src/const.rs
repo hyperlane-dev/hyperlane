@@ -46,6 +46,9 @@ pub(crate) const WS_FRAME_STACK_CAP: usize = 512;
 /// Number of cache-line-aligned room shards in [`SparseWsHub`].
 pub(crate) const WS_SHARD_COUNT: usize = 64;
 
+/// Maximum `VecDeque` slot capacity retained inside an active [`WsRoomRing`] after draining.
+pub(crate) const WS_RING_MAX_RETAIN_CAP: usize = 64;
+
 /// Multiplicative 64-bit mixing constant for zero-allocation [`WsKeyHasher`].
 pub(crate) const WS_FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 
@@ -72,9 +75,6 @@ pub(crate) const WS_UTF8_CONT_PREFIX: u8 = 0x80;
 
 /// RFC 6455 extended 16-bit payload length marker (`126`).
 pub(crate) const WS_LEN_EXT16: u8 = 126;
-
-/// RFC 6455 extended 64-bit payload length marker (`127`).
-pub(crate) const WS_LEN_EXT64: u8 = 127;
 
 /// Maximum single-byte RFC 6455 payload length threshold (`126`).
 pub(crate) const WS_LEN_SHORT_LIMIT: usize = 126;

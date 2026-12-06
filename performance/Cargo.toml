@@ -32,6 +32,10 @@ path = "src/bin/control/main.rs"
 name = "hyperlane-performance-loadgen"
 path = "src/bin/loadgen/main.rs"
 
+[[test]]
+name = "perf_bins"
+path = "tests/bins/main.rs"
+
 [dependencies]
 hyperlane = { workspace = true }
 

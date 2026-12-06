@@ -12,6 +12,9 @@ use super::*;
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
+    if req.get_headers().is_empty() {
+        return None;
+    }
     req.get_headers()
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
@@ -49,7 +52,7 @@ pub(crate) fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool 
 /// - `&str` - Host slice without scheme or port, or empty when malformed.
 #[inline]
 pub(crate) fn extract_origin_host(origin: &str) -> &str {
-    let trimmed: &str = origin.trim();
+    let trimmed: &str = origin.trim_ascii();
     let without_scheme: &str = match trimmed.split_once(ORIGIN_SCHEME_SEP) {
         Some((_, rest)) => rest,
         None => return "",
@@ -78,7 +81,7 @@ pub(crate) fn merge_vary_header(response: &mut Response, token: &str) {
     {
         let already: bool = last
             .split(',')
-            .any(|part: &str| part.trim().eq_ignore_ascii_case(token));
+            .any(|part: &str| part.trim_ascii().eq_ignore_ascii_case(token));
         if !already {
             last.reserve(COMMA_SPACE.len() + token.len());
             last.push_str(COMMA_SPACE);

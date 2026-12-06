@@ -43,8 +43,8 @@ pub struct HealthReport {
 
 /// Pre-serialized cached snapshot of a health evaluation paired with HTTP wire bytes.
 pub(crate) struct CachedHealthSnapshot {
-    /// Capture timestamp for TTL enforcement.
-    pub(crate) captured_at: Instant,
+    /// Capture timestamp in milliseconds since [`HealthRegistry::epoch`] for coarse TTL enforcement.
+    pub(crate) captured_ms: u64,
     /// Structured health report for [`HealthRegistry::evaluate`].
     pub(crate) report: HealthReport,
     /// Pre-serialized JSON payload bytes.
@@ -53,6 +53,8 @@ pub(crate) struct CachedHealthSnapshot {
     pub(crate) status_code: usize,
     /// Prebuilt HTTP/1.1 GET response bytes for zero-allocation probe serving.
     pub(crate) http11_wire: Arc<[u8]>,
+    /// Prebuilt HTTP/1.1 HEAD response bytes for zero-allocation probe serving.
+    pub(crate) http11_head_wire: Arc<[u8]>,
 }
 
 /// Endpoint paths, timeout, and snapshot cache configuration for [`HealthPlugin`].
@@ -99,8 +101,14 @@ pub struct HealthRegistry {
     pub(crate) checks: Arc<[Arc<dyn HealthCheck>]>,
     /// Lock-free flag flipped during graceful shutdown to fail readiness probes immediately.
     pub(crate) draining: Arc<AtomicBool>,
+    /// Monotonic origin timestamp for coarse millisecond TTL checks.
+    pub(crate) epoch: Instant,
+    /// Coarse cache expiration deadline in milliseconds since `epoch` (`0` = empty/invalidated).
+    pub(crate) cached_expires_ms: Arc<AtomicU64>,
     /// Pre-serialized cached readiness/health snapshot paired with capture timestamp.
     pub(crate) cache: Arc<RwLock<Option<Arc<CachedHealthSnapshot>>>>,
+    /// Single-flight mutex coalescing concurrent snapshot refreshes on cache expiration.
+    pub(crate) refresh_lock: Arc<Mutex<()>>,
 }
 
 /// Process-wide [`HealthPlugin`] singleton storing [`HealthConfig`] and [`HealthRegistry`].
@@ -110,12 +118,18 @@ pub struct HealthPlugin {
     pub(crate) config: HealthConfig,
     /// Registered probes and drain state.
     pub(crate) registry: HealthRegistry,
-    /// Prebuilt HTTP/1.1 wire bytes for healthy non-draining empty probes.
+    /// Prebuilt HTTP/1.1 GET wire bytes for healthy non-draining empty probes.
     pub(crate) wire_up: Arc<[u8]>,
-    /// Prebuilt HTTP/1.1 wire bytes for liveness probes while draining.
+    /// Prebuilt HTTP/1.1 HEAD wire bytes for healthy non-draining empty probes.
+    pub(crate) wire_up_head: Arc<[u8]>,
+    /// Prebuilt HTTP/1.1 GET wire bytes for liveness probes while draining.
     pub(crate) wire_live_draining: Arc<[u8]>,
-    /// Prebuilt HTTP/1.1 wire bytes for readiness/health probes while draining.
+    /// Prebuilt HTTP/1.1 HEAD wire bytes for liveness probes while draining.
+    pub(crate) wire_live_draining_head: Arc<[u8]>,
+    /// Prebuilt HTTP/1.1 GET wire bytes for readiness/health probes while draining.
     pub(crate) wire_ready_draining: Arc<[u8]>,
+    /// Prebuilt HTTP/1.1 HEAD wire bytes for readiness/health probes while draining.
+    pub(crate) wire_ready_draining_head: Arc<[u8]>,
 }
 
 /// Opt-in [`ServerHook`] answering `/healthz`, `/livez`, and `/readyz` probes.

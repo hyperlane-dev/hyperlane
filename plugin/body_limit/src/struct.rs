@@ -47,6 +47,10 @@ pub struct BodyLimitConfig {
 pub struct BodyLimitPlugin {
     /// Retained configuration.
     pub(crate) config: BodyLimitConfig,
+    /// Cached global fallback maximum body size (`0` = unlimited).
+    pub(crate) default_max_bytes: usize,
+    /// Cached flag indicating whether `Content-Length` is checked.
+    pub(crate) check_content_length: bool,
     /// Normalized prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[(String, usize)]>,
     /// Lowercased MIME prefix rules sorted longest-prefix first.

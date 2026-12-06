@@ -135,11 +135,13 @@ impl ShardedMemoryCache {
         Self {
             inner: Arc::new(ShardedMemoryCacheInner {
                 config,
-                entry_count: AtomicUsize::new(0),
-                total_bytes: AtomicUsize::new(0),
-                min_expires_at_ms: AtomicU64::new(u64::MAX),
                 shards,
                 inflight,
+                counters: CacheCounters {
+                    entry_count: AtomicUsize::new(0),
+                    total_bytes: AtomicUsize::new(0),
+                    min_expires_at_ms: AtomicU64::new(u64::MAX),
+                },
             }),
         }
     }
@@ -152,7 +154,7 @@ impl ShardedMemoryCache {
     #[inline(always)]
     pub fn len(&self) -> usize {
         let Self { inner } = self;
-        inner.entry_count.load(Ordering::Relaxed)
+        inner.counters.entry_count.load(Ordering::Relaxed)
     }
 
     /// Reports whether the cache contains zero entries.
@@ -173,7 +175,34 @@ impl ShardedMemoryCache {
     #[inline(always)]
     pub fn total_bytes(&self) -> usize {
         let Self { inner } = self;
-        inner.total_bytes.load(Ordering::Relaxed)
+        inner.counters.total_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Evicts `key` from `shard` if it is still expired at `now_ms`, updating lock-free counters.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CacheShard` - Target shard.
+    /// - `&CacheCounters` - Shared cache counters.
+    /// - `&str` - Expired cache key.
+    /// - `u64` - Observed Unix millisecond timestamp.
+    #[inline]
+    pub(crate) fn evict_expired_in_shard(
+        shard: &CacheShard,
+        counters: &CacheCounters,
+        key: &str,
+        now_ms: u64,
+    ) {
+        if let Ok(mut guard) = shard.map.write()
+            && let Some(footprint) = guard
+                .get(key)
+                .filter(|cur: &&Arc<CacheEntry>| now_ms >= cur.expires_at_ms)
+                .map(|cur: &Arc<CacheEntry>| cur.footprint_bytes)
+        {
+            let _: Option<Arc<CacheEntry>> = guard.remove(key);
+            counters.entry_count.fetch_sub(1, Ordering::Relaxed);
+            counters.total_bytes.fetch_sub(footprint, Ordering::Relaxed);
+        }
     }
 
     /// Looks up a shared unexpired [`CacheEntry`] without cloning the cached headers or payload.
@@ -190,7 +219,7 @@ impl ShardedMemoryCache {
     #[inline]
     pub(crate) fn get_entry_sync(&self, key: &str) -> Option<(Arc<CacheEntry>, u64)> {
         let Self { inner } = self;
-        if inner.entry_count.load(Ordering::Relaxed) == 0 {
+        if inner.counters.entry_count.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let idx: usize = cache_shard_index(key);
@@ -203,17 +232,7 @@ impl ShardedMemoryCache {
         if now_ms < entry.expires_at_ms {
             return Some((entry, now_ms));
         }
-        if let Ok(mut guard) = inner.shards[idx].map.write()
-            && guard
-                .get(key)
-                .is_some_and(|cur: &Arc<CacheEntry>| now_ms >= cur.expires_at_ms)
-            && let Some(removed) = guard.remove(key)
-        {
-            inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-            inner
-                .total_bytes
-                .fetch_sub(removed.footprint_bytes, Ordering::Relaxed);
-        }
+        Self::evict_expired_in_shard(&inner.shards[idx], &inner.counters, key, now_ms);
         None
     }
 
@@ -229,7 +248,7 @@ impl ShardedMemoryCache {
     #[inline]
     pub fn get_sync(&self, key: &str) -> Option<CachedValue> {
         let Self { inner } = self;
-        if inner.entry_count.load(Ordering::Relaxed) == 0 {
+        if inner.counters.entry_count.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let idx: usize = cache_shard_index(key);
@@ -243,17 +262,7 @@ impl ShardedMemoryCache {
             }
             now_ms
         };
-        if let Ok(mut guard) = inner.shards[idx].map.write()
-            && guard
-                .get(key)
-                .is_some_and(|cur: &Arc<CacheEntry>| expired_now_ms >= cur.expires_at_ms)
-            && let Some(removed) = guard.remove(key)
-        {
-            inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-            inner
-                .total_bytes
-                .fetch_sub(removed.footprint_bytes, Ordering::Relaxed);
-        }
+        Self::evict_expired_in_shard(&inner.shards[idx], &inner.counters, key, expired_now_ms);
         None
     }
 
@@ -277,6 +286,12 @@ impl ShardedMemoryCache {
         }
         let now_ms: u64 = cache_now_ms();
         let expires_at_ms: u64 = now_ms.saturating_add(ttl_ms);
+        if (inner.counters.entry_count.load(Ordering::Relaxed) >= max_entries
+            || inner.counters.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes)
+            && now_ms >= inner.counters.min_expires_at_ms.load(Ordering::Relaxed)
+        {
+            let _: usize = self.purge_expired();
+        }
         let idx: usize = cache_shard_index(&key);
         let mut map: RwLockWriteGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
             match inner.shards[idx].map.write() {
@@ -285,7 +300,7 @@ impl ShardedMemoryCache {
             };
         if let Some(existing) = map.get_mut(&key) {
             let prev_footprint: usize = existing.footprint_bytes;
-            let total_now: usize = inner.total_bytes.load(Ordering::Relaxed);
+            let total_now: usize = inner.counters.total_bytes.load(Ordering::Relaxed);
             let projected_bytes: usize = total_now
                 .saturating_sub(prev_footprint)
                 .saturating_add(footprint);
@@ -305,44 +320,30 @@ impl ShardedMemoryCache {
                 }
                 if footprint >= prev_footprint {
                     inner
+                        .counters
                         .total_bytes
                         .fetch_add(footprint - prev_footprint, Ordering::Relaxed);
                 } else {
                     inner
+                        .counters
                         .total_bytes
                         .fetch_sub(prev_footprint - footprint, Ordering::Relaxed);
                 }
                 inner
+                    .counters
                     .min_expires_at_ms
                     .fetch_min(expires_at_ms, Ordering::Relaxed);
                 return;
             }
-            if let Some(prev) = map.remove(&key) {
-                inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-                inner
-                    .total_bytes
-                    .fetch_sub(prev.footprint_bytes, Ordering::Relaxed);
-            }
+            let _: Option<Arc<CacheEntry>> = map.remove(&key);
+            inner.counters.entry_count.fetch_sub(1, Ordering::Relaxed);
+            inner
+                .counters
+                .total_bytes
+                .fetch_sub(prev_footprint, Ordering::Relaxed);
         }
-        if (inner.entry_count.load(Ordering::Relaxed) >= max_entries
-            || inner.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes)
-            && now_ms >= inner.min_expires_at_ms.load(Ordering::Relaxed)
-        {
-            drop(map);
-            let _: usize = self.purge_expired();
-            map = match inner.shards[idx].map.write() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
-            if let Some(prev) = map.remove(&key) {
-                inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-                inner
-                    .total_bytes
-                    .fetch_sub(prev.footprint_bytes, Ordering::Relaxed);
-            }
-        }
-        while (inner.entry_count.load(Ordering::Relaxed) >= max_entries
-            || inner.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes)
+        while (inner.counters.entry_count.load(Ordering::Relaxed) >= max_entries
+            || inner.counters.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes)
             && !map.is_empty()
         {
             let mut min_exp: u64 = u64::MAX;
@@ -351,26 +352,25 @@ impl ShardedMemoryCache {
                     min_exp = cur.expires_at_ms;
                 }
             }
-            let mut evicted_footprint: Option<usize> = None;
+            let mut evicted_bytes: usize = 0;
+            let mut did_evict: bool = false;
             map.retain(|_: &String, cur: &mut Arc<CacheEntry>| {
-                if evicted_footprint.is_none() && cur.expires_at_ms == min_exp {
-                    evicted_footprint = Some(cur.footprint_bytes);
+                if !did_evict && cur.expires_at_ms == min_exp {
+                    evicted_bytes = cur.footprint_bytes;
+                    did_evict = true;
                     false
                 } else {
                     true
                 }
             });
-            if let Some(evicted_bytes) = evicted_footprint {
-                inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-                inner
-                    .total_bytes
-                    .fetch_sub(evicted_bytes, Ordering::Relaxed);
-            } else {
-                break;
-            }
+            inner.counters.entry_count.fetch_sub(1, Ordering::Relaxed);
+            inner
+                .counters
+                .total_bytes
+                .fetch_sub(evicted_bytes, Ordering::Relaxed);
         }
-        if inner.entry_count.load(Ordering::Relaxed) >= max_entries
-            || inner.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes
+        if inner.counters.entry_count.load(Ordering::Relaxed) >= max_entries
+            || inner.counters.total_bytes.load(Ordering::Relaxed) + footprint > max_bytes
         {
             return;
         }
@@ -381,9 +381,13 @@ impl ShardedMemoryCache {
             wire_cache: OnceLock::new(),
         });
         map.insert(key, entry);
-        inner.entry_count.fetch_add(1, Ordering::Relaxed);
-        inner.total_bytes.fetch_add(footprint, Ordering::Relaxed);
+        inner.counters.entry_count.fetch_add(1, Ordering::Relaxed);
         inner
+            .counters
+            .total_bytes
+            .fetch_add(footprint, Ordering::Relaxed);
+        inner
+            .counters
             .min_expires_at_ms
             .fetch_min(expires_at_ms, Ordering::Relaxed);
     }
@@ -445,10 +449,12 @@ impl ShardedMemoryCache {
         } else {
             loop {
                 let notified: Notified<'_> = slot.notify.notified();
-                if let Ok(res_guard) = slot.result.lock()
-                    && let Some(ref outcome) = *res_guard
-                {
-                    return outcome.clone();
+                let outcome_opt: Option<Option<CachedValue>> = match slot.result.lock() {
+                    Ok(res_guard) => res_guard.clone(),
+                    Err(_) => return None,
+                };
+                if let Some(outcome) = outcome_opt {
+                    return outcome;
                 }
                 notified.await;
             }
@@ -511,8 +517,9 @@ impl CacheStore for ShardedMemoryCache {
                 },
             )
             .map(|entry: Arc<CacheEntry>| {
-                inner.entry_count.fetch_sub(1, Ordering::Relaxed);
+                inner.counters.entry_count.fetch_sub(1, Ordering::Relaxed);
                 inner
+                    .counters
                     .total_bytes
                     .fetch_sub(entry.footprint_bytes, Ordering::Relaxed);
                 true
@@ -528,11 +535,14 @@ impl CacheStore for ShardedMemoryCache {
     /// - `usize` - Number of expired entries removed.
     fn purge_expired(&self) -> usize {
         let Self { inner } = self;
-        if inner.entry_count.load(Ordering::Relaxed) == 0 {
+        if inner.counters.entry_count.load(Ordering::Relaxed) == 0 {
             return 0;
         }
         let now_ms: u64 = cache_now_ms();
-        let _: u64 = inner.min_expires_at_ms.swap(u64::MAX, Ordering::Relaxed);
+        let _: u64 = inner
+            .counters
+            .min_expires_at_ms
+            .swap(u64::MAX, Ordering::Relaxed);
         let mut next_min: u64 = u64::MAX;
         let mut evicted: usize = 0;
         let mut freed_bytes: usize = 0;
@@ -556,11 +566,18 @@ impl CacheStore for ShardedMemoryCache {
             }
         }
         inner
+            .counters
             .min_expires_at_ms
             .fetch_min(next_min, Ordering::Relaxed);
         if evicted > 0 {
-            inner.entry_count.fetch_sub(evicted, Ordering::Relaxed);
-            inner.total_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
+            inner
+                .counters
+                .entry_count
+                .fetch_sub(evicted, Ordering::Relaxed);
+            inner
+                .counters
+                .total_bytes
+                .fetch_sub(freed_bytes, Ordering::Relaxed);
         }
         evicted
     }
@@ -568,6 +585,76 @@ impl CacheStore for ShardedMemoryCache {
 
 /// Inherent implementation of [`CachePlugin`].
 impl CachePlugin {
+    /// Builds a standalone [`CachePlugin`] backed by [`ShardedMemoryCache`].
+    ///
+    /// # Arguments
+    ///
+    /// - `CacheConfig` - HTTP cache policy and memory limits.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Local cache plugin instance.
+    pub(crate) fn new_local(config: CacheConfig) -> Self {
+        let local: ShardedMemoryCache = ShardedMemoryCache::new(config.clone());
+        let store: Arc<dyn CacheStore> = Arc::new(local.clone());
+        Self {
+            config,
+            store,
+            local_store: Some(local),
+        }
+    }
+
+    /// Builds a standalone [`CachePlugin`] backed by a custom [`CacheStore`].
+    ///
+    /// # Arguments
+    ///
+    /// - `CacheConfig` - HTTP cache policy.
+    /// - `Arc<dyn CacheStore>` - Pluggable cache backend.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Custom-store cache plugin instance.
+    pub(crate) fn new_with_store(config: CacheConfig, store: Arc<dyn CacheStore>) -> Self {
+        Self {
+            config,
+            store,
+            local_store: None,
+        }
+    }
+
+    /// Initializes `slot` once with `config` and the default [`ShardedMemoryCache`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Target initialization cell.
+    /// - `CacheConfig` - HTTP cache policy and memory limits.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin.
+    pub(crate) fn init_in(slot: &OnceLock<Self>, config: CacheConfig) -> &Self {
+        slot.get_or_init(|| Self::new_local(config))
+    }
+
+    /// Initializes `slot` once with `config` and a custom [`CacheStore`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Target initialization cell.
+    /// - `CacheConfig` - HTTP cache policy.
+    /// - `Arc<dyn CacheStore>` - Pluggable cache backend.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin.
+    pub(crate) fn init_with_store_in(
+        slot: &OnceLock<Self>,
+        config: CacheConfig,
+        store: Arc<dyn CacheStore>,
+    ) -> &Self {
+        slot.get_or_init(|| Self::new_with_store(config, store))
+    }
+
     /// Initializes the global [`CachePlugin`] once with `config` and the default [`ShardedMemoryCache`].
     ///
     /// # Arguments
@@ -578,13 +665,7 @@ impl CachePlugin {
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(config: CacheConfig) -> &'static Self {
-        let local: ShardedMemoryCache = ShardedMemoryCache::new(config.clone());
-        let store: Arc<dyn CacheStore> = Arc::new(local.clone());
-        CACHE_PLUGIN.get_or_init(|| Self {
-            config,
-            store,
-            local_store: Some(local),
-        })
+        Self::init_in(&CACHE_PLUGIN, config)
     }
 
     /// Initializes the global [`CachePlugin`] once with `config` and a custom [`CacheStore`].
@@ -598,11 +679,7 @@ impl CachePlugin {
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init_with_store(config: CacheConfig, store: Arc<dyn CacheStore>) -> &'static Self {
-        CACHE_PLUGIN.get_or_init(|| Self {
-            config,
-            store,
-            local_store: None,
-        })
+        Self::init_with_store_in(&CACHE_PLUGIN, config, store)
     }
 
     /// Returns the initialized global [`CachePlugin`], if initialized.
@@ -644,6 +721,252 @@ impl CachePlugin {
     pub(crate) fn get_local_store(&self) -> Option<&ShardedMemoryCache> {
         self.local_store.as_ref()
     }
+
+    /// Transmits a resolved local [`CacheEntry`] using prebuilt HTTP/1.1 wire bytes when eligible.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request/response context.
+    /// - `&CacheEntry` - Resolved unexpired cache entry.
+    /// - `u64` - Timestamp observed during lookup.
+    /// - `bool` - `true` when the incoming request method was `HEAD`.
+    #[inline]
+    pub(crate) async fn send_cached_entry(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        entry: &CacheEntry,
+        now_ms: u64,
+        is_head: bool,
+    ) {
+        let Self { config, .. } = self;
+        let hit: &CachedValue = &entry.value;
+        let emit_diag: bool = config.get_emit_diagnostic_headers();
+        let can_fast_wire: bool = !is_head
+            && ctx.get_request().get_version().is_http1_1()
+            && ctx.get_response().get_headers().is_empty();
+        if can_fast_wire
+            && let Some(wire_parts) = entry
+                .wire_cache
+                .get_or_init(|| build_cached_http11_wire(hit))
+        {
+            if !emit_diag {
+                let _: Result<(), ResponseError> = stream.try_send(&wire_parts.without_diag).await;
+                return;
+            }
+            let age_secs: u64 = now_ms.saturating_sub(hit.get_stored_at_ms()) / MILLIS_PER_SECOND;
+            let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
+            let age_bytes: &[u8] = format_u64_stack(age_secs, &mut age_buf).as_bytes();
+            let prefix_len: usize = wire_parts.with_diag_prefix.len();
+            let suffix_len: usize = wire_parts.with_diag_suffix.len();
+            let total_len: usize = prefix_len + age_bytes.len() + suffix_len;
+            if total_len <= CACHE_WIRE_FAST_STACK_CAP {
+                let mut stack: [u8; CACHE_WIRE_FAST_STACK_CAP] = [0u8; CACHE_WIRE_FAST_STACK_CAP];
+                stack[..prefix_len].copy_from_slice(&wire_parts.with_diag_prefix);
+                stack[prefix_len..prefix_len + age_bytes.len()].copy_from_slice(age_bytes);
+                stack[prefix_len + age_bytes.len()..total_len]
+                    .copy_from_slice(&wire_parts.with_diag_suffix);
+                let _: Result<(), ResponseError> = stream.try_send(&stack[..total_len]).await;
+            } else {
+                let mut wire: Vec<u8> = Vec::with_capacity(total_len);
+                wire.extend_from_slice(&wire_parts.with_diag_prefix);
+                wire.extend_from_slice(age_bytes);
+                wire.extend_from_slice(&wire_parts.with_diag_suffix);
+                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            }
+            return;
+        }
+        let resp: &mut Response = ctx.get_mut_response();
+        resp.set_status_code(hit.get_status_code());
+        for (name, val) in hit.get_headers() {
+            resp.set_header(name, val);
+        }
+        if emit_diag {
+            let age_secs: u64 = now_ms.saturating_sub(hit.get_stored_at_ms()) / MILLIS_PER_SECOND;
+            let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
+            let age_str: &str = format_u64_stack(age_secs, &mut age_buf);
+            resp.set_header(HEADER_X_CACHE, X_CACHE_HIT)
+                .set_header(AGE, age_str);
+        }
+        if is_head {
+            resp.set_body(&[] as &[u8]);
+        } else {
+            resp.set_body(hit.get_body().as_slice());
+        }
+        let wire: Vec<u8> = resp.build();
+        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+    }
+}
+
+/// Inherent request-hook execution helpers for [`CacheRequestHook`].
+impl CacheRequestHook {
+    /// Executes the async cache-lookup request hook against a specific [`CachePlugin`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&CachePlugin` - Target cache plugin.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` on cache hit; `Status::Continue` on miss or bypass.
+    pub(crate) async fn handle_with(
+        plugin: &CachePlugin,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> Status {
+        if let Some(stashed) = take_stashed_cache_hit(ctx) {
+            plugin
+                .send_cached_entry(stream, ctx, &stashed.entry, stashed.now_ms, stashed.is_head)
+                .await;
+            return Status::Reject;
+        }
+        let req: &Request = ctx.get_request();
+        let is_get: bool = req.get_method().is_get();
+        let is_head: bool = !is_get && req.get_method().is_head();
+        if !is_get && !is_head {
+            return Status::Continue;
+        }
+        let config: &CacheConfig = plugin.get_config();
+        let bypass: bool = if req.get_headers().is_empty() {
+            false
+        } else {
+            let has_auth: bool = config.get_bypass_authenticated()
+                && (req.get_headers().contains_key(AUTHORIZATION)
+                    || req.get_headers().contains_key(COOKIE));
+            if has_auth {
+                true
+            } else {
+                let (ok, _): (bool, Option<u64>) =
+                    parse_cache_control(request_header_back(req, CACHE_CONTROL));
+                !ok
+            }
+        };
+        if bypass {
+            if config.get_emit_diagnostic_headers() {
+                ctx.get_mut_response()
+                    .set_header(HEADER_X_CACHE, X_CACHE_BYPASS);
+            }
+            return Status::Continue;
+        }
+        if let Some(local) = plugin.get_local_store() {
+            let lookup: Result<(Arc<CacheEntry>, u64), String> = {
+                let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
+                match local.get_entry_sync(&key_cow) {
+                    Some(found) => Ok(found),
+                    None => Err(key_cow.into_owned()),
+                }
+            };
+            match lookup {
+                Ok((entry, now_ms)) => {
+                    plugin
+                        .send_cached_entry(stream, ctx, &entry, now_ms, is_head)
+                        .await;
+                    return Status::Reject;
+                }
+                Err(owned_key) => {
+                    put_cache_key(ctx, Cow::Owned(owned_key));
+                }
+            }
+            return Status::Continue;
+        }
+        let mut key: String = build_http_cache_key_cow(ctx).into_owned();
+        if let Some(hit) = plugin.get_store().get(&key).await {
+            let resp: &mut Response = ctx.get_mut_response();
+            resp.set_status_code(hit.get_status_code());
+            for (name, val) in hit.get_headers() {
+                resp.set_header(name, val);
+            }
+            if config.get_emit_diagnostic_headers() {
+                let age_secs: u64 = hit.age_secs();
+                let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
+                let age_str: &str = format_u64_stack(age_secs, &mut age_buf);
+                resp.set_header(HEADER_X_CACHE, X_CACHE_HIT)
+                    .set_header(AGE, age_str);
+            }
+            if is_head {
+                resp.set_body(&[] as &[u8]);
+            } else {
+                resp.set_body(hit.get_body().as_slice());
+            }
+            let wire: Vec<u8> = resp.build();
+            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            return Status::Reject;
+        }
+        put_cache_key(ctx, Cow::Owned(take_string(&mut key)));
+        Status::Continue
+    }
+
+    /// Executes the synchronous request-hook fast path against a specific [`CachePlugin`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&CachePlugin` - Target cache plugin.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when handled synchronously, or `None` on hit/async store.
+    #[inline(always)]
+    pub(crate) fn try_handle_sync_with(plugin: &CachePlugin, ctx: &mut Context) -> Option<Status> {
+        let req: &Request = ctx.get_request();
+        let is_get: bool = req.get_method().is_get();
+        let is_head: bool = !is_get && req.get_method().is_head();
+        if !is_get && !is_head {
+            return Some(Status::Continue);
+        }
+        let config: &CacheConfig = plugin.get_config();
+        let bypass: bool = if req.get_headers().is_empty() {
+            false
+        } else {
+            let has_auth: bool = config.get_bypass_authenticated()
+                && (req.get_headers().contains_key(AUTHORIZATION)
+                    || req.get_headers().contains_key(COOKIE));
+            if has_auth {
+                true
+            } else {
+                let (ok, _): (bool, Option<u64>) =
+                    parse_cache_control(request_header_back(req, CACHE_CONTROL));
+                !ok
+            }
+        };
+        if bypass {
+            if config.get_emit_diagnostic_headers() {
+                ctx.get_mut_response()
+                    .set_header(HEADER_X_CACHE, X_CACHE_BYPASS);
+            }
+            return Some(Status::Continue);
+        }
+        if let Some(local) = plugin.get_local_store() {
+            let lookup: Result<(Arc<CacheEntry>, u64), String> = {
+                let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
+                match local.get_entry_sync(&key_cow) {
+                    Some(found) => Ok(found),
+                    None => Err(key_cow.into_owned()),
+                }
+            };
+            match lookup {
+                Ok((entry, now_ms)) => {
+                    stash_cache_hit(
+                        ctx,
+                        StashedCacheHit {
+                            entry,
+                            now_ms,
+                            is_head,
+                        },
+                    );
+                    return None;
+                }
+                Err(owned_key) => {
+                    put_cache_key(ctx, Cow::Owned(owned_key));
+                }
+            }
+            return Some(Status::Continue);
+        }
+        None
+    }
 }
 
 /// Implements [`ServerHook`] for [`CacheRequestHook`].
@@ -665,6 +988,9 @@ impl ServerHook for CacheRequestHook {
 
     /// Serves cached `GET`/`HEAD` responses directly on cache hit, or records cache key for [`CacheResponseHook`].
     ///
+    /// Consumes any [`StashedCacheHit`] resolved in [`CacheRequestHook::try_handle_sync`] to avoid
+    /// repeating cache key derivation, shard locking, and expiry checks on the hit path.
+    ///
     /// # Arguments
     ///
     /// - `Self` - Hook instance.
@@ -678,129 +1004,13 @@ impl ServerHook for CacheRequestHook {
         let Some(plugin) = CachePlugin::get() else {
             return Status::Continue;
         };
-        let req: &Request = ctx.get_request();
-        let is_get: bool = req.get_method().is_get();
-        let is_head: bool = !is_get && req.get_method().is_head();
-        if !is_get && !is_head {
-            return Status::Continue;
-        }
-        let config: &CacheConfig = plugin.get_config();
-        let has_auth: bool = config.get_bypass_authenticated()
-            && (req.get_headers().contains_key(AUTHORIZATION)
-                || req.get_headers().contains_key(COOKIE));
-        let req_cacheable: bool = if has_auth {
-            false
-        } else {
-            let (ok, _): (bool, Option<u64>) =
-                parse_cache_control(request_header_back(req, CACHE_CONTROL));
-            ok
-        };
-        if !req_cacheable || has_auth {
-            if config.get_emit_diagnostic_headers() {
-                ctx.get_mut_response()
-                    .set_header(HEADER_X_CACHE, X_CACHE_BYPASS);
-            }
-            return Status::Continue;
-        }
-        if let Some(local) = plugin.get_local_store() {
-            let (hit_entry, miss_key): (Option<(Arc<CacheEntry>, u64)>, Option<String>) = {
-                let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
-                match local.get_entry_sync(&key_cow) {
-                    Some(found) => (Some(found), None),
-                    None => (None, Some(key_cow.into_owned())),
-                }
-            };
-            if let Some((entry, now_ms)) = hit_entry {
-                let hit: &CachedValue = &entry.value;
-                let age_secs: u64 = now_ms.saturating_sub(hit.get_stored_at_ms()) / 1_000;
-                let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
-                let age_str: &str = format_u64_stack(age_secs, &mut age_buf);
-                let can_fast_wire: bool = is_get
-                    && ctx.get_request().get_version().is_http1_1()
-                    && ctx.get_response().get_headers().is_empty();
-                if can_fast_wire
-                    && let Some(wire_parts) = entry
-                        .wire_cache
-                        .get_or_init(|| build_cached_http11_wire(hit))
-                {
-                    if !config.get_emit_diagnostic_headers() {
-                        let _: Result<(), ResponseError> =
-                            stream.try_send(&wire_parts.without_diag).await;
-                        return Status::Reject;
-                    }
-                    let age_bytes: &[u8] = age_str.as_bytes();
-                    let prefix_len: usize = wire_parts.with_diag_prefix.len();
-                    let suffix_len: usize = wire_parts.with_diag_suffix.len();
-                    let total_len: usize = prefix_len + age_bytes.len() + suffix_len;
-                    if total_len <= CACHE_WIRE_FAST_STACK_CAP {
-                        let mut stack: [u8; CACHE_WIRE_FAST_STACK_CAP] =
-                            [0u8; CACHE_WIRE_FAST_STACK_CAP];
-                        stack[..prefix_len].copy_from_slice(&wire_parts.with_diag_prefix);
-                        stack[prefix_len..prefix_len + age_bytes.len()].copy_from_slice(age_bytes);
-                        stack[prefix_len + age_bytes.len()..total_len]
-                            .copy_from_slice(&wire_parts.with_diag_suffix);
-                        let _: Result<(), ResponseError> =
-                            stream.try_send(&stack[..total_len]).await;
-                    } else {
-                        let mut wire: Vec<u8> = Vec::with_capacity(total_len);
-                        wire.extend_from_slice(&wire_parts.with_diag_prefix);
-                        wire.extend_from_slice(age_bytes);
-                        wire.extend_from_slice(&wire_parts.with_diag_suffix);
-                        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
-                    }
-                    return Status::Reject;
-                }
-                let resp: &mut Response = ctx.get_mut_response();
-                resp.set_status_code(hit.get_status_code());
-                for (name, val) in hit.get_headers() {
-                    resp.set_header(name, val);
-                }
-                if config.get_emit_diagnostic_headers() {
-                    resp.set_header(HEADER_X_CACHE, X_CACHE_HIT)
-                        .set_header(AGE, age_str);
-                }
-                if is_head {
-                    resp.set_body(&[] as &[u8]);
-                } else {
-                    resp.set_body(hit.get_body().as_slice());
-                }
-                let wire: Vec<u8> = resp.build();
-                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
-                return Status::Reject;
-            }
-            if let Some(owned_key) = miss_key {
-                ctx.set_attribute(ATTR_HTTP_CACHE_KEY, owned_key);
-            }
-            return Status::Continue;
-        }
-        let key: String = build_http_cache_key_cow(ctx).into_owned();
-        if let Some(hit) = plugin.get_store().get(&key).await {
-            let age_secs: u64 = hit.age_secs();
-            let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
-            let age_str: &str = format_u64_stack(age_secs, &mut age_buf);
-            let resp: &mut Response = ctx.get_mut_response();
-            resp.set_status_code(hit.get_status_code());
-            for (name, val) in hit.get_headers() {
-                resp.set_header(name, val);
-            }
-            if config.get_emit_diagnostic_headers() {
-                resp.set_header(HEADER_X_CACHE, X_CACHE_HIT)
-                    .set_header(AGE, age_str);
-            }
-            if is_head {
-                resp.set_body(&[] as &[u8]);
-            } else {
-                resp.set_body(hit.get_body().as_slice());
-            }
-            let wire: Vec<u8> = resp.build();
-            let _: Result<(), ResponseError> = stream.try_send(&wire).await;
-            return Status::Reject;
-        }
-        ctx.set_attribute(ATTR_HTTP_CACHE_KEY, key);
-        Status::Continue
+        Self::handle_with(plugin, stream, ctx).await
     }
 
-    /// Synchronous fast path avoiding future construction when unconfigured, non-cacheable, or local-store miss.
+    /// Synchronous fast path avoiding future construction on bypasses/misses and stashing local cache hits.
+    ///
+    /// On a local cache hit, stashes the resolved `Arc<CacheEntry>` in `ctx` before returning `None`
+    /// so [`CacheRequestHook::handle`] writes the prebuilt wire directly with zero second lookup.
     ///
     /// # Arguments
     ///
@@ -815,38 +1025,117 @@ impl ServerHook for CacheRequestHook {
         let Some(plugin) = CachePlugin::get() else {
             return Some(Status::Continue);
         };
-        let req: &Request = ctx.get_request();
-        let is_get: bool = req.get_method().is_get();
-        let is_head: bool = !is_get && req.get_method().is_head();
-        if !is_get && !is_head {
-            return Some(Status::Continue);
-        }
-        let config: &CacheConfig = plugin.get_config();
-        let has_auth: bool = config.get_bypass_authenticated()
-            && (req.get_headers().contains_key(AUTHORIZATION)
-                || req.get_headers().contains_key(COOKIE));
-        let req_cacheable: bool = if has_auth {
-            false
-        } else {
-            let (ok, _): (bool, Option<u64>) =
-                parse_cache_control(request_header_back(req, CACHE_CONTROL));
-            ok
+        Self::try_handle_sync_with(plugin, ctx)
+    }
+}
+
+/// Inherent response-hook execution helpers for [`CacheResponseHook`].
+impl CacheResponseHook {
+    /// Executes the async response-caching hook against a specific [`CachePlugin`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&CachePlugin` - Target cache plugin.
+    /// - `&mut Context` - Request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    pub(crate) async fn handle_with(plugin: &CachePlugin, ctx: &mut Context) -> Status {
+        let Some(key) = take_cache_key(ctx) else {
+            return Status::Continue;
         };
-        if !req_cacheable || has_auth {
-            if config.get_emit_diagnostic_headers() {
-                ctx.get_mut_response()
-                    .set_header(HEADER_X_CACHE, X_CACHE_BYPASS);
+        let config: &CacheConfig = plugin.get_config();
+        let resp: &Response = ctx.get_response();
+        let status: usize = resp.get_status_code();
+        let body_len: usize = resp.get_body().len();
+        if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
+            let (cc_ok, ttl_override): (bool, Option<u64>) =
+                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
+            let vary_star: bool =
+                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim_ascii() == "*");
+            if cc_ok && !vary_star {
+                let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
+                if ttl_ms > 0 {
+                    let mut headers: Vec<(String, String)> =
+                        Vec::with_capacity(resp.get_headers().len());
+                    for (name, values) in resp.get_headers() {
+                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
+                            && !name.eq_ignore_ascii_case(AGE)
+                            && let Some(last) = values.back()
+                        {
+                            headers.push((name.clone(), last.clone()));
+                        }
+                    }
+                    let cached: CachedValue =
+                        CachedValue::new(status, headers, resp.get_body().clone());
+                    if let Some(local) = plugin.get_local_store() {
+                        local.put_sync(key, cached, ttl_ms);
+                    } else {
+                        plugin.get_store().put(key, cached, ttl_ms).await;
+                    }
+                }
             }
+        }
+        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
+            ctx.get_mut_response()
+                .set_header(HEADER_X_CACHE, X_CACHE_MISS);
+        }
+        Status::Continue
+    }
+
+    /// Executes the synchronous response-caching fast path against a specific [`CachePlugin`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&CachePlugin` - Target cache plugin.
+    /// - `&mut Context` - Request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when handled synchronously, or `None` for async stores.
+    #[inline(always)]
+    pub(crate) fn try_handle_sync_with(plugin: &CachePlugin, ctx: &mut Context) -> Option<Status> {
+        if ctx.get_attributes().is_empty() {
             return Some(Status::Continue);
         }
-        if let Some(local) = plugin.get_local_store() {
-            let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
-            if local.get_entry_sync(&key_cow).is_none() {
-                ctx.set_attribute(ATTR_HTTP_CACHE_KEY, key_cow.into_owned());
-                return Some(Status::Continue);
+        let local: &ShardedMemoryCache = plugin.get_local_store()?;
+        let Some(key) = take_cache_key(ctx) else {
+            return Some(Status::Continue);
+        };
+        let config: &CacheConfig = plugin.get_config();
+        let resp: &Response = ctx.get_response();
+        let status: usize = resp.get_status_code();
+        let body_len: usize = resp.get_body().len();
+        if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
+            let (cc_ok, ttl_override): (bool, Option<u64>) =
+                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
+            let vary_star: bool =
+                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim_ascii() == "*");
+            if cc_ok && !vary_star {
+                let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
+                if ttl_ms > 0 {
+                    let mut headers: Vec<(String, String)> =
+                        Vec::with_capacity(resp.get_headers().len());
+                    for (name, values) in resp.get_headers() {
+                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
+                            && !name.eq_ignore_ascii_case(AGE)
+                            && let Some(last) = values.back()
+                        {
+                            headers.push((name.clone(), last.clone()));
+                        }
+                    }
+                    let cached: CachedValue =
+                        CachedValue::new(status, headers, resp.get_body().clone());
+                    local.put_sync(key, cached, ttl_ms);
+                }
             }
         }
-        None
+        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
+            ctx.get_mut_response()
+                .set_header(HEADER_X_CACHE, X_CACHE_MISS);
+        }
+        Some(Status::Continue)
     }
 }
 
@@ -882,46 +1171,7 @@ impl ServerHook for CacheResponseHook {
         let Some(plugin) = CachePlugin::get() else {
             return Status::Continue;
         };
-        let Some(key) = ctx.try_get_attribute::<String, _>(ATTR_HTTP_CACHE_KEY) else {
-            return Status::Continue;
-        };
-        let config: &CacheConfig = plugin.get_config();
-        let resp: &Response = ctx.get_response();
-        let status: usize = resp.get_status_code();
-        let body_len: usize = resp.get_body().len();
-        if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
-            let (cc_ok, ttl_override): (bool, Option<u64>) =
-                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
-            let vary_star: bool =
-                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim() == "*");
-            if cc_ok && !vary_star {
-                let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
-                if ttl_ms > 0 {
-                    let mut headers: Vec<(String, String)> =
-                        Vec::with_capacity(resp.get_headers().len());
-                    for (name, values) in resp.get_headers() {
-                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
-                            && !name.eq_ignore_ascii_case(AGE)
-                            && let Some(last) = values.back()
-                        {
-                            headers.push((name.clone(), last.clone()));
-                        }
-                    }
-                    let cached: CachedValue =
-                        CachedValue::new(status, headers, resp.get_body().clone());
-                    if let Some(local) = plugin.get_local_store() {
-                        local.put_sync(key, cached, ttl_ms);
-                    } else {
-                        plugin.get_store().put(key, cached, ttl_ms).await;
-                    }
-                }
-            }
-        }
-        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
-            ctx.get_mut_response()
-                .set_header(HEADER_X_CACHE, X_CACHE_MISS);
-        }
-        Status::Continue
+        Self::handle_with(plugin, ctx).await
     }
 
     /// Synchronous fast path for unconfigured, unkeyed, or local-store cache fills.
@@ -939,42 +1189,6 @@ impl ServerHook for CacheResponseHook {
         let Some(plugin) = CachePlugin::get() else {
             return Some(Status::Continue);
         };
-        let Some(key) = ctx.try_get_attribute::<String, _>(ATTR_HTTP_CACHE_KEY) else {
-            return Some(Status::Continue);
-        };
-        let local: &ShardedMemoryCache = plugin.get_local_store()?;
-        let config: &CacheConfig = plugin.get_config();
-        let resp: &Response = ctx.get_response();
-        let status: usize = resp.get_status_code();
-        let body_len: usize = resp.get_body().len();
-        if status == HttpStatus::Ok.code() && body_len <= config.get_max_entry_bytes() {
-            let (cc_ok, ttl_override): (bool, Option<u64>) =
-                parse_cache_control(response_header_back(resp, CACHE_CONTROL));
-            let vary_star: bool =
-                response_header_back(resp, VARY).is_some_and(|val: &str| val.trim() == "*");
-            if cc_ok && !vary_star {
-                let ttl_ms: u64 = ttl_override.unwrap_or(config.get_default_ttl_ms());
-                if ttl_ms > 0 {
-                    let mut headers: Vec<(String, String)> =
-                        Vec::with_capacity(resp.get_headers().len());
-                    for (name, values) in resp.get_headers() {
-                        if !name.eq_ignore_ascii_case(HEADER_X_CACHE)
-                            && !name.eq_ignore_ascii_case(AGE)
-                            && let Some(last) = values.back()
-                        {
-                            headers.push((name.clone(), last.clone()));
-                        }
-                    }
-                    let cached: CachedValue =
-                        CachedValue::new(status, headers, resp.get_body().clone());
-                    local.put_sync(key, cached, ttl_ms);
-                }
-            }
-        }
-        if config.get_emit_diagnostic_headers() && !ctx.get_response().has_header(HEADER_X_CACHE) {
-            ctx.get_mut_response()
-                .set_header(HEADER_X_CACHE, X_CACHE_MISS);
-        }
-        Some(Status::Continue)
+        Self::try_handle_sync_with(plugin, ctx)
     }
 }

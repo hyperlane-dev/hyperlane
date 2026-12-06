@@ -5,19 +5,22 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with body extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with body extraction.
 pub(crate) fn request_body_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_body: MultiRequestBodyData = parse_macro_input!(attr as MultiRequestBodyData);
+) -> proc_macro2::TokenStream {
+    let multi_body: MultiRequestBodyData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_body
@@ -40,20 +43,22 @@ pub(crate) fn request_body_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with JSON parsing.
+/// - `proc_macro2::TokenStream` - The expanded token stream with JSON parsing.
 pub(crate) fn request_body_json_result_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_body_json: MultiRequestBodyJsonData =
-        parse_macro_input!(attr as MultiRequestBodyJsonData);
+) -> proc_macro2::TokenStream {
+    let multi_body_json: MultiRequestBodyJsonData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_body_json.params.iter().map(|(variable, type_name): &(Ident, Type)| {
             quote! {
@@ -71,20 +76,22 @@ pub(crate) fn request_body_json_result_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with JSON parsing.
+/// - `proc_macro2::TokenStream` - The expanded token stream with JSON parsing.
 pub(crate) fn request_body_json_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_body_json: MultiRequestBodyJsonData =
-        parse_macro_input!(attr as MultiRequestBodyJsonData);
+) -> proc_macro2::TokenStream {
+    let multi_body_json: MultiRequestBodyJsonData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_body_json.params.iter().map(|(variable, type_name): &(Ident, Type)| {
             quote! {
@@ -126,23 +133,23 @@ fn try_preformat_external_attr_key(key_expr: &Expr) -> Option<String> {
     Some(format!("External(\"{raw}\")"))
 }
 
-/// Lowers a compile-time string literal header key to lowercase to hit the O(1) lookup path.
+/// Lowers string literal header keys at compile time and reports whether the key is already lowercase.
 ///
 /// # Arguments
 ///
-/// - `&Expr` - Candidate header key expression.
+/// - `&Expr` - The header key expression.
 ///
 /// # Returns
 ///
-/// - `proc_macro2::TokenStream` - Lowercased string literal or original expression tokens.
-fn lower_header_key_tokens(key_expr: &Expr) -> proc_macro2::TokenStream {
+/// - `(proc_macro2::TokenStream, bool)` - Lowercased tokens and `true` when guaranteed lowercase.
+fn lower_header_key_tokens(key_expr: &Expr) -> (proc_macro2::TokenStream, bool) {
     if let Expr::Lit(expr_lit) = key_expr
         && let Lit::Str(lit_str) = &expr_lit.lit
     {
         let lowered: String = lit_str.value().to_ascii_lowercase();
-        return quote! { #lowered };
+        return (quote! { #lowered }, true);
     }
-    quote! { #key_expr }
+    (quote! { #key_expr }, false)
 }
 
 /// Gets request attribute by key and assigns to specified variable.
@@ -150,19 +157,22 @@ fn lower_header_key_tokens(key_expr: &Expr) -> proc_macro2::TokenStream {
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with attribute extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with attribute extraction.
 pub(crate) fn try_get_attribute_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_attr: MultiAttributeData = parse_macro_input!(attr as MultiAttributeData);
+) -> proc_macro2::TokenStream {
+    let multi_attr: MultiAttributeData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_attr
             .params
@@ -196,19 +206,22 @@ pub(crate) fn try_get_attribute_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with attribute extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with attribute extraction.
 pub(crate) fn attribute_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_attr: MultiAttributeData = parse_macro_input!(attr as MultiAttributeData);
+) -> proc_macro2::TokenStream {
+    let multi_attr: MultiAttributeData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_attr
             .params
@@ -243,19 +256,22 @@ pub(crate) fn attribute_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with attributes extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with attributes extraction.
 pub(crate) fn attributes_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_attrs: MultiAttributesData = parse_macro_input!(attr as MultiAttributesData);
+) -> proc_macro2::TokenStream {
+    let multi_attrs: MultiAttributesData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_attrs.variables.iter().map(|variable: &Ident| {
@@ -274,19 +290,22 @@ pub(crate) fn attributes_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with panic data extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with panic data extraction.
 pub(crate) fn try_get_task_panic_data_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_task_panic_data: MultiPanicData = parse_macro_input!(attr as MultiPanicData);
+) -> proc_macro2::TokenStream {
+    let multi_task_panic_data: MultiPanicData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_task_panic_data.variables.iter().map(|variable: &Ident| {
             quote! {
@@ -304,19 +323,22 @@ pub(crate) fn try_get_task_panic_data_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with panic data extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with panic data extraction.
 pub(crate) fn task_panic_data_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_task_panic_data: MultiPanicData = parse_macro_input!(attr as MultiPanicData);
+) -> proc_macro2::TokenStream {
+    let multi_task_panic_data: MultiPanicData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_task_panic_data
             .variables
@@ -338,19 +360,22 @@ pub(crate) fn task_panic_data_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with request error data extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with request error data extraction.
 pub(crate) fn try_get_request_error_data_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_error_data: MultiRequestErrorData = parse_macro_input!(attr as MultiRequestErrorData);
+) -> proc_macro2::TokenStream {
+    let multi_error_data: MultiRequestErrorData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_error_data.variables.iter().map(|variable: &Ident| {
             quote! {
@@ -368,19 +393,22 @@ pub(crate) fn try_get_request_error_data_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with request error data extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with request error data extraction.
 pub(crate) fn request_error_data_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_error_data: MultiRequestErrorData = parse_macro_input!(attr as MultiRequestErrorData);
+) -> proc_macro2::TokenStream {
+    let multi_error_data: MultiRequestErrorData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_error_data
             .variables
@@ -402,19 +430,22 @@ pub(crate) fn request_error_data_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with route param extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with route param extraction.
 pub(crate) fn try_get_route_param_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_param: MultiRouteParamData = parse_macro_input!(attr as MultiRouteParamData);
+) -> proc_macro2::TokenStream {
+    let multi_param: MultiRouteParamData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_param
             .params
@@ -436,19 +467,22 @@ pub(crate) fn try_get_route_param_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with route param extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with route param extraction.
 pub(crate) fn route_param_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_param: MultiRouteParamData = parse_macro_input!(attr as MultiRouteParamData);
+) -> proc_macro2::TokenStream {
+    let multi_param: MultiRouteParamData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_param
             .params
@@ -470,19 +504,22 @@ pub(crate) fn route_param_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with route params extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with route params extraction.
 pub(crate) fn route_params_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_route_params: MultiRouteParamsData = parse_macro_input!(attr as MultiRouteParamsData);
+) -> proc_macro2::TokenStream {
+    let multi_route_params: MultiRouteParamsData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_route_params
@@ -505,19 +542,22 @@ pub(crate) fn route_params_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with query param extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with query param extraction.
 pub(crate) fn try_get_request_query_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_query: MultiQueryData = parse_macro_input!(attr as MultiQueryData);
+) -> proc_macro2::TokenStream {
+    let multi_query: MultiQueryData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_query.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
@@ -535,19 +575,22 @@ pub(crate) fn try_get_request_query_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with query param extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with query param extraction.
 pub(crate) fn request_query_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_query: MultiQueryData = parse_macro_input!(attr as MultiQueryData);
+) -> proc_macro2::TokenStream {
+    let multi_query: MultiQueryData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_query.params.iter().map(|(key_name, variable): &(Expr, Ident)| {
             quote! {
@@ -565,19 +608,22 @@ pub(crate) fn request_query_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with query params extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with query params extraction.
 pub(crate) fn request_querys_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_querys: MultiQuerysData = parse_macro_input!(attr as MultiQuerysData);
+) -> proc_macro2::TokenStream {
+    let multi_querys: MultiQuerysData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_querys.variables.iter().map(|variable: &Ident| {
@@ -596,27 +642,41 @@ pub(crate) fn request_querys_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with header extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with header extraction.
 pub(crate) fn try_get_request_header_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_header: MultiHeaderData = parse_macro_input!(attr as MultiHeaderData);
+) -> proc_macro2::TokenStream {
+    let multi_header: MultiHeaderData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_header
             .params
             .iter()
             .map(|(key_name, variable): &(Expr, Ident)| {
-                let lowered: proc_macro2::TokenStream = lower_header_key_tokens(key_name);
-                quote! {
-                    let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#lowered);
+                let (lowered, is_static_lower): (proc_macro2::TokenStream, bool) =
+                    lower_header_key_tokens(key_name);
+                if is_static_lower {
+                    quote! {
+                        let #variable: Option<::std::string::String> = #context
+                            .get_request()
+                            .get_headers()
+                            .get(#lowered)
+                            .and_then(|__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| __hyperlane_vals.back().cloned());
+                    }
+                } else {
+                    quote! {
+                        let #variable: Option<::std::string::String> = #context.get_request().try_get_header_back(#lowered);
+                    }
                 }
             })
             .collect();
@@ -631,27 +691,42 @@ pub(crate) fn try_get_request_header_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with header extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with header extraction.
 pub(crate) fn request_header_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_header: MultiHeaderData = parse_macro_input!(attr as MultiHeaderData);
+) -> proc_macro2::TokenStream {
+    let multi_header: MultiHeaderData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let statements: Vec<proc_macro2::TokenStream> = multi_header
             .params
             .iter()
             .map(|(key_name, variable): &(Expr, Ident)| {
-                let lowered: proc_macro2::TokenStream = lower_header_key_tokens(key_name);
-                quote! {
-                    let #variable: ::std::string::String = #context.get_request().get_header_back(#lowered);
+                let (lowered, is_static_lower): (proc_macro2::TokenStream, bool) =
+                    lower_header_key_tokens(key_name);
+                if is_static_lower {
+                    quote! {
+                        let #variable: ::std::string::String = #context
+                            .get_request()
+                            .get_headers()
+                            .get(#lowered)
+                            .and_then(|__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| __hyperlane_vals.back().cloned())
+                            .unwrap();
+                    }
+                } else {
+                    quote! {
+                        let #variable: ::std::string::String = #context.get_request().get_header_back(#lowered);
+                    }
                 }
             })
             .collect();
@@ -666,19 +741,22 @@ pub(crate) fn request_header_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with headers extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with headers extraction.
 pub(crate) fn request_headers_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_headers: MultiHeadersData = parse_macro_input!(attr as MultiHeadersData);
+) -> proc_macro2::TokenStream {
+    let multi_headers: MultiHeadersData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_headers.variables.iter().map(|variable: &Ident| {
@@ -697,48 +775,68 @@ pub(crate) fn request_headers_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with cookie extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with cookie extraction.
 pub(crate) fn try_get_request_cookie_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_cookie: MultiCookieData = parse_macro_input!(attr as MultiCookieData);
+) -> proc_macro2::TokenStream {
+    let multi_cookie: MultiCookieData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         if multi_cookie.params.len() >= 2 {
-            let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+            let count: usize = multi_cookie.params.len();
+            let key_inits: Vec<proc_macro2::TokenStream> = multi_cookie
                 .params
                 .iter()
-                .map(|(key_name, variable): &(Expr, Ident)| {
+                .map(|(key_name, _): &(Expr, Ident)| {
+                    quote! { ::core::convert::AsRef::<str>::as_ref(&#key_name) }
+                })
+                .collect();
+            let bindings: Vec<proc_macro2::TokenStream> = multi_cookie
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, variable)): (usize, &(Expr, Ident))| {
                     quote! {
-                        let #variable: Option<::std::string::String> =
-                            __hyperlane_cookie_values.and_then(
-                                |__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| {
-                                    let __hyperlane_key: &str =
-                                        ::core::convert::AsRef::<str>::as_ref(&#key_name);
-                                    for __hyperlane_hdr in __hyperlane_vals {
-                                        if let Some(__hyperlane_found) =
-                                            ::hyperlane::Cookie::find_value(__hyperlane_hdr, __hyperlane_key)
-                                        {
-                                            return Some(::std::borrow::ToOwned::to_owned(__hyperlane_found));
-                                        }
-                                    }
-                                    None
-                                },
-                            );
+                        let #variable: Option<::std::string::String> = __hyperlane_cookie_slots[#idx].take();
                     }
                 })
                 .collect();
             return quote! {
-                let __hyperlane_cookie_values: Option<&::std::collections::VecDeque<::std::string::String>> =
-                    #context.get_request().get_headers().get(::hyperlane::COOKIE);
-                #(#statements)*
+                let mut __hyperlane_cookie_slots: [Option<::std::string::String>; #count] =
+                    [const { None }; #count];
+                if let Some(__hyperlane_vals) = #context.get_request().get_headers().get(::hyperlane::COOKIE) {
+                    let __hyperlane_keys: [&str; #count] = [#(#key_inits),*];
+                    let mut __hyperlane_remaining: usize = #count;
+                    for __hyperlane_hdr in __hyperlane_vals {
+                        let __hyperlane_found: [Option<&str>; #count] =
+                            ::hyperlane::Cookie::find_values(__hyperlane_hdr, __hyperlane_keys);
+                        let mut __hyperlane_k_idx: usize = 0;
+                        while __hyperlane_k_idx < #count {
+                            if __hyperlane_cookie_slots[__hyperlane_k_idx].is_none()
+                                && let Some(__hyperlane_val) = __hyperlane_found[__hyperlane_k_idx]
+                            {
+                                __hyperlane_cookie_slots[__hyperlane_k_idx] =
+                                    Some(::std::borrow::ToOwned::to_owned(__hyperlane_val));
+                                __hyperlane_remaining -= 1;
+                            }
+                            __hyperlane_k_idx += 1;
+                        }
+                        if __hyperlane_remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+                #(#bindings)*
             };
         }
         let statements: Vec<proc_macro2::TokenStream> = multi_cookie
@@ -761,50 +859,68 @@ pub(crate) fn try_get_request_cookie_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with cookie extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with cookie extraction.
 pub(crate) fn request_cookie_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_cookie: MultiCookieData = parse_macro_input!(attr as MultiCookieData);
+) -> proc_macro2::TokenStream {
+    let multi_cookie: MultiCookieData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         if multi_cookie.params.len() >= 2 {
-            let statements: Vec<proc_macro2::TokenStream> = multi_cookie
+            let count: usize = multi_cookie.params.len();
+            let key_inits: Vec<proc_macro2::TokenStream> = multi_cookie
                 .params
                 .iter()
-                .map(|(key_name, variable): &(Expr, Ident)| {
+                .map(|(key_name, _): &(Expr, Ident)| {
+                    quote! { ::core::convert::AsRef::<str>::as_ref(&#key_name) }
+                })
+                .collect();
+            let bindings: Vec<proc_macro2::TokenStream> = multi_cookie
+                .params
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, variable)): (usize, &(Expr, Ident))| {
                     quote! {
-                        let #variable: ::std::string::String =
-                            __hyperlane_cookie_values
-                                .and_then(
-                                    |__hyperlane_vals: &::std::collections::VecDeque<::std::string::String>| {
-                                        let __hyperlane_key: &str =
-                                            ::core::convert::AsRef::<str>::as_ref(&#key_name);
-                                        for __hyperlane_hdr in __hyperlane_vals {
-                                            if let Some(__hyperlane_found) =
-                                                ::hyperlane::Cookie::find_value(__hyperlane_hdr, __hyperlane_key)
-                                            {
-                                                return Some(::std::borrow::ToOwned::to_owned(__hyperlane_found));
-                                            }
-                                        }
-                                        None
-                                    },
-                                )
-                                .unwrap();
+                        let #variable: ::std::string::String = __hyperlane_cookie_slots[#idx].take().unwrap_or_default();
                     }
                 })
                 .collect();
             return quote! {
-                let __hyperlane_cookie_values: Option<&::std::collections::VecDeque<::std::string::String>> =
-                    #context.get_request().get_headers().get(::hyperlane::COOKIE);
-                #(#statements)*
+                let mut __hyperlane_cookie_slots: [Option<::std::string::String>; #count] =
+                    [const { None }; #count];
+                if let Some(__hyperlane_vals) = #context.get_request().get_headers().get(::hyperlane::COOKIE) {
+                    let __hyperlane_keys: [&str; #count] = [#(#key_inits),*];
+                    let mut __hyperlane_remaining: usize = #count;
+                    for __hyperlane_hdr in __hyperlane_vals {
+                        let __hyperlane_found: [Option<&str>; #count] =
+                            ::hyperlane::Cookie::find_values(__hyperlane_hdr, __hyperlane_keys);
+                        let mut __hyperlane_k_idx: usize = 0;
+                        while __hyperlane_k_idx < #count {
+                            if __hyperlane_cookie_slots[__hyperlane_k_idx].is_none()
+                                && let Some(__hyperlane_val) = __hyperlane_found[__hyperlane_k_idx]
+                            {
+                                __hyperlane_cookie_slots[__hyperlane_k_idx] =
+                                    Some(::std::borrow::ToOwned::to_owned(__hyperlane_val));
+                                __hyperlane_remaining -= 1;
+                            }
+                            __hyperlane_k_idx += 1;
+                        }
+                        if __hyperlane_remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+                #(#bindings)*
             };
         }
         let statements: Vec<proc_macro2::TokenStream> = multi_cookie
@@ -827,31 +943,36 @@ pub(crate) fn request_cookie_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with cookies extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with cookies extraction.
 pub(crate) fn request_cookies_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_cookies: MultiCookiesData = parse_macro_input!(attr as MultiCookiesData);
+) -> proc_macro2::TokenStream {
+    let multi_cookies: MultiCookiesData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
-        let statements: Vec<proc_macro2::TokenStream> = multi_cookies
-            .variables
+        let first: &Ident = &multi_cookies.first;
+        let clones: Vec<proc_macro2::TokenStream> = multi_cookies
+            .rest
             .iter()
             .map(|variable: &Ident| {
                 quote! {
-                    let #variable: ::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #context.get_request().get_cookies();
+                    let #variable: ::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #first.clone();
                 }
             })
             .collect();
         quote! {
-            #(#statements)*
+            let #first: ::hyperlane::HashMapXxHash3_64<::std::string::String, ::std::string::String> = #context.get_request().get_cookies();
+            #(#clones)*
         }
     })
 }
@@ -861,20 +982,22 @@ pub(crate) fn request_cookies_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with version extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with version extraction.
 pub(crate) fn request_version_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_version: MultiRequestVersionData =
-        parse_macro_input!(attr as MultiRequestVersionData);
+) -> proc_macro2::TokenStream {
+    let multi_version: MultiRequestVersionData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_version.variables.iter().map(|variable: &Ident| {
@@ -893,19 +1016,22 @@ pub(crate) fn request_version_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with path extraction.
+/// - `proc_macro2::TokenStream` - The expanded token stream with path extraction.
 pub(crate) fn request_path_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_path: MultiRequestPathData = parse_macro_input!(attr as MultiRequestPathData);
+) -> proc_macro2::TokenStream {
+    let multi_path: MultiRequestPathData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let new_context: proc_macro2::TokenStream = leak_context(false, context);
         let statements: Vec<proc_macro2::TokenStream> = multi_path

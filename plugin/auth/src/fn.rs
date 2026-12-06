@@ -423,6 +423,33 @@ pub(crate) fn sha256_finish_words_sw(
     state
 }
 
+/// Compresses all 64-byte chunks of `data` using hardware or software SHA-256 according to `use_hw`.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Initial or precomputed SHA-256 state.
+/// - `u64` - Number of message bytes already compressed into `init_state`.
+/// - `&[u8]` - Remaining message bytes to hash.
+/// - `bool` - Whether ARMv8 hardware SHA-256 instructions are available.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit SHA-256 digest.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) fn sha256_finish_from_dispatch(
+    init_state: [u32; 8],
+    prefix_bytes: u64,
+    data: &[u8],
+    use_hw: bool,
+) -> [u8; 32] {
+    if use_hw {
+        unsafe { sha256_finish_from_aarch64(init_state, prefix_bytes, data) }
+    } else {
+        sha256_words_to_bytes(sha256_finish_words_sw(init_state, prefix_bytes, data))
+    }
+}
+
 /// Compresses all 64-byte chunks of `data` followed by FIPS 180-4 padding from `init_state` and `prefix_bytes`.
 ///
 /// # Arguments
@@ -437,10 +464,13 @@ pub(crate) fn sha256_finish_words_sw(
 #[inline]
 pub(crate) fn sha256_finish_from(init_state: [u32; 8], prefix_bytes: u64, data: &[u8]) -> [u8; 32] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if has_aarch64_sha2() {
-        return unsafe { sha256_finish_from_aarch64(init_state, prefix_bytes, data) };
+    {
+        sha256_finish_from_dispatch(init_state, prefix_bytes, data, has_aarch64_sha2())
     }
-    sha256_words_to_bytes(sha256_finish_words_sw(init_state, prefix_bytes, data))
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        sha256_words_to_bytes(sha256_finish_words_sw(init_state, prefix_bytes, data))
+    }
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest of `data`.
@@ -689,6 +719,23 @@ pub(crate) fn sha256_compress_sw(state: &mut [u32; 8], block: &[u8; 64]) {
     sha256_compress_words_sw(state, w);
 }
 
+/// Compresses one 64-byte SHA-256 block into `state` using hardware or software according to `use_hw`.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running hash state.
+/// - `&[u8; 64]` - Input block.
+/// - `bool` - Whether ARMv8 hardware SHA-256 instructions are available.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) fn sha256_compress_dispatch(state: &mut [u32; 8], block: &[u8; 64], use_hw: bool) {
+    if use_hw {
+        unsafe { sha256_compress_aarch64(state, block) };
+    } else {
+        sha256_compress_sw(state, block);
+    }
+}
+
 /// Compresses one 64-byte SHA-256 block into `state`, dispatching to hardware crypto when available.
 ///
 /// # Arguments
@@ -698,11 +745,34 @@ pub(crate) fn sha256_compress_sw(state: &mut [u32; 8], block: &[u8; 64]) {
 #[inline]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if has_aarch64_sha2() {
-        unsafe { sha256_compress_aarch64(state, block) };
-        return;
+    {
+        sha256_compress_dispatch(state, block, has_aarch64_sha2());
     }
-    sha256_compress_sw(state, block);
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        sha256_compress_sw(state, block);
+    }
+}
+
+/// Computes the RFC 4231 HMAC-SHA256 tag using hardware or software according to `use_hw`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Secret key bytes.
+/// - `&[u8]` - Input message bytes.
+/// - `bool` - Whether ARMv8 hardware SHA-256 instructions are available.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) fn hmac_sha256_dispatch(key: &[u8], data: &[u8], use_hw: bool) -> [u8; 32] {
+    if use_hw {
+        unsafe { hmac_sha256_oneshot_aarch64(key, data) }
+    } else {
+        HmacSha256Key::new(key).mac_sw(data)
+    }
 }
 
 /// Computes the RFC 4231 HMAC-SHA256 tag of `data` under `key` with zero heap allocations.
@@ -718,10 +788,13 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 #[inline]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if has_aarch64_sha2() {
-        return unsafe { hmac_sha256_oneshot_aarch64(key, data) };
+    {
+        hmac_sha256_dispatch(key, data, has_aarch64_sha2())
     }
-    HmacSha256Key::new(key).mac(data)
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        HmacSha256Key::new(key).mac(data)
+    }
 }
 
 /// Compares two byte slices in constant time with respect to their contents.
@@ -876,8 +949,8 @@ pub(crate) fn decode_base64url_32(input: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out: [u8; 32] = [0u8; 32];
-    let written: usize = decode_base64_into(trimmed, &BASE64URL_DECODE_TABLE, &mut out)?;
-    if written == 32 { Some(out) } else { None }
+    let _: usize = decode_base64_into(trimmed, &BASE64URL_DECODE_TABLE, &mut out)?;
+    Some(out)
 }
 
 /// Decodes unpadded (or padded) base64 / base64url text into raw bytes.
@@ -936,6 +1009,322 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     decode_base64_inner(input, false)
 }
 
+/// Returns a cloned preallocated rejection marker token for `kind` without heap allocation.
+///
+/// # Arguments
+///
+/// - `AuthRejectKind` - Rejection HTTP category (`401` or `403`).
+///
+/// # Returns
+///
+/// - `ArcAnySendSync` - Shared static marker token.
+#[inline(always)]
+pub(crate) fn auth_reject_token(kind: AuthRejectKind) -> ArcAnySendSync {
+    match kind {
+        AuthRejectKind::Unauthorized => Arc::clone(
+            AUTH_REJECT_401_TOKEN
+                .get_or_init(|| Arc::new(AuthRejectKind::Unauthorized) as ArcAnySendSync),
+        ),
+        AuthRejectKind::Forbidden => Arc::clone(
+            AUTH_REJECT_403_TOKEN
+                .get_or_init(|| Arc::new(AuthRejectKind::Forbidden) as ArcAnySendSync),
+        ),
+    }
+}
+
+/// Advances `pos` past any RFC 8259 JSON ASCII whitespace bytes.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First non-whitespace offset (or `bytes.len()`).
+#[inline(always)]
+pub(crate) fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
+    let len: usize = bytes.len();
+    while pos < len {
+        let b: u8 = bytes[pos];
+        if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Parses an unescaped printable-ASCII JSON string literal starting at `pos`.
+///
+/// Returns `None` if an escape sequence, non-ASCII byte, or invalid syntax is encountered so the
+/// caller falls back to full `serde_json` parsing.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input slice.
+/// - `usize` - Starting byte offset expected to point at `"`.
+///
+/// # Returns
+///
+/// - `Option<(&[u8], usize)>` - Borrowed raw ASCII slice and next offset past closing `"`.
+#[inline(always)]
+pub(crate) fn parse_json_plain_ascii(bytes: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+    if *bytes.get(pos)? != ASCII_QUOTE {
+        return None;
+    }
+    let start: usize = pos + 1;
+    let mut cur: usize = start;
+    let len: usize = bytes.len();
+    while cur < len {
+        let b: u8 = bytes[cur];
+        if b == ASCII_QUOTE {
+            return Some((&bytes[start..cur], cur + 1));
+        }
+        if !(ASCII_SPACE..ASCII_DEL).contains(&b) || b == ASCII_BACKSLASH {
+            return None;
+        }
+        cur += 1;
+    }
+    None
+}
+
+/// Parses an unsigned RFC 8259 JSON integer (`0` or `[1-9][0-9]*`) into `u64`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input slice.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `Option<(u64, usize)>` - Parsed integer value and next byte offset, or `None` to fall back.
+#[inline(always)]
+pub(crate) fn parse_json_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let first: u8 = *bytes.get(pos)?;
+    if !(ASCII_ZERO..=ASCII_NINE).contains(&first) {
+        return None;
+    }
+    let mut cur: usize = pos + 1;
+    if first == ASCII_ZERO {
+        if let Some(&next) = bytes.get(cur)
+            && (ASCII_ZERO..=ASCII_NINE).contains(&next)
+        {
+            return None;
+        }
+        return Some((0, cur));
+    }
+    let mut acc: u64 = u64::from(first - ASCII_ZERO);
+    let len: usize = bytes.len();
+    while cur < len {
+        let b: u8 = bytes[cur];
+        if !(ASCII_ZERO..=ASCII_NINE).contains(&b) {
+            break;
+        }
+        acc = acc
+            .checked_mul(10)?
+            .checked_add(u64::from(b - ASCII_ZERO))?;
+        cur += 1;
+    }
+    Some((acc, cur))
+}
+
+/// Parses a JSON array of unescaped ASCII role strings starting at `[`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON input slice.
+/// - `usize` - Starting byte offset expected to point at `[`.
+///
+/// # Returns
+///
+/// - `Option<(Vec<String>, usize)>` - Parsed role vector and next offset past `]`.
+#[inline]
+pub(crate) fn parse_json_ascii_roles(bytes: &[u8], pos: usize) -> Option<(Vec<String>, usize)> {
+    if *bytes.get(pos)? != ASCII_LBRACKET {
+        return None;
+    }
+    let mut cur: usize = skip_json_ws(bytes, pos + 1);
+    let mut roles: Vec<String> = Vec::new();
+    if *bytes.get(cur)? == ASCII_RBRACKET {
+        return Some((roles, cur + 1));
+    }
+    loop {
+        let (role_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, cur)?;
+        let role_str: &str = from_utf8(role_bytes).ok()?;
+        roles.push(role_str.to_owned());
+        cur = skip_json_ws(bytes, next);
+        let delim: u8 = *bytes.get(cur)?;
+        if delim == ASCII_COMMA {
+            cur = skip_json_ws(bytes, cur + 1);
+        } else if delim == ASCII_RBRACKET {
+            return Some((roles, cur + 1));
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Fast single-pass parser for standard unescaped ASCII [`JwtClaims`] JSON payloads.
+///
+/// Returns `None` on custom `extra` claims, escapes, `null` values, non-ASCII text, or malformed
+/// JSON so the caller falls back seamlessly to `serde_json::from_slice`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Decoded JWT payload JSON bytes.
+///
+/// # Returns
+///
+/// - `Option<JwtClaims>` - Parsed claims on fast-path hit, or `None` to use `serde_json`.
+#[inline]
+pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
+    let mut pos: usize = skip_json_ws(bytes, 0);
+    if *bytes.get(pos)? != ASCII_LBRACE {
+        return None;
+    }
+    pos = skip_json_ws(bytes, pos + 1);
+    if *bytes.get(pos)? == ASCII_RBRACE {
+        return None;
+    }
+    let mut seen: u8 = 0;
+    let mut sub: Option<String> = None;
+    let mut iss: Option<String> = None;
+    let mut aud: Option<String> = None;
+    let mut exp: Option<u64> = None;
+    let mut nbf: Option<u64> = None;
+    let mut iat: Option<u64> = None;
+    let mut jti: Option<String> = None;
+    let mut roles: Vec<String> = Vec::new();
+    loop {
+        let (key_bytes, after_key): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
+        pos = skip_json_ws(bytes, after_key);
+        if *bytes.get(pos)? != ASCII_COLON {
+            return None;
+        }
+        pos = skip_json_ws(bytes, pos + 1);
+        match key_bytes {
+            CLAIM_BYTES_SUB => {
+                if (seen & CLAIM_BIT_SUB) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_SUB;
+                let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
+                sub = Some(from_utf8(val_bytes).ok()?.to_owned());
+                pos = next;
+            }
+            CLAIM_BYTES_ISS => {
+                if (seen & CLAIM_BIT_ISS) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_ISS;
+                let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
+                iss = Some(from_utf8(val_bytes).ok()?.to_owned());
+                pos = next;
+            }
+            CLAIM_BYTES_AUD => {
+                if (seen & CLAIM_BIT_AUD) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_AUD;
+                let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
+                aud = Some(from_utf8(val_bytes).ok()?.to_owned());
+                pos = next;
+            }
+            CLAIM_BYTES_JTI => {
+                if (seen & CLAIM_BIT_JTI) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_JTI;
+                let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
+                jti = Some(from_utf8(val_bytes).ok()?.to_owned());
+                pos = next;
+            }
+            CLAIM_BYTES_EXP => {
+                if (seen & CLAIM_BIT_EXP) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_EXP;
+                let (val, next): (u64, usize) = parse_json_u64(bytes, pos)?;
+                exp = Some(val);
+                pos = next;
+            }
+            CLAIM_BYTES_NBF => {
+                if (seen & CLAIM_BIT_NBF) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_NBF;
+                let (val, next): (u64, usize) = parse_json_u64(bytes, pos)?;
+                nbf = Some(val);
+                pos = next;
+            }
+            CLAIM_BYTES_IAT => {
+                if (seen & CLAIM_BIT_IAT) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_IAT;
+                let (val, next): (u64, usize) = parse_json_u64(bytes, pos)?;
+                iat = Some(val);
+                pos = next;
+            }
+            CLAIM_BYTES_ROLES => {
+                if (seen & CLAIM_BIT_ROLES) != 0 {
+                    return None;
+                }
+                seen |= CLAIM_BIT_ROLES;
+                let (parsed_roles, next): (Vec<String>, usize) =
+                    parse_json_ascii_roles(bytes, pos)?;
+                roles = parsed_roles;
+                pos = next;
+            }
+            _ => return None,
+        }
+        pos = skip_json_ws(bytes, pos);
+        let delim: u8 = *bytes.get(pos)?;
+        if delim == ASCII_COMMA {
+            pos = skip_json_ws(bytes, pos + 1);
+        } else if delim == ASCII_RBRACE {
+            pos = skip_json_ws(bytes, pos + 1);
+            break;
+        } else {
+            return None;
+        }
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    let sub_val: String = sub?;
+    Some(JwtClaims {
+        sub: sub_val,
+        iss,
+        aud,
+        exp,
+        nbf,
+        iat,
+        jti,
+        roles,
+        extra: HashMap::new(),
+    })
+}
+
+/// Parses decoded JWT payload JSON using the fast standard-claim parser with `serde_json` fallback.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Decoded JWT payload JSON bytes.
+///
+/// # Returns
+///
+/// - `Result<JwtClaims, AuthError>` - Parsed claims or [`AuthError::InvalidCredentials`].
+#[inline]
+pub(crate) fn parse_jwt_claims_slice(bytes: &[u8]) -> Result<JwtClaims, AuthError> {
+    if let Some(claims) = try_parse_jwt_claims_fast(bytes) {
+        return Ok(claims);
+    }
+    from_slice(bytes).map_err(|_| AuthError::InvalidCredentials)
+}
+
 /// Extracts a case-insensitive prefix-stripped token from an `Authorization` header.
 ///
 /// # Arguments
@@ -946,15 +1335,15 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Trimmed credential payload, or `None` when the scheme does not match.
-#[inline]
+#[inline(always)]
 pub(crate) fn strip_auth_scheme<'a>(header: &'a str, lowercase_prefix: &str) -> Option<&'a str> {
-    let trimmed: &'a str = header.trim();
+    let trimmed: &'a str = header.trim_ascii();
     if trimmed.len() < lowercase_prefix.len() {
         return None;
     }
     let (head, tail): (&'a str, &'a str) = trimmed.split_at(lowercase_prefix.len());
     if head.eq_ignore_ascii_case(lowercase_prefix) {
-        let token: &'a str = tail.trim();
+        let token: &'a str = tail.trim_ascii();
         if token.is_empty() { None } else { Some(token) }
     } else {
         None

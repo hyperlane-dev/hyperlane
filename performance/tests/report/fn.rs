@@ -139,3 +139,61 @@ fn rejects_a_broken_measurement() {
     let result: Result<String, String> = report_for("broken", &["not json".to_owned()]);
     assert!(result.is_err());
 }
+
+#[test]
+fn rejects_reading_a_directory_as_measurements() {
+    let directory: PathBuf = temporary_directory("dir-read");
+    let result: Result<String, String> = render_report(&directory);
+    let _: Result<(), io::Error> = fs::remove_dir_all(&directory);
+    assert!(result.is_err());
+}
+
+#[test]
+fn handles_blank_lines_even_medians_and_control_within_tolerance() {
+    let report: String = report_for(
+        "even-and-control-ok",
+        &[
+            "".to_owned(),
+            row("baseline", 1, 100.0),
+            row("candidate", 1, 103.0),
+            row("control", 1, 100.0),
+            row("baseline", 2, 100.0),
+            row("candidate", 2, 103.0),
+            row("control", 2, 102.0),
+        ],
+    )
+    .unwrap();
+    assert!(report.contains("=> within noise: median paired difference +3.00%"));
+}
+
+#[test]
+fn handles_unpaired_repeats_zero_rps_and_missing_baseline() {
+    let unpaired: String = report_for(
+        "unpaired-repeats",
+        &[row("baseline", 1, 100.0), row("candidate", 2, 110.0)],
+    )
+    .unwrap();
+    assert!(unpaired.contains("=> inconclusive: the two variants were not measured together"));
+    let zero_base: String = report_for(
+        "zero-base",
+        &[row("baseline", 1, 0.0), row("candidate", 1, 100.0)],
+    )
+    .unwrap();
+    assert!(zero_base.contains("=> inconclusive: no repeat produced a usable pair"));
+    let zero_control: String = report_for(
+        "zero-control",
+        &[
+            row("baseline", 1, 100.0),
+            row("candidate", 1, 120.0),
+            row("control", 1, 0.0),
+            row("baseline", 2, 100.0),
+            row("candidate", 2, 120.0),
+            row("control", 2, 0.0),
+        ],
+    )
+    .unwrap();
+    assert!(zero_control.contains("=> improvement: median paired difference +20.00%"));
+    let candidate_only: String =
+        report_for("candidate-only", &[row("candidate", 1, 100.0)]).unwrap();
+    assert!(candidate_only.contains("incomplete: the two variants were not measured together"));
+}

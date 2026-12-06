@@ -20,6 +20,16 @@ pub const DEFAULT_MAX_SESSIONS: usize = 65_536;
 pub(crate) const ATTR_SESSION_HANDLE_MAP_KEY: &str =
     "External(\"hyperlane_plugin_session_handle\")";
 
+/// Preformatted internal map key storing a verified session ID staged for custom async store loading.
+pub(crate) const ATTR_SESSION_PENDING_SID_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_session_pending_sid\")";
+
+/// ASCII semicolon byte separating cookie pairs in a `Cookie` header.
+pub(crate) const BYTE_SEMICOLON: u8 = b';';
+
+/// ASCII equals byte separating cookie name and value.
+pub(crate) const BYTE_EQUALS: u8 = b'=';
+
 /// Number of independent session shards (`64`, power of two).
 pub(crate) const SESSION_SHARD_COUNT: usize = 64;
 
@@ -113,13 +123,6 @@ pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 
 /// SplitMix64 second avalanche multiplier.
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
-
-/// Whether ARMv8 little-endian `sha2` hardware acceleration is available at compile time.
-pub(crate) const USE_AARCH64_SHA2: bool = cfg!(all(
-    target_arch = "aarch64",
-    target_feature = "sha2",
-    target_endian = "little"
-));
 
 /// SHA-256 initial hash values `H0..H7` per FIPS 180-4.
 pub(crate) const SHA256_INIT: [u32; 8] = [

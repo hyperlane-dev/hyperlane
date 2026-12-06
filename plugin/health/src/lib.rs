@@ -26,8 +26,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
-        Arc, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{self, Poll},
     time::{Duration, Instant},
@@ -37,7 +37,10 @@ use {
     hyperlane::{
         APPLICATION_JSON, CACHE_CONTROL, CONTENT_TYPE, Context, HttpStatus, Request, Response,
         ResponseError, ServerHook, Status, Stream,
-        tokio::time::{Sleep, sleep},
+        tokio::{
+            sync::{Mutex, MutexGuard},
+            time::{Sleep, sleep},
+        },
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},

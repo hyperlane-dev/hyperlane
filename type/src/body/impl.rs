@@ -127,7 +127,7 @@ impl MultipartFormData {
     #[inline]
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         let needle_len: usize = needle.len();
-        if needle_len == 0 || needle_len > haystack.len() {
+        if needle_len > haystack.len() {
             return None;
         }
         let first: u8 = needle[0];

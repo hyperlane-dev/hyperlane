@@ -6,12 +6,6 @@ pub(crate) const HTTP_QUOTED_FIELD_QUOTE: u8 = b'"';
 /// Byte escaping the next character inside a quoted HTTP field member.
 pub(crate) const HTTP_QUOTED_FIELD_ESCAPE: u8 = b'\\';
 
-/// The diagnostic for a WebSocket read attempted before parser initialization.
-pub(crate) const WEBSOCKET_STATE_ERROR: &str = "WebSocket state must be initialized";
-
-/// The diagnostic for a WebSocket read whose unread buffer exceeds the configured limit.
-pub(crate) const WEBSOCKET_FRAME_TOO_LARGE_ERROR: &str = "WebSocket frame exceeds max body size";
-
 /// The complete HTTP/1.1 interim response with no fields or body.
 pub(super) const HTTP_CONTINUE_RESPONSE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -47,9 +41,6 @@ pub(crate) const WS_PONG_FIRST_BYTE: u8 = 0x8A;
 
 /// Maximum bytes in a stack-encoded RFC 6455 Pong control frame (`2` header + `125` max control payload).
 pub(crate) const WS_PONG_STACK_CAP: usize = 127;
-
-/// Maximum RFC 6455 frame header overhead in bytes (`2` base + `8` ext64 + `4` mask).
-pub(crate) const WS_MAX_FRAME_HEADER_BYTES: usize = 14;
 
 /// Minimum standard RFC 6455 close code range (`1000..=1003`).
 pub(crate) const WS_CLOSE_STD_RANGE_1_START: u16 = 1000;

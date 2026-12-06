@@ -21,3 +21,16 @@ pub(crate) enum IdempotencySlotState {
     /// Request finished and its response is cached for zero-copy replay.
     Completed(Arc<StoredIdempotentResponse>),
 }
+
+/// Stashed rejection or cached replay decision computed synchronously in `try_handle_sync`.
+#[derive(Clone)]
+pub(crate) enum IdempotencyPendingReject {
+    /// Missing required key or malformed key (`400 Bad Request`).
+    BadKey,
+    /// Identical key is currently in flight (`409 Conflict`).
+    InFlight,
+    /// Key reused with a different request fingerprint (`422 Unprocessable Entity`).
+    FingerprintMismatch,
+    /// Cached response ready for zero-copy wire replay.
+    Replayed(Arc<StoredIdempotentResponse>),
+}

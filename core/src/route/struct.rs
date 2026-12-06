@@ -1,5 +1,16 @@
 use super::*;
 
+/// Precompiled 128-bit ASCII character-class bitmask accelerating common route regex segments.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastAsciiClass {
+    /// Lower ASCII `0..64` membership bitmask.
+    pub(super) lo: u64,
+    /// Upper ASCII `64..128` membership bitmask.
+    pub(super) hi: u64,
+    /// Whether an empty slice is accepted (`*` vs `+`).
+    pub(super) allow_empty: bool,
+}
+
 /// Represents a parsed and structured route pattern.
 ///
 /// This struct wraps a vector of `RouteSegment`s, which are the individual components
@@ -9,6 +20,9 @@ use super::*;
 pub struct RoutePattern(
     /// The collection of segments that make up the route pattern.
     pub(super) Vec<RouteSegment>,
+    /// Optional compiled ASCII fast-matchers aligned 1:1 with `self.0`.
+    #[get(skip)]
+    pub(super) Vec<Option<FastAsciiClass>>,
 );
 
 /// The core routing engine responsible for matching request paths to their corresponding handlers.

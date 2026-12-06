@@ -5,19 +5,22 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with Referer filter.
+/// - `proc_macro2::TokenStream` - The expanded token stream with Referer filter.
 pub(crate) fn referer_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_referer: MultiRefererData = parse_macro_input!(attr as MultiRefererData);
+) -> proc_macro2::TokenStream {
+    let multi_referer: MultiRefererData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let checks: Vec<proc_macro2::TokenStream> = multi_referer
             .referer_values
@@ -28,21 +31,17 @@ pub(crate) fn referer_macro(
                 }
             })
             .collect();
-        if checks.is_empty() {
-            quote! {}
-        } else {
-            quote! {
-                if #context
-                    .get_request()
-                    .get_headers()
-                    .get(::hyperlane::REFERER)
-                    .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
-                    .map_or(true, |referer_header: &::std::string::String| {
-                        !(#(#checks)||*)
-                    })
-                {
-                    return ::hyperlane::Status::Continue;
-                }
+        quote! {
+            if #context
+                .get_request()
+                .get_headers()
+                .get(::hyperlane::REFERER)
+                .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                .map_or(true, |referer_header: &::std::string::String| {
+                    !(#(#checks)||*)
+                })
+            {
+                return ::hyperlane::Status::Continue;
             }
         }
     })
@@ -53,19 +52,22 @@ pub(crate) fn referer_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute token stream.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute token stream.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with Referer rejection filter.
+/// - `proc_macro2::TokenStream` - The expanded token stream with Referer rejection filter.
 pub(crate) fn reject_referer_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
-    let multi_referer: MultiRefererData = parse_macro_input!(attr as MultiRefererData);
+) -> proc_macro2::TokenStream {
+    let multi_referer: MultiRefererData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
     inject(position, item, |context: &Ident, _: &Ident| {
         let checks: Vec<proc_macro2::TokenStream> = multi_referer
             .referer_values
@@ -76,21 +78,17 @@ pub(crate) fn reject_referer_macro(
                 }
             })
             .collect();
-        if checks.is_empty() {
-            quote! {}
-        } else {
-            quote! {
-                if #context
-                    .get_request()
-                    .get_headers()
-                    .get(::hyperlane::REFERER)
-                    .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
-                    .map_or(false, |referer_header: &::std::string::String| {
-                        #(#checks)||*
-                    })
-                {
-                    return ::hyperlane::Status::Continue;
-                }
+        quote! {
+            if #context
+                .get_request()
+                .get_headers()
+                .get(::hyperlane::REFERER)
+                .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                .map_or(false, |referer_header: &::std::string::String| {
+                    #(#checks)||*
+                })
+            {
+                return ::hyperlane::Status::Continue;
             }
         }
     })

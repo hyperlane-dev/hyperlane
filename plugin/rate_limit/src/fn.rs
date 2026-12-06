@@ -46,9 +46,8 @@ pub(crate) fn ceil_nanos_to_secs(nanos: u64) -> u64 {
 /// - `&str` - Borrowed decimal string slice inside `buf`.
 #[inline]
 pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]) -> &str {
-    if value < 10 {
-        buf[U64_STACK_BUF_LEN - 1] = BYTE_ZERO + value as u8;
-        return from_utf8(&buf[U64_STACK_BUF_LEN - 1..]).unwrap_or_default();
+    if value < 100 {
+        return DEC_0_99[value as usize];
     }
     let mut pos: usize = U64_STACK_BUF_LEN;
     while value >= 100 {
@@ -67,7 +66,7 @@ pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]
         pos -= 1;
         buf[pos] = BYTE_ZERO + value as u8;
     }
-    from_utf8(&buf[pos..]).unwrap_or_default()
+    unsafe { from_utf8_unchecked(&buf[pos..]) }
 }
 
 /// Borrows the last value of request header `name` case-insensitively without heap allocation.
@@ -95,13 +94,12 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
         for (dst, &src) in stack_key.iter_mut().zip(bytes.iter()) {
             *dst = src.to_ascii_lowercase();
         }
-        if let Ok(lower) = from_utf8(&stack_key[..bytes.len()]) {
-            return request
-                .get_headers()
-                .get(lower)
-                .and_then(|values: &VecDeque<String>| values.back())
-                .map(String::as_str);
-        }
+        let lower: &str = from_utf8(&stack_key[..bytes.len()]).unwrap_or_default();
+        return request
+            .get_headers()
+            .get(lower)
+            .and_then(|values: &VecDeque<String>| values.back())
+            .map(String::as_str);
     }
     request
         .get_headers()
@@ -163,7 +161,7 @@ pub(crate) fn format_ip_stack(ip: IpAddr, buf: &mut [u8; IP_STACK_BUF_LEN]) -> &
             pos = write_octet(octets[2], buf, pos + 1);
             buf[pos] = BYTE_DOT;
             pos = write_octet(octets[3], buf, pos + 1);
-            from_utf8(&buf[..pos]).unwrap_or(FALLBACK_CLIENT_KEY)
+            unsafe { from_utf8_unchecked(&buf[..pos]) }
         }
         IpAddr::V6(v6) => {
             let mut writer: StackFmtWriter<'_> = StackFmtWriter { buf, len: 0 };
@@ -199,8 +197,11 @@ pub(crate) fn resolve_client_ip_ref<'a>(
             .get_headers()
             .get(X_FORWARDED_FOR)
             .and_then(|values: &VecDeque<String>| values.back())
-            && let Some(first) = xff.split(XFF_COMMA_DELIMITER).next()
         {
+            let first: &'a str = xff
+                .split(XFF_COMMA_DELIMITER)
+                .next()
+                .unwrap_or(xff.as_str());
             let trimmed: &'a str = first.trim();
             if !trimmed.is_empty() {
                 return trimmed;
@@ -237,6 +238,132 @@ pub(crate) fn resolve_client_ip_ref<'a>(
 /// - `String` - Resolved client key.
 #[inline]
 pub(crate) fn resolve_client_ip(stream: &Stream, ctx: &Context, trust_proxy: bool) -> String {
-    let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
-    resolve_client_ip_ref(stream, ctx, trust_proxy, &mut ip_buf).to_owned()
+    if trust_proxy {
+        let request: &Request = ctx.get_request();
+        if let Some(xff) = request
+            .get_headers()
+            .get(X_FORWARDED_FOR)
+            .and_then(|values: &VecDeque<String>| values.back())
+        {
+            let first: &str = xff
+                .split(XFF_COMMA_DELIMITER)
+                .next()
+                .unwrap_or(xff.as_str());
+            let trimmed: &str = first.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        if let Some(real_ip) = request
+            .get_headers()
+            .get(X_REAL_IP)
+            .and_then(|values: &VecDeque<String>| values.back())
+        {
+            let trimmed: &str = real_ip.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if let Ok(addr) = stream.get_peer_addr() {
+        let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
+        return format_ip_stack(addr.ip(), &mut ip_buf).to_owned();
+    }
+    FALLBACK_CLIENT_KEY.to_owned()
+}
+
+/// Applies `RateLimit-*` headers and `429 Too Many Requests` status onto `response` in one batch.
+///
+/// # Arguments
+///
+/// - `&RateLimitPolicy` - Active rate-limiting policy.
+/// - `u64` - Expected quota limit matching `preformatted_limit`.
+/// - `&str` - Preformatted decimal string for `expected_limit`.
+/// - `&RateLimitDecision` - Evaluated quota decision.
+/// - `&mut Response` - Target HTTP response.
+#[inline]
+pub(crate) fn apply_rate_limit_response(
+    policy: &RateLimitPolicy,
+    expected_limit: u64,
+    preformatted_limit: &str,
+    decision: &RateLimitDecision,
+    response: &mut Response,
+) {
+    let include_headers: bool = policy.get_include_headers();
+    if decision.get_allowed() {
+        if include_headers {
+            let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let limit_str: &str = if decision.get_limit() == expected_limit {
+                preformatted_limit
+            } else {
+                format_u64_stack(decision.get_limit(), &mut limit_buf)
+            };
+            let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
+            let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
+            response.set_headers_batch(&[
+                (HEADER_RATE_LIMIT_LIMIT, limit_str),
+                (HEADER_RATE_LIMIT_REMAINING, rem_str),
+                (HEADER_RATE_LIMIT_RESET, reset_str),
+            ]);
+        }
+        return;
+    }
+    let mut retry_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+    let retry_str: &str = format_u64_stack(decision.get_retry_after_secs(), &mut retry_buf);
+    response.set_status_code(HttpStatus::TooManyRequests.code());
+    response.get_mut_body().clear();
+    if include_headers {
+        let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+        let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+        let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+        let limit_str: &str = if decision.get_limit() == expected_limit {
+            preformatted_limit
+        } else {
+            format_u64_stack(decision.get_limit(), &mut limit_buf)
+        };
+        let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
+        let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
+        response.set_headers_batch(&[
+            (HEADER_RATE_LIMIT_LIMIT, limit_str),
+            (HEADER_RATE_LIMIT_REMAINING, rem_str),
+            (HEADER_RATE_LIMIT_RESET, reset_str),
+            (RETRY_AFTER, retry_str),
+        ]);
+    } else {
+        response.set_header(RETRY_AFTER, retry_str);
+    }
+}
+
+/// Marks `ctx` as having a pre-populated `429` response ready for async flush in `RateLimitHook::handle`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+#[inline(always)]
+pub(crate) fn stash_rate_limit_rejected(ctx: &mut Context) {
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_RATE_LIMIT_REJECTED_MAP_KEY.to_owned(), Arc::new(true));
+}
+
+/// Consumes any sync-rejection marker placed by `RateLimitHook::try_handle_sync`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `ctx.get_response()` already contains the prepared `429` response.
+#[inline(always)]
+pub(crate) fn take_rate_limit_rejected(ctx: &mut Context) -> bool {
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
+    ctx.get_mut_attributes()
+        .remove(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)
+        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<bool>().copied())
+        .unwrap_or(false)
 }

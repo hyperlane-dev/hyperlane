@@ -49,8 +49,17 @@ pub(crate) const CACHE_WIRE_CRLF: &[u8] = b"\r\n";
 /// Double-CRLF sequence separating HTTP/1.1 headers from the response body.
 pub(crate) const CACHE_WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
 
-/// Context attribute key passing the computed HTTP cache key from request hook to response hook.
-pub(crate) const ATTR_HTTP_CACHE_KEY: &str = "hyperlane_plugin_cache_key";
+/// Private context map key passing the computed HTTP cache key from request hook to response hook.
+pub(crate) const ATTR_HTTP_CACHE_KEY_MAP_KEY: &str = "__hyperlane_plugin_cache_key";
+
+/// Private context map key stashing a local cache hit across `try_handle_sync -> handle`.
+pub(crate) const ATTR_HTTP_CACHE_HIT_MAP_KEY: &str = "__hyperlane_plugin_cache_hit";
+
+/// Milliseconds per second used for fast 64-bit monotonic timestamp calculation.
+pub(crate) const MILLIS_PER_SECOND: u64 = 1_000;
+
+/// Two-digit ASCII decimal lookup table for branch-light `Age` header formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 /// `Cache-Control` directive prohibiting storing a response.
 pub(crate) const CC_NO_STORE: &str = "no-store";

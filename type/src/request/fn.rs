@@ -85,7 +85,7 @@ where
         reader.consume(consumed);
         return Ok(consumed);
     }
-    if scan_len >= max_len && max_len != usize::MAX {
+    if scan_len >= max_len {
         return Err(overflow_error);
     }
     let mut raw: Vec<u8> = Vec::with_capacity(scan_len.saturating_add(64));
@@ -96,10 +96,7 @@ where
         if available.is_empty() {
             break;
         }
-        let budget: usize = max_len.saturating_sub(raw.len());
-        if budget == 0 {
-            return Err(overflow_error);
-        }
+        let budget: usize = max_len - raw.len();
         let scan_len: usize = available.len().min(budget);
         let newline: Option<usize> = find_byte_swar(&available[..scan_len], BR_U8);
         let consumed: usize = newline.map_or(scan_len, |index: usize| index + 1);
@@ -108,7 +105,7 @@ where
         if newline.is_some() {
             break;
         }
-        if raw.len() >= max_len && max_len != usize::MAX {
+        if raw.len() >= max_len {
             return Err(overflow_error);
         }
     }

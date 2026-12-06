@@ -130,6 +130,22 @@ pub(crate) struct CompiledRoute {
     pub(crate) cursor: AtomicUsize,
     /// Optional compiled lock-free GCRA limiter.
     pub(crate) limiter: Option<TokenBucket>,
+    /// `true` when load-balancing strategy reads `active_conns` (`LeastConnections`/`PowerOfTwoChoices`).
+    pub(crate) tracks_active_conns: bool,
+}
+
+/// Cancel-safe RAII guard decrementing an upstream's active connection count on drop.
+pub(crate) struct ActiveConnGuard<'a> {
+    /// Target upstream counter, or `None` when strategy does not track active connections.
+    pub(crate) counter: Option<&'a AtomicUsize>,
+}
+
+/// Stack-allocated UTF-8 formatter for IPv4/IPv6 peer addresses avoiding heap `String` allocations.
+pub(crate) struct StackIpFmt {
+    /// Fixed stack byte storage holding formatted ASCII IP text.
+    pub(crate) buf: [u8; GATEWAY_PEER_IP_STACK_CAP],
+    /// Number of valid UTF-8 bytes written into `buf`.
+    pub(crate) len: usize,
 }
 
 /// Compiled thread-safe reverse-proxy engine backing [`GatewayPlugin`] and [`GatewayHook`].
@@ -139,6 +155,10 @@ pub struct GatewayRuntime {
     pub(crate) config: GatewayConfig,
     /// Compiled routes sorted from longest prefix to shortest prefix.
     pub(crate) routes: Arc<[CompiledRoute]>,
+    /// Optional first-segment index mapping leading path segment to candidate route indices.
+    pub(crate) segment_routes: Option<Arc<HashMapXxHash3_64<String, Box<[usize]>>>>,
+    /// Indices of catch-all `"/"` routes consulted when `segment_routes` is enabled.
+    pub(crate) root_routes: Arc<[usize]>,
     /// Pluggable interceptors invoked around upstream forwarding.
     pub(crate) interceptors: Arc<[Arc<dyn GatewayInterceptor>]>,
     /// `true` when at least one route carries a `Host` matcher.

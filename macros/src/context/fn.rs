@@ -31,21 +31,21 @@ pub(crate) fn is_mutable_reference_type(ty: &Type) -> bool {
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The input token stream containing the variable name identifier
+/// - `proc_macro2::TokenStream` - The input token stream containing the variable name identifier
 ///   and an optional type annotation (e.g., `ctx` or `ctx: &mut Context`).
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The generated let statement binding the variable to the converted context reference.
+/// - `proc_macro2::TokenStream` - The generated let statement binding the variable to the converted context reference.
 ///
 /// # Safety
 ///
 /// - The address is guaranteed to be a valid `Self` instance
 ///   that was previously converted from a reference and is managed by the runtime.
-pub(crate) fn context_macro(input: TokenStream) -> TokenStream {
-    let context_input: ContextInput = match parse(input) {
+pub(crate) fn context_macro(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    let context_input: ContextInput = match parse2(input) {
         Ok(input) => input,
-        Err(err) => return err.to_compile_error().into(),
+        Err(err) => return err.to_compile_error(),
     };
     let source_ctx: Ident = context_input.source_ctx;
     let is_mut: bool = context_input
@@ -53,8 +53,8 @@ pub(crate) fn context_macro(input: TokenStream) -> TokenStream {
         .as_ref()
         .is_some_and(is_mutable_reference_type);
     if is_mut {
-        leak_mut_context(true, &source_ctx).into()
+        leak_mut_context(true, &source_ctx)
     } else {
-        leak_context(true, &source_ctx).into()
+        leak_context(true, &source_ctx)
     }
 }

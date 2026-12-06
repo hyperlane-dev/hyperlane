@@ -51,7 +51,7 @@ pub fn sanitize_filename(raw: &str) -> String {
         .trim();
     let mut clean: String = String::with_capacity(leaf.len().min(128));
     for ch in leaf.chars().take(128) {
-        if ch.is_control() || ch == '/' || ch == '\\' || ch == ':' || ch == '\0' {
+        if ch.is_control() || ch == ':' {
             continue;
         }
         clean.push(ch);
@@ -99,62 +99,211 @@ pub fn sniff_magic_mime(data: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Locates the first occurrence of `needle` inside `haystack` starting at index `0`.
+/// Builds a 256-entry Boyer-Moore-Horspool bad-character skip table for `needle`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Non-empty boundary delimiter slice (`needle.len() <= 255`).
+///
+/// # Returns
+///
+/// - `[u8; BMH_TABLE_LEN]` - Per-byte jump distances for fast boundary scanning.
+#[inline]
+pub(crate) fn build_bmh_skip_table(needle: &[u8]) -> [u8; BMH_TABLE_LEN] {
+    let nlen: usize = needle.len().min(usize::from(u8::MAX));
+    let mut table: [u8; BMH_TABLE_LEN] = [nlen as u8; BMH_TABLE_LEN];
+    let last: usize = nlen.saturating_sub(1);
+    let mut idx: usize = 0;
+    while idx < last {
+        table[usize::from(needle[idx])] = (last - idx) as u8;
+        idx += 1;
+    }
+    table
+}
+
+/// Locates the first occurrence of `needle` inside `haystack` using a prebuilt Boyer-Moore-Horspool table.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Byte slice to search.
-/// - `&[u8]` - Subslice pattern.
+/// - `&[u8]` - Boundary delimiter pattern.
+/// - `&[u8; BMH_TABLE_LEN]` - Prebuilt bad-character skip table from [`build_bmh_skip_table`].
 ///
 /// # Returns
 ///
 /// - `Option<usize>` - Start offset of first match.
 #[inline]
-pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+pub(crate) fn find_bytes_bmh(
+    haystack: &[u8],
+    needle: &[u8],
+    skip: &[u8; BMH_TABLE_LEN],
+) -> Option<usize> {
+    let nlen: usize = needle.len();
+    if nlen == 0 || nlen > haystack.len() {
         return None;
     }
-    let first: u8 = needle[0];
-    let limit: usize = haystack.len() - needle.len();
+    let last: usize = nlen - 1;
+    let last_byte: u8 = needle[last];
+    let first_byte: u8 = needle[0];
+    let limit: usize = haystack.len() - nlen;
     let mut i: usize = 0;
     while i <= limit {
-        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+        let tail: u8 = haystack[i + last];
+        if tail == last_byte && haystack[i] == first_byte && haystack[i..i + nlen] == *needle {
             return Some(i);
         }
-        i += 1;
+        i += usize::from(skip[usize::from(tail)]);
     }
     None
 }
 
-/// Extracts `name` and optional `filename` parameters from a `Content-Disposition` header value.
+/// Locates the first `\r\n\r\n` header terminator inside `haystack` with 4-byte fast skipping.
 ///
 /// # Arguments
 ///
-/// - `&str` - Raw `Content-Disposition` header value.
+/// - `&[u8]` - Part slice to search.
 ///
 /// # Returns
 ///
-/// - `(String, Option<String>)` - `(field_name, optional_filename)`.
-pub(crate) fn parse_content_disposition(value: &str) -> (String, Option<String>) {
-    let mut name: String = String::new();
-    let mut filename: Option<String> = None;
+/// - `Option<usize>` - Start offset of `\r\n\r\n`, if present.
+#[inline]
+pub(crate) fn find_crlf_crlf(haystack: &[u8]) -> Option<usize> {
+    let len: usize = haystack.len();
+    if len < CRLF_CRLF.len() {
+        return None;
+    }
+    let limit: usize = len - CRLF_CRLF.len();
+    let mut i: usize = 0;
+    while i <= limit {
+        let tail: u8 = haystack[i + 3];
+        if tail == BYTE_LF {
+            if haystack[i] == BYTE_CR && haystack[i + 1] == BYTE_LF && haystack[i + 2] == BYTE_CR {
+                return Some(i);
+            }
+            i += 2;
+        } else if tail == BYTE_CR {
+            i += 1;
+        } else {
+            i += 4;
+        }
+    }
+    None
+}
+
+/// Extracts borrowed `name` and optional `filename` parameters from a `Content-Disposition` header value.
+///
+/// # Arguments
+///
+/// - `&'a str` - Raw `Content-Disposition` header value.
+///
+/// # Returns
+///
+/// - `(&'a str, Option<&'a str>)` - Borrowed `(field_name, optional_filename)`.
+#[inline]
+pub(crate) fn parse_content_disposition<'a>(value: &'a str) -> (&'a str, Option<&'a str>) {
+    let mut name: &'a str = "";
+    let mut filename: Option<&'a str> = None;
     for part in value.split(';').skip(1) {
-        let p: &str = part.trim();
+        let p: &'a str = part.trim();
         if let Some((k, v)) = p.split_once('=') {
-            let key: &str = k.trim();
-            let raw_val: &str = v
-                .trim()
+            let key: &'a str = k.trim();
+            let v_trim: &'a str = v.trim();
+            let raw_val: &'a str = v_trim
                 .strip_prefix('"')
-                .and_then(|s: &str| s.strip_suffix('"'))
-                .unwrap_or_else(|| v.trim());
-            if key.eq_ignore_ascii_case("name") {
-                name = raw_val.to_owned();
-            } else if key.eq_ignore_ascii_case("filename") {
-                filename = Some(raw_val.to_owned());
+                .and_then(|s: &'a str| s.strip_suffix('"'))
+                .unwrap_or(v_trim);
+            if key.eq_ignore_ascii_case(PARAM_NAME) {
+                name = raw_val;
+            } else if key.eq_ignore_ascii_case(PARAM_FILENAME) {
+                filename = Some(raw_val);
             }
         }
     }
     (name, filename)
+}
+
+/// Checks whether a `Content-Type` header value begins with `multipart/form-data`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Content-Type` header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the header declares `multipart/form-data`.
+#[inline(always)]
+pub(crate) fn is_multipart_content_type(ct: &str) -> bool {
+    let trimmed: &str = ct.trim();
+    trimmed.len() >= MULTIPART_FORM_DATA_PREFIX.len()
+        && trimmed.as_bytes()[..MULTIPART_FORM_DATA_PREFIX.len()]
+            .eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX.as_bytes())
+}
+
+/// Maps a [`MultipartError`] to its compact wire rejection code.
+///
+/// # Arguments
+///
+/// - `MultipartError` - Validation or parsing failure.
+///
+/// # Returns
+///
+/// - `u8` - Compact rejection code (`400`, `413`, or `415` wire selector).
+#[inline(always)]
+pub(crate) fn reject_code_for_error(err: MultipartError) -> u8 {
+    match err {
+        MultipartError::TotalTooLarge
+        | MultipartError::TooManyParts
+        | MultipartError::TooManyFiles
+        | MultipartError::FileTooLarge
+        | MultipartError::FieldTooLarge => REJECT_CODE_TOO_LARGE,
+        MultipartError::DisallowedMime => REJECT_CODE_DISALLOWED_MIME,
+        MultipartError::MissingBoundary | MultipartError::MalformedBody => REJECT_CODE_BAD_REQUEST,
+    }
+}
+
+/// Stores the validated [`ParsedMultipart`] form directly under its preformatted attribute map key.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `ParsedMultipart` - Parsed form payload.
+#[inline(always)]
+pub(crate) fn put_parsed_multipart(ctx: &mut Context, form: ParsedMultipart) {
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_PARSED_MULTIPART_MAP_KEY.to_owned(), Arc::new(form));
+}
+
+/// Stashes a compact rejection code in `ctx` so `MultipartHook::handle` skips re-parsing on errors.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `u8` - Compact rejection code from [`reject_code_for_error`].
+#[inline(always)]
+pub(crate) fn stash_multipart_reject(ctx: &mut Context, code: u8) {
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_MULTIPART_REJECT_MAP_KEY.to_owned(), Arc::new(code));
+}
+
+/// Consumes any stashed rejection code placed by `MultipartHook::try_handle_sync`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<u8>` - Stashed rejection code, if present.
+#[inline(always)]
+pub(crate) fn take_multipart_reject(ctx: &mut Context) -> Option<u8> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    ctx.get_mut_attributes()
+        .remove(ATTR_MULTIPART_REJECT_MAP_KEY)
+        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<u8>().copied())
 }
 
 /// Builds a pre-serialized HTTP error wire buffer.

@@ -388,11 +388,30 @@ impl CompiledRewrite {
                 config.get_exact_rules().len(),
                 BuildHasherDefault::default(),
             );
+        let mut prebuilt_exact_wires: Vec<Vec<u8>> = Vec::new();
+        let mut exact_min_len: usize = usize::MAX;
+        let mut exact_max_len: usize = 0;
         for rule in config.get_exact_rules() {
             let to_str: &str = rule.get_to();
             if has_unsafe_header_chars(to_str) {
                 return Err(RewriteError::UnsafeLocation(to_str.to_owned()));
             }
+            let from_len: usize = rule.get_from().len();
+            exact_min_len = exact_min_len.min(from_len);
+            exact_max_len = exact_max_len.max(from_len);
+            let prebuilt_wire_idx: usize = match rule.get_action() {
+                RewriteAction::Redirect(status) => {
+                    match build_exact_redirect_wire(status, to_str) {
+                        Some(wire) => {
+                            let idx: usize = prebuilt_exact_wires.len();
+                            prebuilt_exact_wires.push(wire);
+                            idx
+                        }
+                        None => PREBUILT_WIRE_NONE,
+                    }
+                }
+                RewriteAction::InternalRewrite => PREBUILT_WIRE_NONE,
+            };
             exact_map.insert(
                 rule.get_from().clone(),
                 CompiledExactTarget {
@@ -400,11 +419,13 @@ impl CompiledRewrite {
                     to: to_str.to_owned(),
                     action: rule.get_action(),
                     preserve_query: rule.get_preserve_query(),
+                    prebuilt_wire_idx,
                 },
             );
         }
         let mut prefix_rules: Vec<CompiledPrefixRule> =
             Vec::with_capacity(config.get_prefix_rules().len());
+        let mut prefix_min_len: usize = usize::MAX;
         for rule in config.get_prefix_rules() {
             let raw_to: &str = rule.get_to();
             if has_unsafe_header_chars(raw_to) {
@@ -414,6 +435,12 @@ impl CompiledRewrite {
             if norm_from.is_empty() {
                 continue;
             }
+            prefix_min_len = prefix_min_len.min(norm_from.len());
+            let first_byte: u8 = if norm_from.len() >= 2 && norm_from.as_bytes()[0] == BYTE_SLASH {
+                norm_from.as_bytes()[1]
+            } else {
+                0
+            };
             let norm_to: String = if raw_to.is_empty() {
                 String::new()
             } else {
@@ -423,12 +450,32 @@ impl CompiledRewrite {
             prefix_rules.push(CompiledPrefixRule {
                 from: norm_from,
                 to: norm_to,
+                first_byte,
                 action: rule.get_action(),
                 preserve_query: rule.get_preserve_query(),
                 to_has_query,
             });
         }
         prefix_rules.sort_by_key(|rule: &CompiledPrefixRule| Reverse(rule.from.len()));
+        let mut prefix_fallback_rules: Vec<CompiledPrefixRule> = Vec::new();
+        let prefix_by_segment: Option<FxHashMap<String, Vec<CompiledPrefixRule>>> =
+            if prefix_rules.len() > PREFIX_INDEX_THRESHOLD {
+                let mut by_seg: FxHashMap<String, Vec<CompiledPrefixRule>> =
+                    HashMap::with_capacity_and_hasher(
+                        prefix_rules.len(),
+                        BuildHasherDefault::default(),
+                    );
+                for rule in &prefix_rules {
+                    if let Some(seg) = first_path_segment(&rule.from) {
+                        by_seg.entry(seg.to_owned()).or_default().push(rule.clone());
+                    } else {
+                        prefix_fallback_rules.push(rule.clone());
+                    }
+                }
+                Some(by_seg)
+            } else {
+                None
+            };
         let mut regex_rules: Vec<CompiledRegexRule> =
             Vec::with_capacity(config.get_regex_rules().len());
         let mut general_patterns: Vec<&str> = Vec::new();
@@ -471,11 +518,72 @@ impl CompiledRewrite {
             canonical_host_lower,
             canonical_https_origin,
             canonical_http_origin,
+            exact_min_len,
+            exact_max_len,
             exact_map,
+            prebuilt_exact_wires: prebuilt_exact_wires.into_boxed_slice(),
+            prefix_min_len,
             prefix_rules,
+            prefix_by_segment,
+            prefix_fallback_rules,
             regex_rules,
             general_regex_set,
         })
+    }
+
+    /// Looks up the longest matching segment-bounded prefix rule using 1-byte gating or `O(1)` segment indexing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized incoming path.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(&CompiledPrefixRule, usize)>` - Matched prefix rule and remaining suffix start byte offset, if any.
+    #[inline]
+    fn match_prefix_rules(&self, working_path: &str) -> Option<(&CompiledPrefixRule, usize)> {
+        let Self {
+            prefix_min_len,
+            prefix_rules,
+            prefix_by_segment,
+            prefix_fallback_rules,
+            ..
+        } = self;
+        let path_len: usize = working_path.len();
+        if prefix_rules.is_empty() || path_len < *prefix_min_len {
+            return None;
+        }
+        if let Some(by_seg) = prefix_by_segment {
+            if let Some(seg) = first_path_segment(working_path)
+                && let Some(bucket) = by_seg.get(seg)
+            {
+                for rule in bucket {
+                    if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
+                        return Some((rule, path_len - rest.len()));
+                    }
+                }
+            }
+            for rule in prefix_fallback_rules {
+                if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
+                    return Some((rule, path_len - rest.len()));
+                }
+            }
+            return None;
+        }
+        let path_second: u8 = if path_len >= 2 && working_path.as_bytes()[0] == BYTE_SLASH {
+            working_path.as_bytes()[1]
+        } else {
+            0
+        };
+        for rule in prefix_rules {
+            if rule.first_byte != 0 && rule.first_byte != path_second {
+                continue;
+            }
+            if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
+                return Some((rule, path_len - rest.len()));
+            }
+        }
+        None
     }
 
     /// Returns the source [`RewriteConfig`].
@@ -545,23 +653,39 @@ impl CompiledRewrite {
             canonical_host_lower,
             canonical_https_origin,
             canonical_http_origin,
+            exact_min_len,
+            exact_max_len,
             exact_map,
-            prefix_rules,
             regex_rules,
             ..
         } = self;
-        if config.get_force_https() || canonical_host_lower.is_some() {
+        let force_https: bool = config.get_force_https();
+        if force_https || canonical_host_lower.is_some() {
             let headers: &RequestHeaders = ctx.get_request().get_headers();
-            let req_https: bool = is_request_https(headers, config.get_trust_forwarded_proto());
-            let needs_https: bool = config.get_force_https() && !req_https;
-            let req_host_ref: Option<&str> = find_header_back_ref(headers, HOST);
+            let mut req_https: Option<bool> = None;
+            let needs_https: bool = if force_https {
+                let is_https: bool = is_request_https(headers, config.get_trust_forwarded_proto());
+                req_https = Some(is_https);
+                !is_https
+            } else {
+                false
+            };
+            let req_host_ref: Option<&str> = if canonical_host_lower.is_some() || needs_https {
+                find_header_back_ref(headers, HOST)
+            } else {
+                None
+            };
             let needs_host_redirect: bool = match (canonical_host_lower.as_deref(), req_host_ref) {
                 (Some(canonical), Some(incoming)) => !host_matches_canonical(incoming, canonical),
                 (Some(_), None) => true,
                 (None, _) => false,
             };
             if needs_https || needs_host_redirect {
-                let use_https: bool = config.get_force_https() || req_https;
+                let is_https: bool = match req_https {
+                    Some(v) => v,
+                    None => is_request_https(headers, config.get_trust_forwarded_proto()),
+                };
+                let use_https: bool = force_https || is_https;
                 let prebuilt_origin: Option<&str> = if use_https {
                     canonical_https_origin.as_deref()
                 } else {
@@ -578,11 +702,14 @@ impl CompiledRewrite {
                     && !host.is_empty()
                     && !has_unsafe_header_chars(host)
                 {
-                    let scheme: &str = if use_https { SCHEME_HTTPS } else { SCHEME_HTTP };
                     let mut loc: String = String::with_capacity(
-                        scheme.len() + SCHEME_SEPARATOR.len() + host.len() + raw_path.len() + 16,
+                        SCHEME_HTTPS.len()
+                            + SCHEME_SEPARATOR.len()
+                            + host.len()
+                            + raw_path.len()
+                            + 16,
                     );
-                    loc.push_str(scheme);
+                    loc.push_str(SCHEME_HTTPS);
                     loc.push_str(SCHEME_SEPARATOR);
                     loc.push_str(host);
                     loc.push_str(raw_path);
@@ -632,7 +759,10 @@ impl CompiledRewrite {
             return RewriteOutcome::Unchanged;
         }
         let working_path: &str = normalized_path.as_ref();
+        let path_len: usize = working_path.len();
         if !exact_map.is_empty()
+            && path_len >= *exact_min_len
+            && path_len <= *exact_max_len
             && let Some(hit) = exact_map.get(working_path)
         {
             match hit.action {
@@ -657,13 +787,11 @@ impl CompiledRewrite {
             }
         }
         let mut matched: Option<(String, RewriteAction, bool, bool)> = None;
-        for rule in prefix_rules {
-            if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
-                let replaced: String = join_prefix_replacement(&rule.to, rest);
-                let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
-                matched = Some((replaced, rule.action, rule.preserve_query, has_q));
-                break;
-            }
+        if let Some((rule, rest_start)) = self.match_prefix_rules(working_path) {
+            let rest: &str = &working_path[rest_start..];
+            let replaced: String = join_prefix_replacement(&rule.to, rest);
+            let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
+            matched = Some((replaced, rule.action, rule.preserve_query, has_q));
         }
         if matched.is_none()
             && !regex_rules.is_empty()
@@ -703,29 +831,25 @@ impl CompiledRewrite {
         RewriteOutcome::Unchanged
     }
 
-    /// Evaluates rewrite rules for [`RewriteHook`] without cloning discarded outcome strings and sends redirects directly on HTTP/1.1.
+    /// Evaluates rewrite rules synchronously in one pass, applying internal rewrites or returning a prepared redirect.
     ///
     /// # Arguments
     ///
-    /// - `&mut Stream` - Active client connection stream.
     /// - `&mut Context` - Active Hyperlane request/response context.
     ///
     /// # Returns
     ///
-    /// - `Status` - `Status::Reject` when a redirect was sent; `Status::Continue` otherwise.
+    /// - `Option<PendingRedirect>` - `Some(redirect)` ready to send on wire, or `None` to continue pipeline.
     #[inline]
-    pub(crate) async fn apply_and_send_hook(
-        &self,
-        stream: &mut Stream,
-        ctx: &mut Context,
-    ) -> Status {
+    pub(crate) fn evaluate_hook_sync(&self, ctx: &mut Context) -> Option<PendingRedirect> {
         let Self {
             config,
             canonical_host_lower,
             canonical_https_origin,
             canonical_http_origin,
+            exact_min_len,
+            exact_max_len,
             exact_map,
-            prefix_rules,
             regex_rules,
             ..
         } = self;
@@ -734,18 +858,33 @@ impl CompiledRewrite {
             && resp.get_version().is_http1_1()
             && resp.get_headers().is_empty()
             && (resp.get_reason_phrase().is_empty() || resp.get_reason_phrase().as_str() == OK);
-        if config.get_force_https() || canonical_host_lower.is_some() {
+        let force_https: bool = config.get_force_https();
+        if force_https || canonical_host_lower.is_some() {
             let headers: &RequestHeaders = ctx.get_request().get_headers();
-            let req_https: bool = is_request_https(headers, config.get_trust_forwarded_proto());
-            let needs_https: bool = config.get_force_https() && !req_https;
-            let req_host_ref: Option<&str> = find_header_back_ref(headers, HOST);
+            let mut req_https: Option<bool> = None;
+            let needs_https: bool = if force_https {
+                let is_https: bool = is_request_https(headers, config.get_trust_forwarded_proto());
+                req_https = Some(is_https);
+                !is_https
+            } else {
+                false
+            };
+            let req_host_ref: Option<&str> = if canonical_host_lower.is_some() || needs_https {
+                find_header_back_ref(headers, HOST)
+            } else {
+                None
+            };
             let needs_host_redirect: bool = match (canonical_host_lower.as_deref(), req_host_ref) {
                 (Some(canonical), Some(incoming)) => !host_matches_canonical(incoming, canonical),
                 (Some(_), None) => true,
                 (None, _) => false,
             };
             if needs_https || needs_host_redirect {
-                let use_https: bool = config.get_force_https() || req_https;
+                let is_https: bool = match req_https {
+                    Some(v) => v,
+                    None => is_request_https(headers, config.get_trust_forwarded_proto()),
+                };
+                let use_https: bool = force_https || is_https;
                 let status: RedirectStatus = config.get_canonical_redirect_status();
                 let prebuilt_origin: Option<&str> = if use_https {
                     canonical_https_origin.as_deref()
@@ -776,11 +915,7 @@ impl CompiledRewrite {
                         && !host.is_empty()
                         && !has_unsafe_header_chars(host)
                     {
-                        let scheme: &[u8] = if use_https {
-                            SCHEME_HTTPS.as_bytes()
-                        } else {
-                            SCHEME_HTTP.as_bytes()
-                        };
+                        let scheme: &[u8] = SCHEME_HTTPS.as_bytes();
                         let sep: &[u8] = SCHEME_SEPARATOR.as_bytes();
                         let hb: &[u8] = host.as_bytes();
                         let pb: &[u8] = raw_path.as_bytes();
@@ -820,16 +955,14 @@ impl CompiledRewrite {
                     {
                         let total: usize = end_q + WIRE_HEADER_END.len();
                         stack[end_q..total].copy_from_slice(WIRE_HEADER_END);
-                        let _: Result<(), ResponseError> = stream.try_send(&stack[..total]).await;
-                        return Status::Reject;
+                        return Some(PendingRedirect::Wire(stack[..total].to_vec()));
                     }
                 }
                 if matches!(self.apply(ctx), RewriteOutcome::Redirected { .. }) {
                     let wire: Vec<u8> = ctx.get_mut_response().build();
-                    let _: Result<(), ResponseError> = stream.try_send(&wire).await;
-                    return Status::Reject;
+                    return Some(PendingRedirect::Wire(wire));
                 }
-                return Status::Continue;
+                return None;
             }
         }
         let original_path: &str = ctx.get_request().get_path();
@@ -845,60 +978,56 @@ impl CompiledRewrite {
         if normalized_changed
             && let RewriteAction::Redirect(status) = config.get_normalization_action()
         {
-            let has_q: bool = normalized_path.as_bytes().contains(&BYTE_QUESTION);
             if has_unsafe_header_chars(normalized_path.as_ref()) {
-                return Status::Continue;
+                return None;
             }
-            if can_fast_wire {
-                let mut stack: [u8; REDIRECT_WIRE_STACK_CAP] = [0u8; REDIRECT_WIRE_STACK_CAP];
-                if let Some(total) = Self::format_redirect_wire_stack(
-                    ctx,
-                    status,
-                    normalized_path.as_ref(),
-                    true,
-                    has_q,
-                    &mut stack,
-                ) {
-                    let _: Result<(), ResponseError> = stream.try_send(&stack[..total]).await;
-                    return Status::Reject;
-                }
-            }
+            let has_q: bool = normalized_path.as_bytes().contains(&BYTE_QUESTION);
             let target_owned: String = normalized_path.into_owned();
-            return Self::send_redirect_fallback(stream, ctx, status, target_owned, true, has_q)
-                .await;
+            return Some(Self::build_redirect_pending(
+                ctx,
+                status,
+                target_owned,
+                true,
+                has_q,
+                can_fast_wire,
+            ));
         }
         let working_path: &str = normalized_path.as_ref();
+        let path_len: usize = working_path.len();
         if !exact_map.is_empty()
+            && path_len >= *exact_min_len
+            && path_len <= *exact_max_len
             && let Some(hit) = exact_map.get(working_path)
         {
-            match hit.action {
+            return match hit.action {
                 RewriteAction::Redirect(status) => {
-                    return Self::send_redirect_location(
-                        stream,
+                    if can_fast_wire
+                        && hit.prebuilt_wire_idx != PREBUILT_WIRE_NONE
+                        && !has_query_to_append(ctx, hit.preserve_query, hit.has_query)
+                    {
+                        return Some(PendingRedirect::PrebuiltExact(hit.prebuilt_wire_idx));
+                    }
+                    Some(Self::build_redirect_pending_borrowed(
                         ctx,
                         status,
                         &hit.to,
                         hit.preserve_query,
                         hit.has_query,
                         can_fast_wire,
-                    )
-                    .await;
+                    ))
                 }
                 RewriteAction::InternalRewrite => {
-                    let target: String = hit.to.clone();
-                    apply_internal_rewrite_owned(ctx, target);
-                    return Status::Continue;
+                    apply_internal_rewrite_copy(ctx, &hit.to);
+                    None
                 }
-            }
+            };
         }
         let mut matched: Option<(String, RewriteAction, bool, bool)> = None;
-        for rule in prefix_rules {
-            if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
-                let replaced: String = join_prefix_replacement(&rule.to, rest);
-                let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
-                matched = Some((replaced, rule.action, rule.preserve_query, has_q));
-                break;
-            }
+        if let Some((rule, rest_start)) = self.match_prefix_rules(working_path) {
+            let rest: &str = &working_path[rest_start..];
+            let replaced: String = join_prefix_replacement(&rule.to, rest);
+            let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
+            matched = Some((replaced, rule.action, rule.preserve_query, has_q));
         }
         if matched.is_none()
             && !regex_rules.is_empty()
@@ -908,31 +1037,79 @@ impl CompiledRewrite {
             matched = Some((replaced, action, preserve_query, has_q));
         }
         if let Some((target, action, preserve_query, has_q)) = matched {
-            match action {
+            return match action {
                 RewriteAction::Redirect(status) => {
                     if has_unsafe_header_chars(&target) {
-                        return Status::Continue;
+                        return None;
                     }
-                    return Self::send_redirect_location(
-                        stream,
+                    Some(Self::build_redirect_pending(
                         ctx,
                         status,
-                        &target,
+                        target,
                         preserve_query,
                         has_q,
                         can_fast_wire,
-                    )
-                    .await;
+                    ))
                 }
                 RewriteAction::InternalRewrite => {
                     apply_internal_rewrite_owned(ctx, target);
-                    return Status::Continue;
+                    None
                 }
-            }
+            };
         }
         if normalized_changed {
             let new_path: String = normalized_path.into_owned();
             apply_internal_rewrite_owned(ctx, new_path);
+        }
+        None
+    }
+
+    /// Sends a prepared [`PendingRedirect`] onto `stream` without holding large stack buffers across `.await`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client connection stream.
+    /// - `PendingRedirect` - Prepared redirect wire or prebuilt exact index.
+    #[inline]
+    pub(crate) async fn send_pending_redirect(
+        &self,
+        stream: &mut Stream,
+        pending: PendingRedirect,
+    ) {
+        let Self {
+            prebuilt_exact_wires,
+            ..
+        } = self;
+        match pending {
+            PendingRedirect::PrebuiltExact(idx) => {
+                let _: Result<(), ResponseError> =
+                    stream.try_send(&prebuilt_exact_wires[idx]).await;
+            }
+            PendingRedirect::Wire(wire) => {
+                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+            }
+        }
+    }
+
+    /// Evaluates rewrite rules for [`RewriteHook`] without cloning discarded outcome strings and sends redirects directly on HTTP/1.1.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client connection stream.
+    /// - `&mut Context` - Active Hyperlane request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` when a redirect was sent; `Status::Continue` otherwise.
+    #[inline]
+    pub(crate) async fn apply_and_send_hook(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> Status {
+        if let Some(pending) = self.evaluate_hook_sync(ctx) {
+            self.send_pending_redirect(stream, pending).await;
+            return Status::Reject;
         }
         Status::Continue
     }
@@ -983,65 +1160,74 @@ impl CompiledRewrite {
         Some(total)
     }
 
-    /// Sends a redirect via full [`Response::build`] when stack wire fast path is ineligible.
+    /// Builds a [`PendingRedirect`] from an owned base location using stack fast-wire or [`Response::build`].
     ///
     /// # Arguments
     ///
-    /// - `&mut Stream` - Active client stream.
     /// - `&mut Context` - Active request/response context.
     /// - `RedirectStatus` - Redirect HTTP status code.
     /// - `String` - Owned base redirect location.
     /// - `bool` - Whether to append incoming query parameters.
     /// - `bool` - Whether `location` already contains `'?'`.
+    /// - `bool` - Whether HTTP/1.1 fast-wire framing is eligible.
     ///
     /// # Returns
     ///
-    /// - `Status` - Always `Status::Reject`.
+    /// - `PendingRedirect` - Serialized redirect wire bytes.
     #[inline]
-    async fn send_redirect_fallback(
-        stream: &mut Stream,
+    fn build_redirect_pending(
         ctx: &mut Context,
         status: RedirectStatus,
         mut location: String,
         preserve_query: bool,
         target_has_query: bool,
-    ) -> Status {
+        can_fast_wire: bool,
+    ) -> PendingRedirect {
+        if can_fast_wire {
+            let mut stack: [u8; REDIRECT_WIRE_STACK_CAP] = [0u8; REDIRECT_WIRE_STACK_CAP];
+            if let Some(total) = Self::format_redirect_wire_stack(
+                ctx,
+                status,
+                &location,
+                preserve_query,
+                target_has_query,
+                &mut stack,
+            ) {
+                return PendingRedirect::Wire(stack[..total].to_vec());
+            }
+        }
         append_query_from_ctx(&mut location, ctx, preserve_query, target_has_query);
         let status_code: usize = status.code();
         ctx.get_mut_response()
             .set_status_code(status_code)
             .set_header(LOCATION, &location)
             .set_body(Vec::new());
-        let wire: Vec<u8> = ctx.get_mut_response().build();
-        let _: Result<(), ResponseError> = stream.try_send(&wire).await;
-        Status::Reject
+        PendingRedirect::Wire(ctx.get_mut_response().build())
     }
 
-    /// Sends a redirect response for `base_location`, using a zero-allocation stack wire buffer on HTTP/1.1.
+    /// Builds a [`PendingRedirect`] from a borrowed base location without allocating `String` on the fast path.
     ///
     /// # Arguments
     ///
-    /// - `&mut Stream` - Active client stream.
     /// - `&mut Context` - Active request/response context.
     /// - `RedirectStatus` - Redirect HTTP status code.
-    /// - `&str` - Validated base redirect location.
+    /// - `&str` - Borrowed base redirect location.
     /// - `bool` - Whether to append incoming query parameters.
     /// - `bool` - Whether `base_location` already contains `'?'`.
-    /// - `bool` - Whether HTTP/1.1 stack wire fast path is eligible.
+    /// - `bool` - Whether HTTP/1.1 fast-wire framing is eligible.
     ///
     /// # Returns
     ///
-    /// - `Status` - Always `Status::Reject`.
+    /// - `PendingRedirect` - Serialized redirect wire bytes.
     #[inline]
-    async fn send_redirect_location(
-        stream: &mut Stream,
+    fn build_redirect_pending_borrowed(
         ctx: &mut Context,
         status: RedirectStatus,
         base_location: &str,
         preserve_query: bool,
         target_has_query: bool,
         can_fast_wire: bool,
-    ) -> Status {
+    ) -> PendingRedirect {
         if can_fast_wire {
             let mut stack: [u8; REDIRECT_WIRE_STACK_CAP] = [0u8; REDIRECT_WIRE_STACK_CAP];
             if let Some(total) = Self::format_redirect_wire_stack(
@@ -1052,19 +1238,17 @@ impl CompiledRewrite {
                 target_has_query,
                 &mut stack,
             ) {
-                let _: Result<(), ResponseError> = stream.try_send(&stack[..total]).await;
-                return Status::Reject;
+                return PendingRedirect::Wire(stack[..total].to_vec());
             }
         }
-        Self::send_redirect_fallback(
-            stream,
+        Self::build_redirect_pending(
             ctx,
             status,
             base_location.to_owned(),
             preserve_query,
             target_has_query,
+            false,
         )
-        .await
     }
 }
 
@@ -1122,7 +1306,7 @@ impl ServerHook for RewriteHook {
         Self
     }
 
-    /// Applies rewrite/redirect rules, short-circuiting on HTTP redirects or continuing on rewrites.
+    /// Applies rewrite/redirect rules, flushing any stashed redirect from `try_handle_sync` without re-evaluating rules.
     ///
     /// # Arguments
     ///
@@ -1137,10 +1321,15 @@ impl ServerHook for RewriteHook {
         let Some(plugin) = RewritePlugin::get() else {
             return Status::Continue;
         };
-        plugin.get_compiled().apply_and_send_hook(stream, ctx).await
+        let compiled: &CompiledRewrite = plugin.get_compiled();
+        if let Some(pending) = take_pending_redirect(ctx) {
+            compiled.send_pending_redirect(stream, pending).await;
+            return Status::Reject;
+        }
+        compiled.apply_and_send_hook(stream, ctx).await
     }
 
-    /// Synchronous fast path avoiding future construction when unconfigured or when no redirect is emitted.
+    /// Synchronous fast path avoiding future construction on unchanged/rewritten paths and stashing redirects for `handle`.
     ///
     /// # Arguments
     ///
@@ -1155,91 +1344,9 @@ impl ServerHook for RewriteHook {
         let Some(plugin) = RewritePlugin::get() else {
             return Some(Status::Continue);
         };
-        let compiled: &CompiledRewrite = plugin.get_compiled();
-        let config: &RewriteConfig = compiled.get_config();
-        if config.get_force_https() || compiled.canonical_host_lower.is_some() {
-            let headers: &RequestHeaders = ctx.get_request().get_headers();
-            let req_https: bool = is_request_https(headers, config.get_trust_forwarded_proto());
-            let needs_https: bool = config.get_force_https() && !req_https;
-            let req_host_ref: Option<&str> = find_header_back_ref(headers, HOST);
-            let needs_host_redirect: bool =
-                match (compiled.canonical_host_lower.as_deref(), req_host_ref) {
-                    (Some(canonical), Some(incoming)) => {
-                        !host_matches_canonical(incoming, canonical)
-                    }
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
-            if needs_https || needs_host_redirect {
-                return None;
-            }
-        }
-        let original_path: &str = ctx.get_request().get_path();
-        let after_slash: Cow<'_, str> = if config.get_collapse_duplicate_slashes() {
-            collapse_slashes(original_path)
-        } else {
-            Cow::Borrowed(original_path)
-        };
-        let slash_collapsed: bool = matches!(after_slash, Cow::Owned(_));
-        let (normalized_path, trailing_changed): (Cow<'_, str>, bool) =
-            normalize_trailing_slash_borrowed(after_slash, config.get_trailing_slash());
-        let normalized_changed: bool = slash_collapsed || trailing_changed;
-        if normalized_changed
-            && matches!(
-                config.get_normalization_action(),
-                RewriteAction::Redirect(_)
-            )
-        {
-            if has_unsafe_header_chars(normalized_path.as_ref()) {
-                return Some(Status::Continue);
-            }
+        if let Some(pending) = plugin.get_compiled().evaluate_hook_sync(ctx) {
+            stash_pending_redirect(ctx, pending);
             return None;
-        }
-        let working_path: &str = normalized_path.as_ref();
-        if !compiled.exact_map.is_empty()
-            && let Some(hit) = compiled.exact_map.get(working_path)
-        {
-            return match hit.action {
-                RewriteAction::Redirect(_) => None,
-                RewriteAction::InternalRewrite => {
-                    let target: String = hit.to.clone();
-                    apply_internal_rewrite_owned(ctx, target);
-                    Some(Status::Continue)
-                }
-            };
-        }
-        let mut matched: Option<(String, RewriteAction)> = None;
-        for rule in &compiled.prefix_rules {
-            if let Some(rest) = strip_prefix_segment(working_path, &rule.from) {
-                let replaced: String = join_prefix_replacement(&rule.to, rest);
-                matched = Some((replaced, rule.action));
-                break;
-            }
-        }
-        if matched.is_none()
-            && !compiled.regex_rules.is_empty()
-            && let Some((replaced, action, _)) = compiled.match_regex_rules(working_path)
-        {
-            matched = Some((replaced, action));
-        }
-        if let Some((target, action)) = matched {
-            return match action {
-                RewriteAction::Redirect(_) => {
-                    if has_unsafe_header_chars(&target) {
-                        Some(Status::Continue)
-                    } else {
-                        None
-                    }
-                }
-                RewriteAction::InternalRewrite => {
-                    apply_internal_rewrite_owned(ctx, target);
-                    Some(Status::Continue)
-                }
-            };
-        }
-        if normalized_changed {
-            let owned_norm: String = normalized_path.into_owned();
-            apply_internal_rewrite_owned(ctx, owned_norm);
         }
         Some(Status::Continue)
     }

@@ -1,32 +1,107 @@
 use super::*;
 
-/// Resolves a [`Method`] to a borrowed string slice without allocating.
+/// Appends a `u128` decimal integer directly into `out` using a stack buffer.
+///
+/// # Arguments
+///
+/// - `u128` - Non-negative integer to format.
+/// - `&mut String` - Destination string buffer.
+#[inline(always)]
+pub(crate) fn push_u128_ascii(mut value: u128, out: &mut String) {
+    let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+    let mut pos: usize = INT_STACK_BUF_LEN;
+    if value == 0 {
+        pos -= 1;
+        buf[pos] = ASCII_ZERO;
+    } else {
+        while value > 0 {
+            pos -= 1;
+            buf[pos] = ASCII_ZERO + (value % 10) as u8;
+            value /= 10;
+        }
+    }
+    out.push_str(from_utf8(&buf[pos..]).unwrap_or_default());
+}
+
+/// Appends an HTTP [`Method`] into `out`, skipping sanitization for known static methods.
 ///
 /// # Arguments
 ///
 /// - `&Method` - Incoming HTTP request method.
-///
-/// # Returns
-///
-/// - `&str` - Canonical method string, or [`METHOD_UNKNOWN`] when empty.
+/// - `LogFormat` - Output wire format controlling sanitization rules for custom methods.
+/// - `&mut String` - Destination string buffer.
 #[inline(always)]
-pub(crate) fn request_method_str(method: &Method) -> &str {
+pub(crate) fn push_method_formatted(method: &Method, format: LogFormat, out: &mut String) {
     match method {
-        Method::Get => GET,
-        Method::Post => POST,
-        Method::Put => PUT,
-        Method::Delete => DELETE,
-        Method::Patch => PATCH,
-        Method::Head => HEAD,
-        Method::Options => OPTIONS,
-        Method::Connect => CONNECT,
-        Method::Trace => TRACE,
+        Method::Get => out.push_str(GET),
+        Method::Post => out.push_str(POST),
+        Method::Put => out.push_str(PUT),
+        Method::Delete => out.push_str(DELETE),
+        Method::Patch => out.push_str(PATCH),
+        Method::Head => out.push_str(HEAD),
+        Method::Options => out.push_str(OPTIONS),
+        Method::Connect => out.push_str(CONNECT),
+        Method::Trace => out.push_str(TRACE),
         Method::Unknown(custom) => {
             if custom.is_empty() {
-                METHOD_UNKNOWN
+                out.push_str(METHOD_UNKNOWN);
             } else {
-                custom.as_str()
+                match format {
+                    LogFormat::Plain => push_sanitized_plain(custom, out),
+                    LogFormat::Json => push_sanitized_json(custom, out),
+                }
             }
+        }
+    }
+}
+
+/// Formats one HTTP access log line directly into `out` without `log::info!` or `fmt::Arguments` overhead.
+///
+/// # Arguments
+///
+/// - `LogFormat` - Output wire format (`Plain` or `Json`).
+/// - `&Method` - Request HTTP method.
+/// - `&str` - Request path.
+/// - `usize` - Response HTTP status code.
+/// - `u128` - Request latency in milliseconds.
+/// - `&str` - Log target module path for JSON records.
+/// - `&mut String` - Destination string buffer.
+#[inline]
+pub(crate) fn format_http_access_into(
+    format: LogFormat,
+    method: &Method,
+    path: &str,
+    status: usize,
+    elapsed: u128,
+    target: &str,
+    out: &mut String,
+) {
+    let display_path: &str = if path.is_empty() { PATH_UNKNOWN } else { path };
+    match format {
+        LogFormat::Plain => {
+            out.push_str(PLAIN_PREFIX_INFO);
+            push_method_formatted(method, format, out);
+            out.push(' ');
+            push_sanitized_plain(display_path, out);
+            out.push(' ');
+            push_u128_ascii(status as u128, out);
+            out.push(' ');
+            push_u128_ascii(elapsed, out);
+            out.push_str(ACCESS_LOG_MS_SUFFIX);
+        }
+        LogFormat::Json => {
+            out.push_str(JSON_PREFIX_INFO);
+            out.push_str(target);
+            out.push_str(JSON_SEP_MESSAGE);
+            push_method_formatted(method, format, out);
+            out.push(' ');
+            push_sanitized_json(display_path, out);
+            out.push(' ');
+            push_u128_ascii(status as u128, out);
+            out.push(' ');
+            push_u128_ascii(elapsed, out);
+            out.push_str(ACCESS_LOG_MS_SUFFIX);
+            out.push_str(JSON_SUFFIX);
         }
     }
 }
@@ -178,7 +253,8 @@ pub(crate) fn push_sanitized_plain_from(input: &str, start: usize, out: &mut Str
                 safe_start = idx + 1;
             }
             idx += 1;
-        } else if let Some(ch) = input[idx..].chars().next() {
+        } else {
+            let ch: char = input[idx..].chars().next().unwrap_or('\0');
             let ch_len: usize = ch.len_utf8();
             if ch.is_control() {
                 if safe_start < idx {
@@ -188,8 +264,6 @@ pub(crate) fn push_sanitized_plain_from(input: &str, start: usize, out: &mut Str
                 safe_start = idx + ch_len;
             }
             idx += ch_len;
-        } else {
-            break;
         }
     }
     if safe_start < len {
@@ -249,7 +323,8 @@ pub(crate) fn push_sanitized_json(input: &str, out: &mut String) {
                 safe_start = idx + 1;
             }
             idx += 1;
-        } else if let Some(ch) = input[idx..].chars().next() {
+        } else {
+            let ch: char = input[idx..].chars().next().unwrap_or('\0');
             let ch_len: usize = ch.len_utf8();
             if ch.is_control() {
                 if safe_start < idx {
@@ -259,8 +334,6 @@ pub(crate) fn push_sanitized_json(input: &str, out: &mut String) {
                 safe_start = idx + ch_len;
             }
             idx += ch_len;
-        } else {
-            break;
         }
     }
     if safe_start < len {
@@ -302,18 +375,60 @@ pub(crate) fn format_log_record_into(record: &Record<'_>, format: LogFormat, out
     }
 }
 
-/// Spawns the dedicated background buffered file writer thread.
+/// Writes one pre-terminated log line to configured background file and console writers.
 ///
 /// # Arguments
 ///
-/// - `File` - Opened append-mode log file handle.
+/// - `&mut Option<BufWriter<File>>` - Optional buffered file writer.
+/// - `&mut Option<BufWriter<Stdout>>` - Optional buffered stdout writer.
+/// - `&[u8]` - Pre-terminated UTF-8 log line bytes ending with `\n`.
+#[inline(always)]
+pub(crate) fn write_background_line(
+    file_writer: &mut Option<BufWriter<File>>,
+    stdout_writer: &mut Option<BufWriter<Stdout>>,
+    bytes: &[u8],
+) {
+    if let Some(writer) = file_writer.as_mut() {
+        let _: io::Result<()> = writer.write_all(bytes);
+    }
+    if let Some(writer) = stdout_writer.as_mut() {
+        let _: io::Result<()> = writer.write_all(bytes);
+    }
+}
+
+/// Flushes all active background file and console writers.
+///
+/// # Arguments
+///
+/// - `&mut Option<BufWriter<File>>` - Optional buffered file writer.
+/// - `&mut Option<BufWriter<Stdout>>` - Optional buffered stdout writer.
+#[inline(always)]
+pub(crate) fn flush_background_writers(
+    file_writer: &mut Option<BufWriter<File>>,
+    stdout_writer: &mut Option<BufWriter<Stdout>>,
+) {
+    if let Some(writer) = file_writer.as_mut() {
+        let _: io::Result<()> = writer.flush();
+    }
+    if let Some(writer) = stdout_writer.as_mut() {
+        let _: io::Result<()> = writer.flush();
+    }
+}
+
+/// Spawns the dedicated non-blocking background writer thread handling file and console I/O.
+///
+/// # Arguments
+///
+/// - `Option<File>` - Optional opened append-mode log file handle.
+/// - `bool` - Whether records are also written to buffered standard output.
 /// - `usize` - Bounded channel capacity before backpressure drops records.
 ///
 /// # Returns
 ///
 /// - `Result<SyncSender<WriterCommand>, String>` - Non-blocking sender handle or spawn error.
-pub(crate) fn spawn_file_writer(
-    file: File,
+pub(crate) fn spawn_background_writer(
+    file: Option<File>,
+    console: bool,
     capacity: usize,
 ) -> Result<SyncSender<WriterCommand>, String> {
     let (tx, rx): (SyncSender<WriterCommand>, Receiver<WriterCommand>) =
@@ -321,35 +436,51 @@ pub(crate) fn spawn_file_writer(
     let _: JoinHandle<()> = Builder::new()
         .name(LOGGER_WRITER_THREAD_NAME.to_owned())
         .spawn(move || {
-            let mut writer: BufWriter<File> =
-                BufWriter::with_capacity(LOGGER_FILE_BUFFER_BYTES, file);
+            let mut file_writer: Option<BufWriter<File>> =
+                file.map(|opened: File| BufWriter::with_capacity(LOGGER_FILE_BUFFER_BYTES, opened));
+            let mut stdout_writer: Option<BufWriter<Stdout>> = if console {
+                Some(BufWriter::with_capacity(
+                    LOGGER_STDOUT_BUFFER_BYTES,
+                    stdout(),
+                ))
+            } else {
+                None
+            };
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     WriterCommand::Line(line) => {
-                        let _: io::Result<()> = writer.write_all(line.as_bytes());
-                        let _: io::Result<()> = writer.write_all(b"\n");
+                        write_background_line(
+                            &mut file_writer,
+                            &mut stdout_writer,
+                            line.as_bytes(),
+                        );
                         while let Ok(next_cmd) = rx.try_recv() {
                             match next_cmd {
                                 WriterCommand::Line(next_line) => {
-                                    let _: io::Result<()> = writer.write_all(next_line.as_bytes());
-                                    let _: io::Result<()> = writer.write_all(b"\n");
+                                    write_background_line(
+                                        &mut file_writer,
+                                        &mut stdout_writer,
+                                        next_line.as_bytes(),
+                                    );
                                 }
                                 WriterCommand::Flush(ack) => {
-                                    let _: io::Result<()> = writer.flush();
+                                    flush_background_writers(&mut file_writer, &mut stdout_writer);
                                     let _: Result<(), TrySendError<()>> = ack.try_send(());
                                 }
                             }
                         }
-                        let _: io::Result<()> = writer.flush();
+                        flush_background_writers(&mut file_writer, &mut stdout_writer);
                     }
                     WriterCommand::Flush(ack) => {
-                        let _: io::Result<()> = writer.flush();
+                        flush_background_writers(&mut file_writer, &mut stdout_writer);
                         let _: Result<(), TrySendError<()>> = ack.try_send(());
                     }
                 }
             }
-            let _: io::Result<()> = writer.flush();
+            flush_background_writers(&mut file_writer, &mut stdout_writer);
         })
-        .map_err(|err: io::Error| format!("failed to spawn logger writer thread: {err}"))?;
+        .ok()
+        .ok_or(ERROR_SPAWN_WRITER_THREAD)
+        .map_err(str::to_owned)?;
     Ok(tx)
 }

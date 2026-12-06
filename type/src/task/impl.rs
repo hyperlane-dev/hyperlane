@@ -104,14 +104,12 @@ impl Task {
         let index: usize = index_opt
             .unwrap_or_else(|| self.get_counter().fetch_add(1, atomic::Ordering::Relaxed))
             .wrapping_rem(self.get_pool().len());
-        if let Some(sender) = self.get_pool().get(index) {
-            let result: bool = sender.send(Box::pin(hook)).is_ok();
-            if result && let Some(notify) = self.get_notifies().get(index) {
-                notify.notify_one()
-            }
-            return result;
+        let sender: &UnboundedSender<AsyncTask> = &self.get_pool()[index];
+        let result: bool = sender.send(Box::pin(hook)).is_ok();
+        if result && let Some(notify) = self.get_notifies().get(index) {
+            notify.notify_one()
         }
-        false
+        result
     }
 
     /// Shuts down the task pool.

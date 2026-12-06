@@ -238,8 +238,13 @@ impl CidrTable {
             V4CidrIndex::Empty
         } else {
             merge_v4_intervals(&mut v4_raw);
-            if v4_raw.len() == 1 && v4_raw[0] == (0, u32::MAX) {
-                V4CidrIndex::Any
+            if v4_raw.len() == 1 {
+                let (lo, hi): (u32, u32) = v4_raw[0];
+                if lo == 0 && hi == u32::MAX {
+                    V4CidrIndex::Any
+                } else {
+                    V4CidrIndex::Single { lo, hi }
+                }
             } else if v4_raw.len() <= CIDR_INLINE_LIMIT {
                 let mut items: [(u32, u32); CIDR_INLINE_LIMIT] = [(0, 0); CIDR_INLINE_LIMIT];
                 let count: usize = v4_raw.len();
@@ -284,8 +289,13 @@ impl CidrTable {
             V6CidrIndex::Empty
         } else {
             merge_v6_intervals(&mut v6_raw);
-            if v6_raw.len() == 1 && v6_raw[0] == (0, u128::MAX) {
-                V6CidrIndex::Any
+            if v6_raw.len() == 1 {
+                let (lo, hi): (u128, u128) = v6_raw[0];
+                if lo == 0 && hi == u128::MAX {
+                    V6CidrIndex::Any
+                } else {
+                    V6CidrIndex::Single { lo, hi }
+                }
             } else if v6_raw.len() <= CIDR_INLINE_LIMIT {
                 let mut items: [(u128, u128); CIDR_INLINE_LIMIT] = [(0, 0); CIDR_INLINE_LIMIT];
                 let count: usize = v6_raw.len();
@@ -369,7 +379,21 @@ impl CidrTable {
         if self.is_empty() {
             return false;
         }
-        match canonicalize_ip(ip) {
+        self.contains_canonical(canonicalize_ip(ip))
+    }
+
+    /// Tests whether an already-canonicalized `ip` matches any compiled CIDR entry without re-canonicalizing.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Already-canonicalized IP address.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `ip` matches at least one entry.
+    #[inline(always)]
+    pub(crate) fn contains_canonical(&self, canonical: IpAddr) -> bool {
+        match canonical {
             IpAddr::V4(v4) => self.contains_v4(v4),
             IpAddr::V6(v6) => self.contains_v6(v6),
         }
@@ -390,13 +414,17 @@ impl CidrTable {
         match v4 {
             V4CidrIndex::Empty => false,
             V4CidrIndex::Any => true,
+            V4CidrIndex::Single { lo, hi } => u32::from(ip).wrapping_sub(*lo) <= *hi - *lo,
             V4CidrIndex::Inline { len, items } => {
                 let bits: u32 = u32::from(ip);
                 let count: usize = *len as usize;
                 let mut i: usize = 0;
                 while i < count {
                     let (lo, hi): (u32, u32) = items[i];
-                    if bits.wrapping_sub(lo) <= hi - lo {
+                    if bits < lo {
+                        return false;
+                    }
+                    if bits <= hi {
                         return true;
                     }
                     i += 1;
@@ -434,13 +462,17 @@ impl CidrTable {
         match v6 {
             V6CidrIndex::Empty => false,
             V6CidrIndex::Any => true,
+            V6CidrIndex::Single { lo, hi } => u128::from(ip).wrapping_sub(*lo) <= *hi - *lo,
             V6CidrIndex::Inline { len, items } => {
                 let bits: u128 = u128::from(ip);
                 let count: usize = *len as usize;
                 let mut i: usize = 0;
                 while i < count {
                     let (lo, hi): (u128, u128) = items[i];
-                    if bits.wrapping_sub(lo) <= hi - lo {
+                    if bits < lo {
+                        return false;
+                    }
+                    if bits <= hi {
                         return true;
                     }
                     i += 1;
@@ -699,6 +731,8 @@ impl CompiledIpFilter {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let has_exemptions: bool =
+            !exempt_small.is_empty() || exempt_set.is_some() || !exempt_prefixes.is_empty();
         let mut reject_resp: Response = Response::default();
         reject_resp
             .set_status_code(config.get_reject_status().code())
@@ -713,6 +747,7 @@ impl CompiledIpFilter {
             exempt_small,
             exempt_set,
             exempt_prefixes,
+            has_exemptions,
             prebuilt_reject_wire,
         }
     }
@@ -756,21 +791,27 @@ impl CompiledIpFilter {
             exempt_small,
             exempt_set,
             exempt_prefixes,
+            has_exemptions,
             ..
         } = self;
-        for exact in exempt_small.iter() {
-            if exact.as_str() == path {
+        if !*has_exemptions {
+            return false;
+        }
+        if let Some(set) = exempt_set {
+            if set.contains(path) {
                 return true;
             }
+        } else {
+            for exact in exempt_small.iter() {
+                if exact.as_str() == path {
+                    return true;
+                }
+            }
         }
-        if let Some(set) = exempt_set
-            && set.contains(path)
-        {
-            return true;
-        }
-        exempt_prefixes
-            .iter()
-            .any(|prefix: &String| path_matches_prefix(path, prefix))
+        !exempt_prefixes.is_empty()
+            && exempt_prefixes
+                .iter()
+                .any(|prefix: &String| path_matches_prefix(path, prefix))
     }
 
     /// Resolves the real client IP from `peer_ip` and trusted forwarding headers with zero heap allocations.
@@ -797,7 +838,7 @@ impl CompiledIpFilter {
             ..
         } = self;
         let canonical_peer: IpAddr = canonicalize_ip(peer_ip?);
-        if trusted_proxies.is_empty() || !trusted_proxies.contains(canonical_peer) {
+        if trusted_proxies.is_empty() || !trusted_proxies.contains_canonical(canonical_peer) {
             return Some(ClientIp {
                 ip: canonical_peer,
                 peer_ip: Some(canonical_peer),
@@ -843,25 +884,22 @@ impl CompiledIpFilter {
         })
     }
 
-    /// Evaluates whether `ip` is permitted by the compiled denylist and allowlist.
-    ///
-    /// Denylist rules always take precedence over allowlist rules.
+    /// Evaluates whether an already-canonicalized `canonical` IP is permitted by denylist and allowlist.
     ///
     /// # Arguments
     ///
-    /// - `IpAddr` - Resolved client IP.
+    /// - `IpAddr` - Already-canonicalized client IP.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when permitted; `false` when rejected.
-    #[inline]
-    pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+    #[inline(always)]
+    pub(crate) fn is_canonical_ip_allowed(&self, canonical: IpAddr) -> bool {
         let Self {
             allowlist,
             denylist,
             ..
         } = self;
-        let canonical: IpAddr = canonicalize_ip(ip);
         match canonical {
             IpAddr::V4(v4) => {
                 if !denylist.is_empty() && denylist.contains_v4(v4) {
@@ -881,6 +919,22 @@ impl CompiledIpFilter {
             }
         }
         true
+    }
+
+    /// Evaluates whether `ip` is permitted by the compiled denylist and allowlist.
+    ///
+    /// Denylist rules always take precedence over allowlist rules.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Resolved client IP.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when permitted; `false` when rejected.
+    #[inline]
+    pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+        self.is_canonical_ip_allowed(canonicalize_ip(ip))
     }
 
     /// Stores [`ClientIp`] in `ctx`, reusing any unique existing `Arc` slot in place.
@@ -905,6 +959,36 @@ impl CompiledIpFilter {
             .insert(ATTR_CLIENT_IP_MAP_KEY.to_owned(), Arc::new(resolved));
     }
 
+    /// Records a synchronous IP rejection decision in `ctx` so async `handle` skips re-evaluation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    #[inline(always)]
+    pub(crate) fn mark_rejected(ctx: &mut Context) {
+        ctx.get_mut_attributes()
+            .insert(ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(), Arc::new(true));
+    }
+
+    /// Pops a previously recorded synchronous IP rejection marker from `ctx`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `try_handle_sync` already rejected this request.
+    #[inline(always)]
+    pub(crate) fn take_rejected(ctx: &mut Context) -> bool {
+        if ctx.get_attributes().is_empty() {
+            return false;
+        }
+        ctx.get_mut_attributes()
+            .remove(ATTR_IP_FILTER_REJECT_MAP_KEY)
+            .is_some()
+    }
+
     /// Resolves `ClientIp`, stores it in `ctx` under [`ATTR_CLIENT_IP`], and enforces allow/deny rules.
     ///
     /// # Arguments
@@ -922,7 +1006,7 @@ impl CompiledIpFilter {
         let client_ip: Option<ClientIp> =
             self.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
         if let Some(resolved) = client_ip {
-            ctx.set_attribute(ATTR_CLIENT_IP, resolved);
+            Self::put_client_ip(ctx, resolved);
         }
         if self.is_path_exempt(ctx.get_request().get_path()) {
             return IpFilterDecision {
@@ -931,7 +1015,7 @@ impl CompiledIpFilter {
             };
         }
         let allowed: bool = match client_ip {
-            Some(resolved) => self.is_ip_allowed(resolved.get_ip()),
+            Some(resolved) => self.is_canonical_ip_allowed(resolved.get_ip()),
             None => allowlist.is_empty(),
         };
         if allowed {
@@ -1028,17 +1112,19 @@ impl ServerHook for IpFilterHook {
             .map(|addr: SocketAddr| addr.ip());
         let client_ip: Option<ClientIp> =
             compiled.resolve_client_ip(peer_ip, ctx.get_request().get_headers());
-        let exempt: bool = compiled.is_path_exempt(ctx.get_request().get_path());
+        if let Some(resolved) = client_ip {
+            CompiledIpFilter::put_client_ip(ctx, resolved);
+        }
+        let exempt: bool =
+            compiled.has_exemptions && compiled.is_path_exempt(ctx.get_request().get_path());
         let allowed: bool = exempt
             || match client_ip {
-                Some(resolved) => compiled.is_ip_allowed(resolved.get_ip()),
+                Some(resolved) => compiled.is_canonical_ip_allowed(resolved.get_ip()),
                 None => compiled.allowlist.is_empty(),
             };
         if !allowed {
+            CompiledIpFilter::mark_rejected(ctx);
             return None;
-        }
-        if let Some(resolved) = client_ip {
-            CompiledIpFilter::put_client_ip(ctx, resolved);
         }
         Some(Status::Continue)
     }
@@ -1059,6 +1145,11 @@ impl ServerHook for IpFilterHook {
             return Status::Continue;
         };
         let compiled: &CompiledIpFilter = plugin.get_compiled();
+        if CompiledIpFilter::take_rejected(ctx) {
+            let _: Result<(), ResponseError> =
+                stream.try_send(compiled.get_prebuilt_reject_wire()).await;
+            return Status::Reject;
+        }
         let peer_ip: Option<IpAddr> = stream
             .get_peer_addr()
             .ok()
@@ -1068,11 +1159,11 @@ impl ServerHook for IpFilterHook {
         if let Some(resolved) = client_ip {
             CompiledIpFilter::put_client_ip(ctx, resolved);
         }
-        if compiled.is_path_exempt(ctx.get_request().get_path()) {
+        if compiled.has_exemptions && compiled.is_path_exempt(ctx.get_request().get_path()) {
             return Status::Continue;
         }
         let allowed: bool = match client_ip {
-            Some(resolved) => compiled.is_ip_allowed(resolved.get_ip()),
+            Some(resolved) => compiled.is_canonical_ip_allowed(resolved.get_ip()),
             None => compiled.allowlist.is_empty(),
         };
         if allowed {

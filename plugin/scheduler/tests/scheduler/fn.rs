@@ -1,42 +1,312 @@
 use super::*;
 
 #[test]
-fn test_cron_mask_parsing_and_next_tick() {
-    let mask: CronMask = CronMask::parse("*/15 9-17 * * 1-5").unwrap();
-    assert!(mask.matches_unix_secs(1_704_100_500));
-    let next: i64 = mask.next_unix_secs_after(1_704_100_500).unwrap();
-    assert_eq!(next, 1_704_101_400);
+fn test_cron_mask_parsing_matching_calendar_and_next_tick() {
+    assert!(!SchedulerError::InvalidCron.to_string().is_empty());
+    assert!(!SchedulerError::ZeroInterval.to_string().is_empty());
+    assert_eq!(
+        parse_cron_field("", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("*/0", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("*/x", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("x-5", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("1-x", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("x", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("0", 1, 31, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("60", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("10-5", 0, 59, false),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("8", 0, 6, true),
+        Err(SchedulerError::InvalidCron)
+    );
+    assert_eq!(
+        parse_cron_field("5/25", 0, 59, false).unwrap(),
+        (1u64 << 5) | (1u64 << 30) | (1u64 << 55)
+    );
+    assert_eq!(parse_cron_field("7", 0, 6, true).unwrap(), 1u64 << 0);
+    assert_eq!(
+        parse_cron_field("1-31/255", 1, 31, false).unwrap(),
+        1u64 << 1
+    );
+    assert_eq!(civil_from_days(-800_000), (-221, 9, 4));
+    assert_eq!(days_from_civil(-221, 9, 4), -800_000);
+    assert_eq!(civil_from_days(0), (1970, 1, 1));
+    assert_eq!(days_from_civil(-100, 1, 15), -756_038);
+    assert_eq!(civil_from_days(-756_038), (-100, 1, 15));
+    assert_eq!(days_from_civil(2024, 6, 15), 19_889);
+    assert_eq!(days_in_month(2024, 4), 30);
+    assert_eq!(days_in_month(2024, 2), 29);
+    assert_eq!(days_in_month(2000, 2), 29);
+    assert_eq!(days_in_month(1900, 2), 28);
+    assert_eq!(days_in_month(2023, 2), 28);
+    assert_eq!(days_in_month(2023, 1), 31);
+    assert!(CronMask::parse(CRON_ALIAS_HOURLY).is_ok());
+    assert!(CronMask::parse(CRON_ALIAS_DAILY).is_ok());
+    assert!(CronMask::parse(CRON_ALIAS_WEEKLY).is_ok());
+    assert!(CronMask::parse(CRON_ALIAS_MONTHLY).is_ok());
     assert_eq!(
         CronMask::parse("bad cron"),
         Err(SchedulerError::InvalidCron)
     );
+    let mask: CronMask = CronMask::parse("*/15 9-17 * * 1-5").unwrap();
+    assert!(mask.matches_unix_secs(1_704_100_500));
+    assert!(!mask.matches_unix_secs(1_704_100_560));
+    assert!(!mask.matches_unix_secs(1_704_067_200));
+    assert!(!mask.matches_unix_secs(1_704_531_600));
+    let exact_mask: CronMask = CronMask::parse("0 9 15 6 *").unwrap();
+    let jun15_2024_0900: i64 = days_from_civil(2024, 6, 15) * 86_400 + 9 * 3600;
+    let may15_2024_0900: i64 = days_from_civil(2024, 5, 15) * 86_400 + 9 * 3600;
+    let jun14_2024_0900: i64 = days_from_civil(2024, 6, 14) * 86_400 + 9 * 3600;
+    assert!(exact_mask.matches_unix_secs(jun15_2024_0900));
+    assert!(!exact_mask.matches_unix_secs(may15_2024_0900));
+    assert!(!exact_mask.matches_unix_secs(jun14_2024_0900));
+    let next: i64 = mask.next_unix_secs_after(1_704_100_500).unwrap();
+    assert_eq!(next, 1_704_101_400);
+    let zero_masks: [CronMask; 5] = [
+        CronMask {
+            minutes: 0,
+            hours: 1,
+            days: 2,
+            months: 2,
+            weekdays: 1,
+        },
+        CronMask {
+            minutes: 1,
+            hours: 0,
+            days: 2,
+            months: 2,
+            weekdays: 1,
+        },
+        CronMask {
+            minutes: 1,
+            hours: 1,
+            days: 0,
+            months: 2,
+            weekdays: 1,
+        },
+        CronMask {
+            minutes: 1,
+            hours: 1,
+            days: 2,
+            months: 0,
+            weekdays: 1,
+        },
+        CronMask {
+            minutes: 1,
+            hours: 1,
+            days: 2,
+            months: 2,
+            weekdays: 0,
+        },
+    ];
+    for zm in zero_masks {
+        assert_eq!(zm.next_unix_secs_after(jun15_2024_0900), None);
+    }
+    let jan_only: CronMask = CronMask::parse("0 0 1 1 *").unwrap();
+    assert!(jan_only.next_unix_secs_after(jun15_2024_0900).is_some());
+    let oct_only: CronMask = CronMask::parse("0 0 1 10 *").unwrap();
+    assert!(oct_only.next_unix_secs_after(jun15_2024_0900).is_some());
+    let day1_any: CronMask = CronMask::parse("0 0 1 * *").unwrap();
+    let dec15_2024: i64 = days_from_civil(2024, 12, 15) * 86_400;
+    assert!(day1_any.next_unix_secs_after(dec15_2024).is_some());
+    assert!(day1_any.next_unix_secs_after(jun15_2024_0900).is_some());
+    let day20_any: CronMask = CronMask::parse("0 0 20 * *").unwrap();
+    assert!(day20_any.next_unix_secs_after(jun15_2024_0900).is_some());
+    let monday_only: CronMask = CronMask::parse("0 0 * * 1").unwrap();
+    assert!(monday_only.next_unix_secs_after(jun15_2024_0900).is_some());
+    let jun30_2024: i64 = days_from_civil(2024, 6, 30) * 86_400;
+    let dec31_2024: i64 = days_from_civil(2024, 12, 31) * 86_400;
+    let tue_only: CronMask = CronMask::parse("0 0 * * 2").unwrap();
+    assert!(tue_only.next_unix_secs_after(jun30_2024).is_some());
+    let thu_only: CronMask = CronMask::parse("0 0 * * 4").unwrap();
+    assert!(thu_only.next_unix_secs_after(dec31_2024).is_some());
+    let hour5: CronMask = CronMask::parse("0 5 * * *").unwrap();
+    let jun15_2300: i64 = days_from_civil(2024, 6, 15) * 86_400 + 23 * 3600;
+    let jun30_2300: i64 = days_from_civil(2024, 6, 30) * 86_400 + 23 * 3600;
+    let dec31_2300: i64 = days_from_civil(2024, 12, 31) * 86_400 + 23 * 3600;
+    assert!(hour5.next_unix_secs_after(jun15_2300).is_some());
+    assert!(hour5.next_unix_secs_after(jun30_2300).is_some());
+    assert!(hour5.next_unix_secs_after(dec31_2300).is_some());
+    let min0: CronMask = CronMask::parse("0 * * * *").unwrap();
+    let jun15_1050: i64 = days_from_civil(2024, 6, 15) * 86_400 + 10 * 3600 + 50 * 60;
+    let jun15_2350: i64 = days_from_civil(2024, 6, 15) * 86_400 + 23 * 3600 + 50 * 60;
+    let jun30_2350: i64 = days_from_civil(2024, 6, 30) * 86_400 + 23 * 3600 + 50 * 60;
+    let dec31_2350: i64 = days_from_civil(2024, 12, 31) * 86_400 + 23 * 3600 + 50 * 60;
+    assert!(min0.next_unix_secs_after(jun15_1050).is_some());
+    assert!(min0.next_unix_secs_after(jun15_2350).is_some());
+    assert!(min0.next_unix_secs_after(jun30_2350).is_some());
+    assert!(min0.next_unix_secs_after(dec31_2350).is_some());
+    let mar2_mon_1530: CronMask = CronMask::parse("30 15 2 3 1").unwrap();
+    let mar1_2025_1200: i64 = days_from_civil(2025, 3, 1) * 86_400 + 12 * 3600;
+    assert_eq!(mar2_mon_1530.next_unix_secs_after(mar1_2025_1200), None);
+    let feb30: CronMask = CronMask::parse("0 0 30 2 *").unwrap();
+    assert_eq!(feb30.next_unix_secs_after(mar1_2025_1200), None);
 }
 
 #[tokio::test]
-async fn test_scheduler_interval_metrics_and_graceful_shutdown() {
-    let counter: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-    let counter_job: Arc<AtomicU64> = Arc::clone(&counter);
+async fn test_scheduler_interval_cron_overlap_errors_panics_and_wheel() {
+    let mut empty_heap: BinaryHeap<Reverse<(Instant, usize)>> = BinaryHeap::new();
+    assert_eq!(pop_next_due(&mut empty_heap, Instant::now()), None);
+    let empty_handle: SchedulerHandle = Scheduler::default().start();
+    assert!(empty_handle.job_metrics("none").is_none());
+    empty_handle.shutdown().await;
     let mut scheduler: Scheduler = Scheduler::default();
+    assert_eq!(
+        scheduler
+            .add_interval_job("zero", Duration::ZERO, false, false, || async { Ok(()) })
+            .err(),
+        Some(SchedulerError::ZeroInterval)
+    );
+    assert_eq!(
+        scheduler
+            .add_cron_job("bad", "bad", false, || async { Ok(()) })
+            .err(),
+        Some(SchedulerError::InvalidCron)
+    );
     let _: &mut Scheduler = scheduler
         .add_interval_job(
-            "heartbeat",
+            "fast_prune",
+            Duration::from_millis(2),
+            false,
+            true,
+            || async { Ok(()) },
+        )
+        .unwrap();
+    let _: &mut Scheduler = scheduler
+        .add_interval_job("err_job", Duration::from_millis(10), true, true, || async {
+            Err("boom".to_owned())
+        })
+        .unwrap();
+    let _: &mut Scheduler = scheduler
+        .add_interval_job(
+            "panic_job",
             Duration::from_millis(15),
+            false,
+            true,
+            || async { panic!("isolated panic") },
+        )
+        .unwrap();
+    let _: &mut Scheduler = scheduler
+        .add_interval_job(
+            "slow_skip",
+            Duration::from_millis(5),
             true,
             true,
-            move || {
-                let c: Arc<AtomicU64> = Arc::clone(&counter_job);
-                async move {
-                    let _: u64 = c.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                }
+            || async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(())
             },
         )
         .unwrap();
+    let _: &mut Scheduler = scheduler
+        .add_cron_job("valid_cron", "* * * * *", true, || async { Ok(()) })
+        .unwrap();
+    let _: &mut Scheduler = scheduler
+        .add_cron_job("impossible_cron", "0 0 30 2 *", true, || async { Ok(()) })
+        .unwrap();
+    for idx in 0..4usize {
+        let name: String = format!("extra_{idx}");
+        let _: &mut Scheduler = scheduler
+            .add_interval_job(name, Duration::from_secs(60), false, false, || async {
+                Ok(())
+            })
+            .unwrap();
+    }
     let handle: SchedulerHandle = scheduler.start();
-    tokio::time::sleep(Duration::from_millis(65)).await;
-    let snap: JobMetricsSnapshot = handle.job_metrics("heartbeat").unwrap();
-    assert!(snap.get_runs() >= 2);
-    assert_eq!(snap.get_successes(), snap.get_runs());
-    assert_eq!(snap.get_panics(), 0);
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let fast_snap: JobMetricsSnapshot = handle.job_metrics("fast_prune").unwrap();
+    assert!(fast_snap.get_runs() >= 16);
+    assert_eq!(fast_snap.get_successes(), fast_snap.get_runs());
+    let err_snap: JobMetricsSnapshot = handle.job_metrics("err_job").unwrap();
+    assert!(err_snap.get_failures() >= 1);
+    let panic_snap: JobMetricsSnapshot = handle.job_metrics("panic_job").unwrap();
+    assert!(panic_snap.get_panics() >= 1);
+    let skip_snap: JobMetricsSnapshot = handle.job_metrics("slow_skip").unwrap();
+    assert!(skip_snap.get_skipped() >= 1);
+    assert!(handle.job_metrics("valid_cron").is_some());
+    assert!(handle.job_metrics("missing_job").is_none());
     handle.shutdown().await;
+    let mut small_sched: Scheduler = Scheduler::default();
+    let _: &mut Scheduler = small_sched
+        .add_interval_job("small", Duration::from_secs(60), false, false, || async {
+            Ok(())
+        })
+        .unwrap();
+    let small_handle: SchedulerHandle = small_sched.start();
+    assert!(small_handle.job_metrics("small").is_some());
+    assert!(small_handle.job_metrics("absent").is_none());
+    small_handle.shutdown().await;
+    let (_pre_tx, pre_rx): (Sender<bool>, Receiver<bool>) = watch::channel(true);
+    run_scheduler_wheel(Vec::new(), pre_rx).await;
+    let impossible_job: Arc<RegisteredJob> = Arc::new(RegisteredJob {
+        name: "imp".to_owned(),
+        schedule: JobSchedule::Cron(CronMask::parse("0 0 30 2 *").unwrap()),
+        skip_if_running: true,
+        run_immediately: true,
+        in_flight: AtomicBool::new(true),
+        metrics: Arc::new(JobMetrics::default()),
+        handler: Arc::new(FnJobHandler {
+            func: || async { Ok(()) },
+            _marker: PhantomData,
+        }),
+    });
+    let (empty_tx, empty_rx): (Sender<bool>, Receiver<bool>) = watch::channel(false);
+    let wheel_empty: JoinHandle<()> = spawn(run_scheduler_wheel(
+        vec![Arc::clone(&impossible_job)],
+        empty_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let _: Result<(), watch::error::SendError<bool>> = empty_tx.send(false);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let _: Result<(), watch::error::SendError<bool>> = empty_tx.send(true);
+    wheel_empty.await.unwrap();
+    let (drop_tx, drop_rx): (Sender<bool>, Receiver<bool>) = watch::channel(false);
+    let wheel_drop_empty: JoinHandle<()> = spawn(run_scheduler_wheel(Vec::new(), drop_rx));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(drop_tx);
+    wheel_drop_empty.await.unwrap();
+    let long_job: Arc<RegisteredJob> = Arc::new(RegisteredJob {
+        name: "long".to_owned(),
+        schedule: JobSchedule::Interval(Duration::from_secs(60)),
+        skip_if_running: false,
+        run_immediately: false,
+        in_flight: AtomicBool::new(false),
+        metrics: Arc::new(JobMetrics::default()),
+        handler: Arc::new(FnJobHandler {
+            func: || async { Ok(()) },
+            _marker: PhantomData,
+        }),
+    });
+    let (sel_tx, sel_rx): (Sender<bool>, Receiver<bool>) = watch::channel(false);
+    let wheel_sel: JoinHandle<()> = spawn(run_scheduler_wheel(vec![Arc::clone(&long_job)], sel_rx));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let _: Result<(), watch::error::SendError<bool>> = sel_tx.send(false);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(sel_tx);
+    wheel_sel.await.unwrap();
 }

@@ -46,7 +46,7 @@ pub(crate) fn return_h3_buffer(mut buffer: Vec<u8>) {
 ///
 /// - `bool` - `true` when the frame must be ignored.
 #[inline(always)]
-fn is_grease_id(id: u64) -> bool {
+pub(super) fn is_grease_id(id: u64) -> bool {
     id >= 0x21 && (id - 0x21).is_multiple_of(0x1f)
 }
 
@@ -60,7 +60,7 @@ fn is_grease_id(id: u64) -> bool {
 ///
 /// - `bool` - `true` when receiving the frame must close the connection with `H3_FRAME_UNEXPECTED`.
 #[inline(always)]
-fn is_reserved_h2_frame(id: u64) -> bool {
+pub(super) fn is_reserved_h2_frame(id: u64) -> bool {
     let low_reserved: bool = id == 0x02 || id == 0x06;
     let high_reserved: bool = id == 0x08 || id == 0x09;
     low_reserved || high_reserved
@@ -76,9 +76,9 @@ fn is_reserved_h2_frame(id: u64) -> bool {
 ///
 /// - `&Connection` - The active QUIC connection.
 /// - `&H3ControlState` - Atomic critical-stream tracking flags.
-async fn drive_h3_uni_streams(connection: &Connection, control_state: &H3ControlState) {
+pub(super) async fn drive_h3_uni_streams(connection: &Connection, control_state: &H3ControlState) {
     let mut active: FuturesUnordered<_> = FuturesUnordered::new();
-    let mut accept_uni: Pin<&mut Option<_>> = pin!(None);
+    let mut accept_uni: Pin<&mut _> = pin!(connection.accept_uni());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
         loop {
             let mut progressed: bool = false;
@@ -92,15 +92,9 @@ async fn drive_h3_uni_streams(connection: &Connection, control_state: &H3Control
             }
             let mut accepted: usize = 0;
             while accepted < 8 {
-                if accept_uni.is_none() {
-                    accept_uni.set(Some(connection.accept_uni()));
-                }
-                let Some(uni_fut) = accept_uni.as_mut().as_pin_mut() else {
-                    break;
-                };
-                match Future::poll(uni_fut, cx) {
+                match Future::poll(accept_uni.as_mut(), cx) {
                     Poll::Ready(Ok(recv)) => {
-                        accept_uni.set(None);
+                        accept_uni.set(connection.accept_uni());
                         active.push(handle_h3_uni_stream(connection, recv, control_state));
                         accepted += 1;
                         progressed = true;
@@ -145,20 +139,29 @@ pub(crate) async fn serve_h3_connection(
     };
     let shared: &ConnectionShared = &env.shared;
     let control_state: H3ControlState = H3ControlState::default();
-    let mut first_req: Pin<&mut Option<_>> = pin!(None);
+    let slot0: Pin<&mut Option<_>> = pin!(None);
+    let slot1: Pin<&mut Option<_>> = pin!(None);
+    let slot2: Pin<&mut Option<_>> = pin!(None);
+    let slot3: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
     let mut uni_driver: FuturesUnordered<_> = FuturesUnordered::new();
     uni_driver.push(drive_h3_uni_streams(&connection, &control_state));
-    let mut accept_bi: Pin<&mut Option<_>> = pin!(None);
+    let mut accept_bi: Pin<&mut _> = pin!(connection.accept_bi());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
         if let Poll::Ready(Some(())) = uni_driver.poll_next_unpin(cx) {
             return Poll::Ready(());
         }
         loop {
-            if let Some(fut) = first_req.as_mut().as_pin_mut()
-                && Future::poll(fut, cx).is_ready()
-            {
-                first_req.set(None);
+            let mut any_inline_active: bool = false;
+            for slot in inline_slots.iter_mut() {
+                if let Some(fut) = slot.as_mut().as_pin_mut() {
+                    if Future::poll(fut, cx).is_ready() {
+                        slot.set(None);
+                    } else {
+                        any_inline_active = true;
+                    }
+                }
             }
             let mut completed_reqs: usize = 0;
             if let Some(queue) = extra_reqs.as_mut() {
@@ -173,17 +176,14 @@ pub(crate) async fn serve_h3_connection(
             }
             let mut accepted_bi: usize = 0;
             while accepted_bi < 64 {
-                if accept_bi.is_none() {
-                    accept_bi.set(Some(connection.accept_bi()));
-                }
-                let Some(bi_fut) = accept_bi.as_mut().as_pin_mut() else {
-                    break;
-                };
-                match Future::poll(bi_fut, cx) {
+                match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
-                        accept_bi.set(None);
-                        if first_req.is_none() {
-                            first_req.set(Some(
+                        accept_bi.set(connection.accept_bi());
+                        let free_slot: Option<&mut Pin<&mut Option<_>>> = inline_slots
+                            .iter_mut()
+                            .find(|slot: &&mut Pin<&mut Option<_>>| slot.is_none());
+                        if let Some(slot) = free_slot {
+                            slot.set(Some(
                                 AssertUnwindSafe(h3_request_task(
                                     shared,
                                     peers,
@@ -193,10 +193,14 @@ pub(crate) async fn serve_h3_connection(
                                 ))
                                 .catch_unwind(),
                             ));
-                            if let Some(fut) = first_req.as_mut().as_pin_mut()
-                                && Future::poll(fut, cx).is_ready()
-                            {
-                                first_req.set(None);
+                            let ready: bool = slot
+                                .as_mut()
+                                .as_pin_mut()
+                                .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready());
+                            if ready {
+                                slot.set(None);
+                            } else {
+                                any_inline_active = true;
                             }
                         } else {
                             extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
@@ -220,7 +224,7 @@ pub(crate) async fn serve_h3_connection(
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && first_req.is_some());
+            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && any_inline_active);
             if !need_loop {
                 return Poll::Pending;
             }
@@ -239,7 +243,7 @@ pub(crate) async fn serve_h3_connection(
 /// # Returns
 ///
 /// - `Result<(), u32>` - `Ok(())` when valid, or the RFC 9114 HTTP/3 error code to close with.
-fn validate_h3_settings_payload(payload: &[u8]) -> Result<(), u32> {
+pub(super) fn validate_h3_settings_payload(payload: &[u8]) -> Result<(), u32> {
     let mut pos: usize = 0;
     let mut seen: [u64; 16] = [0; 16];
     let mut seen_len: usize = 0;
@@ -279,7 +283,7 @@ fn validate_h3_settings_payload(payload: &[u8]) -> Result<(), u32> {
 /// - `&mut Vec<u8>` - The pooled HTTP/3 read buffer.
 /// - `&mut usize` - Read cursor inside `buf`.
 #[inline(always)]
-fn compact_h3_buffer(buf: &mut Vec<u8>, pos: &mut usize) {
+pub(super) fn compact_h3_buffer(buf: &mut Vec<u8>, pos: &mut usize) {
     if *pos == 0 {
         return;
     }
@@ -410,27 +414,20 @@ async fn drive_h3_control_stream(connection: &Connection, recv: &mut RecvStream)
 /// - `&Connection` - The owning QUIC connection for closing on fatal stream errors.
 /// - `RecvStream` - The incoming unidirectional stream.
 /// - `&H3ControlState` - Atomic flags recording peer critical streams immediately.
-async fn handle_h3_uni_stream(
+pub(super) async fn handle_h3_uni_stream(
     connection: &Connection,
     mut recv: RecvStream,
     state: &H3ControlState,
 ) {
     let mut header_buf: [u8; 8] = [0; 8];
-    let mut filled: usize = 0;
-    let stream_type: u64 = loop {
-        if filled > 0
-            && let Some((val, _)) = decode_varint(&header_buf[..filled])
-        {
-            break val;
-        }
-        if filled == header_buf.len() {
-            return;
-        }
-        match recv.read(&mut header_buf[filled..filled + 1]).await {
-            Ok(Some(n)) if n > 0 => filled += n,
-            _ => return,
-        }
-    };
+    if recv.read_exact(&mut header_buf[..1]).await.is_err() {
+        return;
+    }
+    let need: usize = 1usize << (header_buf[0] >> 6);
+    if need > 1 && recv.read_exact(&mut header_buf[1..need]).await.is_err() {
+        return;
+    }
+    let (stream_type, _): (u64, usize) = decode_varint(&header_buf[..need]).unwrap_or((0, need));
     match stream_type {
         H3_STREAM_CONTROL => {
             if state
@@ -459,7 +456,7 @@ async fn handle_h3_uni_stream(
             let mut buf: [u8; 64] = [0; 64];
             loop {
                 match recv.read(&mut buf).await {
-                    Ok(Some(0)) | Ok(None) => {
+                    Ok(None) => {
                         connection.close(
                             VarInt::from_u32(H3_CLOSED_CRITICAL_STREAM),
                             H3_REASON_ENCODER_CLOSED,
@@ -495,7 +492,7 @@ async fn handle_h3_uni_stream(
             let mut cancel_cont_bytes: u8 = 0;
             loop {
                 match recv.read(&mut buf).await {
-                    Ok(Some(0)) | Ok(None) => {
+                    Ok(None) => {
                         connection.close(
                             VarInt::from_u32(H3_CLOSED_CRITICAL_STREAM),
                             H3_REASON_DECODER_CLOSED,
@@ -570,10 +567,10 @@ async fn ensure_h3_bytes(
         let grow: usize = H3_READ_CHUNK_SIZE.max(needed - (buf.len() - pos));
         let chunk_res: Result<Option<Chunk>, ReadError> = recv.read_chunk(grow, true).await;
         match chunk_res {
-            Ok(Some(chunk)) if !chunk.bytes.is_empty() => {
+            Ok(Some(chunk)) => {
                 buf.extend_from_slice(&chunk.bytes);
             }
-            Ok(Some(_)) | Ok(None) => {
+            Ok(None) => {
                 return Ok(false);
             }
             Err(error) => {
@@ -582,6 +579,34 @@ async fn ensure_h3_bytes(
         }
     }
     Ok(true)
+}
+
+/// Reads one required QUIC variable-length integer from `buf` / `recv`.
+///
+/// # Arguments
+///
+/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&mut Vec<u8>` - The pooled read buffer.
+/// - `&mut usize` - Read cursor inside `buf`, advanced past the decoded integer.
+///
+/// # Returns
+///
+/// - `Result<u64, RequestError>` - The decoded varint, or bad request on premature EOF.
+async fn read_h3_varint_required(
+    recv: &mut RecvStream,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+) -> Result<u64, RequestError> {
+    if !ensure_h3_bytes(recv, buf, *pos, 1).await? {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    let need: usize = 1usize << (buf[*pos] >> 6);
+    if !ensure_h3_bytes(recv, buf, *pos, need).await? {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    let (val, consumed): (u64, usize) = decode_varint(&buf[*pos..]).unwrap_or((0, need));
+    *pos += consumed;
+    Ok(val)
 }
 
 /// Reads the next HTTP/3 frame header `(frame_type, payload_len)` from `buf` / `recv`.
@@ -595,54 +620,17 @@ async fn ensure_h3_bytes(
 /// # Returns
 ///
 /// - `Result<Option<(u64, usize)>, RequestError>` - `None` on clean stream EOF before a frame.
-async fn read_h3_frame_header(
+pub(super) async fn read_h3_frame_header(
     recv: &mut RecvStream,
     buf: &mut Vec<u8>,
     pos: &mut usize,
 ) -> Result<Option<(u64, usize)>, RequestError> {
-    let frame_type: u64 = loop {
-        if *pos < buf.len() {
-            let need: usize = 1usize << (buf[*pos] >> 6);
-            if buf.len() - *pos >= need
-                && let Some((val, consumed)) = decode_varint(&buf[*pos..])
-            {
-                *pos += consumed;
-                break val;
-            }
-        }
-        let need_more: usize = if *pos < buf.len() {
-            1usize << (buf[*pos] >> 6)
-        } else {
-            1
-        };
-        if !ensure_h3_bytes(recv, buf, *pos, need_more).await? {
-            if *pos == buf.len() {
-                return Ok(None);
-            }
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
-    };
-    let payload_len_u64: u64 = loop {
-        if *pos < buf.len() {
-            let need: usize = 1usize << (buf[*pos] >> 6);
-            if buf.len() - *pos >= need
-                && let Some((val, consumed)) = decode_varint(&buf[*pos..])
-            {
-                *pos += consumed;
-                break val;
-            }
-        }
-        let need_more: usize = if *pos < buf.len() {
-            1usize << (buf[*pos] >> 6)
-        } else {
-            1
-        };
-        if !ensure_h3_bytes(recv, buf, *pos, need_more).await? {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
-    };
-    let payload_len: usize = usize::try_from(payload_len_u64)
-        .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?;
+    if !ensure_h3_bytes(recv, buf, *pos, 1).await? {
+        return Ok(None);
+    }
+    let frame_type: u64 = read_h3_varint_required(recv, buf, pos).await?;
+    let payload_len_u64: u64 = read_h3_varint_required(recv, buf, pos).await?;
+    let payload_len: usize = usize::try_from(payload_len_u64).unwrap_or(usize::MAX);
     Ok(Some((frame_type, payload_len)))
 }
 
@@ -659,7 +647,7 @@ async fn read_h3_frame_header(
 /// # Returns
 ///
 /// - `Result<(), RequestError>` - `Ok(())` once discarded, or bad request if the skip budget is exceeded.
-async fn skip_h3_payload(
+pub(super) async fn skip_h3_payload(
     recv: &mut RecvStream,
     buf: &mut Vec<u8>,
     pos: &mut usize,
@@ -703,7 +691,7 @@ async fn skip_h3_payload(
 /// # Returns
 ///
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - `None` if peer closed before sending headers.
-async fn read_h3_request_headers(
+pub(super) async fn read_h3_request_headers(
     connection: &Connection,
     recv: &mut RecvStream,
     buf: &mut Vec<u8>,
@@ -764,7 +752,7 @@ async fn read_h3_request_headers(
 /// # Returns
 ///
 /// - `Result<(), RequestError>` - `Ok(())` when the request stream ends cleanly.
-async fn collect_h3_data_frames(
+pub(super) async fn collect_h3_data_frames(
     connection: &Connection,
     recv: &mut RecvStream,
     buf: &mut Vec<u8>,
@@ -817,11 +805,11 @@ async fn collect_h3_data_frames(
                     let chunk_res: Result<Option<Chunk>, ReadError> =
                         recv.read_chunk(chunk_len, true).await;
                     match chunk_res {
-                        Ok(Some(chunk)) if !chunk.bytes.is_empty() => {
+                        Ok(Some(chunk)) => {
                             body.extend_from_slice(&chunk.bytes);
                             remaining -= chunk.bytes.len();
                         }
-                        Ok(Some(_)) | Ok(None) => {
+                        Ok(None) => {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         Err(error) => {
@@ -884,7 +872,7 @@ async fn collect_h3_data_frames(
 /// # Returns
 ///
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - Decoded head metadata, `None` on clean idle EOF, or error.
-async fn read_h3_request_headers_fast(
+pub(super) async fn read_h3_request_headers_fast(
     connection: &Connection,
     recv: &mut RecvStream,
     read_buf: &mut Option<Vec<u8>>,
@@ -895,33 +883,32 @@ async fn read_h3_request_headers_fast(
 ) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
     let mut chunks: [Bytes; 2] = [Bytes::new(), Bytes::new()];
     let count: usize = match recv.read_chunks(&mut chunks).await {
-        Ok(Some(count)) if count > 0 && !chunks[0].is_empty() => count,
-        Ok(Some(_)) | Ok(None) => return Ok(None),
+        Ok(Some(count)) => count,
+        Ok(None) => return Ok(None),
         Err(error) => return Err(RequestError::Request(error.to_string())),
     };
     let bytes: &[u8] = &chunks[0];
     if let Some((frame_type, type_len)) = decode_varint(bytes)
         && frame_type == H3_FRAME_HEADERS
         && let Some((payload_len_u64, len_bytes)) = decode_varint(&bytes[type_len..])
-        && let Ok(payload_len) = usize::try_from(payload_len_u64)
     {
+        let payload_len: usize = usize::try_from(payload_len_u64).unwrap_or(usize::MAX);
         if payload_len > H3_MAX_HEADERS_FRAME_LEN {
             return Err(RequestError::HeaderValueTooLong(
                 HttpStatus::RequestHeaderFieldsTooLarge,
             ));
         }
         let header_start: usize = type_len + len_bytes;
-        if let Some(frame_end) = header_start.checked_add(payload_len)
-            && frame_end <= bytes.len()
-        {
+        let frame_end: usize = header_start + payload_len;
+        if frame_end <= bytes.len() {
             let meta: H3DecodedRequestMeta =
                 decode_qpack_request(&bytes[header_start..frame_end], config, request, target)?;
-            if frame_end < bytes.len() || (count > 1 && !chunks[1].is_empty()) {
+            if frame_end < bytes.len() || count > 1 {
                 let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
                 if frame_end < bytes.len() {
                     buf.extend_from_slice(&bytes[frame_end..]);
                 }
-                if count > 1 && !chunks[1].is_empty() {
+                if count > 1 {
                     buf.extend_from_slice(&chunks[1]);
                 }
                 *read_pos = 0;
@@ -931,7 +918,7 @@ async fn read_h3_request_headers_fast(
     }
     let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
     buf.extend_from_slice(bytes);
-    if count > 1 && !chunks[1].is_empty() {
+    if count > 1 {
         buf.extend_from_slice(&chunks[1]);
     }
     *read_pos = 0;
@@ -1106,11 +1093,10 @@ pub(crate) async fn h3_request_task(
     }
     let mut stream_guard: H3StreamGuard =
         H3StreamGuard::take(send_stream, peers, request_config, meta.is_head);
-    if let Some(stream) = stream_guard.stream_mut() {
-        server
-            .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
-            .await;
-    }
+    let stream: &mut Stream = stream_guard.stream_mut();
+    server
+        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
+        .await;
     stream_guard.finish().await;
     return_pooled_context(ctx);
 }
@@ -1142,8 +1128,7 @@ pub(crate) async fn h3_fail_request(
     ctx.reset_request_attributes();
     let mut stream_guard: H3StreamGuard =
         H3StreamGuard::take(send_stream, peers, request_config, false);
-    if let Some(stream) = stream_guard.stream_mut() {
-        reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
-        let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-    }
+    let stream: &mut Stream = stream_guard.stream_mut();
+    reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
+    let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
 }

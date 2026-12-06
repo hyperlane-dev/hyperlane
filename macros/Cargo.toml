@@ -15,6 +15,10 @@ exclude.workspace = true
 [lib]
 proc-macro = true
 
+[[test]]
+name = "macro_expand"
+path = "tests/expand/mod.rs"
+
 [dependencies]
 syn = { workspace = true }
 quote = { workspace = true }

@@ -346,7 +346,7 @@ pub(super) fn process_ws_frame(
             let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
             Ok(Some(WebSocketParseStep::Ping(payload_data)))
         }
-        WebSocketOpcode::Pong => Ok(None),
+        WebSocketOpcode::Pong | WebSocketOpcode::Reserved(_) => Ok(None),
         WebSocketOpcode::Text | WebSocketOpcode::Binary => {
             if websocket_state
                 .as_deref()
@@ -366,13 +366,6 @@ pub(super) fn process_ws_frame(
             }
             let opcode: WebSocketOpcode = *frame.get_opcode();
             let WebSocketFrame { payload_data, .. }: WebSocketFrame = frame;
-            if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                && payload_data.len() > max_body_size
-            {
-                return Err(RequestError::WebSocketFrameTooLarge(
-                    HttpStatus::PayloadTooLarge,
-                ));
-            }
             let state: &mut WebSocketReadState =
                 websocket_state.get_or_insert_with(|| Box::new(WebSocketReadState::default()));
             state.set_full_frame(payload_data);
@@ -415,9 +408,6 @@ pub(super) fn process_ws_frame(
             }
             Ok(None)
         }
-        WebSocketOpcode::Reserved(_) => Err(RequestError::WebSocketOpcodeUnsupported(
-            HttpStatus::NotImplemented,
-        )),
     }
 }
 
@@ -462,17 +452,6 @@ pub(super) fn poll_websocket_transport_step(
 ) -> Poll<Result<WebSocketParseStep, RequestError>> {
     let capacity: usize = config.get_buffer_size();
     let max_body_size: usize = config.get_max_body_size();
-    if let Some(state) = websocket_state.as_deref() {
-        let unread: usize = state.get_buffer().len().saturating_sub(state.get_cursor());
-        if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-            && unread > max_body_size.saturating_add(WS_MAX_FRAME_HEADER_BYTES)
-        {
-            return Poll::Ready(Err(RequestError::from(io::Error::new(
-                io::ErrorKind::InvalidData,
-                WEBSOCKET_FRAME_TOO_LARGE_ERROR,
-            ))));
-        }
-    }
     let mut temporary: Vec<u8> = take_read_buffer(capacity);
     let mut read_buffer: ReadBuf<'_> = ReadBuf::new(&mut temporary[..capacity]);
     match Pin::new(&mut **transport).poll_read(cx, &mut read_buffer) {
@@ -490,7 +469,7 @@ pub(super) fn poll_websocket_transport_step(
                 return_read_buffer(temporary);
                 return Poll::Ready(Ok(WebSocketParseStep::Eof));
             }
-            if websocket_state.is_none() {
+            let Some(state) = websocket_state.as_deref_mut() else {
                 let decoded: Result<Option<(WebSocketFrame, usize)>, RequestError> =
                     WebSocketFrame::decode_ws_frame_checked(&temporary[..len], max_body_size);
                 match decoded {
@@ -525,13 +504,6 @@ pub(super) fn poll_websocket_transport_step(
                         return Poll::Ready(Ok(WebSocketParseStep::NeedMore));
                     }
                 }
-            }
-            let Some(state) = websocket_state.as_deref_mut() else {
-                return_read_buffer(temporary);
-                return Poll::Ready(Err(RequestError::from(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    WEBSOCKET_STATE_ERROR,
-                ))));
             };
             let cursor: usize = state.get_cursor();
             if cursor >= state.get_buffer().len() {
@@ -558,17 +530,13 @@ pub(super) fn poll_websocket_transport_step(
 ///
 /// - `Receiver<u64>` - Watch receiver firing once every `interval_ms` without per-connection timers.
 pub(super) fn subscribe_ws_heartbeat(interval_ms: u64) -> Receiver<u64> {
-    let registry: &WsHeartbeatRegistry =
+    let registry: &'static WsHeartbeatRegistry =
         WS_HEARTBEAT_WHEELS.get_or_init(|| sync::Mutex::new(HashMap::new()));
     let key: (Id, u64) = (Handle::current().id(), interval_ms);
-    let Ok(mut map) = registry.lock() else {
-        let (tx, rx): (Sender<u64>, Receiver<u64>) = watch::channel(0u64);
-        drop(tx);
-        return rx;
-    };
-    if let Some(existing) = map.get(&key)
-        && existing.alive.load(Ordering::Acquire)
-    {
+    let mut map: sync::MutexGuard<'_, HashMap<(Id, u64), Arc<WsHeartbeatWheel>>> = registry
+        .lock()
+        .unwrap_or_else(sync::PoisonError::into_inner);
+    if let Some(existing) = map.get(&key) {
         return existing.subscribe_staggered();
     }
     let wheel: Arc<WsHeartbeatWheel> = Arc::new(WsHeartbeatWheel::new(WS_HEARTBEAT_BUCKETS));
@@ -580,7 +548,7 @@ pub(super) fn subscribe_ws_heartbeat(interval_ms: u64) -> Receiver<u64> {
         .unwrap_or(WS_HEARTBEAT_MIN_STEP_MICROS)
         .max(WS_HEARTBEAT_MIN_STEP_MICROS);
     let step: Duration = Duration::from_micros(step_micros);
-    let _: JoinHandle<()> = spawn(drive_ws_heartbeat_wheel(key, wheel, step));
+    let _: JoinHandle<()> = spawn(drive_ws_heartbeat_wheel(registry, key, wheel, step));
     rx
 }
 
@@ -588,10 +556,16 @@ pub(super) fn subscribe_ws_heartbeat(interval_ms: u64) -> Receiver<u64> {
 ///
 /// # Arguments
 ///
+/// - `&'static WsHeartbeatRegistry` - The global runtime-scoped wheel registry.
 /// - `(Id, u64)` - Runtime-scoped `(runtime_id, interval_ms)` registry key.
 /// - `Arc<WsHeartbeatWheel>` - Shared staggered wheel to advance.
 /// - `Duration` - Step interval between consecutive bucket ticks.
-async fn drive_ws_heartbeat_wheel(key: (Id, u64), wheel: Arc<WsHeartbeatWheel>, step: Duration) {
+async fn drive_ws_heartbeat_wheel(
+    registry: &'static WsHeartbeatRegistry,
+    key: (Id, u64),
+    wheel: Arc<WsHeartbeatWheel>,
+    step: Duration,
+) {
     let mut ticker: Interval = interval(step);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _: Instant = ticker.tick().await;
@@ -599,20 +573,11 @@ async fn drive_ws_heartbeat_wheel(key: (Id, u64), wheel: Arc<WsHeartbeatWheel>, 
     loop {
         let _: Instant = ticker.tick().await;
         if wheel.total_receivers() == 0 {
-            let Some(registry) = WS_HEARTBEAT_WHEELS.get() else {
-                wheel.alive.store(false, Ordering::Release);
-                return;
-            };
-            if let Ok(mut map) = registry.lock()
-                && wheel.total_receivers() == 0
-            {
-                wheel.alive.store(false, Ordering::Release);
-                if map
-                    .get(&key)
-                    .is_some_and(|cur: &Arc<WsHeartbeatWheel>| Arc::ptr_eq(cur, &wheel))
-                {
-                    let _: Option<Arc<WsHeartbeatWheel>> = map.remove(&key);
-                }
+            let mut map: sync::MutexGuard<'_, HashMap<(Id, u64), Arc<WsHeartbeatWheel>>> = registry
+                .lock()
+                .unwrap_or_else(sync::PoisonError::into_inner);
+            if wheel.total_receivers() == 0 {
+                let _: Option<Arc<WsHeartbeatWheel>> = map.remove(&key);
                 return;
             }
         }

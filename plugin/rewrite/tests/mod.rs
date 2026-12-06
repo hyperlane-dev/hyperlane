@@ -11,7 +11,8 @@ use std::{
 };
 
 use hyperlane::{
-    RequestConfig, Server, ServerConfig, ServerControlHook, ServerError, ServerProtocol,
+    HttpVersion, RequestConfig, Server, ServerConfig, ServerControlHook, ServerError,
+    ServerProtocol,
     tokio::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},

@@ -2,4 +2,12 @@ mod etag;
 
 use super::*;
 
-use hyperlane::IF_NONE_MATCH;
+use std::{io, net::SocketAddr};
+
+use hyperlane::{
+    IF_NONE_MATCH, RequestConfig,
+    tokio::{
+        self,
+        net::{TcpListener, TcpStream},
+    },
+};

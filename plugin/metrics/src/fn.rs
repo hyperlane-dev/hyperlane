@@ -76,9 +76,7 @@ pub(crate) fn push_u64_nl(value: u64, out: &mut String) {
     }
     let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
     let pos: usize = format_u64_nl_into(value, &mut buf);
-    if let Ok(text) = from_utf8(&buf[pos..]) {
-        out.push_str(text);
-    }
+    out.push_str(from_utf8(&buf[pos..]).unwrap_or_default());
 }
 
 /// Appends a signed 64-bit integer followed by `'\n'` to `out` without `fmt::Arguments` overhead.
@@ -167,14 +165,10 @@ pub(crate) fn is_scrape_authorized(ctx: &Context, expected_token: Option<&str>) 
 /// - `f64` - Floating-point increment.
 #[inline(always)]
 pub(crate) fn atomic_f64_add(target: &AtomicU64, delta: f64) {
-    let mut observed: u64 = target.load(Ordering::Relaxed);
-    loop {
-        let next: u64 = (f64::from_bits(observed) + delta).to_bits();
-        match target.compare_exchange_weak(observed, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => observed = actual,
-        }
-    }
+    let _: Result<u64, u64> =
+        target.try_update(Ordering::Relaxed, Ordering::Relaxed, |observed: u64| {
+            Some((f64::from_bits(observed) + delta).to_bits())
+        });
 }
 
 /// Returns a stable per-thread shard index in `0..METRICS_SHARD_COUNT`.

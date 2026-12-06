@@ -91,11 +91,11 @@ pub(crate) unsafe fn hash_short_prefix(input_ptr: *const u8, len: usize) -> u64 
     XXH3_EMPTY_HASH
 }
 
-/// Computes the XXH3-64 hash for medium buffered inputs (`17..=128` bytes) out of line.
+/// Computes the XXH3-64 hash for medium buffered inputs (`17..=240` bytes) out of line.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Initialized prefix bytes.
+/// - `&[u8]` - Initialized prefix bytes (`17..=240` bytes).
 ///
 /// # Returns
 ///

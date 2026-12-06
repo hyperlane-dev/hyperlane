@@ -276,11 +276,173 @@ impl Hash for RouteSegment {
     }
 }
 
+/// Fast ASCII bitmask helpers for common character-class route regex patterns.
+impl FastAsciiClass {
+    /// Sets a single ASCII byte bit inside `(lo, hi)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut u64` - Lower 64-bit mask (`0..64`).
+    /// - `&mut u64` - Upper 64-bit mask (`64..128`).
+    /// - `u8` - ASCII byte (`< 128`).
+    #[inline(always)]
+    fn set_bit(lo: &mut u64, hi: &mut u64, byte: u8) {
+        if byte < 64 {
+            *lo |= 1u64 << byte;
+        } else {
+            *hi |= 1u64 << (byte - 64);
+        }
+    }
+
+    /// Reports whether `byte` cannot be represented inside a fast ASCII bracket class.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Candidate byte inside `[...]`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the byte is non-ASCII or a regex class metacharacter.
+    #[inline(always)]
+    fn is_unsupported_class_byte(byte: u8) -> bool {
+        byte >= 128 || byte == b'\\' || byte == b'[' || byte == b']'
+    }
+
+    /// Attempts to compile a raw route regex pattern (without `\A(?:...)\z`) into a 128-bit ASCII mask.
+    ///
+    /// Supports exact single-class patterns such as `[a-z0-9-]+`, `[0-9]+`, `[a-zA-Z0-9_-]*`, `\d+`, and `\w+`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw route parameter regex pattern.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Self>` - Compiled bitmask when equivalent to the regex engine, or `None`.
+    pub(super) fn try_compile(pattern: &str) -> Option<Self> {
+        let bytes: &[u8] = pattern.as_bytes();
+        if bytes.len() < 2 {
+            return None;
+        }
+        let last: u8 = bytes[bytes.len() - 1];
+        let allow_empty: bool = match last {
+            b'+' => false,
+            b'*' => true,
+            _ => return None,
+        };
+        let body: &[u8] = &bytes[..bytes.len() - 1];
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        if body == b"\\d" {
+            for b in b'0'..=b'9' {
+                Self::set_bit(&mut lo, &mut hi, b);
+            }
+            return Some(Self {
+                lo,
+                hi,
+                allow_empty,
+            });
+        }
+        if body == b"\\w" {
+            for b in b'0'..=b'9' {
+                Self::set_bit(&mut lo, &mut hi, b);
+            }
+            for b in b'A'..=b'Z' {
+                Self::set_bit(&mut lo, &mut hi, b);
+            }
+            for b in b'a'..=b'z' {
+                Self::set_bit(&mut lo, &mut hi, b);
+            }
+            Self::set_bit(&mut lo, &mut hi, b'_');
+            return Some(Self {
+                lo,
+                hi,
+                allow_empty,
+            });
+        }
+        if body.len() < 3 || body[0] != b'[' || body[body.len() - 1] != b']' {
+            return None;
+        }
+        let inner: &[u8] = &body[1..body.len() - 1];
+        if inner[0] == b'^' {
+            return None;
+        }
+        let mut idx: usize = 0;
+        while idx < inner.len() {
+            let b: u8 = inner[idx];
+            if Self::is_unsupported_class_byte(b) {
+                return None;
+            }
+            if idx + 2 < inner.len() && inner[idx + 1] == b'-' {
+                let end_b: u8 = inner[idx + 2];
+                if Self::is_unsupported_class_byte(end_b) {
+                    return None;
+                }
+                for ch in b..=end_b {
+                    Self::set_bit(&mut lo, &mut hi, ch);
+                }
+                idx += 3;
+            } else {
+                Self::set_bit(&mut lo, &mut hi, b);
+                idx += 1;
+            }
+        }
+        Some(Self {
+            lo,
+            hi,
+            allow_empty,
+        })
+    }
+
+    /// Evaluates whether every byte of `input` belongs to this ASCII character class.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate path segment or tail slice.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `input` matches the compiled class.
+    #[inline(always)]
+    pub(crate) fn is_match(self, input: &str) -> bool {
+        let Self {
+            allow_empty,
+            lo,
+            hi,
+        } = self;
+        let bytes: &[u8] = input.as_bytes();
+        if bytes.is_empty() {
+            return allow_empty;
+        }
+        for &b in bytes {
+            if b >= 128 {
+                return false;
+            }
+            let mask: u64 = if b < 64 { lo } else { hi };
+            let bit: u64 = 1u64 << (b & 63);
+            if (mask & bit) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Manages route patterns, including parsing and matching.
 ///
 /// This struct is responsible for defining and validating route structures,
 /// supporting static, dynamic, and regex-based path matching.
 impl RoutePattern {
+    /// Returns the precompiled ASCII fast-matcher slice aligned 1:1 with pattern segments.
+    ///
+    /// # Returns
+    ///
+    /// - `&[Option<FastAsciiClass>]` - Precompiled fast matchers for regex segments.
+    #[inline(always)]
+    pub(crate) fn fast_ascii_classes(&self) -> &[Option<FastAsciiClass>] {
+        let Self(_, fast_classes) = self;
+        fast_classes.as_slice()
+    }
     /// Creates a new RoutePattern by parsing a route string.
     ///
     /// # Arguments
@@ -291,10 +453,12 @@ impl RoutePattern {
     ///
     /// - `Result<RoutePattern, RouteError>` - The parsed RoutePattern on success, or RouteError on failure.
     pub(crate) fn new(route: &str) -> Result<RoutePattern, RouteError> {
-        Ok(Self(Self::parse_route(route)?))
+        let (segments, fast_matchers): (Vec<RouteSegment>, Vec<Option<FastAsciiClass>>) =
+            Self::parse_route(route)?;
+        Ok(Self(segments, fast_matchers))
     }
 
-    /// Parses a raw route string into RouteSegments.
+    /// Parses a raw route string into RouteSegments and optional fast ASCII class matchers.
     ///
     /// This is the core logic for interpreting the route syntax.
     ///
@@ -304,17 +468,20 @@ impl RoutePattern {
     ///
     /// # Returns
     ///
-    /// - `Result<Vec<RouteSegment>, RouteError>` - Vector of RouteSegments on success, or RouteError on failure.
-    fn parse_route(route: &str) -> Result<Vec<RouteSegment>, RouteError> {
+    /// - `Result<(Vec<RouteSegment>, Vec<Option<FastAsciiClass>>), RouteError>` - Segments and fast matchers.
+    fn parse_route(
+        route: &str,
+    ) -> Result<(Vec<RouteSegment>, Vec<Option<FastAsciiClass>>), RouteError> {
         if route.is_empty() {
             return Err(RouteError::EmptyPattern);
         }
         let route: &str = route.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(route);
         if route.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let estimated_segments: usize = route.matches(DEFAULT_HTTP_PATH).count() + 1;
         let mut segments: Vec<RouteSegment> = Vec::with_capacity(estimated_segments);
+        let mut fast_matchers: Vec<Option<FastAsciiClass>> = Vec::with_capacity(estimated_segments);
         for segment in route.split(DEFAULT_HTTP_PATH) {
             if segment.starts_with(LEFT_BRACKET) && segment.ends_with(RIGHT_BRACKET) {
                 let content: &str = &segment[1..segment.len() - 1];
@@ -323,6 +490,7 @@ impl RoutePattern {
                     match Regex::new(&anchored) {
                         Ok(regex) => {
                             segments.push(RouteSegment::Regex(name.to_owned(), regex));
+                            fast_matchers.push(FastAsciiClass::try_compile(pattern));
                         }
                         Err(error) => {
                             return Err(RouteError::InvalidRegexPattern(format!(
@@ -333,12 +501,14 @@ impl RoutePattern {
                     }
                 } else {
                     segments.push(RouteSegment::Dynamic(content.to_owned()));
+                    fast_matchers.push(None);
                 }
             } else {
                 segments.push(RouteSegment::Static(segment.to_owned()));
+                fast_matchers.push(None);
             }
         }
-        Ok(segments)
+        Ok((segments, fast_matchers))
     }
 
     /// Matches this route pattern against a request path and populates `params`
@@ -363,8 +533,11 @@ impl RoutePattern {
         if trimmed.is_empty() {
             return route_segments_len == 0;
         }
-        let is_tail_regex: bool = matches!(route_segments.last(), Some(RouteSegment::Regex(_, _)));
-        if !is_tail_regex {
+        let tail_regex_seg: Option<(&str, &Regex)> = match route_segments.last() {
+            Some(RouteSegment::Regex(name, regex)) => Some((name.as_str(), regex)),
+            _ => None,
+        };
+        let Some((tail_name, tail_regex)) = tail_regex_seg else {
             let mut captured: [MaybeUninit<(&str, &str)>; 16] =
                 [const { MaybeUninit::uninit() }; 16];
             let mut captured_len: usize = 0;
@@ -394,7 +567,11 @@ impl RoutePattern {
                         }
                     }
                     RouteSegment::Regex(param_name, regex) => {
-                        if !regex.is_match(part) {
+                        let matched: bool = match self.1.get(seg_idx).copied().flatten() {
+                            Some(fast) => fast.is_match(part),
+                            None => regex.is_match(part),
+                        };
+                        if !matched {
                             return false;
                         }
                         if captured_len < captured.len() {
@@ -412,10 +589,33 @@ impl RoutePattern {
             if seg_idx != route_segments_len {
                 return false;
             }
+            if overflow.is_none() && params.len() == captured_len && captured_len > 0 {
+                let mut all_present: bool = true;
+                for slot in &captured[..captured_len] {
+                    // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                    let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
+                    if !params.contains_key(param_name) {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if all_present {
+                    for slot in &captured[..captured_len] {
+                        // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                        let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                        let _: Option<()> =
+                            params.get_mut(param_name).map(|existing: &mut String| {
+                                existing.clear();
+                                existing.push_str(part);
+                            });
+                    }
+                    return true;
+                }
+            }
             if !params.is_empty() {
                 return_route_param_entries(params.drain());
             }
-            if captured_len > 0 || overflow.is_some() {
+            if captured_len > 0 {
                 ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
                     let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
                     for slot in &captured[..captured_len] {
@@ -442,7 +642,7 @@ impl RoutePattern {
                 });
             }
             return true;
-        }
+        };
         let prefix_len: usize = route_segments_len - 1;
         let mut captured: [MaybeUninit<(&str, &str)>; 16] = [const { MaybeUninit::uninit() }; 16];
         let mut captured_len: usize = 0;
@@ -450,7 +650,7 @@ impl RoutePattern {
         let sep_byte: u8 = DEFAULT_HTTP_PATH_BYTES[0];
         let trimmed_bytes: &[u8] = trimmed.as_bytes();
         let mut offset: usize = 0;
-        for expected in &route_segments[..prefix_len] {
+        for (seg_idx, expected) in route_segments[..prefix_len].iter().enumerate() {
             if offset >= trimmed_bytes.len() {
                 return false;
             }
@@ -480,7 +680,11 @@ impl RoutePattern {
                     }
                 }
                 RouteSegment::Regex(param_name, regex) => {
-                    if !regex.is_match(part) {
+                    let matched: bool = match self.1.get(seg_idx).copied().flatten() {
+                        Some(fast) => fast.is_match(part),
+                        None => regex.is_match(part),
+                    };
+                    if !matched {
                         return false;
                     }
                     if captured_len < captured.len() {
@@ -499,42 +703,74 @@ impl RoutePattern {
                 trimmed_bytes.len()
             };
         }
-        let tail_slice: &str = if offset <= trimmed.len() {
-            &trimmed[offset..]
-        } else {
-            EMPTY_STR
+        let tail_slice: &str = trimmed.get(offset..).unwrap_or(EMPTY_STR);
+        let tail_matched: bool = match self.1.last().copied().flatten() {
+            Some(fast) => fast.is_match(tail_slice),
+            None => tail_regex.is_match(tail_slice),
         };
-        let Some(RouteSegment::Regex(tail_name, tail_regex)) = route_segments.last() else {
-            return false;
-        };
-        if !tail_regex.is_match(tail_slice) {
+        if !tail_matched {
             return false;
         }
-        if !params.is_empty() {
-            for pair in params.drain() {
-                return_route_param_entry(pair);
+        if overflow.is_none() && params.len() == captured_len + 1 {
+            let mut all_present: bool = params.contains_key(tail_name);
+            if all_present {
+                for slot in &captured[..captured_len] {
+                    // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                    let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
+                    if !params.contains_key(param_name) {
+                        all_present = false;
+                        break;
+                    }
+                }
+            }
+            if all_present {
+                for slot in &captured[..captured_len] {
+                    // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                    let _: Option<()> = params.get_mut(param_name).map(|existing: &mut String| {
+                        existing.clear();
+                        existing.push_str(part);
+                    });
+                }
+                let _: Option<()> = params.get_mut(tail_name).map(|existing_tail: &mut String| {
+                    existing_tail.clear();
+                    existing_tail.push_str(tail_slice);
+                });
+                return true;
             }
         }
-        for slot in &captured[..captured_len] {
-            // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
-            let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-            let (mut key, mut val): (String, String) = take_route_param_entry();
-            key.push_str(param_name);
-            val.push_str(part);
-            params.insert(key, val);
+        if !params.is_empty() {
+            return_route_param_entries(params.drain());
         }
-        if let Some(extra) = overflow {
-            for (param_name, part) in extra {
-                let (mut key, mut val): (String, String) = take_route_param_entry();
+        ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
+            let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
+            for slot in &captured[..captured_len] {
+                // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                key.clear();
+                val.clear();
                 key.push_str(param_name);
                 val.push_str(part);
                 params.insert(key, val);
             }
-        }
-        let (mut tail_key, mut tail_val): (String, String) = take_route_param_entry();
-        tail_key.push_str(tail_name.as_str());
-        tail_val.push_str(tail_slice);
-        params.insert(tail_key, tail_val);
+            if let Some(extra) = overflow {
+                for (param_name, part) in extra {
+                    let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
+                    key.clear();
+                    val.clear();
+                    key.push_str(param_name);
+                    val.push_str(part);
+                    params.insert(key, val);
+                }
+            }
+            let (mut tail_key, mut tail_val): (String, String) = pool.pop().unwrap_or_default();
+            tail_key.clear();
+            tail_val.clear();
+            tail_key.push_str(tail_name);
+            tail_val.push_str(tail_slice);
+            params.insert(tail_key, tail_val);
+        });
         true
     }
 
@@ -692,6 +928,9 @@ impl RouteMatcher {
     ) -> Option<&'a ServerHookHandler> {
         if let Some(hook) = self.get_static_route().get(path) {
             return Some(hook);
+        }
+        if self.get_dynamic_route().is_empty() && self.get_regex_route().is_empty() {
+            return None;
         }
         let path_segment_count: usize = Self::count_path_segments(path);
         if let Some(routes) = self.get_dynamic_route().get(&path_segment_count) {

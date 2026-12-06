@@ -1,3 +1,5 @@
+use super::*;
+
 /// Default URL mount prefix served by [`crate::StaticFilesHook`].
 pub const DEFAULT_STATIC_MOUNT_PREFIX: &str = "/";
 
@@ -204,3 +206,24 @@ pub(crate) const QUALITY_PREFIX_LOWER: &str = "q=";
 
 /// Quality-factor parameter prefix uppercase (`"Q="`).
 pub(crate) const QUALITY_PREFIX_UPPER: &str = "Q=";
+
+/// Bounded TTL for negative path-miss cache entries avoiding repeated disk probes on unmatched GETs.
+pub(crate) const STATIC_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Maximum total negative path-miss entries retained across all 64 cache shards.
+pub(crate) const STATIC_MAX_NEGATIVE_ENTRIES: usize = 4_096;
+
+/// HTTP/1.1 header line terminator bytes.
+pub(crate) const STATIC_WIRE_CRLF: &[u8] = b"\r\n";
+
+/// HTTP/1.1 header name-value separator bytes.
+pub(crate) const STATIC_WIRE_COLON_SPACE: &[u8] = b": ";
+
+/// Prebuilt HTTP/1.1 `200 OK` status line prefix used for fast wire header splicing.
+pub(crate) const STATIC_WIRE_STATUS_200: &[u8] = b"HTTP/1.1 200 OK\r\n";
+
+/// Prebuilt HTTP/1.1 `304 Not Modified` status line prefix used for fast wire header splicing.
+pub(crate) const STATIC_WIRE_STATUS_304: &[u8] = b"HTTP/1.1 304 Not Modified\r\n";
+
+/// Lowercase `content-length` header name checked for conflict before splicing prebuilt wire bytes.
+pub(crate) const CONTENT_LENGTH_LOWER: &str = "content-length";

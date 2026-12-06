@@ -216,10 +216,10 @@ impl WebSocketFrame {
         if data_ref.len() < total_len {
             return None;
         }
-        let mut payload: Vec<u8> = data_ref[index..total_len].to_vec();
-        if let Some(mask_key) = mask_key {
-            Self::apply_mask(&mut payload, mask_key);
-        }
+        let payload: Vec<u8> = match mask_key {
+            Some(key) => Self::copy_unmasked(&data_ref[index..total_len], key),
+            None => data_ref[index..total_len].to_vec(),
+        };
         let frame: WebSocketFrame = WebSocketFrame {
             fin,
             opcode,
@@ -306,7 +306,10 @@ impl WebSocketFrame {
             }
             index += 8;
             usize::try_from(raw_len)
-                .map_err(|_| RequestError::WebSocketFrameTooLarge(HttpStatus::PayloadTooLarge))?
+                .ok()
+                .ok_or(RequestError::WebSocketFrameTooLarge(
+                    HttpStatus::PayloadTooLarge,
+                ))?
         } else {
             usize::from(len_code)
         };
@@ -340,10 +343,10 @@ impl WebSocketFrame {
         if data_ref.len() < total_len {
             return Ok(None);
         }
-        let mut payload: Vec<u8> = data_ref[index..total_len].to_vec();
-        if let Some(mask_key) = mask_key {
-            Self::apply_mask(&mut payload, mask_key);
-        }
+        let payload: Vec<u8> = match mask_key {
+            Some(key) => Self::copy_unmasked(&data_ref[index..total_len], key),
+            None => data_ref[index..total_len].to_vec(),
+        };
         let frame: WebSocketFrame = WebSocketFrame {
             fin,
             opcode,
@@ -353,23 +356,62 @@ impl WebSocketFrame {
         Ok(Some((frame, total_len)))
     }
 
-    /// Applies a 4-byte RFC 6455 XOR mask to a payload slice in place.
+    /// Copies `src` into a new `Vec<u8>` while applying a 4-byte RFC 6455 XOR mask in a single pass.
+    ///
+    /// Processes 32 bytes per iteration via four 64-bit XOR lanes (auto-vectorizing to NEON/AVX2)
+    /// so masked frames avoid a second read-modify-write pass over the payload.
     ///
     /// # Arguments
     ///
-    /// - `&mut [u8]` - The payload bytes to mask or unmask.
+    /// - `&[u8]` - Masked source payload slice.
     /// - `[u8; 4]` - The 4-byte masking key.
-    #[inline(always)]
-    fn apply_mask(payload: &mut [u8], mask_key: [u8; 4]) {
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u8>` - Newly allocated unmasked payload bytes.
+    #[inline]
+    fn copy_unmasked(src: &[u8], mask_key: [u8; 4]) -> Vec<u8> {
+        let len: usize = src.len();
+        let mut out: Vec<u8> = Vec::with_capacity(len);
         let mask_u32: u32 = u32::from_ne_bytes(mask_key);
-        let (chunks, remainder): (&mut [[u8; 4]], &mut [u8]) = payload.as_chunks_mut::<4>();
-        for chunk in chunks {
-            let word: u32 = u32::from_ne_bytes(*chunk) ^ mask_u32;
-            *chunk = word.to_ne_bytes();
+        let mask_u64: u64 = (mask_u32 as u64) | ((mask_u32 as u64) << 32);
+        let src_ptr: *const u8 = src.as_ptr();
+        let dst_ptr: *mut u8 = out.as_mut_ptr();
+        let mut offset: usize = 0;
+        // SAFETY: `out` has capacity `len`, `src` has length `len`, and every unaligned read/write stays within `0..len`.
+        unsafe {
+            while offset + 32 <= len {
+                let w0: u64 = ptr::read_unaligned(src_ptr.add(offset).cast::<u64>()) ^ mask_u64;
+                let w1: u64 = ptr::read_unaligned(src_ptr.add(offset + 8).cast::<u64>()) ^ mask_u64;
+                let w2: u64 =
+                    ptr::read_unaligned(src_ptr.add(offset + 16).cast::<u64>()) ^ mask_u64;
+                let w3: u64 =
+                    ptr::read_unaligned(src_ptr.add(offset + 24).cast::<u64>()) ^ mask_u64;
+                ptr::write_unaligned(dst_ptr.add(offset).cast::<u64>(), w0);
+                ptr::write_unaligned(dst_ptr.add(offset + 8).cast::<u64>(), w1);
+                ptr::write_unaligned(dst_ptr.add(offset + 16).cast::<u64>(), w2);
+                ptr::write_unaligned(dst_ptr.add(offset + 24).cast::<u64>(), w3);
+                offset += 32;
+            }
+            while offset + 8 <= len {
+                let w: u64 = ptr::read_unaligned(src_ptr.add(offset).cast::<u64>()) ^ mask_u64;
+                ptr::write_unaligned(dst_ptr.add(offset).cast::<u64>(), w);
+                offset += 8;
+            }
+            while offset + 4 <= len {
+                let w: u32 = ptr::read_unaligned(src_ptr.add(offset).cast::<u32>()) ^ mask_u32;
+                ptr::write_unaligned(dst_ptr.add(offset).cast::<u32>(), w);
+                offset += 4;
+            }
+            let mut rem_idx: usize = 0;
+            while offset < len {
+                *dst_ptr.add(offset) = *src_ptr.add(offset) ^ mask_key[rem_idx];
+                offset += 1;
+                rem_idx += 1;
+            }
+            out.set_len(len);
         }
-        for (idx, byte) in remainder.iter_mut().enumerate() {
-            *byte ^= mask_key[idx];
-        }
+        out
     }
 
     /// Creates a list of response frames from the provided body.
@@ -386,6 +428,7 @@ impl WebSocketFrame {
     /// # Returns
     ///
     /// - `Vec<Vec<u8>>` - A vector of `Vec<u8>` (byte vectors), where each element represents a framed WebSocket message.
+    #[inline]
     pub fn create_frame_list<D>(data: D) -> Vec<Vec<u8>>
     where
         D: AsRef<[u8]>,
@@ -395,10 +438,38 @@ impl WebSocketFrame {
         if total_len == 0 {
             return vec![vec![0x81, 0x00]];
         }
+        let is_valid_utf8: bool = data_ref.is_ascii() || from_utf8(data_ref).is_ok();
+        if total_len <= MAX_FRAME_SIZE {
+            let first_byte: u8 = if is_valid_utf8 { 0x81 } else { 0x82 };
+            if total_len < 126 {
+                let total_frame_len: usize = 2 + total_len;
+                let mut frame: Vec<u8> = Vec::with_capacity(total_frame_len);
+                // SAFETY: `frame` has capacity `2 + total_len` and all writes stay in bounds.
+                unsafe {
+                    let dst: *mut u8 = frame.as_mut_ptr();
+                    dst.write(first_byte);
+                    dst.add(1).write(total_len as u8);
+                    ptr::copy_nonoverlapping(data_ref.as_ptr(), dst.add(2), total_len);
+                    frame.set_len(total_frame_len);
+                }
+                return vec![frame];
+            }
+            let total_frame_len: usize = 4 + total_len;
+            let mut frame: Vec<u8> = Vec::with_capacity(total_frame_len);
+            let header_word: u32 =
+                u32::from_ne_bytes([first_byte, 126, (total_len >> 8) as u8, total_len as u8]);
+            // SAFETY: `frame` has capacity `4 + total_len` and all writes stay in bounds.
+            unsafe {
+                let dst: *mut u8 = frame.as_mut_ptr();
+                ptr::write_unaligned(dst.cast::<u32>(), header_word);
+                ptr::copy_nonoverlapping(data_ref.as_ptr(), dst.add(4), total_len);
+                frame.set_len(total_frame_len);
+            }
+            return vec![frame];
+        }
         let mut offset: usize = 0;
         let mut frames_list: Vec<Vec<u8>> = Vec::with_capacity((total_len / MAX_FRAME_SIZE) + 1);
         let mut is_first_frame: bool = true;
-        let is_valid_utf8: bool = from_utf8(data_ref).is_ok();
         let base_opcode: WebSocketOpcode = if is_valid_utf8 {
             WebSocketOpcode::Text
         } else {
@@ -408,14 +479,10 @@ impl WebSocketFrame {
             let remaining: usize = total_len - offset;
             let mut frame_size: usize = remaining.min(MAX_FRAME_SIZE);
             if is_valid_utf8 && frame_size < remaining {
-                while frame_size > 0 && (data_ref[offset + frame_size] & 0xC0) == 0x80 {
+                while (data_ref[offset + frame_size] & 0xC0) == 0x80 {
                     frame_size -= 1;
                 }
-                if frame_size == 0 {
-                    frame_size = remaining.min(MAX_FRAME_SIZE);
-                }
             }
-            let mut frame: Vec<u8> = Vec::with_capacity(frame_size + 10);
             let opcode: WebSocketOpcode = if is_first_frame {
                 base_opcode
             } else {
@@ -423,18 +490,28 @@ impl WebSocketFrame {
             };
             let fin: u8 = if remaining > frame_size { 0x00 } else { 0x80 };
             let opcode_byte: u8 = opcode.to_u8() & 0x0F;
-            frame.push(fin | opcode_byte);
-            if frame_size < 126 {
-                frame.push(frame_size as u8);
-            } else if frame_size <= usize::from(u16::MAX) {
-                frame.push(126);
-                frame.extend_from_slice(&(frame_size as u16).to_be_bytes());
-            } else {
-                frame.push(127);
-                frame.extend_from_slice(&(frame_size as u64).to_be_bytes());
-            }
+            let header_len: usize = if frame_size < 126 { 2 } else { 4 };
+            let total_frame_len: usize = header_len + frame_size;
+            let mut frame: Vec<u8> = Vec::with_capacity(total_frame_len);
             let end: usize = offset + frame_size;
-            frame.extend_from_slice(&data_ref[offset..end]);
+            // SAFETY: `frame` has exact capacity `header_len + frame_size` and every write stays in bounds.
+            unsafe {
+                let dst: *mut u8 = frame.as_mut_ptr();
+                dst.write(fin | opcode_byte);
+                if frame_size < 126 {
+                    dst.add(1).write(frame_size as u8);
+                } else {
+                    dst.add(1).write(126);
+                    let len_bytes: [u8; 2] = (frame_size as u16).to_be_bytes();
+                    ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(2), 2);
+                }
+                ptr::copy_nonoverlapping(
+                    data_ref.as_ptr().add(offset),
+                    dst.add(header_len),
+                    frame_size,
+                );
+                frame.set_len(total_frame_len);
+            }
             frames_list.push(frame);
             offset = end;
             is_first_frame = false;
@@ -448,7 +525,7 @@ impl WebSocketFrame {
     ///
     /// - `&mut [u32; 5]` - Running SHA-1 state words.
     /// - `&[u8; 64]` - One 512-bit input block.
-    #[inline(always)]
+    #[inline]
     fn sha1_compress_block(hash_state: &mut [u32; 5], block: &[u8; 64]) {
         let mut message_schedule: [u32; 80] = [0u32; 80];
         let (words, _): (&[[u8; 4]], &[u8]) = block.as_chunks::<4>();

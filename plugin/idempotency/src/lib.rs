@@ -38,10 +38,10 @@ use std::{
 
 use {
     hyperlane::{
-        CONNECT, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Context, DELETE, GET,
-        HEAD, HashMapXxHash3_64, HttpStatus, Method, OPTIONS, PATCH, POST, PUT, RETRY_AFTER,
-        Request, RequestHeaders, Response, ResponseError, ServerHook, Status, Stream,
-        TEXT_EVENT_STREAM, TRACE, TRANSFER_ENCODING, hash_map_xx_hash3_64,
+        ArcAnySendSync, CONNECT, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+        Context, DELETE, GET, HEAD, HashMapXxHash3_64, HttpStatus, Method, OPTIONS, PATCH, POST,
+        PUT, RETRY_AFTER, Request, RequestHeaders, Response, ResponseError, ServerHook, Status,
+        Stream, TEXT_EVENT_STREAM, TRACE, TRANSFER_ENCODING, hash_map_xx_hash3_64,
     },
     lombok_macros::*,
 };

@@ -114,6 +114,8 @@ pub struct IdempotencyInFlightGuard {
 pub struct IdempotencyPlugin {
     /// Active idempotency configuration.
     pub(crate) config: IdempotencyConfig,
+    /// Canonical lowercased idempotency header name for `O(1)` lookup.
+    pub(crate) header_name_lower: String,
     /// Precomputed bitmask of guarded standard HTTP methods for `O(1)` dispatch.
     pub(crate) guarded_method_mask: u16,
     /// `true` when `config.methods` contains at least one `Method::Unknown` variant.

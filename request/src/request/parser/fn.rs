@@ -114,12 +114,12 @@ pub(crate) fn build_http_request(
 /// - `Result<Vec<u8>, RequestError>` - The complete decoded payload, or invalid or incomplete framing.
 #[cfg(test)]
 pub(crate) fn parse_chunked_body(body_bytes: &[u8]) -> Result<Vec<u8>, RequestError> {
-    let (body_end, total_decoded): (usize, usize) = chunked_body_end_with_len(body_bytes)?.ok_or(
+    let (_, total_decoded): (usize, usize) = chunked_body_end_with_len(body_bytes)?.ok_or(
         RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
     )?;
     let mut result: Vec<u8> = Vec::with_capacity(total_decoded);
     let mut pos: usize = 0;
-    while pos < body_end {
+    loop {
         let line_end: usize = find_crlf(body_bytes, pos).ok_or(
             RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
         )?;
@@ -274,11 +274,10 @@ fn find_lf_swar(bytes: &[u8]) -> Option<usize> {
         let xored: u64 = word ^ REQ_SWAR_LF_MASK;
         let has_match: u64 = xored.wrapping_sub(REQ_SWAR_LO_ONES) & !xored & REQ_SWAR_HI_BITS;
         if has_match != 0 {
-            let bit_index: usize = if cfg!(target_endian = "little") {
-                has_match.trailing_zeros() as usize
-            } else {
-                has_match.leading_zeros() as usize
-            };
+            #[cfg(target_endian = "little")]
+            let bit_index: usize = has_match.trailing_zeros() as usize;
+            #[cfg(not(target_endian = "little"))]
+            let bit_index: usize = has_match.leading_zeros() as usize;
             return Some(index + (bit_index >> 3));
         }
         index += 8;
@@ -849,8 +848,6 @@ pub(crate) fn parse_final_response_head(
         HttpVersion::Http1_1
     } else if is_http_1_0 {
         HttpVersion::Http1_0
-    } else if version_bytes == HTTP_VERSION_2.as_bytes() {
-        HttpVersion::Http2
     } else {
         from_utf8(version_bytes)
             .ok()
@@ -1016,35 +1013,22 @@ pub(crate) fn parse_final_response_head(
     } else if reason_bytes == b"OK" {
         "OK".to_owned()
     } else {
-        let needs_ws_collapse: bool = reason_bytes.windows(2).any(|pair: &[u8]| {
-            pair[0] == TAB_U8 || pair[1] == TAB_U8 || (pair[0] == SPACE_U8 && pair[1] == SPACE_U8)
-        }) || reason_bytes[0] == TAB_U8;
+        let needs_ws_collapse: bool = reason_bytes.contains(&TAB_U8)
+            || reason_bytes
+                .windows(2)
+                .any(|pair: &[u8]| pair[0] == SPACE_U8 && pair[1] == SPACE_U8);
         if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
             reason_str.to_owned()
         } else {
             let mut result: String = String::with_capacity(reason_bytes.len());
-            let mut r_pos: usize = 0;
-            let mut first_word: bool = true;
-            while r_pos < reason_bytes.len() {
-                while r_pos < reason_bytes.len()
-                    && (reason_bytes[r_pos] == SPACE_U8 || reason_bytes[r_pos] == TAB_U8)
-                {
-                    r_pos += 1;
+            for word in reason_bytes.split(|b: &u8| *b == SPACE_U8 || *b == TAB_U8) {
+                if word.is_empty() {
+                    continue;
                 }
-                let w_start: usize = r_pos;
-                while r_pos < reason_bytes.len()
-                    && reason_bytes[r_pos] != SPACE_U8
-                    && reason_bytes[r_pos] != TAB_U8
-                {
-                    r_pos += 1;
+                if !result.is_empty() {
+                    result.push(' ');
                 }
-                if r_pos > w_start {
-                    if !first_word {
-                        result.push(' ');
-                    }
-                    first_word = false;
-                    result.push_str(&String::from_utf8_lossy(&reason_bytes[w_start..r_pos]));
-                }
+                result.push_str(&String::from_utf8_lossy(word));
             }
             result
         }

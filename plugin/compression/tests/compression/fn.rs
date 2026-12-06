@@ -50,4 +50,377 @@ fn test_compression_request_decompress_and_response_negotiation() {
         .set_header(CONTENT_TYPE, "image/png")
         .set_body(vec![b'x'; 256]);
     assert!(!plugin.apply_response_compression(&mut img_ctx));
+    let huge_raw: Vec<u8> = vec![b'z'; 2048];
+    let huge_gz: Vec<u8> = Compress::Gzip.encode(&huge_raw, 4096).into_owned();
+    let mut huge_req: Request = Request::default();
+    put_req_header(&mut huge_req, CONTENT_ENCODING, "gzip");
+    huge_req.set_body(huge_gz);
+    assert_eq!(
+        plugin.decompress_request(&mut huge_req),
+        Err(HttpStatus::PayloadTooLarge)
+    );
+    let gzip_only: CompressionPlugin = CompressionPlugin::new(
+        CompressionConfig::default()
+            .with_min_body_bytes(8)
+            .with_codecs(false, true, false),
+    );
+    let mut ae_ctx: Context = Context::default();
+    put_req_header(
+        ae_ctx.get_mut_request(),
+        ACCEPT_ENCODING,
+        "gzip, deflate, br",
+    );
+    ae_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "application/json")
+        .set_body(vec![b'a'; 32]);
+    assert!(gzip_only.apply_response_compression(&mut ae_ctx));
+    assert_eq!(
+        ae_ctx
+            .get_response()
+            .get_headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v: &VecDeque<String>| v.back())
+            .map(String::as_str),
+        Some("gzip")
+    );
+}
+
+#[test]
+fn test_compression_helpers_negotiation_matrix_and_edge_cases() {
+    let mut num_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
+    assert_eq!(format_usize_stack(0, &mut num_buf), "0");
+    assert_eq!(format_usize_stack(9, &mut num_buf), "9");
+    assert_eq!(format_usize_stack(42, &mut num_buf), "42");
+    assert_eq!(format_usize_stack(1234, &mut num_buf), "1234");
+    let valid_gz: Vec<u8> = Compress::Gzip.encode(b"hello world", 1024).into_owned();
+    assert!(!gzip_trailer_exceeds_limit(&valid_gz, 0));
+    assert!(!gzip_trailer_exceeds_limit(&[0x1f, 0x8b, 0x08], 1));
+    let mut bad_id1: Vec<u8> = vec![0u8; 20];
+    assert!(!gzip_trailer_exceeds_limit(&bad_id1, 1));
+    bad_id1[0] = GZIP_ID1;
+    assert!(!gzip_trailer_exceeds_limit(&bad_id1, 1));
+    bad_id1[1] = GZIP_ID2;
+    assert!(!gzip_trailer_exceeds_limit(&bad_id1, 1));
+    assert!(!gzip_trailer_exceeds_limit(&valid_gz, 100));
+    assert!(gzip_trailer_exceeds_limit(&valid_gz, 4));
+    assert!(status_has_no_body(101));
+    assert!(status_has_no_body(204));
+    assert!(status_has_no_body(304));
+    assert!(!status_has_no_body(200));
+    let skip_list: Vec<String> = vec!["image/".to_owned()];
+    assert!(is_mime_excluded("image/jpeg; q=1", &skip_list));
+    assert!(!is_mime_excluded("img", &skip_list));
+    assert!(!is_mime_excluded("text/plain", &skip_list));
+    assert!(has_no_transform("public, NO-TRANSFORM"));
+    assert!(!has_no_transform("public, max-age=60"));
+    assert!(!contains_ascii_icase(b"abc", b""));
+    assert!(!contains_ascii_icase(b"ab", b"abcd"));
+    assert!(contains_ascii_icase(b"x-GZip-y", b"gzip"));
+    assert!(!contains_ascii_icase(b"deflate", b"gzip"));
+    let empty_req: Request = Request::default();
+    assert_eq!(
+        negotiate_response_coding(&empty_req, true, true, true),
+        None
+    );
+    let mut req: Request = Request::default();
+    put_req_header(&mut req, ACCEPT_ENCODING, "gzip");
+    assert_eq!(
+        negotiate_response_coding(&req, true, true, true),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(negotiate_response_coding(&req, true, false, true), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "br");
+    assert_eq!(
+        negotiate_response_coding(&req, true, true, true),
+        Some(Compress::Br)
+    );
+    assert_eq!(negotiate_response_coding(&req, false, true, true), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "deflate");
+    assert_eq!(
+        negotiate_response_coding(&req, true, true, true),
+        Some(Compress::Deflate)
+    );
+    assert_eq!(negotiate_response_coding(&req, true, true, false), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "gzip, deflate, br");
+    assert_eq!(
+        negotiate_response_coding(&req, true, true, true),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        negotiate_response_coding(&req, false, true, true),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        negotiate_response_coding(&req, false, false, true),
+        Some(Compress::Deflate)
+    );
+    assert_eq!(negotiate_response_coding(&req, false, false, false), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "gzip, br");
+    assert_eq!(
+        negotiate_response_coding(&req, true, true, false),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        negotiate_response_coding(&req, false, true, false),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(negotiate_response_coding(&req, false, false, false), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "gzip, deflate");
+    assert_eq!(
+        negotiate_response_coding(&req, false, true, true),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        negotiate_response_coding(&req, false, false, true),
+        Some(Compress::Deflate)
+    );
+    assert_eq!(negotiate_response_coding(&req, false, false, false), None);
+    put_req_header(
+        &mut req,
+        ACCEPT_ENCODING,
+        "br;q=1.0, gzip;q=0.5, deflate;q=0.2",
+    );
+    assert_eq!(
+        negotiate_response_coding(&req, true, true, true),
+        Some(Compress::Br)
+    );
+    assert_eq!(
+        negotiate_response_coding(&req, false, true, true),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        negotiate_response_coding(&req, false, false, true),
+        Some(Compress::Deflate)
+    );
+    assert_eq!(negotiate_response_coding(&req, false, false, false), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "br;q=1.0, deflate;q=0.5");
+    assert_eq!(
+        negotiate_response_coding(&req, false, true, true),
+        Some(Compress::Deflate)
+    );
+    put_req_header(&mut req, ACCEPT_ENCODING, "br;q=1.0");
+    assert_eq!(negotiate_response_coding(&req, false, false, true), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "GZIP;q=0.9");
+    assert_eq!(
+        negotiate_response_coding(&req, false, true, false),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(negotiate_response_coding(&req, false, false, false), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "DEFLATE;q=0.9");
+    assert_eq!(
+        negotiate_response_coding(&req, false, false, true),
+        Some(Compress::Deflate)
+    );
+    assert_eq!(negotiate_response_coding(&req, false, false, false), None);
+    put_req_header(&mut req, ACCEPT_ENCODING, "identity");
+    assert_eq!(negotiate_response_coding(&req, true, true, true), None);
+    let mut vary_resp: Response = Response::default();
+    ensure_vary_accept_encoding(&mut vary_resp);
+    ensure_vary_accept_encoding(&mut vary_resp);
+    assert_eq!(vary_resp.get_headers().get(VARY).unwrap().len(), 1);
+    let mut vary_origin: Response = Response::default();
+    vary_origin.set_header(VARY, "Origin");
+    ensure_vary_accept_encoding(&mut vary_origin);
+    assert_eq!(vary_origin.get_headers().get(VARY).unwrap().len(), 2);
+    let mut vary_star: Response = Response::default();
+    vary_star.set_header(VARY, "*");
+    ensure_vary_accept_encoding(&mut vary_star);
+    assert_eq!(vary_star.get_headers().get(VARY).unwrap().len(), 1);
+    let disabled_dec: CompressionPlugin = CompressionPlugin::new(
+        CompressionConfig::default()
+            .with_decompress_requests(false)
+            .with_codecs(false, false, true),
+    );
+    let mut req_dec: Request = Request::default();
+    assert_eq!(disabled_dec.decompress_request(&mut req_dec), Ok(false));
+    let mut len_plugin_cfg: CompressionConfig = CompressionConfig::default()
+        .with_max_decompressed_bytes(0)
+        .with_codecs(false, false, false);
+    len_plugin_cfg.set_reject_unknown_encoding(false);
+    len_plugin_cfg.set_compress_responses(false);
+    let lenient_plugin: CompressionPlugin = CompressionPlugin::new(len_plugin_cfg);
+    assert_eq!(lenient_plugin.decompress_request(&mut req_dec), Ok(false));
+    req_dec.set_body(vec![1u8, 2]);
+    assert_eq!(lenient_plugin.decompress_request(&mut req_dec), Ok(false));
+    put_req_header(&mut req_dec, "x-other", "1");
+    assert_eq!(lenient_plugin.decompress_request(&mut req_dec), Ok(false));
+    put_req_header(&mut req_dec, CONTENT_ENCODING, "   ");
+    assert_eq!(lenient_plugin.decompress_request(&mut req_dec), Ok(false));
+    put_req_header(&mut req_dec, CONTENT_ENCODING, "identity");
+    assert_eq!(lenient_plugin.decompress_request(&mut req_dec), Ok(false));
+    put_req_header(&mut req_dec, CONTENT_ENCODING, "lzma");
+    assert_eq!(lenient_plugin.decompress_request(&mut req_dec), Ok(false));
+    let def_raw: Vec<u8> = b"hyperlane-deflate-payload".repeat(4);
+    let def_enc: Vec<u8> = Compress::Deflate.encode(&def_raw, 4096).into_owned();
+    put_req_header(&mut req_dec, CONTENT_ENCODING, "deflate");
+    put_req_header(&mut req_dec, CONTENT_LENGTH, "10");
+    req_dec.set_body(def_enc.clone());
+    assert_eq!(lenient_plugin.decompress_request(&mut req_dec), Ok(true));
+    let mut empty_cl_req: Request = Request::default();
+    put_req_header(&mut empty_cl_req, CONTENT_ENCODING, "deflate");
+    let _: Option<VecDeque<String>> = empty_cl_req
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), VecDeque::new());
+    empty_cl_req.set_body(def_enc.clone());
+    assert_eq!(
+        lenient_plugin.decompress_request(&mut empty_cl_req),
+        Ok(true)
+    );
+    let small_cap: CompressionPlugin = CompressionPlugin::new(
+        CompressionConfig::default()
+            .with_max_decompressed_bytes(16)
+            .with_min_body_bytes(16),
+    );
+    let mut over_def_req: Request = Request::default();
+    put_req_header(&mut over_def_req, CONTENT_ENCODING, "deflate");
+    over_def_req.set_body(def_enc);
+    assert_eq!(
+        small_cap.decompress_request(&mut over_def_req),
+        Err(HttpStatus::PayloadTooLarge)
+    );
+    let mut ctx: Context = Context::default();
+    assert!(!lenient_plugin.apply_response_compression(&mut ctx));
+    let no_codecs_plugin: CompressionPlugin =
+        CompressionPlugin::new(CompressionConfig::default().with_codecs(false, false, false));
+    assert!(!no_codecs_plugin.apply_response_compression(&mut ctx));
+    ctx.get_mut_response()
+        .set_status_code(204)
+        .set_body(vec![b'a'; 64]);
+    assert!(!small_cap.apply_response_compression(&mut ctx));
+    ctx.get_mut_response()
+        .set_status_code(200)
+        .set_body(vec![b'a'; 4]);
+    assert!(!small_cap.apply_response_compression(&mut ctx));
+    ctx.get_mut_response().set_body(vec![b'a'; 64]);
+    assert!(!small_cap.apply_response_compression(&mut ctx));
+    put_req_header(ctx.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    assert!(small_cap.apply_response_compression(&mut ctx));
+    assert!(!small_cap.apply_response_compression(&mut ctx));
+    let mut cc_ctx: Context = Context::default();
+    put_req_header(cc_ctx.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    cc_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL, "no-transform")
+        .set_body(vec![b'a'; 64]);
+    assert!(!small_cap.apply_response_compression(&mut cc_ctx));
+    cc_ctx
+        .get_mut_response()
+        .set_header(CACHE_CONTROL, "public")
+        .set_header(VARY, "Origin");
+    assert!(small_cap.apply_response_compression(&mut cc_ctx));
+    let mut no_skip_cfg: CompressionConfig = CompressionConfig::default().with_min_body_bytes(8);
+    no_skip_cfg.set_skip_mime_prefixes(Vec::new());
+    let no_skip_plugin: CompressionPlugin = CompressionPlugin::new(no_skip_cfg);
+    let mut no_skip_ctx: Context = Context::default();
+    put_req_header(no_skip_ctx.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    no_skip_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "image/png")
+        .set_body(vec![b'a'; 32]);
+    assert!(no_skip_plugin.apply_response_compression(&mut no_skip_ctx));
+}
+
+#[tokio::test]
+async fn test_compression_hooks_uninitialized_and_initialized() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let mut ctx: Context = Context::default();
+    assert!(CompressionPlugin::get().is_none());
+    assert_eq!(
+        CompressionRequestHook::try_handle_sync(&mut stream, &mut ctx),
+        Some(Status::Continue)
+    );
+    let req_uninit: CompressionRequestHook =
+        CompressionRequestHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        req_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let resp_uninit: CompressionResponseHook =
+        CompressionResponseHook::new(&mut stream, &mut ctx).await;
+    assert_eq!(
+        resp_uninit.handle(&mut stream, &mut ctx).await,
+        Status::Continue
+    );
+    let _: &CompressionPlugin = CompressionPlugin::init(
+        CompressionConfig::default()
+            .with_min_body_bytes(8)
+            .with_max_decompressed_bytes(32),
+    );
+    let mut ok_ctx: Context = Context::default();
+    put_req_header(ok_ctx.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ok_ctx
+        .get_mut_response()
+        .set_status_code(200)
+        .set_body(vec![b'a'; 32]);
+    assert_eq!(
+        CompressionRequestHook::try_handle_sync(&mut stream, &mut ok_ctx),
+        Some(Status::Continue)
+    );
+    let req_ok: CompressionRequestHook =
+        CompressionRequestHook::new(&mut stream, &mut ok_ctx).await;
+    assert_eq!(
+        req_ok.handle(&mut stream, &mut ok_ctx).await,
+        Status::Continue
+    );
+    let resp_ok: CompressionResponseHook =
+        CompressionResponseHook::new(&mut stream, &mut ok_ctx).await;
+    assert_eq!(
+        resp_ok.handle(&mut stream, &mut ok_ctx).await,
+        Status::Continue
+    );
+    let mut bad_enc_ctx: Context = Context::default();
+    put_req_header(bad_enc_ctx.get_mut_request(), CONTENT_ENCODING, "lzma");
+    bad_enc_ctx.get_mut_request().set_body(vec![1u8, 2, 3]);
+    assert_eq!(
+        CompressionRequestHook::try_handle_sync(&mut stream, &mut bad_enc_ctx),
+        None
+    );
+    let req_stashed_415: CompressionRequestHook =
+        CompressionRequestHook::new(&mut stream, &mut bad_enc_ctx).await;
+    assert_eq!(
+        req_stashed_415.handle(&mut stream, &mut bad_enc_ctx).await,
+        Status::Reject
+    );
+    bad_enc_ctx.set_attribute("unrelated", "1".to_owned());
+    let req_direct_415: CompressionRequestHook =
+        CompressionRequestHook::new(&mut stream, &mut bad_enc_ctx).await;
+    assert_eq!(
+        req_direct_415.handle(&mut stream, &mut bad_enc_ctx).await,
+        Status::Reject
+    );
+    let huge_gz: Vec<u8> = Compress::Gzip.encode(&[b'z'; 128], 1024).into_owned();
+    let mut big_ctx: Context = Context::default();
+    put_req_header(big_ctx.get_mut_request(), CONTENT_ENCODING, "gzip");
+    big_ctx.get_mut_request().set_body(huge_gz);
+    assert_eq!(
+        CompressionRequestHook::try_handle_sync(&mut stream, &mut big_ctx),
+        None
+    );
+    let req_stashed_413: CompressionRequestHook =
+        CompressionRequestHook::new(&mut stream, &mut big_ctx).await;
+    assert_eq!(
+        req_stashed_413.handle(&mut stream, &mut big_ctx).await,
+        Status::Reject
+    );
+    let _: Option<ArcAnySendSync> = big_ctx.get_mut_attributes().insert(
+        ATTR_COMPRESSION_REJECT_MAP_KEY.to_owned(),
+        Arc::new("wrong-type".to_owned()),
+    );
+    let req_direct_413: CompressionRequestHook =
+        CompressionRequestHook::new(&mut stream, &mut big_ctx).await;
+    assert_eq!(
+        req_direct_413.handle(&mut stream, &mut big_ctx).await,
+        Status::Reject
+    );
+    drop(stream);
+    drop(client);
+    drop(listener);
 }

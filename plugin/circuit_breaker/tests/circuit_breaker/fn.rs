@@ -27,8 +27,9 @@ impl ServerHook for FlakyRoute {
 }
 
 async fn start_server(server: &mut Server) -> Result<(ServerControlHook, u16), String> {
-    let listener: TcpListener =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e: io::Error| format!("bind failed: {e}"))?;
+    let listener: TcpListener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e: io::Error| format!("bind failed: {e}"))?;
     let port: u16 = listener
         .local_addr()
         .map_err(|e: io::Error| format!("local_addr failed: {e}"))?
@@ -134,6 +135,27 @@ async fn test_circuit_breaker_end_to_end_hyperlane_server() -> Result<(), String
         .request_middleware::<CircuitBreakerRequestHook>()
         .response_middleware::<CircuitBreakerResponseHook>()
         .route::<FlakyRoute>("/svc");
+    let direct_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_addr: SocketAddr = direct_listener.local_addr().unwrap();
+    let direct_client: TcpStream = TcpStream::connect(direct_addr).await.unwrap();
+    let (direct_server, _): (TcpStream, SocketAddr) = direct_listener.accept().await.unwrap();
+    let mut direct_stream: Stream = Stream::new(direct_server, RequestConfig::default(), false);
+    let mut direct_ctx: Context = Context::default();
+    direct_ctx.get_mut_request().set_path("/svc".to_owned());
+    let req_uninit: CircuitBreakerRequestHook =
+        CircuitBreakerRequestHook::new(&mut direct_stream, &mut direct_ctx).await;
+    assert_eq!(
+        req_uninit.handle(&mut direct_stream, &mut direct_ctx).await,
+        Status::Continue
+    );
+    let resp_uninit: CircuitBreakerResponseHook =
+        CircuitBreakerResponseHook::new(&mut direct_stream, &mut direct_ctx).await;
+    assert_eq!(
+        resp_uninit
+            .handle(&mut direct_stream, &mut direct_ctx)
+            .await,
+        Status::Continue
+    );
     let (ctrl0, port0): (ServerControlHook, u16) = start_server(&mut unconfigured).await?;
     let resp0: String = send_raw(
         port0,
@@ -181,9 +203,235 @@ async fn test_circuit_breaker_end_to_end_hyperlane_server() -> Result<(), String
         plugin.get_engine().snapshot("/svc").unwrap().get_state(),
         CircuitState::Closed
     );
+    let mut hook_ctx: Context = Context::default();
+    hook_ctx.get_mut_request().set_path("/unmatched".to_owned());
+    assert_eq!(
+        CircuitBreakerRequestHook::try_handle_sync(&mut direct_stream, &mut hook_ctx),
+        Some(Status::Continue)
+    );
+    let req_closed: CircuitBreakerRequestHook =
+        CircuitBreakerRequestHook::new(&mut direct_stream, &mut hook_ctx).await;
+    assert_eq!(
+        req_closed.handle(&mut direct_stream, &mut hook_ctx).await,
+        Status::Continue
+    );
+    let resp_unmatched: CircuitBreakerResponseHook =
+        CircuitBreakerResponseHook::new(&mut direct_stream, &mut hook_ctx).await;
+    assert_eq!(
+        resp_unmatched
+            .handle(&mut direct_stream, &mut hook_ctx)
+            .await,
+        Status::Continue
+    );
+    hook_ctx.get_mut_request().set_path("/svc".to_owned());
+    hook_ctx.set_attribute("unrelated", "1".to_owned());
+    assert_eq!(
+        CircuitBreakerResponseHook::try_handle_sync(&mut direct_stream, &mut hook_ctx),
+        Some(Status::Continue)
+    );
+    let _: Option<ArcAnySendSync> = hook_ctx.get_mut_attributes().insert(
+        ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY.to_owned(),
+        Arc::new("wrong-type".to_owned()),
+    );
+    assert_eq!(
+        CircuitBreakerResponseHook::try_handle_sync(&mut direct_stream, &mut hook_ctx),
+        Some(Status::Continue)
+    );
+    let mut oob_ctx: Context = Context::default();
+    oob_ctx.get_mut_request().set_path("/svc".to_owned());
+    stash_rejected_slot(&mut oob_ctx, 999);
+    let req_oob: CircuitBreakerRequestHook =
+        CircuitBreakerRequestHook::new(&mut direct_stream, &mut oob_ctx).await;
+    assert_eq!(
+        req_oob.handle(&mut direct_stream, &mut oob_ctx).await,
+        Status::Continue
+    );
+    let engine_ref: &CircuitBreakerEngine = plugin.get_engine();
+    let breaker0: &CompiledBreaker = &engine_ref.breakers[0];
+    breaker0.trip_open(STATE_CLOSED, breaker0.now_ms());
+    let mut direct_open_ctx: Context = Context::default();
+    direct_open_ctx
+        .get_mut_request()
+        .set_path("/svc".to_owned());
+    let req_open_direct: CircuitBreakerRequestHook =
+        CircuitBreakerRequestHook::new(&mut direct_stream, &mut direct_open_ctx).await;
+    assert_eq!(
+        req_open_direct
+            .handle(&mut direct_stream, &mut direct_open_ctx)
+            .await,
+        Status::Reject
+    );
+    sleep(Duration::from_millis(80)).await;
+    let mut direct_probe_ctx: Context = Context::default();
+    direct_probe_ctx
+        .get_mut_request()
+        .set_path("/svc".to_owned());
+    let req_probe_direct: CircuitBreakerRequestHook =
+        CircuitBreakerRequestHook::new(&mut direct_stream, &mut direct_probe_ctx).await;
+    assert_eq!(
+        req_probe_direct
+            .handle(&mut direct_stream, &mut direct_probe_ctx)
+            .await,
+        Status::Continue
+    );
+    direct_probe_ctx.get_mut_response().set_status_code(200);
+    let resp_probe_direct: CircuitBreakerResponseHook =
+        CircuitBreakerResponseHook::new(&mut direct_stream, &mut direct_probe_ctx).await;
+    assert_eq!(
+        resp_probe_direct
+            .handle(&mut direct_stream, &mut direct_probe_ctx)
+            .await,
+        Status::Continue
+    );
+    drop(direct_stream);
+    drop(direct_client);
+    drop(direct_listener);
     ctrl.shutdown().await;
     ctrl.wait().await;
     Ok(())
+}
+
+#[test]
+fn test_circuit_breaker_helpers_fast_div_stripes_and_cas_paths() {
+    assert_eq!(normalize_prefix("/"), "/");
+    assert_eq!(normalize_prefix("///"), "/");
+    assert_eq!(normalize_prefix("/api/"), "/api");
+    assert!(!path_matches_non_root_prefix(b"/ap", b"/api"));
+    assert!(!path_matches_non_root_prefix(b"/api2", b"/api"));
+    assert!(!path_matches_non_root_prefix(b"/apx", b"/api"));
+    assert!(!path_matches_non_root_prefix(b"/xxi", b"/api"));
+    assert!(path_matches_non_root_prefix(b"/api/a", b"/api"));
+    assert!(path_matches_non_root_prefix(b"/api", b"/api"));
+    let mut ctx: Context = Context::default();
+    assert_eq!(take_rejected_slot(&mut ctx), None);
+    ctx.set_attribute("other", "1".to_owned());
+    assert_eq!(take_rejected_slot(&mut ctx), None);
+    stash_rejected_slot(&mut ctx, 1);
+    stash_rejected_slot(&mut ctx, 2);
+    assert_eq!(take_rejected_slot(&mut ctx), Some(2));
+    assert_eq!(take_rejected_slot(&mut ctx), None);
+    stash_rejected_slot(&mut ctx, 3);
+    let shared_reject: ArcAnySendSync = Arc::clone(
+        ctx.get_attributes()
+            .get(ATTR_CIRCUIT_BREAKER_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(take_rejected_slot(&mut ctx), Some(3));
+    stash_rejected_slot(&mut ctx, 4);
+    drop(shared_reject);
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_CIRCUIT_BREAKER_REJECT_MAP_KEY.to_owned(),
+        Arc::new("wrong-type".to_owned()),
+    );
+    assert_eq!(take_rejected_slot(&mut ctx), None);
+    let shared_wrong: ArcAnySendSync = Arc::clone(
+        ctx.get_attributes()
+            .get(ATTR_CIRCUIT_BREAKER_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(take_rejected_slot(&mut ctx), None);
+    drop(shared_wrong);
+    stash_rejected_slot(&mut ctx, 5);
+    assert_eq!(take_rejected_slot(&mut ctx), Some(5));
+    let rule_dbg_none: String = format!("{:?}", BreakerRule::default());
+    assert!(rule_dbg_none.contains(DEBUG_BREAKER_RULE));
+    let rule_dbg_some: String = format!(
+        "{:?}",
+        BreakerRule::default().with_failure_predicate(|c: usize| c >= 500)
+    );
+    assert!(rule_dbg_some.contains(DEBUG_FAILURE_PREDICATE));
+    let default_cfg: CircuitBreakerConfig = CircuitBreakerConfig::default();
+    assert!(default_cfg.get_rules().is_empty());
+    let d_pow2: FastDiv64 = FastDiv64::new(8);
+    assert_eq!(d_pow2.div(80), 10);
+    assert_eq!(d_pow2.rem(83), 3);
+    let d_huge: FastDiv64 = FastDiv64::new(FAST_DIV_MAX + 1);
+    assert_eq!(d_huge.div(FAST_DIV_MAX + 5), 1);
+    assert_eq!(d_huge.rem(FAST_DIV_MAX + 5), 4);
+    let d_five: FastDiv64 = FastDiv64::new(5);
+    assert_eq!(d_five.div(100), 20);
+    assert_eq!(d_five.div(FAST_DIV_MAX + 5), (FAST_DIV_MAX + 5) / 5);
+    assert_eq!(d_five.rem(103), 3);
+    let mid_stripe_breaker: CompiledBreaker =
+        CompiledBreaker::compile(BreakerRule::new("/mid").with_window(10_000, 100));
+    assert_eq!(mid_stripe_breaker.stripe_mask, WINDOW_MID_STRIPES - 1);
+    let min_stripe_breaker: CompiledBreaker =
+        CompiledBreaker::compile(BreakerRule::new("/min").with_window(10_000, 300));
+    assert_eq!(min_stripe_breaker.stripe_mask, WINDOW_MIN_STRIPES - 1);
+    let catch_all_engine: CircuitBreakerEngine =
+        CircuitBreakerEngine::new(CircuitBreakerConfig::new(BreakerRule::new("/")));
+    assert_eq!(catch_all_engine.match_slot("/anything"), Some(0));
+    let multi_engine: CircuitBreakerEngine = CircuitBreakerEngine::new(
+        CircuitBreakerConfig::new(BreakerRule::new("/api")).with_rule(BreakerRule::new("/")),
+    );
+    assert_eq!(multi_engine.match_slot("/other"), Some(1));
+    multi_engine.after_response(&BreakerPermit::Closed { slot_idx: 999 }, 200);
+    let rule: BreakerRule = BreakerRule::new("/cas")
+        .with_minimum_requests(4)
+        .with_failure_rate_threshold(0.5)
+        .with_window(5_000, 5)
+        .with_open_duration_ms(1)
+        .with_half_open(3, 1);
+    let engine: CircuitBreakerEngine = CircuitBreakerEngine::new(CircuitBreakerConfig::new(rule));
+    let b: &CompiledBreaker = &engine.breakers[0];
+    b.record_window_sample_slot(30, true);
+    let (tot_future, fail_future): (u64, u64) = b.read_window_totals_for_slot(20);
+    assert_eq!((tot_future, fail_future), (0, 0));
+    let (tot_ok, fail_ok): (u64, u64) = b.read_window_totals_for_slot(30);
+    assert_eq!((tot_ok, fail_ok), (1, 1));
+    let bucket0: &WindowBucket = &b.buckets[0];
+    bucket0.epoch_slot.store(50, Ordering::Release);
+    CompiledBreaker::record_bucket_sample(bucket0, 49, 50, true);
+    CompiledBreaker::record_bucket_sample(bucket0, 49, 50, false);
+    assert_eq!(bucket0.total.load(Ordering::Relaxed), 2);
+    assert_eq!(bucket0.failures.load(Ordering::Relaxed), 1);
+    b.trip_open(STATE_HALF_OPEN, 0);
+    assert_eq!(
+        decode_state(b.state.load(Ordering::Acquire)),
+        CircuitState::Closed
+    );
+    b.reset_window();
+    b.record_closed_outcome(200);
+    b.record_closed_outcome(200);
+    b.record_closed_outcome(200);
+    b.record_closed_outcome(500);
+    assert_eq!(
+        decode_state(b.state.load(Ordering::Acquire)),
+        CircuitState::Closed
+    );
+    b.state.store(STATE_OPEN, Ordering::Release);
+    b.record_closed_outcome(500);
+    assert!(CompiledBreaker::try_admit_non_closed(&engine.breakers, 0, STATE_HALF_OPEN).is_none());
+    b.state.store(STATE_CLOSED, Ordering::Release);
+    b.counters.opened_at_ms.store(0, Ordering::Release);
+    thread::sleep(Duration::from_millis(5));
+    let closed_fallback: Option<BreakerPermit> =
+        CompiledBreaker::try_admit_non_closed(&engine.breakers, 0, STATE_OPEN);
+    assert!(matches!(
+        closed_fallback,
+        Some(BreakerPermit::Closed { .. })
+    ));
+    b.state.store(STATE_HALF_OPEN, Ordering::Release);
+    b.counters.half_open_in_flight.store(1, Ordering::Release);
+    let cas_retry_probe: BreakerPermit =
+        CompiledBreaker::try_admit_half_open_loop(&engine.breakers, 0, 0).unwrap();
+    drop(cas_retry_probe);
+    let probe_double: BreakerPermit = CompiledBreaker::try_admit(&engine.breakers, 0).unwrap();
+    b.record_outcome(&probe_double, 500);
+    b.record_outcome(&probe_double, 200);
+    assert_eq!(
+        decode_state(b.state.load(Ordering::Acquire)),
+        CircuitState::Open
+    );
+    b.state.store(STATE_HALF_OPEN, Ordering::Release);
+    b.counters.half_open_in_flight.store(0, Ordering::Release);
+    let probe_race: BreakerPermit = CompiledBreaker::try_admit(&engine.breakers, 0).unwrap();
+    b.state.store(STATE_OPEN, Ordering::Release);
+    b.record_outcome(&probe_race, 200);
+    assert_eq!(
+        decode_state(b.state.load(Ordering::Acquire)),
+        CircuitState::Open
+    );
 }
 
 #[test]
@@ -210,4 +458,36 @@ fn bench_circuit_breaker_closed_fast_path() {
         ns_per_op,
         ops_per_sec / 1e6
     );
+}
+
+#[test]
+fn test_circuit_breaker_multithreaded_striped_window_aggregation() {
+    let engine: CircuitBreakerEngine = CircuitBreakerEngine::new(CircuitBreakerConfig::new(
+        BreakerRule::new("/mt")
+            .with_minimum_requests(10_000)
+            .with_failure_rate_threshold(0.5)
+            .with_window(60_000, 10),
+    ));
+    let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+    for tid in 0..8usize {
+        let eng: CircuitBreakerEngine = engine.clone();
+        handles.push(thread::spawn(move || {
+            for i in 0..100usize {
+                let permit: BreakerPermit = eng.before_request("/mt/work").unwrap().unwrap();
+                let code: usize = if (tid + i).is_multiple_of(4) {
+                    500
+                } else {
+                    200
+                };
+                eng.after_response(&permit, code);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let snap: BreakerSnapshot = engine.snapshot("/mt").unwrap();
+    assert_eq!(snap.get_state(), CircuitState::Closed);
+    assert_eq!(snap.get_window_total(), 800u64);
+    assert_eq!(snap.get_window_failures(), 200u64);
 }

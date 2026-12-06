@@ -22,7 +22,7 @@ pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
 pub(crate) use r#static::*;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, OnceLock},
 };
 

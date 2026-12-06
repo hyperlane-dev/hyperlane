@@ -38,6 +38,25 @@ pub(crate) const STATE_CLOSED: u8 = 0;
 pub(crate) const ATTR_CIRCUIT_BREAKER_TOKEN_MAP_KEY: &str =
     "External(\"hyperlane_plugin_circuit_breaker_token\")";
 
+/// Private context map key stashing a rejected breaker slot index across `try_handle_sync -> handle`.
+pub(crate) const ATTR_CIRCUIT_BREAKER_REJECT_MAP_KEY: &str =
+    "__hyperlane_plugin_circuit_breaker_reject";
+
+/// Maximum per-breaker cache-line stripes used for sliding-window counters (power of two).
+pub(crate) const WINDOW_MAX_STRIPES: usize = 32;
+
+/// Medium stripe count used when a breaker configures more than 64 ring buckets.
+pub(crate) const WINDOW_MID_STRIPES: usize = 16;
+
+/// Minimum stripe count used when a breaker configures more than 256 ring buckets.
+pub(crate) const WINDOW_MIN_STRIPES: usize = 8;
+
+/// Bucket count threshold above which stripe count scales down to [`WINDOW_MID_STRIPES`].
+pub(crate) const WINDOW_MID_BUCKET_THRESHOLD: usize = 64;
+
+/// Bucket count threshold above which stripe count scales down to [`WINDOW_MIN_STRIPES`].
+pub(crate) const WINDOW_MIN_BUCKET_THRESHOLD: usize = 256;
+
 /// Atomic state tag representing [`CircuitState::Open`].
 pub(crate) const STATE_OPEN: u8 = 1;
 

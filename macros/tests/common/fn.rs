@@ -100,3 +100,175 @@ fn order_expression_accepts_negative_integer_literal() {
     let _: Expr = parse2(tokens.clone()).unwrap();
     assert_eq!(tokens.to_string().replace(' ', ""), "Some(-120isize)");
 }
+
+#[test]
+fn signature_ignores_non_path_references_and_other_hyperlane_types() {
+    let signature: Signature = parse_quote!(fn handle(
+        bytes: &[u8],
+        other: &hyperlane::Other,
+        context: &mut Context,
+        stream: &mut Stream
+    ));
+    assert_eq!(parse_context_from_signature(&signature).unwrap(), "context");
+    assert_eq!(parse_stream_from_signature(&signature).unwrap(), "stream");
+}
+
+#[test]
+fn order_expression_reports_overflow_and_invalid_literals() {
+    let overflow: Expr = parse_quote!(99999999999999999999999999999999999999);
+    assert!(
+        expr_to_isize(&Some(overflow))
+            .to_string()
+            .contains("compile_error")
+    );
+    let neg_overflow: Expr = parse_quote!(-99999999999999999999999999999999999999);
+    assert!(
+        expr_to_isize(&Some(neg_overflow))
+            .to_string()
+            .contains("compile_error")
+    );
+    let neg_ident: Expr = parse_quote!(-value);
+    assert_eq!(expr_to_isize(&Some(neg_ident)).to_string(), "None");
+    let bad_str: Expr = parse_quote!("not_an_int");
+    assert!(
+        expr_to_isize(&Some(bad_str))
+            .to_string()
+            .contains("compile_error")
+    );
+}
+
+#[test]
+fn order_attr_parses_empty_expression_and_rejects_invalid_tokens() {
+    let empty: OrderAttr = parse2(quote!()).unwrap();
+    assert!(empty.order.is_none());
+    let ordered: OrderAttr = parse2(quote!(42)).unwrap();
+    assert!(ordered.order.is_some());
+    assert!(parse2::<OrderAttr>(quote!(fn)).is_err());
+}
+
+#[test]
+fn inject_prologue_and_epilogue_handle_errors_and_all_tail_shapes() {
+    let valid_fn: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) -> Status {
+            Status::Continue
+        }
+    );
+    let missing_ctx: TokenStream = quote!(
+        async fn handle(stream: &mut Stream) -> Status {
+            Status::Continue
+        }
+    );
+    let missing_stream: TokenStream = quote!(
+        async fn handle(ctx: &mut Context) -> Status {
+            Status::Continue
+        }
+    );
+    let not_a_fn: TokenStream = quote!(
+        struct NotAFn;
+    );
+    let hook = |_: &Ident, _: &Ident| -> TokenStream { quote!(let _x: usize = 1;) };
+    assert!(
+        inject(Position::Prologue, valid_fn.clone(), hook)
+            .to_string()
+            .contains("let _x")
+    );
+    assert!(
+        inject(Position::Prologue, not_a_fn.clone(), hook)
+            .to_string()
+            .contains("compile_error")
+    );
+    assert!(
+        inject(Position::Prologue, missing_ctx.clone(), hook)
+            .to_string()
+            .contains("compile_error")
+    );
+    assert!(
+        inject(Position::Prologue, missing_stream.clone(), hook)
+            .to_string()
+            .contains("compile_error")
+    );
+    assert!(
+        inject(Position::Epilogue, not_a_fn, hook)
+            .to_string()
+            .contains("compile_error")
+    );
+    assert!(
+        inject(Position::Epilogue, missing_ctx, hook)
+            .to_string()
+            .contains("compile_error")
+    );
+    assert!(
+        inject(Position::Epilogue, missing_stream, hook)
+            .to_string()
+            .contains("compile_error")
+    );
+    let empty_body: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) {}
+    );
+    assert!(
+        inject(Position::Epilogue, empty_body, hook)
+            .to_string()
+            .contains("let _x")
+    );
+    let semi_body: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) {
+            work();
+        }
+    );
+    assert!(
+        inject(Position::Epilogue, semi_body, hook)
+            .to_string()
+            .contains("work () ;")
+    );
+    let default_return_tail: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) {
+            work()
+        }
+    );
+    assert!(
+        inject(Position::Epilogue, default_return_tail, hook)
+            .to_string()
+            .contains("work () ;")
+    );
+    let lit_tail: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) -> usize {
+            7
+        }
+    );
+    assert!(
+        !inject(Position::Epilogue, lit_tail, hook)
+            .to_string()
+            .contains("__hyperlane_epilogue_result")
+    );
+    let qualified_tail: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) -> Status {
+            if true {}
+            let a: usize = 1;
+            Status::Continue
+        }
+    );
+    let qualified_out: String = inject(Position::Epilogue, qualified_tail, hook).to_string();
+    assert!(qualified_out.contains("if true { } ;"));
+    assert!(!qualified_out.contains("__hyperlane_epilogue_result"));
+    let local_ident_tail: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) -> Status {
+            let res: Status = Status::Continue;
+            res
+        }
+    );
+    assert!(
+        inject(Position::Epilogue, local_ident_tail, hook)
+            .to_string()
+            .contains("__hyperlane_epilogue_result")
+    );
+    let call_tail: TokenStream = quote!(
+        async fn handle(stream: &mut Stream, ctx: &mut Context) -> Status {
+            compute()
+        }
+    );
+    assert!(
+        inject(Position::Epilogue, call_tail, hook)
+            .to_string()
+            .contains("__hyperlane_epilogue_result")
+    );
+}

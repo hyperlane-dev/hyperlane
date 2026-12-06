@@ -31,6 +31,3 @@ pub(crate) const ERROR_RESOLVE: &str = "cannot resolve the address";
 
 /// The path the static route lives at.
 pub(crate) const PATH_ROOT: &str = "/";
-
-/// The address the QUIC client binds its endpoint to.
-pub(crate) const QUIC_BIND_ADDRESS: &str = "0.0.0.0:0";

@@ -37,7 +37,8 @@ impl RouteTrie {
             nodes.push(RouteTrieNode::default());
         }
         let mut node_idx: usize = 0;
-        for segment in pattern.get_0().iter() {
+        let fast_classes: &[Option<FastAsciiClass>] = pattern.fast_ascii_classes();
+        for (seg_idx, segment) in pattern.get_0().iter().enumerate() {
             node_idx = match segment {
                 RouteSegment::Static(literal) => {
                     let existing: Option<usize> = nodes[node_idx]
@@ -74,13 +75,20 @@ impl RouteTrie {
                     }
                 }
                 RouteSegment::Regex(param_name, regex) => {
+                    let fast: Option<FastAsciiClass> = fast_classes.get(seg_idx).copied().flatten();
                     let existing: Option<usize> = nodes[node_idx]
                         .regex_children
                         .iter()
-                        .find(|(name, rx, _): &&(String, Regex, usize)| {
-                            name == param_name && rx.as_str() == regex.as_str()
-                        })
-                        .map(|(_, _, child): &(String, Regex, usize)| *child);
+                        .find(
+                            |(name, rx, _, _): &&(String, Regex, Option<FastAsciiClass>, usize)| {
+                                name == param_name && rx.as_str() == regex.as_str()
+                            },
+                        )
+                        .map(
+                            |(_, _, _, child): &(String, Regex, Option<FastAsciiClass>, usize)| {
+                                *child
+                            },
+                        );
                     if let Some(child) = existing {
                         child
                     } else {
@@ -89,6 +97,7 @@ impl RouteTrie {
                         nodes[node_idx].regex_children.push((
                             param_name.clone(),
                             regex.clone(),
+                            fast,
                             next_idx,
                         ));
                         next_idx
@@ -202,8 +211,12 @@ impl RouteTrie {
                 extra.truncate(prev_overflow_len);
             }
         }
-        for (param_name, regex, child_idx) in &node.regex_children {
-            if !regex.is_match(part) {
+        for (param_name, regex, fast, child_idx) in &node.regex_children {
+            let matched: bool = match fast {
+                Some(class) => class.is_match(part),
+                None => regex.is_match(part),
+            };
+            if !matched {
                 continue;
             }
             let prev_len: usize = *captured_len;
@@ -267,10 +280,32 @@ impl RouteTrie {
             &mut captured_len,
             &mut overflow,
         )?;
+        if overflow.is_none() && params.len() == captured_len && captured_len > 0 {
+            let mut all_present: bool = true;
+            for slot in &captured[..captured_len] {
+                // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
+                if !params.contains_key(param_name) {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                for slot in &captured[..captured_len] {
+                    // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                    let _: Option<()> = params.get_mut(param_name).map(|existing: &mut String| {
+                        existing.clear();
+                        existing.push_str(part);
+                    });
+                }
+                return Some(hook);
+            }
+        }
         if !params.is_empty() {
             return_route_param_entries(params.drain());
         }
-        if captured_len > 0 || overflow.is_some() {
+        if captured_len > 0 {
             ROUTE_PARAM_POOL.with(|pool: &RefCell<Vec<(String, String)>>| {
                 let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
                 for slot in &captured[..captured_len] {
@@ -303,16 +338,121 @@ impl RouteTrie {
 /// and `Send` futures constructed via `start_inline_future` or `ServerHookHandler`.
 unsafe impl Send for InlineRequestFuture<'_> {}
 
+/// Inherent helpers for [`InlineRequestFuture`].
+impl InlineRequestFuture<'_> {
+    /// Computes final connection keep-alive eligibility when a request finishes or rejects.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Stream` - The active stream.
+    /// - `&Context` - The completed request context.
+    /// - `bool` - Whether keep-alive checking is enabled for this protocol.
+    /// - `bool` - Whether the incoming request allowed keep-alive.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the connection may remain open for another request.
+    #[inline(always)]
+    fn finish_keep_alive(
+        stream: &Stream,
+        ctx: &Context,
+        check_keep_alive: bool,
+        keep_alive: bool,
+    ) -> bool {
+        check_keep_alive
+            && stream.is_keep_alive(CompiledPipeline::response_allows_keep_alive(
+                ctx, keep_alive,
+            ))
+    }
+
+    /// Starts and polls one compiled hook, returning `Some(poll)` when the pipeline suspends or terminates.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Self` - The active inline request future.
+    /// - `&CompiledHook` - The hook to execute.
+    /// - `&mut task::Context<'_>` - Current task waker context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Poll<bool>>` - `None` to advance immediately, or `Some(Poll)` to suspend or finish.
+    #[inline(always)]
+    fn dispatch_hook(
+        &mut self,
+        hook: &CompiledHook,
+        cx: &mut task::Context<'_>,
+    ) -> Option<Poll<bool>> {
+        let Self {
+            stream,
+            ctx,
+            phase,
+            state,
+            storage,
+            check_keep_alive,
+            keep_alive,
+            ..
+        } = self;
+        match hook {
+            CompiledHook::Inline(start) => {
+                let stream_addr: usize = (&mut **stream).into();
+                let ctx_addr: usize = (&mut **ctx).into();
+                let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+                let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
+                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
+                    InlineStartOutcome::Ready(status) => {
+                        if status.is_reject() {
+                            *phase = InlinePipelinePhase::Done;
+                            return Some(Poll::Ready(Self::finish_keep_alive(
+                                stream,
+                                ctx,
+                                *check_keep_alive,
+                                *keep_alive,
+                            )));
+                        }
+                        None
+                    }
+                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
+                        *state = InlinePollState::Inline { poll_fn, drop_fn };
+                        Some(Poll::Pending)
+                    }
+                    InlineStartOutcome::PendingBoxed(future) => {
+                        *state = InlinePollState::Boxed(future);
+                        Some(Poll::Pending)
+                    }
+                }
+            }
+            CompiledHook::Dynamic(handler) => {
+                let mut future: FutureBox<Status> = handler(stream, ctx);
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(status) => {
+                        if status.is_reject() {
+                            *phase = InlinePipelinePhase::Done;
+                            return Some(Poll::Ready(Self::finish_keep_alive(
+                                stream,
+                                ctx,
+                                *check_keep_alive,
+                                *keep_alive,
+                            )));
+                        }
+                        None
+                    }
+                    Poll::Pending => {
+                        *state = InlinePollState::Boxed(future);
+                        Some(Poll::Pending)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Drops any active suspended inline future if the request pipeline is cancelled or unwound.
 impl Drop for InlineRequestFuture<'_> {
     /// Drops the in-place future when active.
     #[inline(always)]
     fn drop(&mut self) {
         let Self { state, storage, .. } = self;
-        if matches!(state, InlinePollState::Uninit | InlinePollState::Done) {
-            return;
-        }
-        let previous: InlinePollState = mem::replace(state, InlinePollState::Done);
+        let previous: InlinePollState = mem::replace(state, InlinePollState::Uninit);
         if let InlinePollState::Inline { drop_fn, .. } = previous {
             let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
             // SAFETY: `state` was `Inline`, so `storage` holds an initialized future dropped once.
@@ -340,248 +480,139 @@ impl Future for InlineRequestFuture<'_> {
     #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         // SAFETY: `storage` is never moved once initialized; field projections preserve pinning.
-        let Self {
-            pipeline,
-            stream,
-            ctx,
-            phase,
-            index,
-            keep_alive,
-            check_keep_alive,
-            state,
-            storage,
-            ..
-        } = unsafe { self.get_unchecked_mut() };
-        match state {
-            InlinePollState::Inline { poll_fn, drop_fn } => {
-                let poll_entry: InlinePollFn = *poll_fn;
-                let drop_entry: unsafe fn(*mut u8) = *drop_fn;
-                let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-                // SAFETY: `storage` holds the pinned active hook future.
-                match unsafe { poll_entry(ptr, cx) } {
+        let this: &mut Self = unsafe { self.get_unchecked_mut() };
+        let pipeline: &CompiledPipeline = {
+            let Self {
+                pipeline,
+                stream,
+                ctx,
+                phase,
+                keep_alive,
+                check_keep_alive,
+                state,
+                storage,
+                ..
+            } = this;
+            match state {
+                InlinePollState::Inline { poll_fn, drop_fn } => {
+                    let poll_entry: InlinePollFn = *poll_fn;
+                    let drop_entry: unsafe fn(*mut u8) = *drop_fn;
+                    let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+                    // SAFETY: `storage` holds the pinned active hook future.
+                    match unsafe { poll_entry(ptr, cx) } {
+                        Poll::Ready(status) => {
+                            *state = InlinePollState::Uninit;
+                            // SAFETY: Completed future is dropped once before advancing.
+                            unsafe {
+                                drop_entry(ptr);
+                            }
+                            if status.is_reject() {
+                                *phase = InlinePipelinePhase::Done;
+                                return Poll::Ready(Self::finish_keep_alive(
+                                    stream,
+                                    ctx,
+                                    *check_keep_alive,
+                                    *keep_alive,
+                                ));
+                            }
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
                     Poll::Ready(status) => {
                         *state = InlinePollState::Uninit;
-                        // SAFETY: Completed future is dropped once before advancing.
-                        unsafe {
-                            drop_entry(ptr);
-                        }
                         if status.is_reject() {
                             *phase = InlinePipelinePhase::Done;
-                            let allowed: bool = *check_keep_alive
-                                && stream.is_keep_alive(
-                                    CompiledPipeline::response_allows_keep_alive(ctx, *keep_alive),
-                                );
-                            return Poll::Ready(allowed);
+                            return Poll::Ready(Self::finish_keep_alive(
+                                stream,
+                                ctx,
+                                *check_keep_alive,
+                                *keep_alive,
+                            ));
                         }
                     }
                     Poll::Pending => return Poll::Pending,
-                }
+                },
+                InlinePollState::Uninit => {}
             }
-            InlinePollState::Boxed(future) => match future.as_mut().poll(cx) {
-                Poll::Ready(status) => {
-                    *state = InlinePollState::Uninit;
-                    if status.is_reject() {
-                        *phase = InlinePipelinePhase::Done;
-                        let allowed: bool = *check_keep_alive
-                            && stream.is_keep_alive(CompiledPipeline::response_allows_keep_alive(
-                                ctx,
-                                *keep_alive,
-                            ));
-                        return Poll::Ready(allowed);
-                    }
-                }
-                Poll::Pending => return Poll::Pending,
-            },
-            InlinePollState::Uninit => {}
-            InlinePollState::Done => return Poll::Ready(false),
-        }
-        let stream_addr: usize = (&mut **stream).into();
-        let ctx_addr: usize = (&mut **ctx).into();
-        let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-        let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
+            pipeline
+        };
         loop {
-            match *phase {
+            let current_phase: InlinePipelinePhase = {
+                let Self { phase, .. } = this;
+                *phase
+            };
+            match current_phase {
                 InlinePipelinePhase::RequestMiddleware => {
                     let hooks: &[CompiledHook] = pipeline.request_middleware.as_slice();
                     let total: usize = hooks.len();
-                    while *index < total {
-                        let hook: &CompiledHook = &hooks[*index];
-                        *index += 1;
-                        match hook {
-                            CompiledHook::Inline(start) => {
-                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                                    InlineStartOutcome::Ready(status) => {
-                                        if status.is_reject() {
-                                            *phase = InlinePipelinePhase::Done;
-                                            let allowed: bool = *check_keep_alive
-                                                && stream.is_keep_alive(
-                                                    CompiledPipeline::response_allows_keep_alive(
-                                                        ctx,
-                                                        *keep_alive,
-                                                    ),
-                                                );
-                                            return Poll::Ready(allowed);
-                                        }
-                                    }
-                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
-                                        return Poll::Pending;
-                                    }
-                                    InlineStartOutcome::PendingBoxed(future) => {
-                                        *state = InlinePollState::Boxed(future);
-                                        return Poll::Pending;
-                                    }
-                                }
+                    loop {
+                        let current: usize = {
+                            let Self { index, .. } = this;
+                            if *index >= total {
+                                break;
                             }
-                            CompiledHook::Dynamic(handler) => {
-                                let mut future: FutureBox<Status> = handler(stream, ctx);
-                                match future.as_mut().poll(cx) {
-                                    Poll::Ready(status) => {
-                                        if status.is_reject() {
-                                            *phase = InlinePipelinePhase::Done;
-                                            let allowed: bool = *check_keep_alive
-                                                && stream.is_keep_alive(
-                                                    CompiledPipeline::response_allows_keep_alive(
-                                                        ctx,
-                                                        *keep_alive,
-                                                    ),
-                                                );
-                                            return Poll::Ready(allowed);
-                                        }
-                                    }
-                                    Poll::Pending => {
-                                        *state = InlinePollState::Boxed(future);
-                                        return Poll::Pending;
-                                    }
-                                }
-                            }
+                            let current: usize = *index;
+                            *index += 1;
+                            current
+                        };
+                        if let Some(result) = this.dispatch_hook(&hooks[current], cx) {
+                            return result;
                         }
                     }
+                    let Self { phase, index, .. } = this;
                     *phase = InlinePipelinePhase::Route;
                     *index = 0;
                 }
                 InlinePipelinePhase::Route => {
-                    *phase = InlinePipelinePhase::ResponseMiddleware;
-                    *index = 0;
                     let matched_hook: Option<&CompiledHook> = {
+                        let Self {
+                            phase, index, ctx, ..
+                        } = this;
+                        *phase = InlinePipelinePhase::ResponseMiddleware;
+                        *index = 0;
                         let path: &str = ctx.request.get_path().as_str();
                         pipeline.resolve_route(&mut ctx.route_params, path)
                     };
-                    if let Some(hook) = matched_hook {
-                        match hook {
-                            CompiledHook::Inline(start) => {
-                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                                    InlineStartOutcome::Ready(status) => {
-                                        if status.is_reject() {
-                                            *phase = InlinePipelinePhase::Done;
-                                            let allowed: bool = *check_keep_alive
-                                                && stream.is_keep_alive(
-                                                    CompiledPipeline::response_allows_keep_alive(
-                                                        ctx,
-                                                        *keep_alive,
-                                                    ),
-                                                );
-                                            return Poll::Ready(allowed);
-                                        }
-                                    }
-                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
-                                        return Poll::Pending;
-                                    }
-                                    InlineStartOutcome::PendingBoxed(future) => {
-                                        *state = InlinePollState::Boxed(future);
-                                        return Poll::Pending;
-                                    }
-                                }
-                            }
-                            CompiledHook::Dynamic(handler) => {
-                                let mut future: FutureBox<Status> = handler(stream, ctx);
-                                match future.as_mut().poll(cx) {
-                                    Poll::Ready(status) => {
-                                        if status.is_reject() {
-                                            *phase = InlinePipelinePhase::Done;
-                                            let allowed: bool = *check_keep_alive
-                                                && stream.is_keep_alive(
-                                                    CompiledPipeline::response_allows_keep_alive(
-                                                        ctx,
-                                                        *keep_alive,
-                                                    ),
-                                                );
-                                            return Poll::Ready(allowed);
-                                        }
-                                    }
-                                    Poll::Pending => {
-                                        *state = InlinePollState::Boxed(future);
-                                        return Poll::Pending;
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(hook) = matched_hook
+                        && let Some(result) = this.dispatch_hook(hook, cx)
+                    {
+                        return result;
                     }
                 }
                 InlinePipelinePhase::ResponseMiddleware => {
                     let hooks: &[CompiledHook] = pipeline.response_middleware.as_slice();
                     let total: usize = hooks.len();
-                    while *index < total {
-                        let hook: &CompiledHook = &hooks[*index];
-                        *index += 1;
-                        match hook {
-                            CompiledHook::Inline(start) => {
-                                match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
-                                    InlineStartOutcome::Ready(status) => {
-                                        if status.is_reject() {
-                                            *phase = InlinePipelinePhase::Done;
-                                            let allowed: bool = *check_keep_alive
-                                                && stream.is_keep_alive(
-                                                    CompiledPipeline::response_allows_keep_alive(
-                                                        ctx,
-                                                        *keep_alive,
-                                                    ),
-                                                );
-                                            return Poll::Ready(allowed);
-                                        }
-                                    }
-                                    InlineStartOutcome::PendingInline { poll_fn, drop_fn } => {
-                                        *state = InlinePollState::Inline { poll_fn, drop_fn };
-                                        return Poll::Pending;
-                                    }
-                                    InlineStartOutcome::PendingBoxed(future) => {
-                                        *state = InlinePollState::Boxed(future);
-                                        return Poll::Pending;
-                                    }
-                                }
+                    loop {
+                        let current: usize = {
+                            let Self { index, .. } = this;
+                            if *index >= total {
+                                break;
                             }
-                            CompiledHook::Dynamic(handler) => {
-                                let mut future: FutureBox<Status> = handler(stream, ctx);
-                                match future.as_mut().poll(cx) {
-                                    Poll::Ready(status) => {
-                                        if status.is_reject() {
-                                            *phase = InlinePipelinePhase::Done;
-                                            let allowed: bool = *check_keep_alive
-                                                && stream.is_keep_alive(
-                                                    CompiledPipeline::response_allows_keep_alive(
-                                                        ctx,
-                                                        *keep_alive,
-                                                    ),
-                                                );
-                                            return Poll::Ready(allowed);
-                                        }
-                                    }
-                                    Poll::Pending => {
-                                        *state = InlinePollState::Boxed(future);
-                                        return Poll::Pending;
-                                    }
-                                }
-                            }
+                            let current: usize = *index;
+                            *index += 1;
+                            current
+                        };
+                        if let Some(result) = this.dispatch_hook(&hooks[current], cx) {
+                            return result;
                         }
                     }
+                    let Self {
+                        phase,
+                        stream,
+                        ctx,
+                        check_keep_alive,
+                        keep_alive,
+                        ..
+                    } = this;
                     *phase = InlinePipelinePhase::Done;
-                    let allowed: bool = *check_keep_alive
-                        && stream.is_keep_alive(CompiledPipeline::response_allows_keep_alive(
-                            ctx,
-                            *keep_alive,
-                        ));
-                    return Poll::Ready(allowed);
+                    return Poll::Ready(Self::finish_keep_alive(
+                        stream,
+                        ctx,
+                        *check_keep_alive,
+                        *keep_alive,
+                    ));
                 }
                 InlinePipelinePhase::Done => return Poll::Ready(false),
             }
@@ -724,14 +755,23 @@ impl CompiledPipeline {
                 let path_bytes: &[u8] = path.as_bytes();
                 for (route_path, hook) in small_static_routes.iter() {
                     if route_path.as_bytes() == path_bytes {
+                        if !params.is_empty() {
+                            return_route_param_entries(params.drain());
+                        }
                         return Some(hook);
                     }
                 }
             } else if let Some(hook) = static_routes.get(path) {
+                if !params.is_empty() {
+                    return_route_param_entries(params.drain());
+                }
                 return Some(hook);
             }
         }
         if !*has_dynamic && !*has_regex {
+            if !params.is_empty() {
+                return_route_param_entries(params.drain());
+            }
             return None;
         }
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
@@ -802,6 +842,9 @@ impl CompiledPipeline {
                 }
             }
         }
+        if !params.is_empty() {
+            return_route_param_entries(params.drain());
+        }
         None
     }
 
@@ -816,7 +859,7 @@ impl CompiledPipeline {
     ///
     /// - `bool` - `false` when the request or response demands closing the connection.
     #[inline(always)]
-    fn response_allows_keep_alive(ctx: &Context, req_keep_alive: bool) -> bool {
+    pub(super) fn response_allows_keep_alive(ctx: &Context, req_keep_alive: bool) -> bool {
         if !req_keep_alive {
             return false;
         }
@@ -883,7 +926,12 @@ impl CompiledPipeline {
             let version: HttpVersion = ctx.get_request().get_version().clone();
             ctx.get_mut_response().reset().set_version(version);
         }
-        ctx.clear_route_params();
+        let Self {
+            request_middleware, ..
+        } = self;
+        if !request_middleware.is_empty() {
+            ctx.clear_route_params();
+        }
         ctx.reset_request_attributes();
         match target {
             Some(target) => {

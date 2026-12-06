@@ -342,7 +342,7 @@ impl Request {
             .unwrap_or(trimmed_lf);
         let bytes: &[u8] = raw.as_bytes();
         let len: usize = bytes.len();
-        if (len < 14 || bytes[0] == SPACE_U8) && (len == 0 || bytes[0] == SPACE_U8) {
+        if len == 0 || bytes[0] == SPACE_U8 {
             return Err(RequestError::HttpRequestPartsInsufficient(
                 HttpStatus::BadRequest,
             ));
@@ -359,11 +359,6 @@ impl Request {
                     ));
                 };
                 let method_bytes: &[u8] = &bytes[..first_sp];
-                if method_bytes.is_empty() {
-                    return Err(RequestError::HttpRequestPartsInsufficient(
-                        HttpStatus::BadRequest,
-                    ));
-                }
                 let parsed_method: Method = match method_bytes {
                     WIRE_METHOD_PUT => Method::Put,
                     WIRE_METHOD_DELETE => Method::Delete,
@@ -467,7 +462,7 @@ impl Request {
         let mut query_index: Option<usize> = None;
         let mut hash_index: Option<usize> = None;
         for (idx, byte) in path.bytes().enumerate() {
-            if byte == QUERY_U8 && query_index.is_none() && hash_index.is_none() {
+            if byte == QUERY_U8 && query_index.is_none() {
                 query_index = Some(idx);
             } else if byte == HASH_U8 {
                 hash_index = Some(idx);
@@ -489,7 +484,7 @@ impl Request {
     /// - `Result<(), RequestError>` - Ok if valid, or an error if the path is too long.
     #[inline(always)]
     pub(crate) fn check_http_path_size(path: &str, max_size: usize) -> Result<(), RequestError> {
-        if path.len() > max_size && max_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
+        if path.len() > max_size {
             return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
         }
         Ok(())
@@ -570,9 +565,6 @@ impl Request {
         pool: &mut Vec<(String, VecDeque<String>)>,
         max_count: usize,
     ) -> Result<(), RequestError> {
-        if query.is_empty() {
-            return Ok(());
-        }
         if querys.capacity() == 0 {
             querys.reserve(4);
         }
@@ -596,11 +588,7 @@ impl Request {
                             val_slot.clear();
                             val_slot.push_str(value);
                             occupied.get_mut().push_back(val_slot);
-                            if pooled_values.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
-                                && pool.len() < MAX_POOLED_HEADER_ENTRIES
-                            {
-                                pool.push((String::new(), pooled_values));
-                            }
+                            pool.push((String::new(), pooled_values));
                         }
                         Entry::Vacant(vacant) => {
                             if pooled_values.len() == 1 {
@@ -685,7 +673,7 @@ impl Request {
         count: usize,
         max_count: usize,
     ) -> Result<(), RequestError> {
-        if count > max_count && max_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT {
+        if count > max_count {
             return Err(RequestError::TooManyHeaders(
                 HttpStatus::RequestHeaderFieldsTooLarge,
             ));
@@ -708,7 +696,7 @@ impl Request {
         key: &str,
         max_size: usize,
     ) -> Result<(), RequestError> {
-        if key.len() > max_size && max_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE {
+        if key.len() > max_size {
             return Err(RequestError::HeaderKeyTooLong(
                 HttpStatus::RequestHeaderFieldsTooLarge,
             ));
@@ -731,7 +719,7 @@ impl Request {
         value: &str,
         max_size: usize,
     ) -> Result<(), RequestError> {
-        if value.len() > max_size && max_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE {
+        if value.len() > max_size {
             return Err(RequestError::HeaderValueTooLong(
                 HttpStatus::RequestHeaderFieldsTooLarge,
             ));
@@ -758,7 +746,7 @@ impl Request {
             return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
         }
         let length: usize = value.parse::<usize>()?;
-        if length > max_size && max_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE {
+        if length > max_size {
             return Err(RequestError::ContentLengthTooLarge(
                 HttpStatus::PayloadTooLarge,
             ));
@@ -1156,33 +1144,20 @@ impl Request {
     ) {
         let (mut name, mut values): (String, VecDeque<String>) = pool
             .pop()
-            .unwrap_or_else(|| (String::new(), VecDeque::new()));
+            .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
         name.clear();
         if has_upper {
-            let bytes: &[u8] = key.as_bytes();
-            let len: usize = bytes.len();
-            // SAFETY: `bytes` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
+            // SAFETY: `key` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
             let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
-            name_vec.reserve(len);
-            let dst: *mut u8 = name_vec.as_mut_ptr();
-            // SAFETY: `name_vec` is empty with capacity `>= len`, so `0..len` writes are valid and fully initialized before `set_len`.
-            unsafe {
-                for (idx, &byte) in bytes.iter().enumerate() {
-                    dst.add(idx).write(byte.to_ascii_lowercase());
-                }
-                name_vec.set_len(len);
-            }
+            name_vec.extend_from_slice(key.as_bytes());
+            name_vec.make_ascii_lowercase();
         } else {
             name.push_str(key);
         }
         match headers.entry(name) {
             Entry::Occupied(mut occupied) => {
                 occupied.get_mut().push_back(value.to_owned());
-                if values.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
-                    && pool.len() < MAX_POOLED_HEADER_ENTRIES
-                {
-                    pool.push((String::new(), values));
-                }
+                pool.push((String::new(), values));
             }
             Entry::Vacant(vacant) => {
                 if values.len() == 1 {
@@ -1234,12 +1209,11 @@ impl Request {
                 while values.len() > 1 {
                     values.pop_back();
                 }
-                if values.is_empty() {
-                    values.push_back(String::new());
-                }
                 if let Some(slot) = values.front_mut() {
                     slot.clear();
                     slot.push_str(value);
+                } else {
+                    values.push_back(value.to_owned());
                 }
                 vacant.insert(values);
             }
@@ -1274,8 +1248,6 @@ impl Request {
         while remaining > 0 {
             let step: usize = remaining.min(HTTP_BODY_READ_CHUNK_SIZE);
             let start: usize = body.len();
-            body.try_reserve(step)
-                .map_err(|_| RequestError::ContentLengthTooLarge(HttpStatus::PayloadTooLarge))?;
             body.resize(start + step, 0);
             let mut filled: usize = 0;
             while filled < step {
@@ -1464,9 +1436,9 @@ impl Request {
                 stack_buf[idx] = bytes[idx].to_ascii_lowercase();
                 idx += 1;
             }
-            if let Ok(lower) = from_utf8(&stack_buf[..bytes.len()]) {
-                return self.get_headers().get(lower);
-            }
+            // SAFETY: Replacing ASCII uppercase bytes with ASCII lowercase preserves UTF-8 validity.
+            let lower: &str = unsafe { from_utf8_unchecked(&stack_buf[..bytes.len()]) };
+            return self.get_headers().get(lower);
         }
         self.get_headers().get(&key.to_ascii_lowercase())
     }
@@ -1789,10 +1761,8 @@ impl Request {
         if values.is_empty() {
             return None;
         }
-        if values.len() == 1
-            && let Some(single) = values.front()
-        {
-            return Some(Cookie::parse(single));
+        if values.len() == 1 {
+            return Some(Cookie::parse(&values[0]));
         }
         let mut merged: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
         for header_value in values {

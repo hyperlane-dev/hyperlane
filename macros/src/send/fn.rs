@@ -7,22 +7,25 @@ use super::*;
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - Optional attribute containing the data expression to send.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - Optional attribute containing the data expression to send.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with try send operation.
+/// - `proc_macro2::TokenStream` - The expanded token stream with try send operation.
 pub(crate) fn try_send_macro(
-    attr: TokenStream,
-    item: TokenStream,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
     position: Position,
-) -> TokenStream {
+) -> proc_macro2::TokenStream {
     let data_expr: Option<Expr> = if attr.is_empty() {
         None
     } else {
-        let data: SendData = parse_macro_input!(attr as SendData);
+        let data: SendData = match parse2(attr) {
+            Ok(data) => data,
+            Err(err) => return err.to_compile_error(),
+        };
         Some(data.data)
     };
     inject(
@@ -50,18 +53,25 @@ pub(crate) fn try_send_macro(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - Optional attribute containing the data expression to send.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - Optional attribute containing the data expression to send.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 /// - `Position` - The position to inject the code.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with send operation that panics on failure.
-pub(crate) fn send_macro(attr: TokenStream, item: TokenStream, position: Position) -> TokenStream {
+/// - `proc_macro2::TokenStream` - The expanded token stream with send operation that panics on failure.
+pub(crate) fn send_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+    position: Position,
+) -> proc_macro2::TokenStream {
     let data_expr: Option<Expr> = if attr.is_empty() {
         None
     } else {
-        let data: SendData = parse_macro_input!(attr as SendData);
+        let data: SendData = match parse2(attr) {
+            Ok(data) => data,
+            Err(err) => return err.to_compile_error(),
+        };
         Some(data.data)
     };
     inject(

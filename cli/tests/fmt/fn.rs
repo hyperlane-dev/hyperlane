@@ -71,3 +71,90 @@ fn test_format_hyperlane_attributes_handles_crlf_and_bare_cr() {
     assert!(changed_after.is_empty());
     drop(fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn test_format_hyperlane_attributes_edge_cases() {
+    let no_nl: &str = "#[methods( get , post )]";
+    let (formatted_no_nl, hits_no_nl): (String, usize) =
+        format_hyperlane_attributes_in_source(no_nl);
+    assert_eq!(hits_no_nl, 1);
+    assert_eq!(formatted_no_nl, "#[methods(get, post)]");
+    let crlf_no_nl: &str = "#[methods( get , post )]\r\nfn ok() {}";
+    let (formatted_crlf, hits_crlf): (String, usize) =
+        format_hyperlane_attributes_in_source(crlf_no_nl);
+    assert_eq!(hits_crlf, 1);
+    assert_eq!(formatted_crlf, "#[methods(get, post)]\nfn ok() {}");
+    let mixed: &str = concat!(
+        "#[unclosed\n",
+        "#[no_paren]\n",
+        "#[missing_open)]\n",
+        "#[unknown_attr( a , b )]\n",
+        "#[methods(   )]\n",
+        "#[route( \"/a,\\\"b\\\\c\\\"\" , (x, [y, {z}]) , , \"tail\" , )]\n",
+        "fn keep() {}\n"
+    );
+    let (formatted_mixed, hits_mixed): (String, usize) =
+        format_hyperlane_attributes_in_source(mixed);
+    assert_eq!(hits_mixed, 2);
+    assert!(formatted_mixed.contains("#[methods()]"));
+    assert!(formatted_mixed.contains("#[route(\"/a,\\\"b\\\\c\\\"\", (x, [y, {z}]), \"tail\")]"));
+    assert!(formatted_mixed.contains("fn keep() {}\n"));
+}
+
+#[tokio::test]
+async fn test_execute_fmt_single_file_and_cargo_workspace() {
+    let dir: PathBuf = temp_dir().join("hyperlane_cli_cargo_fmt_cov_test");
+    drop(fs::remove_dir_all(&dir));
+    let src_dir: PathBuf = dir.join("src");
+    let skip_dir: PathBuf = dir.join("target");
+    let nested_dir: PathBuf = dir.join("extra");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&skip_dir).unwrap();
+    fs::create_dir_all(&nested_dir).unwrap();
+    let manifest_path: PathBuf = dir.join("Cargo.toml");
+    let lib_path: PathBuf = src_dir.join("lib.rs");
+    let txt_path: PathBuf = dir.join("note.txt");
+    let skip_rs: PathBuf = skip_dir.join("ignored.rs");
+    let nested_rs: PathBuf = nested_dir.join("sub.rs");
+    fs::write(
+        &manifest_path,
+        "[package]\nname = \"tmp_fmt_cov\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(&lib_path, "#[methods( get , post )]\npub fn demo() {}\n").unwrap();
+    fs::write(&txt_path, "hello\n").unwrap();
+    fs::write(&skip_rs, "#[methods( get )]\nfn skip() {}\n").unwrap();
+    fs::write(&nested_rs, "fn sub() {}\n").unwrap();
+    #[cfg(unix)]
+    {
+        let link_dir: PathBuf = dir.join("link_extra");
+        let link_file: PathBuf = dir.join("link_sub.rs");
+        symlink(&nested_dir, &link_dir).unwrap();
+        symlink(&nested_rs, &link_file).unwrap();
+    }
+    let missing_path: PathBuf = dir.join("does_not_exist");
+    let (missing_scanned, missing_changed): (usize, Vec<String>) =
+        format_hyperlane_attributes_in_workspace(&missing_path, false).unwrap();
+    assert_eq!(missing_scanned, 0);
+    assert!(missing_changed.is_empty());
+    let (txt_scanned, txt_changed): (usize, Vec<String>) =
+        format_hyperlane_attributes_in_workspace(&txt_path, false).unwrap();
+    assert_eq!(txt_scanned, 0);
+    assert!(txt_changed.is_empty());
+    let single_report: HyperlaneFmtReport = execute_fmt(&lib_path, false).await.unwrap();
+    assert_eq!(single_report.get_rust_files_formatted(), 1);
+    let root_rs: PathBuf = dir.join("build.rs");
+    fs::write(&root_rs, "#[methods( get , post )]\nfn main() {}\n").unwrap();
+    let root_rs_report: HyperlaneFmtReport = execute_fmt(&root_rs, false).await.unwrap();
+    assert_eq!(root_rs_report.get_rust_files_formatted(), 1);
+    fs::write(&nested_rs, "#[methods( get , post )]\nfn sub() {}\n").unwrap();
+    let ws_report: HyperlaneFmtReport = execute_fmt(&manifest_path, false).await.unwrap();
+    assert_eq!(ws_report.get_rust_files_formatted(), 1);
+    let clean_report: HyperlaneFmtReport = execute_fmt(&dir, false).await.unwrap();
+    assert_eq!(clean_report.get_rust_files_formatted(), 0);
+    let check_ok: HyperlaneFmtReport = execute_fmt(&dir, true).await.unwrap();
+    assert_eq!(check_ok.get_rust_files_formatted(), 0);
+    fs::write(&lib_path, "pub fn demo(){let x:i32=1;let _:i32=x;}\n").unwrap();
+    assert!(execute_fmt(&dir, true).await.is_err());
+    drop(fs::remove_dir_all(&dir));
+}

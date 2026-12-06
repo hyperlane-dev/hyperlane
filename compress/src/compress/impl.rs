@@ -266,6 +266,22 @@ impl Compress {
     ///   `Compress::Unknown` if the header does not match any known compression types.
     #[inline(always)]
     pub fn from(header: &HashMap<String, String, BuildHasherDefault<XxHash3_64>>) -> Self {
+        if header.len() <= 8 {
+            let mut fallback: Option<&String> = None;
+            for (key, value) in header {
+                if key.len() == CONTENT_ENCODING.len() {
+                    if key.as_bytes() == CONTENT_ENCODING.as_bytes() {
+                        return value.parse::<Compress>().unwrap_or_default();
+                    }
+                    if fallback.is_none() && key.eq_ignore_ascii_case(CONTENT_ENCODING) {
+                        fallback = Some(value);
+                    }
+                }
+            }
+            return fallback
+                .map(|value: &String| value.parse::<Compress>().unwrap_or_default())
+                .unwrap_or_default();
+        }
         header
             .get(CONTENT_ENCODING)
             .or_else(|| {

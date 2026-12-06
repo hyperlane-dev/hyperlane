@@ -22,3 +22,9 @@ pub(crate) const ATTR_CANARY_DECISION_MAP_KEY: &str =
 
 /// Stack copy buffer capacity for emitting `X-Variant` response header without heap allocation.
 pub(crate) const VARIANT_STACK_CAP: usize = 64;
+
+/// ASCII forward-slash byte (`/`).
+pub(crate) const ASCII_SLASH: u8 = b'/';
+
+/// Domain separator byte written between experiment name and sticky subject when bucketing.
+pub(crate) const BUCKET_HASH_SEP: u8 = 0xffu8;

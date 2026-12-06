@@ -35,3 +35,22 @@ pub(crate) struct DynamicRoute {
 }
 
 pub(crate) struct GetAllRoutes;
+
+pub(crate) struct ContinueOnlyHook;
+
+pub(crate) struct RejectOnlyHook;
+
+pub(crate) struct PanicNowHook;
+
+pub(crate) struct SyncOnlyHook;
+
+pub(crate) struct OversizedReadyHook;
+
+pub(crate) struct OversizedPendingHook;
+
+#[repr(align(32))]
+pub(crate) struct AlignedPayload {
+    pub(super) bytes: [u8; 32],
+}
+
+pub(crate) struct AlignedPendingHook;

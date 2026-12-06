@@ -148,11 +148,10 @@ fn find_lf_offset(bytes: &[u8]) -> Option<usize> {
         let has_match: u64 =
             xored.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored & PROTOCOL_SWAR_HI_BITS;
         if has_match != 0 {
-            let bit_index: usize = if cfg!(target_endian = "little") {
-                has_match.trailing_zeros() as usize
-            } else {
-                has_match.leading_zeros() as usize
-            };
+            #[cfg(target_endian = "little")]
+            let bit_index: usize = has_match.trailing_zeros() as usize;
+            #[cfg(target_endian = "big")]
+            let bit_index: usize = has_match.leading_zeros() as usize;
             return Some(index + (bit_index >> 3));
         }
         index += 8;
@@ -427,12 +426,12 @@ pub(crate) fn build_h2_direct_head(
     recycled_headers: &mut HeaderMap,
 ) -> Option<Result<ParsedProtocolHead, ResponseError>> {
     let status_code: usize = response.get_status_code();
-    if let Err(error) = validate_status_code(status_code) {
-        return Some(Err(error));
-    }
-    let status: StatusCode = match StatusCode::from_u16(status_code as u16) {
-        Ok(code) => code,
-        Err(error) => return Some(Err(ResponseError::Send(error.to_string()))),
+    let status: StatusCode = match u16::try_from(status_code)
+        .ok()
+        .and_then(|code: u16| StatusCode::from_u16(code).ok())
+    {
+        Some(code) => code,
+        None => return Some(Err(ResponseError::Send(INVALID_RESPONSE_STATUS.to_owned()))),
     };
     let effective_is_head: bool = is_head_call || req_is_head;
     let is_bodyless: bool = (100..=199).contains(&status_code)
@@ -440,7 +439,6 @@ pub(crate) fn build_h2_direct_head(
         || status_code == HttpStatus::ResetContent.code()
         || status_code == HttpStatus::NotModified.code();
     let suppress_body: bool = is_bodyless_status(status_code, effective_is_head);
-    let hide_length: bool = hides_entity_length(status_code, effective_is_head);
     let body_len: usize = response.get_body().len();
     let resp_headers: &ResponseHeaders = response.get_headers();
     if resp_headers.is_empty() {
@@ -463,22 +461,11 @@ pub(crate) fn build_h2_direct_head(
         } else {
             None
         };
-        if let Some(len) = emit_cl
-            && !hide_length
-        {
+        if let Some(len) = emit_cl {
             let cl_val: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(len) {
                 HeaderValue::from_static(static_len)
             } else {
-                let mut digits: [u8; B_20] = [0; B_20];
-                let rendered: &[u8] = format_usize_digits(len, &mut digits);
-                match HeaderValue::from_bytes(rendered) {
-                    Ok(val) => val,
-                    Err(_) => {
-                        return Some(Err(ResponseError::Send(
-                            MALFORMED_RESPONSE_HEADER.to_owned(),
-                        )));
-                    }
-                }
+                HeaderValue::from(len)
             };
             headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_val);
         }
@@ -513,9 +500,9 @@ pub(crate) fn build_h2_direct_head(
                 }
             }
             16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
-                if let Some(val) = values.back()
-                    && !val.parse::<Compress>().unwrap_or_default().is_unknown()
-                {
+                if values.back().is_some_and(|val: &String| {
+                    !val.parse::<Compress>().unwrap_or_default().is_unknown()
+                }) {
                     return None;
                 }
             }
@@ -547,14 +534,14 @@ pub(crate) fn build_h2_direct_head(
         }
         if name.len() == 12 && name.eq_ignore_ascii_case(CONTENT_TYPE) {
             has_content_type = true;
-            if let Some(last_val) = values.back() {
-                is_event_stream = last_val
+            is_event_stream = values.back().is_some_and(|last_val: &String| {
+                last_val
                     .split(SEMICOLON_U8 as char)
                     .next()
                     .unwrap_or(EMPTY_STR)
                     .trim()
-                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
-            }
+                    .eq_ignore_ascii_case(TEXT_EVENT_STREAM)
+            });
             for raw_val in values {
                 let trimmed: &str = raw_val.trim();
                 let header_value: HeaderValue = match trimmed {
@@ -600,22 +587,11 @@ pub(crate) fn build_h2_direct_head(
     } else {
         None
     };
-    if let Some(len) = emit_cl
-        && !hide_length
-    {
+    if let Some(len) = emit_cl {
         let cl_val: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(len) {
             HeaderValue::from_static(static_len)
         } else {
-            let mut digits: [u8; B_20] = [0; B_20];
-            let rendered: &[u8] = format_usize_digits(len, &mut digits);
-            match HeaderValue::from_bytes(rendered) {
-                Ok(val) => val,
-                Err(_) => {
-                    return Some(Err(ResponseError::Send(
-                        MALFORMED_RESPONSE_HEADER.to_owned(),
-                    )));
-                }
-            }
+            HeaderValue::from(len)
         };
         headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_val);
     }
@@ -667,9 +643,10 @@ pub(crate) fn parse_protocol_response_head(
     let status_code: usize = status_text
         .parse::<usize>()
         .map_err(|error: ParseIntError| ResponseError::Send(error.to_string()))?;
-    validate_status_code(status_code)?;
-    let status: StatusCode = StatusCode::from_u16(status_code as u16)
-        .map_err(|error: InvalidStatusCode| ResponseError::Send(error.to_string()))?;
+    let status: StatusCode = u16::try_from(status_code)
+        .ok()
+        .and_then(|code: u16| StatusCode::from_u16(code).ok())
+        .ok_or_else(|| ResponseError::Send(INVALID_RESPONSE_STATUS.to_owned()))?;
     let mut response: http::Response<()> = http::Response::new(());
     *response.status_mut() = status;
     let headers: &mut HeaderMap = response.headers_mut();
@@ -748,12 +725,7 @@ pub(crate) fn parse_protocol_response_head(
                 if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
                     HeaderValue::from_static(static_len)
                 } else {
-                    match HeaderValue::from_bytes(trimmed_value.as_bytes()) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(ResponseError::Send(MALFORMED_RESPONSE_HEADER.to_owned()));
-                        }
-                    }
+                    HeaderValue::from(length)
                 };
             headers.append(HeaderName::from_static(CONTENT_LENGTH), header_value);
             continue;
@@ -765,7 +737,7 @@ pub(crate) fn parse_protocol_response_head(
             return Err(ResponseError::Send(MALFORMED_RESPONSE_HEADER.to_owned()));
         };
         let key: &str = header_name.as_str();
-        if key.starts_with(PSEUDO_HEADER_PREFIX) || is_hop_by_hop(key) {
+        if is_hop_by_hop(key) {
             continue;
         }
         headers.append(header_name, header_value);

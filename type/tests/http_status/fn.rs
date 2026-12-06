@@ -275,3 +275,79 @@ fn test_http_version_as_str_borrows_the_same_text() {
     assert_eq!(HttpVersion::Http2.as_str(), HttpVersion::Http2.to_string());
     assert_eq!(HttpVersion::Http3.as_str(), HttpVersion::Http3.to_string());
 }
+
+#[test]
+fn test_http_status_all_variants_display_and_from_str() {
+    let all_statuses: [HttpStatus; 63] = [
+        HttpStatus::Continue,
+        HttpStatus::SwitchingProtocols,
+        HttpStatus::Processing,
+        HttpStatus::EarlyHints,
+        HttpStatus::Ok,
+        HttpStatus::Created,
+        HttpStatus::Accepted,
+        HttpStatus::NonAuthoritativeInformation,
+        HttpStatus::NoContent,
+        HttpStatus::ResetContent,
+        HttpStatus::PartialContent,
+        HttpStatus::MultiStatus,
+        HttpStatus::AlreadyReported,
+        HttpStatus::IMUsed,
+        HttpStatus::MultipleChoices,
+        HttpStatus::MovedPermanently,
+        HttpStatus::Found,
+        HttpStatus::SeeOther,
+        HttpStatus::NotModified,
+        HttpStatus::UseProxy,
+        HttpStatus::TemporaryRedirect,
+        HttpStatus::PermanentRedirect,
+        HttpStatus::BadRequest,
+        HttpStatus::Unauthorized,
+        HttpStatus::PaymentRequired,
+        HttpStatus::Forbidden,
+        HttpStatus::NotFound,
+        HttpStatus::MethodNotAllowed,
+        HttpStatus::NotAcceptable,
+        HttpStatus::ProxyAuthenticationRequired,
+        HttpStatus::RequestTimeout,
+        HttpStatus::Conflict,
+        HttpStatus::Gone,
+        HttpStatus::LengthRequired,
+        HttpStatus::PreconditionFailed,
+        HttpStatus::PayloadTooLarge,
+        HttpStatus::URITooLong,
+        HttpStatus::UnsupportedMediaType,
+        HttpStatus::RangeNotSatisfiable,
+        HttpStatus::ExpectationFailed,
+        HttpStatus::ImATeapot,
+        HttpStatus::MisdirectedRequest,
+        HttpStatus::UnprocessableEntity,
+        HttpStatus::Locked,
+        HttpStatus::FailedDependency,
+        HttpStatus::TooEarly,
+        HttpStatus::UpgradeRequired,
+        HttpStatus::PreconditionRequired,
+        HttpStatus::TooManyRequests,
+        HttpStatus::RequestHeaderFieldsTooLarge,
+        HttpStatus::UnavailableForLegalReasons,
+        HttpStatus::InternalServerError,
+        HttpStatus::NotImplemented,
+        HttpStatus::BadGateway,
+        HttpStatus::ServiceUnavailable,
+        HttpStatus::GatewayTimeout,
+        HttpStatus::HTTPVersionNotSupported,
+        HttpStatus::VariantAlsoNegotiates,
+        HttpStatus::InsufficientStorage,
+        HttpStatus::LoopDetected,
+        HttpStatus::NotExtended,
+        HttpStatus::NetworkAuthenticationRequired,
+        HttpStatus::Unknown,
+    ];
+    for status in all_statuses {
+        let code: usize = status.code();
+        let phrase: &str = HttpStatus::phrase_ref(code);
+        assert_eq!(status.to_string(), phrase);
+        let parsed: HttpStatus = code.to_string().parse::<HttpStatus>().unwrap();
+        assert_eq!(parsed, status);
+    }
+}

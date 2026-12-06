@@ -13,6 +13,10 @@ use std::{
     env::{args, temp_dir},
     fs, io,
     path::PathBuf,
+    sync::{Mutex, MutexGuard},
 };
 
-use log::{Level, LevelFilter, Log, Metadata, max_level, set_max_level};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
+use log::{Level, LevelFilter, Log, Metadata, Record, max_level, set_max_level};

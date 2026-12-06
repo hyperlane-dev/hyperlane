@@ -91,11 +91,13 @@ impl EtagPlugin {
             .set_header(CONTENT_TYPE, DEFAULT_PRECONDITION_CONTENT_TYPE)
             .set_body(DEFAULT_PRECONDITION_BODY);
         let precondition_failed_wire: Vec<u8> = r412.build();
+        let empty_etag: String = compute_etag(&[], config.get_strength());
         Self {
             config,
             exempt_prefixes,
             validator,
             precondition_failed_wire,
+            empty_etag,
         }
     }
 
@@ -139,27 +141,6 @@ impl EtagPlugin {
         ETAG_PLUGIN.get()
     }
 
-    /// Reports whether `If-Match` precondition validation is bypassed for `request` without side effects.
-    ///
-    /// # Arguments
-    ///
-    /// - `&Request` - Incoming HTTP request.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when `If-Match` enforcement does not apply to this request.
-    #[inline(always)]
-    pub(crate) fn is_if_match_bypassed(&self, request: &Request) -> bool {
-        let Self {
-            config, validator, ..
-        } = self;
-        if !config.get_enforce_if_match() || validator.is_none() {
-            return true;
-        }
-        let method: &Method = request.get_method();
-        method.is_get() || method.is_head() || method.is_options()
-    }
-
     /// Evaluates `If-Match` precondition on a mutating request; returns `false` when `412` must be sent.
     ///
     /// # Arguments
@@ -169,13 +150,10 @@ impl EtagPlugin {
     /// # Returns
     ///
     /// - `bool` - `true` when precondition passes or does not apply; `false` when violated.
-    #[inline]
+    #[inline(always)]
     pub fn check_if_match(&self, request: &Request) -> bool {
         let Self {
-            config,
-            exempt_prefixes,
-            validator,
-            ..
+            config, validator, ..
         } = self;
         if !config.get_enforce_if_match() {
             return true;
@@ -187,12 +165,28 @@ impl EtagPlugin {
         if method.is_get() || method.is_head() || method.is_options() {
             return true;
         }
-        if exempt_prefixes
-            .iter()
-            .any(|p: &String| path_matches_prefix(request.get_path(), p))
-        {
+        if request.get_headers().is_empty() {
             return true;
         }
+        self.check_if_match_slow(request, val_impl.as_ref())
+    }
+
+    /// Evaluates `If-Match` header presence, exempt prefixes, and validator comparison off the hot path.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming mutating HTTP request with non-empty headers.
+    /// - `&dyn EtagValidator` - Configured optimistic concurrency validator.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when precondition passes or is exempt; `false` when violated.
+    #[cold]
+    #[inline(never)]
+    fn check_if_match_slow(&self, request: &Request, val_impl: &dyn EtagValidator) -> bool {
+        let Self {
+            exempt_prefixes, ..
+        } = self;
         let Some(if_match_val) = request
             .get_headers()
             .get(IF_MATCH)
@@ -200,6 +194,13 @@ impl EtagPlugin {
         else {
             return true;
         };
+        if !exempt_prefixes.is_empty()
+            && exempt_prefixes
+                .iter()
+                .any(|p: &String| path_matches_prefix(request.get_path(), p))
+        {
+            return true;
+        }
         let current: Option<String> = val_impl.current_etag(request);
         matches_if_match_strong(if_match_val, current.as_deref())
     }
@@ -218,6 +219,7 @@ impl EtagPlugin {
         let Self {
             config,
             exempt_prefixes,
+            empty_etag,
             ..
         } = self;
         let request: &Request = ctx.get_request();
@@ -225,9 +227,10 @@ impl EtagPlugin {
         if !method.is_get() && !method.is_head() {
             return false;
         }
-        if exempt_prefixes
-            .iter()
-            .any(|p: &String| path_matches_prefix(request.get_path(), p))
+        if !exempt_prefixes.is_empty()
+            && exempt_prefixes
+                .iter()
+                .any(|p: &String| path_matches_prefix(request.get_path(), p))
         {
             return false;
         }
@@ -236,32 +239,44 @@ impl EtagPlugin {
         if !(200..300).contains(&status) || status_has_no_body(status) {
             return false;
         }
-        let existing_tag: Option<&str> = response
-            .get_headers()
-            .get(ETAG)
-            .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str));
+        let has_req_headers: bool = !request.get_headers().is_empty();
+        let existing_tag: Option<&str> = if response.get_headers().is_empty() {
+            None
+        } else {
+            response
+                .get_headers()
+                .get(ETAG)
+                .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
+        };
         let matched: bool = if let Some(tag) = existing_tag {
-            request.matches_if_none_match(tag)
+            has_req_headers && request.matches_if_none_match(tag)
         } else {
             let body: &[u8] = response.get_body();
             if body.len() < config.get_min_body_bytes() {
                 return false;
             }
-            let digest: u64 = hash_entity_bytes(body);
-            match config.get_strength() {
-                EtagStrength::Strong => {
-                    let buf: [u8; 18] = format_strong_etag_stack(digest);
-                    let tag: &str = from_utf8(&buf).unwrap_or_default();
-                    let is_match: bool = request.matches_if_none_match(tag);
-                    ctx.get_mut_response().set_header(ETAG, tag);
-                    is_match
-                }
-                EtagStrength::Weak => {
-                    let buf: [u8; 20] = format_weak_etag_stack(digest);
-                    let tag: &str = from_utf8(&buf).unwrap_or_default();
-                    let is_match: bool = request.matches_if_none_match(tag);
-                    ctx.get_mut_response().set_header(ETAG, tag);
-                    is_match
+            if body.is_empty() {
+                let tag: &str = empty_etag.as_str();
+                let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
+                ctx.get_mut_response().set_header(ETAG, tag);
+                is_match
+            } else {
+                let digest: u64 = hash_entity_bytes(body);
+                match config.get_strength() {
+                    EtagStrength::Strong => {
+                        let buf: [u8; 18] = format_strong_etag_stack(digest);
+                        let tag: &str = from_utf8(&buf).unwrap_or_default();
+                        let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
+                        ctx.get_mut_response().set_header(ETAG, tag);
+                        is_match
+                    }
+                    EtagStrength::Weak => {
+                        let buf: [u8; 20] = format_weak_etag_stack(digest);
+                        let tag: &str = from_utf8(&buf).unwrap_or_default();
+                        let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
+                        ctx.get_mut_response().set_header(ETAG, tag);
+                        is_match
+                    }
                 }
             }
         };
@@ -292,7 +307,7 @@ impl ServerHook for EtagRequestHook {
         Self
     }
 
-    /// Synchronously short-circuits unconfigured, safe-method, or validator-free requests without async futures.
+    /// Synchronously evaluates `If-Match` preconditions and only falls back to async when sending `412`.
     ///
     /// # Arguments
     ///
@@ -301,15 +316,16 @@ impl ServerHook for EtagRequestHook {
     ///
     /// # Returns
     ///
-    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed, or `None` to evaluate `If-Match` asynchronously.
+    /// - `Option<Status>` - `Some(Status::Continue)` when bypassed or satisfied, or `None` to send `412`.
     #[inline(always)]
     fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = EtagPlugin::get() else {
             return Some(Status::Continue);
         };
-        if plugin.is_if_match_bypassed(ctx.get_request()) {
+        if plugin.check_if_match(ctx.get_request()) {
             return Some(Status::Continue);
         }
+        ctx.set_attribute(ATTR_ETAG_IF_MATCH_REJECT, true);
         None
     }
 
@@ -329,7 +345,17 @@ impl ServerHook for EtagRequestHook {
         let Some(plugin) = EtagPlugin::get() else {
             return Status::Continue;
         };
-        if !plugin.check_if_match(ctx.get_request()) {
+        let stashed_reject: bool = ctx
+            .try_get_attribute_ref::<bool, _>(ATTR_ETAG_IF_MATCH_REJECT)
+            .copied()
+            .unwrap_or(false);
+        let rejected: bool = if stashed_reject {
+            ctx.remove_attribute(ATTR_ETAG_IF_MATCH_REJECT);
+            true
+        } else {
+            !plugin.check_if_match(ctx.get_request())
+        };
+        if rejected {
             let EtagPlugin {
                 precondition_failed_wire,
                 ..

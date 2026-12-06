@@ -13,8 +13,6 @@ pub(crate) enum InlinePollState {
     },
     /// The concrete future exceeded the inline slot size and was boxed.
     Boxed(FutureBox<Status>),
-    /// The future completed or was dropped.
-    Done,
 }
 
 /// Result of fused construction and first poll of an inline [`ServerHook`] future.

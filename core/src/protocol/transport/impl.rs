@@ -34,7 +34,7 @@ where
     ///
     /// - `usize` - Number of leading bytes to drop.
     #[inline(always)]
-    fn discard_incoming(&mut self, count: usize) {
+    pub(super) fn discard_incoming(&mut self, count: usize) {
         if count == 0 {
             return;
         }
@@ -48,9 +48,7 @@ where
         if next_pos >= *in_len {
             *in_pos = 0;
             *in_len = 0;
-            if !in_buf.is_empty() {
-                return_tls_buffer(mem::take(in_buf));
-            }
+            return_tls_buffer(mem::take(in_buf));
         } else {
             *in_pos = next_pos;
         }
@@ -79,7 +77,7 @@ where
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
-                        "tcp write zero during tls flush",
+                        TLS_FLUSH_WRITE_ZERO,
                     )));
                 }
                 Poll::Ready(Ok(written)) => {
@@ -91,10 +89,203 @@ where
         }
         *out_pos = 0;
         *out_len = 0;
-        if !out_buf.is_empty() {
-            return_tls_buffer(mem::take(out_buf));
-        }
+        return_tls_buffer(mem::take(out_buf));
         Poll::Ready(Ok(()))
+    }
+
+    /// Encrypts one plaintext slice or close-notify alert into `out_buf`, resizing up to `max_out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut WriteTraffic<'_, ServerConnectionData>` - Active rustls encryption state.
+    /// - `&[u8]` - Plaintext bytes to encrypt when `close_notify` is `false`.
+    /// - `bool` - Whether to emit a TLS `close_notify` alert instead of application data.
+    /// - `&mut Vec<u8>` - Destination ciphertext buffer.
+    /// - `usize` - Current valid byte count in `out_buf`.
+    /// - `usize` - Maximum permitted buffer length.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<usize>` - Number of ciphertext bytes appended to `out_buf`.
+    #[inline(always)]
+    pub(super) fn encrypt_tls_record_into(
+        wt: &mut WriteTraffic<'_, ServerConnectionData>,
+        chunk: &[u8],
+        close_notify: bool,
+        out_buf: &mut Vec<u8>,
+        out_len: usize,
+        max_out: usize,
+    ) -> io::Result<usize> {
+        let first: Result<usize, EncryptError> = if close_notify {
+            wt.queue_close_notify(&mut out_buf[out_len..])
+        } else {
+            wt.encrypt(chunk, &mut out_buf[out_len..])
+        };
+        if let Err(EncryptError::InsufficientSize(need)) = first {
+            let next_len: usize = out_len.saturating_add(need.required_size);
+            if next_len > max_out {
+                return Err(io::Error::other(TLS_OUTGOING_BUFFER_EXCEEDED));
+            }
+            out_buf.resize(next_len, 0);
+            let retry: Result<usize, EncryptError> = if close_notify {
+                wt.queue_close_notify(&mut out_buf[out_len..])
+            } else {
+                wt.encrypt(chunk, &mut out_buf[out_len..])
+            };
+            retry.map_err(io::Error::other)
+        } else {
+            first.map_err(io::Error::other)
+        }
+    }
+
+    /// Inner error-propagating implementation of [`Self::poll_encrypt_and_write`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The current task context.
+    /// - `&[u8]` - Plaintext bytes (up to `TLS_MAX_PLAINTEXT_CHUNK`).
+    /// - `bool` - Whether to emit close notification instead of application data.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<Poll<usize>>` - Number of plaintext bytes accepted or `Poll::Pending`.
+    #[inline(always)]
+    fn poll_encrypt_and_write_inner(
+        &mut self,
+        context: &mut task::Context<'_>,
+        plaintext: &[u8],
+        close_notify: bool,
+    ) -> io::Result<Poll<usize>> {
+        let Self { write_closed, .. } = self;
+        if *write_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                TLS_WRITE_SIDE_CLOSED,
+            ));
+        }
+        match self.poll_flush_out(context) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Err(error),
+            Poll::Pending => return Ok(Poll::Pending),
+        }
+        if plaintext.is_empty() && !close_notify {
+            return Ok(Poll::Ready(0));
+        }
+        let chunk: &[u8] = &plaintext[..plaintext.len().min(TLS_MAX_PLAINTEXT_CHUNK)];
+        loop {
+            let Self {
+                tcp,
+                conn,
+                out_buf,
+                out_pos,
+                out_len,
+                write_closed,
+                ..
+            } = self;
+            let UnbufferedStatus { state, .. } = conn.process_tls_records(&mut []);
+            let state: ConnectionState<'_, '_, ServerConnectionData> =
+                state.map_err(io::Error::other)?;
+            match state {
+                ConnectionState::WriteTraffic(mut wt) => {
+                    if !close_notify && chunk.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP {
+                        let mut stack_out: [u8; TLS_STACK_WRITE_BUF_SIZE] =
+                            [0; TLS_STACK_WRITE_BUF_SIZE];
+                        let encrypted_len: usize = wt
+                            .encrypt(chunk, &mut stack_out)
+                            .map_err(io::Error::other)?;
+                        match Pin::new(&mut *tcp).poll_write(context, &stack_out[..encrypted_len]) {
+                            Poll::Ready(Ok(0)) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    TLS_TRANSMIT_WRITE_ZERO,
+                                ));
+                            }
+                            Poll::Ready(Ok(written)) => {
+                                if written < encrypted_len {
+                                    let rem: usize = encrypted_len - written;
+                                    *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
+                                    out_buf[..rem]
+                                        .copy_from_slice(&stack_out[written..encrypted_len]);
+                                    *out_pos = 0;
+                                    *out_len = rem;
+                                }
+                                return Ok(Poll::Ready(chunk.len()));
+                            }
+                            Poll::Pending => {
+                                *out_buf =
+                                    take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(encrypted_len));
+                                out_buf[..encrypted_len]
+                                    .copy_from_slice(&stack_out[..encrypted_len]);
+                                *out_pos = 0;
+                                *out_len = encrypted_len;
+                                return Ok(Poll::Ready(chunk.len()));
+                            }
+                            Poll::Ready(Err(error)) => return Err(error),
+                        }
+                    }
+                    *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+                    let encrypted_len: usize = Self::encrypt_tls_record_into(
+                        &mut wt,
+                        chunk,
+                        close_notify,
+                        out_buf,
+                        *out_len,
+                        TLS_MAX_OUTGOING_BUFFER,
+                    )?;
+                    *out_len += encrypted_len;
+                    *write_closed = close_notify;
+                    match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
+                        Poll::Ready(Ok(0)) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                TLS_TRANSMIT_WRITE_ZERO,
+                            ));
+                        }
+                        Poll::Ready(Ok(written)) => {
+                            *out_pos += written;
+                            if *out_pos >= *out_len {
+                                *out_pos = 0;
+                                *out_len = 0;
+                                return_tls_buffer(mem::take(out_buf));
+                            }
+                            return Ok(Poll::Ready(chunk.len()));
+                        }
+                        Poll::Pending => return Ok(Poll::Ready(chunk.len())),
+                        Poll::Ready(Err(error)) => return Err(error),
+                    }
+                }
+                ConnectionState::EncodeTlsData(enc) => {
+                    encode_tls_data_into(enc, out_buf, out_len, TLS_MAX_OUTGOING_BUFFER)?;
+                }
+                ConnectionState::TransmitTlsData(transmit) => {
+                    while *out_pos < *out_len {
+                        match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len])
+                        {
+                            Poll::Ready(Ok(0)) => {
+                                transmit.done();
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    TLS_TRANSMIT_WRITE_ZERO,
+                                ));
+                            }
+                            Poll::Ready(Ok(written)) => {
+                                *out_pos += written;
+                            }
+                            Poll::Ready(Err(error)) => {
+                                transmit.done();
+                                return Err(error);
+                            }
+                            Poll::Pending => return Ok(Poll::Pending),
+                        }
+                    }
+                    *out_pos = 0;
+                    *out_len = 0;
+                    return_tls_buffer(mem::take(out_buf));
+                    transmit.done();
+                }
+                _ => return Err(io::Error::other(TLS_UNEXPECTED_WRITE_STATE)),
+            }
+        }
     }
 
     /// Encrypts one plaintext slice into a pooled `out_buf` and immediately writes it to `tcp`,
@@ -116,200 +307,112 @@ where
         plaintext: &[u8],
         close_notify: bool,
     ) -> Poll<io::Result<usize>> {
-        let Self { write_closed, .. } = self;
-        if *write_closed {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "tls write side closed",
-            )));
+        match self.poll_encrypt_and_write_inner(context, plaintext, close_notify) {
+            Ok(Poll::Ready(written)) => Poll::Ready(Ok(written)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
         }
-        match self.poll_flush_out(context) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-        if plaintext.is_empty() && !close_notify {
-            return Poll::Ready(Ok(0));
-        }
-        let chunk: &[u8] = &plaintext[..plaintext.len().min(TLS_MAX_PLAINTEXT_CHUNK)];
-        loop {
-            let Self {
-                tcp,
-                conn,
-                plain_buf,
-                out_buf,
-                out_pos,
-                out_len,
-                peer_closed,
-                write_closed,
-                ..
-            } = self;
-            let UnbufferedStatus { state, .. } = conn.process_tls_records(&mut []);
-            match state {
-                Ok(ConnectionState::WriteTraffic(mut wt)) => {
-                    if !close_notify
-                        && out_buf.is_empty()
-                        && chunk.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP
-                    {
-                        let mut stack_out: [u8; TLS_STACK_WRITE_BUF_SIZE] =
-                            [0; TLS_STACK_WRITE_BUF_SIZE];
-                        if let Ok(encrypted_len) = wt.encrypt(chunk, &mut stack_out) {
-                            match Pin::new(&mut *tcp)
-                                .poll_write(context, &stack_out[..encrypted_len])
-                            {
-                                Poll::Ready(Ok(0)) => {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::WriteZero,
-                                        TLS_TRANSMIT_WRITE_ZERO,
-                                    )));
-                                }
-                                Poll::Ready(Ok(written)) => {
-                                    if written < encrypted_len {
-                                        let rem: usize = encrypted_len - written;
-                                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
-                                        out_buf[..rem]
-                                            .copy_from_slice(&stack_out[written..encrypted_len]);
-                                        *out_pos = 0;
-                                        *out_len = rem;
-                                    }
-                                    return Poll::Ready(Ok(chunk.len()));
-                                }
-                                Poll::Pending => {
-                                    *out_buf =
-                                        take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(encrypted_len));
-                                    out_buf[..encrypted_len]
-                                        .copy_from_slice(&stack_out[..encrypted_len]);
-                                    *out_pos = 0;
-                                    *out_len = encrypted_len;
-                                    return Poll::Ready(Ok(chunk.len()));
-                                }
-                                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                            }
+    }
+
+    /// Processes one slice of incoming ciphertext through rustls and advances read/control state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut UnbufferedServerConnection` - Active rustls server connection.
+    /// - `&mut [u8]` - Incoming ciphertext slice to deframe.
+    /// - `&mut Vec<u8>` - Overflow plaintext buffer when caller buffer fills.
+    /// - `&mut Vec<u8>` - Outgoing ciphertext buffer for protocol responses.
+    /// - `&mut usize` - Current valid byte count in `out_buf`.
+    /// - `&mut bool` - Flag set when peer sends `close_notify`.
+    /// - `&mut ReadBuf<'_>` - Caller destination buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, io::Result<u8>)` - Bytes to discard and step code (`0` idle, `1` read, `2` continue, `3` flush, `4` EOF).
+    #[inline(always)]
+    pub(super) fn step_incoming_tls_slice(
+        conn: &mut UnbufferedServerConnection,
+        incoming: &mut [u8],
+        plain_buf: &mut Vec<u8>,
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+        peer_closed: &mut bool,
+        buffer: &mut ReadBuf<'_>,
+    ) -> (usize, io::Result<u8>) {
+        let UnbufferedStatus { discard, state } = conn.process_tls_records(incoming);
+        let step: io::Result<u8> = Self::handle_read_connection_state(
+            state,
+            plain_buf,
+            out_buf,
+            out_len,
+            peer_closed,
+            buffer,
+        );
+        (discard, step)
+    }
+
+    /// Applies one `ConnectionState` yielded during a TLS read step.
+    ///
+    /// # Arguments
+    ///
+    /// - `Result<ConnectionState<'_, '_, ServerConnectionData>, rustls::Error>` - State from rustls.
+    /// - `&mut Vec<u8>` - Overflow plaintext buffer when caller buffer fills.
+    /// - `&mut Vec<u8>` - Outgoing ciphertext buffer for protocol responses.
+    /// - `&mut usize` - Current valid byte count in `out_buf`.
+    /// - `&mut bool` - Flag set when peer sends `close_notify`.
+    /// - `&mut ReadBuf<'_>` - Caller destination buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<u8>` - Step code (`0` idle, `1` read, `2` continue, `3` flush, `4` EOF).
+    #[inline(always)]
+    fn handle_read_connection_state(
+        state: Result<ConnectionState<'_, '_, ServerConnectionData>, rustls::Error>,
+        plain_buf: &mut Vec<u8>,
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+        peer_closed: &mut bool,
+        buffer: &mut ReadBuf<'_>,
+    ) -> io::Result<u8> {
+        match state {
+            Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                while let Some(rec) = rt.next_record() {
+                    let app: AppDataRecord<'_> = rec.map_err(io::Error::other)?;
+                    let payload: &[u8] = app.payload;
+                    if plain_buf.is_empty() && buffer.remaining() > 0 {
+                        let direct: usize = payload.len().min(buffer.remaining());
+                        buffer.put_slice(&payload[..direct]);
+                        if direct < payload.len() {
+                            plain_buf.extend_from_slice(&payload[direct..]);
                         }
-                    }
-                    if out_buf.is_empty() {
-                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
-                    }
-                    let encrypted_len: usize = loop {
-                        let encoded: Result<usize, EncryptError> = if close_notify {
-                            wt.queue_close_notify(&mut out_buf[*out_len..])
-                        } else {
-                            wt.encrypt(chunk, &mut out_buf[*out_len..])
-                        };
-                        match encoded {
-                            Ok(n) => break n,
-                            Err(EncryptError::InsufficientSize(need)) => {
-                                let next_len: usize = out_len.saturating_add(need.required_size);
-                                if next_len > TLS_MAX_OUTGOING_BUFFER {
-                                    return Poll::Ready(Err(io::Error::other(
-                                        TLS_OUTGOING_BUFFER_EXCEEDED,
-                                    )));
-                                }
-                                out_buf.resize(next_len, 0);
-                            }
-                            Err(error) => {
-                                return Poll::Ready(Err(io::Error::other(format!("{error:?}"))));
-                            }
-                        }
-                    };
-                    *out_len += encrypted_len;
-                    *write_closed = close_notify;
-                    match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
-                        Poll::Ready(Ok(0)) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                TLS_TRANSMIT_WRITE_ZERO,
-                            )));
-                        }
-                        Poll::Ready(Ok(written)) => {
-                            *out_pos += written;
-                            if *out_pos >= *out_len {
-                                *out_pos = 0;
-                                *out_len = 0;
-                                return_tls_buffer(mem::take(out_buf));
-                            }
-                            return Poll::Ready(Ok(chunk.len()));
-                        }
-                        Poll::Pending => return Poll::Ready(Ok(chunk.len())),
-                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    } else {
+                        plain_buf.extend_from_slice(payload);
                     }
                 }
-                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                    if out_buf.is_empty() {
-                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
-                    }
-                    loop {
-                        match enc.encode(&mut out_buf[*out_len..]) {
-                            Ok(n) => {
-                                *out_len += n;
-                                break;
-                            }
-                            Err(EncodeError::InsufficientSize(need)) => {
-                                let next_len: usize = out_len.saturating_add(need.required_size);
-                                if next_len > TLS_MAX_OUTGOING_BUFFER {
-                                    return Poll::Ready(Err(io::Error::other(
-                                        TLS_OUTGOING_BUFFER_EXCEEDED,
-                                    )));
-                                }
-                                out_buf.resize(next_len, 0);
-                            }
-                            Err(error) => {
-                                return Poll::Ready(Err(io::Error::other(format!("{error:?}"))));
-                            }
-                        }
-                    }
-                }
-                Ok(ConnectionState::TransmitTlsData(transmit)) => {
-                    while *out_pos < *out_len {
-                        match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len])
-                        {
-                            Poll::Ready(Ok(0)) => {
-                                transmit.done();
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    TLS_TRANSMIT_WRITE_ZERO,
-                                )));
-                            }
-                            Poll::Ready(Ok(written)) => {
-                                *out_pos += written;
-                            }
-                            Poll::Ready(Err(error)) => {
-                                transmit.done();
-                                return Poll::Ready(Err(error));
-                            }
-                            Poll::Pending => return Poll::Pending,
-                        }
-                    }
-                    *out_pos = 0;
-                    *out_len = 0;
-                    if !out_buf.is_empty() {
-                        return_tls_buffer(mem::take(out_buf));
-                    }
+                Ok(1)
+            }
+            Ok(ConnectionState::EncodeTlsData(enc)) => {
+                encode_tls_data_into(enc, out_buf, out_len, TLS_MAX_OUTGOING_BUFFER)?;
+                Ok(2)
+            }
+            Ok(ConnectionState::TransmitTlsData(transmit)) => {
+                if *out_len == 0 {
                     transmit.done();
-                }
-                Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                    while let Some(rec) = rt.next_record() {
-                        match rec {
-                            Ok(app) => plain_buf.extend_from_slice(app.payload),
-                            Err(error) => return Poll::Ready(Err(io::Error::other(error))),
-                        }
-                    }
-                }
-                Ok(ConnectionState::PeerClosed) => {
-                    *peer_closed = true;
-                }
-                Ok(ConnectionState::Closed) if close_notify => return Poll::Ready(Ok(0)),
-                Ok(ConnectionState::Closed) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "tls connection closed",
-                    )));
-                }
-                Err(error) => return Poll::Ready(Err(io::Error::other(error))),
-                Ok(_) => {
-                    return Poll::Ready(Err(io::Error::other("unexpected tls state on write")));
+                    Ok(2)
+                } else {
+                    Ok(3)
                 }
             }
+            Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+                *peer_closed = true;
+                Ok(4)
+            }
+            Ok(ConnectionState::ReadEarlyData(mut red)) => {
+                while red.next_record().is_some() {}
+                Ok(2)
+            }
+            Ok(_) => Ok(0),
+            Err(error) => Err(io::Error::other(error)),
         }
     }
 }
@@ -436,7 +539,6 @@ where
             return Poll::Ready(Ok(()));
         }
         let initial_filled: usize = buffer.filled().len();
-        let mut empty_app_records: usize = 0;
         loop {
             let should_process: bool = {
                 let Self {
@@ -448,7 +550,7 @@ where
                 *in_pos < *in_len || *needs_process
             };
             if should_process {
-                let (discard, action): (usize, Result<u8, io::Error>) = {
+                let (discard, action): (usize, io::Result<u8>) = {
                     let Self {
                         conn,
                         in_buf,
@@ -460,99 +562,15 @@ where
                         peer_closed,
                         ..
                     } = this;
-                    let UnbufferedStatus { discard, state } =
-                        conn.process_tls_records(&mut in_buf[*in_pos..*in_len]);
-                    let step: Result<u8, io::Error> = match state {
-                        Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                            let mut err: Option<io::Error> = None;
-                            let mut saw_non_empty: bool = false;
-                            while let Some(rec) = rt.next_record() {
-                                match rec {
-                                    Ok(app) => {
-                                        let payload: &[u8] = app.payload;
-                                        if payload.is_empty() {
-                                            empty_app_records += 1;
-                                            if empty_app_records > TLS_MAX_EMPTY_APP_RECORDS {
-                                                err = Some(io::Error::other(
-                                                    TLS_EMPTY_RECORDS_EXCEEDED,
-                                                ));
-                                                break;
-                                            }
-                                            continue;
-                                        }
-                                        saw_non_empty = true;
-                                        if plain_buf.is_empty() && buffer.remaining() > 0 {
-                                            let direct: usize =
-                                                payload.len().min(buffer.remaining());
-                                            buffer.put_slice(&payload[..direct]);
-                                            if direct < payload.len() {
-                                                plain_buf.extend_from_slice(&payload[direct..]);
-                                            }
-                                        } else {
-                                            plain_buf.extend_from_slice(payload);
-                                        }
-                                    }
-                                    Err(error) => {
-                                        err = Some(io::Error::other(error));
-                                        break;
-                                    }
-                                }
-                            }
-                            if saw_non_empty {
-                                empty_app_records = 0;
-                            }
-                            match err {
-                                Some(error) => Err(error),
-                                None => Ok(1),
-                            }
-                        }
-                        Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                            if out_buf.is_empty() {
-                                *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
-                            }
-                            loop {
-                                match enc.encode(&mut out_buf[*out_len..]) {
-                                    Ok(n) => {
-                                        *out_len += n;
-                                        break Ok(2);
-                                    }
-                                    Err(EncodeError::InsufficientSize(need)) => {
-                                        let next_len: usize =
-                                            out_len.saturating_add(need.required_size);
-                                        if next_len > TLS_MAX_OUTGOING_BUFFER {
-                                            break Err(io::Error::other(
-                                                TLS_OUTGOING_BUFFER_EXCEEDED,
-                                            ));
-                                        }
-                                        out_buf.resize(next_len, 0);
-                                    }
-                                    Err(error) => {
-                                        break Err(io::Error::other(format!("{error:?}")));
-                                    }
-                                }
-                            }
-                        }
-                        Ok(ConnectionState::TransmitTlsData(transmit)) => {
-                            if *out_len == 0 {
-                                transmit.done();
-                                Ok(2)
-                            } else {
-                                Ok(3)
-                            }
-                        }
-                        Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
-                            *peer_closed = true;
-                            Ok(4)
-                        }
-                        Ok(ConnectionState::WriteTraffic(_)) => Ok(0),
-                        Ok(ConnectionState::ReadEarlyData(mut red)) => {
-                            while red.next_record().is_some() {}
-                            Ok(2)
-                        }
-                        Ok(_) => Ok(0),
-                        Err(error) => Err(io::Error::other(error)),
-                    };
-                    (discard, step)
+                    Self::step_incoming_tls_slice(
+                        conn,
+                        &mut in_buf[*in_pos..*in_len],
+                        plain_buf,
+                        out_buf,
+                        out_len,
+                        peer_closed,
+                        buffer,
+                    )
                 };
                 this.discard_incoming(discard);
                 match action {
@@ -566,10 +584,7 @@ where
                         if *in_pos >= *in_len {
                             *needs_process = false;
                         }
-                        if buffer.filled().len() > initial_filled {
-                            return Poll::Ready(Ok(()));
-                        }
-                        continue;
+                        return Poll::Ready(Ok(()));
                     }
                     Ok(2) => continue,
                     Ok(3) => match this.poll_flush_out(context) {
@@ -627,109 +642,21 @@ where
                                 peer_closed,
                                 ..
                             } = this;
-                            let UnbufferedStatus { discard, state } =
-                                conn.process_tls_records(&mut filled[stack_pos..]);
-                            let step: Result<u8, io::Error> = match state {
-                                Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                                    let mut err: Option<io::Error> = None;
-                                    let mut saw_non_empty: bool = false;
-                                    while let Some(rec) = rt.next_record() {
-                                        match rec {
-                                            Ok(app) => {
-                                                let payload: &[u8] = app.payload;
-                                                if payload.is_empty() {
-                                                    empty_app_records += 1;
-                                                    if empty_app_records > TLS_MAX_EMPTY_APP_RECORDS
-                                                    {
-                                                        err = Some(io::Error::other(
-                                                            TLS_EMPTY_RECORDS_EXCEEDED,
-                                                        ));
-                                                        break;
-                                                    }
-                                                    continue;
-                                                }
-                                                saw_non_empty = true;
-                                                if plain_buf.is_empty() && buffer.remaining() > 0 {
-                                                    let direct: usize =
-                                                        payload.len().min(buffer.remaining());
-                                                    buffer.put_slice(&payload[..direct]);
-                                                    if direct < payload.len() {
-                                                        plain_buf
-                                                            .extend_from_slice(&payload[direct..]);
-                                                    }
-                                                } else {
-                                                    plain_buf.extend_from_slice(payload);
-                                                }
-                                            }
-                                            Err(error) => {
-                                                err = Some(io::Error::other(error));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if saw_non_empty {
-                                        empty_app_records = 0;
-                                    }
-                                    match err {
-                                        Some(error) => Err(error),
-                                        None => Ok(1),
-                                    }
-                                }
-                                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                                    if out_buf.is_empty() {
-                                        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
-                                    }
-                                    loop {
-                                        match enc.encode(&mut out_buf[*out_len..]) {
-                                            Ok(n) => {
-                                                *out_len += n;
-                                                break Ok(2);
-                                            }
-                                            Err(EncodeError::InsufficientSize(need)) => {
-                                                let next_len: usize =
-                                                    out_len.saturating_add(need.required_size);
-                                                if next_len > TLS_MAX_OUTGOING_BUFFER {
-                                                    break Err(io::Error::other(
-                                                        TLS_OUTGOING_BUFFER_EXCEEDED,
-                                                    ));
-                                                }
-                                                out_buf.resize(next_len, 0);
-                                            }
-                                            Err(error) => {
-                                                break Err(io::Error::other(format!("{error:?}")));
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(ConnectionState::TransmitTlsData(transmit)) => {
-                                    if *out_len == 0 {
-                                        transmit.done();
-                                        Ok(2)
-                                    } else {
-                                        Ok(3)
-                                    }
-                                }
-                                Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
-                                    *peer_closed = true;
-                                    Ok(4)
-                                }
-                                Ok(ConnectionState::ReadEarlyData(mut red)) => {
-                                    while red.next_record().is_some() {}
-                                    Ok(2)
-                                }
-                                Ok(_) => Ok(0),
-                                Err(error) => Err(io::Error::other(error)),
-                            };
+                            let (discard, step): (usize, io::Result<u8>) =
+                                Self::step_incoming_tls_slice(
+                                    conn,
+                                    &mut filled[stack_pos..],
+                                    plain_buf,
+                                    out_buf,
+                                    out_len,
+                                    peer_closed,
+                                    buffer,
+                                );
                             stack_pos = stack_pos.saturating_add(discard).min(filled_len);
                             match step {
                                 Ok(1) => {
-                                    if stack_pos >= filled_len
-                                        && buffer.filled().len() > initial_filled
-                                    {
+                                    if stack_pos >= filled_len {
                                         return Poll::Ready(Ok(()));
-                                    }
-                                    if discard == 0 {
-                                        break;
                                     }
                                 }
                                 Ok(2) => continue,
@@ -788,42 +715,17 @@ where
                     in_buf.copy_within(*in_pos..*in_len, 0);
                     *in_len -= *in_pos;
                     *in_pos = 0;
-                } else {
-                    if in_buf.len() >= TLS_MAX_INCOMING_BUFFER {
-                        return Poll::Ready(Err(io::Error::other(
-                            "tls incoming record exceeds limit",
-                        )));
-                    }
-                    let next_len: usize = (in_buf.len() * 2).min(TLS_MAX_INCOMING_BUFFER);
-                    in_buf.resize(next_len, 0);
+                } else if let Err(error) = grow_incoming_tls_buf(in_buf) {
+                    return Poll::Ready(Err(error));
                 }
             }
             let mut tcp_buf: ReadBuf<'_> = ReadBuf::new(&mut in_buf[*in_len..]);
             match Pin::new(&mut *tcp).poll_read(context, &mut tcp_buf) {
-                Poll::Pending => {
-                    if *in_pos >= *in_len {
-                        *in_pos = 0;
-                        *in_len = 0;
-                        return_tls_buffer(mem::take(in_buf));
-                    }
-                    return Poll::Pending;
-                }
-                Poll::Ready(Err(error)) => {
-                    if *in_pos >= *in_len {
-                        *in_pos = 0;
-                        *in_len = 0;
-                        return_tls_buffer(mem::take(in_buf));
-                    }
-                    return Poll::Ready(Err(error));
-                }
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => {
                     let read_len: usize = tcp_buf.filled().len();
                     if read_len == 0 {
-                        if *in_pos >= *in_len {
-                            *in_pos = 0;
-                            *in_len = 0;
-                            return_tls_buffer(mem::take(in_buf));
-                        }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             TLS_PEER_CLOSED_WITHOUT_CLOSE_NOTIFY,
@@ -908,9 +810,6 @@ where
                 continue;
             }
             let take: usize = bytes.len().min(cap - filled);
-            if take == 0 {
-                break;
-            }
             // SAFETY: `filled + take <= cap <= TLS_MAX_PLAINTEXT_CHUNK` and `MaybeUninit<u8>`
             // has the exact layout of `u8`.
             unsafe {

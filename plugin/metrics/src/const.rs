@@ -44,11 +44,20 @@ pub(crate) const STATUS_CLASS_LABELS: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "
 pub(crate) const ATTR_METRICS_STARTED_AT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_metrics_started_at\")";
 
-/// Number of cache-line-aligned per-worker shards for built-in HTTP metrics (`16`, power of two).
-pub(crate) const METRICS_SHARD_COUNT: usize = 16;
+/// Number of cache-line-aligned per-worker shards for metrics (`32`, power of two).
+pub(crate) const METRICS_SHARD_COUNT: usize = 32;
 
 /// Bitmask mapping worker IDs into `0..METRICS_SHARD_COUNT`.
 pub(crate) const METRICS_SHARD_MASK: usize = METRICS_SHARD_COUNT - 1;
+
+/// Number of `AtomicU64` slots packed into one 128-byte [`HistogramShardBlock`].
+pub(crate) const HISTOGRAM_BLOCK_SLOTS: usize = 16;
+
+/// Log2 of [`HISTOGRAM_BLOCK_SLOTS`] for shift-based block indexing.
+pub(crate) const HISTOGRAM_BLOCK_SHIFT: usize = 4;
+
+/// Bitmask indexing a slot within one [`HistogramShardBlock`].
+pub(crate) const HISTOGRAM_BLOCK_MASK: usize = HISTOGRAM_BLOCK_SLOTS - 1;
 
 /// Integer nanosecond upper bounds matching [`DEFAULT_LATENCY_BUCKETS`] for branchless hot-path bucketing.
 pub(crate) const DEFAULT_LATENCY_BUCKETS_NS: [u64; 12] = [

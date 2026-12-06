@@ -110,7 +110,7 @@ pub(crate) struct DigestIdentityHasher {
 }
 
 /// Cache-line-aligned replay cache shard avoiding false sharing across worker threads.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct ReplayShard {
     /// Per-shard mutex guarding the digest expiration table.
     pub(crate) map: Mutex<ReplayShardMap>,
@@ -166,7 +166,7 @@ pub struct ReplayNonceCache {
 #[derive(Clone)]
 pub struct WebhookVerifier {
     /// Precompiled endpoints sorted longest-prefix first.
-    pub(crate) endpoints: Arc<Vec<CompiledEndpoint>>,
+    pub(crate) endpoints: Arc<[CompiledEndpoint]>,
     /// 64-shard bounded replay-nonce cache.
     pub(crate) replay_cache: ReplayNonceCache,
     /// Prebuilt `401 Unauthorized` wire bytes.

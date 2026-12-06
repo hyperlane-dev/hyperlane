@@ -27,3 +27,9 @@ pub(crate) const ERR_INVALID_CRON: &str = "invalid 5-field cron expression";
 
 /// Error message for zero interval duration.
 pub(crate) const ERR_ZERO_INTERVAL: &str = "interval duration must be non-zero";
+
+/// Maximum job count for linear name lookup before switching to binary search.
+pub(crate) const LINEAR_METRICS_SEARCH_LIMIT: usize = 8;
+
+/// Threshold of tracked execution handles before pruning finished tasks.
+pub(crate) const ACTIVE_HANDLE_PRUNE_THRESHOLD: usize = 16;

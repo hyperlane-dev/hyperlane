@@ -137,7 +137,7 @@ pub(crate) fn status_has_no_body(status: usize) -> bool {
 /// - `String` - Normalized prefix.
 pub(crate) fn normalize_prefix(raw: &str) -> String {
     let trimmed: &str = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == ROOT_SLASH {
+    if trimmed.is_empty() {
         return ROOT_SLASH.to_owned();
     }
     if trimmed.starts_with('/') {

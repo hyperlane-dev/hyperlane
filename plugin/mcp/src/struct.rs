@@ -168,13 +168,6 @@ pub(crate) struct McpPromptsListResult<'a> {
     pub(crate) prompts: &'a [&'a McpPrompt],
 }
 
-/// Typed `resources/read` result wrapper.
-#[derive(Serialize)]
-pub(crate) struct McpResourceReadResult<'a> {
-    /// Single-element contents list.
-    pub(crate) contents: [&'a McpResourceContent; 1],
-}
-
 /// Cache-line padded session shard preventing false sharing across concurrent sessions.
 #[repr(align(64))]
 pub(crate) struct McpSessionShard {
@@ -212,6 +205,12 @@ pub(crate) struct RegisteredPrompt {
 /// Thread-safe registry of MCP tools, resources, prompts, and sharded active client sessions.
 #[derive(Clone)]
 pub struct McpRegistry {
+    /// Small linear cache of tools used when `tools.len() <= MCP_SMALL_REGISTRY_LIMIT` to skip hashing.
+    pub(crate) small_tools: Vec<(String, RegisteredTool)>,
+    /// Small linear cache of resources used when `resources.len() <= MCP_SMALL_REGISTRY_LIMIT` to skip hashing.
+    pub(crate) small_resources: Vec<(String, RegisteredResource)>,
+    /// Small linear cache of prompts used when `prompts.len() <= MCP_SMALL_REGISTRY_LIMIT` to skip hashing.
+    pub(crate) small_prompts: Vec<(String, RegisteredPrompt)>,
     /// Registered tools keyed by tool name (`XxHash3_64`).
     pub(crate) tools: HashMapXxHash3_64<String, RegisteredTool>,
     /// Registered resources keyed by resource URI (`XxHash3_64`).

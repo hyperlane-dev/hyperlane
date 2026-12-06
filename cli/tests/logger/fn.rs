@@ -16,6 +16,7 @@ fn test_logger_flush_is_a_noop() {
 
 #[test]
 fn test_logger_enabled_follows_max_level() {
+    let _guard: MutexGuard<'_, ()> = LOGGER_TEST_LOCK.lock().unwrap();
     set_max_level(LevelFilter::Info);
     let logger: Logger = Logger;
     let error_metadata: Metadata<'_> = Metadata::builder()
@@ -32,9 +33,48 @@ fn test_logger_enabled_follows_max_level() {
 
 #[test]
 fn test_logger_init_sets_max_level() {
-    Logger::init(LevelFilter::Warn);
-    assert_eq!(max_level(), LevelFilter::Warn);
+    let _guard: MutexGuard<'_, ()> = LOGGER_TEST_LOCK.lock().unwrap();
+    Logger::init(LevelFilter::Trace);
+    assert_eq!(max_level(), LevelFilter::Trace);
+    let logger: Logger = Logger;
+    for level in [
+        Level::Trace,
+        Level::Debug,
+        Level::Info,
+        Level::Warn,
+        Level::Error,
+    ] {
+        let record: Record<'_> = Record::builder()
+            .args(format_args!("msg"))
+            .level(level)
+            .target("hyperlane-cli")
+            .file(Some("file.rs"))
+            .line(Some(10))
+            .build();
+        Log::log(&logger, &record);
+    }
+    let fallback_mod: Record<'_> = Record::builder()
+        .args(format_args!("mod_only"))
+        .level(Level::Info)
+        .target("hyperlane-cli")
+        .module_path(Some("cli::mod"))
+        .build();
+    Log::log(&logger, &fallback_mod);
+    let fallback_target: Record<'_> = Record::builder()
+        .args(format_args!("target_only"))
+        .level(Level::Info)
+        .target("hyperlane-cli")
+        .build();
+    Log::log(&logger, &fallback_target);
     set_max_level(LevelFilter::Info);
+    print_help();
+    print_version();
+    let skipped: Record<'_> = Record::builder()
+        .args(format_args!("skipped"))
+        .level(Level::Trace)
+        .target("hyperlane-cli")
+        .build();
+    Log::log(&logger, &skipped);
 }
 
 #[test]

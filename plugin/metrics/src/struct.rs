@@ -1,10 +1,26 @@
 use super::*;
 
-/// Lock-free monotonically increasing 64-bit counter metric.
+/// Cache-line-aligned atomic counter stripe preventing cross-core false sharing.
+#[repr(align(128))]
 #[derive(Debug, Default)]
-pub struct Counter {
-    /// Atomic counter value.
+pub(crate) struct PaddedAtomicU64 {
+    /// Per-shard monotonic 64-bit counter value.
     pub(crate) value: AtomicU64,
+}
+
+/// Cache-line-aligned 128-byte block of 16 atomic 64-bit histogram slots.
+#[repr(align(128))]
+#[derive(Debug)]
+pub(crate) struct HistogramShardBlock {
+    /// Sixteen packed atomic 64-bit slots sharing one 128-byte cache line.
+    pub(crate) slots: [AtomicU64; HISTOGRAM_BLOCK_SLOTS],
+}
+
+/// Lock-free monotonically increasing 64-bit counter metric.
+#[derive(Debug)]
+pub struct Counter {
+    /// Cache-line-aligned per-worker counter stripes.
+    pub(crate) shards: Box<[PaddedAtomicU64; METRICS_SHARD_COUNT]>,
 }
 
 /// Lock-free signed 64-bit gauge metric that may increment or decrement.
@@ -21,12 +37,10 @@ pub struct Histogram {
     pub(crate) bounds: Box<[f64]>,
     /// Pre-formatted bound text slices matching `bounds` for fast Prometheus rendering.
     pub(crate) bound_labels: Box<[String]>,
-    /// Per-bucket observation counts (`bounds.len() + 1` including `+Inf`).
-    pub(crate) bucket_counts: Box<[AtomicU64]>,
-    /// Total count of all observations.
-    pub(crate) total_count: AtomicU64,
-    /// IEEE-754 `f64::to_bits` cumulative sum of observed values.
-    pub(crate) sum_bits: AtomicU64,
+    /// Number of 128-byte cache-line blocks allocated per worker shard.
+    pub(crate) shard_stride_blocks: usize,
+    /// Cache-line-aligned per-worker shard storage (`slot 0 = sum_bits`, `slots 1..=bounds.len()+1 = buckets`).
+    pub(crate) shard_blocks: Box<[HistogramShardBlock]>,
 }
 
 /// Registered custom counter entry with prebuilt Prometheus header text.
@@ -74,7 +88,7 @@ pub struct MetricsConfig {
 }
 
 /// Cache-line-aligned per-worker shard eliminating cross-core contention on built-in HTTP metrics.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct BuiltinMetricsShard {
     /// HTTP request counters partitioned by status class (`[1xx, 2xx, 3xx, 4xx, 5xx, other]`).
     pub(crate) status_class_counts: [AtomicU64; 6],
@@ -84,8 +98,6 @@ pub(crate) struct BuiltinMetricsShard {
     pub(crate) response_bytes_total: AtomicU64,
     /// Per-bucket latency observation counts (`12` finite bounds plus `+Inf`).
     pub(crate) duration_buckets: [AtomicU64; 13],
-    /// Total latency observations recorded on this shard.
-    pub(crate) duration_count: AtomicU64,
     /// Cumulative observed latency in integer nanoseconds on this shard.
     pub(crate) duration_nanos_sum: AtomicU64,
 }

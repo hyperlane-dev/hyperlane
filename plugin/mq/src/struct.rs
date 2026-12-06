@@ -109,8 +109,8 @@ pub(crate) struct InFlightEntry {
     pub(crate) group_idx: usize,
     /// Delivery attempt count recorded for this lease.
     pub(crate) attempts: u32,
-    /// Leased message handle (zero-clone [`Arc`] when fanned out across multiple groups).
-    pub(crate) message: QueuedMessage,
+    /// Leased message handle avoiding redundant topic/header copies on single-group delivery.
+    pub(crate) message: InFlightMessage,
 }
 
 /// Per-topic mutable state independently locked inside a [`TopicBroker`].
@@ -123,8 +123,8 @@ pub(crate) struct TopicBrokerState {
     pub(crate) explicit_groups: Vec<usize>,
     /// Dense slot index of [`DEFAULT_MQ_GROUP`] used when `explicit_groups` is empty, or [`MQ_GROUP_UNSET`].
     pub(crate) default_group_idx: usize,
-    /// Inline single-entry in-flight slot bypassing `in_flight` map probes when concurrency is one.
-    pub(crate) fast_in_flight: Option<(u64, InFlightEntry)>,
+    /// Inline single-entry in-flight slot `(receipt_id, visible_after_ms, entry)` bypassing `in_flight` and `deadlines`.
+    pub(crate) fast_in_flight: Option<(u64, u64, InFlightEntry)>,
     /// Active leased deliveries keyed by `receipt_id`.
     pub(crate) in_flight: FnvHashMap<u64, InFlightEntry>,
     /// Monotonic FIFO queue of `(visible_after_mono_ms, receipt_id)` for `O(1)` lease expiry and front-pruning.
@@ -157,6 +157,8 @@ pub(crate) struct InMemoryBrokerInner {
     pub(crate) next_receipt_seq: AtomicU64,
     /// Monotonic dense topic identifier allocator.
     pub(crate) next_topic_id: AtomicU32,
+    /// Inline lock-free cache of the first created topic avoiding an extra indirection on hot paths.
+    pub(crate) primary_topic: OnceLock<Arc<TopicBroker>>,
     /// 64-way sharded topic table isolating contention per topic.
     pub(crate) topic_shards: Box<[TopicShard; MQ_SHARD_COUNT]>,
     /// Lock-free O(1) topic lookup table indexed by `topic_id` for `ack`/`nack`.
@@ -170,6 +172,24 @@ pub(crate) struct InMemoryBrokerInner {
 pub struct InMemoryBroker {
     /// Shared sharded broker state.
     pub(crate) inner: Arc<InMemoryBrokerInner>,
+}
+
+/// Compact single-group in-flight message backup omitting the redundant topic string.
+pub(crate) struct InFlightBackup {
+    /// Broker-assigned message identifier.
+    pub(crate) id: u64,
+    /// Optional routing key.
+    pub(crate) key: Option<String>,
+    /// Raw payload bytes retained for requeue or DLQ on nack/timeout.
+    pub(crate) payload: BackupPayload,
+    /// Optional non-empty metadata headers stored flat to avoid 48-byte `HashMap` overhead when empty.
+    pub(crate) headers: Vec<(String, String)>,
+    /// Maximum attempts permitted before moving to DLQ.
+    pub(crate) max_retries: u32,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub(crate) created_at_ms: u64,
+    /// Optional expiration timestamp in Unix epoch milliseconds.
+    pub(crate) expires_at_ms: Option<u64>,
 }
 
 /// Process-wide [`MqPlugin`] registry storing [`MqConfig`], an [`InMemoryBroker`], and an optional custom [`MessageBroker`].

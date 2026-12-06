@@ -67,7 +67,7 @@ use std::{
     slice,
     str::from_utf8_unchecked,
     sync::{
-        Mutex, MutexGuard, OnceLock, RwLock,
+        Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -85,7 +85,8 @@ use {
     http_type::{
         BodyPart, CLOSE, COMMA_U8, CONNECT, CONNECTION, COOKIE, CookieBuilder, DEFAULT_HTTP_PATH,
         DELETE, GET, HEAD, HTTP_VERSION_1_0, HTTP_VERSION_1_1, HTTP_VERSION_2, KEEP_ALIVE, OPTIONS,
-        PATCH, POINT_U8, POST, PUT, QUERY_U8, ROOT_PATH_U8, SET_COOKIE, TRACE, ZERO_STR_U8, tokio,
+        PATCH, POINT_U8, POST, PUT, QUERY_U8, ROOT_PATH_U8, SET_COOKIE, TRACE, ZERO_STR_U8,
+        tokio::{self, time::error::Elapsed},
     },
     rustls::client::Resumption,
     rustls_pki_types::{CertificateDer, pem::PemObject},

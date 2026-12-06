@@ -26,7 +26,12 @@ use std::arch::aarch64::{
     vld1q_u64, vmlal_u32, vmovn_u64, vmull_u32, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
     vreinterpretq_u64_u32, vshlq_n_u64, vshrn_n_u64, vshrq_n_u64, vst1q_u64,
 };
-use std::{collections::VecDeque, hash::Hasher, str::from_utf8, sync::OnceLock};
+use std::{
+    collections::VecDeque,
+    hash::Hasher,
+    str::{from_utf8, from_utf8_unchecked},
+    sync::OnceLock,
+};
 
 use {
     http_compress::{Compress, XxHash3_64},

@@ -31,4 +31,4 @@ use std::{
     time::Duration,
 };
 
-use hyperlane::{ServerConfig, ServerProtocol, TlsConfig};
+use hyperlane::{HashMapXxHash3_64, ServerConfig, ServerProtocol, TlsConfig, hash_map_xx_hash3_64};

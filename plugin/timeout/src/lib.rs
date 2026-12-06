@@ -21,6 +21,7 @@ pub(crate) use r#static::*;
 
 use std::{
     cmp::Reverse,
+    collections::HashMap,
     error::Error,
     fmt::{self, Display, Formatter},
     future::Future,

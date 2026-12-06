@@ -494,19 +494,16 @@ impl Parse for MultiCookiesData {
     ///
     /// - `Result<Self>` - The parsed MultiCookiesData, or an error for invalid input.
     fn parse(input: ParseStream) -> Result<Self> {
-        let mut variables: Vec<Ident> = Vec::new();
-        loop {
-            let variable: Ident = input.parse()?;
-            variables.push(variable);
-            if input.is_empty() {
-                break;
-            }
+        let first: Ident = input.parse()?;
+        let mut rest: Vec<Ident> = Vec::new();
+        while !input.is_empty() {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
                 break;
             }
+            rest.push(input.parse()?);
         }
-        Ok(MultiCookiesData { variables })
+        Ok(MultiCookiesData { first, rest })
     }
 }
 

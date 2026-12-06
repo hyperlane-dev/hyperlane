@@ -331,3 +331,189 @@ fn response_redirect_uses_exact_location_header() {
         ))
     );
 }
+
+#[test]
+fn test_chunked_decoder_and_parser_edge_branches() {
+    let dec_empty: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(dec_empty.has_trailing(0));
+    assert!(dec_empty.into_decoded().is_err());
+    let mut dec_done: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(dec_done.advance(b"0\r\n\r\n").unwrap());
+    assert!(dec_done.advance(b"0\r\n\r\n").unwrap());
+    assert!(!dec_done.has_trailing(5));
+    assert!(dec_done.has_trailing(6));
+    assert_eq!(dec_done.into_decoded().unwrap(), b"");
+    let mut dec_partial: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(!dec_partial.advance(b"5\r\nab").unwrap());
+    let mut dec_oversize_trailer: ChunkedDecoder = ChunkedDecoder::new();
+    let mut huge_trailer: Vec<u8> = b"0\r\n".to_vec();
+    huge_trailer.resize(MAX_RESPONSE_HEAD_BYTES + 10, b'x');
+    assert!(dec_oversize_trailer.advance(&huge_trailer).is_err());
+    let mut dec_oversize_body: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(dec_oversize_body.advance(b"1\r\na\r\n4000000\r\n").is_err());
+    assert_eq!(
+        split_whitespace(b"left right"),
+        vec![b"left".as_slice(), b"right".as_slice()]
+    );
+    assert_eq!(chunked_body_end_with_len(b"").unwrap(), None);
+    assert_eq!(chunked_body_end_with_len(b"1a").unwrap(), None);
+    assert_eq!(chunked_body_end_with_len(b"1\r\nx\r\n").unwrap(), None);
+    assert!(chunked_body_end_with_len(&huge_trailer).is_err());
+    assert!(chunked_body_end_with_len(b"1\r\nx\r\n4000000\r\n").is_err());
+    assert_eq!(find_double_crlf(b"a\nb\r\n\rX\r\n\r\n", 0), Some(7));
+    assert_eq!(find_crlf(b"abc\n", 0), None);
+    assert!(validate_header_block(b"HTTP/1.1 200 OK\r\nNoColon\r\n\r\n", b"", true).is_err());
+    assert!(
+        validate_header_block(
+            b"HTTP/1.1 200 OK\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n",
+            b"x-dup",
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(
+        validate_header_block(b"X-Key: val", b"x-key", false).unwrap(),
+        Some(b"val".as_slice())
+    );
+    for bad in [
+        b"NOPE/1.1 200 OK\r\n\r\n".as_slice(),
+        b"HTTP/1.1X200 OK\r\n\r\n".as_slice(),
+        b"HTTP/1.1 999 Bad\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200XOK\r\n\r\n".as_slice(),
+        b"http/1.1 200 OK\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nNoColon\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nX-Val: \x00\r\n\r\n".as_slice(),
+        b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n".as_slice(),
+    ] {
+        assert!(parse_response_headers(bad, false).is_err(), "{bad:?}");
+    }
+    let overflow_cl_head: String =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+    assert!(parse_response_headers(overflow_cl_head.as_bytes(), false).is_err());
+    assert!(
+        parse_final_response_head(overflow_cl_head.as_bytes(), overflow_cl_head.len(), false)
+            .is_err()
+    );
+    assert_eq!(
+        parse_response_headers(b"HTTP/1.1 200 OK\r\nX-A: 1", false).unwrap(),
+        Some((ResponseFraming::Close, None))
+    );
+    assert_eq!(
+        parse_response_headers(b"HTTP/1.1 200 OK\r\n", false).unwrap(),
+        Some((ResponseFraming::Close, None))
+    );
+    assert_eq!(
+        parse_response_headers(
+            b"HTTP/1.1 200 OK\r\nLocation: /ignored\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            true
+        )
+        .unwrap(),
+        Some((ResponseFraming::Fixed(0), None))
+    );
+    for bodyless in [
+        b"HTTP/1.1 101 Switching Protocols\r\n\r\n".as_slice(),
+        b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
+        b"HTTP/1.1 205 Reset Content\r\n\r\n".as_slice(),
+        b"HTTP/1.1 304 Not Modified\r\n\r\n".as_slice(),
+    ] {
+        assert_eq!(
+            parse_response_headers(bodyless, false).unwrap(),
+            Some((ResponseFraming::Fixed(0), None))
+        );
+    }
+    assert_eq!(
+        parse_response_headers(b"HTTP/1.1 100 Continue\r\n\r\n", false).unwrap(),
+        None
+    );
+    for bad_final in [
+        b"NOPE/1.1 200 OK\r\n\r\n".as_slice(),
+        b"HTTP/1.1X200 OK\r\n\r\n".as_slice(),
+        b"HTTP/1.1 999 Bad\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200XOK\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\n: val\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nNoColon\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+            .as_slice(),
+        b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n".as_slice(),
+    ] {
+        assert!(
+            parse_final_response_head(bad_final, bad_final.len(), false).is_err(),
+            "{bad_final:?}"
+        );
+    }
+    let no_crlf_head: ParsedFinalHead = parse_final_response_head(b"HTTP/1.2 200 OK", 15, false)
+        .unwrap()
+        .unwrap();
+    assert!(no_crlf_head.version.is_unknown());
+    assert!(no_crlf_head.headers.is_empty());
+    let no_trail_crlf: ParsedFinalHead =
+        parse_final_response_head(b"HTTP/1.0 200 \r\nConnection: keep-alive, upgrade\r\nX-Empty:\r\nX-Utf8: caf\xc3\xa9\r\nX-Raw: \xff\r\nContent-Length: 0", 110, false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(no_trail_crlf.version, HttpVersion::Http1_0);
+    assert_eq!(no_trail_crlf.reason_phrase, "Unknown");
+    assert!(no_trail_crlf.allows_keep_alive);
+    assert_eq!(
+        no_trail_crlf.headers.get("x-utf8").map(String::as_str),
+        Some("café")
+    );
+    assert!(!no_trail_crlf.headers.contains_key("x-raw"));
+    let h10_close: ParsedFinalHead = parse_final_response_head(
+        b"HTTP/1.0 200 Bad  Gateway\r\nContent-Length: 0\r\n\r\n",
+        48,
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(h10_close.reason_phrase, "Bad Gateway");
+    assert!(!h10_close.allows_keep_alive);
+    let tab_reason_head: ParsedFinalHead =
+        parse_final_response_head(b"HTTP/1.1 205 Bad\tGateway\r\n\r\n", 28, false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(tab_reason_head.reason_phrase, "Bad Gateway");
+    assert_eq!(tab_reason_head.framing, ResponseFraming::Fixed(0));
+    let switching_head: ParsedFinalHead =
+        parse_final_response_head(b"HTTP/1.1 101 \xff\r\n\r\n", 18, false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(switching_head.reason_phrase, "\u{fffd}");
+    assert_eq!(switching_head.framing, ResponseFraming::Fixed(0));
+    assert!(
+        parse_final_response_head(
+            b"HTTP/1.1 100 Continue\r\nConnection: keep-alive\r\n\r\n",
+            49,
+            false
+        )
+        .unwrap()
+        .is_none()
+    );
+    let mut huge_complete: Vec<u8> = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+    huge_complete.resize(MAX_RESPONSE_HEAD_BYTES + 10, b'a');
+    huge_complete.extend_from_slice(b"\r\n\r\n");
+    let mut interim: usize = 0;
+    assert!(find_parsed_final_head(&mut huge_complete, 0, false, &mut interim).is_err());
+    let mut huge_incomplete: Vec<u8> = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+    huge_incomplete.resize(MAX_RESPONSE_HEAD_BYTES + 10, b'a');
+    assert!(find_parsed_final_head(&mut huge_incomplete, 0, false, &mut interim).is_err());
+    let non_matching_len_hdrs: &[u8] =
+        b"HTTP/1.1 302 Found\r\nX-Fourteen-Chr: 1\r\nX-Seventeen-Chars: 2\r\nX-Eight8: 3\r\nContent-Length: 0\r\n\r\n";
+    let parsed_non_match: ParsedFinalHead =
+        parse_final_response_head(non_matching_len_hdrs, non_matching_len_hdrs.len(), false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(parsed_non_match.redirect_url, None);
+    assert_eq!(
+        parsed_non_match
+            .headers
+            .get("x-fourteen-chr")
+            .map(String::as_str),
+        Some("1")
+    );
+}

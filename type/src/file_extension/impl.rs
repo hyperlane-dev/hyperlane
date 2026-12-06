@@ -2217,7 +2217,6 @@ impl FromStr for FileExtension {
             FILE_EXTENSION_YANG => Ok(Self::FileExtensionYang),
             FILE_EXTENSION_YIN => Ok(Self::FileExtensionYin),
             FILE_EXTENSION_Z => Ok(Self::FileExtensionZ),
-            FILE_EXTENSION_Z_UPPERCASEE => Ok(Self::FileExtensionZUppercasee),
             FILE_EXTENSION_Z1 => Ok(Self::FileExtensionZ1),
             FILE_EXTENSION_Z2 => Ok(Self::FileExtensionZ2),
             FILE_EXTENSION_Z3 => Ok(Self::FileExtensionZ3),

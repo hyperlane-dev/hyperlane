@@ -26,12 +26,12 @@ pub struct ParsedOperation {
 }
 
 /// Arguments and variables passed to a [`GraphqlResolver`].
-#[derive(Clone, Debug, Getter)]
+#[derive(Clone, Debug)]
 pub struct GraphqlFieldArgs {
-    /// Resolved field arguments from the selection.
-    pub(crate) arguments: BTreeMap<String, Value>,
-    /// Top-level variables supplied by the HTTP request.
-    pub(crate) variables: Map<String, Value>,
+    /// Shared resolved field arguments from the selection.
+    pub(crate) arguments: Arc<BTreeMap<String, Value>>,
+    /// Shared top-level variables supplied by the HTTP request.
+    pub(crate) variables: Arc<Map<String, Value>>,
 }
 
 /// Inbound GraphQL-over-HTTP JSON request envelope.
@@ -90,6 +90,57 @@ pub struct FnGraphqlResolver<F> {
     pub(crate) func: F,
 }
 
+/// Cached field selection template reused across repeated executions of the same GraphQL query.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedFieldSelection {
+    /// Optional response key alias (`alias: name`).
+    pub(crate) alias: Option<String>,
+    /// Canonical schema field name.
+    pub(crate) name: String,
+    /// Precomputed JSON response key (alias when present, otherwise field name).
+    pub(crate) response_key: String,
+    /// Prebuilt immutable argument map when `dynamic_arguments` is empty.
+    pub(crate) static_arguments: Arc<BTreeMap<String, Value>>,
+    /// Raw argument templates when at least one argument references a `$variable`.
+    pub(crate) dynamic_arguments: Vec<(String, CachedArgValue)>,
+    /// Nested sub-field selection templates.
+    pub(crate) sub_fields: Vec<CachedFieldSelection>,
+    /// `true` when two or more sibling sub-fields share the same schema field name.
+    pub(crate) has_duplicate_sub_names: bool,
+}
+
+/// Cached parsed GraphQL operation template shared via `Arc` across concurrent requests.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedOperation {
+    /// Operation kind (`Query` or `Mutation`).
+    pub(crate) kind: OperationKind,
+    /// Optional operation name.
+    pub(crate) name: Option<String>,
+    /// Root field selection templates.
+    pub(crate) selections: Vec<CachedFieldSelection>,
+}
+
+/// Interior map and FIFO eviction queue protected by one shard lock in [`GraphqlAstCache`].
+pub(crate) struct AstCacheShardState {
+    /// Cached query templates keyed by exact GraphQL query text.
+    pub(crate) map: HashMapXxHash3_64<String, Arc<CachedOperation>>,
+    /// Insertion order queue bounding memory usage in `O(1)`.
+    pub(crate) order: VecDeque<String>,
+}
+
+/// Cache-line-padded shard storing bounded parsed GraphQL AST templates.
+#[repr(align(64))]
+pub(crate) struct AstCacheShard {
+    /// Read-write lock guarding this shard's parsed query cache.
+    pub(crate) state: RwLock<AstCacheShardState>,
+}
+
+/// Thread-safe bounded sharded cache of parsed GraphQL AST templates.
+pub(crate) struct GraphqlAstCache {
+    /// Fixed array of lock-striped shards.
+    pub(crate) shards: Box<[AstCacheShard; GRAPHQL_AST_CACHE_SHARDS]>,
+}
+
 /// Compiled GraphQL schema and execution engine backing [`GraphqlHook`].
 pub struct GraphqlPlugin {
     /// Retained configuration.
@@ -98,6 +149,8 @@ pub struct GraphqlPlugin {
     pub(crate) queries: HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>>,
     /// `XxHash3_64` map of root `Mutation` resolvers.
     pub(crate) mutations: HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>>,
+    /// Thread-safe sharded AST cache avoiding re-parsing repeated queries.
+    pub(crate) ast_cache: GraphqlAstCache,
 }
 
 /// Opt-in request middleware handling GraphQL-over-HTTP `POST` and `GET` requests.

@@ -10,6 +10,6 @@ pub(crate) static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(crate) static TRACE_SEED: OnceLock<u64> = OnceLock::new();
 
 thread_local! {
-    /// Per-thread monotonic sequence slice avoiding cross-core atomic cache-line contention.
-    pub(crate) static LOCAL_TRACE_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Per-thread xoroshiro128++ PRNG state eliminating global atomic and `OnceLock` loads on ID minting.
+    pub(crate) static LOCAL_TRACE_RNG: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }

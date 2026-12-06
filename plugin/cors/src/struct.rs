@@ -31,6 +31,10 @@ pub struct CompiledCors {
     pub(crate) exact_small: Option<Box<[String]>>,
     /// `true` when `AllowOrigin::Any` and `!allow_credentials` (always emits `"*"`).
     pub(crate) is_any_wildcard: bool,
+    /// Cached flag indicating whether `Access-Control-Allow-Credentials: true` is emitted.
+    pub(crate) allow_credentials: bool,
+    /// Cached flag indicating whether private-network preflight requests are approved.
+    pub(crate) allow_private_network: bool,
     /// Pre-joined `Access-Control-Allow-Methods` value (pre-validated for HTTP field-value safety).
     pub(crate) methods_header: String,
     /// `true` when preflight `Access-Control-Allow-Headers` mirrors incoming `Access-Control-Request-Headers`.

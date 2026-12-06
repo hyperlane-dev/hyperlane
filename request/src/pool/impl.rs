@@ -236,9 +236,10 @@ impl<T> StripedH1Pool<T> {
             stripes,
             non_empty_mask,
         } = self;
-        let Ok(mut stripe) = stripes[stripe_idx].lock.lock() else {
-            return None;
-        };
+        let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = stripes[stripe_idx]
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if stripe.total == 0 {
             non_empty_mask.fetch_and(!(1u64 << stripe_idx), Ordering::Release);
             return None;
@@ -335,10 +336,10 @@ impl<T> StripedH1Pool<T> {
         }
         let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = match locked {
             Some(guard) => guard,
-            None => match stripes[pref].lock.lock() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            },
+            None => stripes[pref]
+                .lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         };
         let ttl: Duration = Duration::from_secs(POOL_IDLE_TTL_SECS);
         let now: Instant = Instant::now();
@@ -368,7 +369,7 @@ impl<T> StripedH1Pool<T> {
                 lookup.host,
                 lookup.port,
                 lookup.proxy,
-                lookup.roots,
+                lookup.root_fp,
                 lookup.sync_timeout_ms,
             );
             entries.push((key, VecDeque::with_capacity(4)));
@@ -410,11 +411,14 @@ impl<T> StripedH1Pool<T> {
     pub(crate) fn contains_port(&self, port: u16) -> bool {
         let Self { stripes, .. } = self;
         for stripe_lock in stripes {
-            if let Ok(stripe) = stripe_lock.lock.lock()
-                && stripe
-                    .entries
-                    .iter()
-                    .any(|(k, _): &(PoolKey, VecDeque<PooledConn<T>>)| k.port == port)
+            let stripe: MutexGuard<'_, H1PoolStripe<T>> = stripe_lock
+                .lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if stripe
+                .entries
+                .iter()
+                .any(|(k, _): &(PoolKey, VecDeque<PooledConn<T>>)| k.port == port)
             {
                 return true;
             }
@@ -434,12 +438,14 @@ impl<T> StripedH1Pool<T> {
             stripes,
             non_empty_mask,
         } = self;
-        if let Ok(mut stripe) = stripes[0].lock.lock() {
-            let mut queue: VecDeque<PooledConn<T>> = VecDeque::new();
-            queue.push_back(conn);
-            stripe.entries.push((key, queue));
-            stripe.total += 1;
-            non_empty_mask.fetch_or(1u64, Ordering::Release);
-        }
+        let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = stripes[0]
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut queue: VecDeque<PooledConn<T>> = VecDeque::new();
+        queue.push_back(conn);
+        stripe.entries.push((key, queue));
+        stripe.total += 1;
+        non_empty_mask.fetch_or(1u64, Ordering::Release);
     }
 }

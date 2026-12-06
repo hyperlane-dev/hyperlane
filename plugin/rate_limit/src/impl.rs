@@ -342,40 +342,35 @@ impl BucketEntry {
         let Self { primary, .. } = self;
         self.touch_last_seen(now_ns, last_seen_step_ns);
         let max_tat: u64 = now_ns.saturating_add(burst_tolerance_ns);
-        let mut observed: u64 = primary.load(Ordering::Relaxed);
-        loop {
+        let mut out_tat: u64 = 0;
+        match primary.try_update(Ordering::Relaxed, Ordering::Relaxed, |observed: u64| {
             let base: u64 = observed.max(now_ns);
             let next_tat: u64 = base.saturating_add(emission_interval_ns);
-            if next_tat > max_tat {
-                let wait_ns: u64 = next_tat.saturating_sub(max_tat);
+            out_tat = next_tat;
+            (next_tat <= max_tat).then_some(next_tat)
+        }) {
+            Ok(_) => {
+                let headroom_ns: u64 = max_tat.saturating_sub(out_tat);
+                let remaining: u64 = emission_div.div(headroom_ns);
+                let reset_ns: u64 = out_tat.saturating_sub(now_ns);
+                RateLimitDecision {
+                    allowed: true,
+                    limit,
+                    remaining,
+                    reset_after_secs: ceil_nanos_to_secs(reset_ns),
+                    retry_after_secs: 0,
+                }
+            }
+            Err(observed) => {
+                let wait_ns: u64 = out_tat.saturating_sub(max_tat);
                 let reset_ns: u64 = observed.saturating_sub(now_ns);
-                return RateLimitDecision {
+                RateLimitDecision {
                     allowed: false,
                     limit,
                     remaining: 0,
                     reset_after_secs: ceil_nanos_to_secs(reset_ns),
                     retry_after_secs: ceil_nanos_to_secs(wait_ns).max(1),
-                };
-            }
-            match primary.compare_exchange_weak(
-                observed,
-                next_tat,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    let headroom_ns: u64 = max_tat.saturating_sub(next_tat);
-                    let remaining: u64 = emission_div.div(headroom_ns);
-                    let reset_ns: u64 = next_tat.saturating_sub(now_ns);
-                    return RateLimitDecision {
-                        allowed: true,
-                        limit,
-                        remaining,
-                        reset_after_secs: ceil_nanos_to_secs(reset_ns),
-                        retry_after_secs: 0,
-                    };
                 }
-                Err(actual) => observed = actual,
             }
         }
     }
@@ -412,42 +407,32 @@ impl BucketEntry {
         let reset_secs: u64 = ceil_nanos_to_secs(reset_ns).max(1);
         if limit <= FIXED_WIN_COUNT_MASK && current_win <= FIXED_WIN_COUNT_MASK {
             let win_prefix: u64 = current_win << FIXED_WIN_PACK_SHIFT;
-            let mut packed: u64 = primary.load(Ordering::Relaxed);
-            loop {
+            let mut out_count: u64 = 0;
+            return match primary.try_update(Ordering::Relaxed, Ordering::Relaxed, |packed: u64| {
                 let cur_count: u64 = if (packed >> FIXED_WIN_PACK_SHIFT) == current_win {
                     packed & FIXED_WIN_COUNT_MASK
                 } else {
                     0
                 };
-                if cur_count >= limit {
-                    return RateLimitDecision {
-                        allowed: false,
-                        limit,
-                        remaining: 0,
-                        reset_after_secs: reset_secs,
-                        retry_after_secs: reset_secs,
-                    };
-                }
-                let next_count: u64 = cur_count + 1;
-                let next_packed: u64 = win_prefix | next_count;
-                match primary.compare_exchange_weak(
-                    packed,
-                    next_packed,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        return RateLimitDecision {
-                            allowed: true,
-                            limit,
-                            remaining: limit.saturating_sub(next_count),
-                            reset_after_secs: reset_secs,
-                            retry_after_secs: 0,
-                        };
-                    }
-                    Err(actual) => packed = actual,
-                }
-            }
+                let next_count: u64 = cur_count.wrapping_add(1);
+                out_count = next_count;
+                (cur_count < limit).then_some(win_prefix | next_count)
+            }) {
+                Ok(_) => RateLimitDecision {
+                    allowed: true,
+                    limit,
+                    remaining: limit.saturating_sub(out_count),
+                    reset_after_secs: reset_secs,
+                    retry_after_secs: 0,
+                },
+                Err(_) => RateLimitDecision {
+                    allowed: false,
+                    limit,
+                    remaining: 0,
+                    reset_after_secs: reset_secs,
+                    retry_after_secs: reset_secs,
+                },
+            };
         }
         let observed_win: u64 = primary.load(Ordering::Acquire);
         if observed_win != current_win
@@ -469,29 +454,23 @@ impl BucketEntry {
                 retry_after_secs: 0,
             };
         }
-        let mut cur: u64 = counter.load(Ordering::Relaxed);
-        loop {
-            if cur >= limit {
-                return RateLimitDecision {
-                    allowed: false,
-                    limit,
-                    remaining: 0,
-                    reset_after_secs: reset_secs,
-                    retry_after_secs: reset_secs,
-                };
-            }
-            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => {
-                    return RateLimitDecision {
-                        allowed: true,
-                        limit,
-                        remaining: limit.saturating_sub(cur + 1),
-                        reset_after_secs: reset_secs,
-                        retry_after_secs: 0,
-                    };
-                }
-                Err(actual) => cur = actual,
-            }
+        match counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur: u64| {
+            (cur < limit).then_some(cur.wrapping_add(1))
+        }) {
+            Ok(prev) => RateLimitDecision {
+                allowed: true,
+                limit,
+                remaining: limit.saturating_sub(prev + 1),
+                reset_after_secs: reset_secs,
+                retry_after_secs: 0,
+            },
+            Err(_) => RateLimitDecision {
+                allowed: false,
+                limit,
+                remaining: 0,
+                reset_after_secs: reset_secs,
+                retry_after_secs: reset_secs,
+            },
         }
     }
 }
@@ -530,7 +509,9 @@ impl ShardedRateLimiter {
                 window_ns,
                 window_div,
                 last_seen_step_ns,
-                key_count: AtomicUsize::new(0),
+                key_count: PaddedAtomicUsize {
+                    value: AtomicUsize::new(0),
+                },
                 shards,
             }),
         }
@@ -543,7 +524,7 @@ impl ShardedRateLimiter {
     /// - `usize` - Active tracked key count.
     pub fn tracked_keys(&self) -> usize {
         let Self { inner } = self;
-        inner.key_count.load(Ordering::Relaxed)
+        inner.key_count.value.load(Ordering::Relaxed)
     }
 
     /// Evaluates one decision against `entry` using the configured lock-free algorithm.
@@ -610,7 +591,7 @@ impl ShardedRateLimiter {
     ///
     /// - `bool` - `true` when the bucket must not be evicted.
     #[inline(always)]
-    fn is_entry_live(
+    pub(crate) fn is_entry_live(
         &self,
         entry: &BucketEntry,
         now_ns: u64,
@@ -637,6 +618,36 @@ impl ShardedRateLimiter {
         }
     }
 
+    /// Evicts expired entries from a single shard under a write lock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&RateLimitShard` - Target shard to sweep.
+    /// - `u64` - Current timestamp in nanoseconds since limiter epoch.
+    /// - `u64` - Precomputed staleness cutoff timestamp.
+    /// - `u64` - Current fixed-window identifier (`0` for GCRA).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of stale entries evicted from this shard.
+    #[inline(always)]
+    pub(crate) fn purge_shard_write(
+        &self,
+        shard: &RateLimitShard,
+        now_ns: u64,
+        stale_cutoff: u64,
+        current_win: u64,
+    ) -> usize {
+        let Ok(mut map) = shard.map.write() else {
+            return 0;
+        };
+        let before: usize = map.len();
+        map.retain(|_: &String, entry: &mut BucketEntry| {
+            self.is_entry_live(entry, now_ns, stale_cutoff, current_win)
+        });
+        before.saturating_sub(map.len())
+    }
+
     /// Evaluates one request against `key` under a write lock when the key is absent from the read fast path.
     ///
     /// # Arguments
@@ -649,7 +660,7 @@ impl ShardedRateLimiter {
     ///
     /// - `Option<RateLimitDecision>` - Decision once inserted or found, or `None` when capacity is full.
     #[cold]
-    fn check_or_insert_slow(
+    pub(crate) fn check_or_insert_slow(
         &self,
         key: &str,
         idx: usize,
@@ -657,7 +668,7 @@ impl ShardedRateLimiter {
     ) -> Option<RateLimitDecision> {
         let Self { inner } = self;
         let max_keys: usize = inner.policy.get_max_keys();
-        if inner.key_count.load(Ordering::Relaxed) >= max_keys {
+        if inner.key_count.value.load(Ordering::Relaxed) >= max_keys {
             let _: usize = self.purge_expired();
         }
         let mut write_map: RwLockWriteGuard<'_, RateLimitShardMap> =
@@ -665,7 +676,7 @@ impl ShardedRateLimiter {
         if let Some(existing) = write_map.get(key) {
             return Some(self.eval_entry(existing, now_ns));
         }
-        if inner.key_count.load(Ordering::Relaxed) >= max_keys {
+        if inner.key_count.value.load(Ordering::Relaxed) >= max_keys {
             let stale_cutoff: u64 = self.stale_cutoff_ns(now_ns);
             let current_win: u64 = inner.window_div.div(now_ns).saturating_add(1);
             let before: usize = write_map.len();
@@ -674,16 +685,16 @@ impl ShardedRateLimiter {
             });
             let removed: usize = before.saturating_sub(write_map.len());
             if removed > 0 {
-                inner.key_count.fetch_sub(removed, Ordering::Relaxed);
+                inner.key_count.value.fetch_sub(removed, Ordering::Relaxed);
             }
-            if inner.key_count.load(Ordering::Relaxed) >= max_keys {
+            if inner.key_count.value.load(Ordering::Relaxed) >= max_keys {
                 return None;
             }
         }
         let entry: BucketEntry = BucketEntry::new(now_ns);
         let decision: RateLimitDecision = self.eval_entry(&entry, now_ns);
         write_map.insert(key.to_owned(), entry);
-        inner.key_count.fetch_add(1, Ordering::Relaxed);
+        inner.key_count.value.fetch_add(1, Ordering::Relaxed);
         Some(decision)
     }
 
@@ -757,16 +768,10 @@ impl RateLimitStore for ShardedRateLimiter {
             if !needs_evict {
                 continue;
             }
-            if let Ok(mut map) = shard.map.write() {
-                let before: usize = map.len();
-                map.retain(|_: &String, entry: &mut BucketEntry| {
-                    self.is_entry_live(entry, now_ns, stale_cutoff, current_win)
-                });
-                evicted += before.saturating_sub(map.len());
-            }
+            evicted += self.purge_shard_write(shard, now_ns, stale_cutoff, current_win);
         }
         if evicted > 0 {
-            inner.key_count.fetch_sub(evicted, Ordering::Relaxed);
+            inner.key_count.value.fetch_sub(evicted, Ordering::Relaxed);
         }
         evicted
     }
@@ -902,6 +907,68 @@ impl KeyExtractor for PathAndIpKeyExtractor {
 
 /// Inherent implementation of [`RateLimitPlugin`].
 impl RateLimitPlugin {
+    /// Initializes `slot` once with the default 64-shard limiter and client-IP extractor.
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Destination singleton slot.
+    /// - `RateLimitPolicy` - Quota and algorithm policy.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin.
+    pub(crate) fn init_in(slot: &OnceLock<Self>, policy: RateLimitPolicy) -> &Self {
+        let limiter: ShardedRateLimiter = ShardedRateLimiter::new(policy.clone());
+        let store: Arc<dyn RateLimitStore> = Arc::new(limiter.clone());
+        let expected_limit: u64 = match policy.get_algorithm() {
+            RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
+            RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
+        };
+        let preformatted_limit: String = expected_limit.to_string();
+        let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
+        slot.get_or_init(|| Self {
+            policy,
+            store,
+            fast_store: Some(limiter),
+            preformatted_limit,
+            expected_limit,
+            key_extractor,
+        })
+    }
+
+    /// Initializes `slot` once with custom [`RateLimitStore`] and [`KeyExtractor`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Destination singleton slot.
+    /// - `RateLimitPolicy` - Quota header and exempt-path policy.
+    /// - `Arc<dyn RateLimitStore>` - Custom or distributed backend store.
+    /// - `Arc<dyn KeyExtractor>` - Custom partition key extractor.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin.
+    pub(crate) fn init_custom_in(
+        slot: &OnceLock<Self>,
+        policy: RateLimitPolicy,
+        store: Arc<dyn RateLimitStore>,
+        key_extractor: Arc<dyn KeyExtractor>,
+    ) -> &Self {
+        let expected_limit: u64 = match policy.get_algorithm() {
+            RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
+            RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
+        };
+        let preformatted_limit: String = expected_limit.to_string();
+        slot.get_or_init(|| Self {
+            policy,
+            store,
+            fast_store: None,
+            preformatted_limit,
+            expected_limit,
+            key_extractor,
+        })
+    }
+
     /// Initializes the global [`RateLimitPlugin`] with the default 64-shard limiter and client-IP extractor.
     ///
     /// # Arguments
@@ -912,23 +979,7 @@ impl RateLimitPlugin {
     ///
     /// - `&'static Self` - Reference to the initialized global plugin.
     pub fn init(policy: RateLimitPolicy) -> &'static Self {
-        let limiter: ShardedRateLimiter = ShardedRateLimiter::new(policy.clone());
-        let store: Arc<dyn RateLimitStore> = Arc::new(limiter.clone());
-        let expected_limit: u64 = match policy.get_algorithm() {
-            RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
-            RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
-        };
-        let preformatted_limit: String = expected_limit.to_string();
-        let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
-        RATE_LIMIT_PLUGIN.get_or_init(|| Self {
-            policy,
-            store,
-            fast_store: Some(limiter),
-            preformatted_limit,
-            expected_limit,
-            key_extractor,
-            use_default_ip_fast_path: true,
-        })
+        Self::init_in(&RATE_LIMIT_PLUGIN, policy)
     }
 
     /// Initializes the global [`RateLimitPlugin`] with custom [`RateLimitStore`] and [`KeyExtractor`].
@@ -947,20 +998,7 @@ impl RateLimitPlugin {
         store: Arc<dyn RateLimitStore>,
         key_extractor: Arc<dyn KeyExtractor>,
     ) -> &'static Self {
-        let expected_limit: u64 = match policy.get_algorithm() {
-            RateLimitAlgorithm::Gcra => policy.get_burst().max(1),
-            RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
-        };
-        let preformatted_limit: String = expected_limit.to_string();
-        RATE_LIMIT_PLUGIN.get_or_init(|| Self {
-            policy,
-            store,
-            fast_store: None,
-            preformatted_limit,
-            expected_limit,
-            key_extractor,
-            use_default_ip_fast_path: false,
-        })
+        Self::init_custom_in(&RATE_LIMIT_PLUGIN, policy, store, key_extractor)
     }
 
     /// Returns the initialized global [`RateLimitPlugin`], if initialized.
@@ -1002,64 +1040,6 @@ impl RateLimitPlugin {
         key_extractor
     }
 
-    /// Reports whether the zero-allocation default peer-IP fast path is enabled.
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when initialized with the default [`ClientIpKeyExtractor`].
-    #[inline]
-    pub(crate) fn is_default_ip_fast_path(&self) -> bool {
-        let Self {
-            use_default_ip_fast_path,
-            ..
-        } = self;
-        *use_default_ip_fast_path
-    }
-
-    /// Synchronously evaluates `key` when using the built-in sharded limiter and admitted without side effects on rejection.
-    ///
-    /// # Arguments
-    ///
-    /// - `&str` - Partition key.
-    /// - `&mut Context` - Request and response context.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<bool>` - `Some(true)` when admitted, or `None` to fall back to the async path.
-    #[inline]
-    pub(crate) fn try_evaluate_key_sync(&self, key: &str, ctx: &mut Context) -> Option<bool> {
-        let Self {
-            policy,
-            fast_store,
-            preformatted_limit,
-            expected_limit,
-            ..
-        } = self;
-        let limiter: &ShardedRateLimiter = fast_store.as_ref()?;
-        let decision: RateLimitDecision = limiter.check_direct(key);
-        if !decision.get_allowed() {
-            return None;
-        }
-        if policy.get_include_headers() {
-            let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let limit_str: &str = if decision.get_limit() == *expected_limit {
-                preformatted_limit.as_str()
-            } else {
-                format_u64_stack(decision.get_limit(), &mut limit_buf)
-            };
-            let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
-            let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
-            ctx.get_mut_response().set_headers_batch(&[
-                (HEADER_RATE_LIMIT_LIMIT, limit_str),
-                (HEADER_RATE_LIMIT_REMAINING, rem_str),
-                (HEADER_RATE_LIMIT_RESET, reset_str),
-            ]);
-        }
-        Some(true)
-    }
-
     /// Evaluates one request against `key` and attaches standard `RateLimit-*` response headers.
     ///
     /// # Arguments
@@ -1084,33 +1064,74 @@ impl RateLimitPlugin {
             Some(limiter) => limiter.check_direct(key),
             None => store.check(key),
         };
-        let response: &mut Response = ctx.get_mut_response();
-        if policy.get_include_headers() {
-            let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let limit_str: &str = if decision.get_limit() == *expected_limit {
-                preformatted_limit.as_str()
-            } else {
-                format_u64_stack(decision.get_limit(), &mut limit_buf)
-            };
-            let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
-            let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
-            response.set_headers_batch(&[
-                (HEADER_RATE_LIMIT_LIMIT, limit_str),
-                (HEADER_RATE_LIMIT_REMAINING, rem_str),
-                (HEADER_RATE_LIMIT_RESET, reset_str),
-            ]);
-        }
-        if !decision.get_allowed() {
-            let mut retry_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let retry_str: &str = format_u64_stack(decision.get_retry_after_secs(), &mut retry_buf);
-            response
-                .set_status_code(HttpStatus::TooManyRequests.code())
-                .set_header(RETRY_AFTER, retry_str)
-                .set_body(EMPTY_STR);
-        }
+        apply_rate_limit_response(
+            policy,
+            *expected_limit,
+            preformatted_limit.as_str(),
+            &decision,
+            ctx.get_mut_response(),
+        );
         decision
+    }
+
+    /// Reports whether the incoming request path matches an exempt path in this policy.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Request and response context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the request path bypasses rate limiting.
+    #[inline(always)]
+    pub(crate) fn is_path_exempt(&self, ctx: &Context) -> bool {
+        let exempt_paths: &Vec<String> = self.get_policy().get_exempt_paths();
+        !exempt_paths.is_empty() && {
+            let path: &str = ctx.get_request().get_path();
+            exempt_paths.iter().any(|exempt: &String| exempt == path)
+        }
+    }
+
+    /// Evaluates one request synchronously using `fast_store` or custom `store` and prepares any `429` response in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Stream` - Transport stream.
+    /// - `&mut Context` - Request and response context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when admitted; `false` when throttled (`429` response already populated in `ctx`).
+    #[inline]
+    pub(crate) fn evaluate_request_sync(&self, stream: &Stream, ctx: &mut Context) -> bool {
+        let Self {
+            policy,
+            store,
+            fast_store,
+            preformatted_limit,
+            expected_limit,
+            key_extractor,
+        } = self;
+        let decision: RateLimitDecision = if let Some(limiter) = fast_store {
+            let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
+            let peer_key: &str = if let Ok(addr) = stream.get_peer_addr() {
+                format_ip_stack(addr.ip(), &mut ip_buf)
+            } else {
+                FALLBACK_CLIENT_KEY
+            };
+            limiter.check_direct(peer_key)
+        } else {
+            let key: String = key_extractor.extract(stream, ctx);
+            store.check(&key)
+        };
+        apply_rate_limit_response(
+            policy,
+            *expected_limit,
+            preformatted_limit.as_str(),
+            &decision,
+            ctx.get_mut_response(),
+        );
+        decision.get_allowed()
     }
 }
 
@@ -1130,7 +1151,7 @@ impl ServerHook for RateLimitHook {
         Self
     }
 
-    /// Synchronously enforces built-in sharded rate limiting on admitted/exempt/unconfigured paths without async futures.
+    /// Synchronously enforces rate limiting on all paths, stashing prepared `429` responses to avoid double work in `handle`.
     ///
     /// # Arguments
     ///
@@ -1139,38 +1160,23 @@ impl ServerHook for RateLimitHook {
     ///
     /// # Returns
     ///
-    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, exempt, or admitted; `None` on rejection or custom store.
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured, exempt, or admitted; `None` when `429` must be sent.
     #[inline(always)]
     fn try_handle_sync(stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
         let Some(plugin) = RateLimitPlugin::get() else {
             return Some(Status::Continue);
         };
-        let exempt_paths: &Vec<String> = plugin.get_policy().get_exempt_paths();
-        if !exempt_paths.is_empty() {
-            let path: &str = ctx.get_request().get_path();
-            if exempt_paths.iter().any(|exempt: &String| exempt == path) {
-                return Some(Status::Continue);
-            }
-        }
-        let admitted: Option<bool> = if plugin.is_default_ip_fast_path() {
-            let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
-            let peer_key: &str = if let Ok(addr) = stream.get_peer_addr() {
-                format_ip_stack(addr.ip(), &mut ip_buf)
-            } else {
-                FALLBACK_CLIENT_KEY
-            };
-            plugin.try_evaluate_key_sync(peer_key, ctx)
-        } else {
-            let key: String = plugin.get_key_extractor().extract(stream, ctx);
-            plugin.try_evaluate_key_sync(&key, ctx)
-        };
-        if admitted.is_some() {
+        if plugin.is_path_exempt(ctx) {
             return Some(Status::Continue);
         }
+        if plugin.evaluate_request_sync(stream, ctx) {
+            return Some(Status::Continue);
+        }
+        stash_rate_limit_rejected(ctx);
         None
     }
 
-    /// Enforces the configured rate limit and rejects excess traffic with `429 Too Many Requests`.
+    /// Enforces the configured rate limit and flushes any `429 Too Many Requests` response prepared by `try_handle_sync`.
     ///
     /// # Arguments
     ///
@@ -1182,29 +1188,17 @@ impl ServerHook for RateLimitHook {
     ///
     /// - `Status` - `Status::Continue` when unconfigured, exempt, or admitted; `Status::Reject` when throttled.
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        if take_rate_limit_rejected(ctx) {
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            return Status::Reject;
+        }
         let Some(plugin) = RateLimitPlugin::get() else {
             return Status::Continue;
         };
-        let exempt_paths: &Vec<String> = plugin.get_policy().get_exempt_paths();
-        if !exempt_paths.is_empty() {
-            let path: &str = ctx.get_request().get_path();
-            if exempt_paths.iter().any(|exempt: &String| exempt == path) {
-                return Status::Continue;
-            }
+        if plugin.is_path_exempt(ctx) {
+            return Status::Continue;
         }
-        let decision: RateLimitDecision = if plugin.is_default_ip_fast_path() {
-            let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
-            let peer_key: &str = if let Ok(addr) = stream.get_peer_addr() {
-                format_ip_stack(addr.ip(), &mut ip_buf)
-            } else {
-                FALLBACK_CLIENT_KEY
-            };
-            plugin.evaluate_key(peer_key, ctx)
-        } else {
-            let key: String = plugin.get_key_extractor().extract(stream, ctx);
-            plugin.evaluate_key(&key, ctx)
-        };
-        if decision.get_allowed() {
+        if plugin.evaluate_request_sync(stream, ctx) {
             return Status::Continue;
         }
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;

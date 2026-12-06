@@ -78,3 +78,27 @@ pub(crate) const ERR_UNCLOSED_QUOTE: &str = "unterminated quoted value";
 
 /// Stack buffer capacity for zero-allocation prefixed environment key lookups.
 pub(crate) const ENV_KEY_STACK_CAP: usize = 128;
+
+/// ASCII digit zero byte (`0`).
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII backslash escape byte (`\`).
+pub(crate) const ASCII_BACKSLASH: u8 = b'\\';
+
+/// ASCII dollar byte (`$`) starting `${VAR}` interpolation markers.
+pub(crate) const ASCII_DOLLAR: u8 = b'$';
+
+/// Interpolation opener token (`"${"`).
+pub(crate) const INTERP_OPEN: &str = "${";
+
+/// Boolean true literal (`yes`).
+pub(crate) const BOOL_YES: &str = "yes";
+
+/// Boolean true literal (`on`).
+pub(crate) const BOOL_ON: &str = "on";
+
+/// Boolean false literal (`no`).
+pub(crate) const BOOL_NO: &str = "no";
+
+/// Boolean false literal (`off`).
+pub(crate) const BOOL_OFF: &str = "off";

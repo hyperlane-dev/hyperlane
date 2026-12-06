@@ -180,11 +180,6 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
         if host.parse::<Ipv4Addr>().is_err() {
             return None;
         }
-        for octet in host.split('.') {
-            if octet.len() > 1 && octet.starts_with('0') {
-                return None;
-            }
-        }
     } else if host_bytes[last_label_start].is_ascii_digit()
         || host
             .split('.')
@@ -200,9 +195,6 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
     let path: &str = if raw_path.is_empty() {
         DEFAULT_HTTP_PATH
     } else {
-        if raw_path.as_bytes()[0] != ROOT_PATH_U8 {
-            return None;
-        }
         let mut prev_p: u8 = 0;
         for &byte in raw_path.as_bytes() {
             if !(0x21..=0x7e).contains(&byte) || FAST_URL_PATH_FORBIDDEN.contains(&byte) {
@@ -242,10 +234,6 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
 /// - `bool` - Whether the method is `HEAD`.
 /// - `&str` - Validated HTTP version token.
 /// - `&mut Vec<u8>` - Destination wire buffer (cleared before writing).
-///
-/// # Returns
-///
-/// - `Result<(), RequestError>` - `Ok(())` on success, or an error on invalid Host header.
 pub(crate) fn build_wire_request_parts_into(
     request: &HttpRequest,
     target: &FastUrlParts<'_>,
@@ -253,7 +241,7 @@ pub(crate) fn build_wire_request_parts_into(
     is_head: bool,
     version: &str,
     out: &mut Vec<u8>,
-) -> Result<(), RequestError> {
+) {
     let host_value: &str = target.host;
     let path: &str = target.path;
     let query: &str = target.query;
@@ -264,9 +252,6 @@ pub(crate) fn build_wire_request_parts_into(
         request.get_body().as_slice()
     };
     if headers.is_empty() {
-        if !is_valid_header_value(host_value.as_bytes()) {
-            return Err(RequestError::Request(INVALID_REQUEST_HEADER.to_owned()));
-        }
         let tail: &[u8] = if request.get_config().get_keep_alive() {
             DEFAULT_WIRE_TAIL_KEEP_ALIVE
         } else {
@@ -286,7 +271,7 @@ pub(crate) fn build_wire_request_parts_into(
             + 64;
         out.clear();
         if out.capacity() < total_cap {
-            out.reserve(total_cap - out.capacity());
+            out.reserve(total_cap);
         }
         out.extend_from_slice(method_token.as_bytes());
         out.push(SPACE_U8);
@@ -340,7 +325,7 @@ pub(crate) fn build_wire_request_parts_into(
         if !body_slice.is_empty() {
             out.extend_from_slice(body_slice);
         }
-        return Ok(());
+        return;
     }
     let mut has_host: bool = false;
     let mut has_content_length: bool = false;
@@ -376,7 +361,7 @@ pub(crate) fn build_wire_request_parts_into(
         + body_slice.len();
     out.clear();
     if out.capacity() < total_cap {
-        out.reserve(total_cap - out.capacity());
+        out.reserve(total_cap);
     }
     out.extend_from_slice(method_token.as_bytes());
     out.push(SPACE_U8);
@@ -395,9 +380,6 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(HTTP_BR_BYTES);
     }
     if !has_host {
-        if !is_valid_header_value(host_value.as_bytes()) {
-            return Err(RequestError::Request(INVALID_REQUEST_HEADER.to_owned()));
-        }
         let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
         let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
             || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
@@ -469,7 +451,6 @@ pub(crate) fn build_wire_request_parts_into(
     if !body_slice.is_empty() {
         out.extend_from_slice(body_slice);
     }
-    Ok(())
 }
 
 /// Reports whether the outgoing request opts out of HTTP keep-alive connection pooling.
@@ -617,54 +598,58 @@ pub(crate) async fn send_h2_exchange_async(
     let mut attempted_pooled: bool = false;
     let pool_enabled: bool = !request_disables_keep_alive(request);
     loop {
-        let sender_opt: Option<SendRequest<Bytes>> = if pool_enabled && !attempted_pooled {
-            get_h2_sender(target.lookup)
-        } else {
-            None
-        };
-        let (sender, from_pool): (SendRequest<Bytes>, bool) = match sender_opt {
-            Some(existing) => (existing, true),
-            None => {
-                let fresh: SendRequest<Bytes> = Box::pin(establish_h2_sender(
-                    request,
-                    target.url.host,
-                    target.url.port,
-                    target.url.is_https,
-                ))
-                .await?;
-                if pool_enabled {
-                    put_h2_sender(target.lookup, fresh.clone());
-                }
-                (fresh, false)
-            }
-        };
-        let ready_res: Result<SendRequest<Bytes>, h2::Error> = sender.ready().await;
-        match ready_res {
-            Ok(mut ready_sender) => {
-                let exchange: Result<(HttpResponse, Option<Vec<u8>>), RequestError> =
-                    run_h2_request_on_sender(&mut ready_sender, request, &target).await;
-                if let Err(ref err) = exchange
-                    && from_pool
-                    && is_retryable_error(err)
-                {
-                    remove_h2_sender(target.lookup);
-                    if is_idempotent_method(&request.get_method()) {
-                        attempted_pooled = true;
-                        continue;
-                    }
-                }
-                return exchange;
-            }
-            Err(error) => {
-                if from_pool {
+        let (mut ready_sender, from_pool): (SendRequest<Bytes>, bool) = if pool_enabled
+            && !attempted_pooled
+            && let Some(existing) = get_h2_sender(target.lookup)
+        {
+            match existing.ready().await {
+                Ok(ready) => (ready, true),
+                Err(_) => {
                     remove_h2_sender(target.lookup);
                     attempted_pooled = true;
                     continue;
                 }
-                return Err(RequestError::Request(error.to_string()));
+            }
+        } else {
+            let fresh: SendRequest<Bytes> = Box::pin(establish_h2_sender(
+                request,
+                target.url.host,
+                target.url.port,
+                target.url.is_https,
+            ))
+            .await?;
+            if pool_enabled {
+                put_h2_sender(target.lookup, fresh.clone());
+            }
+            (fresh, false)
+        };
+        let exchange: Result<(HttpResponse, Option<Vec<u8>>), RequestError> =
+            run_h2_request_on_sender(&mut ready_sender, request, &target).await;
+        if let Err(ref err) = exchange
+            && from_pool
+            && is_retryable_error(err)
+        {
+            remove_h2_sender(target.lookup);
+            if is_idempotent_method(&request.get_method()) {
+                attempted_pooled = true;
+                continue;
             }
         }
+        return exchange;
     }
+}
+
+/// Converts an [`h2::Error`] into a [`RequestError::Request`].
+///
+/// # Arguments
+///
+/// - `h2::Error` - The HTTP/2 transport or protocol error.
+///
+/// # Returns
+///
+/// - `RequestError` - Wrapped request error carrying the formatted message.
+fn map_h2_error(error: h2::Error) -> RequestError {
+    RequestError::Request(error.to_string())
 }
 
 /// Establishes a new multiplexed HTTP/2 client connection with wide flow-control windows and spawns its driver.
@@ -691,10 +676,8 @@ async fn establish_h2_sender(
         .initial_window_size(H2_INITIAL_STREAM_WINDOW)
         .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE);
-    let (sender, conn): (SendRequest<Bytes>, _) = h2_builder
-        .handshake(stream)
-        .await
-        .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+    let (sender, conn): (SendRequest<Bytes>, _) =
+        h2_builder.handshake(stream).await.map_err(map_h2_error)?;
     tokio::spawn(async move {
         let _: Result<(), h2::Error> = conn.await;
     });
@@ -831,14 +814,11 @@ async fn send_h2_body_flow_controlled(
     while offset < total {
         let remaining: usize = total - offset;
         send_stream.reserve_capacity(remaining);
-        let granted: usize = loop {
+        let granted: usize =
             match poll_fn(|cx: &mut Context<'_>| send_stream.poll_capacity(cx)).await {
-                Some(Ok(cap)) if cap > 0 => break cap,
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => return Err(RequestError::Request(error.to_string())),
-                None => return Err(RequestError::Request(H2_SEND_CAPACITY_CLOSED.to_owned())),
-            }
-        };
+                Some(Ok(cap)) => cap,
+                _ => return Err(RequestError::Request(H2_SEND_CAPACITY_CLOSED.to_owned())),
+            };
         let take: usize = granted.min(remaining);
         let next_offset: usize = offset + take;
         let is_final: bool = next_offset == total;
@@ -847,7 +827,7 @@ async fn send_h2_body_flow_controlled(
                 Bytes::copy_from_slice(&body_bytes[offset..next_offset]),
                 is_final,
             )
-            .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+            .map_err(map_h2_error)?;
         offset = next_offset;
     }
     Ok(())
@@ -928,13 +908,11 @@ async fn run_h2_request_on_sender(
     let end_of_stream: bool = body_bytes.is_empty();
     let (response_fut, mut send_stream) = sender
         .send_request(proto_req, end_of_stream)
-        .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+        .map_err(map_h2_error)?;
     if !end_of_stream {
         send_h2_body_flow_controlled(&mut send_stream, body_bytes).await?;
     }
-    let proto_resp: Response<RecvStream> = response_fut
-        .await
-        .map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+    let proto_resp: Response<RecvStream> = response_fut.await.map_err(map_h2_error)?;
     let status: StatusCode = proto_resp.status();
     let status_code: usize = usize::from(status.as_u16());
     let reason_phrase: String = if status == StatusCode::OK {
@@ -976,8 +954,7 @@ async fn run_h2_request_on_sender(
     if !target.is_head {
         let mut recv_stream: RecvStream = proto_resp.into_body();
         while let Some(chunk_res) = recv_stream.data().await {
-            let chunk: Bytes =
-                chunk_res.map_err(|error: h2::Error| RequestError::Request(error.to_string()))?;
+            let chunk: Bytes = chunk_res.map_err(map_h2_error)?;
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
                 return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
             }

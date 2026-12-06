@@ -45,14 +45,18 @@ pub(crate) struct WsRoomRing {
 pub(crate) struct WsRoom {
     /// Lock-free active subscriber count avoiding lock probes when empty.
     pub(crate) subscribers: AtomicUsize,
+    /// Lock-free published sequence tail allowing caught-up subscribers to skip ring locks.
+    pub(crate) next_seq: AtomicU64,
+    /// Lock-free room closure flag synchronized with `ring`.
+    pub(crate) closed: AtomicBool,
     /// Zero-allocation intrusive waiter list waking idle subscribers on broadcast.
     pub(crate) notify: Notify,
-    /// Lazily allocated, auto-reclaiming bounded frame delivery ring.
+    /// Lazily allocated, bounded-reuse frame delivery ring.
     pub(crate) ring: Mutex<WsRoomRing>,
 }
 
 /// Cache-line-aligned WebSocket room shard preventing cross-thread false sharing.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct WsShard {
     /// Per-shard read-write lock guarding active room handles.
     pub(crate) map: RwLock<WsShardMap>,
@@ -93,17 +97,16 @@ pub(crate) struct WsScratchBuf {
 ///
 /// This struct manages broadcast capabilities and holds the internal broadcast map
 /// responsible for handling message distribution to various WebSocket connections.
-#[derive(Data, Default)]
+#[derive(Default)]
 pub struct WebSocket {
     /// The internal broadcast map.
     ///
     /// This map is used for managing WebSocket message distribution.
     pub(crate) broadcast_map: BroadcastMap<Vec<u8>>,
     /// Zero-idle-ring sparse room hub serving `WebSocket::run` connections at high scale.
-    #[get(skip)]
-    #[get_mut(skip)]
-    #[set(skip)]
     pub(crate) sparse_hub: SparseWsHub,
+    /// Latch flipped to `true` once a caller accesses `broadcast_map` directly.
+    pub(crate) has_legacy_rooms: AtomicBool,
 }
 
 /// Process-wide [`WebSocketPlugin`] singleton holding a shared [`WebSocket`] room hub.

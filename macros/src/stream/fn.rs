@@ -96,15 +96,24 @@ pub(crate) fn generate_websocket_stream(
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute containing the variable name.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute containing the variable name.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with HTTP stream processing.
-pub(crate) fn try_get_http_request_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let data: FromStreamData = parse_macro_input!(attr as FromStreamData);
-    let input_fn: ItemFn = parse_macro_input!(item as ItemFn);
+/// - `proc_macro2::TokenStream` - The expanded token stream with HTTP stream processing.
+pub(crate) fn try_get_http_request_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let data: FromStreamData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
+    let input_fn: ItemFn = match parse2(item) {
+        Ok(item) => item,
+        Err(err) => return err.to_compile_error(),
+    };
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let block: &Block = &input_fn.block;
@@ -121,11 +130,10 @@ pub(crate) fn try_get_http_request_macro(attr: TokenStream, item: TokenStream) -
                         #loop_stream
                     }
                 }
-                .into()
             }
-            Err(err) => err.to_compile_error().into(),
+            Err(err) => err.to_compile_error(),
         },
-        Err(err) => err.to_compile_error().into(),
+        Err(err) => err.to_compile_error(),
     }
 }
 
@@ -138,15 +146,24 @@ pub(crate) fn try_get_http_request_macro(attr: TokenStream, item: TokenStream) -
 ///
 /// # Arguments
 ///
-/// - `TokenStream` - The attribute containing the variable name.
-/// - `TokenStream` - The input token stream to process.
+/// - `proc_macro2::TokenStream` - The attribute containing the variable name.
+/// - `proc_macro2::TokenStream` - The input token stream to process.
 ///
 /// # Returns
 ///
-/// - `TokenStream` - The expanded token stream with WebSocket stream processing.
-pub(crate) fn try_get_websocket_request_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let data: FromStreamData = parse_macro_input!(attr as FromStreamData);
-    let input_fn: ItemFn = parse_macro_input!(item as ItemFn);
+/// - `proc_macro2::TokenStream` - The expanded token stream with WebSocket stream processing.
+pub(crate) fn try_get_websocket_request_macro(
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let data: FromStreamData = match parse2(attr) {
+        Ok(data) => data,
+        Err(err) => return err.to_compile_error(),
+    };
+    let input_fn: ItemFn = match parse2(item) {
+        Ok(item) => item,
+        Err(err) => return err.to_compile_error(),
+    };
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let block: &Block = &input_fn.block;
@@ -163,10 +180,9 @@ pub(crate) fn try_get_websocket_request_macro(attr: TokenStream, item: TokenStre
                         #loop_stream
                     }
                 }
-                .into()
             }
-            Err(err) => err.to_compile_error().into(),
+            Err(err) => err.to_compile_error(),
         },
-        Err(err) => err.to_compile_error().into(),
+        Err(err) => err.to_compile_error(),
     }
 }

@@ -279,3 +279,311 @@ fn broadcast_type_trait_covers_reference_identifiers() {
     let _: BroadcastType<&NonZeroIsize> = BroadcastType::Unknown;
     let _: BroadcastType<&Infallible> = BroadcastType::Unknown;
 }
+
+fn exercise_broadcast_trait_value<T>(val: T)
+where
+    T: BroadcastTypeTrait,
+{
+    let _: Option<&str> = val.as_broadcast_str();
+    let mut stack: [u8; 64] = [0u8; 64];
+    let _: Option<usize> = val.write_broadcast_bytes(&mut stack);
+    let mut out: String = String::new();
+    assert!(val.write_broadcast_key(&mut out).is_ok());
+    assert_eq!(out, val.to_string());
+}
+
+fn exercise_broadcast_trait_ref<'a, T>(val: &'a T)
+where
+    &'a T: BroadcastTypeTrait,
+{
+    exercise_broadcast_trait_value::<&'a T>(val);
+}
+
+#[test]
+fn exercise_all_broadcast_type_trait_impls_owned_and_ref() {
+    let s: String = String::from("abc");
+    let str_slice: &str = "def";
+    let ch: char = 'z';
+    let b: bool = true;
+    let vi8: i8 = -8;
+    let vi16: i16 = -16;
+    let vi32: i32 = -32;
+    let vi64: i64 = -64;
+    let vi128: i128 = -128;
+    let visize: isize = -1;
+    let vu8: u8 = 8;
+    let vu16: u16 = 16;
+    let vu32: u32 = 32;
+    let vu64: u64 = 64;
+    let vu128: u128 = 128;
+    let vusize: usize = 1;
+    let vf32: f32 = 1.5;
+    let vf64: f64 = 2.5;
+    let v4: Ipv4Addr = Ipv4Addr::LOCALHOST;
+    let v6: Ipv6Addr = Ipv6Addr::LOCALHOST;
+    let ip: IpAddr = IpAddr::V4(v4);
+    let sa: SocketAddr = SocketAddr::new(ip, 80);
+    let nzu8: NonZeroU8 = NonZeroU8::new(1).unwrap();
+    let nzu16: NonZeroU16 = NonZeroU16::new(2).unwrap();
+    let nzu32: NonZeroU32 = NonZeroU32::new(3).unwrap();
+    let nzu64: NonZeroU64 = NonZeroU64::new(4).unwrap();
+    let nzu128: NonZeroU128 = NonZeroU128::new(5).unwrap();
+    let nzusize: NonZeroUsize = NonZeroUsize::new(6).unwrap();
+    let nzi8: NonZeroI8 = NonZeroI8::new(-1).unwrap();
+    let nzi16: NonZeroI16 = NonZeroI16::new(-2).unwrap();
+    let nzi32: NonZeroI32 = NonZeroI32::new(-3).unwrap();
+    let nzi64: NonZeroI64 = NonZeroI64::new(-4).unwrap();
+    let nzi128: NonZeroI128 = NonZeroI128::new(-5).unwrap();
+    let nzisize: NonZeroIsize = NonZeroIsize::new(-6).unwrap();
+    exercise_broadcast_trait_value(s.clone());
+    exercise_broadcast_trait_value(str_slice);
+    exercise_broadcast_trait_value(ch);
+    exercise_broadcast_trait_value(b);
+    exercise_broadcast_trait_value(vi8);
+    exercise_broadcast_trait_value(vi16);
+    exercise_broadcast_trait_value(vi32);
+    exercise_broadcast_trait_value(vi64);
+    exercise_broadcast_trait_value(vi128);
+    exercise_broadcast_trait_value(visize);
+    exercise_broadcast_trait_value(vu8);
+    exercise_broadcast_trait_value(vu16);
+    exercise_broadcast_trait_value(vu32);
+    exercise_broadcast_trait_value(vu64);
+    exercise_broadcast_trait_value(vu128);
+    exercise_broadcast_trait_value(vusize);
+    exercise_broadcast_trait_value(vf32);
+    exercise_broadcast_trait_value(vf64);
+    exercise_broadcast_trait_value(v4);
+    exercise_broadcast_trait_value(v6);
+    exercise_broadcast_trait_value(ip);
+    exercise_broadcast_trait_value(sa);
+    exercise_broadcast_trait_value(nzu8);
+    exercise_broadcast_trait_value(nzu16);
+    exercise_broadcast_trait_value(nzu32);
+    exercise_broadcast_trait_value(nzu64);
+    exercise_broadcast_trait_value(nzu128);
+    exercise_broadcast_trait_value(nzusize);
+    exercise_broadcast_trait_value(nzi8);
+    exercise_broadcast_trait_value(nzi16);
+    exercise_broadcast_trait_value(nzi32);
+    exercise_broadcast_trait_value(nzi64);
+    exercise_broadcast_trait_value(nzi128);
+    exercise_broadcast_trait_value(nzisize);
+    exercise_broadcast_trait_ref(&s);
+    exercise_broadcast_trait_ref(&str_slice);
+    exercise_broadcast_trait_ref(&ch);
+    exercise_broadcast_trait_ref(&b);
+    exercise_broadcast_trait_ref(&vi8);
+    exercise_broadcast_trait_ref(&vi16);
+    exercise_broadcast_trait_ref(&vi32);
+    exercise_broadcast_trait_ref(&vi64);
+    exercise_broadcast_trait_ref(&vi128);
+    exercise_broadcast_trait_ref(&visize);
+    exercise_broadcast_trait_ref(&vu8);
+    exercise_broadcast_trait_ref(&vu16);
+    exercise_broadcast_trait_ref(&vu32);
+    exercise_broadcast_trait_ref(&vu64);
+    exercise_broadcast_trait_ref(&vu128);
+    exercise_broadcast_trait_ref(&vusize);
+    exercise_broadcast_trait_ref(&vf32);
+    exercise_broadcast_trait_ref(&vf64);
+    exercise_broadcast_trait_ref(&v4);
+    exercise_broadcast_trait_ref(&v6);
+    exercise_broadcast_trait_ref(&ip);
+    exercise_broadcast_trait_ref(&sa);
+    exercise_broadcast_trait_ref(&nzu8);
+    exercise_broadcast_trait_ref(&nzu16);
+    exercise_broadcast_trait_ref(&nzu32);
+    exercise_broadcast_trait_ref(&nzu64);
+    exercise_broadcast_trait_ref(&nzu128);
+    exercise_broadcast_trait_ref(&nzusize);
+    exercise_broadcast_trait_ref(&nzi8);
+    exercise_broadcast_trait_ref(&nzi16);
+    exercise_broadcast_trait_ref(&nzi32);
+    exercise_broadcast_trait_ref(&nzi64);
+    exercise_broadcast_trait_ref(&nzi128);
+    exercise_broadcast_trait_ref(&nzisize);
+}
+
+#[test]
+fn test_with_key_slow_custom_keys_and_fixed_bytes_overflows() {
+    let custom_short: CustomBroadcastKey = CustomBroadcastKey("short".to_owned());
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToGroup(custom_short.clone())),
+        "ptg--short"
+    );
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint(
+            CustomBroadcastKey("b".to_owned()),
+            CustomBroadcastKey("a".to_owned()),
+        )),
+        "ptp--a-b"
+    );
+    let custom_long: CustomBroadcastKey = CustomBroadcastKey("x".repeat(70));
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToGroup(custom_long.clone())),
+        format!("ptg--{}", "x".repeat(70))
+    );
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint(
+            CustomBroadcastKey("a".repeat(60)),
+            CustomBroadcastKey("b".to_owned()),
+        )),
+        format!("ptp--{}-b", "a".repeat(60))
+    );
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint(
+            CustomBroadcastKey("a".repeat(59)),
+            CustomBroadcastKey("b".to_owned()),
+        )),
+        format!("ptp--{}-b", "a".repeat(59))
+    );
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint(
+            CustomBroadcastKey("a".repeat(50)),
+            CustomBroadcastKey("b".repeat(15)),
+        )),
+        format!("ptp--{}-{}", "a".repeat(50), "b".repeat(15))
+    );
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToGroup("s".repeat(70))),
+        format!("ptg--{}", "s".repeat(70))
+    );
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint("a".repeat(40), "b".repeat(40))),
+        format!("ptp--{}-{}", "a".repeat(40), "b".repeat(40))
+    );
+    let bad_utf8: FixedBytesBroadcastKey = FixedBytesBroadcastKey {
+        bytes: vec![0xFF, 0xFE],
+        text: "bad".to_owned(),
+    };
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToGroup(bad_utf8.clone())),
+        "ptg--bad"
+    );
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint(bad_utf8.clone(), bad_utf8)),
+        "ptp--bad-bad"
+    );
+    let exact_59: FixedBytesBroadcastKey = FixedBytesBroadcastKey {
+        bytes: vec![b'k'; 59],
+        text: "k".repeat(59),
+    };
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint(exact_59.clone(), exact_59)),
+        format!("ptp--{}-{}", "k".repeat(59), "k".repeat(59))
+    );
+    let forty: FixedBytesBroadcastKey = FixedBytesBroadcastKey {
+        bytes: vec![b'm'; 40],
+        text: "m".repeat(40),
+    };
+    assert_eq!(
+        BroadcastType::get_key(BroadcastType::PointToPoint(forty.clone(), forty)),
+        format!("ptp--{}-{}", "m".repeat(40), "m".repeat(40))
+    );
+}
+
+#[test]
+fn test_decimal_char_bool_frame_and_pool_helpers() {
+    let mut empty: [u8; 0] = [];
+    let mut one: [u8; 1] = [0u8; 1];
+    let mut two: [u8; 2] = [0u8; 2];
+    let mut big: [u8; 64] = [0u8; 64];
+    assert_eq!(write_u64_decimal_bytes(5, &mut empty), None);
+    assert_eq!(write_u64_decimal_bytes(5, &mut one), Some(1));
+    assert_eq!(&one, b"5");
+    assert_eq!(write_u64_decimal_bytes(123, &mut two), None);
+    let n123: usize = write_u64_decimal_bytes(123, &mut big).unwrap();
+    assert_eq!(&big[..n123], b"123");
+    let n1234: usize = write_u64_decimal_bytes(1234, &mut big).unwrap();
+    assert_eq!(&big[..n1234], b"1234");
+    assert_eq!(write_i64_decimal_bytes(-1, &mut empty), None);
+    assert_eq!(write_i64_decimal_bytes(-1, &mut one), None);
+    let ni64: usize = write_i64_decimal_bytes(-42, &mut big).unwrap();
+    assert_eq!(&big[..ni64], b"-42");
+    let pi64: usize = write_i64_decimal_bytes(42, &mut big).unwrap();
+    assert_eq!(&big[..pi64], b"42");
+    let nu128_small: usize = write_u128_decimal_bytes(42u128, &mut big).unwrap();
+    assert_eq!(&big[..nu128_small], b"42");
+    assert_eq!(
+        write_u128_decimal_bytes(10_000_000_000_000_000_000_000u128, &mut two),
+        None
+    );
+    let nu128_odd: usize =
+        write_u128_decimal_bytes(10_000_000_000_000_000_000_000u128, &mut big).unwrap();
+    assert_eq!(&big[..nu128_odd], b"10000000000000000000000");
+    let nu128_even: usize =
+        write_u128_decimal_bytes(100_000_000_000_000_000_000_000u128, &mut big).unwrap();
+    assert_eq!(&big[..nu128_even], b"100000000000000000000000");
+    assert_eq!(write_i128_decimal_bytes(-1, &mut empty), None);
+    assert_eq!(write_i128_decimal_bytes(-1, &mut one), None);
+    let ni128: usize = write_i128_decimal_bytes(i128::MIN, &mut big).unwrap();
+    assert_eq!(&big[..ni128], i128::MIN.to_string().as_bytes());
+    let pi128: usize =
+        write_i128_decimal_bytes(10_000_000_000_000_000_000_000i128, &mut big).unwrap();
+    assert_eq!(&big[..pi128], b"10000000000000000000000");
+    assert_eq!(write_char_utf8_bytes('€', &mut two), None);
+    let nch: usize = write_char_utf8_bytes('€', &mut big).unwrap();
+    assert_eq!(&big[..nch], "€".as_bytes());
+    assert_eq!(write_bool_bytes(true, &mut two), None);
+    assert_eq!(write_bool_bytes(false, &mut two), None);
+    let nbt: usize = write_bool_bytes(true, &mut big).unwrap();
+    assert_eq!(&big[..nbt], b"true");
+    let nbf: usize = write_bool_bytes(false, &mut big).unwrap();
+    assert_eq!(&big[..nbf], b"false");
+    let mut wire: Vec<u8> = Vec::new();
+    append_ws_server_frames(b"", &mut wire);
+    assert_eq!(wire, WS_EMPTY_TEXT_FRAME);
+    wire.clear();
+    append_ws_server_frames(&[0xFF, 0xFE], &mut wire);
+    assert_eq!(wire[0], WS_FIN_BIT | WS_OPCODE_BINARY);
+    wire.clear();
+    let med: Vec<u8> = vec![b'a'; 200];
+    append_ws_server_frames(&med, &mut wire);
+    assert_eq!(wire, WebSocketFrame::create_frame_list(&med).concat());
+    wire.clear();
+    let mut split_utf8: String = "a".repeat(MAX_FRAME_SIZE - 1);
+    split_utf8.push('€');
+    split_utf8.push_str(&"b".repeat(50));
+    append_ws_server_frames(split_utf8.as_bytes(), &mut wire);
+    assert_eq!(
+        wire,
+        WebSocketFrame::create_frame_list(split_utf8.as_bytes()).concat()
+    );
+    wire.clear();
+    let large_bin: Vec<u8> = vec![0xFFu8; MAX_FRAME_SIZE + 200];
+    append_ws_server_frames(&large_bin, &mut wire);
+    assert_eq!(wire, WebSocketFrame::create_frame_list(&large_bin).concat());
+    assert_eq!(build_ws_server_frames(b"").as_ref(), &WS_EMPTY_TEXT_FRAME);
+    assert_eq!(
+        build_ws_server_frames("€".as_bytes()).as_ref(),
+        WebSocketFrame::create_frame_list("€").concat().as_slice()
+    );
+    assert_eq!(
+        build_ws_server_frames(&[0xFF]).as_ref(),
+        WebSocketFrame::create_frame_list([0xFFu8])
+            .concat()
+            .as_slice()
+    );
+    assert_eq!(
+        build_ws_server_frames(&med).as_ref(),
+        WebSocketFrame::create_frame_list(&med).concat().as_slice()
+    );
+    let heap_payload: Vec<u8> = vec![b'z'; 600];
+    assert_eq!(
+        build_ws_server_frames(&heap_payload).as_ref(),
+        WebSocketFrame::create_frame_list(&heap_payload)
+            .concat()
+            .as_slice()
+    );
+    return_ws_coalesce_buf(Vec::new());
+    return_ws_coalesce_buf(Vec::with_capacity(WS_FRAME_BUF_MAX_RETAIN + 1));
+    for _ in 0..(WS_MAX_POOLED_COALESCE_BUFS + 2) {
+        return_ws_coalesce_buf(Vec::with_capacity(64));
+    }
+    let mut drained: Vec<WsScratchBuf> = Vec::new();
+    for _ in 0..WS_MAX_POOLED_COALESCE_BUFS {
+        drained.push(take_ws_coalesce_buf());
+    }
+    drop(drained);
+}

@@ -27,9 +27,7 @@ pub fn sign_session_cookie(session_id: &str, secret: &[u8]) -> String {
     let mut out: String = String::with_capacity(session_id.len() + 1 + hex.len());
     out.push_str(session_id);
     out.push(COOKIE_SIG_DELIMITER);
-    if let Ok(sig) = from_utf8(&hex) {
-        out.push_str(sig);
-    }
+    out.push_str(from_utf8(&hex).unwrap_or_default());
     out
 }
 
@@ -97,14 +95,19 @@ pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
     for chunk in chunks {
         hash = (hash.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(FX_HASH_K);
     }
-    let mut tail: u64 = 0;
-    let mut shift: u32 = 0;
-    for &b in rem {
-        tail |= (b as u64) << shift;
-        shift += 8;
+    let mut tail: &[u8] = rem;
+    if tail.len() >= 4 {
+        let word: u32 = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        hash = (hash.rotate_left(5) ^ u64::from(word)).wrapping_mul(FX_HASH_K);
+        tail = &tail[4..];
     }
-    if !rem.is_empty() {
-        hash = (hash.rotate_left(5) ^ tail).wrapping_mul(FX_HASH_K);
+    if tail.len() >= 2 {
+        let half: u16 = u16::from_ne_bytes([tail[0], tail[1]]);
+        hash = (hash.rotate_left(5) ^ u64::from(half)).wrapping_mul(FX_HASH_K);
+        tail = &tail[2..];
+    }
+    if let Some(&b) = tail.first() {
+        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_HASH_K);
     }
     hash
 }
@@ -424,14 +427,20 @@ pub(crate) fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
 /// - `&[u8; 64]` - Input 512-bit message block array.
 #[inline]
 pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    if USE_AARCH64_SHA2 {
-        #[cfg(target_arch = "aarch64")]
-        #[cfg(target_feature = "sha2")]
-        #[cfg(target_endian = "little")]
-        sha256_compress_aarch64(state, block);
-    } else {
-        sha256_compress_scalar(state, block);
-    }
+    let _: fn(&mut [u32; 8], &[u8; 64]) = sha256_compress_scalar;
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    sha256_compress_aarch64(state, block);
+    #[cfg(not(target_arch = "aarch64"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_feature = "sha2"))]
+    sha256_compress_scalar(state, block);
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(not(target_endian = "little"))]
+    sha256_compress_scalar(state, block);
 }
 
 /// Precomputes SHA-256 ipad and opad midstates for `key`.
@@ -581,6 +590,50 @@ pub(crate) fn find_cookie_value_trusted<'a>(
     if !valid_target_name || raw_cookie.is_empty() {
         return None;
     }
+    if raw_cookie.is_ascii() {
+        let bytes: &[u8] = raw_cookie.as_bytes();
+        let target: &[u8] = target_name.as_bytes();
+        let target_len: usize = target.len();
+        let len: usize = bytes.len();
+        let mut pos: usize = 0;
+        while pos < len {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+            let pair_start: usize = pos;
+            let mut pair_end: usize = pos;
+            while pair_end < len && bytes[pair_end] != BYTE_SEMICOLON {
+                pair_end += 1;
+            }
+            if pair_end - pair_start > target_len
+                && &bytes[pair_start..pair_start + target_len] == target
+            {
+                let mut eq_pos: usize = pair_start + target_len;
+                while eq_pos < pair_end && bytes[eq_pos].is_ascii_whitespace() {
+                    eq_pos += 1;
+                }
+                if eq_pos < pair_end && bytes[eq_pos] == BYTE_EQUALS {
+                    let mut val_start: usize = eq_pos + 1;
+                    while val_start < pair_end && bytes[val_start].is_ascii_whitespace() {
+                        val_start += 1;
+                    }
+                    let mut val_end: usize = pair_end;
+                    while val_end > val_start && bytes[val_end - 1].is_ascii_whitespace() {
+                        val_end -= 1;
+                    }
+                    let val_bytes: &[u8] = &bytes[val_start..val_end];
+                    if !val_bytes.iter().any(|&b: &u8| b <= 0x1F || b == 0x7F) {
+                        return Some(&raw_cookie[val_start..val_end]);
+                    }
+                }
+            }
+            pos = if pair_end < len { pair_end + 1 } else { len };
+        }
+        return None;
+    }
     for part in raw_cookie.split(COOKIE_PAIR_DELIMITER) {
         let trimmed: &'a str = part.trim();
         if trimmed.is_empty() {
@@ -598,6 +651,34 @@ pub(crate) fn find_cookie_value_trusted<'a>(
         }
     }
     None
+}
+
+/// Borrows the [`SessionHandle`] stored in `ctx` without SipHash overhead on small attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Request context.
+///
+/// # Returns
+///
+/// - `Option<&SessionHandle>` - Borrowed session handle, if present.
+#[inline(always)]
+pub(crate) fn find_session_handle_ref(ctx: &Context) -> Option<&SessionHandle> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= 2 && attrs.capacity() <= 16 {
+        for (k, v) in attrs.iter() {
+            if k == ATTR_SESSION_HANDLE_MAP_KEY {
+                return v.downcast_ref::<SessionHandle>();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTR_SESSION_HANDLE_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<SessionHandle>())
 }
 
 /// Reports whether `value` contains only bytes permitted inside an RFC 6265 cookie value.

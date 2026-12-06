@@ -428,3 +428,262 @@ fn response_error_from_io() {
     let response_error: ResponseError = ResponseError::from(io_error);
     assert!(matches!(response_error, ResponseError::Send(_)));
 }
+
+#[test]
+fn response_accessors_batch_headers_cookies_and_errors() {
+    assert_eq!(
+        ResponseError::FlushError("err".to_string()).to_string(),
+        "Flush error: err"
+    );
+    assert_eq!(ResponseError::Unknown.to_string(), "Unknown error");
+    let mut resp: Response = Response::default();
+    resp.set_reason_phrase("Bad\r\nPhrase");
+    assert_eq!(resp.get_reason_phrase(), "OK");
+    resp.set_header("", "v");
+    resp.set_header("Bad Key", "v");
+    resp.add_header("Bad Key", "v");
+    resp.add_header("x-val", "bad\r\n");
+    resp.clear_headers();
+    assert!(!resp.has_header_value("missing", "v"));
+    resp.set_headers_batch::<&str, &str>(&[]);
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    return_header_entry(("p1".to_string(), VecDeque::from(["a".to_string()])));
+    return_header_entry((
+        "p2".to_string(),
+        VecDeque::from(["a".to_string(), "b".to_string()]),
+    ));
+    return_header_entry(("p3".to_string(), VecDeque::new()));
+    resp.set_headers_batch(&[
+        ("Bad Key", "1"),
+        ("Content-Length", "9"),
+        ("x-badval", "a\r\nb"),
+        ("x-one", "1"),
+        ("x-two", "2"),
+        ("x-three", "3"),
+        ("x-four", "4"),
+    ]);
+    resp.get_mut_headers()
+        .insert("x-empty-list".to_string(), VecDeque::new());
+    resp.set_headers_batch(&[
+        ("x-one", "updated"),
+        ("x-empty-list", "filled"),
+        ("x-brand-new", "fresh"),
+    ]);
+    assert_eq!(
+        resp.try_get_header("x-one"),
+        Some(VecDeque::from(["updated".to_string()]))
+    );
+    assert_eq!(
+        resp.get_header("x-empty-list"),
+        VecDeque::from(["filled".to_string()])
+    );
+    assert_eq!(resp.get_header_front("x-two"), "2");
+    assert!(resp.get_headers_values_size() >= 4);
+    resp.remove_header_value("nonexistent", "v");
+    resp.remove_header_value("x-four", "4");
+    assert!(!resp.has_header("x-four"));
+    return_header_entry((
+        "multi".to_string(),
+        VecDeque::from(["1".to_string(), "2".to_string()]),
+    ));
+    resp.add_header("x-add-recycled", "ok");
+    return_header_entry((
+        "multi2".to_string(),
+        VecDeque::from(["1".to_string(), "2".to_string()]),
+    ));
+    resp.set_header("x-set-recycled", "ok");
+    resp.set_body(b"123");
+    let num: i32 = resp.get_body_json::<i32>();
+    assert_eq!(num, 123);
+    let mut cookie_resp: Response = Response::default();
+    cookie_resp.add_header("x-other", "1");
+    cookie_resp.add_header(SET_COOKIE, "bad name=1");
+    cookie_resp.add_header(SET_COOKIE, "broken");
+    cookie_resp.add_header(SET_COOKIE, "sid=bad\x01val");
+    cookie_resp.add_header(SET_COOKIE, "sid=good; Path=/");
+    let parsed_cookies: HashMapXxHash3_64<String, String> = cookie_resp.try_get_cookies().unwrap();
+    assert_eq!(parsed_cookies.get("sid"), Some(&"good".to_string()));
+    assert_eq!(cookie_resp.try_get_cookie(""), None);
+    assert_eq!(cookie_resp.try_get_cookie("bad name"), None);
+    assert_eq!(cookie_resp.try_get_cookie("sid"), Some("good".to_string()));
+    let mut bad_cookie_resp: Response = Response::default();
+    bad_cookie_resp.add_header("x-other", "1");
+    bad_cookie_resp.add_header(SET_COOKIE, "broken");
+    bad_cookie_resp.get_mut_headers().insert(
+        SET_COOKIE.to_string(),
+        VecDeque::from(["broken".to_string(), "sid=bad\x01val".to_string()]),
+    );
+    assert_eq!(bad_cookie_resp.try_get_cookie("sid"), None);
+}
+
+#[test]
+fn response_build_into_head_into_fast_and_slow_wire_paths() {
+    HEADER_ENTRY_POOL
+        .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
+    return_header_entry(("p1".to_string(), VecDeque::from(["v".to_string()])));
+    return_header_entry((
+        "p2".to_string(),
+        VecDeque::from(["v1".to_string(), "v2".to_string()]),
+    ));
+    return_header_entry(("p3".to_string(), VecDeque::new()));
+    let mut fast_empty_body: Response = Response::default();
+    let _: Vec<u8> = fast_empty_body.build();
+    fast_empty_body.reset();
+    let _: Vec<u8> = fast_empty_body.build();
+    for version in [
+        HttpVersion::Http2,
+        HttpVersion::Http3,
+        HttpVersion::Http1_0,
+        HttpVersion::Unknown("HTTP/4.0".to_string()),
+        HttpVersion::Unknown("BAD\r\n".to_string()),
+        HttpVersion::Unknown(String::new()),
+    ] {
+        let mut r: Response = Response::default();
+        r.set_version(version);
+        r.set_body(b"hi");
+        let mut out: Vec<u8> = Vec::new();
+        r.build_into(&mut out);
+        assert!(!out.is_empty());
+    }
+    let mut bad_phrase_resp: Response = Response::default();
+    bad_phrase_resp.get_mut_reason_phrase().clear();
+    let _: Vec<u8> = bad_phrase_resp.build();
+    assert_eq!(bad_phrase_resp.get_reason_phrase(), OK);
+    let mut invalid_phrase_resp: Response = Response::default();
+    *invalid_phrase_resp.get_mut_reason_phrase() = "Bad\r\n".to_string();
+    let _: Vec<u8> = invalid_phrase_resp.build();
+    assert_eq!(invalid_phrase_resp.get_reason_phrase(), OK);
+    for status in [100_usize, 204, 205, 304] {
+        let mut r: Response = Response::default();
+        r.set_status_code(status);
+        let wire: Vec<u8> = r.build();
+        assert!(!wire.is_empty());
+        let mut r_into: Response = Response::default();
+        r_into.set_status_code(status);
+        r_into.set_header("x-a", "1");
+        let mut out: Vec<u8> = Vec::new();
+        r_into.build_into(&mut out);
+        assert!(!out.is_empty());
+    }
+    let mut non_canon_cl: Response = Response::default();
+    non_canon_cl.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["5".to_string()]),
+    );
+    non_canon_cl.get_mut_headers().insert(
+        "Content-Length".to_string(),
+        VecDeque::from(["99".to_string()]),
+    );
+    non_canon_cl.get_mut_headers().insert(
+        "x-fourteen-chr".to_string(),
+        VecDeque::from(["1".to_string()]),
+    );
+    non_canon_cl.get_mut_headers().insert(
+        "x-twelve-chr".to_string(),
+        VecDeque::from(["1".to_string()]),
+    );
+    non_canon_cl.get_mut_headers().insert(
+        "x-sixteen-header".to_string(),
+        VecDeque::from(["1".to_string()]),
+    );
+    non_canon_cl.get_mut_headers().insert(
+        "x-seventeen-chars".to_string(),
+        VecDeque::from(["1".to_string()]),
+    );
+    non_canon_cl
+        .get_mut_headers()
+        .insert("Bad Key".to_string(), VecDeque::from(["1".to_string()]));
+    non_canon_cl.get_mut_headers().insert(
+        "x-bad-val".to_string(),
+        VecDeque::from(["a\r\nb".to_string()]),
+    );
+    non_canon_cl.set_body(b"hello");
+    let wire_non_canon: Vec<u8> = non_canon_cl.build();
+    assert!(wire_non_canon.ends_with(b"hello"));
+    let mut gzip_resp: Response = Response::default();
+    gzip_resp.set_header(CONTENT_ENCODING, GZIP);
+    gzip_resp.set_body(b"compressible payload data");
+    let _: Vec<u8> = gzip_resp.build();
+    let mut gzip_into: Response = Response::default();
+    gzip_into.set_header(CONTENT_ENCODING, GZIP);
+    gzip_into.set_header(CONNECTION, CLOSE);
+    gzip_into.set_header(CONTENT_TYPE, TEXT_PLAIN);
+    gzip_into.set_header("x-fourteen-chr", "1");
+    gzip_into.get_mut_headers().insert(
+        "Content-Length".to_string(),
+        VecDeque::from(["999".to_string()]),
+    );
+    gzip_into.set_body(b"compressible payload data");
+    let mut gzip_out: Vec<u8> = Vec::new();
+    gzip_into.build_into(&mut gzip_out);
+    assert!(!gzip_out.is_empty());
+    let mut unk_enc: Response = Response::default();
+    unk_enc.set_header(CONTENT_ENCODING, "unknown-enc");
+    unk_enc.set_body(b"raw");
+    let _: Vec<u8> = unk_enc.build();
+    let mut unk_enc_into: Response = Response::default();
+    unk_enc_into.set_header(CONTENT_ENCODING, "unknown-enc");
+    unk_enc_into.set_body(b"raw");
+    let mut unk_out: Vec<u8> = Vec::new();
+    unk_enc_into.build_into(&mut unk_out);
+    assert!(unk_out.ends_with(b"raw"));
+    let mut te_into: Response = Response::default();
+    te_into.set_header(TRANSFER_ENCODING, CHUNKED);
+    te_into.set_body(b"0\r\n\r\n");
+    let mut te_out: Vec<u8> = Vec::new();
+    te_into.build_into(&mut te_out);
+    assert!(!te_out.is_empty());
+    let mut sse_build: Response = Response::default();
+    sse_build.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    sse_build.set_body(b"data: 1\n\n");
+    let _: Vec<u8> = sse_build.build();
+    let mut sse_into: Response = Response::default();
+    sse_into.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    sse_into.set_body(b"data: 1\n\n");
+    let mut sse_out: Vec<u8> = Vec::new();
+    sse_into.build_into(&mut sse_out);
+    assert!(!sse_out.is_empty());
+    let mut head_body: Response = Response::default();
+    head_body.set_body(b"abc");
+    let _: Vec<u8> = head_body.build_head();
+    let mut head_sse: Response = Response::default();
+    head_sse.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    head_sse.set_body(b"abc");
+    let _: Vec<u8> = head_sse.build_head();
+    let mut head_gzip: Response = Response::default();
+    head_gzip.set_header(CONTENT_ENCODING, GZIP);
+    head_gzip.set_body(b"abc");
+    let _: Vec<u8> = head_gzip.build_head();
+    let mut head_into_body: Response = Response::default();
+    head_into_body.set_header(TRANSFER_ENCODING, CHUNKED);
+    head_into_body.set_header("x-seventeen-chars", "1");
+    head_into_body.set_body(b"abc");
+    let mut h_out: Vec<u8> = Vec::new();
+    head_into_body.build_head_into(&mut h_out);
+    assert!(!h_out.is_empty());
+    let mut head_into_empty: Response = Response::default();
+    head_into_empty.build_head_into(&mut h_out);
+    let mut head_into_sse: Response = Response::default();
+    head_into_sse.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    head_into_sse.set_body(b"abc");
+    head_into_sse.build_head_into(&mut h_out);
+    let mut head_into_gzip: Response = Response::default();
+    head_into_gzip.set_header(CONTENT_ENCODING, GZIP);
+    head_into_gzip.set_body(b"abc");
+    head_into_gzip.build_head_into(&mut h_out);
+    for version in [
+        HttpVersion::Http2,
+        HttpVersion::Http3,
+        HttpVersion::Http1_0,
+        HttpVersion::Unknown("HTTP/4.0".to_string()),
+        HttpVersion::Unknown("BAD\r\n".to_string()),
+    ] {
+        let mut slow_v: Response = Response::default();
+        slow_v.set_version(version);
+        slow_v.set_header("x-slow", "1");
+        let mut v_out: Vec<u8> = Vec::new();
+        slow_v.build_into(&mut v_out);
+        assert!(!v_out.is_empty());
+    }
+}

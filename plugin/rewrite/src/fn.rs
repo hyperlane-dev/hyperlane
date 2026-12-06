@@ -230,7 +230,7 @@ pub(crate) fn match_compiled_regex(matcher: &CompiledRegexMatcher, path: &str) -
     }
 }
 
-/// Looks up a header value without cloning using an `O(1)` lowercase fast path.
+/// Looks up a canonical lowercased request header value in `O(1)` with an empty-map fast exit.
 ///
 /// # Arguments
 ///
@@ -240,20 +240,18 @@ pub(crate) fn match_compiled_regex(matcher: &CompiledRegexMatcher, path: &str) -
 /// # Returns
 ///
 /// - `Option<&'a str>` - Last header value slice if present.
-#[inline]
+#[inline(always)]
 pub(crate) fn find_header_back_ref<'a>(
     headers: &'a RequestHeaders,
     lower_name: &str,
 ) -> Option<&'a str> {
-    if let Some(vals) = headers.get(lower_name) {
-        return vals.back().map(String::as_str);
+    if headers.is_empty() {
+        return None;
     }
     headers
-        .iter()
-        .find(|(k, _): &(&String, &VecDeque<String>)| {
-            k.len() == lower_name.len() && k.eq_ignore_ascii_case(lower_name)
-        })
-        .and_then(|(_, v): (&String, &VecDeque<String>)| v.back().map(String::as_str))
+        .get(lower_name)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
 }
 
 /// Detects whether the incoming request arrived over HTTPS using `X-Forwarded-Proto` or RFC 7239 `Forwarded`.
@@ -317,7 +315,7 @@ pub(crate) fn host_matches_canonical(raw_host: &str, canonical_lower: &str) -> b
     stripped.eq_ignore_ascii_case(canonical_lower)
 }
 
-/// Collapses consecutive `'/'` bytes into a single `'/'` without allocating when already clean.
+/// Collapses consecutive `'/'` bytes into a single `'/'` using an 8-byte SWAR clean-path scan.
 ///
 /// # Arguments
 ///
@@ -330,14 +328,42 @@ pub(crate) fn host_matches_canonical(raw_host: &str, canonical_lower: &str) -> b
 pub(crate) fn collapse_slashes(path: &str) -> Cow<'_, str> {
     let bytes: &[u8] = path.as_bytes();
     let len: usize = bytes.len();
+    if len < 2 {
+        return Cow::Borrowed(path);
+    }
     let mut first_dup: usize = len;
-    let mut idx: usize = 0;
-    while idx + 1 < len {
-        if bytes[idx] == BYTE_SLASH && bytes[idx + 1] == BYTE_SLASH {
-            first_dup = idx;
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    let mut prev_slash: bool = false;
+    let mut base: usize = 0;
+    for chunk in chunks {
+        if prev_slash && chunk[0] == BYTE_SLASH {
+            first_dup = base - 1;
             break;
         }
-        idx += 1;
+        let word: u64 = u64::from_le_bytes(*chunk);
+        let x: u64 = word ^ SWAR_SLASH_MASK;
+        let eq_slash: u64 = x.wrapping_sub(SWAR_LO_BITS) & !x & SWAR_HI_BITS;
+        let dup_mask: u64 = eq_slash & (eq_slash >> 8);
+        if dup_mask != 0 {
+            first_dup = base + ((dup_mask.trailing_zeros() as usize) >> 3);
+            break;
+        }
+        prev_slash = chunk[7] == BYTE_SLASH;
+        base += 8;
+    }
+    if first_dup == len && !rem.is_empty() {
+        if prev_slash && rem[0] == BYTE_SLASH {
+            first_dup = base - 1;
+        } else {
+            let mut j: usize = 0;
+            while j + 1 < rem.len() {
+                if rem[j] == BYTE_SLASH && rem[j + 1] == BYTE_SLASH {
+                    first_dup = base + j;
+                    break;
+                }
+                j += 1;
+            }
+        }
     }
     if first_dup == len {
         return Cow::Borrowed(path);
@@ -737,6 +763,120 @@ pub(crate) fn apply_internal_rewrite_copy(ctx: &mut Context, target: &str) {
         target.to_owned()
     };
     ctx.get_mut_request().set_path(next_path);
+}
+
+/// Extracts the first non-empty path segment after a leading `'/'` for `O(1)` prefix indexing.
+///
+/// # Arguments
+///
+/// - `&'a str` - Path string.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first segment (`"api"` for `"/api/v1"`), or `None` for `"/"` / non-slash paths.
+#[inline(always)]
+pub(crate) fn first_path_segment<'a>(path: &'a str) -> Option<&'a str> {
+    let rest: &'a str = path.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.as_bytes().iter().position(|b: &u8| *b == BYTE_SLASH) {
+        Some(pos) if pos > 0 => Some(&rest[..pos]),
+        Some(_) => None,
+        None => Some(rest),
+    }
+}
+
+/// Prebuilds a static HTTP/1.1 redirect wire buffer for an exact redirect target when header-safe.
+///
+/// # Arguments
+///
+/// - `RedirectStatus` - Redirect HTTP status code.
+/// - `&str` - Static redirect destination.
+///
+/// # Returns
+///
+/// - `Option<Vec<u8>>` - Complete HTTP/1.1 redirect wire bytes if valid.
+pub(crate) fn build_exact_redirect_wire(status: RedirectStatus, location: &str) -> Option<Vec<u8>> {
+    let loc_bytes: &[u8] = location.as_bytes();
+    if !is_valid_wire_header_value_bytes(loc_bytes) {
+        return None;
+    }
+    let prefix: &[u8] = redirect_wire_prefix(status);
+    let mut wire: Vec<u8> =
+        Vec::with_capacity(prefix.len() + loc_bytes.len() + WIRE_HEADER_END.len());
+    wire.extend_from_slice(prefix);
+    wire.extend_from_slice(loc_bytes);
+    wire.extend_from_slice(WIRE_HEADER_END);
+    Some(wire)
+}
+
+/// Reports whether `ctx` has any query string parameters to append for a redirect.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+/// - `bool` - Whether query preservation is enabled.
+/// - `bool` - Whether the base redirect location already contains `'?'`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when query bytes must be appended to the redirect `Location`.
+#[inline(always)]
+pub(crate) fn has_query_to_append(
+    ctx: &Context,
+    preserve_query: bool,
+    target_has_query: bool,
+) -> bool {
+    if !preserve_query || target_has_query {
+        return false;
+    }
+    if let Some(raw_target) = ctx.get_request_target()
+        && let Some((_, q)) = raw_target.split_once('?')
+        && !q.is_empty()
+    {
+        return true;
+    }
+    !ctx.get_request().get_querys().is_empty()
+}
+
+/// Stashes a prepared [`PendingRedirect`] in `ctx` so `RewriteHook::handle` skips re-evaluating rules.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `PendingRedirect` - Prepared redirect wire or prebuilt index.
+#[inline(always)]
+pub(crate) fn stash_pending_redirect(ctx: &mut Context, pending: PendingRedirect) {
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_REWRITE_REDIRECT_MAP_KEY.to_owned(), Arc::new(pending));
+}
+
+/// Consumes any [`PendingRedirect`] stashed by `RewriteHook::try_handle_sync`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<PendingRedirect>` - Stashed redirect ready to send, if present.
+#[inline(always)]
+pub(crate) fn take_pending_redirect(ctx: &mut Context) -> Option<PendingRedirect> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    let arc: ArcAnySendSync = ctx
+        .get_mut_attributes()
+        .remove(ATTR_REWRITE_REDIRECT_MAP_KEY)?;
+    match Arc::downcast::<PendingRedirect>(arc) {
+        Ok(owned) => match Arc::try_unwrap(owned) {
+            Ok(val) => Some(val),
+            Err(shared) => Some((*shared).clone()),
+        },
+        Err(_) => None,
+    }
 }
 
 /// Applies an internal path rewrite moving `target` directly into the request without cloning.
