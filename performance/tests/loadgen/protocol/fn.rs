@@ -391,7 +391,7 @@ async fn connection_and_http1_loops_cover_all_branches() {
         expect_len: 11,
     }];
     let short_mixed: ConnStats = run_short(
-        make_run(short_srv_addr.clone(), 30, 120, 200),
+        make_run(short_srv_addr.clone(), 250, 150, 200),
         short_cases.clone(),
     )
     .await;
@@ -536,8 +536,8 @@ async fn http2_drivers_cover_all_branches() {
     let h2_ok: ConnStats = run_http2(make_h2_run(
         h2_addr.clone(),
         sample_protocol_cases(),
-        30,
-        100,
+        250,
+        150,
         100,
     ))
     .await;
@@ -599,8 +599,8 @@ async fn http2_drivers_cover_all_branches() {
                 expect_len: 99,
             },
         ],
-        20,
-        100,
+        250,
+        150,
         200,
     ))
     .await;
@@ -855,8 +855,8 @@ async fn http3_drivers_and_top_run_cover_all_branches() {
         h3_addr.clone(),
         Some(certs.ca()),
         sample_protocol_cases(),
-        30,
-        120,
+        250,
+        150,
         100,
     ))
     .await;
@@ -920,8 +920,8 @@ async fn http3_drivers_and_top_run_cover_all_branches() {
                 expect_len: 99,
             },
         ],
-        20,
-        120,
+        250,
+        150,
         200,
     ))
     .await;
