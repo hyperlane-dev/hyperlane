@@ -59,6 +59,7 @@ jobs:
         run: |
           set -e
           cargo fetch
+          cargo fetch --manifest-path "${{ runner.temp }}/baseline/Cargo.toml"
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- instrument .
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- build candidate .
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- build baseline "${{ runner.temp }}/baseline"

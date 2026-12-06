@@ -838,16 +838,17 @@ impl MetricsRegistry {
         let mut dur_overflow_total: u64 = 0;
         let mut dur_nanos_total: u128 = 0;
         for shard in inner.builtin_shards.iter() {
-            for idx in 0..6 {
-                status_totals[idx] = status_totals[idx]
-                    .wrapping_add(shard.status_class_counts[idx].load(Ordering::Relaxed));
+            for (total, count) in status_totals
+                .iter_mut()
+                .zip(shard.status_class_counts.iter())
+            {
+                *total = total.wrapping_add(count.load(Ordering::Relaxed));
             }
             in_flight_total = in_flight_total.wrapping_add(shard.in_flight.load(Ordering::Relaxed));
             resp_bytes_total =
                 resp_bytes_total.wrapping_add(shard.response_bytes_total.load(Ordering::Relaxed));
-            for idx in 0..12 {
-                bucket_totals[idx] = bucket_totals[idx]
-                    .wrapping_add(shard.duration_buckets[idx].load(Ordering::Relaxed));
+            for (total, count) in bucket_totals.iter_mut().zip(shard.duration_buckets.iter()) {
+                *total = total.wrapping_add(count.load(Ordering::Relaxed));
             }
             dur_overflow_total =
                 dur_overflow_total.wrapping_add(shard.duration_buckets[12].load(Ordering::Relaxed));

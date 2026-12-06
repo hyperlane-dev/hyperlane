@@ -973,15 +973,17 @@ fn tls_transport_read_write_shutdown_full_coverage() {
         Pin::new(&mut tr_kw2).poll_write(&mut cx, b"after-ku2"),
         Poll::Ready(Err(_))
     ));
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr.conn.process_tls_records(&mut []).state {
+    let (mut tr_kw3, mut cl_kw3): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
+    if let Ok(ConnectionState::WriteTraffic(wt)) = tr_kw3.conn.process_tls_records(&mut []).state {
         wt.refresh_traffic_keys().unwrap();
     }
     assert!(matches!(
-        Pin::new(&mut tr).poll_write(&mut cx, b"after-ku3"),
+        Pin::new(&mut tr_kw3).poll_write(&mut cx, b"after-ku3"),
         Poll::Ready(Ok(9))
     ));
-    let mut ku_reply7: Vec<u8> = tr.tcp.take_written();
-    let _: Vec<u8> = drive_client_records(&mut cl, &mut ku_reply7);
+    let mut ku_reply7: Vec<u8> = tr_kw3.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl_kw3, &mut ku_reply7);
     let (mut tr_cn, mut cl_cn): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
     let cn_rec: Vec<u8> = client_close_notify_record(&mut cl_cn);
@@ -1265,6 +1267,11 @@ async fn listener_paths_full_coverage() {
     let (srv_s4, _): (TcpStream, SocketAddr) = pair_l4.accept().await.unwrap();
     serve_h1_tls_connection(env_h1_mismatch, Arc::clone(&h2_tls_cfg), srv_s4).await;
     client_task4.await.unwrap();
+    let pair_l4b: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pair_addr4b: SocketAddr = pair_l4b.local_addr().unwrap();
+    let client_bad4b: TcpStream = TcpStream::connect(pair_addr4b).await.unwrap();
+    let (srv_s4b, _): (TcpStream, SocketAddr) = pair_l4b.accept().await.unwrap();
+    drop(client_bad4b);
     let env_h1_tls: ConnectionEnv = ConnectionEnv {
         shared: Arc::new(ConnectionShared {
             server: server.clone(),
@@ -1274,6 +1281,45 @@ async fn listener_paths_full_coverage() {
             tls_config: Some(Arc::clone(&h1_tls_cfg)),
         }),
     };
+    serve_h1_tls_connection(env_h1_tls.clone(), Arc::clone(&h1_tls_cfg), srv_s4b).await;
+    let pair_l4c: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pair_addr4c: SocketAddr = pair_l4c.local_addr().unwrap();
+    let client_p4c: TcpStream = TcpStream::connect(pair_addr4c).await.unwrap();
+    let (srv_p4c, rem_p4c): (TcpStream, SocketAddr) = pair_l4c.accept().await.unwrap();
+    drop(client_p4c);
+    handle_tcp_accept_result(
+        &env_h1_plain,
+        Some(pair_addr4c),
+        false,
+        &sh_rx,
+        Ok((srv_p4c, rem_p4c)),
+    )
+    .await;
+    let pair_l4d: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pair_addr4d: SocketAddr = pair_l4d.local_addr().unwrap();
+    let client_h1_cfg4d: Arc<ClientConfig> =
+        build_test_client_tls(vec![b"http/1.1".to_vec()], false);
+    let client_task4d: JoinHandle<()> = spawn(async move {
+        let tcp: TcpStream = TcpStream::connect(pair_addr4d).await.unwrap();
+        let conn: TlsConnector = TlsConnector::from(client_h1_cfg4d);
+        let name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
+        let mut tls_s: TlsStream<TcpStream> = conn.connect(name, tcp).await.unwrap();
+        let _: io::Result<()> = tls_s
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut sink: Vec<u8> = Vec::new();
+        let _: io::Result<usize> = tls_s.read_to_end(&mut sink).await;
+    });
+    let (srv_t4d, rem_t4d): (TcpStream, SocketAddr) = pair_l4d.accept().await.unwrap();
+    handle_tcp_accept_result(
+        &env_h1_tls,
+        Some(pair_addr4d),
+        false,
+        &sh_rx,
+        Ok((srv_t4d, rem_t4d)),
+    )
+    .await;
+    client_task4d.await.unwrap();
     let pair_l5: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pair_addr5: SocketAddr = pair_l5.local_addr().unwrap();
     let client_h1_cfg: Arc<ClientConfig> = build_test_client_tls(vec![b"http/1.1".to_vec()], false);

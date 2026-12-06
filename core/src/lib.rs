@@ -137,7 +137,10 @@ use {
 use tokio::runtime::Handle;
 
 #[cfg(all(test, not(target_os = "linux")))]
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    task::Wake,
+};
 
 #[cfg(test)]
 use {
@@ -151,7 +154,6 @@ use {
         net::{IpAddr, UdpSocket},
         panic::catch_unwind,
         path::PathBuf,
-        task::Wake,
     },
     tokio::{
         io::{DuplexStream, duplex},

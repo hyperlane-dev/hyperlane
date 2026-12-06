@@ -29,6 +29,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::{
     future::pending,
+    os::fd::IntoRawFd,
     panic::{catch_unwind, resume_unwind},
 };
 
