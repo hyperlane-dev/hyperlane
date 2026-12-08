@@ -55,3 +55,6 @@ pub type RwLockWriteGuardRequest<'a> = RwLockWriteGuard<'a, Request>;
 /// Parsed components of an HTTP request line: method, raw target, optional `?`/`#` offsets, and version.
 pub(super) type ParsedHttpFirstLine<'a> =
     (Method, &'a str, Option<usize>, Option<usize>, HttpVersion);
+
+/// Parsed HTTP/1.x request head metadata: framing, bytes consumed, target bounds, and keep-alive flag.
+pub(crate) type ParsedHttpHead = (RequestFraming, usize, usize, usize, bool);

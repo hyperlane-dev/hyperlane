@@ -553,4 +553,9 @@ fn test_cookie_trim_find_value_find_values_and_parse_edges() {
     assert_eq!(parsed.get("a"), Some(&"1=2".to_string()));
     assert_eq!(parsed.get("b"), Some(&"val".to_string()));
     assert_eq!(parsed.get("c"), Some(&"u".to_string()));
+    assert_eq!(Cookie::find_value("a=1;   ", "z"), None);
+    assert_eq!(Cookie::find_value("a=\x01", "a"), None);
+    assert_eq!(Cookie::find_value("a = ok; b=2", "a"), Some("ok"));
+    assert_eq!(Cookie::find_value("a = \x01; a = good", "a"), Some("good"));
+    assert_eq!(Cookie::find_value("b=1=2; a=3", "a"), Some("3"));
 }

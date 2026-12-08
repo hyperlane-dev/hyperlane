@@ -187,3 +187,11 @@ pub struct AuthPlugin {
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-90)]
 pub struct AuthHook;
+
+/// Monotonic epoch anchor pairing an [`Instant`] with its initial Unix epoch second timestamp.
+pub(crate) struct AuthClockAnchor {
+    /// Monotonic origin instant.
+    pub(crate) instant: Instant,
+    /// Unix epoch seconds captured at `instant`.
+    pub(crate) unix_secs: u64,
+}

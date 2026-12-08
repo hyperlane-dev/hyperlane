@@ -48,6 +48,14 @@ impl MockAsyncUdpSocket {
             w.wake();
         }
     }
+
+    pub(super) fn push_steps(&self, steps: Vec<MockUdpStep>) {
+        let mut guard: MutexGuard<'_, MockUdpState> = self.state.lock().unwrap();
+        guard.steps.extend(steps);
+        if let Some(w) = guard.waker.take() {
+            w.wake();
+        }
+    }
 }
 
 impl AsyncUdpSocket for MockAsyncUdpSocket {

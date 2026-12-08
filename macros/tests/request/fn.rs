@@ -192,3 +192,57 @@ fn pair_request_macros_cover_route_query_header_and_cookie_paths() {
         }
     }
 }
+
+#[test]
+fn request_extractors_emit_empty_fast_paths_and_single_leak_multi_bindings() {
+    let item: TokenStream = sample_handler();
+    let attr_out: String = try_get_attribute_macro(
+        quote!("user_id" => u: String, "role" => r: String),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(attr_out.contains("is_empty"));
+    assert_eq!(attr_out.matches("get_attributes").count(), 1);
+    let header_out: String = try_get_request_header_macro(
+        quote!("X-A" => a, "X-B" => b),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(header_out.contains("is_empty"));
+    assert_eq!(header_out.matches("get_headers").count(), 1);
+    let query_out: String = try_get_request_query_macro(
+        quote!("page" => p, "limit" => l),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(query_out.contains("is_empty"));
+    assert_eq!(query_out.matches("get_querys").count(), 1);
+    let route_param_out: String = try_get_route_param_macro(
+        quote!("id" => id, "sub" => sub),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(route_param_out.contains("is_empty"));
+    assert_eq!(route_param_out.matches("get_route_params").count(), 1);
+    let single_cookie_out: String =
+        try_get_request_cookie_macro(quote!("sid" => sid), item.clone(), Position::Prologue)
+            .to_string();
+    assert!(single_cookie_out.contains("find_value"));
+    assert!(!single_cookie_out.contains("try_get_cookie"));
+    for func in [
+        request_body_macro,
+        attributes_macro,
+        route_params_macro,
+        request_querys_macro,
+        request_headers_macro,
+        request_version_macro,
+        request_path_macro,
+    ] {
+        let multi_out: String = func(quote!(a, b), item.clone(), Position::Prologue).to_string();
+        assert_eq!(multi_out.matches("leak ()").count(), 1);
+    }
+}

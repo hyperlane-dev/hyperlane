@@ -104,16 +104,7 @@ impl AuditSha256 {
             last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
             sha256_compress(&mut state, &last_block);
         }
-        let mut out: [u8; 64] = [0u8; 64];
-        let mut pos: usize = 0;
-        for word in state {
-            for byte in word.to_be_bytes() {
-                out[pos] = HEX_LOWER[(byte >> 4) as usize];
-                out[pos + 1] = HEX_LOWER[(byte & 0x0f) as usize];
-                pos += 2;
-            }
-        }
-        out
+        sha256_state_to_hex(state)
     }
 }
 
@@ -629,35 +620,44 @@ impl AuditPlugin {
             + actor_ref.len()
             + action_ref.len()
             + request_id_ref.len();
-        let mut suffix_stack: [u8; AUDIT_SUFFIX_STACK_CAP] = [0u8; AUDIT_SUFFIX_STACK_CAP];
+        let mut suffix_stack: [MaybeUninit<u8>; AUDIT_SUFFIX_STACK_CAP] =
+            [MaybeUninit::uninit(); AUDIT_SUFFIX_STACK_CAP];
         let mut suffix_heap: Vec<u8> = Vec::new();
         let suffix_slice: &[u8] = if suffix_len <= AUDIT_SUFFIX_STACK_CAP {
+            let ptr: *mut u8 = suffix_stack.as_mut_ptr().cast::<u8>();
             let mut pos: usize = 0;
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + method_ref.len()].copy_from_slice(method_ref.as_bytes());
-            pos += method_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + path_ref.len()].copy_from_slice(path_ref.as_bytes());
-            pos += path_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + status_bytes.len()].copy_from_slice(status_bytes);
-            pos += status_bytes.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + actor_ref.len()].copy_from_slice(actor_ref.as_bytes());
-            pos += actor_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + action_ref.len()].copy_from_slice(action_ref.as_bytes());
-            pos += action_ref.len();
-            suffix_stack[pos] = AUDIT_FIELD_SEP;
-            pos += 1;
-            suffix_stack[pos..pos + request_id_ref.len()]
-                .copy_from_slice(request_id_ref.as_bytes());
-            &suffix_stack[..suffix_len]
+            unsafe {
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(method_ref.as_ptr(), method_ref.len());
+                pos += method_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(path_ref.as_ptr(), path_ref.len());
+                pos += path_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(status_bytes.as_ptr(), status_bytes.len());
+                pos += status_bytes.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(actor_ref.as_ptr(), actor_ref.len());
+                pos += actor_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(action_ref.as_ptr(), action_ref.len());
+                pos += action_ref.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(request_id_ref.as_ptr(), request_id_ref.len());
+                from_raw_parts(ptr, suffix_len)
+            }
         } else {
             suffix_heap.reserve(suffix_len);
             suffix_heap.push(AUDIT_FIELD_SEP);
@@ -691,8 +691,8 @@ impl AuditPlugin {
                     compute_record_hash_with_suffix(1, ts_bytes, &prev, suffix_slice);
                 (1, prev, digest)
             };
-        let prev_hash: String = from_utf8(&prev_bytes).unwrap_or_default().to_owned();
-        let entry_hash: String = from_utf8(&digest_bytes).unwrap_or_default().to_owned();
+        let prev_hash: String = unsafe { String::from_utf8_unchecked(prev_bytes.to_vec()) };
+        let entry_hash: String = unsafe { String::from_utf8_unchecked(digest_bytes.to_vec()) };
         AuditRecord {
             sequence,
             timestamp_ms,

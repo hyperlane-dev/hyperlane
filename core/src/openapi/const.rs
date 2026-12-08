@@ -72,3 +72,12 @@ pub(crate) const JSON_RESP_CONTENT_PREFIX: &str = ",\"content\":{";
 
 /// JSON object schema suffix closing a response content map.
 pub(crate) const JSON_RESP_CONTENT_SUFFIX: &str = ":{\"schema\":{\"type\":\"object\"}}}";
+
+/// JSON schema property prefix for custom compile-time schemas.
+pub(crate) const JSON_SCHEMA_PREFIX: &str = ":{\"schema\":";
+
+/// JSON closing braces for a custom requestBody schema content map.
+pub(crate) const JSON_REQ_BODY_SCHEMA_CLOSE: &str = "}}}";
+
+/// JSON closing braces for a custom response schema content map.
+pub(crate) const JSON_RESP_SCHEMA_CLOSE: &str = "}}";

@@ -166,7 +166,11 @@ pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
         let mask: u64 = (non_ascii | below_space) | is_del;
         if mask != 0 {
             let base: usize = idx * 8;
-            for (j, &b) in chunk.iter().enumerate() {
+            #[cfg(target_endian = "little")]
+            let start_j: usize = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(not(target_endian = "little"))]
+            let start_j: usize = 0;
+            for (j, &b) in chunk.iter().enumerate().skip(start_j) {
                 if (b < 0x20 && b != b'\t') || b == 0x7f {
                     return Some(base + j);
                 }
@@ -206,7 +210,11 @@ pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
         let mask: u64 = ((non_ascii | below_space) | is_del) | (is_quote | is_bs);
         if mask != 0 {
             let base: usize = idx * 8;
-            for (j, &b) in chunk.iter().enumerate() {
+            #[cfg(target_endian = "little")]
+            let start_j: usize = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(not(target_endian = "little"))]
+            let start_j: usize = 0;
+            for (j, &b) in chunk.iter().enumerate().skip(start_j) {
                 if b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH || b == 0x7f {
                     return Some(base + j);
                 }
@@ -237,6 +245,28 @@ pub(crate) fn push_sanitized_plain_from(input: &str, start: usize, out: &mut Str
     let mut safe_start: usize = start;
     let mut idx: usize = start;
     while idx < len {
+        while idx + 8 <= len {
+            let word: u64 = u64::from_ne_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let non_ascii: u64 = word & SWAR_HIGH_BITS;
+            let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & SWAR_HIGH_BITS;
+            let is_del: u64 = word.wrapping_add(SWAR_ONES_BROADCAST) & SWAR_HIGH_BITS;
+            if ((non_ascii | below_space) | is_del) != 0 {
+                break;
+            }
+            idx += 8;
+        }
+        if idx >= len {
+            break;
+        }
         let b: u8 = bytes[idx];
         if b < 0x80 {
             if (b < 0x20 && b != b'\t') || b == 0x7f {

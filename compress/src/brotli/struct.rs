@@ -58,12 +58,10 @@ pub(crate) struct BrotliBufferPool {
     pub(crate) buf_huffman_code: Vec<Vec<HuffmanCode>>,
 }
 
-/// Combined thread-local Brotli workspace holding buffer pools, reusable H4 hasher, and scratch buffers.
+/// Combined thread-local Brotli workspace holding buffer pools and scratch buffers.
 pub(crate) struct BrotliWorkspace {
     /// Heap-pinned typed free-lists reused across encode and decode calls.
     pub(crate) pool: Box<BrotliBufferPool>,
-    /// Cached H4 encoder hasher avoiding repeated 512 KiB table zeroing across small/medium payloads.
-    pub(crate) cached_hasher: UnionHasher<BrotliPoolPtr>,
     /// Streaming output scratch buffer for Brotli encoding.
     pub(crate) encode_scratch: Box<[u8]>,
     /// Streaming output scratch buffer for Brotli decoding.

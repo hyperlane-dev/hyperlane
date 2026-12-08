@@ -102,3 +102,31 @@ pub(crate) const BOOL_NO: &str = "no";
 
 /// Boolean false literal (`off`).
 pub(crate) const BOOL_OFF: &str = "off";
+
+/// Lookup table marking valid leading bytes of an environment variable key (`[A-Za-z_]`).
+pub(crate) const KEY_START_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = [false; 256];
+    let mut i: usize = b'A' as usize;
+    while i <= b'Z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    i = b'a' as usize;
+    while i <= b'z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut[b'_' as usize] = true;
+    lut
+};
+
+/// Lookup table marking valid continuation bytes of an environment variable key (`[A-Za-z0-9_]`).
+pub(crate) const KEY_CONT_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = KEY_START_LUT;
+    let mut i: usize = b'0' as usize;
+    while i <= b'9' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut
+};

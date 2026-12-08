@@ -300,6 +300,31 @@ impl TenantPlugin {
         TENANT_PLUGIN.get()
     }
 
+    /// Looks up a mutable attribute slot for [`ATTR_TENANT_CONTEXT_MAP_KEY`], avoiding SipHash on small maps.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&mut ArcAnySendSync>` - Existing attribute slot, if present.
+    #[inline(always)]
+    fn find_tenant_slot_mut(
+        attrs: &mut HashMap<String, ArcAnySendSync>,
+    ) -> Option<&mut ArcAnySendSync> {
+        if attrs.is_empty() {
+            return None;
+        }
+        if attrs.len() <= 2 && attrs.capacity() <= 16 {
+            return attrs
+                .iter_mut()
+                .find(|(k, _): &(&String, &mut ArcAnySendSync)| *k == ATTR_TENANT_CONTEXT_MAP_KEY)
+                .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+        }
+        attrs.get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
+    }
+
     /// Stores a prebuilt `ArcAnySendSync` [`TenantContext`] in `ctx`, reusing the attribute map entry in place.
     ///
     /// # Arguments
@@ -309,13 +334,33 @@ impl TenantPlugin {
     #[inline(always)]
     fn put_tenant_arc(ctx: &mut Context, arc: ArcAnySendSync) {
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        if !attrs.is_empty()
-            && let Some(slot) = attrs.get_mut(ATTR_TENANT_CONTEXT_MAP_KEY)
-        {
+        if let Some(slot) = Self::find_tenant_slot_mut(attrs) {
             *slot = arc;
             return;
         }
         attrs.insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), arc);
+    }
+
+    /// Stores a dynamic [`TenantContext`] in `ctx`, reusing any unique existing `Arc` slot in place.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Incoming request context.
+    /// - `TenantContext` - Resolved tenant context.
+    #[inline(always)]
+    fn put_tenant_dynamic(ctx: &mut Context, dynamic_ctx: TenantContext) {
+        let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+        if let Some(slot) = Self::find_tenant_slot_mut(attrs) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<TenantContext>()
+            {
+                *existing = dynamic_ctx;
+                return;
+            }
+            *slot = Arc::new(dynamic_ctx);
+            return;
+        }
+        ctx.set_attribute(ATTR_TENANT_CONTEXT, dynamic_ctx);
     }
 
     /// Extracts the raw tenant identifier and matching [`TenantSource`] from `request`.
@@ -340,9 +385,7 @@ impl TenantPlugin {
         let headers: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_headers();
         if !headers.is_empty() {
             if !header_lower.is_empty()
-                && let Some(val) = headers
-                    .get(header_lower.as_str())
-                    .and_then(|vals: &VecDeque<String>| vals.back())
+                && let Some(val) = find_request_header_back(headers, header_lower.as_str())
             {
                 let trimmed: &str = val.trim();
                 if is_valid_tenant_id(trimmed) {
@@ -350,9 +393,7 @@ impl TenantPlugin {
                 }
             }
             if let Some(dot_base) = dot_base_domain
-                && let Some(host_val) = headers
-                    .get(HOST)
-                    .and_then(|vals: &VecDeque<String>| vals.back())
+                && let Some(host_val) = find_request_header_back(headers, HOST)
                 && let Some(sub) = extract_subdomain(host_val, dot_base)
             {
                 return Some((sub, TenantSource::Subdomain));
@@ -398,7 +439,9 @@ impl TenantPlugin {
             {
                 SyncTenantOutcome::Exempt
             } else if let Some((tenant_id, source)) = self.extract_tenant(request) {
-                if let Some(arcs) = prebuilt_contexts.get(tenant_id) {
+                if !prebuilt_contexts.is_empty()
+                    && let Some(arcs) = prebuilt_contexts.get(tenant_id)
+                {
                     let source_idx: usize = match source {
                         TenantSource::Header => 0,
                         TenantSource::Subdomain => 1,
@@ -406,7 +449,7 @@ impl TenantPlugin {
                         TenantSource::Default => 3,
                     };
                     SyncTenantOutcome::Prebuilt(Arc::clone(&arcs[source_idx]))
-                } else if registry.contains_key(tenant_id) {
+                } else if !registry.is_empty() && registry.contains_key(tenant_id) {
                     SyncTenantOutcome::Reject(TenantRejectKind::Suspended)
                 } else if let Some(custom) = resolver
                     && let Some(rec) = custom.resolve(tenant_id)
@@ -442,7 +485,7 @@ impl TenantPlugin {
                 Some(Status::Continue)
             }
             SyncTenantOutcome::Dynamic(dynamic_ctx) => {
-                ctx.set_attribute(ATTR_TENANT_CONTEXT, dynamic_ctx);
+                Self::put_tenant_dynamic(ctx, dynamic_ctx);
                 Some(Status::Continue)
             }
             SyncTenantOutcome::Reject(kind) => {
@@ -481,7 +524,9 @@ impl TenantPlugin {
         let Some((tenant_id, source)) = self.extract_tenant(request) else {
             return TenantResolution::Missing;
         };
-        if let Some(rec) = registry.get(tenant_id) {
+        if !registry.is_empty()
+            && let Some(rec) = registry.get(tenant_id)
+        {
             return match rec.get_status() {
                 TenantStatus::Active => TenantResolution::Resolved(TenantContext {
                     tenant_id: rec.get_id().clone(),

@@ -297,6 +297,50 @@ impl Request {
         self
     }
 
+    /// Resets the request to its default state, recycling entries into a connection-local pool.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local header/query entry cache.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Self` - A mutable reference to self for chaining.
+    #[inline(always)]
+    pub(crate) fn reset_into(
+        &mut self,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) -> &mut Self {
+        self.set_method(Method::default());
+        self.get_mut_host().clear();
+        self.set_version(HttpVersion::default());
+        self.get_mut_path().clear();
+        let querys: &mut RequestQuerys = self.get_mut_querys();
+        if !querys.is_empty() {
+            for entry in querys.drain() {
+                if local_pool.len() < MAX_POOLED_HEADER_ENTRIES
+                    && entry.0.capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
+                    && entry.1.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
+                {
+                    local_pool.push(entry);
+                }
+            }
+        }
+        let headers: &mut RequestHeaders = self.get_mut_headers();
+        if !headers.is_empty() {
+            for entry in headers.drain() {
+                if local_pool.len() < MAX_POOLED_HEADER_ENTRIES
+                    && entry.0.capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
+                    && entry.1.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
+                {
+                    local_pool.push(entry);
+                }
+            }
+        }
+        self.get_mut_body().clear();
+        self
+    }
+
     /// Hands the query entries to the pool and empties the query map.
     fn recycle_querys(&mut self) {
         let querys: &mut RequestQuerys = self.get_mut_querys();
@@ -766,18 +810,20 @@ impl Request {
     /// - `&[u8]` - The buffered unread bytes from the stream.
     /// - `&RequestConfig` - Security limits for path, headers and body.
     /// - `&mut String` - The stream's request-line buffer populated for downstream inspection.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local header entry cache.
     ///
     /// # Returns
     ///
-    /// - `Result<Option<(RequestFraming, usize, usize, usize)>, RequestError>` - The framing,
-    ///   number of bytes consumed, and target byte offsets when a full head was parsed, `None` when more
-    ///   input is required, or a protocol error.
+    /// - `Result<Option<ParsedHttpHead>, RequestError>` - The framing,
+    ///   number of bytes consumed, target byte offsets, and precomputed keep-alive flag when a full
+    ///   head was parsed, `None` when more input is required, or a protocol error.
     pub(crate) fn parse_http_head_from_slice(
         &mut self,
         buffer: &[u8],
         config: &RequestConfig,
         line_buffer: &mut String,
-    ) -> Result<Option<(RequestFraming, usize, usize, usize)>, RequestError> {
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) -> Result<Option<ParsedHttpHead>, RequestError> {
         let Some(first_lf) = r#fn::find_byte_swar(buffer, BR_U8) else {
             return Ok(None);
         };
@@ -831,131 +877,163 @@ impl Request {
         let mut content_length_seen: bool = false;
         let mut transfer_encoding_seen: bool = false;
         let mut host_seen: bool = false;
+        let mut conn_close: bool = false;
+        let mut conn_keep_alive: bool = false;
+        let mut is_ws_upgrade: bool = false;
         let mut pos: usize = first_line_end;
         let mut incomplete_head: bool = false;
         if headers.capacity() == 0 {
             headers.reserve(8);
         }
-        let header_result: Result<(), RequestError> = HEADER_ENTRY_POOL.with(
-            |pool: &RefCell<Vec<(String, VecDeque<String>)>>| -> Result<(), RequestError> {
-                let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-                if !query.is_empty() {
-                    Self::fill_http_querys_from_pool(query, querys, &mut pool, max_query_count)?;
-                }
-                loop {
-                    let rest: &[u8] = &buffer[pos..];
-                    let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
-                        incomplete_head = true;
-                        return Ok(());
-                    };
-                    let line_end: usize = pos + rel_lf;
-                    let raw_line: &[u8] = if line_end > pos && buffer[line_end - 1] == b'\r' {
-                        &buffer[pos..line_end - 1]
-                    } else {
-                        &buffer[pos..line_end]
-                    };
-                    pos = line_end + 1;
-                    if raw_line.is_empty() {
+        if !query.is_empty() {
+            Self::fill_http_querys_from_pool(query, querys, local_pool, max_query_count)?;
+        }
+        let mut lower_buf: [u8; STACK_HEADER_KEY_LIMIT] = [0u8; STACK_HEADER_KEY_LIMIT];
+        loop {
+            let rest: &[u8] = &buffer[pos..];
+            let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
+                incomplete_head = true;
+                break;
+            };
+            let line_end: usize = pos + rel_lf;
+            let raw_line: &[u8] = if line_end > pos && buffer[line_end - 1] == b'\r' {
+                &buffer[pos..line_end - 1]
+            } else {
+                &buffer[pos..line_end]
+            };
+            pos = line_end + 1;
+            if raw_line.is_empty() {
+                break;
+            }
+            let first_byte: u8 = raw_line[0];
+            if first_byte == SPACE_U8 || first_byte == TAB_U8 {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            header_count += 1;
+            Self::check_http_header_count(header_count, max_header_count)?;
+            let mut colon_pos: usize = raw_line.len();
+            let mut has_upper: bool = false;
+            for (scan_idx, &byte) in raw_line.iter().enumerate() {
+                let lowered: u8 = HTTP_HEADER_TOKEN_LOWER_TABLE[byte as usize];
+                if lowered == 0 {
+                    if byte == COLON_U8 {
+                        colon_pos = scan_idx;
                         break;
                     }
-                    let first_byte: u8 = raw_line[0];
-                    if first_byte == SPACE_U8 || first_byte == TAB_U8 {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                if scan_idx < STACK_HEADER_KEY_LIMIT {
+                    lower_buf[scan_idx] = lowered;
+                } else if lowered != byte {
+                    has_upper = true;
+                }
+            }
+            if colon_pos == 0 || colon_pos == raw_line.len() {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            if colon_pos > max_header_key_size {
+                return Err(RequestError::HeaderKeyTooLong(
+                    HttpStatus::RequestHeaderFieldsTooLarge,
+                ));
+            }
+            let raw_val: &[u8] = &raw_line[colon_pos + 1..];
+            let Some(is_ascii_val) = r#fn::validate_header_value_swar(raw_val) else {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            };
+            let mut val_start: usize = 0;
+            let mut val_end: usize = raw_val.len();
+            while val_start < val_end
+                && (raw_val[val_start] == SPACE_U8 || raw_val[val_start] == TAB_U8)
+            {
+                val_start += 1;
+            }
+            while val_end > val_start
+                && (raw_val[val_end - 1] == SPACE_U8 || raw_val[val_end - 1] == TAB_U8)
+            {
+                val_end -= 1;
+            }
+            let value: &str = if is_ascii_val {
+                // SAFETY: `is_ascii_val` guarantees every byte in `raw_val` is ASCII (< 0x80).
+                unsafe { from_utf8_unchecked(&raw_val[val_start..val_end]) }
+            } else {
+                match from_utf8(&raw_val[val_start..val_end]) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        return Err(RequestError::ReadConnection(HttpStatus::BadRequest));
                     }
-                    header_count += 1;
-                    Self::check_http_header_count(header_count, max_header_count)?;
-                    let mut colon_pos: usize = raw_line.len();
-                    let mut has_upper: bool = false;
-                    for (scan_idx, &byte) in raw_line.iter().enumerate() {
-                        if byte == COLON_U8 {
-                            colon_pos = scan_idx;
-                            break;
-                        }
-                        if !HTTP_HEADER_TOKEN_TABLE[byte as usize] {
+                }
+            };
+            Self::check_http_header_value_size(value, max_header_value_size)?;
+            if colon_pos <= STACK_HEADER_KEY_LIMIT {
+                // SAFETY: Every byte in `lower_buf[..colon_pos]` came from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
+                let lower_key: &str = unsafe { from_utf8_unchecked(&lower_buf[..colon_pos]) };
+                match colon_pos {
+                    4 if lower_key == HOST => {
+                        if host_seen || !is_valid_http_host(value) {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
-                        if byte.is_ascii_uppercase() {
-                            has_upper = true;
-                        }
+                        host_seen = true;
+                        host.clear();
+                        host.push_str(value);
                     }
-                    if colon_pos == 0 || colon_pos == raw_line.len() {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    7 if lower_key == UPGRADE => {
+                        is_ws_upgrade = value.eq_ignore_ascii_case(WEBSOCKET);
                     }
-                    let key_bytes: &[u8] = &raw_line[..colon_pos];
-                    // SAFETY: Every byte passed `HTTP_HEADER_TOKEN_TABLE`, which only accepts ASCII (< 0x80).
-                    let key: &str = unsafe { from_utf8_unchecked(key_bytes) };
-                    Self::check_http_header_key_size(key, max_header_key_size)?;
-                    let raw_val: &[u8] = &raw_line[colon_pos + 1..];
-                    let Some(is_ascii_val) = r#fn::validate_header_value_swar(raw_val) else {
-                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                    };
-                    let mut val_start: usize = 0;
-                    let mut val_end: usize = raw_val.len();
-                    while val_start < val_end
-                        && (raw_val[val_start] == SPACE_U8 || raw_val[val_start] == TAB_U8)
-                    {
-                        val_start += 1;
-                    }
-                    while val_end > val_start
-                        && (raw_val[val_end - 1] == SPACE_U8 || raw_val[val_end - 1] == TAB_U8)
-                    {
-                        val_end -= 1;
-                    }
-                    let value: &str = if is_ascii_val {
-                        // SAFETY: `is_ascii_val` guarantees every byte in `raw_val` is ASCII (< 0x80).
-                        unsafe { from_utf8_unchecked(&raw_val[val_start..val_end]) }
-                    } else {
-                        match from_utf8(&raw_val[val_start..val_end]) {
-                            Ok(text) => text,
-                            Err(_) => {
-                                return Err(RequestError::ReadConnection(HttpStatus::BadRequest));
+                    10 if lower_key == CONNECTION => {
+                        if value == KEEP_ALIVE {
+                            conn_keep_alive = true;
+                        } else {
+                            for token in value.split(COMMA_U8 as char) {
+                                let token: &str =
+                                    token.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
+                                if token.eq_ignore_ascii_case(CLOSE) {
+                                    conn_close = true;
+                                } else if token.eq_ignore_ascii_case(KEEP_ALIVE) {
+                                    conn_keep_alive = true;
+                                }
                             }
                         }
-                    };
-                    Self::check_http_header_value_size(value, max_header_value_size)?;
-                    match key.len() {
-                        4 if key.eq_ignore_ascii_case(HOST) => {
-                            if host_seen || !is_valid_http_host(value) {
-                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                            }
-                            host_seen = true;
-                            host.clear();
-                            host.push_str(value);
-                        }
-                        14 if key.eq_ignore_ascii_case(CONTENT_LENGTH) => {
-                            if transfer_encoding_seen {
-                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                            }
-                            if content_length_seen {
-                                return Err(RequestError::InvalidContentLength(
-                                    HttpStatus::BadRequest,
-                                ));
-                            }
-                            content_length_seen = true;
-                            content_size = Self::check_http_body_size(value, max_body_size)?;
-                        }
-                        17 if key.eq_ignore_ascii_case(HTTP_HEADER_TRANSFER_ENCODING) => {
-                            if *version != HTTP_HOST_REQUIRED_VERSION || content_length_seen {
-                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                            }
-                            transfer_encoding_seen = true;
-                        }
-                        _ => {}
                     }
-                    Self::insert_http_header_from_pool(headers, &mut pool, key, has_upper, value);
+                    14 if lower_key == CONTENT_LENGTH => {
+                        if transfer_encoding_seen {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        if content_length_seen {
+                            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                        }
+                        content_length_seen = true;
+                        content_size = Self::check_http_body_size(value, max_body_size)?;
+                    }
+                    17 if lower_key == HTTP_HEADER_TRANSFER_ENCODING => {
+                        if *version != HTTP_HOST_REQUIRED_VERSION || content_length_seen {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        transfer_encoding_seen = true;
+                    }
+                    _ => {}
                 }
-                Ok(())
-            },
-        );
-        header_result?;
+                Self::insert_http_header_from_pool(headers, local_pool, lower_key, false, value);
+            } else {
+                // SAFETY: Every byte passed `HTTP_HEADER_TOKEN_LOWER_TABLE`, which only accepts ASCII (< 0x80).
+                let key: &str = unsafe { from_utf8_unchecked(&raw_line[..colon_pos]) };
+                Self::insert_http_header_from_pool(headers, local_pool, key, has_upper, value);
+            }
+        }
         if incomplete_head {
-            self.reset();
+            self.reset_into(local_pool);
             line_buffer.clear();
             return Ok(None);
         }
         if *version == HTTP_HOST_REQUIRED_VERSION && !host_seen {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
+        let keep_alive: bool = if conn_close {
+            is_ws_upgrade
+        } else if conn_keep_alive {
+            true
+        } else {
+            version.is_http1_1_or_higher() || is_ws_upgrade
+        };
         if transfer_encoding_seen {
             let values: &VecDeque<String> = headers
                 .get(HTTP_HEADER_TRANSFER_ENCODING)
@@ -965,6 +1043,7 @@ impl Request {
                 pos,
                 target_start,
                 target_end,
+                keep_alive,
             )));
         }
         Ok(Some((
@@ -972,6 +1051,7 @@ impl Request {
             pos,
             target_start,
             target_end,
+            keep_alive,
         )))
     }
 
@@ -1144,6 +1224,7 @@ impl Request {
     ) {
         let (mut name, mut values): (String, VecDeque<String>) = pool
             .pop()
+            .or_else(take_header_entry)
             .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
         name.clear();
         if has_upper {
@@ -1806,7 +1887,7 @@ impl Request {
         K: AsRef<str>,
     {
         let key_ref: &str = key.as_ref();
-        let values: &VecDeque<String> = self.get_header_ref(COOKIE)?;
+        let values: &VecDeque<String> = self.get_headers().get(COOKIE)?;
         for header_value in values {
             if let Some(found) = Cookie::find_value(header_value, key_ref) {
                 return Some(found);

@@ -425,13 +425,36 @@ impl Cookie {
     #[inline]
     pub fn find_value<'a>(cookie: &'a str, target_name: &str) -> Option<&'a str> {
         let target_bytes: &[u8] = target_name.as_bytes();
-        if target_bytes.is_empty() || !is_cookie_name_valid(target_name) {
+        let target_len: usize = target_bytes.len();
+        if target_len == 0 || !is_cookie_name_valid(target_name) {
             return None;
         }
         let bytes: &[u8] = cookie.as_bytes();
         let len: usize = bytes.len();
         let mut pos: usize = 0;
         while pos < len {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= len {
+                break;
+            }
+            if pos + target_len < len
+                && &bytes[pos..pos + target_len] == target_bytes
+                && bytes[pos + target_len] == EQUAL_U8
+            {
+                let val_start: usize = pos + target_len + 1;
+                let mut seg_end: usize = val_start;
+                while seg_end < len && bytes[seg_end] != SEMICOLON_U8 {
+                    seg_end += 1;
+                }
+                let raw_val: &str = trim_cookie_slice(&cookie[val_start..seg_end]);
+                if !raw_val.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                    return Some(raw_val);
+                }
+                pos = if seg_end < len { seg_end + 1 } else { len };
+                continue;
+            }
             let seg_start: usize = pos;
             let mut eq_pos: Option<usize> = None;
             while pos < len && bytes[pos] != SEMICOLON_U8 {

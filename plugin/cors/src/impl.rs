@@ -488,7 +488,10 @@ impl CompiledCors {
             return;
         };
         if *is_any_wildcard {
-            if origin.trim_ascii().is_empty() {
+            let origin_bytes: &[u8] = origin.as_bytes();
+            if origin_bytes.is_empty()
+                || (origin_bytes[0] <= b' ' && origin.trim_ascii().is_empty())
+            {
                 return;
             }
             let response: &mut Response = ctx.get_mut_response();
@@ -700,7 +703,14 @@ impl CompiledCors {
     /// - `&mut Context` - Active request/response context.
     #[inline(always)]
     pub fn ensure_response_headers(&self, ctx: &mut Context) {
-        if ctx.get_response().has_header(ACCESS_CONTROL_ALLOW_ORIGIN) {
+        let headers: &ResponseHeaders = ctx.get_response().get_headers();
+        if headers.len() == 1 {
+            for key in headers.keys() {
+                if key == ACCESS_CONTROL_ALLOW_ORIGIN {
+                    return;
+                }
+            }
+        } else if !headers.is_empty() && headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN) {
             return;
         }
         self.apply_non_preflight(ctx);

@@ -27,8 +27,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, COOKIE, Context, Request, Response, ServerHook, Status, Stream, VARY,
-        XxHash3_64,
+        ArcAnySendSync, COOKIE, Context, Request, RequestHeaders, Response, ServerHook, Status,
+        Stream, VARY, XxHash3_64,
     },
     lombok_macros::*,
 };

@@ -31,6 +31,7 @@ use std::arch::aarch64::{
 };
 use std::{
     array::from_fn,
+    cell::{RefCell, RefMut},
     cmp::Reverse,
     collections::{HashMap, VecDeque, hash_map::Entry},
     fmt::{self, Debug, Formatter},

@@ -20,6 +20,21 @@ pub struct Stream {
     #[get_mut(skip)]
     #[set(skip)]
     pub(super) ws_client_response: bool,
+    /// Cached result of `Transport::supports_direct_response` avoiding per-response vtable dispatch.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) supports_direct_response: bool,
+    /// Precomputed HTTP/1.x keep-alive decision from the fast header parser, if available.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) parsed_keep_alive: Option<bool>,
+    /// Connection-local recycled header/query entries avoiding per-request thread-local pool borrows.
+    #[get(skip)]
+    #[get_mut(skip)]
+    #[set(skip)]
+    pub(super) recycled_headers: Vec<(String, VecDeque<String>)>,
     /// Bytes read ahead of the current request, already consumed from the
     /// transport but not yet parsed into a request.
     ///

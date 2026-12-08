@@ -14,7 +14,7 @@ pub(crate) struct OpenApiParamSpec {
 }
 
 /// Parsed response descriptor inside `#[openapi(response(...))]`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct OpenApiResponseSpec {
     /// HTTP status code.
     pub(crate) status: u16,
@@ -22,10 +22,12 @@ pub(crate) struct OpenApiResponseSpec {
     pub(crate) description: String,
     /// Optional content media type.
     pub(crate) content_type: Option<String>,
+    /// Optional compile-time response JSON Schema source.
+    pub(crate) schema: Option<OpenApiSchemaSource>,
 }
 
 /// Parsed arguments supplied to the `#[openapi(...)]` attribute macro.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OpenApiAttrArgs {
     /// Optional explicit route path expression.
     pub(crate) path: Option<Expr>,
@@ -39,14 +41,16 @@ pub(crate) struct OpenApiAttrArgs {
     pub(crate) operation_id: Option<String>,
     /// Explicit grouping tags.
     pub(crate) tags: Vec<String>,
-    /// Explicit deprecated flag.
-    pub(crate) deprecated: bool,
+    /// Explicit deprecated override (falls back to Rust `#[deprecated]` when `None`).
+    pub(crate) deprecated: Option<bool>,
     /// Explicit parameter overrides or additions.
     pub(crate) params: Vec<OpenApiParamSpec>,
     /// Explicit response descriptors.
     pub(crate) responses: Vec<OpenApiResponseSpec>,
     /// Optional explicit request body media type.
     pub(crate) request_body: Option<String>,
+    /// Optional compile-time request body JSON Schema source.
+    pub(crate) request_schema: Option<OpenApiSchemaSource>,
 }
 
 /// Resolved endpoint metadata ready for compile-time `inventory::submit!` expansion.
@@ -69,6 +73,8 @@ pub(crate) struct ResolvedOpenApiMeta {
     pub(crate) responses: Vec<OpenApiResponseSpec>,
     /// Optional request body media type.
     pub(crate) request_body: Option<String>,
+    /// Optional compile-time request body JSON Schema source.
+    pub(crate) request_body_schema: Option<OpenApiSchemaSource>,
     /// Whether this endpoint is deprecated.
     pub(crate) deprecated: bool,
 }

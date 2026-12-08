@@ -39,10 +39,12 @@ use std::{
     fmt::{self, Display, Formatter},
     future::Future,
     io::{self, Write},
+    mem::MaybeUninit,
     pin::Pin,
+    slice::{from_raw_parts, from_raw_parts_mut},
     str::from_utf8,
     sync::{Arc, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {

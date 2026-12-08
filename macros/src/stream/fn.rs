@@ -21,12 +21,12 @@ pub(crate) fn generate_http_stream(
     data: &FromStreamData,
     stmts: &[Stmt],
 ) -> proc_macro2::TokenStream {
-    let method_ident: Ident = Ident::new(TRY_GET_HTTP_REQUEST_METHOD_NAME, Span::call_site());
+    let method_ident: Ident = Ident::new(TRY_FILL_HTTP_REQUEST_METHOD_NAME, Span::call_site());
     match data.variable_name.clone() {
         Some(variable_name) => {
             quote! {
-                while let Ok(#variable_name) = #stream.#method_ident().await {
-                    #context.set_request(#variable_name.clone());
+                while #stream.#method_ident(#context.get_mut_request()).await.is_ok() {
+                    let #variable_name: ::hyperlane::Request = ::core::clone::Clone::clone(#context.get_request());
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue
@@ -34,7 +34,7 @@ pub(crate) fn generate_http_stream(
         }
         None => {
             quote! {
-                while #stream.try_fill_http_request(#context.get_mut_request()).await.is_ok() {
+                while #stream.#method_ident(#context.get_mut_request()).await.is_ok() {
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue
@@ -69,7 +69,9 @@ pub(crate) fn generate_websocket_stream(
         Some(variable_name) => {
             quote! {
                 while let Ok(#variable_name) = #stream.#method_ident().await {
-                    #context.get_mut_request().set_body(#variable_name.clone());
+                    let __hyperlane_req_body: &mut ::std::vec::Vec<u8> = #context.get_mut_request().get_mut_body();
+                    __hyperlane_req_body.clear();
+                    __hyperlane_req_body.extend_from_slice(&#variable_name);
                     #(#stmts)*
                 }
                 ::hyperlane::Status::Continue

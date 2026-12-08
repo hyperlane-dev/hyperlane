@@ -707,3 +707,8 @@ fn test_background_writer_helpers_and_batch_drain() {
     drop(tx_none);
     let _: io::Result<()> = remove_file(&path);
 }
+
+#[test]
+fn test_logger_sanitize_exact_swar_tail() {
+    assert_eq!(LoggerPlugin::sanitize_log_text("\rabcdefgh"), "\\rabcdefgh");
+}

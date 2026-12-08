@@ -207,6 +207,24 @@ impl ServerHook for CompressMiddleware {
     }
 }
 
+/// Debug formatting for [`EntityTag`].
+impl Debug for EntityTag {
+    /// Formats this entity-tag matching a single-field tuple wrapper.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(ENTITY_TAG_DEBUG_NAME)
+            .field(&self.as_str())
+            .finish()
+    }
+}
+
 /// Inherent implementation of [`EntityTag`].
 impl EntityTag {
     /// Writes a 64-bit digest as 16 lowercase hexadecimal ASCII bytes into `dst` using a 2-byte LUT.
@@ -292,9 +310,12 @@ impl EntityTag {
     /// - `Self` - The entity-tag.
     #[inline]
     pub fn strong(data: &[u8]) -> Self {
-        let buf: [u8; 18] = Self::format_strong_bytes(xxhash3_64_oneshot(data));
-        let tag: String = unsafe { String::from_utf8_unchecked(buf.to_vec()) };
-        Self(tag)
+        let mut buf: [u8; 20] = [BYTE_QUOTE; 20];
+        Self::write_hex_digest(xxhash3_64_oneshot(data), &mut buf[1..17]);
+        Self {
+            buf,
+            len: STRONG_ETAG_LEN,
+        }
     }
 
     /// Builds a weak entity-tag (`W/"<hex>"`) of a representation per RFC 9110.
@@ -309,8 +330,10 @@ impl EntityTag {
     #[inline]
     pub fn weak(data: &[u8]) -> Self {
         let buf: [u8; 20] = Self::format_weak_bytes(xxhash3_64_oneshot(data));
-        let tag: String = unsafe { String::from_utf8_unchecked(buf.to_vec()) };
-        Self(tag)
+        Self {
+            buf,
+            len: WEAK_ETAG_LEN,
+        }
     }
 
     /// Reports whether this entity-tag carries the weak `W/` prefix.
@@ -364,8 +387,10 @@ impl EntityTag {
     /// # Returns
     ///
     /// - `&str` - The quoted tag.
+    #[inline(always)]
     pub fn as_str(&self) -> &str {
-        &self.0
+        let Self { buf, len } = self;
+        unsafe { from_utf8_unchecked(&buf[..usize::from(*len)]) }
     }
 }
 

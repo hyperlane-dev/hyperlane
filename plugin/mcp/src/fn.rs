@@ -161,6 +161,10 @@ pub(crate) fn mint_mcp_session_id(seed: u64, seq: u64, nanos: u64) -> (u128, Str
 /// - `&mut Vec<u8>` - Destination byte buffer.
 #[inline]
 pub(crate) fn push_u64_json(mut val: u64, out: &mut Vec<u8>) {
+    if val < 10 {
+        out.push(ASCII_ZERO + (val as u8));
+        return;
+    }
     let mut digits: [u8; 20] = [0u8; 20];
     let mut pos: usize = 20;
     while val >= 100 {
@@ -466,4 +470,192 @@ pub(crate) fn is_origin_allowed(origin: Option<&str>, allowed_origins: &[String]
     allowed_origins
         .iter()
         .any(|allowed: &String| allowed.eq_ignore_ascii_case(trimmed))
+}
+
+/// Skips JSON ASCII whitespace (` `, `\t`, `\n`, `\r`) starting at `pos`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON bytes.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First non-whitespace byte offset.
+#[inline(always)]
+pub(crate) fn skip_mcp_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        let b: u8 = bytes[pos];
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Parses an unescaped plain ASCII JSON string literal starting at `pos`.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw JSON bytes.
+/// - `usize` - Byte offset expected to point at opening `"`.
+///
+/// # Returns
+///
+/// - `Option<(&'a str, usize)>` - Borrowed string contents and offset after closing `"`, or `None`.
+#[inline(always)]
+pub(crate) fn parse_mcp_plain_ascii(bytes: &[u8], pos: usize) -> Option<(&str, usize)> {
+    if *bytes.get(pos)? != ASCII_QUOTE {
+        return None;
+    }
+    let start: usize = pos + 1;
+    let mut i: usize = start;
+    while i < bytes.len() {
+        let b: u8 = bytes[i];
+        if b == ASCII_QUOTE {
+            let s: &str = unsafe { from_utf8_unchecked(&bytes[start..i]) };
+            return Some((s, i + 1));
+        }
+        if b < 0x20 || b == ASCII_BACKSLASH || b >= 0x80 {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses an unsigned JSON decimal integer starting at `pos`, rejecting floats and leading zeros.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON bytes.
+/// - `usize` - Byte offset of first ASCII digit.
+///
+/// # Returns
+///
+/// - `Option<(u64, usize)>` - Parsed `u64` value and offset after the last digit, or `None`.
+#[inline(always)]
+pub(crate) fn parse_mcp_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let first: u8 = *bytes.get(pos)?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut val: u64 = u64::from(first - ASCII_ZERO);
+    let mut i: usize = pos + 1;
+    if first == ASCII_ZERO {
+        if let Some(&next) = bytes.get(i)
+            && (next.is_ascii_digit() || next == b'.' || next == b'e' || next == b'E')
+        {
+            return None;
+        }
+        return Some((0, i));
+    }
+    while i < bytes.len() {
+        let b: u8 = bytes[i];
+        if b.is_ascii_digit() {
+            val = val
+                .checked_mul(10)?
+                .checked_add(u64::from(b - ASCII_ZERO))?;
+            i += 1;
+        } else if b == b'.' || b == b'e' || b == b'E' {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some((val, i))
+}
+
+/// Fast single-pass parser for flat unescaped ASCII MCP JSON-RPC 2.0 envelopes without `params`.
+///
+/// Returns `None` on `params`, escapes, non-ASCII text, unknown keys, duplicate keys, non-u64/str
+/// ids, or malformed JSON so the caller falls back seamlessly to `serde_json::from_slice`.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw JSON request bytes.
+///
+/// # Returns
+///
+/// - `Option<McpRpcRequest<'a>>` - Parsed request envelope on fast-path hit, or `None`.
+#[inline]
+pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>> {
+    let mut pos: usize = skip_mcp_ws(raw, 0);
+    if *raw.get(pos)? != ASCII_LBRACE {
+        return None;
+    }
+    pos = skip_mcp_ws(raw, pos + 1);
+    if *raw.get(pos)? == ASCII_RBRACE {
+        return None;
+    }
+    let mut seen: u8 = 0;
+    let mut jsonrpc: Option<Cow<'_, str>> = None;
+    let mut method: Option<Cow<'_, str>> = None;
+    let mut id: Option<McpRpcId<'_>> = None;
+    loop {
+        let (key, after_key): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+        pos = skip_mcp_ws(raw, after_key);
+        if *raw.get(pos)? != ASCII_COLON {
+            return None;
+        }
+        pos = skip_mcp_ws(raw, pos + 1);
+        match key.as_bytes() {
+            KEY_BYTES_JSONRPC => {
+                if (seen & MCP_SEEN_JSONRPC) != 0 {
+                    return None;
+                }
+                seen |= MCP_SEEN_JSONRPC;
+                let (val, next): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+                jsonrpc = Some(Cow::Borrowed(val));
+                pos = next;
+            }
+            KEY_BYTES_METHOD => {
+                if (seen & MCP_SEEN_METHOD) != 0 {
+                    return None;
+                }
+                seen |= MCP_SEEN_METHOD;
+                let (val, next): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+                method = Some(Cow::Borrowed(val));
+                pos = next;
+            }
+            KEY_BYTES_ID => {
+                if (seen & MCP_SEEN_ID) != 0 {
+                    return None;
+                }
+                seen |= MCP_SEEN_ID;
+                let first: u8 = *raw.get(pos)?;
+                if first == ASCII_QUOTE {
+                    let (val, next): (&str, usize) = parse_mcp_plain_ascii(raw, pos)?;
+                    id = Some(McpRpcId::Str(Cow::Borrowed(val)));
+                    pos = next;
+                } else {
+                    let (num, next): (u64, usize) = parse_mcp_u64(raw, pos)?;
+                    id = Some(McpRpcId::U64(num));
+                    pos = next;
+                }
+            }
+            _ => return None,
+        }
+        pos = skip_mcp_ws(raw, pos);
+        let delim: u8 = *raw.get(pos)?;
+        if delim == ASCII_COMMA {
+            pos = skip_mcp_ws(raw, pos + 1);
+        } else if delim == ASCII_RBRACE {
+            pos = skip_mcp_ws(raw, pos + 1);
+            break;
+        } else {
+            return None;
+        }
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(McpRpcRequest {
+        jsonrpc,
+        method,
+        id,
+        params: McpParsedParams::None,
+    })
 }

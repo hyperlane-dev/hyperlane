@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     hash::Hasher,
     mem::take,
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 

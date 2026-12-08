@@ -222,8 +222,8 @@ impl HmacSha256Key {
             ipad_state,
             opad_state,
         } = self;
-        let inner_digest: [u8; 32] = sha256_finish_from(*ipad_state, 64, data);
-        hmac_finish_outer(*opad_state, &inner_digest)
+        let inner_words: [u32; 8] = sha256_finish_words_from(*ipad_state, 64, data);
+        hmac_finish_outer_words(*opad_state, &inner_words)
     }
 
     /// Computes HMAC-SHA256 over multiple non-contiguous message slices with zero heap allocations.

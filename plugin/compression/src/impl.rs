@@ -276,7 +276,24 @@ impl CompressionPlugin {
             return false;
         }
         let resp_headers: &ResponseHeaders = response.get_headers();
-        if !resp_headers.is_empty() {
+        let resp_header_count: usize = resp_headers.len();
+        let mut has_vary: bool = false;
+        if resp_header_count == 1 {
+            for (key, vals) in resp_headers {
+                if key == CONTENT_ENCODING
+                    || (key == CACHE_CONTROL
+                        && vals.back().is_some_and(|cc: &String| has_no_transform(cc)))
+                    || (key == CONTENT_TYPE
+                        && !skip_mime_lower.is_empty()
+                        && vals
+                            .back()
+                            .is_some_and(|ct: &String| is_mime_excluded(ct, skip_mime_lower)))
+                {
+                    return false;
+                }
+                has_vary = key == VARY;
+            }
+        } else if resp_header_count > 1 {
             if resp_headers.contains_key(CONTENT_ENCODING) {
                 return false;
             }
@@ -295,6 +312,7 @@ impl CompressionPlugin {
             {
                 return false;
             }
+            has_vary = resp_headers.contains_key(VARY);
         }
         let Some(coding) = negotiate_response_coding(
             ctx.get_request(),
@@ -305,7 +323,7 @@ impl CompressionPlugin {
             return false;
         };
         let response_mut: &mut Response = ctx.get_mut_response();
-        if !response_mut.get_headers().contains_key(VARY) {
+        if !has_vary {
             response_mut.set_headers_batch(&[
                 (CONTENT_ENCODING, coding.as_str()),
                 (VARY, VARY_ACCEPT_ENCODING),

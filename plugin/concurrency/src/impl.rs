@@ -294,19 +294,16 @@ impl ConcurrencyLimiterInner {
 
 /// Releases the underlying concurrency slots atomically at most once.
 impl ConcurrencyPermitInner {
-    /// Atomically decrements in-flight counters, updates adaptive EWMA, and drops queued semaphore permits.
+    /// Decrements in-flight counters, updates adaptive EWMA, and drops queued semaphore permits.
     #[inline]
-    pub(crate) fn release_once(&self) {
+    pub(crate) fn release_inner(&self) {
         let Self {
-            released,
             limiter,
             prefix_slot,
             acquired_at_us_plus_one,
             sem_permits,
+            ..
         } = self;
-        if released.swap(true, Ordering::Relaxed) {
-            return;
-        }
         let Some(limiter_inner) = limiter.as_inner() else {
             return;
         };
@@ -334,6 +331,26 @@ impl ConcurrencyPermitInner {
             drop(global);
         }
     }
+
+    /// Atomically marks this permit released and releases underlying slots at most once.
+    #[inline]
+    pub(crate) fn release_once(&self) {
+        let Self { released, .. } = self;
+        if released.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.release_inner();
+    }
+
+    /// Releases an exclusively owned permit without an atomic swap on `released`.
+    #[inline(always)]
+    pub(crate) fn release_unique(&mut self) {
+        let Self { released, .. } = self;
+        if !*released.get_mut() {
+            *released.get_mut() = true;
+            self.release_inner();
+        }
+    }
 }
 
 /// Guarantees automatic permit release when dropped on early reject, panic, or connection drop.
@@ -341,10 +358,7 @@ impl Drop for ConcurrencyPermitInner {
     /// Releases the permit if it has not already been explicitly released.
     #[inline]
     fn drop(&mut self) {
-        let Self { released, .. } = self;
-        if !*released.get_mut() {
-            self.release_once();
-        }
+        self.release_unique();
     }
 }
 
@@ -358,9 +372,7 @@ impl Drop for ConcurrencyPermit {
             return;
         };
         if let Some(inner_mut) = Arc::get_mut(&mut arc) {
-            if !*inner_mut.released.get_mut() {
-                inner_mut.release_once();
-            }
+            inner_mut.release_unique();
             inner_mut.limiter = LimiterRef::Empty;
             inner_mut.sem_permits = None;
             inner_mut.acquired_at_us_plus_one = 0;

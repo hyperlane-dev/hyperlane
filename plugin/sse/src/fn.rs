@@ -91,6 +91,50 @@ pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Writes `prefix`, sanitized `raw`, and a trailing `'\n'` directly to uninitialized cursor `dst`.
+///
+/// # Safety
+///
+/// Caller must guarantee at least `prefix.len() + raw.len() + 1` writable bytes remain at `dst`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination write cursor inside a pre-reserved buffer.
+/// - `&[u8]` - Static SSE field prefix bytes (for example `b"id: "`).
+/// - `&str` - Raw field text to sanitize.
+///
+/// # Returns
+///
+/// - `*mut u8` - Advanced cursor immediately after the trailing `'\n'`.
+#[inline(always)]
+pub(crate) unsafe fn write_sse_field_raw(mut dst: *mut u8, prefix: &[u8], raw: &str) -> *mut u8 {
+    unsafe {
+        ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+        dst = dst.add(prefix.len());
+        let bytes: &[u8] = raw.as_bytes();
+        if bytes.len() < 8 {
+            for &b in bytes {
+                if b != BYTE_CR && b != BYTE_LF && b != 0 {
+                    *dst = b;
+                    dst = dst.add(1);
+                }
+            }
+        } else if !has_forbidden_sse_byte(bytes) {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            dst = dst.add(bytes.len());
+        } else {
+            for &b in bytes {
+                if b != BYTE_CR && b != BYTE_LF && b != 0 {
+                    *dst = b;
+                    dst = dst.add(1);
+                }
+            }
+        }
+        *dst = BYTE_LF;
+        dst.add(1)
+    }
+}
+
 /// Writes sanitized single-line SSE header bytes directly into `out`, stripping `\r`, `\n`, and NUL.
 ///
 /// # Arguments

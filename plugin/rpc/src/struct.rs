@@ -132,6 +132,14 @@ pub(crate) struct BorrowedRpcRequest<'a> {
     pub(crate) id: Option<RpcId>,
 }
 
+/// Inline-or-boxed async JSON-RPC handler future eliminating `Box::pin` allocations for small futures.
+pub(crate) struct InlineRpcFuture {
+    /// Concrete inline or heap-boxed future storage.
+    pub(crate) storage: InlineRpcFutureStorage,
+    /// Prevents moving the future after pinning.
+    pub(crate) _pinned: PhantomPinned,
+}
+
 /// Compact outgoing JSON-RPC 2.0 response serialized directly with static envelope framing.
 pub(crate) struct CompactRpcResponse {
     /// Response body payload (`result`, dynamic `error`, or pre-serialized static `error`).

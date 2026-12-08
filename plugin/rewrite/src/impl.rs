@@ -790,14 +790,16 @@ impl CompiledRewrite {
         if let Some((rule, rest_start)) = self.match_prefix_rules(working_path) {
             let rest: &str = &working_path[rest_start..];
             let replaced: String = join_prefix_replacement(&rule.to, rest);
-            let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(rule.action, RewriteAction::Redirect(_))
+                && (rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION));
             matched = Some((replaced, rule.action, rule.preserve_query, has_q));
         }
         if matched.is_none()
             && !regex_rules.is_empty()
             && let Some((replaced, action, preserve_query)) = self.match_regex_rules(working_path)
         {
-            let has_q: bool = replaced.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(action, RewriteAction::Redirect(_))
+                && replaced.as_bytes().contains(&BYTE_QUESTION);
             matched = Some((replaced, action, preserve_query, has_q));
         }
         if let Some((mut target, action, preserve_query, has_q)) = matched {
@@ -1026,14 +1028,16 @@ impl CompiledRewrite {
         if let Some((rule, rest_start)) = self.match_prefix_rules(working_path) {
             let rest: &str = &working_path[rest_start..];
             let replaced: String = join_prefix_replacement(&rule.to, rest);
-            let has_q: bool = rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(rule.action, RewriteAction::Redirect(_))
+                && (rule.to_has_query || rest.as_bytes().contains(&BYTE_QUESTION));
             matched = Some((replaced, rule.action, rule.preserve_query, has_q));
         }
         if matched.is_none()
             && !regex_rules.is_empty()
             && let Some((replaced, action, preserve_query)) = self.match_regex_rules(working_path)
         {
-            let has_q: bool = replaced.as_bytes().contains(&BYTE_QUESTION);
+            let has_q: bool = matches!(action, RewriteAction::Redirect(_))
+                && replaced.as_bytes().contains(&BYTE_QUESTION);
             matched = Some((replaced, action, preserve_query, has_q));
         }
         if let Some((target, action, preserve_query, has_q)) = matched {

@@ -436,6 +436,29 @@ fn test_rewrite_helper_functions_and_edge_branches() {
     attr_ctx.get_mut_request().set_path("/orig".to_owned());
     apply_internal_rewrite_copy(&mut attr_ctx, "/rewritten");
     assert_eq!(attr_ctx.get_request().get_path(), "/rewritten");
+    let mut cap_attr_ctx: Context = Context::default();
+    cap_attr_ctx.get_mut_attributes().reserve(32);
+    cap_attr_ctx.set_attribute("k1", 1u32);
+    assert_eq!(
+        store_original_path_attr(&mut cap_attr_ctx, "/cap1".to_owned()),
+        None
+    );
+    assert_eq!(
+        store_original_path_attr(&mut cap_attr_ctx, "/cap2".to_owned()),
+        Some("/cap1".to_owned())
+    );
+    let mut big_attr_ctx: Context = Context::default();
+    big_attr_ctx.set_attribute("a", 1u32);
+    big_attr_ctx.set_attribute("b", 2u32);
+    big_attr_ctx.set_attribute("c", 3u32);
+    assert_eq!(
+        store_original_path_attr(&mut big_attr_ctx, "/big1".to_owned()),
+        None
+    );
+    assert_eq!(
+        store_original_path_attr(&mut big_attr_ctx, "/big2".to_owned()),
+        Some("/big1".to_owned())
+    );
     let mut pend_ctx: Context = Context::default();
     assert!(take_pending_redirect(&mut pend_ctx).is_none());
     pend_ctx

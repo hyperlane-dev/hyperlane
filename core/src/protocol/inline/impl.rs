@@ -281,25 +281,42 @@ impl RouteTrie {
             &mut overflow,
         )?;
         if overflow.is_none() && params.len() == captured_len && captured_len > 0 {
-            let mut all_present: bool = true;
-            for slot in &captured[..captured_len] {
-                // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
-                let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
-                if !params.contains_key(param_name) {
-                    all_present = false;
-                    break;
+            if captured_len == 1 {
+                // SAFETY: Slot `0` was initialized via `MaybeUninit::write` since `captured_len == 1`.
+                let (param_name, part): (&str, &str) = unsafe { captured[0].assume_init() };
+                let mut matched_single: bool = false;
+                for (existing_key, existing_val) in params.iter_mut() {
+                    if existing_key.as_str() == param_name {
+                        existing_val.clear();
+                        existing_val.push_str(part);
+                        matched_single = true;
+                    }
                 }
-            }
-            if all_present {
+                if matched_single {
+                    return Some(hook);
+                }
+            } else {
+                let mut all_present: bool = true;
                 for slot in &captured[..captured_len] {
                     // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
-                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-                    let _: Option<()> = params.get_mut(param_name).map(|existing: &mut String| {
-                        existing.clear();
-                        existing.push_str(part);
-                    });
+                    let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
+                    if !params.contains_key(param_name) {
+                        all_present = false;
+                        break;
+                    }
                 }
-                return Some(hook);
+                if all_present {
+                    for slot in &captured[..captured_len] {
+                        // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
+                        let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                        let _: Option<()> =
+                            params.get_mut(param_name).map(|existing: &mut String| {
+                                existing.clear();
+                                existing.push_str(part);
+                            });
+                    }
+                    return Some(hook);
+                }
             }
         }
         if !params.is_empty() {
@@ -867,7 +884,9 @@ impl CompiledPipeline {
         if headers.is_empty() {
             return true;
         }
-        if let Some(values) = headers.get(CONNECTION) {
+        if headers.len() > 8
+            && let Some(values) = headers.get(CONNECTION)
+        {
             for header_value in values {
                 if header_value == KEEP_ALIVE {
                     continue;
@@ -883,6 +902,9 @@ impl CompiledPipeline {
         for (name, values) in headers {
             if name.len() == CONNECTION.len() && name.eq_ignore_ascii_case(CONNECTION) {
                 for header_value in values {
+                    if header_value == KEEP_ALIVE {
+                        continue;
+                    }
                     for token in header_value.split(COMMA_U8 as char) {
                         if token.trim().eq_ignore_ascii_case(CLOSE) {
                             return false;
@@ -915,7 +937,9 @@ impl CompiledPipeline {
     ) -> InlineRequestFuture<'a> {
         let check_keep_alive: bool = target.is_none();
         let keep_alive: bool = if check_keep_alive {
-            ctx.get_request().is_enable_keep_alive()
+            stream
+                .get_parsed_keep_alive()
+                .unwrap_or_else(|| ctx.get_request().is_enable_keep_alive())
         } else {
             false
         };

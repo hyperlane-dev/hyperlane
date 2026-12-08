@@ -29,6 +29,28 @@ pub(crate) fn default_object_schema() -> Value {
     Value::Object(outer)
 }
 
+/// Builds an OpenAPI media-type schema entry from an optional compile-time JSON Schema string.
+///
+/// Falls back to [`default_object_schema`] when `raw_schema` is absent or cannot be parsed.
+///
+/// # Arguments
+///
+/// - `Option<&str>` - Optional raw JSON Schema document.
+///
+/// # Returns
+///
+/// - `Value` - JSON value `{ "schema": ... }`.
+pub(crate) fn media_type_schema(raw_schema: Option<&str>) -> Value {
+    if let Some(schema_json) = raw_schema
+        && let Ok(parsed) = from_str::<Value>(schema_json)
+    {
+        let mut outer: Map<String, Value> = Map::new();
+        let _: Option<Value> = outer.insert(OPENAPI_KEY_SCHEMA.to_owned(), parsed);
+        return Value::Object(outer);
+    }
+    default_object_schema()
+}
+
 /// Computes a strong quoted `XxHash3_64` ETag for pre-serialized OpenAPI payloads.
 ///
 /// # Arguments

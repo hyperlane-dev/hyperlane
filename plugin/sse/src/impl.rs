@@ -298,56 +298,75 @@ impl SseEvent {
         } = self;
         out.clear();
         out.reserve(self.estimated_encoded_len());
-        if let Some(comment_text) = comment.as_deref() {
-            out.extend_from_slice(SSE_COMMENT_PREFIX.as_bytes());
-            write_sanitized_sse_bytes(comment_text, out);
-            out.push(BYTE_LF);
-        }
-        if let Some(id_text) = id.as_deref() {
-            out.extend_from_slice(SSE_FIELD_ID.as_bytes());
-            write_sanitized_sse_bytes(id_text, out);
-            out.push(BYTE_LF);
-        }
-        if let Some(event_text) = event.as_deref() {
-            out.extend_from_slice(SSE_FIELD_EVENT.as_bytes());
-            write_sanitized_sse_bytes(event_text, out);
-            out.push(BYTE_LF);
-        }
-        if let Some(retry_ms) = *retry {
-            out.extend_from_slice(SSE_FIELD_RETRY.as_bytes());
-            write_u64_decimal(retry_ms, out);
-            out.push(BYTE_LF);
-        }
-        let has_data: bool = !data.is_empty() || comment.is_none();
-        if has_data {
-            let mut rest: &[u8] = data.as_bytes();
-            let data_prefix: &[u8] = SSE_FIELD_DATA.as_bytes();
-            loop {
-                match find_line_break(rest) {
-                    None => {
+        let base: *mut u8 = out.as_mut_ptr();
+        let mut dst: *mut u8 = base;
+        unsafe {
+            if let Some(comment_text) = comment.as_deref() {
+                dst = write_sse_field_raw(dst, SSE_COMMENT_PREFIX.as_bytes(), comment_text);
+            }
+            if let Some(id_text) = id.as_deref() {
+                dst = write_sse_field_raw(dst, SSE_FIELD_ID.as_bytes(), id_text);
+            }
+            if let Some(event_text) = event.as_deref() {
+                dst = write_sse_field_raw(dst, SSE_FIELD_EVENT.as_bytes(), event_text);
+            }
+            if let Some(retry_ms) = *retry {
+                let pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
+                ptr::copy_nonoverlapping(pfx.as_ptr(), dst, pfx.len());
+                dst = dst.add(pfx.len());
+                let mut digits: [u8; U64_DECIMAL_BUF_LEN] = [0u8; U64_DECIMAL_BUF_LEN];
+                let dpos: usize = format_u64_digits(retry_ms, &mut digits);
+                let dlen: usize = U64_DECIMAL_BUF_LEN - dpos;
+                ptr::copy_nonoverlapping(digits.as_ptr().add(dpos), dst, dlen);
+                dst = dst.add(dlen);
+                *dst = BYTE_LF;
+                dst = dst.add(1);
+            }
+            let has_data: bool = !data.is_empty() || comment.is_none();
+            if has_data {
+                let data_bytes: &[u8] = data.as_bytes();
+                let data_prefix: &[u8] = SSE_FIELD_DATA.as_bytes();
+                if let Some(first_lb) = find_line_break(data_bytes) {
+                    out.set_len(dst.offset_from_unsigned(base));
+                    let mut rest: &[u8] = data_bytes;
+                    let mut lb: usize = first_lb;
+                    loop {
                         out.extend_from_slice(data_prefix);
-                        out.extend_from_slice(rest);
-                        out.extend_from_slice(SSE_DOUBLE_LF);
-                        return;
-                    }
-                    Some(pos) => {
-                        out.extend_from_slice(data_prefix);
-                        out.extend_from_slice(&rest[..pos]);
+                        out.extend_from_slice(&rest[..lb]);
                         out.push(BYTE_LF);
-                        let advance: usize = if rest[pos] == BYTE_CR
-                            && pos + 1 < rest.len()
-                            && rest[pos + 1] == BYTE_LF
+                        let advance: usize = if rest[lb] == BYTE_CR
+                            && lb + 1 < rest.len()
+                            && rest[lb + 1] == BYTE_LF
                         {
-                            pos + 2
+                            lb + 2
                         } else {
-                            pos + 1
+                            lb + 1
                         };
                         rest = &rest[advance..];
+                        match find_line_break(rest) {
+                            Some(next_lb) => lb = next_lb,
+                            None => {
+                                out.extend_from_slice(data_prefix);
+                                out.extend_from_slice(rest);
+                                out.extend_from_slice(SSE_DOUBLE_LF);
+                                return;
+                            }
+                        }
                     }
                 }
+                ptr::copy_nonoverlapping(data_prefix.as_ptr(), dst, data_prefix.len());
+                dst = dst.add(data_prefix.len());
+                ptr::copy_nonoverlapping(data_bytes.as_ptr(), dst, data_bytes.len());
+                dst = dst.add(data_bytes.len());
+                ptr::copy_nonoverlapping(SSE_DOUBLE_LF.as_ptr(), dst, SSE_DOUBLE_LF.len());
+                dst = dst.add(SSE_DOUBLE_LF.len());
+                out.set_len(dst.offset_from_unsigned(base));
+                return;
             }
+            *dst = BYTE_LF;
+            dst = dst.add(1);
+            out.set_len(dst.offset_from_unsigned(base));
         }
-        out.push(BYTE_LF);
     }
 
     /// Encodes this event directly into fixed stack buffer `buf` with zero heap allocations.

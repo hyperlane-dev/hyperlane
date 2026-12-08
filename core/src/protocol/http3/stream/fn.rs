@@ -143,7 +143,13 @@ pub(crate) async fn serve_h3_connection(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
+    let slot4: Pin<&mut Option<_>> = pin!(None);
+    let slot5: Pin<&mut Option<_>> = pin!(None);
+    let slot6: Pin<&mut Option<_>> = pin!(None);
+    let slot7: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 8] =
+        [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7];
+    let mut active_mask: u8 = 0;
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
     let mut uni_driver: FuturesUnordered<_> = FuturesUnordered::new();
     uni_driver.push(drive_h3_uni_streams(&connection, &control_state));
@@ -153,13 +159,13 @@ pub(crate) async fn serve_h3_connection(
             return Poll::Ready(());
         }
         loop {
-            let mut any_inline_active: bool = false;
-            for slot in inline_slots.iter_mut() {
-                if let Some(fut) = slot.as_mut().as_pin_mut() {
-                    if Future::poll(fut, cx).is_ready() {
+            if active_mask != 0 {
+                for (idx, slot) in inline_slots.iter_mut().enumerate() {
+                    if let Some(fut) = slot.as_mut().as_pin_mut()
+                        && Future::poll(fut, cx).is_ready()
+                    {
                         slot.set(None);
-                    } else {
-                        any_inline_active = true;
+                        active_mask &= !(1u8 << idx);
                     }
                 }
             }
@@ -179,10 +185,9 @@ pub(crate) async fn serve_h3_connection(
                 match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
                         accept_bi.set(connection.accept_bi());
-                        let free_slot: Option<&mut Pin<&mut Option<_>>> = inline_slots
-                            .iter_mut()
-                            .find(|slot: &&mut Pin<&mut Option<_>>| slot.is_none());
-                        if let Some(slot) = free_slot {
+                        if active_mask != u8::MAX {
+                            let idx: usize = (!active_mask).trailing_zeros() as usize;
+                            let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(
                                 AssertUnwindSafe(h3_request_task(
                                     shared,
@@ -200,7 +205,7 @@ pub(crate) async fn serve_h3_connection(
                             if ready {
                                 slot.set(None);
                             } else {
-                                any_inline_active = true;
+                                active_mask |= 1u8 << idx;
                             }
                         } else {
                             extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
@@ -224,7 +229,7 @@ pub(crate) async fn serve_h3_connection(
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && any_inline_active);
+            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && active_mask != 0);
             if !need_loop {
                 return Poll::Pending;
             }
@@ -948,76 +953,29 @@ pub(crate) async fn h3_request_task(
     let mut ctx: Context = take_pooled_context();
     let mut target: String = take_target_buffer();
     let read_timeout_ms: u64 = request_config.get_read_timeout_ms();
-    let head_result: Result<Option<H3DecodedRequestMeta>, RequestError> = if read_timeout_ms
-        == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS
-    {
-        read_h3_request_headers_fast(
-            connection,
-            &mut recv_stream,
-            &mut read_buf,
-            &mut read_pos,
-            &request_config,
-            ctx.get_mut_request(),
-            &mut target,
-        )
-        .await
-    } else {
-        let mut reading: Pin<&mut _> = pin!(read_h3_request_headers_fast(
-            connection,
-            &mut recv_stream,
-            &mut read_buf,
-            &mut read_pos,
-            &request_config,
-            ctx.get_mut_request(),
-            &mut target,
-        ));
-        match poll_with_timeout_protocol(reading.as_mut(), Duration::from_millis(read_timeout_ms))
-            .await
-        {
-            Some(done) => done,
-            None => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
-        }
-    };
-    let meta: H3DecodedRequestMeta = match head_result {
-        Ok(Some(meta)) => meta,
-        Ok(None) => {
-            if let Some(buf) = read_buf {
-                return_h3_buffer(buf);
-            }
-            return_target_buffer(target);
-            return_pooled_context(ctx);
-            return;
-        }
-        Err(error) => {
-            let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
-            if let Some(buf) = read_buf {
-                return_h3_buffer(buf);
-            }
-            return_target_buffer(target);
-            h3_fail_request(
-                server,
-                request_config,
-                peers,
-                send_stream,
-                &mut ctx,
-                HttpVersion::Http3,
-                error,
-            )
-            .await;
-            return_pooled_context(ctx);
-            return;
-        }
-    };
     let max_body_size: usize = request_config.get_max_body_size();
-    let body: &mut Vec<u8> = ctx.get_mut_request().get_mut_body();
-    body.clear();
-    if let Some(expected) = meta.declared_content_length
-        && expected > 0
-    {
-        body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
-    }
-    let body_result: Result<(), RequestError> = {
+    let read_result: Result<Option<H3DecodedRequestMeta>, RequestError> = {
         let mut reading: Pin<&mut _> = pin!(async {
+            let Some(meta) = read_h3_request_headers_fast(
+                connection,
+                &mut recv_stream,
+                &mut read_buf,
+                &mut read_pos,
+                &request_config,
+                ctx.get_mut_request(),
+                &mut target,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let body: &mut Vec<u8> = ctx.get_mut_request().get_mut_body();
+            body.clear();
+            if let Some(expected) = meta.declared_content_length
+                && expected > 0
+            {
+                body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
+            }
             if meta.expect_continue {
                 send_stream
                     .write_all(H3_CONTINUE_FRAME)
@@ -1029,7 +987,7 @@ pub(crate) async fn h3_request_task(
                 && matches!(meta.declared_content_length, None | Some(0))
             {
                 match recv_stream.read_chunk(H3_READ_CHUNK_SIZE, true).await {
-                    Ok(None) => return Ok(()),
+                    Ok(None) => return Ok(Some(meta)),
                     Ok(Some(chunk)) => {
                         let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
                         buf.extend_from_slice(&chunk.bytes);
@@ -1048,7 +1006,8 @@ pub(crate) async fn h3_request_task(
                 meta.declared_content_length,
                 body,
             )
-            .await
+            .await?;
+            Ok(Some(meta))
         });
         if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
             reading.await
@@ -1067,30 +1026,50 @@ pub(crate) async fn h3_request_task(
     if let Some(buf) = read_buf {
         return_h3_buffer(buf);
     }
-    let body_check: Result<(), RequestError> =
-        body_result.and_then(|()| match meta.declared_content_length {
-            None => Ok(()),
-            Some(declared) => match ctx.get_request().get_body().len().cmp(&declared) {
-                Ordering::Equal => Ok(()),
-                _ => Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned())),
-            },
-        });
-    if let Err(error) = body_check {
-        let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
-        return_target_buffer(target);
-        h3_fail_request(
-            server,
-            request_config,
-            peers,
-            send_stream,
-            &mut ctx,
-            HttpVersion::Http3,
-            error,
-        )
-        .await;
-        return_pooled_context(ctx);
-        return;
-    }
+    let meta: H3DecodedRequestMeta = match read_result {
+        Ok(Some(meta)) => {
+            if let Some(declared) = meta.declared_content_length
+                && ctx.get_request().get_body().len() != declared
+            {
+                let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
+                return_target_buffer(target);
+                h3_fail_request(
+                    server,
+                    request_config,
+                    peers,
+                    send_stream,
+                    &mut ctx,
+                    HttpVersion::Http3,
+                    RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()),
+                )
+                .await;
+                return_pooled_context(ctx);
+                return;
+            }
+            meta
+        }
+        Ok(None) => {
+            return_target_buffer(target);
+            return_pooled_context(ctx);
+            return;
+        }
+        Err(error) => {
+            let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
+            return_target_buffer(target);
+            h3_fail_request(
+                server,
+                request_config,
+                peers,
+                send_stream,
+                &mut ctx,
+                HttpVersion::Http3,
+                error,
+            )
+            .await;
+            return_pooled_context(ctx);
+            return;
+        }
+    };
     let mut stream_guard: H3StreamGuard =
         H3StreamGuard::take(send_stream, peers, request_config, meta.is_head);
     let stream: &mut Stream = stream_guard.stream_mut();

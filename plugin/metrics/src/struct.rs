@@ -19,6 +19,8 @@ pub(crate) struct HistogramShardBlock {
 /// Lock-free monotonically increasing 64-bit counter metric.
 #[derive(Debug)]
 pub struct Counter {
+    /// Bitmask of worker shards that have recorded at least one increment.
+    pub(crate) active_shard_mask: AtomicU32,
     /// Cache-line-aligned per-worker counter stripes.
     pub(crate) shards: Box<[PaddedAtomicU64; METRICS_SHARD_COUNT]>,
 }
@@ -37,6 +39,8 @@ pub struct Histogram {
     pub(crate) bounds: Box<[f64]>,
     /// Pre-formatted bound text slices matching `bounds` for fast Prometheus rendering.
     pub(crate) bound_labels: Box<[String]>,
+    /// Bitmask of worker shards that have recorded at least one observation.
+    pub(crate) active_shard_mask: AtomicU32,
     /// Number of 128-byte cache-line blocks allocated per worker shard.
     pub(crate) shard_stride_blocks: usize,
     /// Cache-line-aligned per-worker shard storage (`slot 0 = sum_bits`, `slots 1..=bounds.len()+1 = buckets`).
@@ -106,24 +110,12 @@ pub(crate) struct BuiltinMetricsShard {
 pub(crate) struct MetricsRegistryInner {
     /// Precomputed byte capacity estimate covering all built-in Prometheus lines.
     pub(crate) builtin_est_bytes: usize,
-    /// Pre-formatted `# HELP` + `# TYPE` header for built-in HTTP request counter.
-    pub(crate) prom_req_header: String,
-    /// Pre-formatted line prefixes for each of the 6 status class counters.
-    pub(crate) prom_req_lines: [String; 6],
-    /// Pre-formatted `# HELP` + `# TYPE` + metric prefix for in-flight gauge.
-    pub(crate) prom_in_flight_prefix: String,
-    /// Pre-formatted `# HELP` + `# TYPE` + metric prefix for response bytes counter.
-    pub(crate) prom_resp_bytes_prefix: String,
-    /// Pre-formatted `# HELP` + `# TYPE` header for built-in latency histogram.
-    pub(crate) prom_dur_header: String,
-    /// Pre-formatted bucket line prefixes for each built-in latency bucket.
-    pub(crate) prom_dur_bucket_prefixes: Box<[String]>,
-    /// Pre-formatted `+Inf` bucket line prefix for built-in latency histogram.
-    pub(crate) prom_dur_inf_prefix: String,
-    /// Pre-formatted `_sum ` prefix for built-in latency histogram.
-    pub(crate) prom_dur_sum_prefix: String,
-    /// Pre-formatted `_count ` prefix for built-in latency histogram.
-    pub(crate) prom_dur_count_prefix: String,
+    /// Single contiguous buffer holding all 21 built-in Prometheus text prefixes for L1 locality.
+    pub(crate) prom_template: Box<str>,
+    /// Boundary byte offsets partitioning `prom_template` into 21 prefix slices.
+    pub(crate) prom_offsets: [usize; PROM_BUILTIN_SEGMENT_COUNT + 1],
+    /// Bitmask of built-in worker shards that have recorded at least one event.
+    pub(crate) active_shard_mask: AtomicU32,
     /// Cache-line-aligned per-worker built-in HTTP metric shards.
     pub(crate) builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]>,
     /// Overflow IEEE-754 `f64::to_bits` latency sum for negative or ultra-large manual observations.

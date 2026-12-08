@@ -23,10 +23,10 @@ use std::{
     cell::Cell,
     collections::VecDeque,
     fmt::{self, Write},
-    str::from_utf8,
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };

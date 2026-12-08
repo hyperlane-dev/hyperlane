@@ -22,7 +22,7 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     cmp::Reverse,
     sync::{
         Arc, Mutex, OnceLock,

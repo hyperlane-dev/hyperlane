@@ -17,7 +17,7 @@ pub(crate) const CONTENT_ENCODING_DEFLATE: &str = "deflate";
 pub(crate) const CONTENT_ENCODING_BROTLI: &str = "br";
 
 /// The default brotli compression quality balancing ratio, encode speed, and decode speed.
-pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 4;
+pub(crate) const BROTLI_DEFAULT_QUALITY: u32 = 1;
 
 /// The default brotli sliding window size, in bits.
 pub(crate) const BROTLI_DEFAULT_WINDOW_BITS: u32 = 22;

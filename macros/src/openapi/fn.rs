@@ -97,6 +97,101 @@ fn merge_param(params: &mut Vec<OpenApiParamSpec>, candidate: OpenApiParamSpec) 
     params.push(candidate);
 }
 
+/// Checks whether an attribute list contains a standard Rust `#[deprecated]` attribute.
+///
+/// # Arguments
+///
+/// - `&[Attribute]` - Attribute slice to inspect.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `#[deprecated]` is present.
+fn has_deprecated_attr(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr: &Attribute| attr.path().is_ident(OA_KEY_DEPRECATED))
+}
+
+/// Resolves a header value expression to a known MIME content-type string when static.
+///
+/// # Arguments
+///
+/// - `&Expr` - Response header value expression.
+///
+/// # Returns
+///
+/// - `Option<String>` - Resolved media type string if statically known.
+fn resolve_content_type_expr(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit_str),
+            ..
+        }) => Some(lit_str.value()),
+        Expr::Path(expr_path) => {
+            let ident: String = expr_path
+                .path
+                .segments
+                .last()
+                .map(|seg: &PathSegment| seg.ident.to_string())
+                .unwrap_or_default();
+            match ident.as_str() {
+                OA_CONST_APPLICATION_JSON => Some(OA_CONTENT_JSON.to_owned()),
+                OA_CONST_TEXT_PLAIN => Some(OA_CONTENT_TEXT_PLAIN.to_owned()),
+                OA_CONST_TEXT_HTML => Some(OA_CONTENT_TEXT_HTML.to_owned()),
+                OA_CONST_APPLICATION_XML => Some(OA_CONTENT_XML.to_owned()),
+                OA_CONST_TEXT_EVENT_STREAM => Some(OA_CONTENT_EVENT_STREAM.to_owned()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Checks whether a header key expression refers to `Content-Type`.
+///
+/// # Arguments
+///
+/// - `&Expr` - Response header key expression.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the key matches `"content-type"` (case-insensitive) or `CONTENT_TYPE`.
+fn is_content_type_key_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit_str),
+            ..
+        }) => lit_str.value().eq_ignore_ascii_case(OA_HEADER_CONTENT_TYPE),
+        Expr::Path(expr_path) => expr_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg: &PathSegment| seg.ident == OA_CONST_CONTENT_TYPE),
+        _ => false,
+    }
+}
+
+/// Renders an optional [`OpenApiSchemaSource`] into a compile-time `Option<&'static str>` token stream.
+///
+/// # Arguments
+///
+/// - `Option<&OpenApiSchemaSource>` - Optional schema source.
+///
+/// # Returns
+///
+/// - `proc_macro2::TokenStream` - Hygienic compile-time `Option<&'static str>` expression.
+fn schema_source_tokens(source: Option<&OpenApiSchemaSource>) -> proc_macro2::TokenStream {
+    match source {
+        Some(OpenApiSchemaSource::Type(ty)) => {
+            quote! { ::core::option::Option::Some(<#ty>::OPENAPI_SCHEMA_JSON) }
+        }
+        Some(OpenApiSchemaSource::Json(json)) => {
+            quote! { ::core::option::Option::Some(#json) }
+        }
+        None => quote! { ::core::option::Option::None },
+    }
+}
+
 /// Adds a response status descriptor if that status code is not already present.
 ///
 /// # Arguments
@@ -111,6 +206,9 @@ fn merge_response(responses: &mut Vec<OpenApiResponseSpec>, candidate: OpenApiRe
         existing.description = candidate.description;
         if candidate.content_type.is_some() {
             existing.content_type = candidate.content_type;
+        }
+        if candidate.schema.is_some() {
+            existing.schema = candidate.schema;
         }
         return;
     }
@@ -169,6 +267,7 @@ fn extract_arrow_keys(tokens: proc_macro2::TokenStream) -> Vec<String> {
 /// - `&mut Vec<OpenApiParamSpec>` - Inferred parameters accumulator.
 /// - `&mut Vec<OpenApiResponseSpec>` - Inferred responses accumulator.
 /// - `&mut Option<String>` - Inferred request body content type slot.
+/// - `&mut Option<String>` - Inferred default response content type slot.
 fn inspect_single_macro(
     name: &str,
     arg_tokens: Option<proc_macro2::TokenStream>,
@@ -176,6 +275,7 @@ fn inspect_single_macro(
     params: &mut Vec<OpenApiParamSpec>,
     responses: &mut Vec<OpenApiResponseSpec>,
     request_body: &mut Option<String>,
+    response_content_type: &mut Option<String>,
 ) {
     match name {
         OA_MACRO_IS_GET => push_unique_method(methods, "get"),
@@ -185,6 +285,8 @@ fn inspect_single_macro(
         OA_MACRO_IS_PATCH => push_unique_method(methods, OA_HTTP_PATCH),
         OA_MACRO_IS_HEAD => push_unique_method(methods, OA_HTTP_HEAD),
         OA_MACRO_IS_OPTIONS => push_unique_method(methods, OA_HTTP_OPTIONS),
+        OA_MACRO_IS_CONNECT => push_unique_method(methods, OA_HTTP_CONNECT),
+        OA_MACRO_IS_TRACE => push_unique_method(methods, OA_HTTP_TRACE),
         OA_KEY_METHODS => {
             if let Some(toks) = arg_tokens {
                 let _: Result<()> = (|input: ParseStream<'_>| -> Result<()> {
@@ -312,10 +414,13 @@ fn inspect_single_macro(
                 }
             }
         }
-        OA_MACRO_REQ_BODY_JSON | OA_MACRO_TRY_REQ_BODY_JSON | OA_MACRO_REQ_BODY_JSON_RES => {
+        OA_MACRO_REQ_BODY => {
             if request_body.is_none() {
-                *request_body = Some(OA_CONTENT_JSON.to_owned());
+                *request_body = Some(OA_CONTENT_OCTET_STREAM.to_owned());
             }
+        }
+        OA_MACRO_REQ_BODY_JSON | OA_MACRO_TRY_REQ_BODY_JSON | OA_MACRO_REQ_BODY_JSON_RES => {
+            *request_body = Some(OA_CONTENT_JSON.to_owned());
         }
         OA_MACRO_RESP_STATUS => {
             if let Some(toks) = arg_tokens
@@ -328,8 +433,18 @@ fn inspect_single_macro(
                         status: code,
                         description: default_status_description(code).to_owned(),
                         content_type: None,
+                        schema: None,
                     },
                 );
+            }
+        }
+        OA_MACRO_RESP_HEADER => {
+            if let Some(toks) = arg_tokens
+                && let Ok(header_data) = parse2::<ResponseHeaderData>(toks)
+                && is_content_type_key_expr(&header_data.key)
+                && let Some(ct) = resolve_content_type_expr(&header_data.value)
+            {
+                *response_content_type = Some(ct);
             }
         }
         OA_MACRO_PROLOGUE | OA_MACRO_EPILOGUE => {
@@ -356,6 +471,7 @@ fn inspect_single_macro(
                             params,
                             responses,
                             request_body,
+                            response_content_type,
                         );
                         if input.peek(Token![,]) {
                             let _: Token![,] = input.parse()?;
@@ -379,12 +495,14 @@ fn inspect_single_macro(
 /// - `&mut Vec<OpenApiParamSpec>` - Inferred parameters accumulator.
 /// - `&mut Vec<OpenApiResponseSpec>` - Inferred responses accumulator.
 /// - `&mut Option<String>` - Inferred request body media type slot.
+/// - `&mut Option<String>` - Inferred default response content type slot.
 fn inspect_handler_attrs(
     attrs: &[Attribute],
     methods: &mut Vec<String>,
     params: &mut Vec<OpenApiParamSpec>,
     responses: &mut Vec<OpenApiResponseSpec>,
     request_body: &mut Option<String>,
+    response_content_type: &mut Option<String>,
 ) {
     for attr in attrs {
         let macro_name: String = attr
@@ -404,6 +522,7 @@ fn inspect_handler_attrs(
             params,
             responses,
             request_body,
+            response_content_type,
         );
     }
 }
@@ -435,6 +554,8 @@ fn build_inventory_submission(meta: &ResolvedOpenApiMeta) -> proc_macro2::TokenS
         Some(ct) => quote! { ::core::option::Option::Some(#ct) },
         None => quote! { ::core::option::Option::None },
     };
+    let req_schema_tokens: proc_macro2::TokenStream =
+        schema_source_tokens(meta.request_body_schema.as_ref());
     let param_tokens: Vec<proc_macro2::TokenStream> = meta
         .params
         .iter()
@@ -461,8 +582,10 @@ fn build_inventory_submission(meta: &ResolvedOpenApiMeta) -> proc_macro2::TokenS
                 Some(ct) => quote! { ::core::option::Option::Some(#ct) },
                 None => quote! { ::core::option::Option::None },
             };
+            let r_schema: proc_macro2::TokenStream = schema_source_tokens(r.schema.as_ref());
             quote! {
                 ::hyperlane::OpenApiResponseMeta::new(#r_status, #r_desc, #r_ct)
+                    .with_schema(#r_schema)
             }
         })
         .collect();
@@ -475,6 +598,7 @@ fn build_inventory_submission(meta: &ResolvedOpenApiMeta) -> proc_macro2::TokenS
                 .with_parameters(&[#(#param_tokens),*])
                 .with_responses(&[#(#resp_tokens),*])
                 .with_request_body_content_type(#req_body_tokens)
+                .with_request_body_schema(#req_schema_tokens)
                 .with_deprecated(#deprecated)
         }
     }
@@ -509,17 +633,21 @@ pub(crate) fn openapi_macro(
     let mut params: Vec<OpenApiParamSpec> = Vec::new();
     let mut responses: Vec<OpenApiResponseSpec> = Vec::new();
     let mut request_body: Option<String> = None;
+    let mut inferred_resp_ct: Option<String> = None;
+    let mut rust_deprecated: bool;
     let doc_summary: Option<String>;
     let doc_description: Option<String>;
     let mut default_op_id: Option<String> = None;
     let path_expr: proc_macro2::TokenStream = match &parsed_item {
         Item::Impl(item_impl) => {
+            rust_deprecated = has_deprecated_attr(&item_impl.attrs);
             let (mut sum, mut desc): (Option<String>, Option<String>) =
                 extract_docs(&item_impl.attrs);
             for impl_item in &item_impl.items {
                 if let ImplItem::Fn(method_fn) = impl_item
                     && method_fn.sig.ident == OA_HANDLE_FN_NAME
                 {
+                    rust_deprecated = rust_deprecated || has_deprecated_attr(&method_fn.attrs);
                     let (fn_sum, fn_desc): (Option<String>, Option<String>) =
                         extract_docs(&method_fn.attrs);
                     if fn_sum.is_some() {
@@ -534,6 +662,7 @@ pub(crate) fn openapi_macro(
                         &mut params,
                         &mut responses,
                         &mut request_body,
+                        &mut inferred_resp_ct,
                     );
                 }
             }
@@ -553,6 +682,7 @@ pub(crate) fn openapi_macro(
             }
         }
         Item::Struct(item_struct) => {
+            rust_deprecated = has_deprecated_attr(&item_struct.attrs);
             let (sum, desc): (Option<String>, Option<String>) = extract_docs(&item_struct.attrs);
             doc_summary = sum;
             doc_description = desc;
@@ -564,6 +694,7 @@ pub(crate) fn openapi_macro(
             }
         }
         Item::Fn(item_fn) => {
+            rust_deprecated = has_deprecated_attr(&item_fn.attrs);
             let (sum, desc): (Option<String>, Option<String>) = extract_docs(&item_fn.attrs);
             doc_summary = sum;
             doc_description = desc;
@@ -574,6 +705,7 @@ pub(crate) fn openapi_macro(
                 &mut params,
                 &mut responses,
                 &mut request_body,
+                &mut inferred_resp_ct,
             );
             match &args.path {
                 Some(expr) => quote! { #expr },
@@ -616,11 +748,20 @@ pub(crate) fn openapi_macro(
         responses.push(OpenApiResponseSpec {
             status: 200,
             description: default_status_description(200).to_owned(),
-            content_type: None,
+            content_type: inferred_resp_ct.clone(),
+            schema: None,
         });
+    } else if let Some(ct) = inferred_resp_ct {
+        for resp in &mut responses {
+            if resp.content_type.is_none() {
+                resp.content_type = Some(ct.clone());
+            }
+        }
     }
     if let Some(explicit_ct) = args.request_body {
         request_body = Some(explicit_ct);
+    } else if args.request_schema.is_some() && request_body.is_none() {
+        request_body = Some(OA_CONTENT_JSON.to_owned());
     }
     let final_summary: String = args
         .summary
@@ -629,6 +770,7 @@ pub(crate) fn openapi_macro(
         .unwrap_or_default();
     let final_description: Option<String> = args.description.or(doc_description);
     let final_op_id: Option<String> = args.operation_id.or(default_op_id);
+    let final_deprecated: bool = args.deprecated.unwrap_or(rust_deprecated);
     let resolved: ResolvedOpenApiMeta = ResolvedOpenApiMeta {
         path_expr,
         methods,
@@ -639,7 +781,8 @@ pub(crate) fn openapi_macro(
         params,
         responses,
         request_body,
-        deprecated: args.deprecated,
+        request_body_schema: args.request_schema,
+        deprecated: final_deprecated,
     };
     let submission: proc_macro2::TokenStream = build_inventory_submission(&resolved);
     quote! {

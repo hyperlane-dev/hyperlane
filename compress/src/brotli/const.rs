@@ -21,6 +21,3 @@ pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 4096;
 
 /// Stack scratch buffer size used when streaming decoded Brotli output.
 pub(crate) const BROTLI_DECODE_SCRATCH_LEN: usize = 8192;
-
-/// Input byte threshold below which quality-4 Brotli selects the reusable H4 hasher.
-pub(crate) const BROTLI_H4_MAX_SIZE_HINT: usize = 1 << 20;

@@ -170,50 +170,68 @@ impl WebSocketFrame {
     ///
     /// - `Option<(WebSocketFrame, usize)>` - `Some((frame, consumed))` when the frame is
     ///   successfully decoded, otherwise `None` when the frame is incomplete or malformed.
+    #[inline]
     pub fn decode_ws_frame<D>(data: D) -> Option<(WebSocketFrame, usize)>
     where
         D: AsRef<[u8]>,
     {
         let data_ref: &[u8] = data.as_ref();
-        if data_ref.len() < 2 {
+        let data_len: usize = data_ref.len();
+        if data_len < 2 {
             return None;
         }
-        let mut index: usize = 0;
-        let fin: bool = (data_ref[index] & 0b1000_0000) != 0;
-        let opcode: WebSocketOpcode = WebSocketOpcode::from_u8(data_ref[index] & 0b0000_1111);
-        index += 1;
-        let mask: bool = (data_ref[index] & 0b1000_0000) != 0;
-        let mut payload_len: usize = (data_ref[index] & 0b0111_1111) as usize;
-        index += 1;
-        if payload_len == 126 {
-            if data_ref.len() < index + 2 {
+        let b0: u8 = data_ref[0];
+        let b1: u8 = data_ref[1];
+        let fin: bool = (b0 & 0b1000_0000) != 0;
+        let opcode: WebSocketOpcode = WebSocketOpcode::from_u8(b0 & 0b0000_1111);
+        let mask: bool = (b1 & 0b1000_0000) != 0;
+        let len_code: u8 = b1 & 0b0111_1111;
+        let mut index: usize = 2;
+        let payload_len: usize = if len_code < 126 {
+            len_code as usize
+        } else if len_code == 126 {
+            if data_len < 4 {
                 return None;
             }
-            payload_len = u16::from_be_bytes(data_ref[index..index + 2].try_into().ok()?) as usize;
-            index += 2;
-        } else if payload_len == 127 {
-            if data_ref.len() < index + 8 {
+            index = 4;
+            u16::from_be_bytes([data_ref[2], data_ref[3]]) as usize
+        } else {
+            if data_len < 10 {
                 return None;
             }
-            let raw_len: u64 = u64::from_be_bytes(data_ref[index..index + 8].try_into().ok()?);
+            let raw_len: u64 = u64::from_be_bytes([
+                data_ref[2],
+                data_ref[3],
+                data_ref[4],
+                data_ref[5],
+                data_ref[6],
+                data_ref[7],
+                data_ref[8],
+                data_ref[9],
+            ]);
             if (raw_len >> 63) != 0 {
                 return None;
             }
-            payload_len = usize::try_from(raw_len).ok()?;
-            index += 8;
-        }
+            index = 10;
+            usize::try_from(raw_len).ok()?
+        };
         let mask_key: Option<[u8; 4]> = if mask {
-            if data_ref.len() < index + 4 {
+            if data_len < index + 4 {
                 return None;
             }
-            let key: [u8; 4] = data_ref[index..index + 4].try_into().ok()?;
+            let key: [u8; 4] = [
+                data_ref[index],
+                data_ref[index + 1],
+                data_ref[index + 2],
+                data_ref[index + 3],
+            ];
             index += 4;
             Some(key)
         } else {
             None
         };
         let total_len: usize = index.checked_add(payload_len)?;
-        if data_ref.len() < total_len {
+        if data_len < total_len {
             return None;
         }
         let payload: Vec<u8> = match mask_key {

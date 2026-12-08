@@ -14,12 +14,22 @@ pub struct Sha256State {
 }
 
 /// Precomputed HMAC-SHA256 key holding ipad and opad midstates for zero-allocation signing/verification.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct HmacSha256Key {
     /// SHA-256 state after compressing the 64-byte `key ^ 0x36` inner pad block.
     pub(crate) ipad_state: [u32; 8],
     /// SHA-256 state after compressing the 64-byte `key ^ 0x5c` outer pad block.
     pub(crate) opad_state: [u32; 8],
+}
+
+/// Thread-local single-entry HMAC-SHA256 key cache avoiding repeated ipad/opad compressions.
+pub(crate) struct CachedHmacKey {
+    /// Cached secret bytes for keys up to 64 bytes.
+    pub(crate) key_bytes: [u8; 64],
+    /// Active length of `key_bytes`, or `u8::MAX` when empty.
+    pub(crate) key_len: u8,
+    /// Precomputed HMAC-SHA256 midstates for the cached key.
+    pub(crate) pre: HmacSha256Key,
 }
 
 /// Named secret key participating in per-route webhook secret rotation.

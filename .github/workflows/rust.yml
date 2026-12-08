@@ -68,21 +68,18 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: cache crate-cli
-        id: cache_crate_cli
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/bin/crate
-          key: crate-cli-11.3.0-${{ runner.os }}
       - name: install crate-cli
-        if: steps.cache_crate_cli.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
+          installed=false
           for i in 1 2 3 4 5 6 7 8; do
-            if cargo install crate-cli --version 11.3.0 --locked; then
+            if cargo install --force crate-cli; then
+              installed=true
               break
             fi
             echo "Retrying..."
           done
+          [ "$installed" = "true" ]
       - name: format check
         run: |
           crate fmt --check
@@ -127,21 +124,18 @@ jobs:
           components: llvm-tools-preview, rustfmt
       - name: install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
-      - name: cache crate-cli
-        id: cache_crate_cli
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/bin/crate
-          key: crate-cli-11.3.0-${{ runner.os }}
       - name: install crate-cli
-        if: steps.cache_crate_cli.outputs.cache-hit != 'true'
         run: |
+          set -euo pipefail
+          installed=false
           for i in 1 2 3 4 5 6 7 8; do
-            if cargo install crate-cli --version 11.3.0 --locked; then
+            if cargo install --force crate-cli; then
+              installed=true
               break
             fi
             echo "Retrying..."
           done
+          [ "$installed" = "true" ]
       - name: run coverage gate
         run: |
           set -euo pipefail
@@ -238,12 +232,16 @@ jobs:
       - name: install crate-cli
         if: steps.check_branch.outputs.skip == 'false'
         run: |
+          set -euo pipefail
+          installed=false
           for i in 1 2 3 4 5 6 7 8; do
-            if cargo install crate-cli --version 11.3.0 --locked; then
+            if cargo install --force crate-cli; then
+              installed=true
               break
             fi
             echo "Retrying..."
           done
+          [ "$installed" = "true" ]
       - name: build hyperlane-cli
         if: steps.check_branch.outputs.skip == 'false'
         run: cargo build --release -p hyperlane-cli

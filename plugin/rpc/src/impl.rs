@@ -1152,6 +1152,90 @@ impl CompactRpcResponse {
     }
 }
 
+/// Marks [`InlineRpcFuture`] as `Send` because constructors require `Fut: Send + 'static`.
+unsafe impl Send for InlineRpcFuture {}
+
+/// Inherent construction for [`InlineRpcFuture`].
+impl InlineRpcFuture {
+    /// Stores `fut` inline in 128-byte aligned storage when it fits, falling back to `Box::pin` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `Fut` - Concrete async handler future.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Inline-or-boxed future wrapper.
+    #[inline(always)]
+    pub(crate) fn new<Fut>(fut: Fut) -> Self
+    where
+        Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+    {
+        if size_of::<Fut>() <= INLINE_FUT_WORDS * size_of::<u64>()
+            && align_of::<Fut>() <= align_of::<u64>()
+        {
+            let mut buf: [MaybeUninit<u64>; INLINE_FUT_WORDS] =
+                [const { MaybeUninit::uninit() }; INLINE_FUT_WORDS];
+            unsafe {
+                ptr::write(buf.as_mut_ptr().cast::<Fut>(), fut);
+            }
+            return Self {
+                storage: InlineRpcFutureStorage::Inline {
+                    buf,
+                    poll_fn: poll_inline_future::<Fut>,
+                    drop_fn: drop_inline_future::<Fut>,
+                },
+                _pinned: PhantomPinned,
+            };
+        }
+        Self {
+            storage: InlineRpcFutureStorage::Heap(Box::pin(fut)),
+            _pinned: PhantomPinned,
+        }
+    }
+}
+
+/// Implements [`Future`] for [`InlineRpcFuture`] dispatching inline or heap-boxed polls.
+impl Future for InlineRpcFuture {
+    type Output = Result<Value, RpcError>;
+
+    /// Polls the underlying concrete future without moving inline storage.
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - Pinned future handle.
+    /// - `&mut task::Context<'_>` - Async task wakeup context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<Self::Output>` - Ready result or pending status.
+    #[inline(always)]
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let this: &mut Self = unsafe { self.get_unchecked_mut() };
+        let Self { storage, .. } = this;
+        match storage {
+            InlineRpcFutureStorage::Inline { buf, poll_fn, .. } => unsafe {
+                poll_fn(buf.as_mut_ptr().cast::<u8>(), cx)
+            },
+            InlineRpcFutureStorage::Heap(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
+/// Drops any concrete future stored inline inside [`InlineRpcFuture`].
+impl Drop for InlineRpcFuture {
+    /// Invokes the monomorphized destructor for inline futures; heap futures drop automatically.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { storage, .. } = self;
+        if let InlineRpcFutureStorage::Inline { buf, drop_fn, .. } = storage {
+            unsafe {
+                drop_fn(buf.as_mut_ptr().cast::<u8>());
+            }
+        }
+    }
+}
+
 /// Inherent implementation of [`RpcRouter`].
 impl RpcRouter {
     /// Creates an empty [`RpcRouter`].
@@ -1195,8 +1279,9 @@ impl RpcRouter {
         Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
     {
         let Self { methods, .. } = self;
-        let boxed: RpcHandler = Arc::new(move |params: Option<Value>| Box::pin(handler(params)));
-        methods.insert(name.into(), boxed);
+        let wrapped: RpcMethodHandler =
+            Arc::new(move |params: Option<Value>| InlineRpcFuture::new(handler(params)));
+        methods.insert(name.into(), wrapped);
         self
     }
 
@@ -1337,12 +1422,18 @@ impl RpcRouter {
         &self,
         raw: &[u8],
     ) -> Result<Option<CompactRpcResponse>, StaticRpcErrorKind> {
-        let item: BorrowedBatchItem<'_> = match from_slice(raw) {
-            Ok(parsed) => parsed,
-            Err(_) => return Err(StaticRpcErrorKind::ParseError),
-        };
-        let BorrowedBatchItem::Request(req) = item else {
-            return Err(StaticRpcErrorKind::InvalidRequest);
+        let req: BorrowedRpcRequest<'_> = match try_parse_single_rpc_fast(raw) {
+            Some(fast_req) => fast_req,
+            None => {
+                let item: BorrowedBatchItem<'_> = match from_slice(raw) {
+                    Ok(parsed) => parsed,
+                    Err(_) => return Err(StaticRpcErrorKind::ParseError),
+                };
+                let BorrowedBatchItem::Request(parsed_req) = item else {
+                    return Err(StaticRpcErrorKind::InvalidRequest);
+                };
+                parsed_req
+            }
         };
         match self.prepare_borrowed_call(req) {
             Ok((handler, params, id_opt)) => {
@@ -1392,7 +1483,7 @@ impl RpcRouter {
                     Ok((handler, params, id)) => {
                         active.push(slots.len());
                         slots.push(Some(BatchDispatchSlot::Pending {
-                            future: handler(params),
+                            future: Box::pin(handler(params)),
                             id,
                         }));
                     }

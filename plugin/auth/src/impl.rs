@@ -95,7 +95,7 @@ impl HmacSha256Key {
             outer_state,
         } = *self;
         if use_hw {
-            unsafe { hmac_sha256_mac_aarch64(inner_state, outer_state, data) }
+            unsafe { hmac_sha256_mac_aarch64(&inner_state, &outer_state, data) }
         } else {
             self.mac_sw(data)
         }
@@ -870,67 +870,104 @@ impl JwtCodec {
             required_audience,
             ..
         } = self;
-        let (header_b64, rest): (&str, &str) =
-            token.split_once('.').ok_or(AuthError::InvalidCredentials)?;
-        let (payload_b64, sig_b64): (&str, &str) =
-            rest.split_once('.').ok_or(AuthError::InvalidCredentials)?;
-        if sig_b64.contains('.')
-            || header_b64.is_empty()
-            || payload_b64.is_empty()
-            || sig_b64.is_empty()
-        {
-            return Err(AuthError::InvalidCredentials);
-        }
-        let hmac_key: &HmacSha256Key = if header_b64 == default_header_b64.as_str() {
-            active_default_hmac
-        } else if header_b64 == DEFAULT_HS256_HEADER_B64 {
-            default_hmac
-        } else {
-            let trimmed_hdr: &[u8] = header_b64.trim_end_matches('=').as_bytes();
-            let decoded_hdr_len: usize = (trimmed_hdr.len() * 3) / 4;
-            let mut hdr_stack: [u8; JWT_STACK_HEADER_CAP] = [0u8; JWT_STACK_HEADER_CAP];
-            let hdr_heap: Vec<u8>;
-            let hdr_slice: &[u8] = if decoded_hdr_len <= JWT_STACK_HEADER_CAP {
-                let written: usize =
-                    decode_base64_into(trimmed_hdr, &BASE64URL_DECODE_TABLE, &mut hdr_stack)
-                        .ok_or(AuthError::InvalidCredentials)?;
-                &hdr_stack[..written]
+        let bytes: &[u8] = token.as_bytes();
+        let def_hdr_len: usize = default_header_b64.len();
+        let (hmac_key, payload_b64, sig_b64, signed_len): (&HmacSha256Key, &str, &str, usize) =
+            if bytes.len() > def_hdr_len + HMAC_SIG_B64_LEN + 2
+                && bytes[def_hdr_len] == b'.'
+                && bytes[bytes.len() - HMAC_SIG_B64_LEN - 1] == b'.'
+                && &bytes[..def_hdr_len] == default_header_b64.as_bytes()
+            {
+                let second_dot: usize = bytes.len() - HMAC_SIG_B64_LEN - 1;
+                (
+                    active_default_hmac,
+                    &token[def_hdr_len + 1..second_dot],
+                    &token[second_dot + 1..],
+                    second_dot,
+                )
             } else {
-                hdr_heap = base64url_decode(header_b64).ok_or(AuthError::InvalidCredentials)?;
-                &hdr_heap
+                let (header_b64, rest): (&str, &str) =
+                    token.split_once('.').ok_or(AuthError::InvalidCredentials)?;
+                let (payload_b64, sig_b64): (&str, &str) =
+                    rest.split_once('.').ok_or(AuthError::InvalidCredentials)?;
+                if sig_b64.contains('.')
+                    || header_b64.is_empty()
+                    || payload_b64.is_empty()
+                    || sig_b64.is_empty()
+                {
+                    return Err(AuthError::InvalidCredentials);
+                }
+                let key: &HmacSha256Key = if header_b64 == default_header_b64.as_str() {
+                    active_default_hmac
+                } else if header_b64 == DEFAULT_HS256_HEADER_B64 {
+                    default_hmac
+                } else {
+                    let trimmed_hdr: &[u8] = header_b64.trim_end_matches('=').as_bytes();
+                    let decoded_hdr_len: usize = (trimmed_hdr.len() * 3) / 4;
+                    let mut hdr_stack: [MaybeUninit<u8>; JWT_STACK_HEADER_CAP] =
+                        [MaybeUninit::uninit(); JWT_STACK_HEADER_CAP];
+                    let hdr_heap: Vec<u8>;
+                    let hdr_slice: &[u8] = if decoded_hdr_len <= JWT_STACK_HEADER_CAP {
+                        let written: usize = decode_base64_into_uninit(
+                            trimmed_hdr,
+                            &BASE64URL_DECODE_TABLE,
+                            &mut hdr_stack,
+                        )
+                        .ok_or(AuthError::InvalidCredentials)?;
+                        unsafe { from_raw_parts(hdr_stack.as_ptr().cast::<u8>(), written) }
+                    } else {
+                        hdr_heap =
+                            base64url_decode(header_b64).ok_or(AuthError::InvalidCredentials)?;
+                        &hdr_heap
+                    };
+                    let header: JwtHeaderRef<'_> =
+                        from_slice(hdr_slice).map_err(|_| AuthError::InvalidCredentials)?;
+                    if header.alg.as_ref() != JWT_ALG_HS256 {
+                        return Err(AuthError::UnsupportedAlgorithm);
+                    }
+                    match header.kid.as_deref() {
+                        Some(kid) => keyring_hmac.get(kid).ok_or(AuthError::InvalidCredentials)?,
+                        None => default_hmac,
+                    }
+                };
+                (
+                    key,
+                    payload_b64,
+                    sig_b64,
+                    header_b64.len() + 1 + payload_b64.len(),
+                )
             };
-            let header: JwtHeaderRef<'_> =
-                from_slice(hdr_slice).map_err(|_| AuthError::InvalidCredentials)?;
-            if header.alg.as_ref() != JWT_ALG_HS256 {
-                return Err(AuthError::UnsupportedAlgorithm);
-            }
-            match header.kid.as_deref() {
-                Some(kid) => keyring_hmac.get(kid).ok_or(AuthError::InvalidCredentials)?,
-                None => default_hmac,
-            }
-        };
         let provided_sig: [u8; 32] =
             decode_base64url_32(sig_b64).ok_or(AuthError::InvalidCredentials)?;
-        let signed_len: usize = header_b64.len() + 1 + payload_b64.len();
-        let expected_mac: [u8; 32] = hmac_key.mac(&token.as_bytes()[..signed_len]);
-        if !constant_time_eq(&provided_sig, &expected_mac) {
+        let expected_mac: [u8; 32] = hmac_key.mac(&bytes[..signed_len]);
+        if !constant_time_eq_32(&provided_sig, &expected_mac) {
             return Err(AuthError::InvalidCredentials);
         }
         let trimmed_payload: &[u8] = payload_b64.trim_end_matches('=').as_bytes();
         let decoded_payload_len: usize = (trimmed_payload.len() * 3) / 4;
         let claims: JwtClaims = if decoded_payload_len <= JWT_STACK_FAST_PAYLOAD_CAP {
-            let mut fast_stack: [u8; JWT_STACK_FAST_PAYLOAD_CAP] =
-                [0u8; JWT_STACK_FAST_PAYLOAD_CAP];
-            let written: usize =
-                decode_base64_into(trimmed_payload, &BASE64URL_DECODE_TABLE, &mut fast_stack)
-                    .ok_or(AuthError::InvalidCredentials)?;
-            parse_jwt_claims_slice(&fast_stack[..written])?
+            let mut fast_stack: [MaybeUninit<u8>; JWT_STACK_FAST_PAYLOAD_CAP] =
+                [MaybeUninit::uninit(); JWT_STACK_FAST_PAYLOAD_CAP];
+            let written: usize = decode_base64_into_uninit(
+                trimmed_payload,
+                &BASE64URL_DECODE_TABLE,
+                &mut fast_stack,
+            )
+            .ok_or(AuthError::InvalidCredentials)?;
+            let slice: &[u8] = unsafe { from_raw_parts(fast_stack.as_ptr().cast::<u8>(), written) };
+            parse_jwt_claims_slice(slice)?
         } else if decoded_payload_len <= JWT_STACK_PAYLOAD_CAP {
-            let mut payload_stack: [u8; JWT_STACK_PAYLOAD_CAP] = [0u8; JWT_STACK_PAYLOAD_CAP];
-            let written: usize =
-                decode_base64_into(trimmed_payload, &BASE64URL_DECODE_TABLE, &mut payload_stack)
-                    .ok_or(AuthError::InvalidCredentials)?;
-            parse_jwt_claims_slice(&payload_stack[..written])?
+            let mut payload_stack: [MaybeUninit<u8>; JWT_STACK_PAYLOAD_CAP] =
+                [MaybeUninit::uninit(); JWT_STACK_PAYLOAD_CAP];
+            let written: usize = decode_base64_into_uninit(
+                trimmed_payload,
+                &BASE64URL_DECODE_TABLE,
+                &mut payload_stack,
+            )
+            .ok_or(AuthError::InvalidCredentials)?;
+            let slice: &[u8] =
+                unsafe { from_raw_parts(payload_stack.as_ptr().cast::<u8>(), written) };
+            parse_jwt_claims_slice(slice)?
         } else {
             let payload_heap: Vec<u8> =
                 base64url_decode(payload_b64).ok_or(AuthError::InvalidCredentials)?;

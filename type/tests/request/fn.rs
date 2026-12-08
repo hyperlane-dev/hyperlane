@@ -718,11 +718,17 @@ async fn request_fn_helpers_host_transfer_encoding_and_bounded_line() {
             false,
         ),
     ];
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
     for (wire, _) in te_cases {
         req.reset();
         assert!(
-            req.parse_http_head_from_slice(wire, &RequestConfig::default(), &mut line_buf)
-                .is_err()
+            req.parse_http_head_from_slice(
+                wire,
+                &RequestConfig::default(),
+                &mut line_buf,
+                &mut local_pool,
+            )
+            .is_err()
         );
     }
 }
@@ -800,11 +806,13 @@ async fn request_parsing_methods_queries_headers_and_accessors() {
         "multi".to_string(),
         VecDeque::from(["1".to_string(), "2".to_string()]),
     ));
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
     assert!(
         req.parse_http_head_from_slice(
             wire_non_ascii,
             &RequestConfig::low_security(),
-            &mut line_buf
+            &mut line_buf,
+            &mut local_pool,
         )
         .is_ok()
     );
@@ -821,6 +829,7 @@ async fn request_parsing_methods_queries_headers_and_accessors() {
             b"GET / HTTP/1.1\r\nHost: ex\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n",
             &RequestConfig::default(),
             &mut line_buf,
+            &mut local_pool,
         )
         .is_ok()
     );
@@ -834,8 +843,13 @@ async fn request_parsing_methods_queries_headers_and_accessors() {
     ] {
         req.reset();
         assert!(
-            req.parse_http_head_from_slice(bad_wire, &RequestConfig::default(), &mut line_buf)
-                .is_err()
+            req.parse_http_head_from_slice(
+                bad_wire,
+                &RequestConfig::default(),
+                &mut line_buf,
+                &mut local_pool,
+            )
+            .is_err()
         );
     }
     let mut header_buf: String = String::new();
@@ -991,4 +1005,87 @@ async fn request_parsing_methods_queries_headers_and_accessors() {
         VecDeque::from(["Upgrade".to_string()]),
     );
     assert!(ka_req.is_enable_keep_alive());
+}
+
+#[test]
+fn test_request_reset_into_and_fast_header_parser_edges() {
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut req: Request = Request::default();
+    req.get_mut_querys()
+        .insert("k".to_string(), VecDeque::from(["v".to_string()]));
+    req.get_mut_querys().insert(
+        "q".repeat(MAX_POOLED_HEADER_STRING_CAPACITY + 8),
+        VecDeque::from(["v".to_string()]),
+    );
+    let mut big_q_vals: VecDeque<String> =
+        VecDeque::with_capacity(MAX_POOLED_HEADER_VALUE_CAPACITY + 8);
+    big_q_vals.push_back("v".to_string());
+    req.get_mut_querys().insert("bq".to_string(), big_q_vals);
+    req.get_mut_headers().insert(
+        "h".repeat(MAX_POOLED_HEADER_STRING_CAPACITY + 8),
+        VecDeque::from(["v".to_string()]),
+    );
+    let mut big_h_vals: VecDeque<String> =
+        VecDeque::with_capacity(MAX_POOLED_HEADER_VALUE_CAPACITY + 8);
+    big_h_vals.push_back("v".to_string());
+    req.get_mut_headers().insert("bh".to_string(), big_h_vals);
+    req.reset_into(&mut local_pool);
+    assert_eq!(local_pool.len(), 1);
+    while local_pool.len() < MAX_POOLED_HEADER_ENTRIES {
+        local_pool.push((String::new(), VecDeque::new()));
+    }
+    req.get_mut_querys()
+        .insert("k2".to_string(), VecDeque::from(["v2".to_string()]));
+    req.get_mut_headers()
+        .insert("h2".to_string(), VecDeque::from(["v2".to_string()]));
+    req.reset_into(&mut local_pool);
+    assert_eq!(local_pool.len(), MAX_POOLED_HEADER_ENTRIES);
+    local_pool.clear();
+    let mut line_buf: String = String::new();
+    let mut cfg: RequestConfig = RequestConfig::default();
+    cfg.set_max_header_key_size(80);
+    let long_lower: String = "x-".to_string() + &"a".repeat(66);
+    let long_upper: String = "X-".to_string() + &"B".repeat(66);
+    let raw: String = format!(
+        "GET /ws HTTP/1.0\r\nHost: localhost\r\nUpgrade: websocket\r\nX-Seven: ok\r\nConnection: keep-alive\r\n{long_lower}: 1\r\n{long_upper}: 2\r\n\r\n"
+    );
+    let parsed: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw.as_bytes(), &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(parsed.unwrap().4);
+    assert_eq!(req.try_get_header_front(&long_lower).as_deref(), Some("1"));
+    assert_eq!(
+        req.try_get_header_front(long_upper.to_ascii_lowercase())
+            .as_deref(),
+        Some("2")
+    );
+    let raw_tok_ka: &[u8] =
+        b"GET /ka HTTP/1.0\r\nHost: localhost\r\nConnection: Foo, Keep-Alive\r\n\r\n";
+    req.reset_into(&mut local_pool);
+    line_buf.clear();
+    let parsed_ka: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw_tok_ka, &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(parsed_ka.unwrap().4);
+    let raw_too_long_key: String = format!(
+        "GET / HTTP/1.1\r\nHost: localhost\r\n{}: 1\r\n\r\n",
+        "k".repeat(81)
+    );
+    req.reset_into(&mut local_pool);
+    line_buf.clear();
+    assert!(matches!(
+        req.parse_http_head_from_slice(
+            raw_too_long_key.as_bytes(),
+            &cfg,
+            &mut line_buf,
+            &mut local_pool
+        ),
+        Err(RequestError::HeaderKeyTooLong(_))
+    ));
+    let mut cookie_req: Request = Request::default();
+    cookie_req
+        .get_mut_headers()
+        .insert(COOKIE.to_string(), VecDeque::from(["sid=42".to_string()]));
+    assert_eq!(cookie_req.try_get_cookie_ref("sid"), Some("42"));
+    assert_eq!(cookie_req.try_get_cookie_ref("missing"), None);
 }

@@ -158,6 +158,47 @@ fn all_exported_macros_expand_and_register() {
             .iter()
             .any(|meta: &&OpenApiEndpointMeta| meta.get_path() == "/expand")
     );
+    assert_eq!(CreateOrderReq::OPENAPI_SCHEMA_NAME, "CreateOrderReq");
+    assert_eq!(OrderResp::OPENAPI_SCHEMA_NAME, "OrderResp");
+    let sample_req: CreateOrderReq = CreateOrderReq {
+        item_name: String::from("book"),
+        quantity: 2,
+        note: Some(String::from("rush")),
+    };
+    let sample_resp: OrderResp = OrderResp {
+        order_id: 7,
+        accepted: true,
+    };
+    assert_eq!(sample_req.item_name.len() + sample_req.quantity as usize, 6);
+    assert!(sample_req.note.is_some());
+    assert_eq!(sample_resp.order_id, 7);
+    assert!(sample_resp.accepted);
+    let req_schema: Value = from_str(CreateOrderReq::OPENAPI_SCHEMA_JSON).unwrap();
+    assert_eq!(req_schema["type"], "object");
+    assert_eq!(req_schema["properties"]["itemName"]["type"], "string");
+    assert_eq!(req_schema["properties"]["quantity"]["type"], "integer");
+    assert_eq!(req_schema["required"], json!(["itemName", "quantity"]));
+    let status_schema: Value = from_str(OrderStatus::OPENAPI_SCHEMA_JSON).unwrap();
+    assert_eq!(status_schema["type"], "string");
+    assert_eq!(
+        status_schema["enum"],
+        json!(["pending_review", "confirmed"])
+    );
+    let _statuses: [OrderStatus; 2] = [OrderStatus::PendingReview, OrderStatus::Confirmed];
+    let doc_str: String = render_openapi_json("Orders API", "1.0.0");
+    let doc: Value = from_str(&doc_str).unwrap();
+    assert_eq!(doc["openapi"], "3.1.0");
+    let post_op: &Value = &doc["paths"]["/orders/{org_id}"]["post"];
+    assert_eq!(post_op["summary"], "Create order");
+    assert_eq!(
+        post_op["requestBody"]["content"]["application/json"]["schema"]["properties"]["itemName"]["type"],
+        "string"
+    );
+    assert_eq!(
+        post_op["responses"]["201"]["content"]["application/json"]["schema"]["properties"]["order_id"]
+            ["type"],
+        "integer"
+    );
     let _refs: [*const (); 9] = [
         expand_ws_no_var as *const (),
         expand_ws_with_var as *const (),
@@ -169,4 +210,130 @@ fn all_exported_macros_expand_and_register() {
         expand_response_and_flow as *const (),
         expand_request_extractors as *const (),
     ];
+}
+
+#[prologue_macros(
+    response_status_code(201),
+    response_reason_phrase("Created"),
+    response_version(HttpVersion::Http1_1),
+    response_header("x-a" => "1"),
+    response_header("x-b" => "2"),
+    response_header("x-c", "3"),
+    response_body("fused-ok")
+)]
+fn run_fused_response(_stream: &mut Stream, ctx: &mut Context) -> usize {
+    ctx.get_response().get_body().len()
+}
+
+#[prologue_macros(
+    try_get_request_cookie("sid" => sid),
+    try_get_request_cookie("theme" => theme),
+    try_get_request_cookie("missing" => missing)
+)]
+fn run_fused_cookies(
+    _stream: &mut Stream,
+    ctx: &mut Context,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (sid, theme, missing)
+}
+
+#[request_cookie("sid" => sid, "theme" => theme)]
+fn run_required_cookies(_stream: &mut Stream, ctx: &mut Context) -> (String, String) {
+    (sid, theme)
+}
+
+#[try_get_attribute("u" => u: String, "r" => r: String)]
+#[try_get_route_param("id" => id, "sub" => sub)]
+#[try_get_request_query("p" => p, "l" => l)]
+#[try_get_request_header("X-One" => h1, "X-Two" => h2)]
+fn run_multi_extractors(_stream: &mut Stream, ctx: &mut Context) -> [Option<String>; 8] {
+    let p_first: Option<String> = p.and_then(|mut q: VecDeque<String>| q.pop_front());
+    let l_first: Option<String> = l.and_then(|mut q: VecDeque<String>| q.pop_front());
+    [u, r, id, sub, p_first, l_first, h1, h2]
+}
+
+#[test]
+fn runtime_fused_chains_cookies_and_extractors_behave_identically() {
+    let rt: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (server_res, _client_res): (
+            io::Result<(TcpStream, SocketAddr)>,
+            io::Result<TcpStream>,
+        ) = join!(listener.accept(), TcpStream::connect(addr));
+        let (tcp_stream, _peer): (TcpStream, SocketAddr) = server_res.unwrap();
+        let mut stream: Stream = Stream::new(tcp_stream, RequestConfig::default(), false);
+        let mut ctx: Context = Context::default();
+        let body_len: usize = run_fused_response(&mut stream, &mut ctx);
+        assert_eq!(body_len, 8);
+        assert_eq!(ctx.get_response().get_status_code(), 201);
+        assert_eq!(ctx.get_response().get_reason_phrase(), "Created");
+        assert_eq!(ctx.get_response().get_header_back("x-a"), "1");
+        assert_eq!(ctx.get_response().get_header_back("x-b"), "2");
+        assert_eq!(ctx.get_response().get_header_back("x-c"), "3");
+        assert_eq!(ctx.get_response().get_body().as_slice(), b"fused-ok");
+        let mut empty_ctx: Context = Context::default();
+        assert_eq!(
+            run_fused_cookies(&mut stream, &mut empty_ctx),
+            (None, None, None)
+        );
+        assert_eq!(
+            run_multi_extractors(&mut stream, &mut empty_ctx),
+            [None, None, None, None, None, None, None, None]
+        );
+        let panic_res: Result<(), Box<dyn Any + Send>> = catch_unwind(AssertUnwindSafe(|| {
+            let mut missing_ctx: Context = Context::default();
+            let _vals: (String, String) = run_required_cookies(&mut stream, &mut missing_ctx);
+        }));
+        assert!(panic_res.is_err());
+        let mut one_hdr_ctx: Context = Context::default();
+        one_hdr_ctx.get_mut_request().get_mut_headers().insert(
+            String::from("cookie"),
+            VecDeque::from([String::from("sid=abc; theme=dark")]),
+        );
+        assert_eq!(
+            run_fused_cookies(&mut stream, &mut one_hdr_ctx),
+            (Some(String::from("abc")), Some(String::from("dark")), None)
+        );
+        assert_eq!(
+            run_required_cookies(&mut stream, &mut one_hdr_ctx),
+            (String::from("abc"), String::from("dark"))
+        );
+        let mut multi_hdr_ctx: Context = Context::default();
+        multi_hdr_ctx.get_mut_request().get_mut_headers().insert(
+            String::from("cookie"),
+            VecDeque::from([String::from("sid=s1"), String::from("theme=light")]),
+        );
+        assert_eq!(
+            run_fused_cookies(&mut stream, &mut multi_hdr_ctx),
+            (Some(String::from("s1")), Some(String::from("light")), None)
+        );
+        let mut pop_ctx: Context = Context::default();
+        pop_ctx.set_attribute("u", String::from("alice"));
+        pop_ctx
+            .get_mut_route_params()
+            .insert(String::from("id"), String::from("42"));
+        pop_ctx
+            .get_mut_request()
+            .get_mut_querys()
+            .insert(String::from("p"), VecDeque::from([String::from("1")]));
+        pop_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(String::from("x-one"), VecDeque::from([String::from("v1")]));
+        assert_eq!(
+            run_multi_extractors(&mut stream, &mut pop_ctx),
+            [
+                Some(String::from("alice")),
+                None,
+                Some(String::from("42")),
+                None,
+                Some(String::from("1")),
+                None,
+                Some(String::from("v1")),
+                None
+            ]
+        );
+    });
 }

@@ -55,7 +55,22 @@ impl OpenApiResponseMeta {
             status,
             description,
             content_type,
+            schema: None,
         }
+    }
+
+    /// Sets an optional compile-time JSON Schema document on this response descriptor.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<&'static str>` - Optional raw JSON Schema document.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated response descriptor.
+    #[inline(always)]
+    pub const fn with_schema(self, schema: Option<&'static str>) -> Self {
+        Self { schema, ..self }
     }
 }
 
@@ -88,6 +103,7 @@ impl OpenApiEndpointMeta {
             parameters: &[],
             responses: &[],
             request_body_content_type: None,
+            request_body_schema: None,
             deprecated: false,
         }
     }
@@ -184,6 +200,23 @@ impl OpenApiEndpointMeta {
     ) -> Self {
         Self {
             request_body_content_type,
+            ..self
+        }
+    }
+
+    /// Sets the optional compile-time request body JSON Schema document.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<&'static str>` - Optional raw JSON Schema document.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated endpoint descriptor.
+    #[inline(always)]
+    pub const fn with_request_body_schema(self, request_body_schema: Option<&'static str>) -> Self {
+        Self {
+            request_body_schema,
             ..self
         }
     }

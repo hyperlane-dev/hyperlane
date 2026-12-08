@@ -450,7 +450,16 @@ fn test_with_key_slow_custom_keys_and_fixed_bytes_overflows() {
         format!("ptg--{}", "s".repeat(70))
     );
     assert_eq!(
+        BroadcastType::PointToGroup("s".repeat(70)).with_key(|k: &str| k.to_owned()),
+        format!("ptg--{}", "s".repeat(70))
+    );
+    assert_eq!(
         BroadcastType::get_key(BroadcastType::PointToPoint("a".repeat(40), "b".repeat(40))),
+        format!("ptp--{}-{}", "a".repeat(40), "b".repeat(40))
+    );
+    assert_eq!(
+        BroadcastType::PointToPoint("a".repeat(40), "b".repeat(40))
+            .with_key(|k: &str| k.to_owned()),
         format!("ptp--{}-{}", "a".repeat(40), "b".repeat(40))
     );
     let bad_utf8: FixedBytesBroadcastKey = FixedBytesBroadcastKey {

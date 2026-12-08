@@ -294,13 +294,28 @@ impl TimeoutPlugin {
         if base_ms == 0 {
             return 0;
         }
-        if *honor_client_header
-            && !request.get_headers().is_empty()
-            && let Some(values) = request.get_headers().get(client_header_lower.as_str())
-            && let Some(raw) = values.back()
-            && let Some(client_ms) = parse_timeout_header_ms(raw)
-        {
-            return base_ms.min(client_ms);
+        if *honor_client_header {
+            let headers: &RequestHeaders = request.get_headers();
+            if !headers.is_empty() {
+                let raw_opt: Option<&String> = if headers.len() == 1 && headers.capacity() <= 16 {
+                    headers
+                        .iter()
+                        .next()
+                        .filter(|(k, _): &(&String, &VecDeque<String>)| {
+                            k.as_str() == client_header_lower.as_str()
+                        })
+                        .and_then(|(_, vals): (&String, &VecDeque<String>)| vals.back())
+                } else {
+                    headers
+                        .get(client_header_lower.as_str())
+                        .and_then(|vals: &VecDeque<String>| vals.back())
+                };
+                if let Some(raw) = raw_opt
+                    && let Some(client_ms) = parse_timeout_header_ms(raw)
+                {
+                    return base_ms.min(client_ms);
+                }
+            }
         }
         base_ms
     }

@@ -84,9 +84,9 @@ where
     F: Future,
 {
     poll_fn(|cx: &mut task::Context<'_>| {
-        let mut slices: [MaybeUninit<IoSliceMut<'_>>; BATCH_SIZE] =
-            [const { MaybeUninit::uninit() }; BATCH_SIZE];
-        let count: usize = buffers.len().min(BATCH_SIZE).min(metas.len());
+        let mut slices: [MaybeUninit<IoSliceMut<'_>>; QUIC_RECV_BATCH_CAP] =
+            [const { MaybeUninit::uninit() }; QUIC_RECV_BATCH_CAP];
+        let count: usize = buffers.len().min(QUIC_RECV_BATCH_CAP).min(metas.len());
         for (idx, buf) in buffers[..count].iter_mut().enumerate() {
             slices[idx].write(IoSliceMut::new(buf.as_mut_slice()));
         }
@@ -95,13 +95,30 @@ where
         let slice_refs: &mut [IoSliceMut<'_>] = unsafe {
             slice::from_raw_parts_mut(slices.as_mut_ptr().cast::<IoSliceMut<'_>>(), count)
         };
-        match real_socket.poll_recv(cx, slice_refs, &mut metas[..count]) {
-            Poll::Ready(result) => Poll::Ready(Some(result)),
-            Poll::Pending => {
-                if shutdown_fut.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
+        let mut total: usize = 0;
+        loop {
+            match real_socket.poll_recv(cx, &mut slice_refs[total..], &mut metas[total..count]) {
+                Poll::Ready(Ok(n)) => {
+                    total += n;
+                    if n == 0 || total >= count {
+                        return Poll::Ready(Some(Ok(total)));
+                    }
                 }
-                Poll::Pending
+                Poll::Ready(Err(error)) => {
+                    if total > 0 {
+                        return Poll::Ready(Some(Ok(total)));
+                    }
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Pending => {
+                    if total > 0 {
+                        return Poll::Ready(Some(Ok(total)));
+                    }
+                    if shutdown_fut.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     })
@@ -122,14 +139,16 @@ pub(super) async fn run_quic_shard_dispatcher(
 ) {
     let seg_count: usize = real_socket.max_receive_segments().max(1);
     let buf_size: usize = (seg_count * 1500).max(64 * 1024);
-    let mut buffers: Vec<Vec<u8>> = (0..BATCH_SIZE).map(|_: usize| vec![0; buf_size]).collect();
-    let mut metas: Vec<RecvMeta> = vec![RecvMeta::default(); BATCH_SIZE];
+    let mut buffers: Vec<Vec<u8>> = (0..QUIC_RECV_BATCH_CAP)
+        .map(|_: usize| vec![0; buf_size])
+        .collect();
+    let mut metas: Vec<RecvMeta> = vec![RecvMeta::default(); QUIC_RECV_BATCH_CAP];
     let shard_count: usize = queues.len().min(64);
     let mut wakers_to_wake: [Option<Waker>; 64] = [const { None }; 64];
     let mut local_pool: Vec<Vec<u8>> = Vec::with_capacity(QUIC_SHARD_POOL_CAP);
     let max_local_pool: usize = QUIC_SHARD_POOL_CAP.saturating_mul(2);
     let mut staged: Vec<Vec<ShardDatagram>> = (0..shard_count)
-        .map(|_: usize| Vec::with_capacity(BATCH_SIZE))
+        .map(|_: usize| Vec::with_capacity(QUIC_RECV_BATCH_CAP))
         .collect();
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_rx.changed());
     loop {

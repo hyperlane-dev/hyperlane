@@ -14,10 +14,13 @@ inventory::submit! {
             OpenApiParamMeta::new("opt", "query", false, None),
         ])
         .with_responses(&[
-            OpenApiResponseMeta::new(200, "OK", Some("application/json")),
+            OpenApiResponseMeta::new(200, "OK", Some("application/json"))
+                .with_schema(Some("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}")),
+            OpenApiResponseMeta::new(201, "Created", Some("application/json")),
             OpenApiResponseMeta::new(404, "Not Found", None),
         ])
         .with_request_body_content_type(Some("application/json"))
+        .with_request_body_schema(Some("{\"type\":\"object\",\"required\":[\"name\"]}"))
         .with_deprecated(true)
 }
 
@@ -36,6 +39,7 @@ inventory::submit! {
 inventory::submit! {
     OpenApiEndpointMeta::new("/minimal", &["delete"], "Minimal endpoint duplicate")
         .with_operation_id(Some("minimal_b"))
+        .with_request_body_content_type(Some("text/plain"))
 }
 
 #[test]
@@ -74,15 +78,22 @@ fn openapi_collect_and_render_json_covers_all_fields() {
     assert!(rendered.contains("\"application/json\""));
     assert!(rendered.contains("\"/minimal\""));
     assert!(rendered.contains("\"200\":{\"description\":\"OK\"}"));
+    assert!(rendered.contains("\"schema\":{\"type\":\"object\",\"required\":[\"name\"]}"));
+    assert!(rendered.contains(
+        "\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}}}"
+    ));
+    assert!(rendered.contains("\"201\":{\"description\":\"Created\",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\"}}}}"));
     let param: OpenApiParamMeta = OpenApiParamMeta::new("k", "query", true, Some("d"));
     assert_eq!(param.get_name(), "k");
     assert_eq!(param.get_location(), "query");
     assert!(param.get_required());
     assert_eq!(param.try_get_description(), Some("d"));
-    let resp: OpenApiResponseMeta = OpenApiResponseMeta::new(201, "Created", None);
+    let resp: OpenApiResponseMeta =
+        OpenApiResponseMeta::new(201, "Created", None).with_schema(Some("{\"type\":\"string\"}"));
     assert_eq!(resp.get_status(), 201);
     assert_eq!(resp.get_description(), "Created");
     assert_eq!(resp.try_get_content_type(), None);
+    assert_eq!(resp.try_get_schema(), Some("{\"type\":\"string\"}"));
     let runtime_params: [OpenApiParamMeta; 1] = [param];
     let runtime_resps: [OpenApiResponseMeta; 1] = [resp];
     let meta: OpenApiEndpointMeta = OpenApiEndpointMeta::new("/rt", &["get"], "RT")
@@ -92,6 +103,7 @@ fn openapi_collect_and_render_json_covers_all_fields() {
         .with_parameters(&[])
         .with_responses(&[])
         .with_request_body_content_type(Some("text/plain"))
+        .with_request_body_schema(Some("{\"type\":\"string\"}"))
         .with_deprecated(true);
     assert_eq!(meta.get_path(), "/rt");
     assert_eq!(meta.get_methods(), &["get"]);
@@ -102,6 +114,10 @@ fn openapi_collect_and_render_json_covers_all_fields() {
     assert_eq!(meta.get_parameters(), &[]);
     assert_eq!(meta.get_responses(), &[]);
     assert_eq!(meta.try_get_request_body_content_type(), Some("text/plain"));
+    assert_eq!(
+        meta.try_get_request_body_schema(),
+        Some("{\"type\":\"string\"}")
+    );
     assert!(meta.get_deprecated());
     assert_eq!(runtime_params.len(), 1);
     assert_eq!(runtime_resps.len(), 1);

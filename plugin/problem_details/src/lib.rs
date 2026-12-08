@@ -20,6 +20,8 @@ pub(crate) use r#static::*;
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    mem::MaybeUninit,
+    ptr, slice,
     str::from_utf8,
     sync::OnceLock,
 };

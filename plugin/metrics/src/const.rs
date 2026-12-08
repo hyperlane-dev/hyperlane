@@ -90,5 +90,11 @@ pub(crate) const PREFIX_BEARER: &str = "bearer ";
 /// Default help text for built-in HTTP duration histogram.
 pub(crate) const HELP_HTTP_DURATION: &str = "HTTP request latency distribution in seconds.";
 
+/// Maximum exact unsigned integer representable in `f64` for fast integer Prometheus sum formatting.
+pub(crate) const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+
+/// Number of static Prometheus line segments packed into [`MetricsRegistryInner::prom_template`].
+pub(crate) const PROM_BUILTIN_SEGMENT_COUNT: usize = 23;
+
 /// ASCII digit zero byte (`0`).
 pub(crate) const ASCII_ZERO: u8 = b'0';

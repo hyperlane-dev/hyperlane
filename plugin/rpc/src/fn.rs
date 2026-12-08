@@ -633,3 +633,318 @@ pub(crate) fn first_non_ws_byte(raw: &[u8]) -> Option<u8> {
         .copied()
         .find(|b: &u8| *b != BYTE_SPACE && *b != BYTE_TAB && *b != BYTE_CR && *b != BYTE_LF)
 }
+
+/// Advances `idx` past RFC 8259 ASCII JSON whitespace bytes in `bytes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON payload bytes.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First index at or after `idx` that is not JSON whitespace.
+#[inline(always)]
+pub(crate) fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+    let len: usize = bytes.len();
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_CR || b == BYTE_LF {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+/// Parses an escape-free ASCII JSON string literal starting at `*idx`, returning `None` on escapes or non-ASCII.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw JSON payload bytes.
+/// - `&mut usize` - Cursor positioned at opening `'"'`, updated past closing `'"'` on success.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed ASCII string contents, or `None` to trigger fallback parsing.
+#[inline(always)]
+pub(crate) fn parse_simple_json_str<'a>(bytes: &'a [u8], idx: &mut usize) -> Option<&'a str> {
+    let len: usize = bytes.len();
+    let pos: usize = *idx;
+    if pos >= len || bytes[pos] != BYTE_QUOTE {
+        return None;
+    }
+    let start: usize = pos + 1;
+    let mut cur: usize = start;
+    while cur < len {
+        let b: u8 = bytes[cur];
+        if b == BYTE_QUOTE {
+            *idx = cur + 1;
+            return Some(unsafe { from_utf8_unchecked(&bytes[start..cur]) });
+        }
+        if b < 0x20 || b == BYTE_BACKSLASH || b >= 0x80 {
+            return None;
+        }
+        cur += 1;
+    }
+    None
+}
+
+/// Parses a JSON integer fitting in `i64` at `*idx`, returning `None` on floats, overflow, or bad syntax.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON payload bytes.
+/// - `&mut usize` - Cursor positioned at integer start, updated past digits on success.
+///
+/// # Returns
+///
+/// - `Option<i64>` - Parsed signed integer, or `None` to trigger fallback parsing.
+#[inline(always)]
+pub(crate) fn parse_simple_json_i64(bytes: &[u8], idx: &mut usize) -> Option<i64> {
+    let len: usize = bytes.len();
+    let mut cur: usize = *idx;
+    if cur >= len {
+        return None;
+    }
+    let neg: bool = bytes[cur] == BYTE_DASH;
+    if neg {
+        cur += 1;
+        if cur >= len {
+            return None;
+        }
+    }
+    let first: u8 = bytes[cur].wrapping_sub(BYTE_ZERO);
+    if first >= 10 {
+        return None;
+    }
+    let mut acc: u64 = u64::from(first);
+    cur += 1;
+    if first == 0 {
+        if cur < len && bytes[cur].wrapping_sub(BYTE_ZERO) < 10 {
+            return None;
+        }
+    } else {
+        while cur < len {
+            let d: u8 = bytes[cur].wrapping_sub(BYTE_ZERO);
+            if d < 10 {
+                acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if cur < len && (bytes[cur] == b'.' || bytes[cur] == b'e' || bytes[cur] == b'E') {
+        return None;
+    }
+    let signed: i64 = if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else {
+            i64::try_from(acc).ok()?.wrapping_neg()
+        }
+    } else {
+        i64::try_from(acc).ok()?
+    };
+    *idx = cur;
+    Some(signed)
+}
+
+/// Parses a simple JSON-RPC `"params"` value (`null` or flat primitive array), returning `None` on complex values.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON payload bytes.
+/// - `&mut usize` - Cursor positioned at the `"params"` value, updated past it on success.
+///
+/// # Returns
+///
+/// - `Option<Option<Value>>` - `Some(params)` when fast-parsed, or `None` to fall back to `serde_json`.
+#[inline]
+pub(crate) fn parse_simple_rpc_params(bytes: &[u8], idx: &mut usize) -> Option<Option<Value>> {
+    let len: usize = bytes.len();
+    let mut cur: usize = *idx;
+    if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_NULL {
+        *idx = cur + 4;
+        return Some(None);
+    }
+    if cur >= len || bytes[cur] != BYTE_LBRACKET {
+        return None;
+    }
+    cur = skip_json_ws(bytes, cur + 1);
+    let mut items: Vec<Value> = Vec::with_capacity(4);
+    if cur < len && bytes[cur] == BYTE_RBRACKET {
+        *idx = cur + 1;
+        return Some(Some(Value::Array(items)));
+    }
+    loop {
+        if cur >= len {
+            return None;
+        }
+        let b: u8 = bytes[cur];
+        let val: Value = if b == BYTE_QUOTE {
+            let s: &str = parse_simple_json_str(bytes, &mut cur)?;
+            Value::String(s.to_owned())
+        } else if b == BYTE_DASH || b.wrapping_sub(BYTE_ZERO) < 10 {
+            let n: i64 = parse_simple_json_i64(bytes, &mut cur)?;
+            Value::Number(n.into())
+        } else if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_TRUE {
+            cur += 4;
+            Value::Bool(true)
+        } else if cur + 5 <= len && bytes[cur..cur + 5] == *JSON_FALSE {
+            cur += 5;
+            Value::Bool(false)
+        } else if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_NULL {
+            cur += 4;
+            Value::Null
+        } else {
+            return None;
+        };
+        items.push(val);
+        cur = skip_json_ws(bytes, cur);
+        if cur >= len {
+            return None;
+        }
+        if bytes[cur] == BYTE_COMMA {
+            cur = skip_json_ws(bytes, cur + 1);
+            continue;
+        }
+        if bytes[cur] == BYTE_RBRACKET {
+            *idx = cur + 1;
+            return Some(Some(Value::Array(items)));
+        }
+        return None;
+    }
+}
+
+/// Fast zero-copy parser for canonical single-object JSON-RPC 2.0 requests, returning `None` on complex/unusual inputs.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw single-object JSON payload bytes.
+///
+/// # Returns
+///
+/// - `Option<BorrowedRpcRequest<'a>>` - Borrowed request on clean fast-path match, or `None` to delegate to `serde_json`.
+#[inline]
+pub(crate) fn try_parse_single_rpc_fast<'a>(raw: &'a [u8]) -> Option<BorrowedRpcRequest<'a>> {
+    let len: usize = raw.len();
+    let mut cur: usize = skip_json_ws(raw, 0);
+    if cur >= len || raw[cur] != BYTE_LBRACE {
+        return None;
+    }
+    cur = skip_json_ws(raw, cur + 1);
+    let mut jsonrpc: Option<Cow<'a, str>> = None;
+    let mut method: Option<Cow<'a, str>> = None;
+    let mut params: Option<Value> = None;
+    let mut id: Option<RpcId> = None;
+    let mut seen: u8 = 0;
+    loop {
+        let key: &'a str = parse_simple_json_str(raw, &mut cur)?;
+        cur = skip_json_ws(raw, cur);
+        if cur >= len || raw[cur] != BYTE_COLON {
+            return None;
+        }
+        cur = skip_json_ws(raw, cur + 1);
+        match key {
+            FIELD_JSONRPC => {
+                if (seen & 0x01) != 0 {
+                    return None;
+                }
+                seen |= 0x01;
+                let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
+                jsonrpc = Some(Cow::Borrowed(s));
+            }
+            FIELD_METHOD => {
+                if (seen & 0x02) != 0 {
+                    return None;
+                }
+                seen |= 0x02;
+                let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
+                method = Some(Cow::Borrowed(s));
+            }
+            FIELD_PARAMS => {
+                if (seen & 0x04) != 0 {
+                    return None;
+                }
+                seen |= 0x04;
+                params = parse_simple_rpc_params(raw, &mut cur)?;
+            }
+            FIELD_ID => {
+                if (seen & 0x08) != 0 {
+                    return None;
+                }
+                seen |= 0x08;
+                if cur < len && raw[cur] == BYTE_QUOTE {
+                    let s: &'a str = parse_simple_json_str(raw, &mut cur)?;
+                    id = Some(RpcId::Text(s.to_owned()));
+                } else if cur + 4 <= len && raw[cur..cur + 4] == *JSON_NULL {
+                    cur += 4;
+                    id = None;
+                } else {
+                    let n: i64 = parse_simple_json_i64(raw, &mut cur)?;
+                    id = Some(RpcId::Number(n));
+                }
+            }
+            _ => return None,
+        }
+        cur = skip_json_ws(raw, cur);
+        if cur >= len {
+            return None;
+        }
+        if raw[cur] == BYTE_COMMA {
+            cur = skip_json_ws(raw, cur + 1);
+            continue;
+        }
+        if raw[cur] == BYTE_RBRACE {
+            cur = skip_json_ws(raw, cur + 1);
+            if cur != len {
+                return None;
+            }
+            return Some(BorrowedRpcRequest {
+                jsonrpc,
+                method,
+                params,
+                id,
+            });
+        }
+        return None;
+    }
+}
+
+/// Monomorphized `Future::poll` trampoline for an inline future stored inside [`InlineRpcFuture`].
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to the pinned inline `Fut` instance.
+/// - `&mut task::Context<'_>` - Async task wakeup context.
+///
+/// # Returns
+///
+/// - `Poll<Result<Value, RpcError>>` - Poll result from the concrete future.
+#[inline]
+pub(crate) unsafe fn poll_inline_future<Fut>(
+    ptr: *mut u8,
+    cx: &mut task::Context<'_>,
+) -> Poll<Result<Value, RpcError>>
+where
+    Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+{
+    let pinned: Pin<&mut Fut> = unsafe { Pin::new_unchecked(&mut *ptr.cast::<Fut>()) };
+    pinned.poll(cx)
+}
+
+/// Monomorphized `ptr::drop_in_place` trampoline for an inline future stored inside [`InlineRpcFuture`].
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to the inline `Fut` instance to drop.
+#[inline]
+pub(crate) unsafe fn drop_inline_future<Fut>(ptr: *mut u8)
+where
+    Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
+{
+    unsafe { ptr::drop_in_place(ptr.cast::<Fut>()) };
+}

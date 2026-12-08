@@ -30,8 +30,9 @@ pub(crate) fn format_strong_etag_stack(digest: u64) -> [u8; 18] {
     let mut out: [u8; 18] = [b'"'; 18];
     let bytes: [u8; 8] = digest.to_be_bytes();
     for i in 0..8usize {
-        out[1 + i * 2] = HEX_LOWER[(bytes[i] >> 4) as usize];
-        out[2 + i * 2] = HEX_LOWER[(bytes[i] & 0x0f) as usize];
+        let pair: usize = (bytes[i] as usize) * 2;
+        out[1 + i * 2] = HEX_PAIR_LUT[pair];
+        out[2 + i * 2] = HEX_PAIR_LUT[pair + 1];
     }
     out
 }
@@ -52,8 +53,9 @@ pub(crate) fn format_weak_etag_stack(digest: u64) -> [u8; 20] {
     out[1] = b'/';
     let bytes: [u8; 8] = digest.to_be_bytes();
     for i in 0..8usize {
-        out[3 + i * 2] = HEX_LOWER[(bytes[i] >> 4) as usize];
-        out[4 + i * 2] = HEX_LOWER[(bytes[i] & 0x0f) as usize];
+        let pair: usize = (bytes[i] as usize) * 2;
+        out[3 + i * 2] = HEX_PAIR_LUT[pair];
+        out[4 + i * 2] = HEX_PAIR_LUT[pair + 1];
     }
     out
 }
@@ -73,11 +75,11 @@ pub fn compute_etag(body: &[u8], strength: EtagStrength) -> String {
     match strength {
         EtagStrength::Strong => {
             let buf: [u8; 18] = format_strong_etag_stack(digest);
-            from_utf8(&buf).unwrap_or_default().to_owned()
+            unsafe { String::from_utf8_unchecked(buf.to_vec()) }
         }
         EtagStrength::Weak => {
             let buf: [u8; 20] = format_weak_etag_stack(digest);
-            from_utf8(&buf).unwrap_or_default().to_owned()
+            unsafe { String::from_utf8_unchecked(buf.to_vec()) }
         }
     }
 }

@@ -22,7 +22,7 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 pub(crate) use {
     r#fn::*,
     r#static::*,
-    r#type::{PreparedBorrowedCall, PreparedRpcCall, RpcMethodMap},
+    r#type::{PreparedBorrowedCall, PreparedRpcCall, RpcMethodHandler, RpcMethodMap},
 };
 
 use std::{
@@ -33,7 +33,11 @@ use std::{
     fmt::{self, Display, Formatter},
     future::{Future, poll_fn},
     hash::{BuildHasherDefault, Hasher},
+    marker::PhantomPinned,
+    mem::{MaybeUninit, align_of, size_of},
     pin::Pin,
+    ptr,
+    str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},

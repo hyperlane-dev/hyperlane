@@ -39,6 +39,20 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// - `[u8; 32]` - 256-bit HMAC-SHA256 digest.
 #[inline]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    if key.len() <= 64 {
+        let pre: HmacSha256Key = THREAD_HMAC_KEY_CACHE.with(|cell: &RefCell<CachedHmacKey>| {
+            let mut cache: RefMut<'_, CachedHmacKey> = cell.borrow_mut();
+            if usize::from(cache.key_len) == key.len() && cache.key_bytes[..key.len()] == *key {
+                return cache.pre;
+            }
+            let computed: HmacSha256Key = HmacSha256Key::new(key);
+            cache.key_bytes[..key.len()].copy_from_slice(key);
+            cache.key_len = key.len() as u8;
+            cache.pre = computed;
+            computed
+        });
+        return pre.sign(data);
+    }
     HmacSha256Key::new(key).sign(data)
 }
 
@@ -501,7 +515,56 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
     out
 }
 
-/// Compresses all 64-byte chunks of `data` followed by FIPS 180-4 padding from `init_state`.
+/// Compresses the single padded outer HMAC-SHA256 block directly from 8 native-endian inner state words.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running outer SHA-256 hash state initialized to `opad_state`.
+/// - `&[u32; 8]` - Eight native-endian inner SHA-256 digest words.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn sha256_compress_outer_words_aarch64(state: &mut [u32; 8], inner_words: &[u32; 8]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let m2_arr: [u32; 4] = [0x8000_0000, 0, 0, 0];
+        let m3_arr: [u32; 4] = [0, 0, 0, 768];
+        let mut msg: [uint32x4_t; 4] = [
+            vld1q_u32(inner_words.as_ptr()),
+            vld1q_u32(inner_words.as_ptr().add(4)),
+            vld1q_u32(m2_arr.as_ptr()),
+            vld1q_u32(m3_arr.as_ptr()),
+        ];
+        let k: *const u32 = SHA256_K.as_ptr();
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+/// Compresses all 64-byte chunks of `data` followed by FIPS 180-4 padding from `init_state` into 8 state words.
 ///
 /// # Arguments
 ///
@@ -511,9 +574,13 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
 ///
 /// # Returns
 ///
-/// - `[u8; 32]` - Final 256-bit SHA-256 digest.
+/// - `[u32; 8]` - Final SHA-256 state words.
 #[inline]
-pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_finish_words_from(
+    mut state: [u32; 8],
+    prefix_bytes: u64,
+    data: &[u8],
+) -> [u32; 8] {
     let total_bytes: u64 = prefix_bytes.wrapping_add(data.len() as u64);
     let bit_len: u64 = total_bytes.wrapping_mul(8);
     if data.len() < 56 {
@@ -522,7 +589,7 @@ pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, data: &
         tail0[data.len()] = 0x80;
         tail0[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &tail0);
-        return sha256_state_to_bytes(&state);
+        return state;
     }
     let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
     for block in blocks {
@@ -541,7 +608,55 @@ pub(crate) fn sha256_finish_from(mut state: [u32; 8], prefix_bytes: u64, data: &
         tail1[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &tail1);
     }
-    sha256_state_to_bytes(&state)
+    state
+}
+
+/// Compresses all 64-byte chunks of `data` followed by FIPS 180-4 padding from `init_state`.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Initial or precomputed SHA-256 state.
+/// - `u64` - Message bytes already absorbed into `init_state`.
+/// - `&[u8]` - Remaining message bytes to hash.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit SHA-256 digest.
+#[inline]
+pub(crate) fn sha256_finish_from(state: [u32; 8], prefix_bytes: u64, data: &[u8]) -> [u8; 32] {
+    let final_words: [u32; 8] = sha256_finish_words_from(state, prefix_bytes, data);
+    sha256_state_to_bytes(&final_words)
+}
+
+/// Finalizes the single-block outer HMAC-SHA256 compression directly from `opad_state` and 8 inner words.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Precomputed opad SHA-256 midstate (64 bytes absorbed).
+/// - `&[u32; 8]` - Eight native-endian inner SHA-256 digest words.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
+#[inline(always)]
+pub(crate) fn hmac_finish_outer_words(opad_state: [u32; 8], inner_words: &[u32; 8]) -> [u8; 32] {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    {
+        let mut state: [u32; 8] = opad_state;
+        sha256_compress_outer_words_aarch64(&mut state, inner_words);
+        sha256_state_to_bytes(&state)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "sha2",
+        target_endian = "little"
+    )))]
+    {
+        let inner_digest: [u8; 32] = sha256_state_to_bytes(inner_words);
+        hmac_finish_outer(opad_state, &inner_digest)
+    }
 }
 
 /// Finalizes the single-block outer HMAC-SHA256 compression directly from `opad_state` and `inner_digest`.

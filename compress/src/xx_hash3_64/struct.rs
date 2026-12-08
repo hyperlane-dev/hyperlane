@@ -22,11 +22,11 @@ use super::*;
 /// let _: u64 = hasher.finish();
 /// ```
 pub struct XxHash3_64 {
-    /// The boxed streaming state, allocated only when an input outgrows the short prefix.
-    pub(super) inner: Option<Box<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>>>,
-    /// Number of initialized bytes in the short input prefix.
+    /// Number of initialized bytes in `prefix`, or `HASH_STREAMING_STATE` once `raw` is active.
     pub(super) prefix_len: usize,
     /// Short hash input retained without initializing the larger streaming state
     /// or zeroing unused prefix bytes.
     pub(super) prefix: [MaybeUninit<u8>; HASH_PREFIX_CAPACITY],
+    /// Inline streaming state initialized lazily only when an input outgrows `HASH_PREFIX_CAPACITY`.
+    pub(super) raw: MaybeUninit<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>>,
 }

@@ -30,7 +30,8 @@ use std::arch::{
 
 use std::{
     collections::VecDeque,
-    str::from_utf8,
+    mem::MaybeUninit,
+    slice::from_raw_parts,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},

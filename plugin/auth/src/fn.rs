@@ -5,12 +5,21 @@ use super::*;
 /// # Returns
 ///
 /// - `u64` - Seconds since Unix epoch.
-#[inline]
+#[inline(always)]
 pub fn auth_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_secs())
-        .unwrap_or(0)
+    let anchor: &AuthClockAnchor = AUTH_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_secs: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| dur.as_secs())
+            .unwrap_or(0);
+        AuthClockAnchor {
+            instant: Instant::now(),
+            unix_secs,
+        }
+    });
+    anchor
+        .unix_secs
+        .wrapping_add(anchor.instant.elapsed().as_secs())
 }
 
 /// Borrows the last value of a lowercased HTTP request header without heap allocation.
@@ -267,8 +276,8 @@ pub(crate) unsafe fn sha256_finish_from_aarch64(
 ///
 /// # Arguments
 ///
-/// - `[u32; 8]` - Precomputed SHA-256 state after compressing `ipad`.
-/// - `[u32; 8]` - Precomputed SHA-256 state after compressing `opad`.
+/// - `&[u32; 8]` - Precomputed SHA-256 state after compressing `ipad`.
+/// - `&[u32; 8]` - Precomputed SHA-256 state after compressing `opad`.
 /// - `&[u8]` - Input message bytes.
 ///
 /// # Returns
@@ -277,8 +286,8 @@ pub(crate) unsafe fn sha256_finish_from_aarch64(
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "sha2")]
 pub(crate) unsafe fn hmac_sha256_mac_aarch64(
-    inner_state: [u32; 8],
-    outer_state: [u32; 8],
+    inner_state: &[u32; 8],
+    outer_state: &[u32; 8],
     data: &[u8],
 ) -> [u8; 32] {
     unsafe {
@@ -819,6 +828,29 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Constant-time equality comparison specialized for 32-byte MAC digests using 64-bit words.
+///
+/// # Arguments
+///
+/// - `&[u8; 32]` - First 32-byte digest.
+/// - `&[u8; 32]` - Second 32-byte digest.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all 32 bytes are identical.
+#[inline(always)]
+pub(crate) fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let d0: u64 = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let d1: u64 = u64::from_ne_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let d2: u64 = u64::from_ne_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]])
+        ^ u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    let d3: u64 = u64::from_ne_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]])
+        ^ u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    ((d0 | d1) | (d2 | d3)) == 0
+}
+
 /// Appends unpadded RFC 4648 base64url bytes of `input` directly into `out`.
 ///
 /// # Arguments
@@ -870,6 +902,74 @@ pub fn base64url_encode(input: &[u8]) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
+/// Decodes base64 or base64url bytes into an uninitialized slice using a 256-byte lookup table.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Trimmed input ASCII bytes without trailing `=`.
+/// - `&[u8; 256]` - Lookup table mapping ASCII bytes to 6-bit values or [`B64_INVALID`].
+/// - `&mut [MaybeUninit<u8>]` - Destination uninitialized slice with capacity at least `(bytes.len() * 3) / 4`.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Number of initialized bytes written, or `None` when input is malformed.
+#[inline]
+pub(crate) fn decode_base64_into_uninit(
+    bytes: &[u8],
+    table: &[u8; 256],
+    out: &mut [MaybeUninit<u8>],
+) -> Option<usize> {
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let decoded_len: usize = (bytes.len() * 3) / 4;
+    if out.len() < decoded_len {
+        return None;
+    }
+    let (quads, rem): (&[[u8; 4]], &[u8]) = bytes.as_chunks::<4>();
+    let mut pos: usize = quads.len() * 3;
+    let mut invalid: u8 = 0;
+    let (dst_triples, _): (&mut [[MaybeUninit<u8>; 3]], &mut [MaybeUninit<u8>]) =
+        out[..pos].as_chunks_mut::<3>();
+    for (chunk, dst) in quads.iter().zip(dst_triples.iter_mut()) {
+        let a: u8 = table[chunk[0] as usize];
+        let b: u8 = table[chunk[1] as usize];
+        let c: u8 = table[chunk[2] as usize];
+        let d: u8 = table[chunk[3] as usize];
+        invalid |= (a | b) | (c | d);
+        let quad: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        dst[0].write(((quad >> 16) & 0xFF) as u8);
+        dst[1].write(((quad >> 8) & 0xFF) as u8);
+        dst[2].write((quad & 0xFF) as u8);
+    }
+    if (invalid & 0x80) != 0 {
+        return None;
+    }
+    if rem.len() == 2 {
+        let a: u8 = table[rem[0] as usize];
+        let b: u8 = table[rem[1] as usize];
+        if ((a | b) & 0x80) != 0 {
+            return None;
+        }
+        let val: u32 = ((a as u32) << 18) | ((b as u32) << 12);
+        out[pos].write(((val >> 16) & 0xFF) as u8);
+        pos += 1;
+    } else if rem.len() == 3 {
+        let a: u8 = table[rem[0] as usize];
+        let b: u8 = table[rem[1] as usize];
+        let c: u8 = table[rem[2] as usize];
+        let ab: u8 = a | b;
+        if ((ab | c) & 0x80) != 0 {
+            return None;
+        }
+        let val: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
+        out[pos].write(((val >> 16) & 0xFF) as u8);
+        out[pos + 1].write(((val >> 8) & 0xFF) as u8);
+        pos += 2;
+    }
+    Some(pos)
+}
+
 /// Decodes base64 or base64url bytes into a caller-supplied slice using a 256-byte lookup table.
 ///
 /// # Arguments
@@ -883,54 +983,9 @@ pub fn base64url_encode(input: &[u8]) -> String {
 /// - `Option<usize>` - Number of bytes written, or `None` when input is malformed.
 #[inline]
 pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]) -> Option<usize> {
-    if bytes.len() % 4 == 1 {
-        return None;
-    }
-    let decoded_len: usize = (bytes.len() * 3) / 4;
-    if out.len() < decoded_len {
-        return None;
-    }
-    let (quads, rem): (&[[u8; 4]], &[u8]) = bytes.as_chunks::<4>();
-    let mut pos: usize = quads.len() * 3;
-    let mut invalid: u8 = 0;
-    let (dst_triples, _): (&mut [[u8; 3]], &mut [u8]) = out[..pos].as_chunks_mut::<3>();
-    for (chunk, dst) in quads.iter().zip(dst_triples.iter_mut()) {
-        let a: u8 = table[chunk[0] as usize];
-        let b: u8 = table[chunk[1] as usize];
-        let c: u8 = table[chunk[2] as usize];
-        let d: u8 = table[chunk[3] as usize];
-        invalid |= (a | b) | (c | d);
-        let quad: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
-        dst[0] = ((quad >> 16) & 0xFF) as u8;
-        dst[1] = ((quad >> 8) & 0xFF) as u8;
-        dst[2] = (quad & 0xFF) as u8;
-    }
-    if (invalid & 0x80) != 0 {
-        return None;
-    }
-    if rem.len() == 2 {
-        let a: u8 = table[rem[0] as usize];
-        let b: u8 = table[rem[1] as usize];
-        if ((a | b) & 0x80) != 0 {
-            return None;
-        }
-        let val: u32 = ((a as u32) << 18) | ((b as u32) << 12);
-        out[pos] = ((val >> 16) & 0xFF) as u8;
-        pos += 1;
-    } else if rem.len() == 3 {
-        let a: u8 = table[rem[0] as usize];
-        let b: u8 = table[rem[1] as usize];
-        let c: u8 = table[rem[2] as usize];
-        let ab: u8 = a | b;
-        if ((ab | c) & 0x80) != 0 {
-            return None;
-        }
-        let val: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
-        out[pos] = ((val >> 16) & 0xFF) as u8;
-        out[pos + 1] = ((val >> 8) & 0xFF) as u8;
-        pos += 2;
-    }
-    Some(pos)
+    let uninit_out: &mut [MaybeUninit<u8>] =
+        unsafe { from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len()) };
+    decode_base64_into_uninit(bytes, table, uninit_out)
 }
 
 /// Decodes a 32-byte HS256 base64url signature directly onto the stack with zero heap allocations.
@@ -949,7 +1004,32 @@ pub(crate) fn decode_base64url_32(input: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out: [u8; 32] = [0u8; 32];
-    let _: usize = decode_base64_into(trimmed, &BASE64URL_DECODE_TABLE, &mut out)?;
+    let mut invalid: u8 = 0;
+    let mut i: usize = 0;
+    let mut dst: usize = 0;
+    while i < 40 {
+        let a: u8 = BASE64URL_DECODE_TABLE[trimmed[i] as usize];
+        let b: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 1] as usize];
+        let c: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 2] as usize];
+        let d: u8 = BASE64URL_DECODE_TABLE[trimmed[i + 3] as usize];
+        invalid |= (a | b) | (c | d);
+        let quad: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out[dst] = ((quad >> 16) & 0xFF) as u8;
+        out[dst + 1] = ((quad >> 8) & 0xFF) as u8;
+        out[dst + 2] = (quad & 0xFF) as u8;
+        i += 4;
+        dst += 3;
+    }
+    let a: u8 = BASE64URL_DECODE_TABLE[trimmed[40] as usize];
+    let b: u8 = BASE64URL_DECODE_TABLE[trimmed[41] as usize];
+    let c: u8 = BASE64URL_DECODE_TABLE[trimmed[42] as usize];
+    invalid |= (a | b) | c;
+    if (invalid & 0x80) != 0 {
+        return None;
+    }
+    let tail: u32 = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
+    out[30] = ((tail >> 16) & 0xFF) as u8;
+    out[31] = ((tail >> 8) & 0xFF) as u8;
     Some(out)
 }
 
@@ -1152,8 +1232,7 @@ pub(crate) fn parse_json_ascii_roles(bytes: &[u8], pos: usize) -> Option<(Vec<St
     }
     loop {
         let (role_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, cur)?;
-        let role_str: &str = from_utf8(role_bytes).ok()?;
-        roles.push(role_str.to_owned());
+        roles.push(unsafe { String::from_utf8_unchecked(role_bytes.to_vec()) });
         cur = skip_json_ws(bytes, next);
         let delim: u8 = *bytes.get(cur)?;
         if delim == ASCII_COMMA {
@@ -1211,7 +1290,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_SUB;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                sub = Some(from_utf8(val_bytes).ok()?.to_owned());
+                sub = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_ISS => {
@@ -1220,7 +1299,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_ISS;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                iss = Some(from_utf8(val_bytes).ok()?.to_owned());
+                iss = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_AUD => {
@@ -1229,7 +1308,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_AUD;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                aud = Some(from_utf8(val_bytes).ok()?.to_owned());
+                aud = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_JTI => {
@@ -1238,7 +1317,7 @@ pub(crate) fn try_parse_jwt_claims_fast(bytes: &[u8]) -> Option<JwtClaims> {
                 }
                 seen |= CLAIM_BIT_JTI;
                 let (val_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, pos)?;
-                jti = Some(from_utf8(val_bytes).ok()?.to_owned());
+                jti = Some(unsafe { String::from_utf8_unchecked(val_bytes.to_vec()) });
                 pos = next;
             }
             CLAIM_BYTES_EXP => {

@@ -197,11 +197,18 @@ impl ProblemDetails {
             return;
         }
         let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
-        let mut stack_path: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let mut stack_path: [MaybeUninit<u8>; STACK_COPY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_COPY_CAP];
         let heap_path: Vec<u8>;
         let path_slice: &[u8] = if path_bytes.len() <= STACK_COPY_CAP {
-            stack_path[..path_bytes.len()].copy_from_slice(path_bytes);
-            &stack_path[..path_bytes.len()]
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    path_bytes.as_ptr(),
+                    stack_path.as_mut_ptr().cast::<u8>(),
+                    path_bytes.len(),
+                );
+                slice::from_raw_parts(stack_path.as_ptr().cast::<u8>(), path_bytes.len())
+            }
         } else {
             heap_path = path_bytes.to_vec();
             &heap_path
@@ -356,7 +363,8 @@ impl ProblemDetailsPlugin {
                 return false;
             }
         }
-        let mut detail_stack: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let mut detail_stack: [MaybeUninit<u8>; STACK_COPY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_COPY_CAP];
         let detail_heap: Vec<u8>;
         let detail_bytes: Option<&[u8]> = if status >= 500 && config.get_mask_server_error_details()
         {
@@ -372,8 +380,17 @@ impl ProblemDetailsPlugin {
                 } else {
                     let tb: &[u8] = trimmed.as_bytes();
                     if tb.len() <= STACK_COPY_CAP {
-                        detail_stack[..tb.len()].copy_from_slice(tb);
-                        Some(&detail_stack[..tb.len()])
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                tb.as_ptr(),
+                                detail_stack.as_mut_ptr().cast::<u8>(),
+                                tb.len(),
+                            );
+                            Some(slice::from_raw_parts(
+                                detail_stack.as_ptr().cast::<u8>(),
+                                tb.len(),
+                            ))
+                        }
                     } else {
                         detail_heap = tb.to_vec();
                         Some(&detail_heap)
@@ -383,13 +400,23 @@ impl ProblemDetailsPlugin {
                 None
             }
         };
-        let mut instance_stack: [u8; STACK_COPY_CAP] = [0u8; STACK_COPY_CAP];
+        let mut instance_stack: [MaybeUninit<u8>; STACK_COPY_CAP] =
+            [const { MaybeUninit::uninit() }; STACK_COPY_CAP];
         let instance_heap: Vec<u8>;
         let instance_bytes: Option<&[u8]> = if config.get_include_instance() {
             let pb: &[u8] = ctx.get_request().get_path().as_bytes();
             if pb.len() <= STACK_COPY_CAP {
-                instance_stack[..pb.len()].copy_from_slice(pb);
-                Some(&instance_stack[..pb.len()])
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        pb.as_ptr(),
+                        instance_stack.as_mut_ptr().cast::<u8>(),
+                        pb.len(),
+                    );
+                    Some(slice::from_raw_parts(
+                        instance_stack.as_ptr().cast::<u8>(),
+                        pb.len(),
+                    ))
+                }
             } else {
                 instance_heap = pb.to_vec();
                 Some(&instance_heap)

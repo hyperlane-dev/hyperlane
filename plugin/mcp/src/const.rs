@@ -250,3 +250,30 @@ pub(crate) const SWAR_QUOTE_BROADCAST: u64 = 0x2222_2222_2222_2222;
 
 /// SWAR broadcast of `b'\\'` (`0x5c`) for JSON backslash detection.
 pub(crate) const SWAR_BACKSLASH_BROADCAST: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+/// ASCII opening brace byte (`{`).
+pub(crate) const ASCII_LBRACE: u8 = b'{';
+
+/// ASCII colon byte (`:`).
+pub(crate) const ASCII_COLON: u8 = b':';
+
+/// ASCII comma byte (`,`).
+pub(crate) const ASCII_COMMA: u8 = b',';
+
+/// Raw key bytes for `"jsonrpc"`.
+pub(crate) const KEY_BYTES_JSONRPC: &[u8] = b"jsonrpc";
+
+/// Raw key bytes for `"method"`.
+pub(crate) const KEY_BYTES_METHOD: &[u8] = b"method";
+
+/// Raw key bytes for `"id"`.
+pub(crate) const KEY_BYTES_ID: &[u8] = b"id";
+
+/// Seen-field bitmask flag for `"jsonrpc"`.
+pub(crate) const MCP_SEEN_JSONRPC: u8 = 1;
+
+/// Seen-field bitmask flag for `"method"`.
+pub(crate) const MCP_SEEN_METHOD: u8 = 2;
+
+/// Seen-field bitmask flag for `"id"`.
+pub(crate) const MCP_SEEN_ID: u8 = 4;

@@ -173,16 +173,27 @@ async fn tcp_accept_loop(
 ) {
     let local: Option<SocketAddr> = tcp_listener.local_addr().ok();
     let is_h2: bool = env.shared.protocol == ServerProtocol::Http2;
+    let conn_shutdown_template: Receiver<()> = shutdown_receiver.clone();
+    let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     loop {
-        let accepted: Option<io::Result<(TcpStream, SocketAddr)>> = tokio::select! {
-            biased;
-            _ = shutdown_receiver.changed() => None,
-            accepted = tcp_listener.accept() => Some(accepted),
-        };
+        let accepted: Option<io::Result<(TcpStream, SocketAddr)>> = poll_fn(
+            |cx: &mut task::Context<'_>| -> Poll<Option<io::Result<(TcpStream, SocketAddr)>>> {
+                match tcp_listener.poll_accept(cx) {
+                    Poll::Ready(result) => Poll::Ready(Some(result)),
+                    Poll::Pending => {
+                        if shutdown_fut.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(None);
+                        }
+                        Poll::Pending
+                    }
+                }
+            },
+        )
+        .await;
         let Some(result) = accepted else {
             break;
         };
-        handle_tcp_accept_result(&env, local, is_h2, &shutdown_receiver, result).await;
+        handle_tcp_accept_result(&env, local, is_h2, &conn_shutdown_template, result).await;
     }
     drop(tcp_listener);
 }

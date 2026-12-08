@@ -91,6 +91,148 @@ pub(crate) unsafe fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 
     }
 }
 
+/// Compresses one 64-byte block into ARMv8 NEON state registers in place without memory round-trips.
+///
+/// # Arguments
+///
+/// - `&mut uint32x4_t` - Working state words `[a, b, c, d]`.
+/// - `&mut uint32x4_t` - Working state words `[e, f, g, h]`.
+/// - `&[u8; 64]` - 64-byte message block.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+#[inline]
+pub(crate) unsafe fn sha256_compress_regs_aarch64(
+    abcd: &mut uint32x4_t,
+    efgh: &mut uint32x4_t,
+    block: &[u8; 64],
+) {
+    unsafe {
+        let abcd_save: uint32x4_t = *abcd;
+        let efgh_save: uint32x4_t = *efgh;
+        let ptr: *const u8 = block.as_ptr();
+        let mut m0: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
+        let mut m3: uint32x4_t = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+        sha256_round4_aarch64(abcd, efgh, m0, 0);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_round4_aarch64(abcd, efgh, m1, 4);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_round4_aarch64(abcd, efgh, m2, 8);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_round4_aarch64(abcd, efgh, m3, 12);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        sha256_round4_aarch64(abcd, efgh, m0, 16);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_round4_aarch64(abcd, efgh, m1, 20);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_round4_aarch64(abcd, efgh, m2, 24);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_round4_aarch64(abcd, efgh, m3, 28);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        sha256_round4_aarch64(abcd, efgh, m0, 32);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_round4_aarch64(abcd, efgh, m1, 36);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_round4_aarch64(abcd, efgh, m2, 40);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_round4_aarch64(abcd, efgh, m3, 44);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        sha256_round4_aarch64(abcd, efgh, m0, 48);
+        sha256_round4_aarch64(abcd, efgh, m1, 52);
+        sha256_round4_aarch64(abcd, efgh, m2, 56);
+        sha256_round4_aarch64(abcd, efgh, m3, 60);
+        *abcd = vaddq_u32(*abcd, abcd_save);
+        *efgh = vaddq_u32(*efgh, efgh_save);
+    }
+}
+
+/// Computes a finalized SHA-256 digest of a contiguous slice keeping state in ARMv8 NEON registers.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Complete contiguous message bytes.
+///
+/// # Returns
+///
+/// - `[u32; 8]` - Finalized SHA-256 digest words.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+pub(crate) unsafe fn sha256_oneshot_aarch64(data: &[u8]) -> [u32; 8] {
+    unsafe {
+        let mut abcd: uint32x4_t = vld1q_u32(SHA256_H0.as_ptr());
+        let mut efgh: uint32x4_t = vld1q_u32(SHA256_H0.as_ptr().add(4));
+        let (chunks, rem): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
+        for chunk in chunks {
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, chunk);
+        }
+        let bit_len: u64 = (data.len() as u64).wrapping_mul(8);
+        let mut tail: [u8; 64] = [0u8; 64];
+        tail[..rem.len()].copy_from_slice(rem);
+        tail[rem.len()] = 0x80;
+        if rem.len() < 56 {
+            tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &tail);
+        } else {
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &tail);
+            let mut last: [u8; 64] = [0u8; 64];
+            last[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            sha256_compress_regs_aarch64(&mut abcd, &mut efgh, &last);
+        }
+        let mut state: [u32; 8] = [0u32; 8];
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+        state
+    }
+}
+
+/// Computes a finalized SHA-256 digest of a contiguous slice using hardware or software kernel.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Complete contiguous message bytes.
+/// - `bool` - Whether ARMv8 hardware SHA-256 instructions are available.
+///
+/// # Returns
+///
+/// - `[u8; 64]` - 64-byte lowercase hexadecimal digest.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) fn sha256_oneshot_aarch64_or_sw(data: &[u8], use_hw: bool) -> [u8; 64] {
+    if use_hw {
+        let state: [u32; 8] = unsafe { sha256_oneshot_aarch64(data) };
+        sha256_state_to_hex(state)
+    } else {
+        let mut hasher: AuditSha256 = AuditSha256::new();
+        hasher.update(data);
+        hasher.finalize_hex()
+    }
+}
+
+/// Formats eight SHA-256 state words into a 64-byte lowercase ASCII hex array.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Finalized SHA-256 state words.
+///
+/// # Returns
+///
+/// - `[u8; 64]` - 64-byte lowercase hexadecimal digest.
+#[inline(always)]
+pub(crate) fn sha256_state_to_hex(state: [u32; 8]) -> [u8; 64] {
+    let mut out: [u8; 64] = [0u8; 64];
+    let mut pos: usize = 0;
+    for word in state {
+        for byte in word.to_be_bytes() {
+            let pair: usize = (byte as usize) * 2;
+            out[pos] = HEX_PAIR_LUT[pair];
+            out[pos + 1] = HEX_PAIR_LUT[pair + 1];
+            pos += 2;
+        }
+    }
+    out
+}
+
 /// Executes one register-rotating SHA-256 compression step without shifting all 8 state words.
 ///
 /// # Arguments
@@ -424,9 +566,39 @@ pub(crate) fn compute_record_hash_with_suffix(
     prev_hash: &[u8; 64],
     suffix: &[u8],
 ) -> [u8; 64] {
-    let mut hasher: AuditSha256 = AuditSha256::new();
     let mut num_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-    hasher.update(format_u64_bytes(sequence, &mut num_buf));
+    let seq_bytes: &[u8] = format_u64_bytes(sequence, &mut num_buf);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let total_len: usize = seq_bytes.len() + 1 + timestamp_bytes.len() + 1 + 64 + suffix.len();
+        if total_len <= AUDIT_FAST_MSG_STACK_CAP {
+            let mut msg_stack: [MaybeUninit<u8>; AUDIT_FAST_MSG_STACK_CAP] =
+                [MaybeUninit::uninit(); AUDIT_FAST_MSG_STACK_CAP];
+            let ptr: *mut u8 = msg_stack.as_mut_ptr().cast::<u8>();
+            let msg_slice: &[u8] = unsafe {
+                let mut pos: usize = 0;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(seq_bytes.as_ptr(), seq_bytes.len());
+                pos += seq_bytes.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(timestamp_bytes.as_ptr(), timestamp_bytes.len());
+                pos += timestamp_bytes.len();
+                ptr.add(pos).write(AUDIT_FIELD_SEP);
+                pos += 1;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(prev_hash.as_ptr(), 64);
+                pos += 64;
+                ptr.add(pos)
+                    .copy_from_nonoverlapping(suffix.as_ptr(), suffix.len());
+                from_raw_parts(ptr, total_len)
+            };
+            return sha256_oneshot_aarch64_or_sw(msg_slice, has_aarch64_sha2());
+        }
+    }
+    let mut hasher: AuditSha256 = AuditSha256::new();
+    hasher.update(seq_bytes);
     hasher.update_byte(AUDIT_FIELD_SEP);
     hasher.update(timestamp_bytes);
     hasher.update_byte(AUDIT_FIELD_SEP);
@@ -503,7 +675,7 @@ pub fn compute_record_hash(record: &AuditRecord) -> String {
             record.get_request_id(),
         ),
     );
-    from_utf8(&digest).unwrap_or_default().to_owned()
+    unsafe { String::from_utf8_unchecked(digest.to_vec()) }
 }
 
 /// Verifies cryptographic hash-chain integrity across an ordered slice of [`AuditRecord`]s.

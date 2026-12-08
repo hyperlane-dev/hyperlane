@@ -4,6 +4,15 @@ pub(crate) const DEFAULT_MIN_LENGTH: usize = 256;
 /// The prefix marking a weak HTTP entity-tag per RFC 9110.
 pub(crate) const WEAK_ETAG_PREFIX: &str = "W/";
 
+/// Type name rendered by [`core::fmt::Debug`] for [`EntityTag`].
+pub(crate) const ENTITY_TAG_DEBUG_NAME: &str = "EntityTag";
+
+/// Byte length of a formatted strong entity-tag (`"<16 hex>"`).
+pub(crate) const STRONG_ETAG_LEN: u8 = 18;
+
+/// Byte length of a formatted weak entity-tag (`W/"<16 hex>"`).
+pub(crate) const WEAK_ETAG_LEN: u8 = 20;
+
 /// ASCII double-quote byte framing HTTP entity-tag values.
 pub(crate) const BYTE_QUOTE: u8 = b'"';
 

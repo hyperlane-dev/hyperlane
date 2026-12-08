@@ -62,6 +62,20 @@ pub(crate) fn format_u64_nl_into(mut value: u64, buf: &mut [u8; INT_STACK_BUF_LE
     pos
 }
 
+/// Marks `shard_idx` active in `mask` using a read-only fast path to avoid cross-core cache bouncing.
+///
+/// # Arguments
+///
+/// - `&AtomicU32` - Shared active-shard bitmask.
+/// - `usize` - Worker shard index in `0..METRICS_SHARD_COUNT`.
+#[inline(always)]
+pub(crate) fn mark_shard_active(mask: &AtomicU32, shard_idx: usize) {
+    let bit: u32 = 1u32 << shard_idx;
+    if (mask.load(Ordering::Relaxed) & bit) == 0 {
+        let _: u32 = mask.fetch_or(bit, Ordering::Release);
+    }
+}
+
 /// Appends an unsigned 64-bit integer followed by `'\n'` to `out` using LUT fast paths.
 ///
 /// # Arguments
@@ -76,7 +90,7 @@ pub(crate) fn push_u64_nl(value: u64, out: &mut String) {
     }
     let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
     let pos: usize = format_u64_nl_into(value, &mut buf);
-    out.push_str(from_utf8(&buf[pos..]).unwrap_or_default());
+    out.push_str(unsafe { from_utf8_unchecked(&buf[pos..]) });
 }
 
 /// Appends a signed 64-bit integer followed by `'\n'` to `out` without `fmt::Arguments` overhead.
@@ -93,7 +107,7 @@ pub(crate) fn push_i64_nl(value: i64, out: &mut String) {
     push_u64_nl(value.unsigned_abs(), out);
 }
 
-/// Appends a floating-point sum followed by `'\n'` to `out`, fast-pathing exact zero.
+/// Appends a floating-point sum followed by `'\n'` to `out`, fast-pathing exact zero and integers.
 ///
 /// # Arguments
 ///
@@ -103,6 +117,10 @@ pub(crate) fn push_i64_nl(value: i64, out: &mut String) {
 pub(crate) fn push_f64_nl(value: f64, out: &mut String) {
     if value == 0.0 {
         out.push_str(PROM_DEC_0_99_NL[0]);
+        return;
+    }
+    if value > 0.0 && value < MAX_EXACT_F64_INT && value.fract() == 0.0 {
+        push_u64_nl(value as u64, out);
         return;
     }
     let _: fmt::Result = writeln!(out, "{value}");

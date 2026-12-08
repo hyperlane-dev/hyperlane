@@ -15,6 +15,7 @@ mod import;
 mod inject;
 mod method;
 mod openapi;
+mod openapi_schema;
 mod referer;
 mod reject;
 mod request;
@@ -33,9 +34,9 @@ mod tests;
 
 use {
     closed::*, common::*, context::*, filter::*, flush::*, from_stream::*, hook::*, host::*,
-    hyperlane::*, import::*, inject::*, method::*, openapi::*, referer::*, reject::*, request::*,
-    request_middleware::*, response::*, response_middleware::*, route::*, send::*, stream::*,
-    upgrade::*, version::*,
+    hyperlane::*, import::*, inject::*, method::*, openapi::*, openapi_schema::*, referer::*,
+    reject::*, request::*, request_middleware::*, response::*, response_middleware::*, route::*,
+    send::*, stream::*, upgrade::*, version::*,
 };
 
 use {
@@ -4556,4 +4557,22 @@ pub fn import(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn openapi(attr: TokenStream, item: TokenStream) -> TokenStream {
     openapi_macro(attr.into(), item.into()).into()
+}
+
+/// Derives compile-time OpenAPI 3.1.0 JSON Schema constants (`OPENAPI_SCHEMA_NAME` and `OPENAPI_SCHEMA_JSON`) with zero runtime overhead.
+///
+/// The generated constants are pure `&'static str` literals computed at macro expansion time,
+/// imposing zero runtime allocation or request-handling cost. They can be referenced directly
+/// by `#[openapi(request_schema = MyReq, response(status = 200, schema = MyResp))]`.
+///
+/// # Arguments
+///
+/// - `TokenStream` - The decorated struct or enum definition.
+///
+/// # Returns
+///
+/// - `TokenStream` - An `impl` block exposing `OPENAPI_SCHEMA_NAME` and `OPENAPI_SCHEMA_JSON`.
+#[proc_macro_derive(OpenApiSchema, attributes(openapi_schema))]
+pub fn openapi_schema(input: TokenStream) -> TokenStream {
+    openapi_schema_derive_macro(input.into()).into()
 }

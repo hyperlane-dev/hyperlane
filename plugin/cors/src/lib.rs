@@ -32,8 +32,8 @@ use {
         ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
         ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
         ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        Context, HashSetXxHash3_64, HttpStatus, ORIGIN, Request, Response, ResponseError,
-        ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
+        Context, HashSetXxHash3_64, HttpStatus, ORIGIN, Request, RequestHeaders, Response,
+        ResponseError, ResponseHeaders, ServerHook, Status, Stream, VARY, hash_set_xx_hash3_64,
     },
     lombok_macros::*,
 };

@@ -1101,3 +1101,39 @@ async fn test_mcp_hook_subproc_open_origins() {
     assert_eq!(hook.handle(&mut stream, &mut ctx).await, Status::Reject);
     assert_eq!(ctx.get_response().get_status_code(), HttpStatus::Ok.code());
 }
+
+#[test]
+fn test_mcp_fast_parser_edge_cases() {
+    assert_eq!(skip_mcp_ws(b" \t\n\rx", 0), 4usize);
+    assert_eq!(parse_mcp_plain_ascii(b"\"ok\"", 0), Some(("ok", 4usize)));
+    assert!(parse_mcp_plain_ascii(b"abc", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"unterminated", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"a\x01b\"", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"a\\nb\"", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"a\xc3\xa9\"", 0).is_none());
+    assert_eq!(parse_mcp_u64(b"0", 0), Some((0u64, 1usize)));
+    assert_eq!(parse_mcp_u64(b"0,", 0), Some((0u64, 1usize)));
+    assert!(parse_mcp_u64(b"01", 0).is_none());
+    assert!(parse_mcp_u64(b"0.5", 0).is_none());
+    assert!(parse_mcp_u64(b"0e1", 0).is_none());
+    assert!(parse_mcp_u64(b"0E1", 0).is_none());
+    assert_eq!(parse_mcp_u64(b"42", 0), Some((42u64, 2usize)));
+    assert_eq!(parse_mcp_u64(b"42,", 0), Some((42u64, 2usize)));
+    assert!(parse_mcp_u64(b"1.5", 0).is_none());
+    assert!(parse_mcp_u64(b"1e2", 0).is_none());
+    assert!(parse_mcp_u64(b"1E2", 0).is_none());
+    assert!(parse_mcp_u64(b"x", 0).is_none());
+    assert!(parse_mcp_u64(b"99999999999999999999999999", 0).is_none());
+    assert!(try_parse_mcp_request_fast(b"[]").is_none());
+    assert!(try_parse_mcp_request_fast(b"{}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"jsonrpc\" \"2.0\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"method\":\"ping\",\"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"id\":1,\"id\":2}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"id\":1 \"method\":\"ping\"}").is_none());
+    assert!(try_parse_mcp_request_fast(b"{\"id\":1} extra").is_none());
+    assert!(
+        try_parse_mcp_request_fast(b"{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"ping\"}")
+            .is_some()
+    );
+}

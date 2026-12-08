@@ -30,3 +30,6 @@ pub(crate) const XXH3_SECRET_9_16_LO: u64 = 0x6782_737B_EA42_39B9;
 
 /// The maximum input length handled by the buffered short- and mid-key path without heap allocation.
 pub(crate) const HASH_PREFIX_CAPACITY: usize = 240;
+
+/// Sentinel value stored in `prefix_len` once the inline streaming `RawHasher` has been initialized.
+pub(crate) const HASH_STREAMING_STATE: usize = usize::MAX;

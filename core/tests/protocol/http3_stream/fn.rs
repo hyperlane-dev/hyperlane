@@ -978,8 +978,8 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
             (":path", "/gated"),
             (":authority", "localhost"),
         ]);
-        let mut cl_recvs: Vec<RecvStream> = Vec::with_capacity(72);
-        for _ in 0..72 {
+        let mut cl_recvs: Vec<RecvStream> = Vec::with_capacity(75);
+        for _ in 0..75 {
             let (mut cs, cr): (SendStream, RecvStream) = c_conn.open_bi().await.unwrap();
             cs.write_all(&gated_hdr).await.unwrap();
             cs.finish().unwrap();
@@ -988,12 +988,12 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
         sleep(Duration::from_millis(20)).await;
         let srv_task: JoinHandle<()> = spawn(serve_h3_connection(env_gate, peers, s_conn));
         for _ in 0..200 {
-            if H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 72 {
+            if H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 75 {
                 break;
             }
             sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 72);
+        assert_eq!(H3_GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 75);
         H3_GATE_NOTIFY.notify_waiters();
         for mut cr in cl_recvs {
             let body: Vec<u8> = cr.read_to_end(65_536).await.unwrap();

@@ -116,6 +116,16 @@ pub(crate) struct HmacSha256Key {
     pub(crate) opad_state: [u32; 8],
 }
 
+/// Thread-local single-entry HMAC-SHA256 key cache avoiding repeated ipad/opad compressions.
+pub(crate) struct CachedHmacKey {
+    /// Cached secret bytes for keys up to 64 bytes.
+    pub(crate) key_bytes: [u8; 64],
+    /// Active length of `key_bytes`, or `u8::MAX` when empty.
+    pub(crate) key_len: u8,
+    /// Precomputed HMAC-SHA256 midstates for the cached key.
+    pub(crate) pre: HmacSha256Key,
+}
+
 /// Shared per-request session handle interior combining a lock-free dirty flag and mutex-protected state.
 #[derive(Debug)]
 pub(crate) struct SessionHandleInner {

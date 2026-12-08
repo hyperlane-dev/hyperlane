@@ -21,7 +21,7 @@ pub(crate) use r#static::*;
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     future::Future,
@@ -32,8 +32,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, Response, ServerHook, Status,
-        Stream, tokio::time::timeout,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, RequestHeaders, Response,
+        ServerHook, Status, Stream, tokio::time::timeout,
     },
     lombok_macros::*,
 };

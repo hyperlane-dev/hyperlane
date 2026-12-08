@@ -265,14 +265,14 @@ impl EtagPlugin {
                 match config.get_strength() {
                     EtagStrength::Strong => {
                         let buf: [u8; 18] = format_strong_etag_stack(digest);
-                        let tag: &str = from_utf8(&buf).unwrap_or_default();
+                        let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }
                     EtagStrength::Weak => {
                         let buf: [u8; 20] = format_weak_etag_stack(digest);
-                        let tag: &str = from_utf8(&buf).unwrap_or_default();
+                        let tag: &str = unsafe { from_utf8_unchecked(&buf) };
                         let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match

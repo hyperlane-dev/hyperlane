@@ -61,7 +61,7 @@ impl Parse for OpenApiParamSpec {
     }
 }
 
-/// Parses `response(status = 200, description = "OK", content_type = "application/json")`.
+/// Parses `response(status = 200, description = "OK", content_type = "application/json", schema = MyResp)`.
 impl Parse for OpenApiResponseSpec {
     /// Parses a parenthesized OpenAPI response descriptor.
     ///
@@ -76,6 +76,7 @@ impl Parse for OpenApiResponseSpec {
         let mut status: Option<u16> = None;
         let mut description: Option<String> = None;
         let mut content_type: Option<String> = None;
+        let mut schema: Option<OpenApiSchemaSource> = None;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             let key_str: String = key.to_string();
@@ -92,6 +93,14 @@ impl Parse for OpenApiResponseSpec {
                 OA_KEY_CONTENT_TYPE => {
                     let lit: LitStr = input.parse()?;
                     content_type = Some(lit.value());
+                }
+                OA_KEY_SCHEMA => {
+                    let ty: Type = input.parse()?;
+                    schema = Some(OpenApiSchemaSource::Type(Box::new(ty)));
+                }
+                OA_KEY_SCHEMA_JSON => {
+                    let lit: LitStr = input.parse()?;
+                    schema = Some(OpenApiSchemaSource::Json(lit.value()));
                 }
                 _ => {
                     return Err(Error::new(
@@ -112,10 +121,14 @@ impl Parse for OpenApiResponseSpec {
         })?;
         let desc: String =
             description.unwrap_or_else(|| default_status_description(code).to_owned());
+        if content_type.is_none() && schema.is_some() {
+            content_type = Some(OA_CONTENT_JSON.to_owned());
+        }
         Ok(Self {
             status: code,
             description: desc,
             content_type,
+            schema,
         })
     }
 }
@@ -186,15 +199,25 @@ impl Parse for OpenApiAttrArgs {
                     if input.peek(Token![=]) {
                         let _: Token![=] = input.parse()?;
                         let lit: LitBool = input.parse()?;
-                        out.deprecated = lit.value();
+                        out.deprecated = Some(lit.value());
                     } else {
-                        out.deprecated = true;
+                        out.deprecated = Some(true);
                     }
                 }
                 OA_KEY_REQUEST_BODY => {
                     let _: Token![=] = input.parse()?;
                     let lit: LitStr = input.parse()?;
                     out.request_body = Some(lit.value());
+                }
+                OA_KEY_REQUEST_SCHEMA => {
+                    let _: Token![=] = input.parse()?;
+                    let ty: Type = input.parse()?;
+                    out.request_schema = Some(OpenApiSchemaSource::Type(Box::new(ty)));
+                }
+                OA_KEY_REQUEST_SCHEMA_JSON => {
+                    let _: Token![=] = input.parse()?;
+                    let lit: LitStr = input.parse()?;
+                    out.request_schema = Some(OpenApiSchemaSource::Json(lit.value()));
                 }
                 OA_KEY_PARAM => {
                     let content: ParseBuffer<'_>;

@@ -6,6 +6,7 @@ use std::{
     any::Any,
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
+    str::from_utf8,
     sync::MutexGuard,
 };
 

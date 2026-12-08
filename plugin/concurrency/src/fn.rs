@@ -68,11 +68,12 @@ pub(crate) fn try_increment_bounded_from(
     current: usize,
 ) -> bool {
     let _: usize = current;
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur: usize| {
-            (cur < limit).then_some(cur.wrapping_add(1))
-        })
-        .is_ok()
+    let prev: usize = counter.fetch_add(1, Ordering::Relaxed);
+    if prev < limit {
+        return true;
+    }
+    counter.fetch_sub(1, Ordering::Relaxed);
+    false
 }
 
 /// Attempts a lock-free atomic increment of `counter` while keeping it strictly `<= limit`.
@@ -87,8 +88,7 @@ pub(crate) fn try_increment_bounded_from(
 /// - `bool` - `true` when incremented; `false` when already at or above `limit`.
 #[inline(always)]
 pub(crate) fn try_increment_bounded(counter: &AtomicUsize, limit: usize) -> bool {
-    let current: usize = counter.load(Ordering::Relaxed);
-    try_increment_bounded_from(counter, limit, current)
+    try_increment_bounded_from(counter, limit, 0)
 }
 
 /// Returns monotonic elapsed microseconds since `epoch` using 64-bit arithmetic.
@@ -150,14 +150,20 @@ pub(crate) fn acquire_pooled_permit(
     acquired_at_us_plus_one: u64,
     prefix_slot: u32,
 ) -> ConcurrencyPermit {
-    let recycled: Option<Arc<ConcurrencyPermitInner>> = PERMIT_INNER_POOL
-        .try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
-            cell.try_borrow_mut()
-                .ok()
-                .and_then(|mut v: RefMut<'_, Vec<Arc<ConcurrencyPermitInner>>>| v.pop())
-        })
-        .ok()
-        .flatten();
+    let fast_recycled: Option<Arc<ConcurrencyPermitInner>> =
+        PERMIT_INNER_FAST.try_with(Cell::take).ok().flatten();
+    let recycled: Option<Arc<ConcurrencyPermitInner>> = if fast_recycled.is_some() {
+        fast_recycled
+    } else {
+        PERMIT_INNER_POOL
+            .try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut v: RefMut<'_, Vec<Arc<ConcurrencyPermitInner>>>| v.pop())
+            })
+            .ok()
+            .flatten()
+    };
     if let Some(mut arc) = recycled
         && let Some(inner_mut) = Arc::get_mut(&mut arc)
     {
@@ -186,14 +192,19 @@ pub(crate) fn acquire_pooled_permit(
 /// - `Arc<ConcurrencyPermitInner>` - Unique permit inner allocation to recycle.
 #[inline(always)]
 pub(crate) fn recycle_permit_inner(arc: Arc<ConcurrencyPermitInner>) {
-    let _: Result<(), AccessError> =
-        PERMIT_INNER_POOL.try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
-            if let Ok(mut pool) = cell.try_borrow_mut()
-                && pool.len() < PERMIT_POOL_CAP
-            {
-                pool.push(arc);
-            }
-        });
+    if let Ok(prev) = PERMIT_INNER_FAST
+        .try_with(|slot: &Cell<Option<Arc<ConcurrencyPermitInner>>>| slot.replace(Some(arc)))
+        && let Some(spilled) = prev
+    {
+        let _: Result<(), AccessError> =
+            PERMIT_INNER_POOL.try_with(|cell: &RefCell<Vec<Arc<ConcurrencyPermitInner>>>| {
+                if let Ok(mut pool) = cell.try_borrow_mut()
+                    && pool.len() < PERMIT_POOL_CAP
+                {
+                    pool.push(spilled);
+                }
+            });
+    }
 }
 
 /// Inserts a concurrency permit into `ctx` reusing a pooled `(String, Arc<ConcurrencyPermit>)` slot when available.

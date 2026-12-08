@@ -1,130 +1,125 @@
 use super::*;
 
-/// Expands macro with code inserted before method body, providing both context and stream identifiers.
+/// Splices injected statements into a parsed function at either prologue or epilogue position.
 ///
 /// # Arguments
 ///
-/// - `proc_macro2::TokenStream` - The input token stream to process.
-/// - `F` - Function to generate code inserted before, receiving context and stream idents.
+/// - `Position` - Where to splice `injected_code` (`Prologue` or `Epilogue`).
+/// - `&ItemFn` - The parsed target function item.
+/// - `proc_macro2::TokenStream` - Statements to inject.
 ///
 /// # Returns
 ///
-/// - `proc_macro2::TokenStream` - The expanded token stream with inserted code.
-fn inject_at_start<F>(input: proc_macro2::TokenStream, before_fn: F) -> proc_macro2::TokenStream
-where
-    F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
-{
-    let input_fn: ItemFn = match parse2(input) {
-        Ok(item) => item,
-        Err(err) => return err.to_compile_error(),
-    };
+/// - `proc_macro2::TokenStream` - The reconstructed function token stream.
+pub(crate) fn splice_into_fn(
+    position: Position,
+    input_fn: &ItemFn,
+    injected_code: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
     let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
     let block: &Block = &input_fn.block;
     let attrs: &Vec<Attribute> = &input_fn.attrs;
-    match parse_context_from_signature(sig) {
-        Ok(context) => match parse_stream_from_signature(sig) {
-            Ok(stream) => {
-                let before_code: proc_macro2::TokenStream = before_fn(&context, &stream);
-                let stmts: &Vec<Stmt> = &block.stmts;
-                quote! {
+    let stmts: &Vec<Stmt> = &block.stmts;
+    match position {
+        Position::Prologue => quote! {
+            #(#attrs)*
+            #vis #sig {
+                #injected_code
+                #(#stmts)*
+            }
+        },
+        Position::Epilogue => {
+            let (leading_stmts, tail_expr, tail_is_trivial): (
+                &[Stmt],
+                Option<proc_macro2::TokenStream>,
+                bool,
+            ) = if let Some((last, leading)) = stmts.split_last() {
+                match last {
+                    Stmt::Expr(expr, None) => {
+                        let trivial: bool = matches!(expr, Expr::Lit(_))
+                            || matches!(expr, Expr::Path(path) if path.path.segments.len() >= 2);
+                        (leading, Some(quote! { #expr }), trivial)
+                    }
+                    _ => (stmts.as_slice(), None, false),
+                }
+            } else {
+                (stmts.as_slice(), None, false)
+            };
+            let normalized_leading: Vec<proc_macro2::TokenStream> = leading_stmts
+                .iter()
+                .map(|stmt: &Stmt| match stmt {
+                    Stmt::Expr(expr, None) => quote! { #expr; },
+                    _ => quote! { #stmt },
+                })
+                .collect();
+            match tail_expr {
+                Some(expr) if matches!(sig.output, ReturnType::Default) => quote! {
                     #(#attrs)*
                     #vis #sig {
-                        #before_code
-                        #(#stmts)*
+                        #(#normalized_leading)*
+                        #expr;
+                        #injected_code
                     }
-                }
+                },
+                Some(expr) if tail_is_trivial => quote! {
+                    #(#attrs)*
+                    #vis #sig {
+                        #(#normalized_leading)*
+                        #injected_code
+                        #expr
+                    }
+                },
+                Some(expr) => quote! {
+                    #(#attrs)*
+                    #vis #sig {
+                        #(#normalized_leading)*
+                        let __hyperlane_epilogue_result = { #expr };
+                        #injected_code
+                        __hyperlane_epilogue_result
+                    }
+                },
+                None => quote! {
+                    #(#attrs)*
+                    #vis #sig {
+                        #(#normalized_leading)*
+                        #injected_code
+                    }
+                },
             }
-            Err(err) => err.to_compile_error(),
-        },
-        Err(err) => err.to_compile_error(),
+        }
     }
 }
 
-/// Expands macro with code inserted after method body, providing both context and stream identifiers.
+/// Injects code into a method at a specified position, providing context ident, mutability, and stream ident.
 ///
 /// # Arguments
 ///
-/// - `proc_macro2::TokenStream` - The input `TokenStream` to process.
-/// - `F` - A closure that takes context and stream identifiers and returns a `TokenStream` to be inserted at the end of the method.
+/// - `Position` - The position at which to inject the code (`Prologue` or `Epilogue`).
+/// - `proc_macro2::TokenStream` - The input `TokenStream` of the method to modify.
+/// - `F` - A closure that receives `(&Ident, bool, &Ident)` and returns code to inject.
 ///
 /// # Returns
 ///
-/// - `proc_macro2::TokenStream` - The expanded token stream with inserted code.
-fn inject_at_end<F>(input: proc_macro2::TokenStream, after_fn: F) -> proc_macro2::TokenStream
+/// - `proc_macro2::TokenStream` - Returns the modified `TokenStream` with the injected code.
+pub(crate) fn inject_with_ctx_mut<F>(
+    position: Position,
+    input: proc_macro2::TokenStream,
+    hook: F,
+) -> proc_macro2::TokenStream
 where
-    F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
+    F: FnOnce(&Ident, bool, &Ident) -> proc_macro2::TokenStream,
 {
     let input_fn: ItemFn = match parse2(input) {
         Ok(item) => item,
         Err(err) => return err.to_compile_error(),
     };
-    let vis: &Visibility = &input_fn.vis;
     let sig: &Signature = &input_fn.sig;
-    let block: &Block = &input_fn.block;
-    let attrs: &Vec<Attribute> = &input_fn.attrs;
-    match parse_context_from_signature(sig) {
-        Ok(context) => match parse_stream_from_signature(sig) {
+    match parse_context_info_from_signature(sig) {
+        Ok((context, ctx_is_mut)) => match parse_stream_from_signature(sig) {
             Ok(stream) => {
-                let after_code: proc_macro2::TokenStream = after_fn(&context, &stream);
-                let stmts: &Vec<Stmt> = &block.stmts;
-                let (leading_stmts, tail_expr, tail_is_trivial): (
-                    &[Stmt],
-                    Option<proc_macro2::TokenStream>,
-                    bool,
-                ) = if let Some((last, leading)) = stmts.split_last() {
-                    match last {
-                        Stmt::Expr(expr, None) => {
-                            let trivial: bool = matches!(expr, Expr::Lit(_))
-                                || matches!(expr, Expr::Path(path) if path.path.segments.len() >= 2);
-                            (leading, Some(quote! { #expr }), trivial)
-                        }
-                        _ => (stmts.as_slice(), None, false),
-                    }
-                } else {
-                    (stmts.as_slice(), None, false)
-                };
-                let normalized_leading: Vec<proc_macro2::TokenStream> = leading_stmts
-                    .iter()
-                    .map(|stmt: &Stmt| match stmt {
-                        Stmt::Expr(expr, None) => quote! { #expr; },
-                        _ => quote! { #stmt },
-                    })
-                    .collect();
-                match tail_expr {
-                    Some(expr) if matches!(sig.output, ReturnType::Default) => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            #expr;
-                            #after_code
-                        }
-                    },
-                    Some(expr) if tail_is_trivial => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            #after_code
-                            #expr
-                        }
-                    },
-                    Some(expr) => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            let __hyperlane_epilogue_result = { #expr };
-                            #after_code
-                            __hyperlane_epilogue_result
-                        }
-                    },
-                    None => quote! {
-                        #(#attrs)*
-                        #vis #sig {
-                            #(#normalized_leading)*
-                            #after_code
-                        }
-                    },
-                }
+                let injected_code: proc_macro2::TokenStream = hook(&context, ctx_is_mut, &stream);
+                splice_into_fn(position, &input_fn, injected_code)
             }
             Err(err) => err.to_compile_error(),
         },
@@ -151,9 +146,72 @@ pub(crate) fn inject<F>(
 where
     F: FnOnce(&Ident, &Ident) -> proc_macro2::TokenStream,
 {
-    match position {
-        Position::Prologue => inject_at_start(input, hook),
-        Position::Epilogue => inject_at_end(input, hook),
+    inject_with_ctx_mut(
+        position,
+        input,
+        |context: &Ident, _: bool, stream: &Ident| hook(context, stream),
+    )
+}
+
+/// Checks whether an expression is guaranteed not to borrow the handler's `Context` parameter.
+///
+/// # Arguments
+///
+/// - `&Expr` - Expression to inspect.
+///
+/// # Returns
+///
+/// - `bool` - `true` for literals, qualified paths, and references to context-independent expressions.
+pub(crate) fn is_context_independent_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Path(path) => path.path.segments.len() >= 2,
+        Expr::Reference(expr_ref) => is_context_independent_expr(&expr_ref.expr),
+        _ => false,
+    }
+}
+
+/// Emits a `&mut Response` receiver using direct `&mut Context` access when safe, avoiding `leak_mut`.
+///
+/// # Arguments
+///
+/// - `&Ident` - Context parameter identifier.
+/// - `bool` - Whether the context parameter is `&mut Context`.
+/// - `bool` - Whether all argument expressions are independent of `context`.
+///
+/// # Returns
+///
+/// - `proc_macro2::TokenStream` - Token stream evaluating to `&mut Response`.
+pub(crate) fn response_target_tokens(
+    context: &Ident,
+    ctx_is_mut: bool,
+    is_independent: bool,
+) -> proc_macro2::TokenStream {
+    if ctx_is_mut && is_independent {
+        quote! { #context.get_mut_response() }
+    } else {
+        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
+        quote! { #new_context.get_mut_response() }
+    }
+}
+
+/// Emits a `&str` expression, passing string literals directly without an `AsRef::<str>::as_ref` wrapper.
+///
+/// # Arguments
+///
+/// - `&Expr` - String-like key or value expression.
+///
+/// # Returns
+///
+/// - `proc_macro2::TokenStream` - Expression evaluating to `&str`.
+pub(crate) fn str_ref_expr_tokens(expr: &Expr) -> proc_macro2::TokenStream {
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Str(_), ..
+    }) = expr
+    {
+        quote! { #expr }
+    } else {
+        quote! { ::core::convert::AsRef::<str>::as_ref(&(#expr)) }
     }
 }
 
@@ -217,6 +275,37 @@ fn is_stream_type(ty: &Type) -> bool {
     false
 }
 
+/// Parses context identifier and reference mutability from function signature.
+///
+/// # Arguments
+///
+/// - `&Signature` - The function signature to parse.
+///
+/// # Returns
+///
+/// - `Result<(Ident, bool)>` - Returns `(context_ident, is_mut_ref)` or an error.
+pub(crate) fn parse_context_info_from_signature(sig: &Signature) -> Result<(Ident, bool)> {
+    for arg in sig.inputs.iter() {
+        if let FnArg::Typed(pat_type) = arg
+            && is_context_type(&pat_type.ty)
+        {
+            let is_mut: bool = is_mutable_reference_type(&pat_type.ty);
+            let ident: Ident = match &*pat_type.pat {
+                Pat::Ident(pat_ident) => pat_ident.ident.clone(),
+                Pat::Wild(_) => Ident::new("_", Span::call_site()),
+                _ => {
+                    return Err(Error::new_spanned(
+                        &pat_type.pat,
+                        EXPECTED_IDENTIFIER_FOR_CONTEXT_PARAMETER,
+                    ));
+                }
+            };
+            return Ok((ident, is_mut));
+        }
+    }
+    Err(Error::new_spanned(&sig.inputs, EXPECTED_CONTEXT_PARAMETER))
+}
+
 /// Parses context identifier from function signature by searching all parameters.
 ///
 /// This function iterates through all function parameters and returns the first one
@@ -234,24 +323,7 @@ fn is_stream_type(ty: &Type) -> bool {
 ///
 /// - `Result<Ident>` - Returns the context identifier or an error.
 pub(crate) fn parse_context_from_signature(sig: &Signature) -> Result<Ident> {
-    for arg in sig.inputs.iter() {
-        if let FnArg::Typed(pat_type) = arg
-            && is_context_type(&pat_type.ty)
-        {
-            let ident: Ident = match &*pat_type.pat {
-                Pat::Ident(pat_ident) => pat_ident.ident.clone(),
-                Pat::Wild(_) => Ident::new("_", Span::call_site()),
-                _ => {
-                    return Err(Error::new_spanned(
-                        &pat_type.pat,
-                        EXPECTED_IDENTIFIER_FOR_CONTEXT_PARAMETER,
-                    ));
-                }
-            };
-            return Ok(ident);
-        }
-    }
-    Err(Error::new_spanned(&sig.inputs, EXPECTED_CONTEXT_PARAMETER))
+    parse_context_info_from_signature(sig).map(|(ident, _): (Ident, bool)| ident)
 }
 
 /// Parses stream identifier from function signature by searching all parameters.

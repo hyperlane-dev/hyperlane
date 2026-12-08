@@ -1916,3 +1916,90 @@ async fn test_ws_heartbeat_wheel_revive_and_cleanup() {
     }
     assert!(!registry.lock().unwrap().contains_key(&key));
 }
+
+#[tokio::test]
+async fn test_stream_parsed_keep_alive_write_buffer_flushes_and_direct_buffered() {
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut stream: Stream =
+        Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
+    assert_eq!(stream.get_parsed_keep_alive(), None);
+    client
+        .write_all(
+            b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\nGET /y HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut req: Request = Request::default();
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/x");
+    assert_eq!(stream.get_parsed_keep_alive(), Some(true));
+    stream.try_send(b"buf0").await.unwrap();
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/y");
+    let writer_z: JoinHandle<()> = spawn(async move {
+        let mut drain: [u8; 4] = [0u8; 4];
+        client.read_exact(&mut drain).await.unwrap();
+        assert_eq!(&drain, b"buf0");
+        client
+            .write_all(b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\nGET /b HTTP/1.1\r\nHo")
+            .await
+            .unwrap();
+        let mut buf: [u8; 4] = [0u8; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"buf1");
+        client
+            .write_all(b"st: localhost\r\nContent-Length: 4\r\n\r\nab")
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(10)).await;
+        client.write_all(b"cd").await.unwrap();
+    });
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/a");
+    stream.try_send(b"buf1").await.unwrap();
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/b");
+    assert_eq!(req.get_body(), b"abcd");
+    writer_z.await.unwrap();
+    let (mut c_fb, s_fb): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut fb_stream: Stream =
+        Stream::from_transport(TestTransport::new(s_fb), RequestConfig::default(), false);
+    c_fb.write_all(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhi")
+        .await
+        .unwrap();
+    fb_stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/1");
+    fb_stream.try_send(b"buf2").await.unwrap();
+    let fb_writer: JoinHandle<()> = spawn(async move {
+        let mut buf: [u8; 4] = [0u8; 4];
+        c_fb.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"buf2");
+        c_fb.write_all(b"123").await.unwrap();
+    });
+    fb_stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.get_path(), "/2");
+    assert_eq!(req.get_body(), b"hi123");
+    fb_writer.await.unwrap();
+    let (mut c_dir, s_dir): (DuplexStream, DuplexStream) = duplex(1024);
+    let mut dir_stream: Stream = Stream::from_transport(
+        DirectResponseTransport::new(s_dir, false, false),
+        RequestConfig::default(),
+        false,
+    );
+    c_dir
+        .write_all(
+            b"GET /d1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /d2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    dir_stream.try_fill_http_request(&mut req).await.unwrap();
+    dir_stream.try_send(b"pre").await.unwrap();
+    let mut resp: Response = Response::default();
+    resp.set_body(b"ok");
+    dir_stream.try_send_response(&mut resp).await.unwrap();
+    dir_stream.try_send_response_head(&mut resp).await.unwrap();
+    dir_stream.try_flush_write_buffer().await.unwrap();
+    let mut out: [u8; 16] = [0u8; 16];
+    let n: usize = c_dir.read(&mut out).await.unwrap();
+    assert!(n > 0);
+}

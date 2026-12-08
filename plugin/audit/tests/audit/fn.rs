@@ -91,6 +91,15 @@ fn test_audit_sha256_hw_and_sw_kernels_streaming_and_helpers() {
             let mut hw_via_dispatch: [u32; 8] = SHA256_H0;
             sha256_compress_aarch64_or_sw(&mut hw_via_dispatch, &block, true);
             assert_eq!(hw_via_dispatch, sw_state);
+            let long58: [u8; 122] = [b'x'; 122];
+            assert_eq!(
+                sha256_oneshot_aarch64_or_sw(&long58, true),
+                sha256_oneshot_aarch64_or_sw(&long58, false)
+            );
+            assert_eq!(
+                sha256_oneshot_aarch64_or_sw(b"abc", true),
+                sha256_oneshot_aarch64_or_sw(b"abc", false)
+            );
         }
     }
     let mut byte_hasher: AuditSha256 = AuditSha256::new();

@@ -29,6 +29,7 @@ use std::{
     hash::{BuildHasherDefault, Hasher},
     mem::take,
     pin::{Pin, pin},
+    ptr,
     str::from_utf8,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,

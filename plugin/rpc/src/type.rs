@@ -6,13 +6,16 @@ pub type RpcFuture = Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send
 /// Thread-safe async JSON-RPC 2.0 method handler callback.
 pub type RpcHandler = Arc<dyn Fn(Option<Value>) -> RpcFuture + Send + Sync>;
 
+/// Internal zero-allocation handler callback returning an inline-or-boxed [`InlineRpcFuture`].
+pub(crate) type RpcMethodHandler = Arc<dyn Fn(Option<Value>) -> InlineRpcFuture + Send + Sync>;
+
 /// Zero-allocation hash map storing registered JSON-RPC method handlers.
-pub(crate) type RpcMethodMap = HashMap<String, RpcHandler, BuildHasherDefault<FxHasher>>;
+pub(crate) type RpcMethodMap = HashMap<String, RpcMethodHandler, BuildHasherDefault<FxHasher>>;
 
 /// Pre-validated JSON-RPC call ready for async execution or immediate short-circuit reply.
 pub(crate) type PreparedRpcCall =
-    Result<(RpcHandler, Option<Value>, Option<RpcId>), Option<Box<RpcResponse>>>;
+    Result<(RpcMethodHandler, Option<Value>, Option<RpcId>), Option<Box<RpcResponse>>>;
 
 /// Pre-validated borrowed JSON-RPC call borrowing the registered handler without cloning `Arc`.
 pub(crate) type PreparedBorrowedCall<'a> =
-    Result<(&'a RpcHandler, Option<Value>, Option<RpcId>), Option<CompactRpcResponse>>;
+    Result<(&'a RpcMethodHandler, Option<Value>, Option<RpcId>), Option<CompactRpcResponse>>;

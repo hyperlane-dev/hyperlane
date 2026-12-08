@@ -322,6 +322,17 @@ fn test_auth_crypto_dispatch_base64_json_fast_parser_and_serde() {
         decode_base64_into(b"!!!", &BASE64URL_DECODE_TABLE, &mut out16),
         None
     );
+    let bad_sig_43: String = "!".repeat(HMAC_SIG_B64_LEN);
+    assert_eq!(decode_base64url_32(&bad_sig_43), None);
+    let wrong_hdr_same_len: String = format!(
+        "{}.eyJzdWIiOiJ1In0.{}",
+        "A".repeat(DEFAULT_HS256_HEADER_B64.len()),
+        "A".repeat(HMAC_SIG_B64_LEN)
+    );
+    assert_eq!(
+        JwtCodec::new(b"secret").decode(&wrong_hdr_same_len),
+        Err(AuthError::InvalidCredentials)
+    );
     assert_eq!(base64url_decode("A"), None);
     assert_eq!(base64url_decode("YQ").unwrap(), b"a");
     assert_eq!(base64url_decode("YWI").unwrap(), b"ab");

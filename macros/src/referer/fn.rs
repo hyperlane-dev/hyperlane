@@ -26,21 +26,23 @@ pub(crate) fn referer_macro(
             .referer_values
             .iter()
             .map(|referer_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(referer_value);
                 quote! {
-                    referer_header.as_str() == ::std::convert::AsRef::<str>::as_ref(&(#referer_value))
+                    referer_header.as_str() == #value_ref
                 }
             })
             .collect();
         quote! {
-            if #context
-                .get_request()
-                .get_headers()
-                .get(::hyperlane::REFERER)
-                .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
-                .map_or(true, |referer_header: &::std::string::String| {
-                    !(#(#checks)||*)
-                })
-            {
+            if {
+                let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+                __hyperlane_headers.is_empty()
+                    || __hyperlane_headers
+                        .get(::hyperlane::REFERER)
+                        .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                        .map_or(true, |referer_header: &::std::string::String| {
+                            !(#(#checks)||*)
+                        })
+            } {
                 return ::hyperlane::Status::Continue;
             }
         }
@@ -73,21 +75,23 @@ pub(crate) fn reject_referer_macro(
             .referer_values
             .iter()
             .map(|referer_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(referer_value);
                 quote! {
-                    referer_header.as_str() == ::std::convert::AsRef::<str>::as_ref(&(#referer_value))
+                    referer_header.as_str() == #value_ref
                 }
             })
             .collect();
         quote! {
-            if #context
-                .get_request()
-                .get_headers()
-                .get(::hyperlane::REFERER)
-                .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
-                .map_or(false, |referer_header: &::std::string::String| {
-                    #(#checks)||*
-                })
-            {
+            if {
+                let __hyperlane_headers: &::hyperlane::RequestHeaders = #context.get_request().get_headers();
+                !__hyperlane_headers.is_empty()
+                    && __hyperlane_headers
+                        .get(::hyperlane::REFERER)
+                        .and_then(|values: &::std::collections::VecDeque<::std::string::String>| values.back())
+                        .map_or(false, |referer_header: &::std::string::String| {
+                            #(#checks)||*
+                        })
+            } {
                 return ::hyperlane::Status::Continue;
             }
         }

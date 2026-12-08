@@ -687,3 +687,158 @@ fn response_build_into_head_into_fast_and_slow_wire_paths() {
         assert!(!v_out.is_empty());
     }
 }
+
+#[test]
+fn response_fast_paths_and_one_pass_headers_full_coverage() {
+    let mut r_empty: Response = Response::default();
+    let mut out_zero: Vec<u8> = Vec::new();
+    r_empty.build_into(&mut out_zero);
+    assert!(String::from_utf8_lossy(&out_zero).contains("content-length:0\r\n"));
+    let mut r_small: Response = Response::default();
+    r_small.set_body(b"hi");
+    let mut out_small: Vec<u8> = Vec::with_capacity(256);
+    r_small.build_into(&mut out_small);
+    assert!(String::from_utf8_lossy(&out_small).contains("content-length:2\r\n"));
+    let mut r_two: Response = Response::default();
+    r_two.set_body(b"0123456789ab");
+    let mut out_two: Vec<u8> = Vec::new();
+    r_two.build_into(&mut out_two);
+    assert!(String::from_utf8_lossy(&out_two).contains("content-length:12\r\n"));
+    let mut r_big: Response = Response::default();
+    r_big.set_body(vec![b'a'; 128]);
+    let mut out_big: Vec<u8> = Vec::new();
+    r_big.build_into(&mut out_big);
+    assert!(String::from_utf8_lossy(&out_big).contains("content-length:128\r\n"));
+    let mut r_h2: Response = Response::default();
+    r_h2.set_version(HttpVersion::Http2)
+        .set_body(b"0123456789ab");
+    let mut out_h2: Vec<u8> = Vec::with_capacity(256);
+    r_h2.build_into(&mut out_h2);
+    assert!(String::from_utf8_lossy(&out_h2).starts_with("HTTP/2 200 OK\r\n"));
+    let mut r_status: Response = Response::default();
+    r_status.set_status_code(201).set_body(b"ok");
+    let mut out_201: Vec<u8> = Vec::with_capacity(256);
+    r_status.build_into(&mut out_201);
+    assert!(String::from_utf8_lossy(&out_201).starts_with("HTTP/1.1 201 Created\r\n"));
+    let mut r_headers: Response = Response::default();
+    r_headers.set_header(CONNECTION, CLOSE);
+    r_headers.set_header(CONTENT_TYPE, "application/json");
+    r_headers.set_header(CONTENT_ENCODING, GZIP);
+    r_headers.set_header("x-10-chars", "v1");
+    r_headers.set_header("x-12-headers", "v2");
+    r_headers.set_header("x-16-header-name", "v3");
+    r_headers.set_header("x-17-header-names", "v4");
+    r_headers.set_header("x-14-header-nm", "v".repeat(256));
+    r_headers
+        .get_mut_headers()
+        .insert("x-empty".to_string(), VecDeque::new());
+    r_headers.get_mut_headers().insert(
+        "ab\x01".to_string(),
+        VecDeque::from(["bad-short-key".to_string()]),
+    );
+    r_headers.get_mut_headers().insert(
+        "abcd\x01".to_string(),
+        VecDeque::from(["bad-tail-key".to_string()]),
+    );
+    r_headers.get_mut_headers().insert(
+        "x-bad-val".to_string(),
+        VecDeque::from(["ok\r\nbad".to_string()]),
+    );
+    r_headers.set_body(b"compressed-body-payload");
+    let mut out_hdr: Vec<u8> = Vec::with_capacity(1);
+    r_headers.build_into(&mut out_hdr);
+    let hdr_text: String = String::from_utf8_lossy(&out_hdr).into_owned();
+    assert!(hdr_text.contains("connection:close\r\n"));
+    assert!(!hdr_text.contains("bad-short-key"));
+    assert!(!hdr_text.contains("bad-tail-key"));
+    assert!(!hdr_text.contains("x-bad-val"));
+    let mut r_raw_cl: Response = Response::default();
+    r_raw_cl.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["99".to_string()]),
+    );
+    r_raw_cl.set_body(b"abc");
+    let mut out_raw_cl: Vec<u8> = Vec::with_capacity(256);
+    r_raw_cl.build_into(&mut out_raw_cl);
+    assert!(String::from_utf8_lossy(&out_raw_cl).contains("content-length:3\r\n"));
+    let mut r_sse_short: Response = Response::default();
+    r_sse_short.set_header(CONTENT_TYPE, "text/plain");
+    r_sse_short.set_body(b"a");
+    let mut out_sse_short: Vec<u8> = Vec::with_capacity(256);
+    r_sse_short.build_into(&mut out_sse_short);
+    assert!(String::from_utf8_lossy(&out_sse_short).contains("content-length:1\r\n"));
+    let mut r_batch: Response = Response::default();
+    r_batch.set_headers_batch(&[
+        ("x-a", "1"),
+        ("x-a", "2"),
+        ("bad key", "3"),
+        ("content-length", "99"),
+        ("x-fourteen-chr", "ok"),
+        ("x-b", "bad\r\n"),
+    ]);
+    assert_eq!(r_batch.try_get_header_front("x-a").as_deref(), Some("2"));
+    assert_eq!(
+        r_batch.try_get_header_front("x-fourteen-chr").as_deref(),
+        Some("ok")
+    );
+    assert!(!r_batch.has_header("content-length"));
+    assert!(!r_batch.has_header("x-b"));
+    r_batch.set_headers_batch(&[("x-a", "3"), ("x-c", "4")]);
+    assert_eq!(r_batch.try_get_header_front("x-a").as_deref(), Some("3"));
+    assert_eq!(r_batch.try_get_header_front("x-c").as_deref(), Some("4"));
+    let mut r_tail_grow: Response = Response::default();
+    r_tail_grow.set_header("x-grow", "1");
+    r_tail_grow.set_body(vec![b'z'; 64]);
+    let mut out_tight: Vec<u8> = Vec::with_capacity(32);
+    r_tail_grow.build_into(&mut out_tight);
+    assert!(out_tight.ends_with(&[b'z'; 64]));
+    let mut r_unk_enc: Response = Response::default();
+    r_unk_enc.set_header(CONTENT_ENCODING, "custom-unknown");
+    r_unk_enc.set_body(b"raw");
+    let mut out_unk: Vec<u8> = Vec::with_capacity(256);
+    r_unk_enc.build_into(&mut out_unk);
+    assert!(out_unk.ends_with(b"raw"));
+    let mut r_empty_body_hdr: Response = Response::default();
+    r_empty_body_hdr.set_header("x-empty-body", "1");
+    let mut out_ebh: Vec<u8> = Vec::with_capacity(256);
+    r_empty_body_hdr.build_into(&mut out_ebh);
+    assert!(String::from_utf8_lossy(&out_ebh).contains("content-length:0\r\n"));
+    let mut r_custom_phrase: Response = Response::default();
+    r_custom_phrase.set_reason_phrase("Custom").set_body(b"ok");
+    let mut out_cp: Vec<u8> = Vec::with_capacity(256);
+    r_custom_phrase.build_into(&mut out_cp);
+    assert!(String::from_utf8_lossy(&out_cp).starts_with("HTTP/1.1 200 Custom\r\n"));
+    let mut r_big_hdr: Response = Response::default();
+    r_big_hdr.set_header("x-big", "a".repeat(300));
+    let mut out_bh: Vec<u8> = Vec::new();
+    r_big_hdr.build_into(&mut out_bh);
+    assert!(out_bh.len() > 300);
+    let mut r_tail_overflow: Response = Response::default();
+    r_tail_overflow.set_header("x-mid", "b".repeat(175));
+    r_tail_overflow.set_body(b"0123456789012345678901234567890123456789");
+    let mut out_to: Vec<u8> = Vec::new();
+    r_tail_overflow.build_into(&mut out_to);
+    assert!(out_to.ends_with(b"0123456789012345678901234567890123456789"));
+    let mut r_cl_te_gz: Response = Response::default();
+    r_cl_te_gz.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["99".to_string()]),
+    );
+    r_cl_te_gz.set_header(TRANSFER_ENCODING, CHUNKED);
+    r_cl_te_gz.set_header(CONTENT_ENCODING, GZIP);
+    r_cl_te_gz.set_body(b"gzip-chunked-fallback");
+    let mut out_cl_te_gz: Vec<u8> = Vec::new();
+    r_cl_te_gz.build_into(&mut out_cl_te_gz);
+    assert!(!String::from_utf8_lossy(&out_cl_te_gz).contains("content-length:99"));
+    let mut r_cl_sse_unk: Response = Response::default();
+    r_cl_sse_unk.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["10".to_string()]),
+    );
+    r_cl_sse_unk.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    r_cl_sse_unk.set_header(CONTENT_ENCODING, "custom-unknown");
+    r_cl_sse_unk.set_body(b"data: 1\n\n");
+    let mut out_cl_sse: Vec<u8> = Vec::new();
+    r_cl_sse_unk.build_into(&mut out_cl_sse);
+    assert!(out_cl_sse.ends_with(b"data: 1\n\n"));
+}

@@ -29,8 +29,8 @@ use {
     http_compress::Compress,
     hyperlane::{
         ACCEPT_ENCODING, ArcAnySendSync, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
-        CONTENT_TYPE, Context, HttpStatus, Request, Response, ResponseError, ResponseHeaders,
-        ServerHook, Status, Stream, VARY, VARY_ACCEPT_ENCODING,
+        CONTENT_TYPE, Context, HttpStatus, Request, RequestHeaders, Response, ResponseError,
+        ResponseHeaders, ServerHook, Status, Stream, VARY, VARY_ACCEPT_ENCODING,
     },
     lombok_macros::*,
 };

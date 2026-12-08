@@ -859,3 +859,113 @@ async fn test_rpc_plugin_and_hook_fast_and_slow_wire_lifecycle() {
         assert!(from_utf8(&b_slow).unwrap().contains(expect));
     }
 }
+
+#[tokio::test]
+async fn test_rpc_fast_parser_and_inline_future_branches() {
+    assert_eq!(skip_json_ws(b" \t\r\n{", 0), 4);
+    assert_eq!(skip_json_ws(b"  ", 0), 2);
+    let mut s_idx: usize = 0;
+    assert_eq!(parse_simple_json_str(b"", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"abc", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"unterminated", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"\x01\"", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"a\\nb\"", &mut s_idx), None);
+    assert_eq!(parse_simple_json_str(b"\"\x80\"", &mut s_idx), None);
+    let mut ok_idx: usize = 0;
+    assert_eq!(parse_simple_json_str(b"\"ok\"", &mut ok_idx), Some("ok"));
+    assert_eq!(ok_idx, 4);
+    for bad_int in [
+        b"" as &[u8],
+        b"-",
+        b"-a",
+        b"abc",
+        b"01",
+        b"1.5",
+        b"1e2",
+        b"1E2",
+        b"9223372036854775808",
+        b"-9223372036854775809",
+        b"99999999999999999999999",
+    ] {
+        let mut idx: usize = 0;
+        assert_eq!(parse_simple_json_i64(bad_int, &mut idx), None);
+    }
+    let mut n0: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"0", &mut n0), Some(0));
+    let mut n0c: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"0,", &mut n0c), Some(0));
+    let mut n1: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"123", &mut n1), Some(123));
+    let mut n2: usize = 0;
+    assert_eq!(parse_simple_json_i64(b"-42", &mut n2), Some(-42));
+    let mut nmin: usize = 0;
+    assert_eq!(
+        parse_simple_json_i64(b"-9223372036854775808", &mut nmin),
+        Some(i64::MIN)
+    );
+    let mut p_null: usize = 0;
+    assert_eq!(parse_simple_rpc_params(b"null", &mut p_null), Some(None));
+    let mut p_empty: usize = 0;
+    assert_eq!(
+        parse_simple_rpc_params(b"[]", &mut p_empty),
+        Some(Some(json!([])))
+    );
+    let mut p_mix: usize = 0;
+    assert_eq!(
+        parse_simple_rpc_params(b"[\"s\",1,-2,true,false,null]", &mut p_mix),
+        Some(Some(json!(["s", 1, -2, true, false, null])))
+    );
+    for bad_params in [
+        b"" as &[u8],
+        b"{}",
+        b"[",
+        b"[1",
+        b"[1 2]",
+        b"[\"\\n\"]",
+        b"[1.5]",
+        b"[t]",
+        b"[truX]",
+        b"[f]",
+        b"[falsX]",
+        b"[n]",
+        b"[nulX]",
+        b"[{}]",
+    ] {
+        let mut idx: usize = 0;
+        assert_eq!(parse_simple_rpc_params(bad_params, &mut idx), None);
+    }
+    for bad_obj in [
+        b"" as &[u8],
+        b"[]",
+        b"{\"k\"",
+        b"{\"k\" 1}",
+        b"{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\"}",
+        b"{\"method\":\"a\",\"method\":\"b\"}",
+        b"{\"params\":null,\"params\":null}",
+        b"{\"id\":1,\"id\":2}",
+        b"{\"id\":\"\\n\"}",
+        b"{\"id\":true}",
+        b"{\"id\":",
+        b"{\"id\":nulX}",
+        b"{\"extra\":1}",
+        b"{\"method\":\"a\"",
+        b"{\"method\":\"a\" \"id\":1}",
+        b"{\"method\":\"a\"} trailing",
+    ] {
+        assert!(try_parse_single_rpc_fast(bad_obj).is_none());
+    }
+    let parsed_str_id: BorrowedRpcRequest<'_> =
+        try_parse_single_rpc_fast(br#"{"jsonrpc":"2.0","method":"ok","id":"req-1"}"#).unwrap();
+    assert_eq!(parsed_str_id.id, Some(RpcId::Text("req-1".to_owned())));
+    let parsed_null_id: BorrowedRpcRequest<'_> =
+        try_parse_single_rpc_fast(br#"{"jsonrpc":"2.0","method":"ok","id":null}"#).unwrap();
+    assert_eq!(parsed_null_id.id, None);
+    let big_payload: [u8; 256] = [7u8; 256];
+    let heap_big_res: Result<Value, RpcError> =
+        InlineRpcFuture::new(async move { Ok(json!(big_payload[0])) }).await;
+    assert_eq!(heap_big_res.unwrap(), json!(7));
+    let aligned_val: u128 = 99;
+    let heap_aligned_res: Result<Value, RpcError> =
+        InlineRpcFuture::new(async move { Ok(json!(aligned_val as u64)) }).await;
+    assert_eq!(heap_aligned_res.unwrap(), json!(99));
+}

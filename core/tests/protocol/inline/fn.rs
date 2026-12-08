@@ -148,6 +148,9 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
         srv_big.route::<SyncStatusHook>(&format!("/static-{i}"));
     }
     srv_big.route::<SyncStatusHook>("/dyn/{id}");
+    srv_big.route::<SyncStatusHook>("/dyn2/{other}");
+    srv_big.route::<SyncStatusHook>("/pair/{a}/{b}");
+    srv_big.route::<SyncStatusHook>("/pair2/{x}/{y}");
     srv_big.route::<SyncStatusHook>("/rx/{n:[0-9]+}");
     srv_big.route::<SyncStatusHook>("/mid/{n:[0-9]+}/end");
     srv_big.route::<SyncStatusHook>("/tail/{rest:.*}");
@@ -163,6 +166,15 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
     );
     assert!(pipe_big.resolve_route(&mut params, "/").is_none());
     assert!(pipe_big.resolve_route(&mut params, "/dyn/42").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/dyn/43").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/dyn2/99").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/pair/1/2").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/pair/3/4").is_some());
+    assert_eq!(params.get("a").map(String::as_str), Some("3"));
+    assert_eq!(params.get("b").map(String::as_str), Some("4"));
+    assert!(pipe_big.resolve_route(&mut params, "/pair2/5/6").is_some());
+    assert_eq!(params.get("x").map(String::as_str), Some("5"));
+    assert_eq!(params.get("y").map(String::as_str), Some("6"));
     assert!(pipe_big.resolve_route(&mut params, "/rx/99").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/mid/7/end").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/tail/a/b/c").is_some());
@@ -221,6 +233,30 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
         VecDeque::from(vec!["foo, Close".to_owned()]),
     );
     assert!(!CompiledPipeline::response_allows_keep_alive(&ctx_ka, true));
+    let mut ctx_many: Context = Context::default();
+    for i in 0..9usize {
+        ctx_many
+            .get_mut_response()
+            .get_mut_headers()
+            .insert(format!("x-h-{i}"), VecDeque::from(vec!["v".to_owned()]));
+    }
+    assert!(CompiledPipeline::response_allows_keep_alive(
+        &ctx_many, true
+    ));
+    ctx_many.get_mut_response().get_mut_headers().insert(
+        CONNECTION.to_owned(),
+        VecDeque::from(vec![KEEP_ALIVE.to_owned(), "foo, bar".to_owned()]),
+    );
+    assert!(CompiledPipeline::response_allows_keep_alive(
+        &ctx_many, true
+    ));
+    ctx_many.get_mut_response().get_mut_headers().insert(
+        CONNECTION.to_owned(),
+        VecDeque::from(vec!["foo, close".to_owned()]),
+    );
+    assert!(!CompiledPipeline::response_allows_keep_alive(
+        &ctx_many, true
+    ));
 }
 
 #[tokio::test]

@@ -93,8 +93,6 @@ pub struct FnGraphqlResolver<F> {
 /// Cached field selection template reused across repeated executions of the same GraphQL query.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedFieldSelection {
-    /// Optional response key alias (`alias: name`).
-    pub(crate) alias: Option<String>,
     /// Canonical schema field name.
     pub(crate) name: String,
     /// Precomputed JSON response key (alias when present, otherwise field name).
@@ -114,8 +112,6 @@ pub(crate) struct CachedFieldSelection {
 pub(crate) struct CachedOperation {
     /// Operation kind (`Query` or `Mutation`).
     pub(crate) kind: OperationKind,
-    /// Optional operation name.
-    pub(crate) name: Option<String>,
     /// Root field selection templates.
     pub(crate) selections: Vec<CachedFieldSelection>,
 }
@@ -157,3 +153,36 @@ pub struct GraphqlPlugin {
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-62)]
 pub struct GraphqlHook;
+
+/// Zero-overhead AST builder constructing concrete [`FieldSelection`] nodes directly during parsing.
+pub(crate) struct DirectGraphqlBuilder<'a> {
+    /// Request variable bindings used to resolve `$variable` references inline.
+    pub(crate) vars: &'a Map<String, Value>,
+}
+
+/// AST builder constructing reusable [`CachedFieldSelection`] templates with variable placeholders.
+pub(crate) struct CachedGraphqlBuilder;
+
+/// Accumulator for GraphQL list literals inside [`CachedGraphqlBuilder`].
+pub(crate) struct CachedArrayAcc {
+    /// Static values accumulated while no `$variable` element has appeared.
+    pub(crate) static_items: Vec<Value>,
+    /// Dynamic template values once any element references a `$variable`.
+    pub(crate) dynamic_items: Option<Vec<CachedArgValue>>,
+}
+
+/// Accumulator for GraphQL input object literals inside [`CachedGraphqlBuilder`].
+pub(crate) struct CachedObjectAcc {
+    /// Static entries accumulated while no `$variable` value has appeared.
+    pub(crate) static_obj: Map<String, Value>,
+    /// Dynamic template entries once any field references a `$variable`.
+    pub(crate) dynamic_entries: Option<Vec<(String, CachedArgValue)>>,
+}
+
+/// Accumulator for GraphQL field arguments inside [`CachedGraphqlBuilder`].
+pub(crate) struct CachedArgsAcc {
+    /// Static argument map used when no argument references a `$variable`.
+    pub(crate) static_map: BTreeMap<String, Value>,
+    /// Dynamic argument templates once any argument references a `$variable`.
+    pub(crate) dynamic_opt: Option<Vec<(String, CachedArgValue)>>,
+}

@@ -29,6 +29,9 @@ pub struct OpenApiResponseMeta {
     /// Optional media type (for example `"application/json"`).
     #[get(type(copy))]
     pub(crate) content_type: Option<&'static str>,
+    /// Optional compile-time JSON Schema document emitted by `#[derive(OpenApiSchema)]`.
+    #[get(type(copy))]
+    pub(crate) schema: Option<&'static str>,
 }
 
 /// Zero-runtime-cost static endpoint descriptor collected via `inventory`.
@@ -61,6 +64,9 @@ pub struct OpenApiEndpointMeta {
     /// Optional request body media type (for example `"application/json"`).
     #[get(type(copy))]
     pub(crate) request_body_content_type: Option<&'static str>,
+    /// Optional compile-time request body JSON Schema document emitted by `#[derive(OpenApiSchema)]`.
+    #[get(type(copy))]
+    pub(crate) request_body_schema: Option<&'static str>,
     /// Whether this operation is marked deprecated.
     #[get(type(copy))]
     pub(crate) deprecated: bool,

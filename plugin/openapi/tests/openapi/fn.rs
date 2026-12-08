@@ -36,6 +36,17 @@ fn test_openapi_macro_inventory_discovery_and_core_render() {
                 OpenApiParamMeta::new("filter", "query", false, None),
                 OpenApiParamMeta::new("filter", "query", true, Some("Merged filter")),
             ])
+            .with_request_body_content_type(Some("application/json"))
+            .with_request_body_schema(Some("{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}"))
+            .with_responses(&[
+                OpenApiResponseMeta::new(200, "OK", Some("application/json"))
+                    .with_schema(Some("{\"type\":\"string\"}")),
+                OpenApiResponseMeta::new(202, "Accepted", Some("application/json"))
+                    .with_schema(Some("not-valid-json")),
+            ])
+    }
+    inventory::submit! {
+        OpenApiEndpointMeta::new("/inventory-empty", &["GET"], "Empty responses")
             .with_responses(&[])
     }
     let spec: OpenApiSpec = OpenApiSpec::from_inventory("Macro API", "1.2.3");
@@ -135,6 +146,7 @@ fn test_openapi_spec_serialization_html_escape_and_etag_matching() {
             "GET",
             OpenApiOperation::new("Fetch order by ID")
                 .with_tag("orders")
+                .with_request_body("application/json")
                 .with_parameter("id", "path", true)
                 .with_response(200, "Order found")
                 .with_response(404, "Order not found"),

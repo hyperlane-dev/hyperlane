@@ -145,16 +145,23 @@ fn test_graphql_parser_values_trivia_errors_and_materialize() {
             .unwrap();
     assert_eq!(static_only.get_selections()[0].response_key(), "a");
     let mut pos: usize = 0;
-    let (num_eof, is_dyn): (CachedArgValue, bool) = parse_cached_value(b"42", &mut pos, 4).unwrap();
-    assert!(!is_dyn);
+    let num_eof: CachedArgValue =
+        parse_value_with(&CachedGraphqlBuilder, b"42", &mut pos, 4).unwrap();
     assert!(matches!(num_eof, CachedArgValue::Static(_)));
     let mut bad_utf8_pos: usize = 0;
-    let _: (CachedArgValue, bool) = parse_cached_value(b"\"\xff\"", &mut bad_utf8_pos, 4).unwrap();
+    let _: CachedArgValue =
+        parse_value_with(&CachedGraphqlBuilder, b"\"\xff\"", &mut bad_utf8_pos, 4).unwrap();
     let mut bad_utf8_esc_pos: usize = 0;
-    let _: (CachedArgValue, bool) =
-        parse_cached_value(b"\"\xff\\n\"", &mut bad_utf8_esc_pos, 4).unwrap();
+    let _: CachedArgValue = parse_value_with(
+        &CachedGraphqlBuilder,
+        b"\"\xff\\n\"",
+        &mut bad_utf8_esc_pos,
+        4,
+    )
+    .unwrap();
     let mut dbl_esc_pos: usize = 0;
-    let _: (CachedArgValue, bool) = parse_cached_value(b"\"\\\\n\"", &mut dbl_esc_pos, 4).unwrap();
+    let _: CachedArgValue =
+        parse_value_with(&CachedGraphqlBuilder, b"\"\\\\n\"", &mut dbl_esc_pos, 4).unwrap();
     let mut ident_eof: usize = 0;
     assert_eq!(parse_ident(b"abc", &mut ident_eof).as_deref(), Some("abc"));
     assert!(parse_ident(b"   ", &mut ident_eof).is_none());
@@ -227,7 +234,7 @@ fn test_graphql_execution_projection_http_and_ast_cache_edges() {
     let mut vars: Map<String, Value> = Map::new();
     let _: Option<Value> = vars.insert("v".to_owned(), json!(99));
     let req: GraphqlRequest = GraphqlRequest {
-        query: "query { items(a: 1, arr: [1, $v], obj: { a: 1, b: $v }, c: 2) { id } scalar { id } fail unknownField }".to_owned(),
+        query: "query { items(a: 1, sarr: [1, 2], sobj: { x: 1 }, arr: [1, $v, 2], obj: { a: 1, b: $v, c: 2 }, c: 2) { id } scalar { id } fail unknownField }".to_owned(),
         operation_name: None,
         variables: vars,
     };
