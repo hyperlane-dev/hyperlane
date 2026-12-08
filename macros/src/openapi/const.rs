@@ -34,6 +34,12 @@ pub(crate) const OA_KEY_RESPONSE: &str = "response";
 /// Attribute key specifying the request body media type.
 pub(crate) const OA_KEY_REQUEST_BODY: &str = "request_body";
 
+/// Attribute key specifying the request body schema type (`#[derive(OpenApiSchema)]`).
+pub(crate) const OA_KEY_REQUEST_SCHEMA: &str = "request_schema";
+
+/// Attribute key specifying a raw inline JSON schema string for the request body.
+pub(crate) const OA_KEY_REQUEST_SCHEMA_JSON: &str = "request_schema_json";
+
 /// Parameter sub-key for parameter name.
 pub(crate) const OA_KEY_NAME: &str = "name";
 
@@ -49,6 +55,12 @@ pub(crate) const OA_KEY_STATUS: &str = "status";
 /// Response sub-key for media type.
 pub(crate) const OA_KEY_CONTENT_TYPE: &str = "content_type";
 
+/// Response sub-key for response schema type (`#[derive(OpenApiSchema)]`).
+pub(crate) const OA_KEY_SCHEMA: &str = "schema";
+
+/// Response sub-key for raw inline JSON schema string on a response.
+pub(crate) const OA_KEY_SCHEMA_JSON: &str = "schema_json";
+
 /// Parameter location literal for query parameters.
 pub(crate) const OA_LOC_QUERY: &str = "query";
 
@@ -58,8 +70,44 @@ pub(crate) const OA_LOC_HEADER: &str = "header";
 /// Parameter location literal for cookie parameters.
 pub(crate) const OA_LOC_COOKIE: &str = "cookie";
 
-/// Default JSON media type inferred from JSON body macros.
+/// Default JSON media type inferred from JSON body macros and schema options.
 pub(crate) const OA_CONTENT_JSON: &str = "application/json";
+
+/// Default binary media type inferred from raw `#[request_body]` macros.
+pub(crate) const OA_CONTENT_OCTET_STREAM: &str = "application/octet-stream";
+
+/// Plain text media type constant mapping.
+pub(crate) const OA_CONTENT_TEXT_PLAIN: &str = "text/plain";
+
+/// HTML media type constant mapping.
+pub(crate) const OA_CONTENT_TEXT_HTML: &str = "text/html";
+
+/// XML media type constant mapping.
+pub(crate) const OA_CONTENT_XML: &str = "application/xml";
+
+/// Server-Sent Events media type constant mapping.
+pub(crate) const OA_CONTENT_EVENT_STREAM: &str = "text/event-stream";
+
+/// Lowercase Content-Type header name.
+pub(crate) const OA_HEADER_CONTENT_TYPE: &str = "content-type";
+
+/// Constant identifier name for `CONTENT_TYPE`.
+pub(crate) const OA_CONST_CONTENT_TYPE: &str = "CONTENT_TYPE";
+
+/// Constant identifier name for `APPLICATION_JSON`.
+pub(crate) const OA_CONST_APPLICATION_JSON: &str = "APPLICATION_JSON";
+
+/// Constant identifier name for `TEXT_PLAIN`.
+pub(crate) const OA_CONST_TEXT_PLAIN: &str = "TEXT_PLAIN";
+
+/// Constant identifier name for `TEXT_HTML`.
+pub(crate) const OA_CONST_TEXT_HTML: &str = "TEXT_HTML";
+
+/// Constant identifier name for `APPLICATION_XML`.
+pub(crate) const OA_CONST_APPLICATION_XML: &str = "APPLICATION_XML";
+
+/// Constant identifier name for `TEXT_EVENT_STREAM`.
+pub(crate) const OA_CONST_TEXT_EVENT_STREAM: &str = "TEXT_EVENT_STREAM";
 
 /// ServerHook handler method name inspected inside `impl ServerHook`.
 pub(crate) const OA_HANDLE_FN_NAME: &str = "handle";
@@ -94,6 +142,12 @@ pub(crate) const OA_MACRO_IS_HEAD: &str = "is_head_method";
 /// OPTIONS method guard macro name.
 pub(crate) const OA_MACRO_IS_OPTIONS: &str = "is_options_method";
 
+/// CONNECT method guard macro name.
+pub(crate) const OA_MACRO_IS_CONNECT: &str = "is_connect_method";
+
+/// TRACE method guard macro name.
+pub(crate) const OA_MACRO_IS_TRACE: &str = "is_trace_method";
+
 /// Route parameter extractor macro name.
 pub(crate) const OA_MACRO_ROUTE_PARAM: &str = "route_param";
 
@@ -118,6 +172,9 @@ pub(crate) const OA_MACRO_REQ_COOKIE: &str = "request_cookie";
 /// Optional request cookie extractor macro name.
 pub(crate) const OA_MACRO_TRY_REQ_COOKIE: &str = "try_get_request_cookie";
 
+/// Raw request body extractor macro name.
+pub(crate) const OA_MACRO_REQ_BODY: &str = "request_body";
+
 /// JSON request body extractor macro name.
 pub(crate) const OA_MACRO_REQ_BODY_JSON: &str = "request_body_json";
 
@@ -129,6 +186,9 @@ pub(crate) const OA_MACRO_REQ_BODY_JSON_RES: &str = "request_body_json_result";
 
 /// Response status code macro name.
 pub(crate) const OA_MACRO_RESP_STATUS: &str = "response_status_code";
+
+/// Response header macro name.
+pub(crate) const OA_MACRO_RESP_HEADER: &str = "response_header";
 
 /// Lowercase HTTP method `post`.
 pub(crate) const OA_HTTP_POST: &str = "post";
@@ -144,6 +204,12 @@ pub(crate) const OA_HTTP_HEAD: &str = "head";
 
 /// Lowercase HTTP method `options`.
 pub(crate) const OA_HTTP_OPTIONS: &str = "options";
+
+/// Lowercase HTTP method `connect`.
+pub(crate) const OA_HTTP_CONNECT: &str = "connect";
+
+/// Lowercase HTTP method `trace`.
+pub(crate) const OA_HTTP_TRACE: &str = "trace";
 
 /// Default HTTP 201 Created description.
 pub(crate) const OA_DESC_CREATED: &str = "Created";

@@ -46,6 +46,18 @@ pub(crate) fn methods_macro(
         Ok(methods) => methods,
         Err(err) => return err.to_compile_error(),
     };
+    if methods.methods.len() == 1 {
+        let only_method: &Ident = &methods.methods[0];
+        let method_str: String = only_method.to_string();
+        let check_fn: Ident = Ident::new(&format!("is_{method_str}"), only_method.span());
+        return inject(position, item, |context: &Ident, _: &Ident| {
+            quote! {
+                if !#context.get_request().get_method().#check_fn() {
+                    return ::hyperlane::Status::Continue;
+                }
+            }
+        });
+    }
     let method_checks: Vec<proc_macro2::TokenStream> = methods
         .methods
         .iter()

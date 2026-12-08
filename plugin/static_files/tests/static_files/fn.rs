@@ -172,6 +172,27 @@ fn test_resolve_safe_path_and_join_validated_safe_path() {
 #[test]
 fn test_mime_for_path_and_fast_web_mime() {
     assert_eq!(mime_for_path(Path::new("README")), APPLICATION_OCTET_STREAM);
+    assert_eq!(mime_for_path(Path::new("///")), APPLICATION_OCTET_STREAM);
+    assert_eq!(
+        mime_for_path(Path::new("dir/file")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        mime_for_path(Path::new("dir/a.js/")),
+        APPLICATION_JAVASCRIPT
+    );
+    assert_eq!(
+        mime_for_path(Path::new(".gitignore")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        mime_for_path(Path::new("dir/.env")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        mime_for_path(Path::new(OsStr::from_bytes(b"a.\xff"))),
+        APPLICATION_OCTET_STREAM
+    );
     assert_eq!(
         mime_for_path(Path::new("trailing.")),
         APPLICATION_OCTET_STREAM
@@ -206,8 +227,12 @@ fn test_mime_for_path_and_fast_web_mime() {
     }
     assert_eq!(mime_for_path(Path::new("a.woff2")), FONT_WOFF2);
     assert_eq!(fast_web_mime(b"rs"), None);
+    assert_eq!(fast_web_mime(b"jx"), None);
     assert_eq!(fast_web_mime(b"bmp"), None);
+    assert_eq!(fast_web_mime(b"mp\x14"), None);
+    assert_eq!(fast_web_mime(b"mp\x13"), None);
     assert_eq!(fast_web_mime(b"atom"), None);
+    assert_eq!(fast_web_mime(b"woff9"), None);
     assert_eq!(fast_web_mime(b"hello"), None);
     assert_eq!(fast_web_mime(b"c"), None);
     assert_eq!(fast_web_mime(b"custom"), None);
@@ -242,10 +267,24 @@ fn test_if_none_match_range_and_formatting_helpers() {
     assert_eq!(parse_byte_range("bytes=2-99", 10), Some((2, 9)));
     assert_eq!(parse_byte_range("bytes=2-abc", 10), None);
     assert_eq!(parse_byte_range("bytes=7-3", 10), None);
-    assert_eq!(parse_ascii_usize(b""), None);
-    assert_eq!(parse_ascii_usize(b"1a"), None);
-    assert_eq!(parse_ascii_usize(b"999999999999999999999999999"), None);
-    assert_eq!(parse_ascii_usize(b"42"), Some(42));
+    assert_eq!(
+        parse_byte_range("bytes=999999999999999999999999999-1", 10),
+        None
+    );
+    assert_eq!(
+        parse_byte_range("bytes=0-999999999999999999999999999", 10),
+        None
+    );
+    assert_eq!(
+        parse_byte_range("bytes=-999999999999999999999999999", 10),
+        None
+    );
+    assert_eq!(parse_byte_range("bytes=-", 10), None);
+    assert_eq!(parse_byte_range("bytes=  0 - 4 ", 10), Some((0, 4)));
+    assert_eq!(parse_byte_range("bytes=\t-4\t", 10), Some((6, 9)));
+    assert_eq!(parse_byte_range(" \tbytes=0-4\t ", 10), Some((0, 4)));
+    assert_eq!(parse_byte_range("   ", 10), None);
+    assert_eq!(parse_byte_range("bytes=", 10), None);
     let mut hex_buf: [u8; 32] = [0u8; 32];
     let pos0: usize = write_hex_u64_compact(0, &mut hex_buf, 0);
     assert_eq!(&hex_buf[..pos0], b"0");

@@ -73,8 +73,14 @@ fn test_metrics_formatting_auth_atomic_f64_and_started_at_helpers() {
     push_i64_nl(-7, &mut out);
     push_i64_nl(5, &mut out);
     push_f64_nl(0.0, &mut out);
+    push_f64_nl(240.0, &mut out);
+    push_f64_nl(-1.0, &mut out);
     push_f64_nl(1.25, &mut out);
-    assert_eq!(out, "0\n99\n100\n12345\n-7\n5\n0\n1.25\n");
+    push_f64_nl(1e20, &mut out);
+    assert_eq!(
+        out,
+        "0\n99\n100\n12345\n-7\n5\n0\n240\n-1\n1.25\n100000000000000000000\n"
+    );
     assert!(!constant_time_eq(b"a", b"ab"));
     assert!(!constant_time_eq(b"ab", b"ac"));
     assert!(constant_time_eq(b"abc", b"abc"));

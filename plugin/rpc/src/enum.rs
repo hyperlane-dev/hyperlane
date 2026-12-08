@@ -63,6 +63,21 @@ pub(crate) enum CompactRpcBody {
     StaticError(&'static [u8]),
 }
 
+/// Storage backing [`crate::InlineRpcFuture`]: stack-inline for small futures, heap-boxed fallback otherwise.
+pub(crate) enum InlineRpcFutureStorage {
+    /// Future stored inline in 128-byte aligned storage with monomorphized poll/drop hooks.
+    Inline {
+        /// Aligned inline byte storage holding the concrete future.
+        buf: [MaybeUninit<u64>; INLINE_FUT_WORDS],
+        /// Monomorphized `Future::poll` trampoline.
+        poll_fn: unsafe fn(*mut u8, &mut task::Context<'_>) -> Poll<Result<Value, RpcError>>,
+        /// Monomorphized `ptr::drop_in_place` trampoline.
+        drop_fn: unsafe fn(*mut u8),
+    },
+    /// Heap-boxed fallback for futures larger or more aligned than inline storage.
+    Heap(RpcFuture),
+}
+
 /// Internal per-item batch execution slot avoiding `tokio::spawn` overhead.
 pub(crate) enum BatchDispatchSlot {
     /// Immediately resolved static response (for example validation or method-not-found error).

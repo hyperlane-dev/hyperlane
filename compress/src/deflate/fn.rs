@@ -32,6 +32,13 @@ fn compress_raw_with_state(compressor: &mut flate2::Compress, data: &[u8], out: 
 /// - `&[u8]` - The uncompressed input bytes.
 /// - `&mut Vec<u8>` - The destination buffer to append compressed bytes into.
 pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) {
+    if data.len() <= DEFLATE_FAST_MAX_BYTES {
+        DEFLATE_FAST_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
+            let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
+            compress_raw_with_state(&mut compressor, data, out);
+        });
+        return;
+    }
     DEFLATE_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
         let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
         compress_raw_with_state(&mut compressor, data, out);

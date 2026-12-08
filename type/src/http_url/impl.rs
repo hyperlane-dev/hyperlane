@@ -42,6 +42,7 @@ impl From<ParseError> for HttpUrlError {
     }
 }
 
+/// Inherent implementation of [`HttpUrlComponents`].
 impl HttpUrlComponents {
     /// Parses a URL string into its components.
     ///
@@ -59,7 +60,11 @@ impl HttpUrlComponents {
     where
         U: AsRef<str>,
     {
-        let parsed_url: Url = Url::parse(url.as_ref())?;
+        let raw: &str = url.as_ref();
+        if let Some(fast) = try_parse_fast_http_url(raw) {
+            return Ok(fast);
+        }
+        let parsed_url: Url = Url::parse(raw)?;
         let protocol: String = parsed_url.scheme().to_string();
         let res: Self = Self {
             protocol,

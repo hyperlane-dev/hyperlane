@@ -103,5 +103,20 @@ pub(crate) const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 /// SplitMix64 first mixing multiplier.
 pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 
+/// SWAR per-byte high-bit mask (`0x80` replicated across 8 lanes).
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR replicated ASCII `'0'` byte (`0x30`) across 8 lanes.
+pub(crate) const SWAR_ASCII_ZERO: u64 = 0x3030_3030_3030_3030;
+
+/// SWAR replicated `0x80 | b'9'` (`0xB9`) across 8 lanes for borrow-free upper-bound digit check.
+pub(crate) const SWAR_HI_NINE: u64 = 0xB9B9_B9B9_B9B9_B9B9;
+
+/// SWAR replicated ASCII `'a'` byte (`0x61`) across 8 lanes.
+pub(crate) const SWAR_ASCII_LOWER_A: u64 = 0x6161_6161_6161_6161;
+
+/// SWAR replicated `0x80 | b'f'` (`0xE6`) across 8 lanes for borrow-free upper-bound hex check.
+pub(crate) const SWAR_HI_LOWER_F: u64 = 0xE6E6_E6E6_E6E6_E6E6;
+
 /// SplitMix64 second mixing multiplier.
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;

@@ -123,6 +123,32 @@ pub(crate) fn cache_shard_index(key: &str) -> usize {
     ((hash ^ (hash >> 32)) as usize) & (CACHE_SHARD_COUNT - 1)
 }
 
+/// Looks up `key` inside a shard map, bypassing `XxHash3_64` when the shard holds a single entry.
+///
+/// # Arguments
+///
+/// - `&'a HashMapXxHash3_64<String, Arc<CacheEntry>>` - Locked shard table.
+/// - `&str` - Cache key to locate.
+///
+/// # Returns
+///
+/// - `Option<&'a Arc<CacheEntry>>` - Matching cache entry reference, if present.
+#[inline(always)]
+pub(crate) fn shard_map_get<'a>(
+    map: &'a HashMapXxHash3_64<String, Arc<CacheEntry>>,
+    key: &str,
+) -> Option<&'a Arc<CacheEntry>> {
+    if map.len() == 1 {
+        for (k, v) in map {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    map.get(key)
+}
+
 /// Lazily builds pre-formatted HTTP/1.1 wire fragments for a [`CachedValue`] matching `Response::build()`.
 ///
 /// # Arguments

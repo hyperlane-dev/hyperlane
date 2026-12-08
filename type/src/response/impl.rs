@@ -125,7 +125,9 @@ impl Response {
         let val_len: usize = val_bytes.len();
         let total: usize = key_len + 1 + val_len + 2;
         let base: usize = response_bytes.len();
-        response_bytes.reserve(total);
+        if response_bytes.capacity() - base < total {
+            response_bytes.reserve(total);
+        }
         // SAFETY: `response_bytes` has at least `total` spare bytes after `base`;
         // all four segments are contiguous and non-overlapping.
         unsafe {
@@ -139,6 +141,68 @@ impl Response {
             dst.write(b'\r');
             dst.add(1).write(b'\n');
             response_bytes.set_len(base + total);
+        }
+    }
+
+    /// Writes a single header value into a recycled deque, reusing its first string buffer when present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut VecDeque<String>` - Recycled value deque to reset to one element.
+    /// - `&str` - Header value text to store.
+    #[inline(always)]
+    fn write_single_header_value(values: &mut VecDeque<String>, value: &str) {
+        if values.len() == 1 {
+            values[0].clear();
+            values[0].push_str(value);
+        } else {
+            values.truncate(1);
+            if let Some(slot) = values.front_mut() {
+                slot.clear();
+                slot.push_str(value);
+            } else {
+                values.push_back(value.to_owned());
+            }
+        }
+    }
+
+    /// Appends the serialized HTTP status line into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination wire buffer.
+    /// - `usize` - Response HTTP status code.
+    /// - `bool` - Whether status code is `200` with reason phrase `OK`.
+    #[inline(always)]
+    fn write_status_line_into(&self, out: &mut Vec<u8>, status_code: usize, is_default_ok: bool) {
+        let fast_status_line: Option<&[u8]> = if is_default_ok {
+            match self.get_version() {
+                HttpVersion::Http1_1 => Some(FAST_HTTP11_200_LINE),
+                HttpVersion::Http2 => Some(FAST_HTTP2_200_LINE),
+                HttpVersion::Http3 => Some(FAST_HTTP3_200_LINE),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(status_line) = fast_status_line {
+            out.extend_from_slice(status_line);
+        } else {
+            let raw_version: &str = self.get_version().as_str();
+            let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
+                || Self::is_valid_http_version(raw_version)
+            {
+                raw_version
+            } else {
+                HTTP_VERSION_1_1
+            };
+            out.extend_from_slice(version_str.as_bytes());
+            out.push(b' ');
+            let mut code: [u8; B_20] = [0; B_20];
+            out.extend_from_slice(render_length(status_code, &mut code).as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(self.get_reason_phrase().as_bytes());
+            out.extend_from_slice(HTTP_BR.as_bytes());
         }
     }
 
@@ -429,10 +493,29 @@ impl Response {
     /// - `bool` - `true` if every byte is a valid HTTP token character.
     #[inline(always)]
     fn is_valid_header_name(key: &str) -> bool {
-        !key.is_empty()
-            && key
-                .bytes()
-                .all(|byte: u8| HTTP_HEADER_TOKEN_TABLE[byte as usize])
+        let bytes: &[u8] = key.as_bytes();
+        let len: usize = bytes.len();
+        if len == 0 {
+            return false;
+        }
+        let mut idx: usize = 0;
+        while idx + 4 <= len {
+            let ok: bool = HTTP_HEADER_TOKEN_TABLE[bytes[idx] as usize]
+                & HTTP_HEADER_TOKEN_TABLE[bytes[idx + 1] as usize]
+                & HTTP_HEADER_TOKEN_TABLE[bytes[idx + 2] as usize]
+                & HTTP_HEADER_TOKEN_TABLE[bytes[idx + 3] as usize];
+            if !ok {
+                return false;
+            }
+            idx += 4;
+        }
+        while idx < len {
+            if !HTTP_HEADER_TOKEN_TABLE[bytes[idx] as usize] {
+                return false;
+            }
+            idx += 1;
+        }
+        true
     }
 
     /// Validates whether a response header value or reason phrase contains no control bytes.
@@ -484,7 +567,8 @@ impl Response {
     /// - `bool` - `true` if the header is invalid or framing-controlled, `false` otherwise.
     #[inline(always)]
     fn should_skip_header(&self, key: &str) -> bool {
-        !Self::is_valid_header_name(key) || key.eq_ignore_ascii_case(CONTENT_LENGTH)
+        !Self::is_valid_header_name(key)
+            || (key.len() == CONTENT_LENGTH.len() && key.eq_ignore_ascii_case(CONTENT_LENGTH))
     }
 
     /// Sets a header in the response, replacing any existing values.
@@ -507,38 +591,19 @@ impl Response {
     {
         let key: &str = key.as_ref();
         let value: &str = value.as_ref();
-        if !self.get_headers().is_empty()
-            && let Some(values) = self.get_mut_headers().get_mut(key)
+        let headers: &mut ResponseHeaders = self.get_mut_headers();
+        if !headers.is_empty()
+            && let Some(existing) = headers.get_mut(key)
         {
-            values.truncate(1);
-            if let Some(slot) = values.front_mut() {
-                slot.clear();
-                slot.push_str(value);
-            } else {
-                values.push_back(value.to_owned());
-            }
+            Self::write_single_header_value(existing, value);
             return self;
         }
-        // A recycled entry carries the buffers of the name and of the value,
-        // so a response that sets the same headers over and over stops
-        // allocating for them.
         let (mut name, mut values): (String, VecDeque<String>) =
-            take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
+            take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
         name.clear();
         name.push_str(key);
-        // A recycled entry may carry the values of a header that was sent
-        // more than once. Those values belong to that header, so only the
-        // first one is kept and the rest are dropped.
-        while values.len() > 1 {
-            values.pop_back();
-        }
-        if let Some(slot) = values.front_mut() {
-            slot.clear();
-            slot.push_str(value);
-        } else {
-            values.push_back(value.to_owned());
-        }
-        self.get_mut_headers().insert(name, values);
+        Self::write_single_header_value(&mut values, value);
+        headers.insert(name, values);
         self
     }
 
@@ -600,40 +665,22 @@ impl Response {
                 let key: &str = raw_key.as_ref();
                 let value: &str = raw_value.as_ref();
                 if !Self::is_valid_header_name(key)
-                    || key.eq_ignore_ascii_case(CONTENT_LENGTH)
+                    || (key.len() == CONTENT_LENGTH.len()
+                        && key.eq_ignore_ascii_case(CONTENT_LENGTH))
                     || !Self::is_valid_header_value(value)
                 {
                     continue;
                 }
-                if !was_empty && let Some(values) = headers.get_mut(key) {
-                    values.truncate(1);
-                    if let Some(slot) = values.front_mut() {
-                        slot.clear();
-                        slot.push_str(value);
-                    } else {
-                        values.push_back(value.to_owned());
-                    }
+                if !was_empty && let Some(existing) = headers.get_mut(key) {
+                    Self::write_single_header_value(existing, value);
                     continue;
                 }
                 let (mut name, mut values): (String, VecDeque<String>) = pool
                     .pop()
-                    .unwrap_or_else(|| (String::new(), VecDeque::new()));
+                    .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
                 name.clear();
                 name.push_str(key);
-                if values.len() == 1 {
-                    values[0].clear();
-                    values[0].push_str(value);
-                } else {
-                    while values.len() > 1 {
-                        values.pop_back();
-                    }
-                    if let Some(slot) = values.front_mut() {
-                        slot.clear();
-                        slot.push_str(value);
-                    } else {
-                        values.push_back(value.to_owned());
-                    }
-                }
+                Self::write_single_header_value(&mut values, value);
                 headers.insert(name, values);
             }
         });
@@ -933,6 +980,52 @@ impl Response {
         out
     }
 
+    /// Appends a canonical `200 OK` response with default headers and empty custom header map into `out`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Pre-rendered status line and `content-length:` prefix bytes.
+    /// - `&mut Vec<u8>` - Destination wire buffer.
+    #[inline(always)]
+    fn write_fast_default_200_into(&self, prefix: &[u8], out: &mut Vec<u8>) {
+        let body_slice: &[u8] = self.get_body().as_slice();
+        let body_len: usize = body_slice.len();
+        let mut digits: [u8; B_20] = [0; B_20];
+        let digits_bytes: &[u8] = if body_len < 10 {
+            digits[0] = b'0' + body_len as u8;
+            &digits[..1]
+        } else if body_len < 100 {
+            digits[0] = b'0' + (body_len / 10) as u8;
+            digits[1] = b'0' + (body_len % 10) as u8;
+            &digits[..2]
+        } else {
+            render_length(body_len, &mut digits).as_bytes()
+        };
+        let prefix_len: usize = prefix.len();
+        let digits_len: usize = digits_bytes.len();
+        let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
+        let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
+        let base: usize = out.len();
+        if out.capacity() - base < total_size {
+            out.reserve(total_size);
+        }
+        // SAFETY: `out` has reserved at least `total_size` spare bytes after `base`;
+        // we copy four contiguous non-overlapping regions and advance length to `base + total_size`.
+        unsafe {
+            let mut dst: *mut u8 = out.as_mut_ptr().add(base);
+            ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix_len);
+            dst = dst.add(prefix_len);
+            ptr::copy_nonoverlapping(digits_bytes.as_ptr(), dst, digits_len);
+            dst = dst.add(digits_len);
+            ptr::copy_nonoverlapping(FAST_DEFAULT_HEADERS_SUFFIX.as_ptr(), dst, suffix_len);
+            dst = dst.add(suffix_len);
+            if body_len > 0 {
+                ptr::copy_nonoverlapping(body_slice.as_ptr(), dst, body_len);
+            }
+            out.set_len(base + total_size);
+        }
+    }
+
     /// Appends the full HTTP response wire bytes directly into `out`.
     ///
     /// Unlike [`Response::build`], this avoids allocating a new byte vector and
@@ -942,8 +1035,16 @@ impl Response {
     /// # Arguments
     ///
     /// - `&mut Vec<u8>` - Destination byte buffer to append wire bytes to.
-    #[inline]
+    #[inline(always)]
     pub fn build_into(&mut self, out: &mut Vec<u8>) {
+        if self.get_headers().is_empty()
+            && self.get_status_code() == HttpStatus::Ok.code()
+            && self.get_reason_phrase().as_str() == OK
+            && matches!(self.get_version(), HttpVersion::Http1_1)
+        {
+            self.write_fast_default_200_into(FAST_HTTP11_200_CL_PREFIX, out);
+            return;
+        }
         Self::build_wire_into::<true, false>(self, out);
     }
 
@@ -1005,10 +1106,21 @@ impl Response {
             && status_code != HttpStatus::ResetContent.code()
             && status_code != HttpStatus::NotModified.code()
         {
-            let content_type: &str = default_content_type();
-            let body_len: usize = self.get_body().len();
+            let body_slice: &[u8] = self.get_body().as_slice();
+            let body_len: usize = body_slice.len();
             let mut digits: [u8; B_20] = [0; B_20];
-            let rendered_len: &str = render_length(body_len, &mut digits);
+            let rendered_len: &str = if body_len < 10 {
+                digits[0] = b'0' + body_len as u8;
+                // SAFETY: `digits[0]` is an ASCII digit `'0'..='9'`.
+                unsafe { str::from_utf8_unchecked(&digits[..1]) }
+            } else if body_len < 100 {
+                digits[0] = b'0' + (body_len / 10) as u8;
+                digits[1] = b'0' + (body_len % 10) as u8;
+                // SAFETY: `digits[..2]` are ASCII digits `'0'..='9'`.
+                unsafe { str::from_utf8_unchecked(&digits[..2]) }
+            } else {
+                render_length(body_len, &mut digits)
+            };
             let fast_prefix: Option<&[u8]> = if is_default_ok {
                 match self.get_version() {
                     HttpVersion::Http1_1 => Some(FAST_HTTP11_200_CL_PREFIX),
@@ -1019,7 +1131,6 @@ impl Response {
             } else {
                 None
             };
-            let body_slice: &[u8] = self.get_body().as_slice();
             if let Some(prefix) = fast_prefix {
                 let prefix_len: usize = prefix.len();
                 let digits_bytes: &[u8] = rendered_len.as_bytes();
@@ -1027,7 +1138,9 @@ impl Response {
                 let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
                 let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
                 let base: usize = out.len();
-                out.reserve(total_size);
+                if out.capacity() - base < total_size {
+                    out.reserve(total_size);
+                }
                 // SAFETY: `out` has reserved at least `total_size` spare bytes after `base`;
                 // we copy four contiguous non-overlapping regions and advance length to `base + total_size`.
                 unsafe {
@@ -1064,7 +1177,9 @@ impl Response {
                     + rendered_len.len()
                     + FAST_DEFAULT_HEADERS_SUFFIX.len()
                     + body_len;
-                out.reserve(total_size);
+                if out.capacity() - out.len() < total_size {
+                    out.reserve(total_size);
+                }
                 out.extend_from_slice(version_str.as_bytes());
                 out.push(b' ');
                 out.extend_from_slice(rendered_code.as_bytes());
@@ -1076,9 +1191,166 @@ impl Response {
                 out.extend_from_slice(body_slice);
             }
             if POPULATE_HEADERS {
+                let content_type: &str = default_content_type();
                 self.populate_default_headers_batch(content_type, rendered_len);
             }
             return;
+        }
+        let is_bodyless: bool = (100..=199).contains(&status_code)
+            || status_code == HttpStatus::NoContent.code()
+            || status_code == HttpStatus::ResetContent.code()
+            || status_code == HttpStatus::NotModified.code();
+        if INCLUDE_BODY && !POPULATE_HEADERS && !is_bodyless {
+            let out_base: usize = out.len();
+            let est_reserve: usize =
+                self.get_headers().len() * B_64 + B_128 + self.get_body().len();
+            if out.capacity() - out_base < est_reserve {
+                out.reserve(est_reserve);
+            }
+            self.write_status_line_into(out, status_code, is_default_ok);
+            let mut has_connection: bool = false;
+            let mut has_content_type: bool = false;
+            let mut is_event_stream: bool = false;
+            let mut has_transfer_encoding: bool = false;
+            let mut compress_type: Option<Compress> = None;
+            let mut saw_content_length: bool = false;
+            for (name, values) in self.get_headers() {
+                let name_len: usize = name.len();
+                if name_len == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+                    saw_content_length = true;
+                    break;
+                }
+                if values.is_empty() {
+                    continue;
+                }
+                let known_valid: bool = match name_len {
+                    10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                        has_connection = true;
+                        true
+                    }
+                    12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
+                        has_content_type = true;
+                        let value: &String = &values[values.len() - 1];
+                        is_event_stream = value.len() >= TEXT_EVENT_STREAM.len()
+                            && value
+                                .split(SEMICOLON)
+                                .next()
+                                .unwrap_or(EMPTY_STR)
+                                .trim()
+                                .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+                        true
+                    }
+                    16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                        compress_type = values
+                            .back()
+                            .map(|value: &String| value.parse::<Compress>().unwrap_or_default());
+                        true
+                    }
+                    17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
+                        has_transfer_encoding = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if !known_valid && !Self::is_valid_header_name(name) {
+                    continue;
+                }
+                for header_value in values.iter() {
+                    if Self::is_valid_header_value(header_value) {
+                        Self::push_header(out, name, header_value);
+                    }
+                }
+            }
+            if !saw_content_length {
+                let mut compressed_body: Option<Vec<u8>> = None;
+                if let Some(encoding) = compress_type
+                    && !encoding.is_unknown()
+                {
+                    let mut buf: Vec<u8> = take_compress_buffer();
+                    let _: bool = encoding.encode_into(self.get_body(), &mut buf);
+                    compressed_body = Some(buf);
+                }
+                let body: &[u8] = compressed_body
+                    .as_deref()
+                    .unwrap_or_else(|| self.get_body().as_slice());
+                let mut extra_len: usize = HTTP_BR.len() + body.len();
+                if !has_connection {
+                    extra_len += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+                }
+                if !has_content_type {
+                    extra_len += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+                }
+                let emit_cl: bool = !has_transfer_encoding && !is_event_stream;
+                let mut cl_digits: [u8; B_20] = [0; B_20];
+                let rendered_cl: &[u8] = if emit_cl && !body.is_empty() {
+                    render_length(body.len(), &mut cl_digits).as_bytes()
+                } else {
+                    &[]
+                };
+                if emit_cl {
+                    extra_len += if body.is_empty() {
+                        FAST_CONTENT_LENGTH_ZERO_LINE.len()
+                    } else {
+                        FAST_CONTENT_LENGTH_PREFIX.len() + rendered_cl.len() + HTTP_BR.len()
+                    };
+                }
+                let base: usize = out.len();
+                if out.capacity() - base < extra_len {
+                    out.reserve(extra_len);
+                }
+                // SAFETY: `out` has at least `extra_len` spare bytes after `base`;
+                // each copied segment is disjoint and their lengths sum to `extra_len`.
+                unsafe {
+                    let mut dst: *mut u8 = out.as_mut_ptr().add(base);
+                    if !has_connection {
+                        let n: usize = FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+                        ptr::copy_nonoverlapping(FAST_CONNECTION_KEEP_ALIVE_LINE.as_ptr(), dst, n);
+                        dst = dst.add(n);
+                    }
+                    if !has_content_type {
+                        let n: usize = FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+                        ptr::copy_nonoverlapping(FAST_DEFAULT_CONTENT_TYPE_LINE.as_ptr(), dst, n);
+                        dst = dst.add(n);
+                    }
+                    if emit_cl {
+                        if body.is_empty() {
+                            let n: usize = FAST_CONTENT_LENGTH_ZERO_LINE.len();
+                            ptr::copy_nonoverlapping(
+                                FAST_CONTENT_LENGTH_ZERO_LINE.as_ptr(),
+                                dst,
+                                n,
+                            );
+                            dst = dst.add(n);
+                        } else {
+                            let p_len: usize = FAST_CONTENT_LENGTH_PREFIX.len();
+                            ptr::copy_nonoverlapping(
+                                FAST_CONTENT_LENGTH_PREFIX.as_ptr(),
+                                dst,
+                                p_len,
+                            );
+                            dst = dst.add(p_len);
+                            let d_len: usize = rendered_cl.len();
+                            ptr::copy_nonoverlapping(rendered_cl.as_ptr(), dst, d_len);
+                            dst = dst.add(d_len);
+                            dst.write(b'\r');
+                            dst.add(1).write(b'\n');
+                            dst = dst.add(2);
+                        }
+                    }
+                    dst.write(b'\r');
+                    dst.add(1).write(b'\n');
+                    dst = dst.add(2);
+                    if !body.is_empty() {
+                        ptr::copy_nonoverlapping(body.as_ptr(), dst, body.len());
+                    }
+                    out.set_len(base + extra_len);
+                }
+                if let Some(buf) = compressed_body {
+                    return_compress_buffer(buf);
+                }
+                return;
+            }
+            out.truncate(out_base);
         }
         let mut has_connection: bool = false;
         let mut has_content_type: bool = false;
@@ -1126,10 +1398,6 @@ impl Response {
                 _ => {}
             }
         }
-        let is_bodyless: bool = (100..=199).contains(&status_code)
-            || status_code == HttpStatus::NoContent.code()
-            || status_code == HttpStatus::ResetContent.code()
-            || status_code == HttpStatus::NotModified.code();
         let mut compressed_body: Option<Vec<u8>> = None;
         let mut emit_content_length: Option<usize> = None;
         let mut skip_wire_cl: bool = false;
@@ -1259,35 +1527,7 @@ impl Response {
             + existing_headers_bytes
             + extra_default_bytes;
         out.reserve(head_size + body.len());
-        let fast_status_line: Option<&[u8]> = if is_default_ok {
-            match self.get_version() {
-                HttpVersion::Http1_1 => Some(FAST_HTTP11_200_LINE),
-                HttpVersion::Http2 => Some(FAST_HTTP2_200_LINE),
-                HttpVersion::Http3 => Some(FAST_HTTP3_200_LINE),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(status_line) = fast_status_line {
-            out.extend_from_slice(status_line);
-        } else {
-            let raw_version: &str = self.get_version().as_str();
-            let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
-                || Self::is_valid_http_version(raw_version)
-            {
-                raw_version
-            } else {
-                HTTP_VERSION_1_1
-            };
-            out.extend_from_slice(version_str.as_bytes());
-            out.push(b' ');
-            let mut code: [u8; B_20] = [0; B_20];
-            out.extend_from_slice(render_length(status_code, &mut code).as_bytes());
-            out.push(b' ');
-            out.extend_from_slice(self.get_reason_phrase().as_bytes());
-            out.extend_from_slice(HTTP_BR.as_bytes());
-        }
+        self.write_status_line_into(out, status_code, is_default_ok);
         for (header_key, header_values) in self.get_headers().iter() {
             if !POPULATE_HEADERS {
                 if skip_wire_cl

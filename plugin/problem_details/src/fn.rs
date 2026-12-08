@@ -159,12 +159,19 @@ pub(crate) fn write_problem_json_into(parts: &ProblemJsonParts<'_>, out: &mut Ve
     if type_base.is_none()
         && problem_type == ABOUT_BLANK_TYPE
         && detail.is_none()
-        && instance.is_none()
         && !has_extensions
         && title == default_title_for_status(status)
         && let Some(template) = default_template_for_status(status)
     {
-        out.extend_from_slice(template);
+        if let Some(instance_bytes) = instance {
+            out.reserve(template.len() + JSON_INSTANCE_KEY.len() + instance_bytes.len() + 3);
+            out.extend_from_slice(&template[..template.len() - 1]);
+            out.extend_from_slice(JSON_INSTANCE_KEY);
+            write_json_quoted(instance_bytes, out);
+            out.push(BYTE_RBRACE);
+        } else {
+            out.extend_from_slice(template);
+        }
         return;
     }
     let type_est: usize = match type_base {

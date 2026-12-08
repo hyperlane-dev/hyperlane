@@ -30,7 +30,7 @@ use std::{
     future::Future,
     pin::Pin,
     process,
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},

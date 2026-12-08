@@ -108,13 +108,15 @@ fn test_env_parser_errors_escaping_interpolation_and_config_branches() {
         parse_double_quoted("a\\n\\r\\t\\\"\\\\\\q\"", 1).unwrap(),
         "a\n\r\t\"\\\\q"
     );
-    let parsed_map: BTreeMap<String, String> =
-        parse_dotenv("\n# comment\nexport A=1 # inline\nB='single'\nC=\"${A}\\t2\"\nD=${A}\n")
-            .unwrap();
+    let parsed_map: BTreeMap<String, String> = parse_dotenv(
+        "\n# comment\nexport A=1 # inline\nB='single'\nC=\"${A}\\t2\"\nD=${A}\nE=a#b\n",
+    )
+    .unwrap();
     assert_eq!(parsed_map.get("A").map(String::as_str), Some("1"));
     assert_eq!(parsed_map.get("B").map(String::as_str), Some("single"));
     assert_eq!(parsed_map.get("C").map(String::as_str), Some("1\t2"));
     assert_eq!(parsed_map.get("D").map(String::as_str), Some("1"));
+    assert_eq!(parsed_map.get("E").map(String::as_str), Some("a#b"));
     assert!(parse_dotenv("NO_EQUALS").is_err());
     assert!(parse_dotenv("1INVALID=1").is_err());
     assert!(parse_dotenv("SQ='unclosed").is_err());

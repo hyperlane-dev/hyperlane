@@ -395,6 +395,14 @@ fn test_webhook_scalar_sha256_streaming_and_helpers() {
     hasher.write(&[1u8, 2u8, 3u8]);
     assert_eq!(hasher.finish(), 0x010203u64);
     let key: HmacSha256Key = HmacSha256Key::new(b"secret");
+    assert_eq!(
+        hmac_sha256(b"cache-k1", b"m"),
+        hmac_sha256(b"cache-k1", b"m")
+    );
+    assert_ne!(
+        hmac_sha256(b"cache-k1", b"m"),
+        hmac_sha256(b"cache-k2", b"m")
+    );
     assert!(format!("{key:?}").contains(DEBUG_REDACTED));
     let sec: WebhookSecret = WebhookSecret::new("k1", b"secret".to_vec());
     assert!(format!("{sec:?}").contains(DEBUG_REDACTED));

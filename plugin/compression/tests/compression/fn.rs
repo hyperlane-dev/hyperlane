@@ -424,3 +424,95 @@ async fn test_compression_hooks_uninitialized_and_initialized() {
     drop(client);
     drop(listener);
 }
+
+#[test]
+fn test_compression_single_and_multi_header_fast_paths() {
+    let plugin: CompressionPlugin =
+        CompressionPlugin::new(CompressionConfig::default().with_min_body_bytes(4));
+    let mut ctx_single_ce: Context = Context::default();
+    put_req_header(ctx_single_ce.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_ce
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_ENCODING, "gzip")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_single_ce));
+    let mut ctx_single_cc: Context = Context::default();
+    put_req_header(ctx_single_cc.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_cc
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL, "no-transform")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_single_cc));
+    let mut ctx_single_cc_ok: Context = Context::default();
+    put_req_header(ctx_single_cc_ok.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_cc_ok
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL, "public")
+        .set_body(b"hello world");
+    assert!(plugin.apply_response_compression(&mut ctx_single_cc_ok));
+    let mut ctx_single_vary: Context = Context::default();
+    put_req_header(ctx_single_vary.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_single_vary
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(VARY, "Origin")
+        .set_body(b"hello world");
+    assert!(plugin.apply_response_compression(&mut ctx_single_vary));
+    let mut ctx_multi_ce: Context = Context::default();
+    put_req_header(ctx_multi_ce.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_ce.get_mut_request(), "x-extra", "1");
+    ctx_multi_ce
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_ENCODING, "gzip")
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_multi_ce));
+    let mut ctx_multi_cc: Context = Context::default();
+    put_req_header(ctx_multi_cc.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_cc.get_mut_request(), "x-extra", "1");
+    ctx_multi_cc
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CACHE_CONTROL, "no-transform")
+        .set_header(CONTENT_TYPE, "text/plain")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_multi_cc));
+    let mut ctx_multi_ct_skip: Context = Context::default();
+    put_req_header(ctx_multi_ct_skip.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_ct_skip.get_mut_request(), "x-extra", "1");
+    ctx_multi_ct_skip
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "image/png")
+        .set_header("x-extra", "1")
+        .set_body(b"hello world");
+    assert!(!plugin.apply_response_compression(&mut ctx_multi_ct_skip));
+    let mut ctx_multi_ok: Context = Context::default();
+    put_req_header(ctx_multi_ok.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    put_req_header(ctx_multi_ok.get_mut_request(), "x-extra", "1");
+    ctx_multi_ok
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "application/xzip")
+        .set_header("x-extra", "1")
+        .set_body(b"hello world");
+    assert!(plugin.apply_response_compression(&mut ctx_multi_ok));
+    let mut ctx_no_skip: Context = Context::default();
+    put_req_header(ctx_no_skip.get_mut_request(), "x-only", "1");
+    ctx_no_skip
+        .get_mut_response()
+        .set_status_code(200)
+        .set_header(CONTENT_TYPE, "image/png")
+        .set_body(b"hello world");
+    let mut no_skip_cfg: CompressionConfig = CompressionConfig::default().with_min_body_bytes(4);
+    no_skip_cfg.set_skip_mime_prefixes(Vec::new());
+    let no_skip_plugin: CompressionPlugin = CompressionPlugin::new(no_skip_cfg);
+    assert!(!no_skip_plugin.apply_response_compression(&mut ctx_no_skip));
+    put_req_header(ctx_no_skip.get_mut_request(), ACCEPT_ENCODING, "gzip");
+    ctx_no_skip.get_mut_response().set_header("x-other", "1");
+    assert!(no_skip_plugin.apply_response_compression(&mut ctx_no_skip));
+}

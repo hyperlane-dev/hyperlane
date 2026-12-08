@@ -24,7 +24,7 @@ use std::{
     array::from_fn,
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::{File, Metadata, canonicalize, metadata},
     hash::{BuildHasherDefault, Hasher},
     io::{self, Read},

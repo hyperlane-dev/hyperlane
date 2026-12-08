@@ -74,9 +74,13 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
 #[inline]
 pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
-    let reserve_hint: usize = (data.len() >> 1)
-        .saturating_add(framing_overhead)
-        .max(framing_overhead.saturating_add(64));
+    let reserve_hint: usize = if data.len() <= 16_384 {
+        data.len().saturating_add(framing_overhead + 64)
+    } else {
+        (data.len() >> 1)
+            .saturating_add(framing_overhead)
+            .max(framing_overhead.saturating_add(64))
+    };
     out.reserve(reserve_hint);
     out.extend_from_slice(&GZIP_DEFAULT_HEADER);
     let mut crc: Crc = Crc::new();

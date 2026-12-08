@@ -63,6 +63,85 @@ pub(crate) fn find_cookie_slice<'a>(raw_cookie: &'a str, cookie_name: &str) -> O
     None
 }
 
+/// Resolves either a forced override variant or the sticky bucketing subject from `request` in one pass.
+///
+/// Bypasses `XxHash3_64` map hashing when `request` carries a single header.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&'a str` - Pre-fetched request path used as fallback subject.
+/// - `Option<&str>` - Optional lowercased override header name.
+/// - `&str` - Optional lowercased sticky bucketing header name.
+/// - `Option<&str>` - Optional sticky bucketing cookie name.
+///
+/// # Returns
+///
+/// - `(&'a str, bool)` - Tuple `(value, is_override)` where `is_override` is `true` for a forced override.
+#[inline(always)]
+pub(crate) fn resolve_canary_subject<'a>(
+    request: &'a Request,
+    path: &'a str,
+    override_header_lower: Option<&str>,
+    sticky_header_lower: &str,
+    sticky_cookie_name: Option<&str>,
+) -> (&'a str, bool) {
+    let headers: &RequestHeaders = request.get_headers();
+    let len: usize = headers.len();
+    if len == 0 {
+        return (path, false);
+    }
+    if len == 1 {
+        for (key, vals) in headers {
+            let Some(val) = vals.back() else {
+                return (path, false);
+            };
+            if override_header_lower == Some(key.as_str()) {
+                let trimmed: &'a str = val.trim_ascii();
+                if !trimmed.is_empty() {
+                    return (trimmed, true);
+                }
+            }
+            if !sticky_header_lower.is_empty() && key == sticky_header_lower {
+                return (val.trim_ascii(), false);
+            }
+            if let Some(cookie_name) = sticky_cookie_name
+                && key == COOKIE
+                && let Some(found) = find_cookie_slice(val, cookie_name)
+            {
+                return (found, false);
+            }
+        }
+        return (path, false);
+    }
+    if let Some(ov_header) = override_header_lower
+        && let Some(ov_val) = headers
+            .get(ov_header)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+    {
+        let trimmed: &'a str = ov_val.trim_ascii();
+        if !trimmed.is_empty() {
+            return (trimmed, true);
+        }
+    }
+    if !sticky_header_lower.is_empty()
+        && let Some(val) = headers
+            .get(sticky_header_lower)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+    {
+        return (val.trim_ascii(), false);
+    }
+    if let Some(cookie_name) = sticky_cookie_name
+        && let Some(raw_cookie) = headers
+            .get(COOKIE)
+            .and_then(|vals: &VecDeque<String>| vals.back())
+        && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
+    {
+        return (found, false);
+    }
+    (path, false)
+}
+
 /// Normalizes a path prefix by ensuring a leading `/` and trimming trailing `/`.
 ///
 /// # Arguments

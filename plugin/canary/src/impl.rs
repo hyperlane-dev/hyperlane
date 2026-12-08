@@ -320,44 +320,21 @@ impl CanaryPlugin {
         let path: &str = request.get_path();
         let rule_idx: usize = self.match_rule_idx(path)?;
         let rule: &CompiledExperiment = &rules[rule_idx];
-        let headers_empty: bool = request.get_headers().is_empty();
-        if !headers_empty
-            && let Some(ov_header) = override_header_lower
-            && let Some(ov_val) = request
-                .get_headers()
-                .get(ov_header.as_str())
-                .and_then(|vals: &VecDeque<String>| vals.back())
-        {
-            let trimmed: &str = ov_val.trim_ascii();
-            if !trimmed.is_empty() {
-                return Some(CanaryDecision {
-                    experiment: rule.name.clone(),
-                    variant: trimmed.to_owned(),
-                    bucket: 0,
-                    overridden: true,
-                });
-            }
+        let (subject, is_override): (&str, bool) = resolve_canary_subject(
+            request,
+            path,
+            override_header_lower.as_deref(),
+            sticky_header_lower.as_str(),
+            sticky_cookie_name.as_deref(),
+        );
+        if is_override {
+            return Some(CanaryDecision {
+                experiment: rule.name.clone(),
+                variant: subject.to_owned(),
+                bucket: 0,
+                overridden: true,
+            });
         }
-        let subject: &str = if headers_empty {
-            path
-        } else if !sticky_header_lower.is_empty()
-            && let Some(val) = request
-                .get_headers()
-                .get(sticky_header_lower.as_str())
-                .and_then(|vals: &VecDeque<String>| vals.back())
-        {
-            val.trim_ascii()
-        } else if let Some(cookie_name) = sticky_cookie_name
-            && let Some(raw_cookie) = request
-                .get_headers()
-                .get(COOKIE)
-                .and_then(|vals: &VecDeque<String>| vals.back())
-            && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
-        {
-            found
-        } else {
-            path
-        };
         let bucket: u16 = bucket_basis_points_prefixed(&rule.hash_prefix, subject);
         for (upper, variant_name) in rule.cumulative.iter() {
             if bucket < *upper {
@@ -399,52 +376,22 @@ impl CanaryPlugin {
             let path: &str = request.get_path();
             if let Some(rule_idx) = self.match_rule_idx(path) {
                 let rule: &CompiledExperiment = &rules[rule_idx];
-                let headers_empty: bool = request.get_headers().is_empty();
-                let override_trimmed: Option<&str> = if !headers_empty
-                    && let Some(ov_header) = override_header_lower
-                    && let Some(ov_val) = request
-                        .get_headers()
-                        .get(ov_header.as_str())
-                        .and_then(|vals: &VecDeque<String>| vals.back())
-                {
-                    let trimmed: &str = ov_val.trim_ascii();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    }
-                } else {
-                    None
-                };
-                if let Some(ov_str) = override_trimmed {
+                let (subject, is_override): (&str, bool) = resolve_canary_subject(
+                    request,
+                    path,
+                    override_header_lower.as_deref(),
+                    sticky_header_lower.as_str(),
+                    sticky_cookie_name.as_deref(),
+                );
+                if is_override {
                     Some(CanaryRuleMatch {
                         rule_idx,
                         arm_idx: None,
-                        override_variant: Some(ov_str.to_owned()),
+                        override_variant: Some(subject.to_owned()),
                         bucket: 0,
                         overridden: true,
                     })
                 } else {
-                    let subject: &str = if headers_empty {
-                        path
-                    } else if !sticky_header_lower.is_empty()
-                        && let Some(val) = request
-                            .get_headers()
-                            .get(sticky_header_lower.as_str())
-                            .and_then(|vals: &VecDeque<String>| vals.back())
-                    {
-                        val.trim_ascii()
-                    } else if let Some(cookie_name) = sticky_cookie_name
-                        && let Some(raw_cookie) = request
-                            .get_headers()
-                            .get(COOKIE)
-                            .and_then(|vals: &VecDeque<String>| vals.back())
-                        && let Some(found) = find_cookie_slice(raw_cookie, cookie_name)
-                    {
-                        found
-                    } else {
-                        path
-                    };
                     let bucket: u16 = bucket_basis_points_prefixed(&rule.hash_prefix, subject);
                     let mut arm_idx: Option<usize> = None;
                     for (idx, (upper, _)) in rule.cumulative.iter().enumerate() {

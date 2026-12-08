@@ -26,8 +26,9 @@ pub(crate) fn host_macro(
             .host_values
             .iter()
             .map(|host_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(host_value);
                 quote! {
-                    __hyperlane_host.eq_ignore_ascii_case(::std::convert::AsRef::<str>::as_ref(&(#host_value)))
+                    __hyperlane_host.eq_ignore_ascii_case(#value_ref)
                 }
             })
             .collect();
@@ -68,8 +69,9 @@ pub(crate) fn reject_host_macro(
             .host_values
             .iter()
             .map(|host_value: &Expr| {
+                let value_ref: proc_macro2::TokenStream = str_ref_expr_tokens(host_value);
                 quote! {
-                    __hyperlane_host.eq_ignore_ascii_case(::std::convert::AsRef::<str>::as_ref(&(#host_value)))
+                    __hyperlane_host.eq_ignore_ascii_case(#value_ref)
                 }
             })
             .collect();

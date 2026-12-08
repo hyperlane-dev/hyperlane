@@ -154,6 +154,10 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
     let mut prev: u8 = 0;
     let mut all_numeric_or_dot: bool = true;
     let mut last_label_start: usize = 0;
+    let mut ipv4_dots: u8 = 0;
+    let mut ipv4_val: u16 = 0;
+    let mut ipv4_digits: u8 = 0;
+    let mut ipv4_ok: bool = true;
     for (idx, &byte) in host_bytes.iter().enumerate() {
         let ok: bool = byte.is_ascii_lowercase()
             || byte.is_ascii_digit()
@@ -166,18 +170,33 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
             if prev == POINT_U8 || prev == HYPHEN_U8 {
                 return None;
             }
+            ipv4_dots = ipv4_dots.saturating_add(1);
+            ipv4_val = 0;
+            ipv4_digits = 0;
             last_label_start = idx + 1;
-        }
-        if byte == HYPHEN_U8 && prev == POINT_U8 {
-            return None;
-        }
-        if !byte.is_ascii_digit() && byte != POINT_U8 {
+        } else if byte == HYPHEN_U8 {
+            if prev == POINT_U8 {
+                return None;
+            }
+            all_numeric_or_dot = false;
+        } else if byte.is_ascii_digit() {
+            if ipv4_digits == 1 && ipv4_val == 0 {
+                ipv4_ok = false;
+            }
+            ipv4_val = ipv4_val
+                .saturating_mul(10)
+                .saturating_add(u16::from(byte - ZERO_STR_U8));
+            ipv4_digits = ipv4_digits.saturating_add(1);
+            if ipv4_digits > 3 || ipv4_val > 255 {
+                ipv4_ok = false;
+            }
+        } else {
             all_numeric_or_dot = false;
         }
         prev = byte;
     }
     if all_numeric_or_dot {
-        if host.parse::<Ipv4Addr>().is_err() {
+        if !ipv4_ok || ipv4_dots != 3 {
             return None;
         }
     } else if host_bytes[last_label_start].is_ascii_digit()

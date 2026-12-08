@@ -6,24 +6,84 @@ use super::*;
 ///
 /// - `&[u8]` - Source query bytes.
 /// - `&mut usize` - Current byte cursor advanced past trivia.
-#[inline]
+#[inline(always)]
 pub(crate) fn skip_trivia(src: &[u8], pos: &mut usize) {
-    while *pos < src.len() {
-        let b: u8 = src[*pos];
-        if b.is_ascii_whitespace() || b == b',' {
-            *pos += 1;
-        } else if b == b'#' {
-            *pos += 1;
-            while *pos < src.len() && src[*pos] != b'\n' {
-                *pos += 1;
+    let mut i: usize = *pos;
+    let len: usize = src.len();
+    while i < len {
+        let kind: u8 = GRAPHQL_TRIVIA_LUT[src[i] as usize];
+        if kind == 1 {
+            i += 1;
+        } else if kind == 2 {
+            i += 1;
+            while i < len && src[i] != b'\n' {
+                i += 1;
             }
         } else {
             break;
         }
     }
+    *pos = i;
 }
 
-/// Parses a GraphQL identifier (`[_A-Za-z][_0-9A-Za-z]*`).
+/// Parses a GraphQL identifier (`[_A-Za-z][_0-9A-Za-z]*`) starting at the current cursor without skipping trivia.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Source query bytes positioned at the candidate identifier start.
+/// - `&mut usize` - Current byte cursor.
+///
+/// # Returns
+///
+/// - `Option<&'a [u8]>` - Parsed ASCII identifier bytes, if present at cursor.
+#[inline(always)]
+pub(crate) fn parse_ident_bytes_at<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let start: usize = *pos;
+    let len: usize = src.len();
+    if start >= len || !GRAPHQL_IDENT_START_LUT[src[start] as usize] {
+        return None;
+    }
+    let mut end: usize = start + 1;
+    while end < len && GRAPHQL_IDENT_CONT_LUT[src[end] as usize] {
+        end += 1;
+    }
+    *pos = end;
+    Some(&src[start..end])
+}
+
+/// Parses a GraphQL identifier (`[_A-Za-z][_0-9A-Za-z]*`) as a zero-copy ASCII byte slice.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Source query bytes.
+/// - `&mut usize` - Current byte cursor.
+///
+/// # Returns
+///
+/// - `Option<&'a [u8]>` - Parsed ASCII identifier bytes, if present at cursor.
+#[inline(always)]
+pub(crate) fn parse_ident_bytes<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    skip_trivia(src, pos);
+    parse_ident_bytes_at(src, pos)
+}
+
+/// Parses a GraphQL identifier (`[_A-Za-z][_0-9A-Za-z]*`) into an owned `String` without skipping trivia.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source query bytes positioned at the candidate identifier start.
+/// - `&mut usize` - Current byte cursor.
+///
+/// # Returns
+///
+/// - `Option<String>` - Parsed identifier, if present at cursor.
+#[inline(always)]
+pub(crate) fn parse_ident_at(src: &[u8], pos: &mut usize) -> Option<String> {
+    parse_ident_bytes_at(src, pos)
+        .map(|bytes: &[u8]| unsafe { String::from_utf8_unchecked(bytes.to_vec()) })
+}
+
+/// Parses a GraphQL identifier (`[_A-Za-z][_0-9A-Za-z]*`) into an owned `String`.
 ///
 /// # Arguments
 ///
@@ -33,21 +93,10 @@ pub(crate) fn skip_trivia(src: &[u8], pos: &mut usize) {
 /// # Returns
 ///
 /// - `Option<String>` - Parsed identifier, if present at cursor.
+#[inline]
 pub(crate) fn parse_ident(src: &[u8], pos: &mut usize) -> Option<String> {
     skip_trivia(src, pos);
-    let start: usize = *pos;
-    if start >= src.len() {
-        return None;
-    }
-    let first: u8 = src[start];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    *pos += 1;
-    while *pos < src.len() && (src[*pos].is_ascii_alphanumeric() || src[*pos] == b'_') {
-        *pos += 1;
-    }
-    from_utf8(&src[start..*pos]).ok().map(str::to_owned)
+    parse_ident_at(src, pos)
 }
 
 /// Returns a shared immutable empty GraphQL variables map without allocating.
@@ -133,58 +182,27 @@ pub(crate) fn resolve_cached_arg(val: &CachedArgValue, vars: &Map<String, Value>
     }
 }
 
-/// Materializes a [`CachedFieldSelection`] into a public [`FieldSelection`] with resolved variables.
+/// Parses a GraphQL value literal or `$variable` reference through a monomorphized [`GraphqlAstBuilder`].
 ///
 /// # Arguments
 ///
-/// - `&CachedFieldSelection` - Cached selection template.
-/// - `&Map<String, Value>` - Request variable bindings.
-///
-/// # Returns
-///
-/// - `FieldSelection` - Concrete field selection AST.
-pub(crate) fn materialize_field_selection(
-    cached: &CachedFieldSelection,
-    vars: &Map<String, Value>,
-) -> FieldSelection {
-    let arguments: BTreeMap<String, Value> = if cached.dynamic_arguments.is_empty() {
-        (*cached.static_arguments).clone()
-    } else {
-        let mut map: BTreeMap<String, Value> = BTreeMap::new();
-        for (k, v) in &cached.dynamic_arguments {
-            let _: Option<Value> = map.insert(k.clone(), resolve_cached_arg(v, vars));
-        }
-        map
-    };
-    let sub_fields: Vec<FieldSelection> = cached
-        .sub_fields
-        .iter()
-        .map(|sub: &CachedFieldSelection| materialize_field_selection(sub, vars))
-        .collect();
-    FieldSelection {
-        alias: cached.alias.clone(),
-        name: cached.name.clone(),
-        arguments,
-        sub_fields,
-    }
-}
-
-/// Parses a GraphQL value literal or `$variable` reference into a cacheable [`CachedArgValue`].
-///
-/// # Arguments
-///
+/// - `&B` - AST builder implementation.
 /// - `&[u8]` - Source query bytes.
 /// - `&mut usize` - Current byte cursor.
 /// - `usize` - Remaining nesting depth guard.
 ///
 /// # Returns
 ///
-/// - `Result<(CachedArgValue, bool), String>` - Parsed value node and `true` if it references any variable.
-pub(crate) fn parse_cached_value(
+/// - `Result<B::ArgVal, String>` - Parsed value node or syntax error.
+pub(crate) fn parse_value_with<B>(
+    builder: &B,
     src: &[u8],
     pos: &mut usize,
     depth_left: usize,
-) -> Result<(CachedArgValue, bool), String> {
+) -> Result<B::ArgVal, String>
+where
+    B: GraphqlAstBuilder,
+{
     if depth_left == 0 {
         return Err(ERR_DEPTH_EXCEEDED.to_owned());
     }
@@ -195,9 +213,10 @@ pub(crate) fn parse_cached_value(
     let b: u8 = src[*pos];
     if b == b'$' {
         *pos += 1;
-        let var_name: String =
-            parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_VAR_NAME.to_owned())?;
-        return Ok((CachedArgValue::Var(var_name), true));
+        let var_bytes: &[u8] =
+            parse_ident_bytes(src, pos).ok_or_else(|| ERR_EXPECTED_VAR_NAME.to_owned())?;
+        let var_name: &str = unsafe { from_utf8_unchecked(var_bytes) };
+        return Ok(builder.resolve_var(var_name));
     }
     if b == b'"' {
         *pos += 1;
@@ -212,7 +231,7 @@ pub(crate) fn parse_cached_value(
                     out.push_str(chunk);
                 }
                 *pos += 1;
-                return Ok((CachedArgValue::Static(Value::String(out)), false));
+                return Ok(builder.make_static(Value::String(out)));
             }
             if ch == b'\\' {
                 if seg_start < *pos
@@ -242,44 +261,25 @@ pub(crate) fn parse_cached_value(
     }
     if b == b'[' {
         *pos += 1;
-        let mut static_items: Vec<Value> = Vec::new();
-        let mut dynamic_items: Option<Vec<CachedArgValue>> = None;
+        let mut acc: B::ArrayAcc = builder.new_array();
         loop {
             skip_trivia(src, pos);
             if *pos < src.len() && src[*pos] == b']' {
                 *pos += 1;
-                if let Some(arr) = dynamic_items {
-                    return Ok((CachedArgValue::Array(arr), true));
-                }
-                return Ok((CachedArgValue::Static(Value::Array(static_items)), false));
+                return Ok(builder.finish_array(acc));
             }
-            let (elem, _): (CachedArgValue, bool) = parse_cached_value(src, pos, depth_left - 1)?;
-            if let Some(arr) = dynamic_items.as_mut() {
-                arr.push(elem);
-            } else if let CachedArgValue::Static(v) = elem {
-                static_items.push(v);
-            } else {
-                let mut arr: Vec<CachedArgValue> = Vec::with_capacity(static_items.len() + 1);
-                for prev in static_items.drain(..) {
-                    arr.push(CachedArgValue::Static(prev));
-                }
-                arr.push(elem);
-                dynamic_items = Some(arr);
-            }
+            let elem: B::ArgVal = parse_value_with(builder, src, pos, depth_left - 1)?;
+            builder.push_array(&mut acc, elem);
         }
     }
     if b == b'{' {
         *pos += 1;
-        let mut static_obj: Map<String, Value> = Map::new();
-        let mut dynamic_entries: Option<Vec<(String, CachedArgValue)>> = None;
+        let mut acc: B::ObjectAcc = builder.new_object();
         loop {
             skip_trivia(src, pos);
             if *pos < src.len() && src[*pos] == b'}' {
                 *pos += 1;
-                if let Some(entries) = dynamic_entries {
-                    return Ok((CachedArgValue::Object(entries), true));
-                }
-                return Ok((CachedArgValue::Static(Value::Object(static_obj)), false));
+                return Ok(builder.finish_object(acc));
             }
             let key: String =
                 parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_OBJ_KEY.to_owned())?;
@@ -288,20 +288,8 @@ pub(crate) fn parse_cached_value(
                 return Err(ERR_EXPECTED_OBJ_COLON.to_owned());
             }
             *pos += 1;
-            let (val, _): (CachedArgValue, bool) = parse_cached_value(src, pos, depth_left - 1)?;
-            if let Some(entries) = dynamic_entries.as_mut() {
-                entries.push((key, val));
-            } else if let CachedArgValue::Static(v) = val {
-                let _: Option<Value> = static_obj.insert(key, v);
-            } else {
-                let mut entries: Vec<(String, CachedArgValue)> =
-                    Vec::with_capacity(static_obj.len() + 1);
-                for (prev_k, prev_v) in take(&mut static_obj) {
-                    entries.push((prev_k, CachedArgValue::Static(prev_v)));
-                }
-                entries.push((key, val));
-                dynamic_entries = Some(entries);
-            }
+            let val: B::ArgVal = parse_value_with(builder, src, pos, depth_left - 1)?;
+            builder.insert_object(&mut acc, key, val);
         }
     }
     if b == b'-' || b.is_ascii_digit() {
@@ -327,28 +315,30 @@ pub(crate) fn parse_cached_value(
                 .parse::<f64>()
                 .map_err(|_| ERR_INVALID_FLOAT.to_owned())?;
             let num: Number = Number::from_f64(n).ok_or_else(|| ERR_NON_FINITE_FLOAT.to_owned())?;
-            return Ok((CachedArgValue::Static(Value::Number(num)), false));
+            return Ok(builder.make_static(Value::Number(num)));
         }
         let n: i64 = raw.parse::<i64>().map_err(|_| ERR_INVALID_INT.to_owned())?;
-        return Ok((
-            CachedArgValue::Static(Value::Number(Number::from(n))),
-            false,
-        ));
+        return Ok(builder.make_static(Value::Number(Number::from(n))));
     }
-    let ident: String = parse_ident(src, pos).ok_or_else(|| ERR_UNEXPECTED_TOKEN.to_owned())?;
-    let val: Value = match ident.as_str() {
-        KW_TRUE => Value::Bool(true),
-        KW_FALSE => Value::Bool(false),
-        KW_NULL => Value::Null,
-        _ => Value::String(ident),
+    let ident_bytes: &[u8] =
+        parse_ident_bytes_at(src, pos).ok_or_else(|| ERR_UNEXPECTED_TOKEN.to_owned())?;
+    let val: Value = if ident_bytes == KW_TRUE.as_bytes() {
+        Value::Bool(true)
+    } else if ident_bytes == KW_FALSE.as_bytes() {
+        Value::Bool(false)
+    } else if ident_bytes == KW_NULL.as_bytes() {
+        Value::Null
+    } else {
+        Value::String(unsafe { String::from_utf8_unchecked(ident_bytes.to_vec()) })
     };
-    Ok((CachedArgValue::Static(val), false))
+    Ok(builder.make_static(val))
 }
 
-/// Parses a GraphQL selection set into reusable [`CachedFieldSelection`] nodes enforcing depth and complexity limits.
+/// Parses a GraphQL selection set through a monomorphized [`GraphqlAstBuilder`] enforcing depth and complexity limits.
 ///
 /// # Arguments
 ///
+/// - `&B` - AST builder implementation.
 /// - `&[u8]` - Source query bytes.
 /// - `&mut usize` - Current byte cursor positioned at `{`.
 /// - `usize` - Current nesting depth (starting at `1`).
@@ -358,15 +348,19 @@ pub(crate) fn parse_cached_value(
 ///
 /// # Returns
 ///
-/// - `Result<(Vec<CachedFieldSelection>, bool), String>` - Parsed fields and whether any sibling names collide.
-pub(crate) fn parse_cached_selection_set(
+/// - `Result<(Vec<B::Field>, bool), String>` - Parsed fields and whether any sibling names collide.
+pub(crate) fn parse_selection_set_with<B>(
+    builder: &B,
     src: &[u8],
     pos: &mut usize,
     depth: usize,
     max_depth: usize,
     field_count: &mut usize,
     max_fields: usize,
-) -> Result<(Vec<CachedFieldSelection>, bool), String> {
+) -> Result<(Vec<B::Field>, bool), String>
+where
+    B: GraphqlAstBuilder,
+{
     if depth > max_depth {
         return Err(ERR_DEPTH_EXCEEDED.to_owned());
     }
@@ -375,7 +369,7 @@ pub(crate) fn parse_cached_selection_set(
         return Err(ERR_EXPECTED_LBRACE.to_owned());
     }
     *pos += 1;
-    let mut fields: Vec<CachedFieldSelection> = Vec::new();
+    let mut fields: Vec<B::Field> = Vec::new();
     let mut has_duplicate_names: bool = false;
     loop {
         skip_trivia(src, pos);
@@ -391,26 +385,19 @@ pub(crate) fn parse_cached_selection_set(
             return Err(ERR_COMPLEXITY_EXCEEDED.to_owned());
         }
         let first_ident: String =
-            parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_FIELD_NAME.to_owned())?;
+            parse_ident_at(src, pos).ok_or_else(|| ERR_EXPECTED_FIELD_NAME.to_owned())?;
         skip_trivia(src, pos);
         let (alias, name): (Option<String>, String) = if *pos < src.len() && src[*pos] == b':' {
             *pos += 1;
             let actual: String =
                 parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_ALIAS_TARGET.to_owned())?;
+            skip_trivia(src, pos);
             (Some(first_ident), actual)
         } else {
             (None, first_ident)
         };
-        if !has_duplicate_names
-            && fields
-                .iter()
-                .any(|existing: &CachedFieldSelection| existing.name == name)
-        {
-            has_duplicate_names = true;
-        }
-        let mut static_map: BTreeMap<String, Value> = BTreeMap::new();
-        let mut dynamic_opt: Option<Vec<(String, CachedArgValue)>> = None;
-        skip_trivia(src, pos);
+        builder.check_duplicate_name(&fields, &name, &mut has_duplicate_names);
+        let mut args_acc: B::ArgsAcc = builder.new_args();
         if *pos < src.len() && src[*pos] == b'(' {
             *pos += 1;
             loop {
@@ -420,57 +407,110 @@ pub(crate) fn parse_cached_selection_set(
                     break;
                 }
                 let arg_name: String =
-                    parse_ident(src, pos).ok_or_else(|| ERR_EXPECTED_ARG_NAME.to_owned())?;
+                    parse_ident_at(src, pos).ok_or_else(|| ERR_EXPECTED_ARG_NAME.to_owned())?;
                 skip_trivia(src, pos);
                 if *pos >= src.len() || src[*pos] != b':' {
                     return Err(ERR_EXPECTED_ARG_COLON.to_owned());
                 }
                 *pos += 1;
-                let (arg_val, _): (CachedArgValue, bool) = parse_cached_value(src, pos, max_depth)?;
-                if let Some(dyn_args) = dynamic_opt.as_mut() {
-                    dyn_args.push((arg_name, arg_val));
-                } else if let CachedArgValue::Static(v) = arg_val {
-                    let _: Option<Value> = static_map.insert(arg_name, v);
-                } else {
-                    let mut dyn_args: Vec<(String, CachedArgValue)> =
-                        Vec::with_capacity(static_map.len() + 1);
-                    for (prev_k, prev_v) in static_map.iter() {
-                        dyn_args.push((prev_k.clone(), CachedArgValue::Static(prev_v.clone())));
-                    }
-                    static_map.clear();
-                    dyn_args.push((arg_name, arg_val));
-                    dynamic_opt = Some(dyn_args);
-                }
+                let arg_val: B::ArgVal = parse_value_with(builder, src, pos, max_depth)?;
+                builder.insert_arg(&mut args_acc, arg_name, arg_val);
             }
+            skip_trivia(src, pos);
         }
-        let mut static_arguments: Arc<BTreeMap<String, Value>> = empty_graphql_args();
-        let mut dynamic_arguments: Vec<(String, CachedArgValue)> = Vec::new();
-        if let Some(dyn_args) = dynamic_opt {
-            dynamic_arguments = dyn_args;
-        } else if !static_map.is_empty() {
-            static_arguments = Arc::new(static_map);
-        }
-        skip_trivia(src, pos);
-        let (sub_fields, has_duplicate_sub_names): (Vec<CachedFieldSelection>, bool) =
+        let (sub_fields, has_duplicate_sub_names): (Vec<B::Field>, bool) =
             if *pos < src.len() && src[*pos] == b'{' {
-                parse_cached_selection_set(src, pos, depth + 1, max_depth, field_count, max_fields)?
+                parse_selection_set_with(
+                    builder,
+                    src,
+                    pos,
+                    depth + 1,
+                    max_depth,
+                    field_count,
+                    max_fields,
+                )?
             } else {
                 (Vec::new(), false)
             };
-        let response_key: String = match &alias {
-            Some(a) => a.clone(),
-            None => name.clone(),
-        };
-        fields.push(CachedFieldSelection {
+        fields.push(builder.build_field(
             alias,
             name,
-            response_key,
-            static_arguments,
-            dynamic_arguments,
+            args_acc,
             sub_fields,
             has_duplicate_sub_names,
-        });
+        ));
     }
+}
+
+/// Parses a GraphQL operation header and root selection set through a monomorphized [`GraphqlAstBuilder`].
+///
+/// # Arguments
+///
+/// - `&B` - AST builder implementation.
+/// - `&str` - GraphQL query document string.
+/// - `usize` - Maximum nesting depth.
+/// - `usize` - Maximum total field selections.
+///
+/// # Returns
+///
+/// - `Result<B::Operation, String>` - Parsed operation AST or syntax/limit error.
+pub(crate) fn parse_document_with<B>(
+    builder: &B,
+    query: &str,
+    max_depth: usize,
+    max_fields: usize,
+) -> Result<B::Operation, String>
+where
+    B: GraphqlAstBuilder,
+{
+    let src: &[u8] = query.as_bytes();
+    let mut pos: usize = 0;
+    skip_trivia(src, &mut pos);
+    if pos >= src.len() {
+        return Err(ERR_MISSING_QUERY.to_owned());
+    }
+    let mut kind: OperationKind = OperationKind::Query;
+    let mut name: Option<String> = None;
+    if src[pos] != b'{' {
+        let kw_bytes: &[u8] =
+            parse_ident_bytes_at(src, &mut pos).ok_or_else(|| ERR_EXPECTED_OPERATION.to_owned())?;
+        kind = if kw_bytes == KW_QUERY.as_bytes() {
+            OperationKind::Query
+        } else if kw_bytes == KW_MUTATION.as_bytes() {
+            OperationKind::Mutation
+        } else {
+            let kw: &str = unsafe { from_utf8_unchecked(kw_bytes) };
+            return Err(format!("unsupported GraphQL operation keyword: {kw}"));
+        };
+        skip_trivia(src, &mut pos);
+        if pos < src.len() && GRAPHQL_IDENT_START_LUT[src[pos] as usize] {
+            name = parse_ident_at(src, &mut pos);
+            skip_trivia(src, &mut pos);
+        }
+        if pos < src.len() && src[pos] == b'(' {
+            let mut paren_depth: usize = 1;
+            pos += 1;
+            while pos < src.len() && paren_depth > 0 {
+                if src[pos] == b'(' {
+                    paren_depth += 1;
+                } else if src[pos] == b')' {
+                    paren_depth -= 1;
+                }
+                pos += 1;
+            }
+        }
+    }
+    let mut field_count: usize = 0;
+    let (selections, _): (Vec<B::Field>, bool) = parse_selection_set_with(
+        builder,
+        src,
+        &mut pos,
+        1,
+        max_depth.max(1),
+        &mut field_count,
+        max_fields.max(1),
+    )?;
+    Ok(builder.build_operation(kind, name, selections))
 }
 
 /// Parses a GraphQL operation document into a reusable variable-parameterized [`CachedOperation`].
@@ -489,54 +529,7 @@ pub(crate) fn parse_cached_graphql_document(
     max_depth: usize,
     max_fields: usize,
 ) -> Result<CachedOperation, String> {
-    let src: &[u8] = query.as_bytes();
-    let mut pos: usize = 0;
-    skip_trivia(src, &mut pos);
-    if pos >= src.len() {
-        return Err(ERR_MISSING_QUERY.to_owned());
-    }
-    let mut kind: OperationKind = OperationKind::Query;
-    let mut name: Option<String> = None;
-    if src[pos] != b'{' {
-        let kw: String =
-            parse_ident(src, &mut pos).ok_or_else(|| ERR_EXPECTED_OPERATION.to_owned())?;
-        kind = match kw.as_str() {
-            KW_QUERY => OperationKind::Query,
-            KW_MUTATION => OperationKind::Mutation,
-            _ => return Err(format!("unsupported GraphQL operation keyword: {kw}")),
-        };
-        skip_trivia(src, &mut pos);
-        if pos < src.len() && (src[pos].is_ascii_alphabetic() || src[pos] == b'_') {
-            name = parse_ident(src, &mut pos);
-            skip_trivia(src, &mut pos);
-        }
-        if pos < src.len() && src[pos] == b'(' {
-            let mut paren_depth: usize = 1;
-            pos += 1;
-            while pos < src.len() && paren_depth > 0 {
-                if src[pos] == b'(' {
-                    paren_depth += 1;
-                } else if src[pos] == b')' {
-                    paren_depth -= 1;
-                }
-                pos += 1;
-            }
-        }
-    }
-    let mut field_count: usize = 0;
-    let (selections, _): (Vec<CachedFieldSelection>, bool) = parse_cached_selection_set(
-        src,
-        &mut pos,
-        1,
-        max_depth.max(1),
-        &mut field_count,
-        max_fields.max(1),
-    )?;
-    Ok(CachedOperation {
-        kind,
-        name,
-        selections,
-    })
+    parse_document_with(&CachedGraphqlBuilder, query, max_depth, max_fields)
 }
 
 /// Parses a GraphQL operation document into a [`ParsedOperation`] with DoS depth and complexity limits.
@@ -557,17 +550,8 @@ pub fn parse_graphql_document(
     max_depth: usize,
     max_fields: usize,
 ) -> Result<ParsedOperation, String> {
-    let cached: CachedOperation = parse_cached_graphql_document(query, max_depth, max_fields)?;
-    let selections: Vec<FieldSelection> = cached
-        .selections
-        .iter()
-        .map(|sel: &CachedFieldSelection| materialize_field_selection(sel, vars))
-        .collect();
-    Ok(ParsedOperation {
-        kind: cached.kind,
-        name: cached.name,
-        selections,
-    })
+    let builder: DirectGraphqlBuilder<'_> = DirectGraphqlBuilder { vars };
+    parse_document_with(&builder, query, max_depth, max_fields)
 }
 
 /// Projects a JSON value according to cached sub-field selections, moving subtrees without cloning when names are unique.

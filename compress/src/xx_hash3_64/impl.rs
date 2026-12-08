@@ -10,16 +10,16 @@ impl Default for XxHash3_64 {
     #[inline(always)]
     fn default() -> Self {
         Self {
-            inner: None,
-            prefix: [const { MaybeUninit::uninit() }; HASH_PREFIX_CAPACITY],
             prefix_len: 0,
+            prefix: [const { MaybeUninit::uninit() }; HASH_PREFIX_CAPACITY],
+            raw: MaybeUninit::uninit(),
         }
     }
 }
 
 /// Clone implementation for [`XxHash3_64`].
 impl Clone for XxHash3_64 {
-    /// Clones the hasher while copying only the initialized prefix bytes.
+    /// Clones the hasher while copying only the initialized prefix or streaming state.
     ///
     /// # Returns
     ///
@@ -27,30 +27,37 @@ impl Clone for XxHash3_64 {
     #[inline(always)]
     fn clone(&self) -> Self {
         let Self {
-            inner,
-            prefix: src_prefix,
             prefix_len,
+            prefix: src_prefix,
+            raw: src_raw,
         } = self;
+        let len: usize = *prefix_len;
         let mut prefix: [MaybeUninit<u8>; HASH_PREFIX_CAPACITY] =
             [const { MaybeUninit::uninit() }; HASH_PREFIX_CAPACITY];
-        let len: usize = *prefix_len;
-        if inner.is_none() && len > 0 {
+        let mut raw: MaybeUninit<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>> =
+            MaybeUninit::uninit();
+        if len == HASH_STREAMING_STATE {
+            // SAFETY: `len == HASH_STREAMING_STATE` guarantees `src_raw` was initialized in `spill_to_raw`.
+            let cloned: RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]> =
+                unsafe { src_raw.assume_init_ref().clone() };
+            raw.write(cloned);
+        } else if len > 0 {
             // SAFETY: `0..len` was initialized in `src_prefix` and `len <= HASH_PREFIX_CAPACITY`.
             unsafe {
                 ptr::copy_nonoverlapping(src_prefix.as_ptr(), prefix.as_mut_ptr(), len);
             }
         }
         Self {
-            inner: inner.clone(),
-            prefix,
             prefix_len: len,
+            prefix,
+            raw,
         }
     }
 }
 
 /// Inherent cold helpers for [`XxHash3_64`].
 impl XxHash3_64 {
-    /// Transitions from the inline short-key prefix buffer to a heap-allocated streaming hasher.
+    /// Transitions from the inline short-key prefix buffer to the inline streaming hasher without heap allocation.
     ///
     /// # Arguments
     ///
@@ -59,23 +66,28 @@ impl XxHash3_64 {
     #[inline(never)]
     fn spill_to_raw(&mut self, bytes: &[u8]) {
         let Self {
-            inner,
-            prefix,
             prefix_len,
+            prefix,
+            raw,
         } = self;
-        if let Some(hasher) = inner {
+        if *prefix_len == HASH_STREAMING_STATE {
+            // SAFETY: `*prefix_len == HASH_STREAMING_STATE` guarantees `raw` is already initialized.
+            let hasher: &mut RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]> =
+                unsafe { raw.assume_init_mut() };
             hasher.write(bytes);
             return;
         }
         let current_len: usize = *prefix_len;
-        let mut hasher: Box<RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>> =
-            Box::new(RawHasher::new(SecretBuffer::default()));
-        // SAFETY: `0..current_len` bytes in `prefix` were initialized by prior writes.
-        let initialized: &[u8] =
-            unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), current_len) };
-        hasher.write(initialized);
+        let hasher: &mut RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]> =
+            raw.write(RawHasher::new(SecretBuffer::default()));
+        if current_len > 0 {
+            // SAFETY: `0..current_len` bytes in `prefix` were initialized by prior writes.
+            let initialized: &[u8] =
+                unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), current_len) };
+            hasher.write(initialized);
+        }
         hasher.write(bytes);
-        *inner = Some(hasher);
+        *prefix_len = HASH_STREAMING_STATE;
     }
 }
 
@@ -89,13 +101,11 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
         let incoming_len: usize = bytes.len();
-        if inner.is_none() && incoming_len <= HASH_PREFIX_CAPACITY - current_len {
+        if current_len.saturating_add(incoming_len) <= HASH_PREFIX_CAPACITY {
             // SAFETY: `current_len + incoming_len <= HASH_PREFIX_CAPACITY` and
             // `MaybeUninit<u8>` has identical layout to `u8`.
             unsafe {
@@ -147,12 +157,10 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_u8(&mut self, value: u8) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
-        if inner.is_none() && current_len < HASH_PREFIX_CAPACITY {
+        if current_len < HASH_PREFIX_CAPACITY {
             prefix[current_len].write(value);
             *prefix_len = current_len + 1;
             return;
@@ -168,12 +176,10 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_u32(&mut self, value: u32) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
-        if inner.is_none() && current_len + 4 <= HASH_PREFIX_CAPACITY {
+        if current_len.saturating_add(4) <= HASH_PREFIX_CAPACITY {
             // SAFETY: `current_len + 4 <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
             unsafe {
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
@@ -193,12 +199,10 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_u64(&mut self, value: u64) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
-        if inner.is_none() && current_len + 8 <= HASH_PREFIX_CAPACITY {
+        if current_len.saturating_add(8) <= HASH_PREFIX_CAPACITY {
             // SAFETY: `current_len + 8 <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
             unsafe {
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
@@ -218,13 +222,11 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn write_usize(&mut self, value: usize) {
         let Self {
-            inner,
-            prefix,
-            prefix_len,
+            prefix_len, prefix, ..
         } = self;
         let current_len: usize = *prefix_len;
         let width: usize = size_of::<usize>();
-        if inner.is_none() && current_len + width <= HASH_PREFIX_CAPACITY {
+        if current_len.saturating_add(width) <= HASH_PREFIX_CAPACITY {
             // SAFETY: `current_len + size_of::<usize>() <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
             unsafe {
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
@@ -244,24 +246,22 @@ impl core::hash::Hasher for XxHash3_64 {
     #[inline(always)]
     fn finish(&self) -> u64 {
         let Self {
-            inner,
-            prefix,
             prefix_len,
+            prefix,
+            raw,
         } = self;
-        match inner {
-            Some(hasher) => hasher.finish(),
-            None => {
-                let len: usize = *prefix_len;
-                let base_ptr: *const u8 = prefix.as_ptr().cast::<u8>();
-                if len <= XXH3_SHORT_LIMIT {
-                    // SAFETY: `0..len` bytes in `prefix` were initialized by prior writes and `len <= XXH3_SHORT_LIMIT`.
-                    unsafe { hash_short_prefix(base_ptr, len) }
-                } else {
-                    // SAFETY: `0..len` bytes in `prefix` were initialized by prior writes.
-                    let initialized: &[u8] = unsafe { slice::from_raw_parts(base_ptr, len) };
-                    hash_medium_prefix(initialized)
-                }
-            }
+        let len: usize = *prefix_len;
+        if len <= XXH3_SHORT_LIMIT {
+            // SAFETY: `0..len` bytes in `prefix` were initialized by prior writes and `len <= XXH3_SHORT_LIMIT`.
+            return unsafe { hash_short_prefix(prefix.as_ptr().cast::<u8>(), len) };
         }
+        if len <= HASH_PREFIX_CAPACITY {
+            // SAFETY: `0..len` bytes in `prefix` were initialized by prior writes.
+            let initialized: &[u8] =
+                unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), len) };
+            return hash_medium_prefix(initialized);
+        }
+        // SAFETY: `len == HASH_STREAMING_STATE` guarantees `raw` was initialized in `spill_to_raw`.
+        unsafe { raw.assume_init_ref().finish() }
     }
 }

@@ -91,7 +91,10 @@ impl OpenApiOperation {
         let media_type: String = content_type.into();
         let mut content: Map<String, Value> = Map::new();
         let _: Option<Value> = content.insert(media_type, default_object_schema());
-        self.set_request_body(Some(json!({ "required": true, "content": content })));
+        let mut body: Map<String, Value> = Map::new();
+        let _: Option<Value> = body.insert(OPENAPI_KEY_REQUIRED.to_owned(), Value::Bool(true));
+        let _: Option<Value> = body.insert(OPENAPI_KEY_CONTENT.to_owned(), Value::Object(content));
+        self.set_request_body(Some(Value::Object(body)));
         self
     }
 
@@ -333,7 +336,17 @@ impl OpenApiSpec {
                 }
             }
             if let Some(body_ct) = meta.try_get_request_body_content_type() {
-                op = op.with_request_body(body_ct);
+                let mut content: Map<String, Value> = Map::new();
+                let _: Option<Value> = content.insert(
+                    body_ct.to_owned(),
+                    media_type_schema(meta.try_get_request_body_schema()),
+                );
+                let mut body: Map<String, Value> = Map::new();
+                let _: Option<Value> =
+                    body.insert(OPENAPI_KEY_REQUIRED.to_owned(), Value::Bool(true));
+                let _: Option<Value> =
+                    body.insert(OPENAPI_KEY_CONTENT.to_owned(), Value::Object(content));
+                op.set_request_body(Some(Value::Object(body)));
             }
             if meta.get_responses().is_empty() {
                 op = op.with_response(200, OPENAPI_DEFAULT_RESPONSE_DESC);
@@ -342,7 +355,7 @@ impl OpenApiSpec {
                     let mut content: BTreeMap<String, Value> = BTreeMap::new();
                     if let Some(ct) = resp.try_get_content_type() {
                         let _: Option<Value> =
-                            content.insert(ct.to_owned(), default_object_schema());
+                            content.insert(ct.to_owned(), media_type_schema(resp.try_get_schema()));
                     }
                     let _: Option<OpenApiResponse> = op.get_mut_responses().insert(
                         resp.get_status().to_string(),

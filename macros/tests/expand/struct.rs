@@ -19,3 +19,27 @@ pub(crate) struct ExpandRequestError;
 pub(crate) struct ExpandPayload {
     pub(crate) name: String,
 }
+
+#[derive(Deserialize, OpenApiSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateOrderReq {
+    pub(crate) item_name: String,
+    pub(crate) quantity: u32,
+    pub(crate) note: Option<String>,
+}
+
+#[derive(OpenApiSchema)]
+pub(crate) struct OrderResp {
+    pub(crate) order_id: u64,
+    pub(crate) accepted: bool,
+}
+
+#[derive(Deserialize, OpenApiSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OrderStatus {
+    PendingReview,
+    Confirmed,
+}
+
+#[route("/orders/{org_id:[0-9]+}")]
+pub(crate) struct OrderRoute;

@@ -3,7 +3,12 @@ set -euo pipefail
 
 export PYTHONDONTWRITEBYTECODE=1
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+for extra_bin in "$HOME/.cargo/bin" "$HOME/.local/bin"; do
+    case ":$PATH:" in
+        *":$extra_bin:"*) ;;
+        *) export PATH="$PATH:$extra_bin" ;;
+    esac
+done
 
 if [[ ! -f "$REPO_ROOT/Cargo.toml" ]]; then
     exit 0
@@ -17,13 +22,14 @@ fi
 cd "$REPO_ROOT"
 
 if ! command -v crate >/dev/null 2>&1; then
-    echo "pre-commit (.githooks/hyperlane): 'crate' (crate-cli) not found on PATH. Install with: cargo install crate-cli" >&2
+    echo "pre-commit (.githooks/hyperlane): 'crate' (crate-cli) not found on PATH. Install with: cargo install --force crate-cli" >&2
     exit 1
 fi
 
 echo "pre-commit (.githooks/hyperlane): building hyperlane-cli ..."
 cargo build --release -p hyperlane-cli
-HYPERLANE_BIN="$REPO_ROOT/target/release/hyperlane"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+HYPERLANE_BIN="$TARGET_DIR/release/hyperlane"
 
 python3 - "$REPO_ROOT" "$HYPERLANE_BIN" <<'PY'
 import os
@@ -80,12 +86,28 @@ else:
 PY
 
 if [[ "${GLOBAL_PRE_COMMIT_ACTIVE:-0}" != "1" ]]; then
-    SCRIPTS_DIR="$HOME/.agents/skills/rust-standards/scripts"
-    DEP_CHECK="$HOME/.git-hooks/dep_order_check.py"
+    SCRIPTS_DIR=""
+    for candidate in \
+        "$HOME/.agents/skills/rust-standards/scripts" \
+        "$HOME/.hermes/skills/rust-standards/scripts"; do
+        if [[ -d "$candidate" ]]; then
+            SCRIPTS_DIR="$candidate"
+            break
+        fi
+    done
+    DEP_CHECK=""
+    for candidate in \
+        "$HOME/.git-hooks/dep_order_check.py" \
+        "$HOME/.agents/skills/rust-standards/references/hooks/dep_order_check.py"; do
+        if [[ -f "$candidate" ]]; then
+            DEP_CHECK="$candidate"
+            break
+        fi
+    done
     STAGED_RS_TOML=$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACMR -- \
         ':(exclude)target/*' ':(exclude)*.lock' | grep -E '\.(rs|toml)$' || true)
-    if [[ -n "$STAGED_RS_TOML" && -d "$SCRIPTS_DIR" ]]; then
-        if printf '%s\n' "$STAGED_RS_TOML" | grep -q '\.toml$' && [[ -f "$DEP_CHECK" ]]; then
+    if [[ -n "$STAGED_RS_TOML" && -n "$SCRIPTS_DIR" ]]; then
+        if printf '%s\n' "$STAGED_RS_TOML" | grep -q '\.toml$' && [[ -n "$DEP_CHECK" ]]; then
             python3 "$DEP_CHECK" "$REPO_ROOT" "$SCRIPTS_DIR"
         fi
         if [[ -f "$SCRIPTS_DIR/staged_file_gate.py" ]]; then
@@ -114,12 +136,17 @@ else
 fi
 
 echo "pre-commit (.githooks/hyperlane): [ci coverage] enforcing 100% full & incremental line/branch coverage (base: $BASE_REF) ..."
+COV_TARGET_ARGS=()
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    COV_TARGET_ARGS+=(--target-dir "$CARGO_TARGET_DIR")
+fi
 crate coverage \
     --line-threshold 100 \
     --branch-threshold 100 \
     --inc-line-threshold 100 \
     --inc-branch-threshold 100 \
     --base-ref "$BASE_REF" \
+    ${COV_TARGET_ARGS[@]+"${COV_TARGET_ARGS[@]}"} \
     --show-missed
 
 echo "pre-commit (.githooks/hyperlane): [ci build] checking release workspace build ..."

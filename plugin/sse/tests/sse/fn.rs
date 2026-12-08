@@ -238,6 +238,18 @@ fn test_sse_helpers_formatting_encoding_and_pool() {
     let cr_end_ev: SseEvent = SseEvent::new("a\rb\r\nc\r").with_id("1");
     let cr_wire: Vec<u8> = cr_end_ev.encode();
     assert!(!cr_wire.is_empty());
+    let short_dirty_ev: SseEvent = SseEvent::new("ok")
+        .with_id("a\rb\nc\0d")
+        .with_event("long-clean-event");
+    assert_eq!(
+        short_dirty_ev.encode(),
+        b"id: abcd\nevent: long-clean-event\ndata: ok\n\n"
+    );
+    let long_dirty_ev: SseEvent = SseEvent::new("ok").with_event("long\rdirty\nevent\0val");
+    assert_eq!(
+        long_dirty_ev.encode(),
+        b"event: longdirtyeventval\ndata: ok\n\n"
+    );
     let mut stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
     let full_ev: SseEvent = SseEvent {
         id: Some("1".to_owned()),

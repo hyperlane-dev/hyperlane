@@ -33,16 +33,37 @@ pub fn resolve_safe_path(
 /// - `&'static str` - Canonical MIME type (defaults to `application/octet-stream`).
 #[inline]
 pub fn mime_for_path(path: &Path) -> &'static str {
-    let Some(ext_str) = path.extension().and_then(OsStr::to_str) else {
+    let raw: &[u8] = path.as_os_str().as_encoded_bytes();
+    let mut end: usize = raw.len();
+    while end > 0 && raw[end - 1] == BYTE_SLASH {
+        end -= 1;
+    }
+    let mut i: usize = end;
+    let mut dot_pos: usize = end;
+    while i > 0 {
+        i -= 1;
+        let b: u8 = raw[i];
+        if b == BYTE_DOT {
+            dot_pos = i;
+            break;
+        }
+        if b == BYTE_SLASH {
+            return APPLICATION_OCTET_STREAM;
+        }
+    }
+    if dot_pos == end || dot_pos == 0 || raw[dot_pos - 1] == BYTE_SLASH {
         return APPLICATION_OCTET_STREAM;
-    };
-    let bytes: &[u8] = ext_str.as_bytes();
+    }
+    let bytes: &[u8] = &raw[dot_pos + 1..end];
     if bytes.is_empty() {
         return APPLICATION_OCTET_STREAM;
     }
     if let Some(fast_mime) = fast_web_mime(bytes) {
         return fast_mime;
     }
+    let Ok(ext_str) = from_utf8(bytes) else {
+        return APPLICATION_OCTET_STREAM;
+    };
     let parsed: FileExtension = if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
         FileExtension::parse(ext_str)
     } else if bytes.len() <= MIME_EXT_STACK_CAP {
@@ -87,6 +108,20 @@ pub fn if_none_match_matches(header: &str, etag: &str) -> bool {
     })
 }
 
+/// Reports whether `byte` is HTTP optional whitespace (ASCII space or horizontal tab).
+///
+/// # Arguments
+///
+/// - `u8` - Candidate byte.
+///
+/// # Returns
+///
+/// - `bool` - `true` for `' '` or `'\t'`.
+#[inline(always)]
+pub(crate) fn is_range_ows(byte: u8) -> bool {
+    byte == BYTE_SPACE || byte == BYTE_TAB
+}
+
 /// Parses a single RFC 9110 byte `Range` header (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
 ///
 /// # Arguments
@@ -102,30 +137,74 @@ pub fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)
     if total_len == 0 {
         return None;
     }
-    let trimmed: &str = header.trim();
-    let spec: &str = trimmed.strip_prefix(RANGE_BYTES_PREFIX)?;
-    if spec.as_bytes().contains(&BYTE_COMMA) {
+    let raw: &[u8] = header.as_bytes();
+    let mut pos: usize = 0;
+    let mut end_pos: usize = raw.len();
+    while pos < end_pos && is_range_ows(raw[pos]) {
+        pos += 1;
+    }
+    while end_pos > pos && is_range_ows(raw[end_pos - 1]) {
+        end_pos -= 1;
+    }
+    let bytes: &[u8] = &raw[pos..end_pos];
+    if bytes.len() <= RANGE_BYTES_PREFIX_BYTES.len()
+        || bytes[..RANGE_BYTES_PREFIX_BYTES.len()] != *RANGE_BYTES_PREFIX_BYTES
+    {
         return None;
     }
-    let (start_str, end_str): (&str, &str) = spec.split_once('-')?;
-    let start_bytes: &[u8] = start_str.trim().as_bytes();
-    let end_bytes: &[u8] = end_str.trim().as_bytes();
-    if start_bytes.is_empty() {
-        let suffix: usize = parse_ascii_usize(end_bytes)?;
-        if suffix == 0 {
+    let mut i: usize = RANGE_BYTES_PREFIX_BYTES.len();
+    let len: usize = bytes.len();
+    while is_range_ows(bytes[i]) {
+        i += 1;
+    }
+    let start_begin: usize = i;
+    let mut start: usize = 0;
+    while i < len {
+        let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
+        if d < 10 {
+            start = start.checked_mul(10)?.checked_add(usize::from(d))?;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let has_start: bool = i > start_begin;
+    while i < len && is_range_ows(bytes[i]) {
+        i += 1;
+    }
+    if i >= len || bytes[i] != BYTE_DASH {
+        return None;
+    }
+    i += 1;
+    while i < len && is_range_ows(bytes[i]) {
+        i += 1;
+    }
+    let end_begin: usize = i;
+    let mut end_val: usize = 0;
+    while i < len {
+        let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
+        if d < 10 {
+            end_val = end_val.checked_mul(10)?.checked_add(usize::from(d))?;
+            i += 1;
+        } else {
             return None;
         }
-        let start: usize = total_len.saturating_sub(suffix);
-        return Some((start, total_len - 1));
     }
-    let start: usize = parse_ascii_usize(start_bytes)?;
+    let has_end: bool = i > end_begin;
+    if !has_start {
+        if !has_end || end_val == 0 {
+            return None;
+        }
+        let s: usize = total_len.saturating_sub(end_val);
+        return Some((s, total_len - 1));
+    }
     if start >= total_len {
         return None;
     }
-    let end: usize = if end_bytes.is_empty() {
-        total_len - 1
+    let end: usize = if has_end {
+        end_val.min(total_len - 1)
     } else {
-        parse_ascii_usize(end_bytes)?.min(total_len - 1)
+        total_len - 1
     };
     if start > end {
         return None;
@@ -146,18 +225,16 @@ pub fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)
 pub(crate) fn fast_web_mime(bytes: &[u8]) -> Option<&'static str> {
     match bytes.len() {
         2 => {
-            let lower: [u8; 2] = [bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase()];
-            if lower == EXT_JS {
+            if (bytes[0] | 0x20) == EXT_JS[0] && (bytes[1] | 0x20) == EXT_JS[1] {
                 return Some(APPLICATION_JAVASCRIPT);
             }
             None
         }
         3 => {
-            let lower: [u8; 3] = [
-                bytes[0].to_ascii_lowercase(),
-                bytes[1].to_ascii_lowercase(),
-                bytes[2].to_ascii_lowercase(),
-            ];
+            let b0: u8 = bytes[0] | 0x20;
+            let b1: u8 = bytes[1] | 0x20;
+            let b2: u8 = bytes[2] | 0x20;
+            let lower: [u8; 3] = [b0, b1, b2];
             match lower {
                 EXT_CSS => Some(TEXT_CSS),
                 EXT_PNG => Some(IMAGE_PNG),
@@ -171,38 +248,29 @@ pub(crate) fn fast_web_mime(bytes: &[u8]) -> Option<&'static str> {
                 EXT_PDF => Some(APPLICATION_PDF),
                 EXT_TTF => Some(FONT_TTF),
                 EXT_OTF => Some(FONT_OTF),
-                EXT_MP4 => Some(VIDEO_MP4),
-                EXT_MP3 => Some(AUDIO_MPEG),
+                EXT_MP4 if bytes[2] == EXT_MP4[2] => Some(VIDEO_MP4),
+                EXT_MP3 if bytes[2] == EXT_MP3[2] => Some(AUDIO_MPEG),
                 _ => None,
             }
         }
         4 => {
-            let lower: [u8; 4] = [
-                bytes[0].to_ascii_lowercase(),
-                bytes[1].to_ascii_lowercase(),
-                bytes[2].to_ascii_lowercase(),
-                bytes[3].to_ascii_lowercase(),
-            ];
-            match lower {
-                EXT_HTML => Some(TEXT_HTML),
-                EXT_JSON => Some(APPLICATION_JSON),
-                EXT_WASM => Some(APPLICATION_WASM),
-                EXT_WEBP => Some(IMAGE_WEBP),
-                EXT_JPEG => Some(IMAGE_JPEG),
-                EXT_WOFF => Some(FONT_WOFF),
-                EXT_WEBM => Some(VIDEO_WEBM),
+            let word: u32 =
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0x2020_2020;
+            match word {
+                EXT_HTML_U32 => Some(TEXT_HTML),
+                EXT_JSON_U32 => Some(APPLICATION_JSON),
+                EXT_WASM_U32 => Some(APPLICATION_WASM),
+                EXT_WEBP_U32 => Some(IMAGE_WEBP),
+                EXT_JPEG_U32 => Some(IMAGE_JPEG),
+                EXT_WOFF_U32 => Some(FONT_WOFF),
+                EXT_WEBM_U32 => Some(VIDEO_WEBM),
                 _ => None,
             }
         }
         5 => {
-            let lower: [u8; 5] = [
-                bytes[0].to_ascii_lowercase(),
-                bytes[1].to_ascii_lowercase(),
-                bytes[2].to_ascii_lowercase(),
-                bytes[3].to_ascii_lowercase(),
-                bytes[4].to_ascii_lowercase(),
-            ];
-            if lower == EXT_WOFF2 {
+            let word: u32 =
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 0x2020_2020;
+            if word == EXT_WOFF_U32 && bytes[4] == EXT_WOFF2[4] {
                 return Some(FONT_WOFF2);
             }
             None
@@ -466,30 +534,6 @@ pub(crate) fn metadata_modified_ms(meta: &Metadata) -> u64 {
         .and_then(|ts: SystemTime| ts.duration_since(UNIX_EPOCH).ok())
         .map(|dur: Duration| dur.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Parses an ASCII unsigned decimal integer from `bytes` without allocating.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Trimmed ASCII digit bytes.
-///
-/// # Returns
-///
-/// - `Option<usize>` - Parsed integer, or `None` on empty, non-digit, or overflow.
-#[inline]
-pub(crate) fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut acc: usize = 0;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add((b - BYTE_ZERO) as usize)?;
-    }
-    Some(acc)
 }
 
 /// Appends decimal digits for `value` into `buf` at `pos` using a 2-digit lookup table.

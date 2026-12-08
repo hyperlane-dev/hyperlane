@@ -690,3 +690,57 @@ fn test_cors_helpers_allow_origin_variants_and_all_preflight_branches() {
         .set_header("x-pre", "1");
     assert!(min_wild.apply_request(&mut pre_nonempty_no_req_hdrs));
 }
+
+#[test]
+fn test_cors_single_header_and_origin_trim_fast_paths() {
+    let compiled: CompiledCors = CompiledCors::compile(CorsConfig::permissive());
+    let mut ctx_empty: Context = Context::default();
+    ctx_empty
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(ORIGIN.to_owned(), VecDeque::from([String::new()]));
+    assert!(!compiled.apply_request(&mut ctx_empty));
+    assert!(
+        !ctx_empty
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_space: Context = Context::default();
+    ctx_space.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from([" https://ok.io".to_owned()]),
+    );
+    assert!(!compiled.apply_request(&mut ctx_space));
+    assert!(
+        ctx_space
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_one_other: Context = Context::default();
+    ctx_one_other.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://ok.io".to_owned()]),
+    );
+    ctx_one_other.get_mut_response().set_header("x-other", "1");
+    compiled.ensure_response_headers(&mut ctx_one_other);
+    assert!(
+        ctx_one_other
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let mut ctx_two_other: Context = Context::default();
+    ctx_two_other.get_mut_request().get_mut_headers().insert(
+        ORIGIN.to_owned(),
+        VecDeque::from(["https://ok.io".to_owned()]),
+    );
+    ctx_two_other
+        .get_mut_response()
+        .set_header("x-one", "1")
+        .set_header("x-two", "2");
+    compiled.ensure_response_headers(&mut ctx_two_other);
+    assert!(
+        ctx_two_other
+            .get_response()
+            .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}

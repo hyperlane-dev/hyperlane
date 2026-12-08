@@ -22,6 +22,24 @@ pub fn generate_span_id() -> String {
     from_utf8(&buf).unwrap_or_default().to_owned()
 }
 
+/// Reports whether all 8 bytes in `word` are lowercase ASCII hexadecimal digits (`'0'..='9'` or `'a'..='f'`).
+///
+/// # Arguments
+///
+/// - `u64` - Eight packed ASCII bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff every byte is a valid lowercase hex digit.
+#[inline(always)]
+pub(crate) fn is_swar_lower_hex_u64(word: u64) -> bool {
+    let low_bits: u64 = word & !SWAR_HI_BITS;
+    let with_hi: u64 = word | SWAR_HI_BITS;
+    let is_digit: u64 = (with_hi - SWAR_ASCII_ZERO) & (SWAR_HI_NINE - low_bits);
+    let is_hex_alpha: u64 = (with_hi - SWAR_ASCII_LOWER_A) & (SWAR_HI_LOWER_F - low_bits);
+    ((!word & (is_digit | is_hex_alpha)) & SWAR_HI_BITS) == SWAR_HI_BITS
+}
+
 /// Parses a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) in a single branchless pass.
 ///
 /// # Arguments
@@ -33,8 +51,61 @@ pub fn generate_span_id() -> String {
 /// - `Option<(String, String, bool)>` - `(trace_id, parent_span_id, sampled)` when valid.
 #[inline]
 pub fn parse_traceparent(header: &str) -> Option<(String, String, bool)> {
+    let trimmed: &str = header.trim();
+    let bytes: &[u8; TRACEPARENT_LEN] = trimmed.as_bytes().try_into().ok()?;
+    if bytes[2] != BYTE_DASH || bytes[35] != BYTE_DASH || bytes[52] != BYTE_DASH {
+        return None;
+    }
+    let ver_hi: u8 = HEX_DECODE_TABLE[bytes[0] as usize];
+    let ver_lo: u8 = HEX_DECODE_TABLE[bytes[1] as usize];
+    let flags_hi: u8 = HEX_DECODE_TABLE[bytes[53] as usize];
+    let flags_lo: u8 = HEX_DECODE_TABLE[bytes[54] as usize];
+    let meta_invalid: u8 = (ver_hi | ver_lo) | (flags_hi | flags_lo);
+    let version: u8 = ((ver_hi & 0x0F) << 4) | (ver_lo & 0x0F);
+    if (meta_invalid & 0x80) != 0 || version == TRACEPARENT_INVALID_VERSION {
+        return None;
+    }
+    let t0: u64 = u64::from_ne_bytes([
+        bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
+    ]);
+    let t1: u64 = u64::from_ne_bytes([
+        bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18],
+    ]);
+    let t2: u64 = u64::from_ne_bytes([
+        bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26],
+    ]);
+    let t3: u64 = u64::from_ne_bytes([
+        bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34],
+    ]);
+    let p0: u64 = u64::from_ne_bytes([
+        bytes[36], bytes[37], bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43],
+    ]);
+    let p1: u64 = u64::from_ne_bytes([
+        bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
+    ]);
+    let all_lower_hex: bool = is_swar_lower_hex_u64(t0)
+        & is_swar_lower_hex_u64(t1)
+        & is_swar_lower_hex_u64(t2)
+        & is_swar_lower_hex_u64(t3)
+        & is_swar_lower_hex_u64(p0)
+        & is_swar_lower_hex_u64(p1);
+    if all_lower_hex {
+        let trace_diff: u64 = (t0 ^ SWAR_ASCII_ZERO)
+            | (t1 ^ SWAR_ASCII_ZERO)
+            | (t2 ^ SWAR_ASCII_ZERO)
+            | (t3 ^ SWAR_ASCII_ZERO);
+        let parent_diff: u64 = (p0 ^ SWAR_ASCII_ZERO) | (p1 ^ SWAR_ASCII_ZERO);
+        if trace_diff == 0 || parent_diff == 0 {
+            return None;
+        }
+        return Some((
+            trimmed[3..35].to_owned(),
+            trimmed[36..52].to_owned(),
+            (flags_lo & 0x01) != 0,
+        ));
+    }
     let (trace_bytes, parent_bytes, sampled): ([u8; 32], [u8; 16], bool) =
-        parse_traceparent_stack(header)?;
+        parse_traceparent_stack(trimmed)?;
     let trace_id: String = from_utf8(&trace_bytes).unwrap_or_default().to_owned();
     let parent_id: String = from_utf8(&parent_bytes).unwrap_or_default().to_owned();
     Some((trace_id, parent_id, sampled))

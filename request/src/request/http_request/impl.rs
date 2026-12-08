@@ -747,10 +747,7 @@ impl HttpRequest {
             {
                 (cached, true)
             } else {
-                (
-                    self.open_sync_stream(host.to_owned(), port, is_https)?,
-                    false,
-                )
+                (self.open_sync_stream(host, port, is_https)?, false)
             };
             let write_res: Result<(), RequestError> = stream
                 .write_all(request_bytes)
@@ -995,7 +992,7 @@ impl HttpRequest {
                 (cached, true)
             } else {
                 (
-                    Box::pin(self.open_async_stream(host.to_owned(), port, is_https)).await?,
+                    Box::pin(self.open_async_stream(host, port, is_https)).await?,
                     false,
                 )
             };
@@ -1152,7 +1149,7 @@ impl HttpRequest {
     ///
     /// # Arguments
     ///
-    /// - `String` - The target host name or IP address.
+    /// - `&str` - The target host name or IP address.
     /// - `u16` - The target TCP port.
     /// - `bool` - Whether the target URL requires TLS.
     ///
@@ -1161,19 +1158,22 @@ impl HttpRequest {
     /// - `Result<SyncClientTransport, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     fn open_sync_stream(
         &self,
-        host: String,
+        host: &str,
         port: u16,
         is_https: bool,
     ) -> Result<SyncClientTransport, RequestError> {
         if let Some(proxy) = self.get_config().proxy_ref() {
-            return Ok(SyncClientTransport::Proxy(
-                self.open_sync_proxy_stream(host, port, is_https, proxy)?,
-            ));
+            return Ok(SyncClientTransport::Proxy(self.open_sync_proxy_stream(
+                host.to_owned(),
+                port,
+                is_https,
+                proxy,
+            )?));
         }
-        let tcp: TcpStream = self.connect_sync_tcp(&host, port)?;
+        let tcp: TcpStream = self.connect_sync_tcp(host, port)?;
         if is_https {
             let tls_cfg: Arc<ClientConfig> = self.tls_client_config();
-            let dns: ServerName<'static> = Self::server_name_for_host(&host)?;
+            let dns: ServerName<'static> = Self::server_name_for_host(host)?;
             let session: ClientConnection =
                 ClientConnection::new(tls_cfg, dns).map_err(Self::map_request_error)?;
             Ok(SyncClientTransport::Tls(Box::new(StreamOwned::new(
@@ -1429,7 +1429,7 @@ impl HttpRequest {
     ///
     /// # Arguments
     ///
-    /// - `String` - The target host name or IP address.
+    /// - `&str` - The target host name or IP address.
     /// - `u16` - The target TCP port.
     /// - `bool` - Whether the target URL requires TLS.
     ///
@@ -1438,20 +1438,20 @@ impl HttpRequest {
     /// - `Result<AsyncClientTransport, RequestError>` - The connected stream, TLS-wrapped for HTTPS, or a `RequestError` on failure.
     async fn open_async_stream(
         &self,
-        host: String,
+        host: &str,
         port: u16,
         is_https: bool,
     ) -> Result<AsyncClientTransport, RequestError> {
         if let Some(proxy) = self.get_config().proxy_ref() {
             return Ok(AsyncClientTransport::Proxy(
-                self.open_async_proxy_stream(host, port, is_https, proxy, false)
+                self.open_async_proxy_stream(host.to_owned(), port, is_https, proxy, false)
                     .await?,
             ));
         }
-        let tcp: tokio::net::TcpStream = self.connect_async_tcp(&host, port).await?;
+        let tcp: tokio::net::TcpStream = self.connect_async_tcp(host, port).await?;
         if is_https {
             let connector: TlsConnector = TlsConnector::from(self.tls_client_config());
-            let dns: ServerName<'static> = Self::server_name_for_host(&host)?;
+            let dns: ServerName<'static> = Self::server_name_for_host(host)?;
             let tls: TlsStream<tokio::net::TcpStream> = connector
                 .connect(dns, tcp)
                 .await

@@ -12,10 +12,20 @@ use super::*;
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    if req.get_headers().is_empty() {
+    let headers: &RequestHeaders = req.get_headers();
+    let len: usize = headers.len();
+    if len == 0 {
         return None;
     }
-    req.get_headers()
+    if len == 1 {
+        for (key, values) in headers {
+            if key == lower_key {
+                return values.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)

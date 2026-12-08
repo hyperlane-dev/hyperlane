@@ -7,6 +7,9 @@ pub(crate) const QUIC_SHARD_QUEUE_CAP: usize = 4096;
 /// Maximum recycled datagram byte buffers retained per QUIC shard pool.
 pub(crate) const QUIC_SHARD_POOL_CAP: usize = 1024;
 
+/// Maximum datagrams drained per non-blocking receive batch in the QUIC shard dispatcher.
+pub(crate) const QUIC_RECV_BATCH_CAP: usize = 16;
+
 /// Default allocation capacity for pooled incoming QUIC datagram buffers.
 pub(crate) const QUIC_DATAGRAM_INIT_CAP: usize = 2048;
 

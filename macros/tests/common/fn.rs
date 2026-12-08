@@ -271,4 +271,20 @@ fn inject_prologue_and_epilogue_handle_errors_and_all_tail_shapes() {
             .to_string()
             .contains("__hyperlane_epilogue_result")
     );
+    let ref_lit: Expr = parse_quote!(&"hello");
+    assert!(is_context_independent_expr(&ref_lit));
+    let dyn_ident: Expr = parse_quote!(dynamic_key);
+    assert!(!is_context_independent_expr(&dyn_ident));
+    assert!(
+        str_ref_expr_tokens(&dyn_ident)
+            .to_string()
+            .contains("AsRef")
+    );
+    let lit_expr: Expr = parse_quote!("static_key");
+    assert!(!str_ref_expr_tokens(&lit_expr).to_string().contains("AsRef"));
+    assert!(
+        INJECTABLE_MACROS
+            .windows(2)
+            .all(|pair: &[InjectableMacro]| pair[0].name < pair[1].name)
+    );
 }

@@ -263,7 +263,13 @@ pub fn render_openapi_json(title: &str, version: &str) -> String {
             if let Some(body_ct) = meta.try_get_request_body_content_type() {
                 out.push_str(JSON_REQ_BODY_PREFIX);
                 push_json_str(&mut out, body_ct);
-                out.push_str(JSON_REQ_BODY_SUFFIX);
+                if let Some(schema_json) = meta.try_get_request_body_schema() {
+                    out.push_str(JSON_SCHEMA_PREFIX);
+                    out.push_str(schema_json);
+                    out.push_str(JSON_REQ_BODY_SCHEMA_CLOSE);
+                } else {
+                    out.push_str(JSON_REQ_BODY_SUFFIX);
+                }
             }
             out.push_str(JSON_RESPONSES_PREFIX);
             if meta.get_responses().is_empty() {
@@ -284,7 +290,13 @@ pub fn render_openapi_json(title: &str, version: &str) -> String {
                     if let Some(ct) = resp.try_get_content_type() {
                         out.push_str(JSON_RESP_CONTENT_PREFIX);
                         push_json_str(&mut out, ct);
-                        out.push_str(JSON_RESP_CONTENT_SUFFIX);
+                        if let Some(schema_json) = resp.try_get_schema() {
+                            out.push_str(JSON_SCHEMA_PREFIX);
+                            out.push_str(schema_json);
+                            out.push_str(JSON_RESP_SCHEMA_CLOSE);
+                        } else {
+                            out.push_str(JSON_RESP_CONTENT_SUFFIX);
+                        }
                     }
                     out.push('}');
                 }

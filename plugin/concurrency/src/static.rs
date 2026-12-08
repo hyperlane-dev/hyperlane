@@ -13,6 +13,9 @@ thread_local! {
     /// Per-thread stripe index (`0..COUNTER_STRIPE_COUNT`) avoiding global counter contention.
     pub(crate) static CONCURRENCY_THREAD_STRIPE: usize =
         CONCURRENCY_NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_STRIPE_COUNT - 1);
+    /// Single-slot lock-free thread-local cache for the most recently recycled `Arc<ConcurrencyPermitInner>`.
+    pub(crate) static PERMIT_INNER_FAST: Cell<Option<Arc<ConcurrencyPermitInner>>> =
+        const { Cell::new(None) };
     /// Per-thread free list of unique `Arc<ConcurrencyPermitInner>` allocations.
     pub(crate) static PERMIT_INNER_POOL: RefCell<Vec<Arc<ConcurrencyPermitInner>>> =
         const { RefCell::new(Vec::new()) };

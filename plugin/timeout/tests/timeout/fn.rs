@@ -90,6 +90,9 @@ fn test_timeout_helpers_formatting_deadline_and_attrs() {
     assert_eq!(parse_timeout_header_ms("badms"), None);
     assert_eq!(parse_timeout_header_ms("bads"), None);
     assert_eq!(parse_timeout_header_ms("bad"), None);
+    assert_eq!(parse_timeout_header_ms("1a2"), None);
+    assert_eq!(parse_timeout_header_ms("999999999999999999999"), None);
+    assert_eq!(parse_timeout_header_ms("18446744073709551616"), None);
     let mut buf: [u8; 20] = [0u8; 20];
     assert_eq!(format_u64_decimal_stack(0, &mut buf), "0");
     assert_eq!(format_u64_decimal_stack(7, &mut buf), "7");
@@ -191,6 +194,14 @@ fn test_timeout_config_and_response_variants() {
     let mut invalid_hdr_req: Request = Request::default();
     put_req_header(&mut invalid_hdr_req, "x-request-timeout", "not-a-number");
     assert_eq!(default_plugin.resolve_budget_ms(&invalid_hdr_req), 5_000);
+    let mut multi_hdr_req: Request = Request::default();
+    put_req_header(&mut multi_hdr_req, "x-other", "1");
+    put_req_header(&mut multi_hdr_req, "x-request-timeout", "1500");
+    assert_eq!(default_plugin.resolve_budget_ms(&multi_hdr_req), 1_500);
+    let mut cap_hdr_req: Request = Request::default();
+    cap_hdr_req.get_mut_headers().reserve(32);
+    put_req_header(&mut cap_hdr_req, "x-request-timeout", "1200");
+    assert_eq!(default_plugin.resolve_budget_ms(&cap_hdr_req), 1_200);
     let mut ctx_no_expose: Context = Context::default();
     default_plugin.apply_response_hook(&mut ctx_no_expose);
     ctx_no_expose.set_attribute(

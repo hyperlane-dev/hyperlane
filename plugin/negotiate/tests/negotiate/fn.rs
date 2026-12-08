@@ -691,6 +691,12 @@ fn test_negotiate_headers_accept_encoding_entity_tag_and_etag_matching() {
     assert!(!strong_a.strong_eq(&strong_c));
     assert!(!strong_a.strong_eq(&weak_a));
     assert!(!weak_a.strong_eq(&strong_a));
+    assert_eq!(
+        format!("{strong_a:?}"),
+        format!("EntityTag({:?})", strong_a.as_str())
+    );
+    assert_eq!(strong_a, strong_b);
+    assert_ne!(strong_a, weak_a);
     let empty_req: Request = Request::default();
     assert!(!matches_if_none_match_fast(&empty_req, "\"abc\""));
     let mut no_inm_req: Request = Request::default();

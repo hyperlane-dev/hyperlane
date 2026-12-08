@@ -24,7 +24,7 @@ pub(crate) use r#static::*;
 use std::{
     collections::VecDeque,
     hash::Hasher,
-    str::from_utf8,
+    str::from_utf8_unchecked,
     sync::{Arc, OnceLock},
 };
 

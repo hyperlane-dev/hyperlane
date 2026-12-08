@@ -122,3 +122,14 @@ fn test_byte_constants() {
     assert_eq!(BR_BYTES, b"\n");
     assert_eq!(HTTP_BR_BYTES, b"\r\n");
 }
+
+#[test]
+fn test_parse_url_fast_ipv4_edge_cases() {
+    assert!(parse_url_fast("http://127.0.0.1:8080/ok").is_some());
+    assert!(parse_url_fast("http://0.0.0.0/zero").is_some());
+    assert!(parse_url_fast("http://01.2.3.4/leading-zero").is_none());
+    assert!(parse_url_fast("http://999.1.1.1/overflow").is_none());
+    assert!(parse_url_fast("http://1000.1.1.1/four-digits").is_none());
+    assert!(parse_url_fast("http://1.2.3/short").is_none());
+    assert!(parse_url_fast("http://1.2.3.4.5/long").is_none());
+}

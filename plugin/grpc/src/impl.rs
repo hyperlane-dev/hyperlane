@@ -190,11 +190,17 @@ impl GrpcFrame {
         if matches!(encoding, Compress::Unknown) {
             let len_u32: u32 = checked_frame_len(payload.len())?;
             let len_bytes: [u8; 4] = len_u32.to_be_bytes();
-            let header: [u8; GRPC_FRAME_HEADER_LEN] =
-                [0u8, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
-            out.reserve(GRPC_FRAME_HEADER_LEN + payload.len());
-            out.extend_from_slice(&header);
-            out.extend_from_slice(payload);
+            let old_len: usize = out.len();
+            let total_add: usize = GRPC_FRAME_HEADER_LEN + payload.len();
+            out.reserve(total_add);
+            unsafe {
+                let dst: *mut u8 = out.as_mut_ptr().add(old_len);
+                dst.write(0u8);
+                dst.add(1).copy_from_nonoverlapping(len_bytes.as_ptr(), 4);
+                dst.add(GRPC_FRAME_HEADER_LEN)
+                    .copy_from_nonoverlapping(payload.as_ptr(), payload.len());
+                out.set_len(old_len + total_add);
+            }
             return Ok(());
         }
         let header_pos: usize = out.len();

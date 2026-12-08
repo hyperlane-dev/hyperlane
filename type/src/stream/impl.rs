@@ -340,6 +340,24 @@ impl Default for WebSocketReadState {
     }
 }
 
+/// Releases connection-local recycled entries and read buffers back to worker pools on drop.
+impl Drop for Stream {
+    /// Returns connection-local buffers to their thread-local pools when the stream closes.
+    fn drop(&mut self) {
+        let Self {
+            recycled_headers,
+            leftover,
+            ..
+        } = self;
+        if !recycled_headers.is_empty() {
+            return_header_entries(mem::take(recycled_headers));
+        }
+        if !leftover.is_empty() {
+            return_read_buffer(mem::take(leftover));
+        }
+    }
+}
+
 /// Inherent implementation of [`Stream`].
 impl Stream {
     /// Boxes a transport into a `Stream` for the request pipeline.
@@ -363,11 +381,15 @@ impl Stream {
     where
         T: Transport + 'static,
     {
+        let supports_direct_response: bool = transport.supports_direct_response();
         Self {
             stream: Box::new(transport),
             request_config,
             closed,
             ws_client_response: true,
+            supports_direct_response,
+            parsed_keep_alive: None,
+            recycled_headers: Vec::new(),
             leftover: Vec::new(),
             leftover_start: 0,
             leftover_end: 0,
@@ -381,6 +403,19 @@ impl Stream {
             cached_peer_addr: OnceLock::new(),
             cached_local_addr: OnceLock::new(),
         }
+    }
+
+    /// Returns the precomputed HTTP/1.x keep-alive decision from the last parsed request head, if available.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<bool>` - Precomputed keep-alive eligibility, or `None` when parsed on a fallback path.
+    #[inline(always)]
+    pub fn get_parsed_keep_alive(&self) -> Option<bool> {
+        let Self {
+            parsed_keep_alive, ..
+        } = self;
+        *parsed_keep_alive
     }
 
     /// Boxes a TCP socket into a `Stream` for the request pipeline.
@@ -542,7 +577,15 @@ impl Stream {
     ///
     /// - `Result<(), RequestError>` - Ok on success, or an error if parsing fails.
     async fn fill_http_from_stream(&mut self, request: &mut Request) -> Result<(), RequestError> {
-        request.reset();
+        {
+            let Stream {
+                recycled_headers,
+                parsed_keep_alive,
+                ..
+            } = self;
+            request.reset_into(recycled_headers);
+            *parsed_keep_alive = None;
+        }
         let config: RequestConfig = *self.get_request_config();
         let buffer_size: usize = config.get_buffer_size();
         let max_path_size: usize = config.get_max_path_size();
@@ -556,7 +599,9 @@ impl Stream {
         self.set_leftover_end(0);
         let mut pre_parsed_framing: Option<RequestFraming> = None;
         if start >= end {
-            self.flush_write_buffer_io().await?;
+            if !self.get_write_buffer().is_empty() {
+                self.flush_write_buffer_io().await?;
+            }
             let read_cap: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
                 STACK_READ_BUF_SIZE
             } else {
@@ -568,6 +613,8 @@ impl Stream {
                     line_buffer,
                     line_target_start,
                     line_target_end,
+                    parsed_keep_alive,
+                    recycled_headers,
                     ..
                 } = self;
                 line_buffer.clear();
@@ -588,16 +635,23 @@ impl Stream {
                                     HttpStatus::BadRequest,
                                 )));
                             }
-                            match request.parse_http_head_from_slice(filled, &config, line_buffer) {
+                            match request.parse_http_head_from_slice(
+                                filled,
+                                &config,
+                                line_buffer,
+                                recycled_headers,
+                            ) {
                                 Err(error) => Poll::Ready(Err(error)),
                                 Ok(Some((
                                     RequestFraming::Fixed(content_size),
                                     consumed,
                                     t_start,
                                     t_end,
+                                    keep_alive,
                                 ))) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     let avail: usize = filled_len - consumed;
                                     if content_size <= avail {
                                         if content_size > 0 {
@@ -636,9 +690,16 @@ impl Stream {
                                         )))
                                     }
                                 }
-                                Ok(Some((RequestFraming::Chunked, consumed, t_start, t_end))) => {
+                                Ok(Some((
+                                    RequestFraming::Chunked,
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                    keep_alive,
+                                ))) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     let avail: usize = filled_len - consumed;
                                     let pooled: Vec<u8> = if avail > 0 {
                                         let mut buf: Vec<u8> =
@@ -697,26 +758,43 @@ impl Stream {
                 line_buffer,
                 line_target_start,
                 line_target_end,
+                parsed_keep_alive,
+                recycled_headers,
                 ..
             } = self;
             line_buffer.clear();
             *line_target_start = 0;
             *line_target_end = 0;
-            match request.parse_http_head_from_slice(buffered_slice, &config, line_buffer)? {
-                Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end)) => {
+            match request.parse_http_head_from_slice(
+                buffered_slice,
+                &config,
+                line_buffer,
+                recycled_headers,
+            )? {
+                Some((
+                    RequestFraming::Fixed(content_size),
+                    consumed,
+                    t_start,
+                    t_end,
+                    keep_alive,
+                )) => {
                     *line_target_start = t_start;
                     *line_target_end = t_end;
+                    *parsed_keep_alive = Some(keep_alive);
                     start += consumed;
                     pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
                 }
-                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                Some((RequestFraming::Chunked, consumed, t_start, t_end, keep_alive)) => {
                     *line_target_start = t_start;
                     *line_target_end = t_end;
+                    *parsed_keep_alive = Some(keep_alive);
                     start += consumed;
                     pre_parsed_framing = Some(RequestFraming::Chunked);
                 }
                 None => {
-                    self.flush_write_buffer_io().await?;
+                    if !self.get_write_buffer().is_empty() {
+                        self.flush_write_buffer_io().await?;
+                    }
                     if start > 0 {
                         buffer.copy_within(start..end, 0);
                         end -= start;
@@ -749,6 +827,8 @@ impl Stream {
                                 line_buffer,
                                 line_target_start,
                                 line_target_end,
+                                parsed_keep_alive,
+                                recycled_headers,
                                 ..
                             } = self;
                             line_buffer.clear();
@@ -758,15 +838,18 @@ impl Stream {
                                 &buffer[..end],
                                 &config,
                                 line_buffer,
+                                recycled_headers,
                             )? {
                                 Some((
                                     RequestFraming::Fixed(content_size),
                                     consumed,
                                     t_start,
                                     t_end,
+                                    keep_alive,
                                 )) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     let avail: usize = end - consumed;
                                     if content_size <= avail {
                                         if content_size > 0 {
@@ -789,9 +872,16 @@ impl Stream {
                                     start = consumed;
                                     pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
                                 }
-                                Some((RequestFraming::Chunked, consumed, t_start, t_end)) => {
+                                Some((
+                                    RequestFraming::Chunked,
+                                    consumed,
+                                    t_start,
+                                    t_end,
+                                    keep_alive,
+                                )) => {
                                     *line_target_start = t_start;
                                     *line_target_end = t_end;
+                                    *parsed_keep_alive = Some(keep_alive);
                                     start = consumed;
                                     pre_parsed_framing = Some(RequestFraming::Chunked);
                                 }
@@ -803,7 +893,9 @@ impl Stream {
             }
         }
         // Any fallback past this point may await socket reads; flush buffered responses first.
-        self.flush_write_buffer_io().await?;
+        if !self.get_write_buffer().is_empty() {
+            self.flush_write_buffer_io().await?;
+        }
         // Split the borrow of the stream: the reader takes the transport, the
         // line buffers are separate fields, so both can be held at once.
         let Stream {
@@ -924,7 +1016,6 @@ impl Stream {
         if start >= end {
             return None;
         }
-        request.reset();
         let config: RequestConfig = *self.get_request_config();
         let Stream {
             leftover,
@@ -933,15 +1024,25 @@ impl Stream {
             line_buffer,
             line_target_start,
             line_target_end,
+            parsed_keep_alive,
+            recycled_headers,
             ..
         } = self;
+        request.reset_into(recycled_headers);
+        *parsed_keep_alive = None;
         line_buffer.clear();
         *line_target_start = 0;
         *line_target_end = 0;
         let slice: &[u8] = &leftover[start..end];
-        match request.parse_http_head_from_slice(slice, &config, line_buffer) {
+        match request.parse_http_head_from_slice(slice, &config, line_buffer, recycled_headers) {
             Err(error) => Some(Err(error)),
-            Ok(Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end))) => {
+            Ok(Some((
+                RequestFraming::Fixed(content_size),
+                consumed,
+                t_start,
+                t_end,
+                keep_alive,
+            ))) => {
                 let body_start: usize = start + consumed;
                 let avail: usize = end - body_start;
                 if content_size > avail {
@@ -949,6 +1050,7 @@ impl Stream {
                 }
                 *line_target_start = t_start;
                 *line_target_end = t_end;
+                *parsed_keep_alive = Some(keep_alive);
                 if content_size > 0 {
                     let body: &mut Vec<u8> = request.get_mut_body();
                     body.clear();
@@ -964,7 +1066,7 @@ impl Stream {
                 }
                 Some(Ok(()))
             }
-            Ok(Some((RequestFraming::Chunked, _, _, _))) | Ok(None) => None,
+            Ok(Some((RequestFraming::Chunked, _, _, _, _))) | Ok(None) => None,
         }
     }
 
@@ -1414,7 +1516,14 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
-        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+        let supports_direct: bool = {
+            let Self {
+                supports_direct_response,
+                ..
+            } = self;
+            *supports_direct_response
+        };
+        if supports_direct && self.get_write_buffer().is_empty() {
             let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
                 match Pin::new(&mut **self.get_mut_stream())
                     .poll_write_response(cx, response, false)
@@ -1454,7 +1563,14 @@ impl Stream {
         if self.get_closed() {
             return Err(ResponseError::ConnectionClosed);
         }
-        if self.get_write_buffer().is_empty() && self.get_stream().supports_direct_response() {
+        let supports_direct: bool = {
+            let Self {
+                supports_direct_response,
+                ..
+            } = self;
+            *supports_direct_response
+        };
+        if supports_direct && self.get_write_buffer().is_empty() {
             let direct: Option<io::Result<()>> = future::poll_fn(|cx: &mut Context<'_>| {
                 match Pin::new(&mut **self.get_mut_stream()).poll_write_response(cx, response, true)
                 {

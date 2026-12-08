@@ -112,9 +112,14 @@ pub(crate) fn is_mime_excluded(content_type: &str, excluded_prefixes: &[String])
         Some((head, _)) => head.trim_ascii(),
         None => content_type.trim_ascii(),
     };
+    let media_bytes: &[u8] = media.as_bytes();
+    let media_len: usize = media_bytes.len();
     for prefix in excluded_prefixes {
-        if media.len() >= prefix.len()
-            && media.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        let p_bytes: &[u8] = prefix.as_bytes();
+        let p_len: usize = p_bytes.len();
+        if media_len >= p_len
+            && media_bytes[p_len - 1].to_ascii_lowercase() == p_bytes[p_len - 1]
+            && media_bytes[..p_len].eq_ignore_ascii_case(p_bytes)
         {
             return true;
         }
@@ -182,10 +187,22 @@ pub(crate) fn negotiate_response_coding(
     enable_gzip: bool,
     enable_deflate: bool,
 ) -> Option<Compress> {
-    if request.get_headers().is_empty() {
+    let req_headers: &RequestHeaders = request.get_headers();
+    let req_len: usize = req_headers.len();
+    if req_len == 0 {
         return None;
     }
-    let values: &VecDeque<String> = request.get_headers().get(ACCEPT_ENCODING)?;
+    let mut values_opt: Option<&VecDeque<String>> = None;
+    if req_len == 1 {
+        for (key, vals) in req_headers {
+            if key == ACCEPT_ENCODING {
+                values_opt = Some(vals);
+            }
+        }
+    } else {
+        values_opt = req_headers.get(ACCEPT_ENCODING);
+    }
+    let values: &VecDeque<String> = values_opt?;
     let raw: &str = values.back()?.trim_ascii();
     match raw {
         AE_GZIP => return enable_gzip.then_some(Compress::Gzip),

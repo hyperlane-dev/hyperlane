@@ -204,3 +204,9 @@ pub(crate) const BYTE_CR: u8 = b'\r';
 
 /// ASCII line feed byte.
 pub(crate) const BYTE_LF: u8 = b'\n';
+
+/// ASCII colon byte (`':'`).
+pub(crate) const BYTE_COLON: u8 = b':';
+
+/// Inline storage size in 8-byte words (`128` bytes) for [`crate::InlineRpcFuture`].
+pub(crate) const INLINE_FUT_WORDS: usize = 16;

@@ -93,6 +93,69 @@ fn test_tenant_helpers_and_context_lookup() {
     assert_eq!(extract_path_tenant("/t/acme", "/t"), Some("acme"));
     assert_eq!(extract_path_tenant("/t/acme/orders", "/t"), Some("acme"));
     assert_eq!(extract_path_tenant("/t/bad!id/orders", "/t"), None);
+    let mut cap_hdr_req: Request = Request::default();
+    cap_hdr_req.get_mut_headers().reserve(32);
+    put_req_header(&mut cap_hdr_req, "x-tenant-id", "acme");
+    assert_eq!(
+        find_request_header_back(cap_hdr_req.get_headers(), "x-tenant-id"),
+        Some("acme")
+    );
+    let mut empty_reg_plugin: TenantPlugin = TenantPlugin::new(TenantConfig::default(), None);
+    let mut open_req: Request = Request::default();
+    put_req_header(&mut open_req, "x-tenant-id", "open-tenant");
+    assert_eq!(
+        empty_reg_plugin.resolve(&open_req),
+        TenantResolution::Resolved(TenantContext {
+            tenant_id: "open-tenant".to_owned(),
+            plan: String::new(),
+            source: TenantSource::Header,
+        })
+    );
+    let mut dyn_reuse_ctx: Context = Context::default();
+    put_req_header(dyn_reuse_ctx.get_mut_request(), "x-tenant-id", "t1");
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    put_req_header(dyn_reuse_ctx.get_mut_request(), "x-tenant-id", "t2");
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    let pinned_dyn: ArcAnySendSync = Arc::clone(
+        dyn_reuse_ctx
+            .get_attributes()
+            .get(ATTR_TENANT_CONTEXT_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    drop(pinned_dyn);
+    let _: Option<ArcAnySendSync> = dyn_reuse_ctx
+        .get_mut_attributes()
+        .insert(ATTR_TENANT_CONTEXT_MAP_KEY.to_owned(), Arc::new(7u32));
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    dyn_reuse_ctx.set_attribute("a", 1u32);
+    dyn_reuse_ctx.set_attribute("b", 2u32);
+    dyn_reuse_ctx.set_attribute("c", 3u32);
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut dyn_reuse_ctx),
+        Some(Status::Continue)
+    );
+    let mut cap_dyn_ctx: Context = Context::default();
+    cap_dyn_ctx.get_mut_attributes().reserve(32);
+    cap_dyn_ctx.set_attribute("k", 1u32);
+    put_req_header(cap_dyn_ctx.get_mut_request(), "x-tenant-id", "t3");
+    assert_eq!(
+        empty_reg_plugin.try_resolve_into_context_sync(&mut cap_dyn_ctx),
+        Some(Status::Continue)
+    );
+    let _: &TenantPlugin = &mut empty_reg_plugin;
     let mut empty_ctx: Context = Context::default();
     assert!(TenantContext::from_context(&empty_ctx).is_none());
     assert!(take_tenant_reject(&mut empty_ctx).is_none());

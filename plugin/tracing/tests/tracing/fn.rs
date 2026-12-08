@@ -25,7 +25,45 @@ fn test_tracing_w3c_parse_propagate_and_span_export() {
         ))
     );
     assert!(parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
+    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none());
     assert!(parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
+    assert_eq!(
+        parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"),
+        Some((
+            "4bf92f3577b34da6a3ce929d0e0e4736".to_owned(),
+            "00f067aa0ba902b7".to_owned(),
+            true
+        ))
+    );
+    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01").is_none());
+    assert!(
+        parse_traceparent_stack("00x4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736x00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7x01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("gg-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+            .is_none()
+    );
     let spans: Arc<Mutex<Vec<SpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let plugin: TracingPlugin = TracingPlugin {
         config: TracingConfig::default(),

@@ -24,5 +24,10 @@ pub struct CompressMiddleware;
 pub struct ConditionalMiddleware;
 
 /// A strong entity-tag of a representation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EntityTag(pub(crate) String);
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct EntityTag {
+    /// Inline ASCII entity-tag bytes (`"<16 hex>"` or `W/"<16 hex>"`).
+    pub(crate) buf: [u8; 20],
+    /// Active byte length (`18` for strong tags, `20` for weak tags).
+    pub(crate) len: u8,
+}

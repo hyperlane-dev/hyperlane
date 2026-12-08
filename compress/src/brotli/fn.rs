@@ -99,7 +99,6 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         let mut ws: RefMut<'_, BrotliWorkspace> = cell.borrow_mut();
         let BrotliWorkspace {
             pool,
-            cached_hasher,
             encode_scratch,
             ..
         } = &mut *ws;
@@ -112,12 +111,6 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         );
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, lgwin);
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, size_hint);
-        let use_h4_cache: bool = !data.is_empty() && data.len() < BROTLI_H4_MAX_SIZE_HINT;
-        if use_h4_cache && !matches!(cached_hasher, UnionHasher::Uninit) {
-            state.hasher_ = replace(cached_hasher, UnionHasher::Uninit);
-            state.hasher_.GetHasherCommon().is_prepared_ = 0;
-            state.params.hasher = state.hasher_.GetHasherCommon().params;
-        }
         let mut available_in: usize = data.len();
         let mut input_offset: usize = 0;
         let mut total_out: Option<usize> = Some(0);
@@ -137,9 +130,6 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
                 &mut noop_metablock_cb,
             );
             out.extend_from_slice(&scratch[..output_offset]);
-        }
-        if use_h4_cache && matches!(state.hasher_, UnionHasher::H4(_)) {
-            *cached_hasher = replace(&mut state.hasher_, UnionHasher::Uninit);
         }
         BrotliEncoderDestroyInstance(&mut state);
     });

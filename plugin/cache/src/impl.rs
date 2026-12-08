@@ -226,7 +226,7 @@ impl ShardedMemoryCache {
         let entry: Arc<CacheEntry> = {
             let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
                 inner.shards[idx].map.read().ok()?;
-            Arc::clone(guard.get(key)?)
+            Arc::clone(shard_map_get(&guard, key)?)
         };
         let now_ms: u64 = cache_now_ms();
         if now_ms < entry.expires_at_ms {
@@ -255,7 +255,7 @@ impl ShardedMemoryCache {
         let expired_now_ms: u64 = {
             let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<CacheEntry>>> =
                 inner.shards[idx].map.read().ok()?;
-            let entry: &Arc<CacheEntry> = guard.get(key)?;
+            let entry: &Arc<CacheEntry> = shard_map_get(&guard, key)?;
             let now_ms: u64 = cache_now_ms();
             if now_ms < entry.expires_at_ms {
                 return Some(entry.value.clone());

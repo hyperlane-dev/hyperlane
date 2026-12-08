@@ -117,3 +117,44 @@ pub(crate) const JSON_ERR_MISSING_QUERY: &[u8] =
 /// Pre-serialized JSON response bytes for disallowed HTTP methods on the GraphQL endpoint.
 pub(crate) const JSON_ERR_METHOD_NOT_ALLOWED: &[u8] =
     br#"{"errors":[{"message":"only GET and POST are supported on GraphQL endpoint"}]}"#;
+
+/// Lookup table classifying GraphQL trivia bytes (`0` = token, `1` = ASCII whitespace or comma, `2` = `#` comment).
+pub(crate) const GRAPHQL_TRIVIA_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [0u8; 256];
+    lut[b' ' as usize] = 1;
+    lut[b'\t' as usize] = 1;
+    lut[b'\n' as usize] = 1;
+    lut[b'\r' as usize] = 1;
+    lut[0x0C] = 1;
+    lut[b',' as usize] = 1;
+    lut[b'#' as usize] = 2;
+    lut
+};
+
+/// Lookup table marking valid leading bytes of a GraphQL identifier (`[_A-Za-z]`).
+pub(crate) const GRAPHQL_IDENT_START_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = [false; 256];
+    let mut i: usize = b'A' as usize;
+    while i <= b'Z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    i = b'a' as usize;
+    while i <= b'z' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut[b'_' as usize] = true;
+    lut
+};
+
+/// Lookup table marking valid continuation bytes of a GraphQL identifier (`[_0-9A-Za-z]`).
+pub(crate) const GRAPHQL_IDENT_CONT_LUT: [bool; 256] = {
+    let mut lut: [bool; 256] = GRAPHQL_IDENT_START_LUT;
+    let mut i: usize = b'0' as usize;
+    while i <= b'9' as usize {
+        lut[i] = true;
+        i += 1;
+    }
+    lut
+};

@@ -2139,7 +2139,33 @@ where
     /// - `String` - The unique key string for the broadcast type.
     #[inline(always)]
     pub fn get_key(broadcast_type: BroadcastType<B>) -> String {
-        broadcast_type.with_key(str::to_owned)
+        match broadcast_type {
+            BroadcastType::PointToGroup(ref group_key) => {
+                if let Some(group_str) = group_key.as_broadcast_str() {
+                    let mut out: String =
+                        String::with_capacity(POINT_TO_GROUP_PREFIX.len() + group_str.len());
+                    out.push_str(POINT_TO_GROUP_PREFIX);
+                    out.push_str(group_str);
+                    return out;
+                }
+                broadcast_type.with_key(str::to_owned)
+            }
+            BroadcastType::PointToPoint(ref key1, ref key2) => {
+                if let (Some(a), Some(b)) = (key1.as_broadcast_str(), key2.as_broadcast_str()) {
+                    let (first, second): (&str, &str) = if key1 <= key2 { (a, b) } else { (b, a) };
+                    let mut out: String = String::with_capacity(
+                        POINT_TO_POINT_PREFIX.len() + first.len() + 1 + second.len(),
+                    );
+                    out.push_str(POINT_TO_POINT_PREFIX);
+                    out.push_str(first);
+                    out.push('-');
+                    out.push_str(second);
+                    return out;
+                }
+                broadcast_type.with_key(str::to_owned)
+            }
+            BroadcastType::Unknown => String::new(),
+        }
     }
 }
 

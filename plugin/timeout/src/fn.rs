@@ -80,6 +80,21 @@ pub(crate) fn parse_ascii_u64(raw: &[u8]) -> Option<u64> {
 /// - `Option<u64>` - Parsed positive duration in milliseconds.
 #[inline]
 pub fn parse_timeout_header_ms(raw: &str) -> Option<u64> {
+    let raw_bytes: &[u8] = raw.as_bytes();
+    if !raw_bytes.is_empty()
+        && raw_bytes[0].is_ascii_digit()
+        && raw_bytes[raw_bytes.len() - 1].is_ascii_digit()
+    {
+        let mut acc: u64 = 0;
+        for &b in raw_bytes {
+            let digit: u8 = b.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
+        }
+        return if acc == 0 { None } else { Some(acc) };
+    }
     let trimmed: &str = raw.trim();
     if trimmed.is_empty() {
         return None;

@@ -621,4 +621,9 @@ async fn test_session_hooks_uninitialized_and_initialized() {
     );
     drop(stream);
     drop(client);
+    let mac_a: [u8; 32] = hmac_sha256(b"cache-key-1", b"msg");
+    let mac_b: [u8; 32] = hmac_sha256(b"cache-key-1", b"msg");
+    let mac_c: [u8; 32] = hmac_sha256(b"cache-key-2", b"msg");
+    assert_eq!(mac_a, mac_b);
+    assert_ne!(mac_a, mac_c);
 }

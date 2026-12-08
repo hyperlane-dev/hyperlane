@@ -876,6 +876,7 @@ pub(crate) fn parse_final_response_head(
     } else {
         new_response_headers()
     };
+    let mut lower_buf: [u8; STACK_RESP_HEADER_KEY_LIMIT] = [0u8; STACK_RESP_HEADER_KEY_LIMIT];
     while pos < headers_bytes.len() {
         let end: usize = find_crlf(headers_bytes, pos).unwrap_or(headers_bytes.len());
         let line: &[u8] = &headers_bytes[pos..end];
@@ -885,14 +886,17 @@ pub(crate) fn parse_final_response_head(
         let mut separator: usize = line.len();
         let mut has_upper: bool = false;
         for (scan_idx, &byte) in line.iter().enumerate() {
-            if byte == COLON_U8 {
-                separator = scan_idx;
-                break;
-            }
-            if !HEADER_NAME_TOKEN_TABLE[usize::from(byte)] {
+            let lowered: u8 = HEADER_NAME_LOWER_TABLE[usize::from(byte)];
+            if lowered == 0 {
+                if byte == COLON_U8 {
+                    separator = scan_idx;
+                    break;
+                }
                 return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
             }
-            if byte.is_ascii_uppercase() {
+            if scan_idx < STACK_RESP_HEADER_KEY_LIMIT {
+                lower_buf[scan_idx] = lowered;
+            } else if lowered != byte {
                 has_upper = true;
             }
         }
@@ -905,38 +909,67 @@ pub(crate) fn parse_final_response_head(
             return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
         };
         let trimmed_value: &[u8] = raw_value.trim_ascii();
-        match name.len() {
-            14 if !is_head && name.eq_ignore_ascii_case(cl_name) => {
-                if cl_raw.is_some() {
-                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        if separator <= STACK_RESP_HEADER_KEY_LIMIT {
+            let lower_name: &[u8] = &lower_buf[..separator];
+            match separator {
+                14 if !is_head && lower_name == cl_name => {
+                    if cl_raw.is_some() {
+                        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                    }
+                    cl_raw = Some(trimmed_value);
                 }
-                cl_raw = Some(trimmed_value);
-            }
-            17 if !is_head && name.eq_ignore_ascii_case(te_name) => {
-                if te_raw.is_some() {
-                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                17 if !is_head && lower_name == te_name => {
+                    if te_raw.is_some() {
+                        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                    }
+                    te_raw = Some(trimmed_value);
                 }
-                te_raw = Some(trimmed_value);
-            }
-            8 if is_redirect_status && name.eq_ignore_ascii_case(loc_name) => {
-                if loc_raw.is_some() {
-                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                8 if is_redirect_status && lower_name == loc_name => {
+                    if loc_raw.is_some() {
+                        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                    }
+                    loc_raw = Some(trimmed_value);
                 }
-                loc_raw = Some(trimmed_value);
-            }
-            10 if !is_interim && name.eq_ignore_ascii_case(conn_name) => {
-                for token in trimmed_value.split(|b: &u8| *b == COMMA_U8) {
-                    let tok: &[u8] = token.trim_ascii();
-                    if tok.eq_ignore_ascii_case(CLOSE.as_bytes()) {
-                        saw_close = true;
-                    } else if tok.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
+                10 if !is_interim && lower_name == conn_name => {
+                    if trimmed_value == KEEP_ALIVE.as_bytes() {
                         saw_keep_alive = true;
+                    } else if trimmed_value == CLOSE.as_bytes() {
+                        saw_close = true;
+                    } else {
+                        for token in trimmed_value.split(|b: &u8| *b == COMMA_U8) {
+                            let tok: &[u8] = token.trim_ascii();
+                            if tok.eq_ignore_ascii_case(CLOSE.as_bytes()) {
+                                saw_close = true;
+                            } else if tok.eq_ignore_ascii_case(KEEP_ALIVE.as_bytes()) {
+                                saw_keep_alive = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !is_interim && separator + 1 < line.len() {
+                let val_opt: Option<&str> = if is_ascii_val {
+                    // SAFETY: `is_ascii_val` guarantees every byte in `trimmed_value` is `< 0x80`.
+                    Some(unsafe { from_utf8_unchecked(trimmed_value) })
+                } else {
+                    from_utf8(trimmed_value).ok()
+                };
+                if let Some(val_str) = val_opt {
+                    // SAFETY: Every byte in `lower_name` came from `HEADER_NAME_LOWER_TABLE` (ASCII < 0x80).
+                    let lower_key: &str = unsafe { from_utf8_unchecked(lower_name) };
+                    if separator == SET_COOKIE.len()
+                        && lower_key == SET_COOKIE
+                        && let Some(existing) = headers.get_mut(SET_COOKIE)
+                    {
+                        existing.push(SET_COOKIE_DELIMITER);
+                        existing.push_str(val_str);
+                    } else {
+                        headers.insert(lower_key.to_owned(), val_str.to_owned());
                     }
                 }
             }
-            _ => {}
-        }
-        if !is_interim && separator + 1 < line.len() {
+        } else if !is_interim && separator + 1 < line.len() {
             let val_opt: Option<&str> = if is_ascii_val {
                 // SAFETY: `is_ascii_val` guarantees every byte in `trimmed_value` is `< 0x80`.
                 Some(unsafe { from_utf8_unchecked(trimmed_value) })
@@ -944,21 +977,14 @@ pub(crate) fn parse_final_response_head(
                 from_utf8(trimmed_value).ok()
             };
             if let Some(val_str) = val_opt {
-                // SAFETY: Every byte in `name` passed `HEADER_NAME_TOKEN_TABLE`, which only accepts ASCII.
+                // SAFETY: Every byte in `name` passed `HEADER_NAME_LOWER_TABLE`, which only accepts ASCII.
                 let key_str: &str = unsafe { from_utf8_unchecked(name) };
                 let key_owned: String = if !has_upper {
                     key_str.to_owned()
                 } else {
                     key_str.to_ascii_lowercase()
                 };
-                if key_owned == SET_COOKIE
-                    && let Some(existing) = headers.get_mut(SET_COOKIE)
-                {
-                    existing.push(SET_COOKIE_DELIMITER);
-                    existing.push_str(val_str);
-                } else {
-                    headers.insert(key_owned, val_str.to_owned());
-                }
+                headers.insert(key_owned, val_str.to_owned());
             }
         }
         if end == headers_bytes.len() {

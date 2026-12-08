@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PYTHONDONTWRITEBYTECODE=1
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+MSG_FILE="${1:-}"
+if [[ -z "$MSG_FILE" || ! -f "$MSG_FILE" ]]; then
+    echo "commit-msg (.githooks/hyperlane): missing commit message file" >&2
+    exit 1
+fi
+
+VERIFIER=""
+for candidate in \
+    "$HOME/.agents/skills/git-standards/scripts/verify_english_only.py" \
+    "$HOME/.hermes/skills/git-standards/scripts/verify_english_only.py"; do
+    if [[ -f "$candidate" ]]; then
+        VERIFIER="$candidate"
+        break
+    fi
+done
+
+if [[ -n "$VERIFIER" ]]; then
+    exec python3 "$VERIFIER" commit "$MSG_FILE" --repo "$REPO_ROOT"
+fi
+
+# Self-contained fallback validator for CI runners and contributor hosts without ~/.agents.
+python3 - "$MSG_FILE" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+raw = Path(sys.argv[1]).read_text(encoding="utf-8")
+lines = [line for line in raw.splitlines() if not line.startswith("#")]
+while lines and not lines[-1].strip():
+    lines.pop()
+if not lines or not lines[0].strip():
+    sys.stderr.write("commit-msg (.githooks/hyperlane): empty commit message\n")
+    sys.exit(1)
+
+subject = lines[0].strip()
+conv_re = re.compile(
+    r"^(feat|fix|refactor|perf|docs|test|build|ci|chore|style|revert)"
+    r"(\([a-z0-9._/-]+\))?!?: [a-z0-9].*$"
+)
+if not conv_re.match(subject):
+    sys.stderr.write(
+        f"commit-msg (.githooks/hyperlane): subject must follow Conventional Commits: {subject!r}\n"
+    )
+    sys.exit(1)
+if len(subject) > 72:
+    sys.stderr.write(
+        f"commit-msg (.githooks/hyperlane): subject exceeds 72 chars ({len(subject)}): {subject!r}\n"
+    )
+    sys.exit(1)
+if subject.endswith("."):
+    sys.stderr.write("commit-msg (.githooks/hyperlane): subject must not end with a period\n")
+    sys.exit(1)
+for idx, line in enumerate(lines, 1):
+    if any(ord(ch) > 127 for ch in line):
+        sys.stderr.write(
+            f"commit-msg (.githooks/hyperlane): non-ASCII / non-English character on line {idx}\n"
+        )
+        sys.exit(1)
+PY

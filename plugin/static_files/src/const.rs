@@ -21,9 +21,6 @@ pub(crate) const STATIC_CACHE_SHARDS: usize = 64;
 /// `Accept-Ranges` value advertising byte-range support.
 pub(crate) const ACCEPT_RANGES_BYTES: &str = "bytes";
 
-/// `Range` header unit prefix.
-pub(crate) const RANGE_BYTES_PREFIX: &str = "bytes=";
-
 /// `Content-Encoding` token for Brotli precompressed sidecars.
 pub(crate) const ENCODING_BR: &str = "br";
 
@@ -123,9 +120,6 @@ pub(crate) const BYTE_QUOTE: u8 = b'"';
 /// ASCII hyphen byte.
 pub(crate) const BYTE_DASH: u8 = b'-';
 
-/// ASCII comma byte.
-pub(crate) const BYTE_COMMA: u8 = b',';
-
 /// ASCII semicolon byte.
 pub(crate) const BYTE_SEMICOLON: u8 = b';';
 
@@ -177,27 +171,6 @@ pub(crate) const EXT_MP4: [u8; 3] = *b"mp4";
 /// Lowercase fast-path extension byte array for `mp3`.
 pub(crate) const EXT_MP3: [u8; 3] = *b"mp3";
 
-/// Lowercase fast-path extension byte array for `html`.
-pub(crate) const EXT_HTML: [u8; 4] = *b"html";
-
-/// Lowercase fast-path extension byte array for `json`.
-pub(crate) const EXT_JSON: [u8; 4] = *b"json";
-
-/// Lowercase fast-path extension byte array for `wasm`.
-pub(crate) const EXT_WASM: [u8; 4] = *b"wasm";
-
-/// Lowercase fast-path extension byte array for `webp`.
-pub(crate) const EXT_WEBP: [u8; 4] = *b"webp";
-
-/// Lowercase fast-path extension byte array for `jpeg`.
-pub(crate) const EXT_JPEG: [u8; 4] = *b"jpeg";
-
-/// Lowercase fast-path extension byte array for `woff`.
-pub(crate) const EXT_WOFF: [u8; 4] = *b"woff";
-
-/// Lowercase fast-path extension byte array for `webm`.
-pub(crate) const EXT_WEBM: [u8; 4] = *b"webm";
-
 /// Lowercase fast-path extension byte array for `woff2`.
 pub(crate) const EXT_WOFF2: [u8; 5] = *b"woff2";
 
@@ -224,6 +197,36 @@ pub(crate) const STATIC_WIRE_STATUS_200: &[u8] = b"HTTP/1.1 200 OK\r\n";
 
 /// Prebuilt HTTP/1.1 `304 Not Modified` status line prefix used for fast wire header splicing.
 pub(crate) const STATIC_WIRE_STATUS_304: &[u8] = b"HTTP/1.1 304 Not Modified\r\n";
+
+/// `Range` header unit prefix bytes (`b"bytes="`).
+pub(crate) const RANGE_BYTES_PREFIX_BYTES: &[u8; 6] = b"bytes=";
+
+/// ASCII space byte.
+pub(crate) const BYTE_SPACE: u8 = b' ';
+
+/// ASCII horizontal tab byte.
+pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// Four-byte native-endian packed lowercase extension key for `html`.
+pub(crate) const EXT_HTML_U32: u32 = u32::from_ne_bytes(*b"html");
+
+/// Four-byte native-endian packed lowercase extension key for `json`.
+pub(crate) const EXT_JSON_U32: u32 = u32::from_ne_bytes(*b"json");
+
+/// Four-byte native-endian packed lowercase extension key for `wasm`.
+pub(crate) const EXT_WASM_U32: u32 = u32::from_ne_bytes(*b"wasm");
+
+/// Four-byte native-endian packed lowercase extension key for `webp`.
+pub(crate) const EXT_WEBP_U32: u32 = u32::from_ne_bytes(*b"webp");
+
+/// Four-byte native-endian packed lowercase extension key for `jpeg`.
+pub(crate) const EXT_JPEG_U32: u32 = u32::from_ne_bytes(*b"jpeg");
+
+/// Four-byte native-endian packed lowercase extension key for `woff`.
+pub(crate) const EXT_WOFF_U32: u32 = u32::from_ne_bytes(*b"woff");
+
+/// Four-byte native-endian packed lowercase extension key for `webm`.
+pub(crate) const EXT_WEBM_U32: u32 = u32::from_ne_bytes(*b"webm");
 
 /// Lowercase `content-length` header name checked for conflict before splicing prebuilt wire bytes.
 pub(crate) const CONTENT_LENGTH_LOWER: &str = "content-length";

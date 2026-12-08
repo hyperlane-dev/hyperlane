@@ -732,17 +732,27 @@ pub(crate) fn redirect_wire_prefix(status: RedirectStatus) -> &'static [u8] {
 /// - `Option<String>` - Recycled previous attribute `String` buffer when updated in-place.
 #[inline]
 pub(crate) fn store_original_path_attr(ctx: &mut Context, original: String) -> Option<String> {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_ORIGINAL_PATH_MAP_KEY) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= 2 && attrs.capacity() <= 16 {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| *k == ATTR_ORIGINAL_PATH_MAP_KEY)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_ORIGINAL_PATH_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<String>()
         {
             return Some(mem::replace(existing, original));
         }
         *slot = Arc::new(original);
-    } else {
-        ctx.get_mut_attributes()
-            .insert(ATTR_ORIGINAL_PATH_MAP_KEY.to_owned(), Arc::new(original));
+        return None;
     }
+    attrs.insert(ATTR_ORIGINAL_PATH_MAP_KEY.to_owned(), Arc::new(original));
     None
 }
 

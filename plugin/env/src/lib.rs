@@ -20,6 +20,7 @@ pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
 pub(crate) use r#static::*;
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env,
     error::Error,

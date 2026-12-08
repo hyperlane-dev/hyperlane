@@ -20,12 +20,18 @@ pub(crate) fn response_status_code_macro(
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
     };
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_status_code(#value as usize);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_status_code(#value as usize);
+            }
+        },
+    )
 }
 
 /// Sets response reason phrase from macro input.
@@ -48,12 +54,18 @@ pub(crate) fn response_reason_phrase_macro(
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
     };
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_reason_phrase(&#value);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_reason_phrase(&#value);
+            }
+        },
+    )
 }
 
 /// Sets or replaces response header from macro input.
@@ -79,21 +91,28 @@ pub(crate) fn response_header_macro(
     let key: Expr = header_data.key;
     let value: Expr = header_data.value;
     let operation: HeaderOperation = header_data.operation;
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        match operation {
-            HeaderOperation::Add => {
-                quote! {
-                    #new_context.get_mut_response().add_header(&#key, &#value);
+    let independent: bool =
+        is_context_independent_expr(&key) && is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            match operation {
+                HeaderOperation::Add => {
+                    quote! {
+                        #receiver.add_header(&#key, &#value);
+                    }
+                }
+                HeaderOperation::Set => {
+                    quote! {
+                        #receiver.set_header(&#key, &#value);
+                    }
                 }
             }
-            HeaderOperation::Set => {
-                quote! {
-                    #new_context.get_mut_response().set_header(&#key, &#value);
-                }
-            }
-        }
-    })
+        },
+    )
 }
 
 /// Sets response body from macro input.
@@ -117,12 +136,18 @@ pub(crate) fn response_body_macro(
         Err(err) => return err.to_compile_error(),
     };
     let body: Expr = body_data.body;
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_body(&#body);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&body);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_body(&#body);
+            }
+        },
+    )
 }
 
 /// Clears all response headers from macro input.
@@ -139,12 +164,17 @@ pub(crate) fn clear_response_headers_macro(
     item: proc_macro2::TokenStream,
     position: Position,
 ) -> proc_macro2::TokenStream {
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().clear_headers();
-        }
-    })
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, true);
+            quote! {
+                #receiver.clear_headers();
+            }
+        },
+    )
 }
 
 /// Sets response version from macro input.
@@ -167,10 +197,16 @@ pub(crate) fn response_version_macro(
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
     };
-    inject(position, item, |context: &Ident, _: &Ident| {
-        let new_context: proc_macro2::TokenStream = leak_mut_context(false, context);
-        quote! {
-            #new_context.get_mut_response().set_version(#value);
-        }
-    })
+    let independent: bool = is_context_independent_expr(&value);
+    inject_with_ctx_mut(
+        position,
+        item,
+        |context: &Ident, ctx_is_mut: bool, _: &Ident| {
+            let receiver: proc_macro2::TokenStream =
+                response_target_tokens(context, ctx_is_mut, independent);
+            quote! {
+                #receiver.set_version(#value);
+            }
+        },
+    )
 }

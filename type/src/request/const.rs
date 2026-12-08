@@ -126,6 +126,19 @@ pub(crate) const HTTP_HEADER_TOKEN_TABLE: [bool; 256] = {
     table
 };
 
+/// Compile-time lookup table mapping valid RFC 9110 header token bytes to lowercase ASCII (or `0` when invalid).
+pub(crate) const HTTP_HEADER_TOKEN_LOWER_TABLE: [u8; 256] = {
+    let mut table: [u8; 256] = [0; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        if HTTP_HEADER_TOKEN_TABLE[idx] {
+            table[idx] = (idx as u8).to_ascii_lowercase();
+        }
+        idx += 1;
+    }
+    table
+};
+
 /// Compile-time lookup table of bytes allowed inside an HTTP header field value.
 pub(crate) const HTTP_HEADER_VALUE_VALID_TABLE: [bool; 256] = {
     let mut table: [bool; 256] = [false; 256];

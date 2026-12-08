@@ -27,6 +27,7 @@ impl Counter {
     /// - `Self` - Counter initialized to `0`.
     pub fn new() -> Self {
         Self {
+            active_shard_mask: AtomicU32::new(0),
             shards: Box::new(from_fn(|_: usize| PaddedAtomicU64::default())),
         }
     }
@@ -44,10 +45,13 @@ impl Counter {
     /// - `u64` - Increment amount.
     #[inline(always)]
     pub fn inc_by(&self, delta: u64) {
-        let Self { shards } = self;
-        shards[worker_metrics_shard_index()]
-            .value
-            .fetch_add(delta, Ordering::Relaxed);
+        let Self {
+            active_shard_mask,
+            shards,
+        } = self;
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(active_shard_mask, idx);
+        shards[idx].value.fetch_add(delta, Ordering::Relaxed);
     }
 
     /// Reads the current counter value.
@@ -57,10 +61,16 @@ impl Counter {
     /// - `u64` - Cumulative count.
     #[inline]
     pub fn get(&self) -> u64 {
-        let Self { shards } = self;
+        let Self {
+            active_shard_mask,
+            shards,
+        } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let mut total: u64 = 0;
-        for shard in shards.iter() {
-            total = total.wrapping_add(shard.value.load(Ordering::Relaxed));
+        while mask != 0 {
+            let idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            total = total.wrapping_add(shards[idx].value.load(Ordering::Relaxed));
         }
         total
     }
@@ -157,12 +167,13 @@ impl Histogram {
         Self {
             bounds: sorted.into_boxed_slice(),
             bound_labels: bound_labels.into_boxed_slice(),
+            active_shard_mask: AtomicU32::new(0),
             shard_stride_blocks,
             shard_blocks: shard_blocks.into_boxed_slice(),
         }
     }
 
-    /// Loads the bucket count for `bucket_idx` aggregated across all worker shards.
+    /// Loads the bucket count for `bucket_idx` aggregated across all active worker shards.
     ///
     /// # Arguments
     ///
@@ -174,22 +185,30 @@ impl Histogram {
     #[inline(always)]
     fn load_bucket_total(&self, bucket_idx: usize) -> u64 {
         let Self {
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
         } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let stride: usize = *shard_stride_blocks;
         let slot_offset: usize = bucket_idx + 1;
         let mut total: u64 = 0;
         if stride == 1 {
-            for block in shard_blocks.iter() {
-                total = total.wrapping_add(block.slots[slot_offset].load(Ordering::Relaxed));
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                total = total.wrapping_add(
+                    shard_blocks[shard_idx].slots[slot_offset].load(Ordering::Relaxed),
+                );
             }
             return total;
         }
         let block_off: usize = slot_offset >> HISTOGRAM_BLOCK_SHIFT;
         let lane: usize = slot_offset & HISTOGRAM_BLOCK_MASK;
-        for shard_idx in 0..METRICS_SHARD_COUNT {
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             total = total.wrapping_add(
                 shard_blocks[shard_idx * stride + block_off].slots[lane].load(Ordering::Relaxed),
             );
@@ -209,6 +228,7 @@ impl Histogram {
         }
         let Self {
             bounds,
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
@@ -223,6 +243,7 @@ impl Histogram {
             bounds.partition_point(|bound: &f64| *bound < sample)
         };
         let shard_idx: usize = worker_metrics_shard_index();
+        mark_shard_active(active_shard_mask, shard_idx);
         let slot_offset: usize = idx + 1;
         let stride: usize = *shard_stride_blocks;
         if stride == 1 {
@@ -238,7 +259,7 @@ impl Histogram {
         atomic_f64_add(&shard_blocks[base].slots[0], sample);
     }
 
-    /// Returns total recorded observations across all shards.
+    /// Returns total recorded observations across all active shards.
     ///
     /// # Returns
     ///
@@ -247,23 +268,29 @@ impl Histogram {
     pub fn count(&self) -> u64 {
         let Self {
             bounds,
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
         } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let bucket_total_count: usize = bounds.len() + 1;
         let stride: usize = *shard_stride_blocks;
         let mut total: u64 = 0;
         if stride == 1 {
             let end_slot: usize = bucket_total_count + 1;
-            for block in shard_blocks.iter() {
-                for slot in &block.slots[1..end_slot] {
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                for slot in &shard_blocks[shard_idx].slots[1..end_slot] {
                     total = total.wrapping_add(slot.load(Ordering::Relaxed));
                 }
             }
             return total;
         }
-        for shard_idx in 0..METRICS_SHARD_COUNT {
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let base: usize = shard_idx * stride;
             for bucket_idx in 0..bucket_total_count {
                 let slot_offset: usize = bucket_idx + 1;
@@ -277,7 +304,7 @@ impl Histogram {
         total
     }
 
-    /// Returns the cumulative sum of all recorded observations across all shards.
+    /// Returns the cumulative sum of all recorded observations across all active shards.
     ///
     /// # Returns
     ///
@@ -285,26 +312,28 @@ impl Histogram {
     #[inline]
     pub fn sum(&self) -> f64 {
         let Self {
+            active_shard_mask,
             shard_stride_blocks,
             shard_blocks,
             ..
         } = self;
+        let mut mask: u32 = active_shard_mask.load(Ordering::Acquire);
         let stride: usize = *shard_stride_blocks;
         let mut total: f64 = 0.0;
         if stride == 1 {
-            for block in shard_blocks.iter() {
-                let bits: u64 = block.slots[0].load(Ordering::Relaxed);
-                if bits != 0 {
-                    total += f64::from_bits(bits);
-                }
+            while mask != 0 {
+                let shard_idx: usize = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let bits: u64 = shard_blocks[shard_idx].slots[0].load(Ordering::Relaxed);
+                total += f64::from_bits(bits);
             }
             return total;
         }
-        for shard_idx in 0..METRICS_SHARD_COUNT {
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
             let bits: u64 = shard_blocks[shard_idx * stride].slots[0].load(Ordering::Relaxed);
-            if bits != 0 {
-                total += f64::from_bits(bits);
-            }
+            total += f64::from_bits(bits);
         }
         total
     }
@@ -344,7 +373,7 @@ impl Histogram {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
                     formatted_val = cumulative;
                 }
-                out.push_str(from_utf8(&num_buf[num_start..]).unwrap_or_default());
+                out.push_str(unsafe { from_utf8_unchecked(&num_buf[num_start..]) });
             }
         }
         let total: u64 = cumulative.wrapping_add(self.load_bucket_total(bucket_prefixes.len()));
@@ -360,7 +389,7 @@ impl Histogram {
             if total != formatted_val {
                 num_start = format_u64_nl_into(total, &mut num_buf);
             }
-            let text: &str = from_utf8(&num_buf[num_start..]).unwrap_or_default();
+            let text: &str = unsafe { from_utf8_unchecked(&num_buf[num_start..]) };
             out.push_str(text);
             out.push_str(sum_prefix);
             push_f64_nl(self.sum(), out);
@@ -488,65 +517,69 @@ impl MetricsRegistry {
         N: Into<String>,
     {
         let ns: String = namespace.into();
-        let prom_req_header: String = format!(
-            "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class.\n# TYPE {ns}_http_requests_total counter\n"
+        let dur_name: String = format!("{ns}_http_request_duration_seconds");
+        let mut prom_template: String = String::with_capacity(1536);
+        let mut prom_offsets: [usize; PROM_BUILTIN_SEGMENT_COUNT + 1] =
+            [0; PROM_BUILTIN_SEGMENT_COUNT + 1];
+        let mut seg_idx: usize = 0;
+        let _: fmt::Result = write!(
+            prom_template,
+            "# HELP {ns}_http_requests_total Total HTTP requests partitioned by status class.\n# TYPE {ns}_http_requests_total counter\n{ns}_http_requests_total{{status_class=\"{}\"}} ",
+            STATUS_CLASS_LABELS[0]
         );
-        let prom_req_lines: [String; 6] = from_fn(|idx: usize| {
-            format!(
-                "{ns}_http_requests_total{{status_class=\"{}\"}} ",
-                STATUS_CLASS_LABELS[idx]
-            )
-        });
-        let prom_in_flight_prefix: String = format!(
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        for label in &STATUS_CLASS_LABELS[1..] {
+            let _: fmt::Result = write!(
+                prom_template,
+                "{ns}_http_requests_total{{status_class=\"{label}\"}} "
+            );
+            seg_idx += 1;
+            prom_offsets[seg_idx] = prom_template.len();
+        }
+        let _: fmt::Result = write!(
+            prom_template,
             "# HELP {ns}_http_requests_in_flight Current number of active in-flight HTTP requests.\n# TYPE {ns}_http_requests_in_flight gauge\n{ns}_http_requests_in_flight "
         );
-        let prom_resp_bytes_prefix: String = format!(
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(
+            prom_template,
             "# HELP {ns}_http_response_bytes_total Cumulative HTTP response body bytes sent.\n# TYPE {ns}_http_response_bytes_total counter\n{ns}_http_response_bytes_total "
         );
-        let dur_name: String = format!("{ns}_http_request_duration_seconds");
-        let prom_dur_header: String =
-            format!("# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n");
-        let prom_dur_bucket_prefixes: Box<[String]> = DEFAULT_LATENCY_BUCKETS
-            .iter()
-            .map(|bound: &f64| format!("{dur_name}_bucket{{le=\"{bound}\"}} "))
-            .collect::<Vec<String>>()
-            .into_boxed_slice();
-        let prom_dur_inf_prefix: String = format!("{dur_name}_bucket{{le=\"+Inf\"}} ");
-        let prom_dur_sum_prefix: String = format!("{dur_name}_sum ");
-        let prom_dur_count_prefix: String = format!("{dur_name}_count ");
-        let mut builtin_est_bytes: usize = prom_req_header.len()
-            + prom_in_flight_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + prom_resp_bytes_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + prom_dur_header.len()
-            + prom_dur_inf_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + prom_dur_sum_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE
-            + 8
-            + prom_dur_count_prefix.len()
-            + PROM_EST_DIGITS_PER_LINE;
-        for line_prefix in &prom_req_lines {
-            builtin_est_bytes += line_prefix.len() + PROM_EST_DIGITS_PER_LINE;
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(
+            prom_template,
+            "# HELP {dur_name} {HELP_HTTP_DURATION}\n# TYPE {dur_name} histogram\n{dur_name}_bucket{{le=\"{}\"}} ",
+            DEFAULT_LATENCY_BUCKETS[0]
+        );
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        for bound in &DEFAULT_LATENCY_BUCKETS[1..] {
+            let _: fmt::Result = write!(prom_template, "{dur_name}_bucket{{le=\"{bound}\"}} ");
+            seg_idx += 1;
+            prom_offsets[seg_idx] = prom_template.len();
         }
-        for bucket_prefix in prom_dur_bucket_prefixes.iter() {
-            builtin_est_bytes += bucket_prefix.len() + PROM_EST_DIGITS_PER_LINE;
-        }
+        let _: fmt::Result = write!(prom_template, "{dur_name}_bucket{{le=\"+Inf\"}} ");
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(prom_template, "{dur_name}_sum ");
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let _: fmt::Result = write!(prom_template, "{dur_name}_count ");
+        seg_idx += 1;
+        prom_offsets[seg_idx] = prom_template.len();
+        let builtin_est_bytes: usize =
+            prom_template.len() + PROM_BUILTIN_SEGMENT_COUNT * PROM_EST_DIGITS_PER_LINE + 8;
         let builtin_shards: Box<[BuiltinMetricsShard; METRICS_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| BuiltinMetricsShard::new()));
         Self {
             inner: Arc::new(MetricsRegistryInner {
                 builtin_est_bytes,
-                prom_req_header,
-                prom_req_lines,
-                prom_in_flight_prefix,
-                prom_resp_bytes_prefix,
-                prom_dur_header,
-                prom_dur_bucket_prefixes,
-                prom_dur_inf_prefix,
-                prom_dur_sum_prefix,
-                prom_dur_count_prefix,
+                prom_template: prom_template.into_boxed_str(),
+                prom_offsets,
+                active_shard_mask: AtomicU32::new(0),
                 builtin_shards,
                 duration_extra_sum_bits: AtomicU64::new(0.0_f64.to_bits()),
                 custom_counter_count: AtomicUsize::new(0),
@@ -716,7 +749,9 @@ impl MetricsRegistry {
     #[inline(always)]
     pub fn record_request_start(&self) {
         let Self { inner } = self;
-        inner.builtin_shards[worker_metrics_shard_index()]
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(&inner.active_shard_mask, idx);
+        inner.builtin_shards[idx]
             .in_flight
             .fetch_add(1, Ordering::Relaxed);
     }
@@ -736,7 +771,9 @@ impl MetricsRegistry {
         duration_ns: u64,
     ) {
         let Self { inner } = self;
-        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(&inner.active_shard_mask, idx);
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[idx];
         shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         let class_idx: usize = match status_code / 100 {
             2 => 1,
@@ -775,7 +812,9 @@ impl MetricsRegistry {
         duration_secs: f64,
     ) {
         let Self { inner } = self;
-        let shard: &BuiltinMetricsShard = &inner.builtin_shards[worker_metrics_shard_index()];
+        let idx: usize = worker_metrics_shard_index();
+        mark_shard_active(&inner.active_shard_mask, idx);
+        let shard: &BuiltinMetricsShard = &inner.builtin_shards[idx];
         shard.in_flight.fetch_sub(1, Ordering::Relaxed);
         let class_idx: usize = match status_code / 100 {
             2 => 1,
@@ -812,9 +851,12 @@ impl MetricsRegistry {
     #[inline]
     pub fn total_http_requests(&self) -> u64 {
         let Self { inner } = self;
+        let mut mask: u32 = inner.active_shard_mask.load(Ordering::Acquire);
         let mut total: u64 = 0;
-        for shard in inner.builtin_shards.iter() {
-            for counter in &shard.status_class_counts {
+        while mask != 0 {
+            let idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            for counter in &inner.builtin_shards[idx].status_class_counts {
                 total = total.wrapping_add(counter.load(Ordering::Relaxed));
             }
         }
@@ -837,7 +879,11 @@ impl MetricsRegistry {
         let mut bucket_totals: [u64; 12] = [0; 12];
         let mut dur_overflow_total: u64 = 0;
         let mut dur_nanos_total: u128 = 0;
-        for shard in inner.builtin_shards.iter() {
+        let mut mask: u32 = inner.active_shard_mask.load(Ordering::Acquire);
+        while mask != 0 {
+            let shard_idx: usize = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let shard: &BuiltinMetricsShard = &inner.builtin_shards[shard_idx];
             for (total, count) in status_totals
                 .iter_mut()
                 .zip(shard.status_class_counts.iter())
@@ -861,27 +907,23 @@ impl MetricsRegistry {
         }
         let dur_sum_secs: f64 = ((dur_nanos_total as f64) / NANOS_PER_SEC_F64)
             + f64::from_bits(inner.duration_extra_sum_bits.load(Ordering::Relaxed));
-        out.push_str(&inner.prom_req_header);
-        for (line_prefix, count) in inner.prom_req_lines.iter().zip(status_totals.iter()) {
-            out.push_str(line_prefix);
+        let tpl: &str = &inner.prom_template;
+        let off: &[usize; PROM_BUILTIN_SEGMENT_COUNT + 1] = &inner.prom_offsets;
+        for (idx, count) in status_totals.iter().enumerate() {
+            out.push_str(&tpl[off[idx]..off[idx + 1]]);
             push_u64_nl(*count, &mut out);
         }
-        out.push_str(&inner.prom_in_flight_prefix);
+        out.push_str(&tpl[off[6]..off[7]]);
         push_i64_nl(in_flight_total, &mut out);
-        out.push_str(&inner.prom_resp_bytes_prefix);
+        out.push_str(&tpl[off[7]..off[8]]);
         push_u64_nl(resp_bytes_total, &mut out);
-        out.push_str(&inner.prom_dur_header);
         let mut cumulative: u64 = 0;
         let mut num_buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
         let mut num_start: usize = INT_STACK_BUF_LEN;
         let mut formatted_val: u64 = 0;
-        for (bucket_prefix, bucket_count) in inner
-            .prom_dur_bucket_prefixes
-            .iter()
-            .zip(bucket_totals.iter())
-        {
+        for (idx, bucket_count) in bucket_totals.iter().enumerate() {
             cumulative = cumulative.wrapping_add(*bucket_count);
-            out.push_str(bucket_prefix);
+            out.push_str(&tpl[off[8 + idx]..off[9 + idx]]);
             if cumulative < 100 {
                 out.push_str(PROM_DEC_0_99_NL[cumulative as usize]);
             } else {
@@ -889,26 +931,26 @@ impl MetricsRegistry {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
                     formatted_val = cumulative;
                 }
-                out.push_str(from_utf8(&num_buf[num_start..]).unwrap_or_default());
+                out.push_str(unsafe { from_utf8_unchecked(&num_buf[num_start..]) });
             }
         }
-        out.push_str(&inner.prom_dur_inf_prefix);
+        out.push_str(&tpl[off[20]..off[21]]);
         if dur_count_total < 100 {
             let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
             out.push_str(total_str);
-            out.push_str(&inner.prom_dur_sum_prefix);
+            out.push_str(&tpl[off[21]..off[22]]);
             push_f64_nl(dur_sum_secs, &mut out);
-            out.push_str(&inner.prom_dur_count_prefix);
+            out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(total_str);
         } else {
             if dur_count_total != formatted_val {
                 num_start = format_u64_nl_into(dur_count_total, &mut num_buf);
             }
-            let text: &str = from_utf8(&num_buf[num_start..]).unwrap_or_default();
+            let text: &str = unsafe { from_utf8_unchecked(&num_buf[num_start..]) };
             out.push_str(text);
-            out.push_str(&inner.prom_dur_sum_prefix);
+            out.push_str(&tpl[off[21]..off[22]]);
             push_f64_nl(dur_sum_secs, &mut out);
-            out.push_str(&inner.prom_dur_count_prefix);
+            out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(text);
         }
         if inner.custom_counter_count.load(Ordering::Acquire) != 0

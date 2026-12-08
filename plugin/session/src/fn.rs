@@ -240,7 +240,7 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
     out
 }
 
-/// Completes a SHA-256 digest starting from an existing midstate after `prefix_bytes`.
+/// Completes a SHA-256 digest starting from an existing midstate after `prefix_bytes`, returning state words.
 ///
 /// # Arguments
 ///
@@ -250,13 +250,13 @@ pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
 ///
 /// # Returns
 ///
-/// - `[u8; 32]` - Final 256-bit SHA-256 digest.
+/// - `[u32; 8]` - Final native-endian SHA-256 state words.
 #[inline]
-pub(crate) fn sha256_finalize_from_state(
+pub(crate) fn sha256_finalize_words_from_state(
     mut state: [u32; 8],
     data: &[u8],
     prefix_bytes: u64,
-) -> [u8; 32] {
+) -> [u32; 8] {
     let bit_len: u64 = prefix_bytes.wrapping_add(data.len() as u64).wrapping_mul(8);
     if data.len() < 56 {
         let mut block: [u8; 64] = [0u8; 64];
@@ -264,7 +264,7 @@ pub(crate) fn sha256_finalize_from_state(
         block[data.len()] = 0x80;
         block[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &block);
-        return sha256_state_to_bytes(&state);
+        return state;
     }
     let (blocks, rem_slice): (&[[u8; 64]], &[u8]) = data.as_chunks::<64>();
     for block in blocks {
@@ -283,33 +283,131 @@ pub(crate) fn sha256_finalize_from_state(
         last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
         sha256_compress(&mut state, &last_block);
     }
-    sha256_state_to_bytes(&state)
+    state
 }
 
-/// Finalizes a SHA-256 digest over a fixed 32-byte inner digest starting from an existing midstate.
+/// Completes a SHA-256 digest starting from an existing midstate after `prefix_bytes`.
 ///
 /// # Arguments
 ///
-/// - `[u32; 8]` - Starting outer SHA-256 state words.
-/// - `&[u8; 32]` - 32-byte inner digest to absorb.
+/// - `[u32; 8]` - Starting SHA-256 state words.
+/// - `&[u8]` - Remaining message bytes to absorb.
 /// - `u64` - Number of bytes already compressed into `state`.
 ///
 /// # Returns
 ///
 /// - `[u8; 32]` - Final 256-bit SHA-256 digest.
-#[inline(always)]
-pub(crate) fn sha256_finalize_32(
-    mut state: [u32; 8],
-    digest: &[u8; 32],
+#[inline]
+pub(crate) fn sha256_finalize_from_state(
+    state: [u32; 8],
+    data: &[u8],
     prefix_bytes: u64,
 ) -> [u8; 32] {
-    let bit_len: u64 = prefix_bytes.wrapping_add(32).wrapping_mul(8);
-    let mut block: [u8; 64] = [0u8; 64];
-    block[..32].copy_from_slice(digest);
-    block[32] = 0x80;
-    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    sha256_compress(&mut state, &block);
-    sha256_state_to_bytes(&state)
+    let words: [u32; 8] = sha256_finalize_words_from_state(state, data, prefix_bytes);
+    sha256_state_to_bytes(&words)
+}
+
+/// Compresses the single padded outer HMAC-SHA256 block directly from 8 native-endian inner state words.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running outer SHA-256 hash state initialized to `opad_state`.
+/// - `&[u32; 8]` - Eight native-endian inner SHA-256 digest words.
+#[cfg(target_arch = "aarch64")]
+#[cfg(target_feature = "sha2")]
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn sha256_compress_outer_words_aarch64(state: &mut [u32; 8], inner_words: &[u32; 8]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let m2_arr: [u32; 4] = [0x8000_0000, 0, 0, 0];
+        let m3_arr: [u32; 4] = [0, 0, 0, 768];
+        let mut m0: uint32x4_t = vld1q_u32(inner_words.as_ptr());
+        let mut m1: uint32x4_t = vld1q_u32(inner_words.as_ptr().add(4));
+        let mut m2: uint32x4_t = vld1q_u32(m2_arr.as_ptr());
+        let mut m3: uint32x4_t = vld1q_u32(m3_arr.as_ptr());
+        let k: *const u32 = SHA256_K.as_ptr();
+        let mut r: usize = 0;
+        while r < 48 {
+            let t0: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(r)));
+            let prev0: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t0);
+            efgh = vsha256h2q_u32(efgh, prev0, t0);
+            m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            let t1: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(r + 4)));
+            let prev1: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t1);
+            efgh = vsha256h2q_u32(efgh, prev1, t1);
+            m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            let t2: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(r + 8)));
+            let prev2: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t2);
+            efgh = vsha256h2q_u32(efgh, prev2, t2);
+            m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            let t3: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(r + 12)));
+            let prev3: uint32x4_t = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t3);
+            efgh = vsha256h2q_u32(efgh, prev3, t3);
+            m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            r += 16;
+        }
+        let t12: uint32x4_t = vaddq_u32(m0, vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(m1, vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(m2, vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(m3, vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+/// Finalizes an outer HMAC-SHA256 digest over 8 native-endian inner state words from `opad_state`.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Starting outer SHA-256 state words (64 bytes already absorbed).
+/// - `&[u32; 8]` - Eight native-endian inner SHA-256 digest words.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 digest.
+#[inline(always)]
+pub(crate) fn sha256_finalize_outer_words(mut state: [u32; 8], inner_words: &[u32; 8]) -> [u8; 32] {
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "sha2")]
+    #[cfg(target_endian = "little")]
+    {
+        sha256_compress_outer_words_aarch64(&mut state, inner_words);
+        sha256_state_to_bytes(&state)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "sha2",
+        target_endian = "little"
+    )))]
+    {
+        let digest: [u8; 32] = sha256_state_to_bytes(inner_words);
+        let mut block: [u8; 64] = [0u8; 64];
+        block[..32].copy_from_slice(&digest);
+        block[32] = 0x80;
+        block[56..64].copy_from_slice(&768u64.to_be_bytes());
+        sha256_compress(&mut state, &block);
+        sha256_state_to_bytes(&state)
+    }
 }
 
 /// Compresses one 64-byte SHA-256 block into `state` using ARMv8 `sha2` SIMD instructions.
@@ -490,8 +588,8 @@ pub(crate) fn precompute_hmac_sha256_key(key: &[u8]) -> HmacSha256Key {
 /// - `[u8; 32]` - 256-bit HMAC tag.
 #[inline]
 pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32] {
-    let inner_hash: [u8; 32] = sha256_finalize_from_state(pre.ipad_state, data, 64);
-    sha256_finalize_32(pre.opad_state, &inner_hash, 64)
+    let inner_words: [u32; 8] = sha256_finalize_words_from_state(pre.ipad_state, data, 64);
+    sha256_finalize_outer_words(pre.opad_state, &inner_words)
 }
 
 /// Computes the RFC 4231 HMAC-SHA256 tag of `data` under `key`.
@@ -506,6 +604,20 @@ pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32]
 /// - `[u8; 32]` - 256-bit HMAC tag.
 #[inline]
 pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    if key.len() <= 64 {
+        let pre: HmacSha256Key = SESSION_HMAC_KEY_CACHE.with(|cell: &RefCell<CachedHmacKey>| {
+            let mut cache: RefMut<'_, CachedHmacKey> = cell.borrow_mut();
+            if usize::from(cache.key_len) == key.len() && cache.key_bytes[..key.len()] == *key {
+                return cache.pre;
+            }
+            let computed: HmacSha256Key = precompute_hmac_sha256_key(key);
+            cache.key_bytes[..key.len()].copy_from_slice(key);
+            cache.key_len = key.len() as u8;
+            cache.pre = computed;
+            computed
+        });
+        return hmac_sha256_with_key(&pre, data);
+    }
     let pre: HmacSha256Key = precompute_hmac_sha256_key(key);
     hmac_sha256_with_key(&pre, data)
 }

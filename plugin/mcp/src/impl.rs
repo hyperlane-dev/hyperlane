@@ -1758,23 +1758,27 @@ impl McpRegistry {
             prompts_list_cache,
             ..
         } = self;
-        let parsed: McpRpcRequest<'a> = match from_slice(raw) {
-            Ok(req) => req,
-            Err(err) => {
-                let code: i64 = if err.is_data() {
-                    MCP_ERR_INVALID_REQUEST
-                } else {
-                    MCP_ERR_PARSE
-                };
-                let msg: &str = if err.is_data() {
-                    MSG_MCP_INVALID_REQUEST
-                } else {
-                    MSG_MCP_PARSE_ERROR
-                };
-                return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
-                    body: mcp_json_error(&McpRpcId::Null, code, msg),
-                    new_session_id: None,
-                });
+        let parsed: McpRpcRequest<'a> = if let Some(fast) = try_parse_mcp_request_fast(raw) {
+            fast
+        } else {
+            match from_slice(raw) {
+                Ok(req) => req,
+                Err(err) => {
+                    let code: i64 = if err.is_data() {
+                        MCP_ERR_INVALID_REQUEST
+                    } else {
+                        MCP_ERR_PARSE
+                    };
+                    let msg: &str = if err.is_data() {
+                        MSG_MCP_INVALID_REQUEST
+                    } else {
+                        MSG_MCP_PARSE_ERROR
+                    };
+                    return McpPreparedDispatch::Ready(McpDispatchOutcome::Response {
+                        body: mcp_json_error(&McpRpcId::Null, code, msg),
+                        new_session_id: None,
+                    });
+                }
             }
         };
         let McpRpcRequest {

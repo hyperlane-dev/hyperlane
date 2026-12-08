@@ -28,6 +28,7 @@ use std::arch::aarch64::{
 };
 use std::{
     collections::VecDeque,
+    fmt::{self, Debug, Formatter},
     hash::Hasher,
     str::{from_utf8, from_utf8_unchecked},
     sync::OnceLock,

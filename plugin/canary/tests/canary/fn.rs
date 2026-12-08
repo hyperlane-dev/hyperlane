@@ -279,3 +279,101 @@ async fn test_canary_hooks_uninitialized_and_initialized() {
     drop(client);
     drop(listener);
 }
+
+#[test]
+fn test_canary_single_and_multi_header_subject_resolution() {
+    let mut req_empty_vals: Request = Request::default();
+    req_empty_vals.set_path("/p".to_owned());
+    req_empty_vals
+        .get_mut_headers()
+        .insert("x-canary-key".to_owned(), VecDeque::new());
+    assert_eq!(
+        resolve_canary_subject(
+            &req_empty_vals,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("/p", false)
+    );
+    let mut req_blank_ov: Request = Request::default();
+    req_blank_ov.set_path("/p".to_owned());
+    req_blank_ov
+        .get_mut_headers()
+        .insert("x-ov".to_owned(), VecDeque::from(["   ".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(&req_blank_ov, "/p", Some("x-ov"), "", None),
+        ("/p", false)
+    );
+    let mut req_multi_ov: Request = Request::default();
+    req_multi_ov.set_path("/p".to_owned());
+    req_multi_ov
+        .get_mut_headers()
+        .insert("x-ov".to_owned(), VecDeque::from(["beta".to_owned()]));
+    req_multi_ov
+        .get_mut_headers()
+        .insert("x-extra".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(
+            &req_multi_ov,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("beta", true)
+    );
+    let mut req_multi_blank_ov: Request = Request::default();
+    req_multi_blank_ov.set_path("/p".to_owned());
+    req_multi_blank_ov
+        .get_mut_headers()
+        .insert("x-ov".to_owned(), VecDeque::from(["  ".to_owned()]));
+    req_multi_blank_ov
+        .get_mut_headers()
+        .insert("x-canary-key".to_owned(), VecDeque::from(["u1".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(
+            &req_multi_blank_ov,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("u1", false)
+    );
+    let mut req_multi_cookie: Request = Request::default();
+    req_multi_cookie.set_path("/p".to_owned());
+    req_multi_cookie
+        .get_mut_headers()
+        .insert(COOKIE.to_owned(), VecDeque::from(["cid=c42".to_owned()]));
+    req_multi_cookie
+        .get_mut_headers()
+        .insert("x-extra".to_owned(), VecDeque::from(["1".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(&req_multi_cookie, "/p", None, "", Some("cid")),
+        ("c42", false)
+    );
+    let mut req_multi_none: Request = Request::default();
+    req_multi_none.set_path("/p".to_owned());
+    req_multi_none
+        .get_mut_headers()
+        .insert("x-a".to_owned(), VecDeque::from(["1".to_owned()]));
+    req_multi_none
+        .get_mut_headers()
+        .insert("x-b".to_owned(), VecDeque::from(["2".to_owned()]));
+    assert_eq!(
+        resolve_canary_subject(
+            &req_multi_none,
+            "/p",
+            Some("x-ov"),
+            "x-canary-key",
+            Some("cid")
+        ),
+        ("/p", false)
+    );
+    assert_eq!(
+        resolve_canary_subject(&req_multi_none, "/p", None, "", None),
+        ("/p", false)
+    );
+}

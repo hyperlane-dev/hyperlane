@@ -1,20 +1,30 @@
 use super::*;
 
-/// Returns the current Unix timestamp in milliseconds.
+/// Returns the current Unix timestamp in milliseconds using a cached monotonic anchor.
 ///
 /// # Returns
 ///
 /// - `u64` - Milliseconds since Unix epoch (`0` if the system clock precedes the epoch).
-#[inline]
+#[inline(always)]
 pub(crate) fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| {
-            dur.as_secs()
-                .saturating_mul(1_000)
-                .saturating_add(u64::from(dur.subsec_millis()))
-        })
-        .unwrap_or(0)
+    let &(base_ms, base_instant): &(u64, Instant) = MQ_TIME_ANCHOR.get_or_init(|| {
+        let epoch_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| {
+                dur.as_secs()
+                    .saturating_mul(1_000)
+                    .saturating_add(u64::from(dur.subsec_millis()))
+            })
+            .unwrap_or(0);
+        (epoch_ms, Instant::now())
+    });
+    let elapsed: Duration = base_instant.elapsed();
+    base_ms.saturating_add(
+        elapsed
+            .as_secs()
+            .saturating_mul(1_000)
+            .saturating_add(u64::from(elapsed.subsec_millis())),
+    )
 }
 
 /// Computes a deterministic shard slot for `topic` using 8-byte word multiplicative hashing.

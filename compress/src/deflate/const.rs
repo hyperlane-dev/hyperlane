@@ -1,7 +1,13 @@
 /// Minimum output buffer reserve increment during raw deflate compression and decompression.
 pub(crate) const DEFLATE_MIN_RESERVE: usize = 4096;
 
-/// Default raw deflate compression level tuned for high-throughput HTTP responses.
+/// Fast raw deflate compression level for typical HTTP response payloads.
+pub(crate) const DEFLATE_FAST_LEVEL: u32 = 1;
+
+/// Maximum payload size in bytes that uses the fast raw deflate level.
+pub(crate) const DEFLATE_FAST_MAX_BYTES: usize = 256 * 1024;
+
+/// Default raw deflate compression level for large payloads requiring higher density.
 pub(crate) const DEFLATE_DEFAULT_LEVEL: u32 = 4;
 
 /// Maximum per-step output buffer growth increment while decompressing raw deflate streams.

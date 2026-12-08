@@ -576,3 +576,463 @@ impl ServerHook for GraphqlHook {
         Status::Reject
     }
 }
+
+/// Implements [`GraphqlAstBuilder`] for [`DirectGraphqlBuilder`] without intermediate template cloning.
+impl GraphqlAstBuilder for DirectGraphqlBuilder<'_> {
+    type ArgVal = Value;
+    type ArrayAcc = Vec<Value>;
+    type ObjectAcc = Map<String, Value>;
+    type ArgsAcc = BTreeMap<String, Value>;
+    type Field = FieldSelection;
+    type Operation = ParsedOperation;
+
+    /// Resolves a `$variable` name directly against the request variables map.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Variable identifier without leading `$`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Cloned variable value or `Value::Null`.
+    #[inline(always)]
+    fn resolve_var(&self, name: &str) -> Self::ArgVal {
+        let Self { vars } = self;
+        vars.get(name).cloned().unwrap_or(Value::Null)
+    }
+
+    /// Returns a static JSON literal value unchanged.
+    ///
+    /// # Arguments
+    ///
+    /// - `Value` - Parsed static JSON literal.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Unchanged JSON value.
+    #[inline(always)]
+    fn make_static(&self, val: Value) -> Self::ArgVal {
+        val
+    }
+
+    /// Creates an empty list accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArrayAcc` - Empty `Vec<Value>`.
+    #[inline(always)]
+    fn new_array(&self) -> Self::ArrayAcc {
+        Vec::new()
+    }
+
+    /// Appends one parsed element to the list accumulator.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Self::ArrayAcc` - List accumulator.
+    /// - `Self::ArgVal` - Parsed element value.
+    #[inline(always)]
+    fn push_array(&self, acc: &mut Self::ArrayAcc, elem: Self::ArgVal) {
+        acc.push(elem);
+    }
+
+    /// Wraps accumulated elements into a `Value::Array`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self::ArrayAcc` - Accumulated elements.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Finalized JSON array value.
+    #[inline(always)]
+    fn finish_array(&self, acc: Self::ArrayAcc) -> Self::ArgVal {
+        Value::Array(acc)
+    }
+
+    /// Creates an empty JSON object accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ObjectAcc` - Empty JSON map.
+    #[inline(always)]
+    fn new_object(&self) -> Self::ObjectAcc {
+        Map::new()
+    }
+
+    /// Inserts one parsed entry into the JSON object accumulator.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Self::ObjectAcc` - Input object accumulator.
+    /// - `String` - Field key.
+    /// - `Self::ArgVal` - Parsed field value.
+    #[inline(always)]
+    fn insert_object(&self, acc: &mut Self::ObjectAcc, key: String, val: Self::ArgVal) {
+        let _: Option<Value> = acc.insert(key, val);
+    }
+
+    /// Wraps accumulated entries into a `Value::Object`.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self::ObjectAcc` - Accumulated object map.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Finalized JSON object value.
+    #[inline(always)]
+    fn finish_object(&self, acc: Self::ObjectAcc) -> Self::ArgVal {
+        Value::Object(acc)
+    }
+
+    /// Creates an empty field argument map.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgsAcc` - Empty `BTreeMap<String, Value>`.
+    #[inline(always)]
+    fn new_args(&self) -> Self::ArgsAcc {
+        BTreeMap::new()
+    }
+
+    /// Inserts one parsed field argument into the map.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Self::ArgsAcc` - Field argument map.
+    /// - `String` - Argument name.
+    /// - `Self::ArgVal` - Resolved argument value.
+    #[inline(always)]
+    fn insert_arg(&self, acc: &mut Self::ArgsAcc, key: String, val: Self::ArgVal) {
+        let _: Option<Value> = acc.insert(key, val);
+    }
+
+    /// Skips duplicate-name tracking because [`FieldSelection`] does not project cached trees.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Self::Field]` - Previously parsed sibling fields.
+    /// - `&str` - Current field name.
+    /// - `&mut bool` - Unused duplicate-name flag.
+    #[inline(always)]
+    fn check_duplicate_name(&self, _fields: &[Self::Field], _name: &str, _has_dup: &mut bool) {}
+
+    /// Constructs a public [`FieldSelection`] directly without cloning strings or refcounting arcs.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<String>` - Optional response alias.
+    /// - `String` - Canonical field name.
+    /// - `Self::ArgsAcc` - Resolved field arguments.
+    /// - `Vec<Self::Field>` - Parsed nested sub-fields.
+    /// - `bool` - Unused duplicate sub-field flag.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::Field` - Finalized [`FieldSelection`].
+    #[inline(always)]
+    fn build_field(
+        &self,
+        alias: Option<String>,
+        name: String,
+        args: Self::ArgsAcc,
+        sub_fields: Vec<Self::Field>,
+        _has_duplicate_sub_names: bool,
+    ) -> Self::Field {
+        FieldSelection {
+            alias,
+            name,
+            arguments: args,
+            sub_fields,
+        }
+    }
+
+    /// Constructs a public [`ParsedOperation`] directly.
+    ///
+    /// # Arguments
+    ///
+    /// - `OperationKind` - Parsed operation kind.
+    /// - `Option<String>` - Optional operation name.
+    /// - `Vec<Self::Field>` - Root field selections.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::Operation` - Finalized [`ParsedOperation`].
+    #[inline(always)]
+    fn build_operation(
+        &self,
+        kind: OperationKind,
+        name: Option<String>,
+        selections: Vec<Self::Field>,
+    ) -> Self::Operation {
+        ParsedOperation {
+            kind,
+            name,
+            selections,
+        }
+    }
+}
+
+/// Implements [`GraphqlAstBuilder`] for [`CachedGraphqlBuilder`] preserving `$variable` placeholders.
+impl GraphqlAstBuilder for CachedGraphqlBuilder {
+    type ArgVal = CachedArgValue;
+    type ArrayAcc = CachedArrayAcc;
+    type ObjectAcc = CachedObjectAcc;
+    type ArgsAcc = CachedArgsAcc;
+    type Field = CachedFieldSelection;
+    type Operation = CachedOperation;
+
+    /// Records a `$variable` placeholder for later per-request resolution.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Variable identifier without leading `$`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Variable placeholder node.
+    #[inline(always)]
+    fn resolve_var(&self, name: &str) -> Self::ArgVal {
+        CachedArgValue::Var(name.to_owned())
+    }
+
+    /// Wraps a static JSON literal value in [`CachedArgValue::Static`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Value` - Parsed static JSON literal.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Static cached argument value.
+    #[inline(always)]
+    fn make_static(&self, val: Value) -> Self::ArgVal {
+        CachedArgValue::Static(val)
+    }
+
+    /// Creates an empty cached list accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArrayAcc` - Empty [`CachedArrayAcc`].
+    #[inline(always)]
+    fn new_array(&self) -> Self::ArrayAcc {
+        CachedArrayAcc {
+            static_items: Vec::new(),
+            dynamic_items: None,
+        }
+    }
+
+    /// Appends one element, promoting static items to dynamic templates on the first `$variable`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Self::ArrayAcc` - Cached list accumulator.
+    /// - `Self::ArgVal` - Parsed element value.
+    #[inline(always)]
+    fn push_array(&self, acc: &mut Self::ArrayAcc, elem: Self::ArgVal) {
+        if let Some(arr) = acc.dynamic_items.as_mut() {
+            arr.push(elem);
+        } else if let CachedArgValue::Static(v) = elem {
+            acc.static_items.push(v);
+        } else {
+            let mut arr: Vec<CachedArgValue> = Vec::with_capacity(acc.static_items.len() + 1);
+            for prev in acc.static_items.drain(..) {
+                arr.push(CachedArgValue::Static(prev));
+            }
+            arr.push(elem);
+            acc.dynamic_items = Some(arr);
+        }
+    }
+
+    /// Finalizes a cached list accumulator into a static or dynamic [`CachedArgValue`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Self::ArrayAcc` - Completed list accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Static JSON array or dynamic template array.
+    #[inline(always)]
+    fn finish_array(&self, acc: Self::ArrayAcc) -> Self::ArgVal {
+        if let Some(arr) = acc.dynamic_items {
+            return CachedArgValue::Array(arr);
+        }
+        CachedArgValue::Static(Value::Array(acc.static_items))
+    }
+
+    /// Creates an empty cached input object accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ObjectAcc` - Empty [`CachedObjectAcc`].
+    #[inline(always)]
+    fn new_object(&self) -> Self::ObjectAcc {
+        CachedObjectAcc {
+            static_obj: Map::new(),
+            dynamic_entries: None,
+        }
+    }
+
+    /// Inserts one entry, promoting static entries to dynamic templates on the first `$variable`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Self::ObjectAcc` - Cached object accumulator.
+    /// - `String` - Field key.
+    /// - `Self::ArgVal` - Parsed field value.
+    #[inline(always)]
+    fn insert_object(&self, acc: &mut Self::ObjectAcc, key: String, val: Self::ArgVal) {
+        if let Some(entries) = acc.dynamic_entries.as_mut() {
+            entries.push((key, val));
+        } else if let CachedArgValue::Static(v) = val {
+            let _: Option<Value> = acc.static_obj.insert(key, v);
+        } else {
+            let mut entries: Vec<(String, CachedArgValue)> =
+                Vec::with_capacity(acc.static_obj.len() + 1);
+            for (prev_k, prev_v) in take(&mut acc.static_obj) {
+                entries.push((prev_k, CachedArgValue::Static(prev_v)));
+            }
+            entries.push((key, val));
+            acc.dynamic_entries = Some(entries);
+        }
+    }
+
+    /// Finalizes a cached input object accumulator into a static or dynamic [`CachedArgValue`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Self::ObjectAcc` - Completed object accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgVal` - Static JSON object or dynamic template object.
+    #[inline(always)]
+    fn finish_object(&self, acc: Self::ObjectAcc) -> Self::ArgVal {
+        if let Some(entries) = acc.dynamic_entries {
+            return CachedArgValue::Object(entries);
+        }
+        CachedArgValue::Static(Value::Object(acc.static_obj))
+    }
+
+    /// Creates an empty cached field argument accumulator.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::ArgsAcc` - Empty [`CachedArgsAcc`].
+    #[inline(always)]
+    fn new_args(&self) -> Self::ArgsAcc {
+        CachedArgsAcc {
+            static_map: BTreeMap::new(),
+            dynamic_opt: None,
+        }
+    }
+
+    /// Inserts one field argument, promoting static arguments when a `$variable` appears.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Self::ArgsAcc` - Cached field argument accumulator.
+    /// - `String` - Argument name.
+    /// - `Self::ArgVal` - Parsed argument value.
+    #[inline(always)]
+    fn insert_arg(&self, acc: &mut Self::ArgsAcc, key: String, val: Self::ArgVal) {
+        if let Some(dyn_args) = acc.dynamic_opt.as_mut() {
+            dyn_args.push((key, val));
+        } else if let CachedArgValue::Static(v) = val {
+            let _: Option<Value> = acc.static_map.insert(key, v);
+        } else {
+            let mut dyn_args: Vec<(String, CachedArgValue)> =
+                Vec::with_capacity(acc.static_map.len() + 1);
+            for (prev_k, prev_v) in take(&mut acc.static_map) {
+                dyn_args.push((prev_k, CachedArgValue::Static(prev_v)));
+            }
+            dyn_args.push((key, val));
+            acc.dynamic_opt = Some(dyn_args);
+        }
+    }
+
+    /// Checks whether `name` duplicates any already-parsed sibling field name.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[Self::Field]` - Previously parsed sibling cached fields.
+    /// - `&str` - Current field name.
+    /// - `&mut bool` - Running duplicate-name flag.
+    #[inline(always)]
+    fn check_duplicate_name(&self, fields: &[Self::Field], name: &str, has_dup: &mut bool) {
+        if !*has_dup
+            && fields
+                .iter()
+                .any(|existing: &CachedFieldSelection| existing.name == name)
+        {
+            *has_dup = true;
+        }
+    }
+
+    /// Constructs a reusable [`CachedFieldSelection`] template node.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<String>` - Optional response alias.
+    /// - `String` - Canonical field name.
+    /// - `Self::ArgsAcc` - Accumulated static or dynamic arguments.
+    /// - `Vec<Self::Field>` - Parsed nested sub-field templates.
+    /// - `bool` - Whether nested sub-fields contain duplicate names.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::Field` - Finalized [`CachedFieldSelection`].
+    #[inline(always)]
+    fn build_field(
+        &self,
+        alias: Option<String>,
+        name: String,
+        args: Self::ArgsAcc,
+        sub_fields: Vec<Self::Field>,
+        has_duplicate_sub_names: bool,
+    ) -> Self::Field {
+        let mut static_arguments: Arc<BTreeMap<String, Value>> = empty_graphql_args();
+        let mut dynamic_arguments: Vec<(String, CachedArgValue)> = Vec::new();
+        if let Some(dyn_args) = args.dynamic_opt {
+            dynamic_arguments = dyn_args;
+        } else if !args.static_map.is_empty() {
+            static_arguments = Arc::new(args.static_map);
+        }
+        let response_key: String = match alias {
+            Some(a) => a,
+            None => name.clone(),
+        };
+        CachedFieldSelection {
+            name,
+            response_key,
+            static_arguments,
+            dynamic_arguments,
+            sub_fields,
+            has_duplicate_sub_names,
+        }
+    }
+
+    /// Constructs a reusable [`CachedOperation`] template node.
+    ///
+    /// # Arguments
+    ///
+    /// - `OperationKind` - Parsed operation kind.
+    /// - `Option<String>` - Unused operation name.
+    /// - `Vec<Self::Field>` - Root cached field selection templates.
+    ///
+    /// # Returns
+    ///
+    /// - `Self::Operation` - Finalized [`CachedOperation`].
+    #[inline(always)]
+    fn build_operation(
+        &self,
+        kind: OperationKind,
+        _name: Option<String>,
+        selections: Vec<Self::Field>,
+    ) -> Self::Operation {
+        CachedOperation { kind, selections }
+    }
+}

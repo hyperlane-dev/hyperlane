@@ -1,5 +1,33 @@
 use super::*;
 
+/// Looks up the last value for lowercase request header `name`, avoiding hashing on single-header maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMapXxHash3_64<String, VecDeque<String>>` - Incoming request header map.
+/// - `&str` - Lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[inline(always)]
+pub(crate) fn find_request_header_back<'a>(
+    headers: &'a HashMapXxHash3_64<String, VecDeque<String>>,
+    name: &str,
+) -> Option<&'a str> {
+    if headers.len() == 1 && headers.capacity() <= 16 {
+        let (key, vals): (&String, &VecDeque<String>) = headers.iter().next()?;
+        if key.as_str() == name {
+            return vals.back().map(String::as_str);
+        }
+        return None;
+    }
+    headers
+        .get(name)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
+
 /// Validates that a tenant identifier is non-empty, `<= MAX_TENANT_ID_LEN`, and `[a-zA-Z0-9_-]`.
 ///
 /// # Arguments

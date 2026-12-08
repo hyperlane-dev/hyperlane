@@ -131,6 +131,10 @@ pub(crate) struct TopicBrokerState {
     pub(crate) deadlines: VecDeque<(u64, u64)>,
     /// Dead-letter queue for this topic.
     pub(crate) dlq: VecDeque<MqMessage>,
+    /// Cumulative messages published to this topic (protected by `TopicBroker::state`).
+    pub(crate) published_total: u64,
+    /// Per-topic monotonic delivery receipt sequence counter (protected by `TopicBroker::state`).
+    pub(crate) next_receipt_seq: u64,
 }
 
 /// Independently locked broker slice owning one topic.
@@ -139,8 +143,6 @@ pub(crate) struct TopicBroker {
     pub(crate) topic: String,
     /// Unique dense identifier encoded into the upper bits of every `receipt_id`.
     pub(crate) topic_id: u32,
-    /// Cumulative messages published to this topic (lock-free).
-    pub(crate) published_total: AtomicU64,
     /// Per-topic queues, in-flight leases, deadline queue, and DLQ.
     pub(crate) state: Mutex<TopicBrokerState>,
 }
@@ -153,8 +155,6 @@ pub(crate) struct InMemoryBrokerInner {
     pub(crate) start_instant: Instant,
     /// Monotonic message id counter.
     pub(crate) next_msg_id: AtomicU64,
-    /// Monotonic per-receipt sequence counter.
-    pub(crate) next_receipt_seq: AtomicU64,
     /// Monotonic dense topic identifier allocator.
     pub(crate) next_topic_id: AtomicU32,
     /// Inline lock-free cache of the first created topic avoiding an extra indirection on hot paths.

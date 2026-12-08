@@ -31,6 +31,9 @@ pub(crate) fn ceil_nanos_to_secs(nanos: u64) -> u64 {
     if nanos == 0 {
         return 0;
     }
+    if nanos <= NANOS_PER_SEC {
+        return 1;
+    }
     nanos.div_ceil(NANOS_PER_SEC)
 }
 

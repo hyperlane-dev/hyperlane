@@ -57,6 +57,22 @@ pub(crate) const HEADER_NAME_TOKEN_TABLE: [bool; 256] = {
     table
 };
 
+/// 256-byte lookup table mapping valid RFC 9110 field-name token bytes to lowercase ASCII (or `0` when invalid).
+pub(crate) const HEADER_NAME_LOWER_TABLE: [u8; 256] = {
+    let mut table: [u8; 256] = [0; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        if HEADER_NAME_TOKEN_TABLE[i] {
+            table[i] = (i as u8).to_ascii_lowercase();
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Maximum response header name length lowercased on the stack without heap allocation.
+pub(crate) const STACK_RESP_HEADER_KEY_LIMIT: usize = 64;
+
 /// The error for a malformed outgoing header.
 pub(crate) const INVALID_REQUEST_HEADER: &str = "Invalid HTTP request header";
 

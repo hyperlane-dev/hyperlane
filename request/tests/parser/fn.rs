@@ -516,4 +516,45 @@ fn test_chunked_decoder_and_parser_edge_branches() {
             .map(String::as_str),
         Some("1")
     );
+    let long_lo: String = "x-".to_owned() + &"a".repeat(66);
+    let long_up: String = "X-".to_owned() + &"B".repeat(66);
+    let long_utf8: String = "x-".to_owned() + &"c".repeat(66);
+    let long_bad: String = "x-".to_owned() + &"d".repeat(66);
+    let long_empty: String = "x-".to_owned() + &"e".repeat(66);
+    let mut long_wire: Vec<u8> = Vec::new();
+    long_wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nConnection: Upgrade, Close\r\n");
+    long_wire.extend_from_slice(format!("{long_lo}: 1\r\n").as_bytes());
+    long_wire.extend_from_slice(format!("{long_up}: 2\r\n").as_bytes());
+    long_wire.extend_from_slice(format!("{long_utf8}: café\r\n").as_bytes());
+    long_wire.extend_from_slice(long_bad.as_bytes());
+    long_wire.extend_from_slice(b": \xff\r\n");
+    long_wire.extend_from_slice(format!("{long_empty}:\r\nContent-Length: 0\r\n\r\n").as_bytes());
+    let parsed_long: ParsedFinalHead =
+        parse_final_response_head(&long_wire, long_wire.len(), false)
+            .unwrap()
+            .unwrap();
+    assert!(!parsed_long.allows_keep_alive);
+    assert_eq!(
+        parsed_long.headers.get(&long_lo).map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        parsed_long
+            .headers
+            .get(&long_up.to_ascii_lowercase())
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        parsed_long.headers.get(&long_utf8).map(String::as_str),
+        Some("café")
+    );
+    assert!(!parsed_long.headers.contains_key(&long_bad));
+    assert!(!parsed_long.headers.contains_key(&long_empty));
+    let long_interim: String = format!("HTTP/1.1 100 Continue\r\n{long_lo}: 1\r\n\r\n");
+    assert!(
+        parse_final_response_head(long_interim.as_bytes(), long_interim.len(), false)
+            .unwrap()
+            .is_none()
+    );
 }

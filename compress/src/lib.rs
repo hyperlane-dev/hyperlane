@@ -26,7 +26,7 @@ use std::{
     cell::{RefCell, RefMut},
     collections::HashMap,
     fmt,
-    mem::{MaybeUninit, replace, size_of},
+    mem::{MaybeUninit, size_of},
     ptr, slice,
     str::FromStr,
     thread_local,
@@ -37,8 +37,7 @@ use {
         Allocator, BrotliDecompressStream, BrotliResult, BrotliState, HuffmanCode, SliceWrapper,
         SliceWrapperMut,
         enc::{
-            BrotliAlloc, PDF, StaticCommand, UnionHasher, ZopfliNode,
-            backward_references::AnyHasher,
+            BrotliAlloc, PDF, StaticCommand, ZopfliNode,
             cluster::HistogramPair,
             command::Command,
             encode::{

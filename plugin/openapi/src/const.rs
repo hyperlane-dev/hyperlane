@@ -40,6 +40,12 @@ pub(crate) const OPENAPI_KEY_SCHEMA: &str = "schema";
 /// JSON Schema `type` property key.
 pub(crate) const OPENAPI_KEY_TYPE: &str = "type";
 
+/// OpenAPI request body `required` property key.
+pub(crate) const OPENAPI_KEY_REQUIRED: &str = "required";
+
+/// OpenAPI request body `content` property key.
+pub(crate) const OPENAPI_KEY_CONTENT: &str = "content";
+
 /// Preformatted context map key stashing the selected prebuilt wire response across `try_handle_sync -> handle`.
 pub(crate) const ATTR_OPENAPI_WIRE_MAP_KEY: &str = "External(\"hyperlane_plugin_openapi_wire\")";
 

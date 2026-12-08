@@ -41,6 +41,11 @@ fn response_macros_cover_all_valid_and_error_paths() {
             .to_string()
             .contains("add_header")
     );
+    assert!(
+        response_header_macro(quote!(dyn_key => "v"), item.clone(), Position::Prologue)
+            .to_string()
+            .contains("leak_mut")
+    );
     for bad in [quote!("x-k" "v"), quote!(), quote!("x-k" => fn)] {
         assert!(
             response_header_macro(bad, item.clone(), Position::Prologue)

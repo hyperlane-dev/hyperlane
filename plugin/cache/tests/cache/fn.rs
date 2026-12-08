@@ -1044,3 +1044,22 @@ async fn test_cache_plugin_and_hooks_full_matrix() {
     drop(client);
     drop(listener);
 }
+
+#[test]
+fn test_cache_single_entry_shard_miss() {
+    let cache: ShardedMemoryCache = ShardedMemoryCache::new(CacheConfig::default());
+    let base_key: &str = "single-shard-k0";
+    let target_shard: usize = cache_shard_index(base_key);
+    cache.put_sync(
+        base_key.to_owned(),
+        CachedValue::new(200, Vec::new(), b"v".to_vec()),
+        60_000,
+    );
+    let mut probe: usize = 1;
+    let mut sibling_key: String = format!("single-shard-k{probe}");
+    while cache_shard_index(&sibling_key) != target_shard {
+        probe += 1;
+        sibling_key = format!("single-shard-k{probe}");
+    }
+    assert!(cache.get_sync(&sibling_key).is_none());
+}

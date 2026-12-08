@@ -300,3 +300,27 @@ fn method_upgrade_version_and_context_macros_cover_all_variants() {
             .contains("compile_error")
     );
 }
+
+#[test]
+fn host_referer_and_single_method_emit_direct_fast_paths() {
+    let item: TokenStream = sample_handler();
+    let host_lit: String =
+        host_macro(quote!("example.com"), item.clone(), Position::Prologue).to_string();
+    assert!(!host_lit.contains("AsRef"));
+    let referer_lit: String = referer_macro(
+        quote!("https://example.com"),
+        item.clone(),
+        Position::Prologue,
+    )
+    .to_string();
+    assert!(referer_lit.contains("is_empty"));
+    assert!(!referer_lit.contains("AsRef"));
+    let reject_ref_lit: String =
+        reject_referer_macro(quote!("https://evil.com"), item.clone(), Position::Prologue)
+            .to_string();
+    assert!(reject_ref_lit.contains("is_empty"));
+    assert!(!reject_ref_lit.contains("AsRef"));
+    let single_method: String = methods_macro(quote!(get), item, Position::Prologue).to_string();
+    assert!(!single_method.contains("__hyperlane_method"));
+    assert!(single_method.contains("is_get"));
+}

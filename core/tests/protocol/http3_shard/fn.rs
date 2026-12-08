@@ -189,7 +189,10 @@ async fn run_quic_shard_dispatcher_full_coverage() {
         st0.pool.push(Vec::with_capacity(QUIC_DATAGRAM_INIT_CAP));
     }
     let big_pkt: Vec<u8> = vec![0x40; QUIC_DATAGRAM_INIT_CAP * 5];
+    mock.push_step(MockUdpStep::Packets(vec![(Vec::new(), 0)]));
+    sleep(Duration::from_millis(15)).await;
     mock.push_step(MockUdpStep::Packets(vec![(vec![0x40, 0, 9, 9], 4)]));
+    sleep(Duration::from_millis(15)).await;
     mock.push_step(MockUdpStep::Packets(vec![(big_pkt.clone(), big_pkt.len())]));
     sleep(Duration::from_millis(15)).await;
     {
@@ -241,6 +244,16 @@ async fn run_quic_shard_dispatcher_full_coverage() {
     )]));
     sleep(Duration::from_millis(20)).await;
     mock.push_step(MockUdpStep::Packets(vec![(vec![0x40, 0, 7, 8], 4)]));
+    sleep(Duration::from_millis(15)).await;
+    mock.push_steps(vec![
+        MockUdpStep::Packets(vec![(vec![0x40, 0, 1, 2], 4)]),
+        MockUdpStep::Err(ErrorKind::Interrupted),
+    ]);
+    sleep(Duration::from_millis(15)).await;
+    let full_batch: Vec<(Vec<u8>, usize)> = (0..QUIC_RECV_BATCH_CAP)
+        .map(|_: usize| (vec![0x40, 0, 3, 4], 4))
+        .collect();
+    mock.push_step(MockUdpStep::Packets(full_batch));
     sleep(Duration::from_millis(15)).await;
     {
         let mut st0: MutexGuard<'_, ShardQueueState> = q0.lock().unwrap();

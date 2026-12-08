@@ -533,7 +533,6 @@ impl InMemoryBroker {
                 config,
                 start_instant: Instant::now(),
                 next_msg_id: AtomicU64::new(1),
-                next_receipt_seq: AtomicU64::new(1),
                 next_topic_id: AtomicU32::new(0),
                 primary_topic: OnceLock::new(),
                 topic_shards,
@@ -657,7 +656,6 @@ impl InMemoryBroker {
                 let broker: Arc<TopicBroker> = Arc::new(TopicBroker {
                     topic: topic.to_owned(),
                     topic_id,
-                    published_total: AtomicU64::new(0),
                     state: Mutex::new(TopicBrokerState {
                         group_index: FnvHashMap::with_hasher(BuildHasherDefault::default()),
                         groups: Vec::new(),
@@ -667,6 +665,8 @@ impl InMemoryBroker {
                         in_flight: FnvHashMap::with_hasher(BuildHasherDefault::default()),
                         deadlines: VecDeque::new(),
                         dlq: VecDeque::new(),
+                        published_total: 0,
+                        next_receipt_seq: 1,
                     }),
                 });
                 let slot: usize = topic_id as usize;
@@ -802,7 +802,7 @@ impl InMemoryBroker {
     /// - `Option<usize>` - Dense group slot index if registered.
     #[inline(always)]
     fn lookup_group_slot(state: &TopicBrokerState, group: &str) -> Option<usize> {
-        if group == DEFAULT_MQ_GROUP && state.default_group_idx != MQ_GROUP_UNSET {
+        if state.default_group_idx != MQ_GROUP_UNSET && group == DEFAULT_MQ_GROUP {
             return Some(state.default_group_idx);
         }
         if state.groups.len() <= 8 {
@@ -897,8 +897,7 @@ impl InMemoryBroker {
                     .push_back(QueuedMessage::Shared(shared));
             }
         }
-        drop(state);
-        topic_broker.published_total.fetch_add(1, Ordering::Relaxed);
+        state.published_total = state.published_total.wrapping_add(1);
         Ok(())
     }
 
@@ -1019,7 +1018,8 @@ impl InMemoryBroker {
             }
         };
         let now_mono: u64 = *mono_cache.get_or_insert_with(|| self.monotonic_now_ms());
-        let seq: u64 = inner.next_receipt_seq.fetch_add(1, Ordering::Relaxed);
+        let seq: u64 = state.next_receipt_seq;
+        state.next_receipt_seq = seq.wrapping_add(1);
         let receipt_id: u64 = encode_receipt_id(topic_broker.topic_id, seq);
         let visible_after_ms: u64 =
             now_mono.saturating_add(inner.config.get_visibility_timeout_ms());
@@ -1217,8 +1217,8 @@ impl InMemoryBroker {
                 None => (0, 0, 0),
             };
         let dead_lettered: usize = state.dlq.len();
+        let published_total: u64 = state.published_total;
         drop(state);
-        let published_total: u64 = topic_broker.published_total.load(Ordering::Relaxed);
         Ok(MqStats {
             queued,
             in_flight,

@@ -10,7 +10,6 @@ impl Default for BrotliWorkspace {
     fn default() -> Self {
         Self {
             pool: Box::default(),
-            cached_hasher: UnionHasher::Uninit,
             encode_scratch: vec![0u8; BROTLI_ENCODE_SCRATCH_LEN].into_boxed_slice(),
             decode_scratch: vec![0u8; BROTLI_DECODE_SCRATCH_LEN].into_boxed_slice(),
         }
