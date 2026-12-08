@@ -639,16 +639,14 @@ pub(crate) fn sha256_finish_from(state: [u32; 8], prefix_bytes: u64, data: &[u8]
 ///
 /// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
 #[inline(always)]
-pub(crate) fn hmac_finish_outer_words(
-    mut opad_state: [u32; 8],
-    inner_words: &[u32; 8],
-) -> [u8; 32] {
+pub(crate) fn hmac_finish_outer_words(opad_state: [u32; 8], inner_words: &[u32; 8]) -> [u8; 32] {
     #[cfg(target_arch = "aarch64")]
     #[cfg(target_feature = "sha2")]
     #[cfg(target_endian = "little")]
     {
-        sha256_compress_outer_words_aarch64(&mut opad_state, inner_words);
-        sha256_state_to_bytes(&opad_state)
+        let mut state: [u32; 8] = opad_state;
+        sha256_compress_outer_words_aarch64(&mut state, inner_words);
+        sha256_state_to_bytes(&state)
     }
     #[cfg(not(all(
         target_arch = "aarch64",

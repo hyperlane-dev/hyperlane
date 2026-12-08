@@ -104,17 +104,7 @@ impl AuditSha256 {
             last_block[56..64].copy_from_slice(&bit_len.to_be_bytes());
             sha256_compress(&mut state, &last_block);
         }
-        let mut out: [u8; 64] = [0u8; 64];
-        let mut pos: usize = 0;
-        for word in state {
-            for byte in word.to_be_bytes() {
-                let pair: usize = (byte as usize) * 2;
-                out[pos] = HEX_PAIR_LUT[pair];
-                out[pos + 1] = HEX_PAIR_LUT[pair + 1];
-                pos += 2;
-            }
-        }
-        out
+        sha256_state_to_hex(state)
     }
 }
 
