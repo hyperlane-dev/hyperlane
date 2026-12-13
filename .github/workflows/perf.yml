@@ -61,7 +61,7 @@ jobs:
       - name: build the images
         run: |
           set -e
-          cargo fetch
+          cargo fetch --locked
           cargo fetch --manifest-path "${{ runner.temp }}/baseline/Cargo.toml"
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- instrument .
           cargo run --locked -q -p hyperlane-performance --bin hyperlane-performance -- build candidate .

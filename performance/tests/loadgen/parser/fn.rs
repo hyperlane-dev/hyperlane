@@ -118,41 +118,54 @@ fn refuses_an_argument_with_a_bad_number() {
 async fn excludes_warmup_requests_from_throughput() {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address: String = listener.local_addr().unwrap().to_string();
-    let server: JoinHandle<()> = spawn(async move {
+    let server: JoinHandle<usize> = spawn(async move {
         let (mut stream, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
-        let mut buffer: [u8; 1024] = [0; 1024];
-        while let Ok(read) = stream.read(&mut buffer).await {
-            if read == 0 {
-                break;
-            }
-            sleep(Duration::from_millis(1)).await;
-            if stream
+        let mut buffer: [u8; REQUEST_ROOT.len()] = [0; REQUEST_ROOT.len()];
+        let mut served: usize = 0;
+        while stream.read_exact(&mut buffer).await.is_ok() {
+            assert_eq!(&buffer, REQUEST_ROOT.as_bytes());
+            stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\nhello hyperlane benchmark",
                 )
                 .await
-                .is_err()
-            {
-                break;
-            }
+                .unwrap();
+            served += 1;
         }
+        served
     });
     let cases: Vec<Case> = build_cases().into_iter().take(1).collect();
-    let warmup_until: Instant = Instant::now() + Duration::from_millis(150);
-    let stats: ConnStats = run_connection(
+    let start: Instant = Instant::now();
+    let warmup_until: Instant = start + Duration::from_millis(150);
+    let deadline: Instant = warmup_until + Duration::from_millis(150);
+    let mut ticks: VecDeque<Instant> = VecDeque::from([
+        start,
+        start + Duration::from_millis(1),
+        warmup_until - Duration::from_micros(1),
+        warmup_until,
+        warmup_until,
+        warmup_until + Duration::from_micros(123),
+        deadline - Duration::from_micros(456),
+        deadline,
+        deadline,
+    ]);
+    let stats: ConnStats = run_connection_with_clock(
         address,
         cases,
         Arc::new(Barrier::new(1)),
-        warmup_until,
-        warmup_until + Duration::from_millis(150),
+        (warmup_until, deadline),
         Protocol::Http1,
         None,
+        || ticks.pop_front().unwrap(),
     )
     .await;
-    server.abort();
+    assert_eq!(server.await.unwrap(), 4);
+    assert!(ticks.is_empty());
     assert_eq!(stats.errors, 0);
     assert!(stats.completed > 0);
     assert_eq!(stats.completed as usize, stats.latencies_us.len());
+    assert_eq!(stats.completed, 2);
+    assert_eq!(stats.latencies_us, [123, 456]);
 }
 
 #[test]
