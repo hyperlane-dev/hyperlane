@@ -2,6 +2,7 @@ target
 *.log
 /logs
 Cargo.lock
+!/Cargo.lock
 performance/results/
 performance/results2/
 .codegraph/

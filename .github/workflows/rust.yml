@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [master]
 env:
+  CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -26,7 +27,7 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - name: cache dependencies
-        uses: actions/cache@v3
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -82,9 +83,11 @@ jobs:
           [ "$installed" = "true" ]
       - name: format check
         run: |
+          cargo metadata --locked --format-version 1 >/dev/null
           crate fmt --check
-          cargo run -p hyperlane-cli -- fmt --check
+          cargo run --locked -p hyperlane-cli -- fmt --check
           cargo fmt --all -- --check
+          git diff --exit-code -- Cargo.lock
 
   tests:
     needs: setup
@@ -100,7 +103,7 @@ jobs:
         with:
           toolchain: stable
       - name: run tests
-        run: cargo test --workspace --all-features -- --nocapture
+        run: cargo test --locked --workspace --all-features -- --nocapture
 
   coverage:
     needs: setup
@@ -148,7 +151,7 @@ jobs:
             BASE_REF="HEAD"
           fi
           mkdir -p target/coverage-report
-          crate coverage \
+          crate coverage --locked \
             --line-threshold 100 \
             --branch-threshold 100 \
             --inc-line-threshold 100 \
@@ -179,7 +182,7 @@ jobs:
           toolchain: stable
           components: clippy
       - name: run clippy
-        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
   build:
     needs: setup
@@ -195,7 +198,7 @@ jobs:
         with:
           toolchain: stable
       - name: build release
-        run: cargo check --release --workspace --all-features
+        run: cargo check --locked --release --workspace --all-features
 
   publish:
     permissions:
@@ -244,7 +247,7 @@ jobs:
           [ "$installed" = "true" ]
       - name: build hyperlane-cli
         if: steps.check_branch.outputs.skip == 'false'
-        run: cargo build --release -p hyperlane-cli
+        run: cargo build --locked --release -p hyperlane-cli
       - name: sync workspace dependency references
         id: sync_refs
         if: steps.check_branch.outputs.skip == 'false'
@@ -253,6 +256,7 @@ jobs:
           crate sync
           crate fmt
           ./target/release/hyperlane fmt
+          git diff --exit-code -- Cargo.lock
           if git diff --quiet; then
             echo "sync_changed=false" >> $GITHUB_OUTPUT
             echo "Workspace already in sync and formatted"

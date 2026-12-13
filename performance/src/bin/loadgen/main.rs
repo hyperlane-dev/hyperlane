@@ -1018,6 +1018,46 @@ async fn run_connection(
     protocol: Protocol,
     ca_path: Option<String>,
 ) -> ConnStats {
+    run_connection_with_clock(
+        address,
+        cases,
+        barrier,
+        (warmup_until, deadline),
+        protocol,
+        ca_path,
+        Instant::now,
+    )
+    .await
+}
+
+/// Drives HTTP/1 requests with one monotonic clock for admission and elapsed time.
+///
+/// # Arguments
+///
+/// - `String` - Server address.
+/// - `Vec<Case>` - Request mix.
+/// - `Arc<Barrier>` - Connection start barrier.
+/// - `(Instant, Instant)` - Inclusive measurement start and exclusive deadline.
+/// - `Protocol` - HTTP/1 transport.
+/// - `Option<String>` - Certificate authority path for TLS.
+/// - `Clock` - Monotonic timestamp source.
+///
+/// # Returns
+///
+/// - `ConnStats` - Counters and latencies for requests admitted during measurement.
+async fn run_connection_with_clock<Clock>(
+    address: String,
+    cases: Vec<Case>,
+    barrier: Arc<Barrier>,
+    window: (Instant, Instant),
+    protocol: Protocol,
+    ca_path: Option<String>,
+    mut clock: Clock,
+) -> ConnStats
+where
+    Clock: FnMut() -> Instant,
+{
+    let (warmup_until, deadline): (Instant, Instant) = window;
     let mut stats: ConnStats = ConnStats::default();
     let mut connection: Connection =
         match Connection::open(&address, protocol, ca_path.as_deref()).await {
@@ -1028,7 +1068,7 @@ async fn run_connection(
     let mut index: usize = 0;
     let _: BarrierWaitResult = barrier.wait().await;
     loop {
-        let now: Instant = Instant::now();
+        let now: Instant = clock();
         if now >= deadline {
             break;
         }
@@ -1073,7 +1113,7 @@ async fn run_connection(
                 break;
             }
         }
-        let micros: u128 = now.elapsed().as_micros();
+        let micros: u128 = clock().duration_since(now).as_micros();
         if now >= warmup_until {
             stats
                 .latencies_us

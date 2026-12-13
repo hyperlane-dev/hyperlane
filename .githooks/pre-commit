@@ -2,6 +2,7 @@
 set -euo pipefail
 
 export PYTHONDONTWRITEBYTECODE=1
+export CARGO_INCREMENTAL=0
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 for extra_bin in "$HOME/.cargo/bin" "$HOME/.local/bin"; do
     case ":$PATH:" in
@@ -14,12 +15,23 @@ if [[ ! -f "$REPO_ROOT/Cargo.toml" ]]; then
     exit 0
 fi
 
-STAGED_ANY="$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACMR || true)"
+STAGED_ANY="$(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACDMR || true)"
 if [[ -z "$STAGED_ANY" ]]; then
     exit 0
 fi
 
 cd "$REPO_ROOT"
+
+verify_workspace_lock() {
+    if ! git ls-files --error-unmatch -- Cargo.lock >/dev/null 2>&1 ||
+        ! git diff --quiet -- Cargo.lock; then
+        echo "pre-commit: stage the workspace Cargo.lock and keep the worktree copy identical" >&2
+        exit 1
+    fi
+    cargo metadata --locked --format-version 1 >/dev/null
+}
+
+verify_workspace_lock
 
 if ! command -v crate >/dev/null 2>&1; then
     echo "pre-commit (.githooks/hyperlane): 'crate' (crate-cli) not found on PATH. Install with: cargo install --force crate-cli" >&2
@@ -27,7 +39,7 @@ if ! command -v crate >/dev/null 2>&1; then
 fi
 
 echo "pre-commit (.githooks/hyperlane): building hyperlane-cli ..."
-cargo build --release -p hyperlane-cli
+cargo build --locked --release -p hyperlane-cli
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 HYPERLANE_BIN="$TARGET_DIR/release/hyperlane"
 
@@ -66,6 +78,8 @@ for _ in range(2):
             sys.exit(result.returncode)
 
 post_dirty = git_nul("diff", "--name-only", "-z")
+if "Cargo.lock" in post_dirty:
+    sys.exit("pre-commit: formatting changed Cargo.lock; review it before committing")
 to_stage = sorted(
     path for path in post_dirty if path not in pre_dirty and (repo / path).exists()
 )
@@ -122,10 +136,10 @@ crate fmt --check
 cargo fmt --all -- --check
 
 echo "pre-commit (.githooks/hyperlane): [ci clippy] running clippy (-D warnings) ..."
-cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
 echo "pre-commit (.githooks/hyperlane): [ci tests] running workspace tests ..."
-cargo test --workspace --all-features
+cargo test --locked --workspace --all-features
 
 if git rev-parse --verify origin/master >/dev/null 2>&1; then
     BASE_REF="origin/master"
@@ -140,7 +154,7 @@ COV_TARGET_ARGS=()
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     COV_TARGET_ARGS+=(--target-dir "$CARGO_TARGET_DIR")
 fi
-crate coverage \
+crate coverage --locked \
     --line-threshold 100 \
     --branch-threshold 100 \
     --inc-line-threshold 100 \
@@ -150,4 +164,4 @@ crate coverage \
     --show-missed
 
 echo "pre-commit (.githooks/hyperlane): [ci build] checking release workspace build ..."
-cargo check --release --workspace --all-features
+cargo check --locked --release --workspace --all-features
