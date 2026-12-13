@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "23.6.1"
+version = "23.6.2"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -86,13 +86,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "23.6.1" }
-http-type = { path = "type", version = "23.6.1" }
-hyperlane-core = { path = "core", version = "23.6.1" }
-http-request = { path = "request", version = "23.6.1" }
-http-compress = { path = "compress", version = "23.6.1" }
-http-constant = { path = "constant", version = "23.6.1" }
-hyperlane-macros = { path = "macros", version = "23.6.1" }
+hyperlane = { path = ".", version = "23.6.2" }
+http-type = { path = "type", version = "23.6.2" }
+hyperlane-core = { path = "core", version = "23.6.2" }
+http-request = { path = "request", version = "23.6.2" }
+http-compress = { path = "compress", version = "23.6.2" }
+http-constant = { path = "constant", version = "23.6.2" }
+hyperlane-macros = { path = "macros", version = "23.6.2" }
 
 h3 = "0.0.8"
 h2 = "0.4.20"
@@ -152,25 +152,52 @@ hyperlane-core = { workspace = true }
 hyperlane-macros = { workspace = true }
 
 [profile.dev]
-incremental = false
-opt-level = 3
-lto = true
-panic = "unwind"
+lto = false
 debug = false
+opt-level = 0
+panic = "unwind"
 codegen-units = 1
 strip = "debuginfo"
+incremental = false
+debug-assertions = true
 
 [profile.release]
-incremental = false
-opt-level = 3
 lto = true
-panic = "unwind"
 debug = false
+opt-level = 3
+panic = "unwind"
 codegen-units = 1
 strip = "debuginfo"
+incremental = false
+debug-assertions = false
+
+[profile.coverage]
+lto = false
+debug = false
+opt-level = 0
+strip = "none"
+panic = "unwind"
+inherits = "dev"
+incremental = false
+codegen-units = 16
+debug-assertions = false
 
 [profile.test]
+lto = false
+debug = false
+opt-level = 0
+panic = "unwind"
+codegen-units = 1
+strip = "debuginfo"
 incremental = false
+debug-assertions = false
 
 [profile.bench]
+lto = true
+debug = false
+opt-level = 3
+panic = "unwind"
+codegen-units = 1
+strip = "debuginfo"
 incremental = false
+debug-assertions = false
