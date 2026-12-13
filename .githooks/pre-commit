@@ -2,6 +2,7 @@
 set -euo pipefail
 
 export PYTHONDONTWRITEBYTECODE=1
+export CARGO_INCREMENTAL=0
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 for extra_bin in "$HOME/.cargo/bin" "$HOME/.local/bin"; do
     case ":$PATH:" in

@@ -12,6 +12,9 @@ concurrency:
   group: performance-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: '0'
+
 jobs:
   measure:
     name: measure
