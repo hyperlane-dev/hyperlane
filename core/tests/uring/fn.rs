@@ -1530,7 +1530,11 @@ async fn uring_fn_helpers_and_worker_edges() {
     let client_tcp: TcpStream = TcpStream::connect(tl_addr).await.unwrap();
     let conn: TlsConnector = TlsConnector::from(h2_ccfg);
     let name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
-    let _: io::Result<TlsStream<TcpStream>> = conn.connect(name, client_tcp).await;
+    if let Ok(mut tls_client) = conn.connect(name, client_tcp).await {
+        let mut sink: [u8; 16] = [0; 16];
+        let _: Result<io::Result<usize>, Elapsed> =
+            timeout(Duration::from_secs(2), tls_client.read(&mut sink)).await;
+    }
     let _: Result<(), SendError<()>> = sh_tx.send(());
     assert!(serve_task.await.unwrap().is_ok());
     let (ready_tx, ready_rx) = sync_channel::<bool>(1);
