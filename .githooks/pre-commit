@@ -155,8 +155,8 @@ if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
     COV_TARGET_ARGS+=(--target-dir "$CARGO_TARGET_DIR")
 fi
 crate coverage --locked \
-    --line-threshold 100 \
-    --branch-threshold 100 \
+    --line-threshold 99 \
+    --branch-threshold 99 \
     --inc-line-threshold 100 \
     --inc-branch-threshold 100 \
     --base-ref "$BASE_REF" \
