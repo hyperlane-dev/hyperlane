@@ -45,6 +45,18 @@ pub(crate) struct InFlightSlot {
     pub(crate) result: Mutex<Option<Option<CachedValue>>>,
 }
 
+/// Cancellation- and panic-safe guard releasing an in-flight cache slot on early drop.
+pub(crate) struct CacheInFlightGuard<'a> {
+    /// Owning shard's in-flight registry.
+    pub(crate) inflight: &'a Mutex<HashMapXxHash3_64<String, Arc<InFlightSlot>>>,
+    /// Shared single-flight slot.
+    pub(crate) slot: &'a Arc<InFlightSlot>,
+    /// Key being loaded.
+    pub(crate) key: &'a str,
+    /// Set to `true` once the leader published its outcome normally.
+    pub(crate) completed: bool,
+}
+
 /// Configuration for [`ShardedMemoryCache`] and [`CachePlugin`].
 #[derive(Clone, Data, Debug, Eq, PartialEq)]
 pub struct CacheConfig {

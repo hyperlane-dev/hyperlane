@@ -1389,32 +1389,51 @@ impl HttpRequest {
                 total_read,
             ));
         };
-        let body_slice: &[u8] = &response_bytes[parsed_head.head_end..];
+        let head_end: usize = parsed_head.head_end;
+        let oversize_buf: bool = response_bytes.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP;
         let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
             ResponseFraming::Fixed(len) => {
-                let Some(slice) = body_slice.get(..len) else {
+                let avail: usize = response_bytes.len() - head_end;
+                if avail < len {
                     return_client_buffer(response_bytes);
                     return Err((
                         RequestError::InvalidContentLength(HttpStatus::BadRequest),
                         total_read,
                     ));
-                };
-                (slice.to_vec(), body_slice.len() != len)
-            }
-            ResponseFraming::Chunked => {
-                let trailing: bool = chunked.has_trailing(body_slice.len());
-                match chunked.into_decoded() {
-                    Ok(decoded) => (decoded, trailing),
-                    Err(err) => {
-                        return_client_buffer(response_bytes);
-                        return Err((err, total_read));
-                    }
+                }
+                let trailing: bool = avail != len;
+                if oversize_buf {
+                    response_bytes.copy_within(head_end..head_end + len, 0);
+                    response_bytes.truncate(len);
+                    (response_bytes, trailing)
+                } else {
+                    let copied: Vec<u8> = response_bytes[head_end..head_end + len].to_vec();
+                    return_client_buffer(response_bytes);
+                    (copied, trailing)
                 }
             }
-            ResponseFraming::Close => (body_slice.to_vec(), true),
+            ResponseFraming::Chunked => {
+                let trailing: bool = chunked.has_trailing(response_bytes.len() - head_end);
+                return_client_buffer(response_bytes);
+                match chunked.into_decoded() {
+                    Ok(decoded) => (decoded, trailing),
+                    Err(err) => return Err((err, total_read)),
+                }
+            }
+            ResponseFraming::Close => {
+                if oversize_buf {
+                    let body_len: usize = response_bytes.len() - head_end;
+                    response_bytes.copy_within(head_end.., 0);
+                    response_bytes.truncate(body_len);
+                    (response_bytes, true)
+                } else {
+                    let copied: Vec<u8> = response_bytes[head_end..].to_vec();
+                    return_client_buffer(response_bytes);
+                    (copied, true)
+                }
+            }
         };
         let reusable: bool = !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
-        return_client_buffer(response_bytes);
         let response: HttpResponse = HttpResponse {
             version: parsed_head.version,
             status_code: parsed_head.status_code,
@@ -1690,32 +1709,51 @@ impl HttpRequest {
                 total_read,
             ));
         };
-        let body_slice: &[u8] = &response_bytes[parsed_head.head_end..];
+        let head_end: usize = parsed_head.head_end;
+        let oversize_buf: bool = response_bytes.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP;
         let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
             ResponseFraming::Fixed(len) => {
-                let Some(slice) = body_slice.get(..len) else {
+                let avail: usize = response_bytes.len() - head_end;
+                if avail < len {
                     return_client_buffer(response_bytes);
                     return Err((
                         RequestError::InvalidContentLength(HttpStatus::BadRequest),
                         total_read,
                     ));
-                };
-                (slice.to_vec(), body_slice.len() != len)
-            }
-            ResponseFraming::Chunked => {
-                let trailing: bool = chunked.has_trailing(body_slice.len());
-                match chunked.into_decoded() {
-                    Ok(decoded) => (decoded, trailing),
-                    Err(err) => {
-                        return_client_buffer(response_bytes);
-                        return Err((err, total_read));
-                    }
+                }
+                let trailing: bool = avail != len;
+                if oversize_buf {
+                    response_bytes.copy_within(head_end..head_end + len, 0);
+                    response_bytes.truncate(len);
+                    (response_bytes, trailing)
+                } else {
+                    let copied: Vec<u8> = response_bytes[head_end..head_end + len].to_vec();
+                    return_client_buffer(response_bytes);
+                    (copied, trailing)
                 }
             }
-            ResponseFraming::Close => (body_slice.to_vec(), true),
+            ResponseFraming::Chunked => {
+                let trailing: bool = chunked.has_trailing(response_bytes.len() - head_end);
+                return_client_buffer(response_bytes);
+                match chunked.into_decoded() {
+                    Ok(decoded) => (decoded, trailing),
+                    Err(err) => return Err((err, total_read)),
+                }
+            }
+            ResponseFraming::Close => {
+                if oversize_buf {
+                    let body_len: usize = response_bytes.len() - head_end;
+                    response_bytes.copy_within(head_end.., 0);
+                    response_bytes.truncate(body_len);
+                    (response_bytes, true)
+                } else {
+                    let copied: Vec<u8> = response_bytes[head_end..].to_vec();
+                    return_client_buffer(response_bytes);
+                    (copied, true)
+                }
+            }
         };
         let reusable: bool = !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
-        return_client_buffer(response_bytes);
         let response: HttpResponse = HttpResponse {
             version: parsed_head.version,
             status_code: parsed_head.status_code,

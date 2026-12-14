@@ -85,27 +85,21 @@ pub(crate) async fn bind_tcp_listeners(
         let _: Result<(), io::Error> = SockRef::from(&listener).set_tcp_nodelay(nodelay);
         return Ok(vec![listener]);
     };
-    let shard_count: usize = 1;
-    let mut listeners: Vec<TcpListener> = Vec::with_capacity(shard_count);
-    for _ in 0..shard_count {
-        let socket: Socket = Socket::new(Domain::for_address(bind_addr), Type::STREAM, None)
-            .map_err(ServerError::from)?;
-        #[cfg(unix)]
-        if bind_addr.port() != 0 {
-            socket.set_reuse_address(true).map_err(ServerError::from)?;
-        }
-        let _: Result<(), io::Error> = socket.set_tcp_nodelay(nodelay);
-        socket.set_nonblocking(true).map_err(ServerError::from)?;
-        socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
-        socket
-            .listen(TCP_LISTEN_BACKLOG)
-            .map_err(ServerError::from)?;
-        let std_listener: net::TcpListener = socket.into();
-        let listener: TcpListener =
-            TcpListener::from_std(std_listener).map_err(ServerError::from)?;
-        listeners.push(listener);
+    let socket: Socket = Socket::new(Domain::for_address(bind_addr), Type::STREAM, None)
+        .map_err(ServerError::from)?;
+    #[cfg(unix)]
+    if bind_addr.port() != 0 {
+        socket.set_reuse_address(true).map_err(ServerError::from)?;
     }
-    Ok(listeners)
+    let _: Result<(), io::Error> = socket.set_tcp_nodelay(nodelay);
+    socket.set_nonblocking(true).map_err(ServerError::from)?;
+    socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
+    socket
+        .listen(TCP_LISTEN_BACKLOG)
+        .map_err(ServerError::from)?;
+    let std_listener: net::TcpListener = socket.into();
+    let listener: TcpListener = TcpListener::from_std(std_listener).map_err(ServerError::from)?;
+    Ok(vec![listener])
 }
 
 /// Handles one result produced by `TcpListener::accept()`, spawning the connection or backing off on fatal errors.

@@ -10,19 +10,6 @@ impl Drop for InlineHookGuard {
     }
 }
 
-/// Drops an initialized inline future on normal completion or unwind.
-impl<F> Drop for InlineDropGuard<F> {
-    /// Drops the pointed-to future in place.
-    #[inline(always)]
-    fn drop(&mut self) {
-        let Self { ptr } = self;
-        // SAFETY: Guard owns the initialized `F` in inline storage until forgotten on `Pending`.
-        unsafe {
-            ptr::drop_in_place(*ptr);
-        }
-    }
-}
-
 /// Inherent implementation of [`RouteTrie`].
 impl RouteTrie {
     /// Inserts one parsed [`RoutePattern`] and its [`CompiledHook`] into the trie.
@@ -411,17 +398,19 @@ impl InlineRequestFuture<'_> {
         } = self;
         match hook {
             CompiledHook::Inline(start) => {
-                let stream_addr: usize = (&mut **stream).into();
-                let ctx_addr: usize = (&mut **ctx).into();
-                let slot: *mut u8 = storage.as_mut_ptr().cast::<u8>();
-                let slot_len: usize = mem::size_of::<[usize; INLINE_FUTURE_WORDS]>();
+                let stream_addr: usize = stream.addr();
+                let ctx_addr: usize = ctx.addr();
+                let slot: *mut u8 = storage.as_mut_bytes_ptr();
+                let slot_len: usize = InlineStorage::<INLINE_FUTURE_WORDS>::capacity_bytes();
                 match (*start)(stream_addr, ctx_addr, slot, slot_len, cx) {
                     InlineStartOutcome::Ready(status) => {
                         if status.is_reject() {
                             *phase = InlinePipelinePhase::Done;
+                            let stream_ref: &Stream = unsafe { stream.as_ref() };
+                            let ctx_ref: &Context = unsafe { ctx.as_ref() };
                             return Some(Poll::Ready(Self::finish_keep_alive(
-                                stream,
-                                ctx,
+                                stream_ref,
+                                ctx_ref,
                                 *check_keep_alive,
                                 *keep_alive,
                             )));
@@ -439,14 +428,18 @@ impl InlineRequestFuture<'_> {
                 }
             }
             CompiledHook::Dynamic(handler) => {
-                let mut future: FutureBox<Status> = handler(stream, ctx);
+                let stream_mut: &mut Stream = unsafe { stream.as_mut() };
+                let ctx_mut: &mut Context = unsafe { ctx.as_mut() };
+                let mut future: FutureBox<Status> = handler(stream_mut, ctx_mut);
                 match future.as_mut().poll(cx) {
                     Poll::Ready(status) => {
                         if status.is_reject() {
                             *phase = InlinePipelinePhase::Done;
+                            let stream_ref: &Stream = unsafe { stream.as_ref() };
+                            let ctx_ref: &Context = unsafe { ctx.as_ref() };
                             return Some(Poll::Ready(Self::finish_keep_alive(
-                                stream,
-                                ctx,
+                                stream_ref,
+                                ctx_ref,
                                 *check_keep_alive,
                                 *keep_alive,
                             )));
@@ -471,7 +464,7 @@ impl Drop for InlineRequestFuture<'_> {
         let Self { state, storage, .. } = self;
         let previous: InlinePollState = mem::replace(state, InlinePollState::Uninit);
         if let InlinePollState::Inline { drop_fn, .. } = previous {
-            let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+            let ptr: *mut u8 = storage.as_mut_bytes_ptr();
             // SAFETY: `state` was `Inline`, so `storage` holds an initialized future dropped once.
             unsafe {
                 drop_fn(ptr);
@@ -514,7 +507,7 @@ impl Future for InlineRequestFuture<'_> {
                 InlinePollState::Inline { poll_fn, drop_fn } => {
                     let poll_entry: InlinePollFn = *poll_fn;
                     let drop_entry: unsafe fn(*mut u8) = *drop_fn;
-                    let ptr: *mut u8 = storage.as_mut_ptr().cast::<u8>();
+                    let ptr: *mut u8 = storage.as_mut_bytes_ptr();
                     // SAFETY: `storage` holds the pinned active hook future.
                     match unsafe { poll_entry(ptr, cx) } {
                         Poll::Ready(status) => {
@@ -525,9 +518,11 @@ impl Future for InlineRequestFuture<'_> {
                             }
                             if status.is_reject() {
                                 *phase = InlinePipelinePhase::Done;
+                                let stream_ref: &Stream = unsafe { stream.as_ref() };
+                                let ctx_ref: &Context = unsafe { ctx.as_ref() };
                                 return Poll::Ready(Self::finish_keep_alive(
-                                    stream,
-                                    ctx,
+                                    stream_ref,
+                                    ctx_ref,
                                     *check_keep_alive,
                                     *keep_alive,
                                 ));
@@ -541,9 +536,11 @@ impl Future for InlineRequestFuture<'_> {
                         *state = InlinePollState::Uninit;
                         if status.is_reject() {
                             *phase = InlinePipelinePhase::Done;
+                            let stream_ref: &Stream = unsafe { stream.as_ref() };
+                            let ctx_ref: &Context = unsafe { ctx.as_ref() };
                             return Poll::Ready(Self::finish_keep_alive(
-                                stream,
-                                ctx,
+                                stream_ref,
+                                ctx_ref,
                                 *check_keep_alive,
                                 *keep_alive,
                             ));
@@ -589,8 +586,9 @@ impl Future for InlineRequestFuture<'_> {
                         } = this;
                         *phase = InlinePipelinePhase::ResponseMiddleware;
                         *index = 0;
-                        let path: &str = ctx.request.get_path().as_str();
-                        pipeline.resolve_route(&mut ctx.route_params, path)
+                        let ctx_mut: &mut Context = unsafe { ctx.as_mut() };
+                        let path: &str = ctx_mut.request.get_path().as_str();
+                        pipeline.resolve_route(&mut ctx_mut.route_params, path)
                     };
                     if let Some(hook) = matched_hook
                         && let Some(result) = this.dispatch_hook(hook, cx)
@@ -624,9 +622,11 @@ impl Future for InlineRequestFuture<'_> {
                         ..
                     } = this;
                     *phase = InlinePipelinePhase::Done;
+                    let stream_ref: &Stream = unsafe { stream.as_ref() };
+                    let ctx_ref: &Context = unsafe { ctx.as_ref() };
                     return Poll::Ready(Self::finish_keep_alive(
-                        stream,
-                        ctx,
+                        stream_ref,
+                        ctx_ref,
                         *check_keep_alive,
                         *keep_alive,
                     ));
@@ -884,21 +884,6 @@ impl CompiledPipeline {
         if headers.is_empty() {
             return true;
         }
-        if headers.len() > 8
-            && let Some(values) = headers.get(CONNECTION)
-        {
-            for header_value in values {
-                if header_value == KEEP_ALIVE {
-                    continue;
-                }
-                for token in header_value.split(COMMA_U8 as char) {
-                    if token.trim().eq_ignore_ascii_case(CLOSE) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
         for (name, values) in headers {
             if name.len() == CONNECTION.len() && name.eq_ignore_ascii_case(CONNECTION) {
                 for header_value in values {
@@ -984,14 +969,15 @@ impl CompiledPipeline {
         };
         InlineRequestFuture {
             pipeline: self,
-            stream,
-            ctx,
+            stream: RawPtr::from_mut(stream),
+            ctx: RawPtr::from_mut(ctx),
             phase: initial_phase,
             index: 0,
             keep_alive,
             check_keep_alive,
             state: InlinePollState::Uninit,
-            storage: MaybeUninit::uninit(),
+            storage: InlineStorage::uninit(),
+            _marker: PhantomData,
             _pinned: PhantomPinned,
         }
     }

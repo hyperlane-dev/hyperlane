@@ -2002,4 +2002,10 @@ async fn test_stream_parsed_keep_alive_write_buffer_flushes_and_direct_buffered(
     let mut out: [u8; 16] = [0u8; 16];
     let n: usize = c_dir.read(&mut out).await.unwrap();
     assert!(n > 0);
+    let addr_ref: usize = usize::from(&dir_stream);
+    let round_ref: &Stream = <&Stream>::from(addr_ref);
+    assert_eq!(usize::from(round_ref), addr_ref);
+    let addr_mut: usize = usize::from(&mut dir_stream);
+    let round_mut: &mut Stream = <&mut Stream>::from(addr_mut);
+    assert_eq!(usize::from(&*round_mut), addr_mut);
 }

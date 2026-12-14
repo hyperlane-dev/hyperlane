@@ -28,17 +28,9 @@ impl H2BodyBuf {
             return Self::Empty;
         }
         if len <= H2_INLINE_BODY_CAP {
-            let mut data: [MaybeUninit<u8>; H2_INLINE_BODY_CAP] =
-                [const { MaybeUninit::uninit() }; H2_INLINE_BODY_CAP];
-            // SAFETY: `len <= H2_INLINE_BODY_CAP` and `MaybeUninit<u8>` has identical layout to `u8`.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), data.as_mut_ptr().cast::<u8>(), len);
-            }
-            return Self::Inline {
-                data,
-                pos: 0,
-                len: len as u8,
-            };
+            let mut data: StackBuf<u8, H2_INLINE_BODY_CAP> = StackBuf::new();
+            let _: bool = data.try_extend_from_slice(bytes);
+            return Self::Inline { data, pos: 0 };
         }
         let mut buf: Vec<u8> = H2_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
             pool.borrow_mut()
@@ -62,7 +54,7 @@ impl Buf for H2BodyBuf {
     fn remaining(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Inline { pos, len, .. } => usize::from(*len - *pos),
+            Self::Inline { data, pos } => data.len() - usize::from(*pos),
             Self::Pooled { buf, pos } => buf.len() - *pos,
         }
     }
@@ -76,12 +68,7 @@ impl Buf for H2BodyBuf {
     fn chunk(&self) -> &[u8] {
         match self {
             Self::Empty => &[],
-            Self::Inline { data, pos, len } => {
-                let start: usize = usize::from(*pos);
-                let end: usize = usize::from(*len);
-                // SAFETY: `data[0..end]` was initialized in `from_slice`, and `start <= end <= H2_INLINE_BODY_CAP`.
-                unsafe { slice::from_raw_parts(data.as_ptr().cast::<u8>().add(start), end - start) }
-            }
+            Self::Inline { data, pos } => &data.as_slice()[usize::from(*pos)..],
             Self::Pooled { buf, pos } => &buf[*pos..],
         }
     }
@@ -95,8 +82,8 @@ impl Buf for H2BodyBuf {
     fn advance(&mut self, cnt: usize) {
         match self {
             Self::Empty => {}
-            Self::Inline { pos, len, .. } => {
-                let step: usize = cnt.min(usize::from(*len - *pos));
+            Self::Inline { data, pos } => {
+                let step: usize = cnt.min(data.len() - usize::from(*pos));
                 *pos += step as u8;
             }
             Self::Pooled { buf, pos } => {

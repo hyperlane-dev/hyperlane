@@ -512,6 +512,7 @@ impl ShardedRateLimiter {
                 key_count: PaddedAtomicUsize {
                     value: AtomicUsize::new(0),
                 },
+                purging: AtomicBool::new(false),
                 shards,
             }),
         }
@@ -668,8 +669,14 @@ impl ShardedRateLimiter {
     ) -> Option<RateLimitDecision> {
         let Self { inner } = self;
         let max_keys: usize = inner.policy.get_max_keys();
-        if inner.key_count.value.load(Ordering::Relaxed) >= max_keys {
+        if inner.key_count.value.load(Ordering::Relaxed) >= max_keys
+            && inner
+                .purging
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
             let _: usize = self.purge_expired();
+            inner.purging.store(false, Ordering::Release);
         }
         let mut write_map: RwLockWriteGuard<'_, RateLimitShardMap> =
             inner.shards[idx].map.write().ok()?;

@@ -26,6 +26,7 @@ rustls = { workspace = true }
 futures = { workspace = true }
 socket2 = { workspace = true }
 inventory = { workspace = true }
+raw-ptr-cast = { workspace = true }
 lombok-macros = { workspace = true }
 rustls-pki-types = { workspace = true }
 

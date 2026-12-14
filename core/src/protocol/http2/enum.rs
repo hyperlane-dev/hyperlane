@@ -7,11 +7,9 @@ pub(crate) enum H2BodyBuf {
     /// Small response payload stored inline with zero heap allocation or zero-initialization.
     Inline {
         /// Uninitialized inline byte storage up to [`H2_INLINE_BODY_CAP`] bytes.
-        data: [MaybeUninit<u8>; H2_INLINE_BODY_CAP],
+        data: StackBuf<u8, H2_INLINE_BODY_CAP>,
         /// Current unread cursor inside `data`.
         pos: u8,
-        /// Total initialized byte count inside `data`.
-        len: u8,
     },
     /// Larger response payload backed by a worker-local pooled `Vec<u8>`.
     Pooled {

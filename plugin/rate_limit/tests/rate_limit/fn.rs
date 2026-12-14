@@ -542,4 +542,10 @@ async fn test_rate_limit_extractors_plugin_slots_and_hook_lifecycle() {
             .await,
         Status::Reject
     );
+    let cap_store: ShardedRateLimiter =
+        ShardedRateLimiter::new(RateLimitPolicy::new(1, 60_000).with_max_keys(1));
+    assert!(cap_store.check("k1").get_allowed());
+    cap_store.inner.purging.store(true, Ordering::Relaxed);
+    let _: RateLimitDecision = cap_store.check("k2");
+    cap_store.inner.purging.store(false, Ordering::Relaxed);
 }

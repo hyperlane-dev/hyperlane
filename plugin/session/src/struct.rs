@@ -150,6 +150,8 @@ pub(crate) struct InMemorySessionStoreInner {
     pub(crate) max_sessions: usize,
     /// Lock-free active session counter.
     pub(crate) count: AtomicUsize,
+    /// Single-flight flag preventing concurrent 64-shard purge storms under capacity pressure.
+    pub(crate) purging: AtomicBool,
     /// 64-way cache-aligned lock-striped session tables.
     pub(crate) shards: Box<[SessionShard; SESSION_SHARD_COUNT]>,
 }

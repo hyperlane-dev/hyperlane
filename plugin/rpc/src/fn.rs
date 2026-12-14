@@ -736,7 +736,9 @@ pub(crate) fn parse_simple_json_i64(bytes: &[u8], idx: &mut usize) -> Option<i64
             }
         }
     }
-    if cur < len && (bytes[cur] == b'.' || bytes[cur] == b'e' || bytes[cur] == b'E') {
+    if cur < len
+        && (bytes[cur] == BYTE_DOT || bytes[cur] == BYTE_LOWER_E || bytes[cur] == BYTE_UPPER_E)
+    {
         return None;
     }
     let signed: i64 = if neg {
@@ -912,39 +914,4 @@ pub(crate) fn try_parse_single_rpc_fast<'a>(raw: &'a [u8]) -> Option<BorrowedRpc
         }
         return None;
     }
-}
-
-/// Monomorphized `Future::poll` trampoline for an inline future stored inside [`InlineRpcFuture`].
-///
-/// # Arguments
-///
-/// - `*mut u8` - Pointer to the pinned inline `Fut` instance.
-/// - `&mut task::Context<'_>` - Async task wakeup context.
-///
-/// # Returns
-///
-/// - `Poll<Result<Value, RpcError>>` - Poll result from the concrete future.
-#[inline]
-pub(crate) unsafe fn poll_inline_future<Fut>(
-    ptr: *mut u8,
-    cx: &mut task::Context<'_>,
-) -> Poll<Result<Value, RpcError>>
-where
-    Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
-{
-    let pinned: Pin<&mut Fut> = unsafe { Pin::new_unchecked(&mut *ptr.cast::<Fut>()) };
-    pinned.poll(cx)
-}
-
-/// Monomorphized `ptr::drop_in_place` trampoline for an inline future stored inside [`InlineRpcFuture`].
-///
-/// # Arguments
-///
-/// - `*mut u8` - Pointer to the inline `Fut` instance to drop.
-#[inline]
-pub(crate) unsafe fn drop_inline_future<Fut>(ptr: *mut u8)
-where
-    Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
-{
-    unsafe { ptr::drop_in_place(ptr.cast::<Fut>()) };
 }

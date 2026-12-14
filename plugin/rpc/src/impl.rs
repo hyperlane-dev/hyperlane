@@ -1171,19 +1171,14 @@ impl InlineRpcFuture {
     where
         Fut: Future<Output = Result<Value, RpcError>> + Send + 'static,
     {
-        if size_of::<Fut>() <= INLINE_FUT_WORDS * size_of::<u64>()
-            && align_of::<Fut>() <= align_of::<u64>()
-        {
-            let mut buf: [MaybeUninit<u64>; INLINE_FUT_WORDS] =
-                [const { MaybeUninit::uninit() }; INLINE_FUT_WORDS];
-            unsafe {
-                ptr::write(buf.as_mut_ptr().cast::<Fut>(), fut);
-            }
+        if InlineStorage::<INLINE_FUT_WORDS>::fits::<Fut>() {
+            let mut buf: InlineStorage<INLINE_FUT_WORDS> = InlineStorage::uninit();
+            let _: RawPtr<Fut> = unsafe { buf.write_in_place(fut) };
             return Self {
                 storage: InlineRpcFutureStorage::Inline {
                     buf,
-                    poll_fn: poll_inline_future::<Fut>,
-                    drop_fn: drop_inline_future::<Fut>,
+                    poll_fn: InlineStorage::<INLINE_FUT_WORDS>::poll_in_place::<Fut>,
+                    drop_fn: InlineStorage::<INLINE_FUT_WORDS>::drop_in_place::<Fut>,
                 },
                 _pinned: PhantomPinned,
             };
@@ -1215,7 +1210,7 @@ impl Future for InlineRpcFuture {
         let Self { storage, .. } = this;
         match storage {
             InlineRpcFutureStorage::Inline { buf, poll_fn, .. } => unsafe {
-                poll_fn(buf.as_mut_ptr().cast::<u8>(), cx)
+                poll_fn(buf.as_mut_bytes_ptr(), cx)
             },
             InlineRpcFutureStorage::Heap(fut) => fut.as_mut().poll(cx),
         }
@@ -1230,7 +1225,7 @@ impl Drop for InlineRpcFuture {
         let Self { storage, .. } = self;
         if let InlineRpcFutureStorage::Inline { buf, drop_fn, .. } = storage {
             unsafe {
-                drop_fn(buf.as_mut_ptr().cast::<u8>());
+                drop_fn(buf.as_mut_bytes_ptr());
             }
         }
     }

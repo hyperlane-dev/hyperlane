@@ -1222,6 +1222,10 @@ impl Request {
         has_upper: bool,
         value: &str,
     ) {
+        if !has_upper && let Some(existing) = headers.get_mut(key) {
+            existing.push_back(value.to_owned());
+            return;
+        }
         let (mut name, mut values): (String, VecDeque<String>) = pool
             .pop()
             .or_else(take_header_entry)
@@ -1271,7 +1275,13 @@ impl Request {
     /// - `&mut RequestHeaders` - The header map to store the header in.
     /// - `&str` - The header name, as it arrived.
     /// - `&str` - The header value.
-    fn insert_http_header(headers: &mut RequestHeaders, key: &str, value: &str) {
+    pub(crate) fn insert_http_header(headers: &mut RequestHeaders, key: &str, value: &str) {
+        if !key.bytes().any(|b: u8| b.is_ascii_uppercase())
+            && let Some(existing) = headers.get_mut(key)
+        {
+            existing.push_back(value.to_owned());
+            return;
+        }
         let (mut name, mut values): (String, VecDeque<String>) =
             take_header_entry().unwrap_or_else(|| (String::new(), VecDeque::new()));
         name.clear();

@@ -50,6 +50,8 @@ pub(crate) struct UringConnSlot {
     pub(crate) write_len: usize,
     /// Staging queue for writes arriving while a `Send` SQE is already in flight.
     pub(crate) pending_write: Vec<u8>,
+    /// Read cursor inside `pending_write` to avoid O(N^2) front-drains on large writes.
+    pub(crate) pending_write_pos: usize,
     /// Whether `write_buf[0..write_len]` has staged bytes ready to submit as one `Send` SQE.
     pub(crate) send_staged: bool,
     /// Whether a `Recv` SQE is currently in flight for this slot.

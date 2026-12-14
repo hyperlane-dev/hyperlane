@@ -626,4 +626,10 @@ async fn test_session_hooks_uninitialized_and_initialized() {
     let mac_c: [u8; 32] = hmac_sha256(b"cache-key-2", b"msg");
     assert_eq!(mac_a, mac_b);
     assert_ne!(mac_a, mac_c);
+    let full_store: InMemorySessionStore = InMemorySessionStore::new(1);
+    let empty_vals: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
+    full_store.save_sync_shared("s1", Arc::clone(&empty_vals), 60);
+    full_store.inner.purging.store(true, Ordering::Relaxed);
+    full_store.save_sync_shared("s2", Arc::clone(&empty_vals), 60);
+    full_store.inner.purging.store(false, Ordering::Relaxed);
 }

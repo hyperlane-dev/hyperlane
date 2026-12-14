@@ -1063,3 +1063,43 @@ fn test_cache_single_entry_shard_miss() {
     }
     assert!(cache.get_sync(&sibling_key).is_none());
 }
+
+#[tokio::test]
+async fn test_cache_inflight_leader_cancel_wakes_follower() {
+    let cache: Arc<ShardedMemoryCache> = Arc::new(ShardedMemoryCache::new(CacheConfig::default()));
+    let entered: Arc<tokio::sync::Notify> = Arc::new(tokio::sync::Notify::new());
+    let entered_leader: Arc<tokio::sync::Notify> = Arc::clone(&entered);
+    let cache_leader: Arc<ShardedMemoryCache> = Arc::clone(&cache);
+    let leader: tokio::task::JoinHandle<Option<CachedValue>> = tokio::spawn(async move {
+        cache_leader
+            .get_or_load("cancel-key", 60_000, || async move {
+                entered_leader.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Some(CachedValue::new(200, Vec::new(), b"late".to_vec()))
+            })
+            .await
+    });
+    entered.notified().await;
+    let cache_follower: Arc<ShardedMemoryCache> = Arc::clone(&cache);
+    let follower: tokio::task::JoinHandle<Option<CachedValue>> = tokio::spawn(async move {
+        cache_follower
+            .get_or_load("cancel-key", 60_000, || async {
+                Some(CachedValue::new(200, Vec::new(), b"unused".to_vec()))
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    leader.abort();
+    let _: Result<Option<CachedValue>, tokio::task::JoinError> = leader.await;
+    let follower_res: Option<CachedValue> = tokio::time::timeout(Duration::from_secs(2), follower)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(follower_res.is_none());
+    let fresh: Option<CachedValue> = cache
+        .get_or_load("cancel-key", 60_000, || async {
+            Some(CachedValue::new(200, Vec::new(), b"ok".to_vec()))
+        })
+        .await;
+    assert_eq!(fresh.unwrap().body.as_slice(), b"ok");
+}

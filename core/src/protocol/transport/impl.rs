@@ -685,18 +685,18 @@ where
                             *in_len = rem;
                         }
                         if flush_out_needed {
-                            {
-                                let Self { needs_process, .. } = this;
-                                *needs_process = true;
-                            }
+                            let Self { needs_process, .. } = this;
+                            *needs_process = true;
+                        }
+                        if buffer.filled().len() > initial_filled {
+                            return Poll::Ready(Ok(()));
+                        }
+                        if flush_out_needed {
                             match this.poll_flush_out(context) {
                                 Poll::Ready(Ok(())) => {}
                                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                                 Poll::Pending => return Poll::Pending,
                             }
-                        }
-                        if buffer.filled().len() > initial_filled {
-                            return Poll::Ready(Ok(()));
                         }
                         continue;
                     }

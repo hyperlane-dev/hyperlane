@@ -59,6 +59,27 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
     Some(pos)
 }
 
+/// Computes the exact initial reserve size for gzip encoding of `input_len` bytes.
+///
+/// # Arguments
+///
+/// - `usize` - Uncompressed payload length in bytes.
+///
+/// # Returns
+///
+/// - `usize` - Recommended spare capacity to avoid mid-stream reallocations.
+#[inline(always)]
+fn gzip_reserve_hint(input_len: usize) -> usize {
+    let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
+    if input_len <= 16_384 {
+        input_len.saturating_add(framing_overhead + 64)
+    } else {
+        (input_len >> 1)
+            .saturating_add(framing_overhead)
+            .max(framing_overhead.saturating_add(64))
+    }
+}
+
 /// Appends a Gzip-compressed representation of `data` directly into `out`.
 ///
 /// Reuses `out`'s existing capacity and the thread-local raw DEFLATE compressor state.
@@ -73,15 +94,10 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
 /// - `bool` - `true` when compression succeeded; `false` on error.
 #[inline]
 pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
-    let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
-    let reserve_hint: usize = if data.len() <= 16_384 {
-        data.len().saturating_add(framing_overhead + 64)
-    } else {
-        (data.len() >> 1)
-            .saturating_add(framing_overhead)
-            .max(framing_overhead.saturating_add(64))
-    };
-    out.reserve(reserve_hint);
+    let reserve_hint: usize = gzip_reserve_hint(data.len());
+    if out.capacity() - out.len() < reserve_hint {
+        out.reserve(reserve_hint);
+    }
     out.extend_from_slice(&GZIP_DEFAULT_HEADER);
     let mut crc: Crc = Crc::new();
     crc.update(data);
@@ -108,11 +124,12 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 ///   compressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
 ///   is returned.
 pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
-    let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
-    let initial_capacity: usize = (data.len() >> 1)
-        .saturating_add(framing_overhead)
-        .min(buffer_size.max(framing_overhead))
-        .max(framing_overhead.saturating_add(64));
+    let hint: usize = gzip_reserve_hint(data.len());
+    let initial_capacity: usize = if data.len() <= 16_384 {
+        hint
+    } else {
+        hint.min(buffer_size.max(hint))
+    };
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
     let _: bool = encode_into(data, &mut out);
     Cow::Owned(out)

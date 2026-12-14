@@ -143,30 +143,28 @@ pub(crate) async fn serve_h3_connection(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let slot4: Pin<&mut Option<_>> = pin!(None);
-    let slot5: Pin<&mut Option<_>> = pin!(None);
-    let slot6: Pin<&mut Option<_>> = pin!(None);
-    let slot7: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 8] =
-        [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7];
+    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
     let mut active_mask: u8 = 0;
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
-    let mut uni_driver: FuturesUnordered<_> = FuturesUnordered::new();
-    uni_driver.push(drive_h3_uni_streams(&connection, &control_state));
+    let mut uni_driver: Pin<&mut _> = pin!(drive_h3_uni_streams(&connection, &control_state));
     let mut accept_bi: Pin<&mut _> = pin!(connection.accept_bi());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
-        if let Poll::Ready(Some(())) = uni_driver.poll_next_unpin(cx) {
+        if Future::poll(uni_driver.as_mut(), cx).is_ready() {
             return Poll::Ready(());
         }
         loop {
-            if active_mask != 0 {
-                for (idx, slot) in inline_slots.iter_mut().enumerate() {
-                    if let Some(fut) = slot.as_mut().as_pin_mut()
-                        && Future::poll(fut, cx).is_ready()
-                    {
-                        slot.set(None);
-                        active_mask &= !(1u8 << idx);
-                    }
+            let mut pending_mask: u8 = active_mask;
+            while pending_mask != 0 {
+                let idx: usize = pending_mask.trailing_zeros() as usize;
+                pending_mask &= pending_mask - 1;
+                let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
+                if slot
+                    .as_mut()
+                    .as_pin_mut()
+                    .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready())
+                {
+                    slot.set(None);
+                    active_mask &= !(1u8 << idx);
                 }
             }
             let mut completed_reqs: usize = 0;
@@ -185,7 +183,7 @@ pub(crate) async fn serve_h3_connection(
                 match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
                         accept_bi.set(connection.accept_bi());
-                        if active_mask != u8::MAX {
+                        if active_mask != 0x0F {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(
@@ -659,7 +657,8 @@ pub(super) async fn skip_h3_payload(
     mut remaining: usize,
     skipped_total: &mut usize,
 ) -> Result<(), RequestError> {
-    let next_total: usize = skipped_total.saturating_add(remaining);
+    let next_total: usize =
+        skipped_total.saturating_add(remaining.max(H3_SKIP_FRAME_OVERHEAD_BYTES));
     if next_total > H3_MAX_SKIP_PAYLOAD_BYTES {
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }

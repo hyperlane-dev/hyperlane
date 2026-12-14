@@ -140,8 +140,7 @@ pub(crate) fn decode_sockaddr(storage: &sockaddr_storage, fallback: SocketAddr) 
     let family: c_int = c_int::from(storage.ss_family);
     if family == AF_INET {
         // SAFETY: `ss_family == AF_INET` guarantees `storage` contains a valid `sockaddr_in`.
-        let addr_in: sockaddr_in =
-            unsafe { ptr::read((storage as *const sockaddr_storage).cast::<sockaddr_in>()) };
+        let addr_in: sockaddr_in = unsafe { read_cast::<sockaddr_storage, sockaddr_in>(storage) };
         let ip: Ipv4Addr = Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr));
         let port: u16 = u16::from_be(addr_in.sin_port);
         return SocketAddr::V4(SocketAddrV4::new(ip, port));
@@ -149,7 +148,7 @@ pub(crate) fn decode_sockaddr(storage: &sockaddr_storage, fallback: SocketAddr) 
     if family == AF_INET6 {
         // SAFETY: `ss_family == AF_INET6` guarantees `storage` contains a valid `sockaddr_in6`.
         let addr_in6: sockaddr_in6 =
-            unsafe { ptr::read((storage as *const sockaddr_storage).cast::<sockaddr_in6>()) };
+            unsafe { read_cast::<sockaddr_storage, sockaddr_in6>(storage) };
         let ip: Ipv6Addr = Ipv6Addr::from(addr_in6.sin6_addr.s6_addr);
         let port: u16 = u16::from_be(addr_in6.sin6_port);
         return SocketAddr::V6(SocketAddrV6::new(
@@ -183,7 +182,7 @@ pub(crate) fn apply_socket_ttl(fd: RawFd, ttl: u32, is_v6: bool) {
             fd,
             level,
             opt,
-            (&val as *const c_int).cast::<c_void>(),
+            as_c_void_ptr(&val),
             mem::size_of::<c_int>() as socklen_t,
         )
     };
@@ -208,7 +207,7 @@ fn arm_accept_slot(
     slot.inflight = true;
     let entry: squeue::Entry = opcode::Accept::new(
         types::Fd(listener_fd),
-        (&mut *slot.addr as *mut sockaddr_storage).cast::<sockaddr>(),
+        cast_mut_ptr::<sockaddr_storage, sockaddr>(&mut *slot.addr),
         &mut *slot.addr_len as *mut socklen_t,
     )
     .flags(SOCK_NONBLOCK | SOCK_CLOEXEC)
@@ -483,6 +482,7 @@ pub(crate) fn dispatch_uring_cqe_batch(
                             write_pos: 0,
                             write_len: 0,
                             pending_write: Vec::new(),
+                            pending_write_pos: 0,
                             send_staged: false,
                             recv_inflight: false,
                             send_inflight: false,
@@ -550,7 +550,7 @@ pub(crate) fn dispatch_uring_cqe_batch(
                 let _: isize = unsafe {
                     read(
                         reactor.wake_state.eventfd,
-                        (&mut counter as *mut u64).cast::<c_void>(),
+                        as_c_void_mut_ptr(&mut counter),
                         mem::size_of::<u64>(),
                     )
                 };

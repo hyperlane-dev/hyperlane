@@ -110,6 +110,8 @@ pub(crate) struct ShardedRateLimiterInner {
     pub(crate) last_seen_step_ns: u64,
     /// Lock-free count of tracked keys across all 64 shards on its own cache line.
     pub(crate) key_count: PaddedAtomicUsize,
+    /// Single-flight flag preventing concurrent 64-shard purge storms under capacity pressure.
+    pub(crate) purging: AtomicBool,
     /// 64-way cache-aligned lock-striped key tables.
     pub(crate) shards: Box<[RateLimitShard; RATE_LIMIT_SHARD_COUNT]>,
 }

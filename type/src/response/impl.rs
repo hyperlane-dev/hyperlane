@@ -991,39 +991,18 @@ impl Response {
         let body_slice: &[u8] = self.get_body().as_slice();
         let body_len: usize = body_slice.len();
         let mut digits: [u8; B_20] = [0; B_20];
-        let digits_bytes: &[u8] = if body_len < 10 {
-            digits[0] = b'0' + body_len as u8;
-            &digits[..1]
-        } else if body_len < 100 {
-            digits[0] = b'0' + (body_len / 10) as u8;
-            digits[1] = b'0' + (body_len % 10) as u8;
-            &digits[..2]
-        } else {
-            render_length(body_len, &mut digits).as_bytes()
-        };
-        let prefix_len: usize = prefix.len();
-        let digits_len: usize = digits_bytes.len();
-        let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
-        let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
-        let base: usize = out.len();
-        if out.capacity() - base < total_size {
-            out.reserve(total_size);
-        }
-        // SAFETY: `out` has reserved at least `total_size` spare bytes after `base`;
-        // we copy four contiguous non-overlapping regions and advance length to `base + total_size`.
+        let digits_bytes: &[u8] = render_length(body_len, &mut digits).as_bytes();
+        let total_size: usize =
+            prefix.len() + digits_bytes.len() + FAST_DEFAULT_HEADERS_SUFFIX.len() + body_len;
+        let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total_size);
+        // SAFETY: `writer` reserved exact `total_size` bytes matching the sum of all writes.
         unsafe {
-            let mut dst: *mut u8 = out.as_mut_ptr().add(base);
-            ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix_len);
-            dst = dst.add(prefix_len);
-            ptr::copy_nonoverlapping(digits_bytes.as_ptr(), dst, digits_len);
-            dst = dst.add(digits_len);
-            ptr::copy_nonoverlapping(FAST_DEFAULT_HEADERS_SUFFIX.as_ptr(), dst, suffix_len);
-            dst = dst.add(suffix_len);
-            if body_len > 0 {
-                ptr::copy_nonoverlapping(body_slice.as_ptr(), dst, body_len);
-            }
-            out.set_len(base + total_size);
+            writer.write_bytes_unchecked(prefix);
+            writer.write_bytes_unchecked(digits_bytes);
+            writer.write_bytes_unchecked(FAST_DEFAULT_HEADERS_SUFFIX);
+            writer.write_bytes_unchecked(body_slice);
         }
+        let _: usize = writer.finish();
     }
 
     /// Appends the full HTTP response wire bytes directly into `out`.
@@ -1109,18 +1088,7 @@ impl Response {
             let body_slice: &[u8] = self.get_body().as_slice();
             let body_len: usize = body_slice.len();
             let mut digits: [u8; B_20] = [0; B_20];
-            let rendered_len: &str = if body_len < 10 {
-                digits[0] = b'0' + body_len as u8;
-                // SAFETY: `digits[0]` is an ASCII digit `'0'..='9'`.
-                unsafe { str::from_utf8_unchecked(&digits[..1]) }
-            } else if body_len < 100 {
-                digits[0] = b'0' + (body_len / 10) as u8;
-                digits[1] = b'0' + (body_len % 10) as u8;
-                // SAFETY: `digits[..2]` are ASCII digits `'0'..='9'`.
-                unsafe { str::from_utf8_unchecked(&digits[..2]) }
-            } else {
-                render_length(body_len, &mut digits)
-            };
+            let rendered_len: &str = render_length(body_len, &mut digits);
             let fast_prefix: Option<&[u8]> = if is_default_ok {
                 match self.get_version() {
                     HttpVersion::Http1_1 => Some(FAST_HTTP11_200_CL_PREFIX),
@@ -1132,30 +1100,7 @@ impl Response {
                 None
             };
             if let Some(prefix) = fast_prefix {
-                let prefix_len: usize = prefix.len();
-                let digits_bytes: &[u8] = rendered_len.as_bytes();
-                let digits_len: usize = digits_bytes.len();
-                let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
-                let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
-                let base: usize = out.len();
-                if out.capacity() - base < total_size {
-                    out.reserve(total_size);
-                }
-                // SAFETY: `out` has reserved at least `total_size` spare bytes after `base`;
-                // we copy four contiguous non-overlapping regions and advance length to `base + total_size`.
-                unsafe {
-                    let mut dst: *mut u8 = out.as_mut_ptr().add(base);
-                    ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix_len);
-                    dst = dst.add(prefix_len);
-                    ptr::copy_nonoverlapping(digits_bytes.as_ptr(), dst, digits_len);
-                    dst = dst.add(digits_len);
-                    ptr::copy_nonoverlapping(FAST_DEFAULT_HEADERS_SUFFIX.as_ptr(), dst, suffix_len);
-                    dst = dst.add(suffix_len);
-                    if body_len > 0 {
-                        ptr::copy_nonoverlapping(body_slice.as_ptr(), dst, body_len);
-                    }
-                    out.set_len(base + total_size);
-                }
+                self.write_fast_default_200_into(prefix, out);
             } else {
                 let raw_version: &str = self.get_version().as_str();
                 let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
@@ -1218,7 +1163,7 @@ impl Response {
                 let name_len: usize = name.len();
                 if name_len == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
                     saw_content_length = true;
-                    break;
+                    continue;
                 }
                 if values.is_empty() {
                     continue;
@@ -1261,96 +1206,79 @@ impl Response {
                     }
                 }
             }
-            if !saw_content_length {
-                let mut compressed_body: Option<Vec<u8>> = None;
-                if let Some(encoding) = compress_type
-                    && !encoding.is_unknown()
-                {
-                    let mut buf: Vec<u8> = take_compress_buffer();
-                    let _: bool = encoding.encode_into(self.get_body(), &mut buf);
-                    compressed_body = Some(buf);
-                }
-                let body: &[u8] = compressed_body
-                    .as_deref()
-                    .unwrap_or_else(|| self.get_body().as_slice());
-                let mut extra_len: usize = HTTP_BR.len() + body.len();
-                if !has_connection {
-                    extra_len += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
-                }
-                if !has_content_type {
-                    extra_len += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
-                }
-                let emit_cl: bool = !has_transfer_encoding && !is_event_stream;
-                let mut cl_digits: [u8; B_20] = [0; B_20];
-                let rendered_cl: &[u8] = if emit_cl && !body.is_empty() {
-                    render_length(body.len(), &mut cl_digits).as_bytes()
-                } else {
-                    &[]
-                };
-                if emit_cl {
-                    extra_len += if body.is_empty() {
-                        FAST_CONTENT_LENGTH_ZERO_LINE.len()
-                    } else {
-                        FAST_CONTENT_LENGTH_PREFIX.len() + rendered_cl.len() + HTTP_BR.len()
-                    };
-                }
-                let base: usize = out.len();
-                if out.capacity() - base < extra_len {
-                    out.reserve(extra_len);
-                }
-                // SAFETY: `out` has at least `extra_len` spare bytes after `base`;
-                // each copied segment is disjoint and their lengths sum to `extra_len`.
-                unsafe {
-                    let mut dst: *mut u8 = out.as_mut_ptr().add(base);
-                    if !has_connection {
-                        let n: usize = FAST_CONNECTION_KEEP_ALIVE_LINE.len();
-                        ptr::copy_nonoverlapping(FAST_CONNECTION_KEEP_ALIVE_LINE.as_ptr(), dst, n);
-                        dst = dst.add(n);
-                    }
-                    if !has_content_type {
-                        let n: usize = FAST_DEFAULT_CONTENT_TYPE_LINE.len();
-                        ptr::copy_nonoverlapping(FAST_DEFAULT_CONTENT_TYPE_LINE.as_ptr(), dst, n);
-                        dst = dst.add(n);
-                    }
-                    if emit_cl {
-                        if body.is_empty() {
-                            let n: usize = FAST_CONTENT_LENGTH_ZERO_LINE.len();
-                            ptr::copy_nonoverlapping(
-                                FAST_CONTENT_LENGTH_ZERO_LINE.as_ptr(),
-                                dst,
-                                n,
-                            );
-                            dst = dst.add(n);
-                        } else {
-                            let p_len: usize = FAST_CONTENT_LENGTH_PREFIX.len();
-                            ptr::copy_nonoverlapping(
-                                FAST_CONTENT_LENGTH_PREFIX.as_ptr(),
-                                dst,
-                                p_len,
-                            );
-                            dst = dst.add(p_len);
-                            let d_len: usize = rendered_cl.len();
-                            ptr::copy_nonoverlapping(rendered_cl.as_ptr(), dst, d_len);
-                            dst = dst.add(d_len);
-                            dst.write(b'\r');
-                            dst.add(1).write(b'\n');
-                            dst = dst.add(2);
+            if saw_content_length && is_event_stream && !has_transfer_encoding {
+                for (name, values) in self.get_headers() {
+                    if name.len() == CONTENT_LENGTH.len()
+                        && name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                    {
+                        for header_value in values.iter() {
+                            if Self::is_valid_header_value(header_value) {
+                                Self::push_header(out, name, header_value);
+                            }
                         }
                     }
-                    dst.write(b'\r');
-                    dst.add(1).write(b'\n');
-                    dst = dst.add(2);
-                    if !body.is_empty() {
-                        ptr::copy_nonoverlapping(body.as_ptr(), dst, body.len());
-                    }
-                    out.set_len(base + extra_len);
                 }
-                if let Some(buf) = compressed_body {
-                    return_compress_buffer(buf);
-                }
-                return;
             }
-            out.truncate(out_base);
+            let mut compressed_body: Option<Vec<u8>> = None;
+            if let Some(encoding) = compress_type
+                && !encoding.is_unknown()
+            {
+                let mut buf: Vec<u8> = take_compress_buffer();
+                let _: bool = encoding.encode_into(self.get_body(), &mut buf);
+                compressed_body = Some(buf);
+            }
+            let body: &[u8] = compressed_body
+                .as_deref()
+                .unwrap_or_else(|| self.get_body().as_slice());
+            let mut extra_len: usize = HTTP_BR.len() + body.len();
+            if !has_connection {
+                extra_len += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+            }
+            if !has_content_type {
+                extra_len += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+            }
+            let emit_cl: bool = !has_transfer_encoding && !is_event_stream;
+            let mut cl_digits: [u8; B_20] = [0; B_20];
+            let rendered_cl: &[u8] = if emit_cl && !body.is_empty() {
+                render_length(body.len(), &mut cl_digits).as_bytes()
+            } else {
+                &[]
+            };
+            if emit_cl {
+                extra_len += if body.is_empty() {
+                    FAST_CONTENT_LENGTH_ZERO_LINE.len()
+                } else {
+                    FAST_CONTENT_LENGTH_PREFIX.len() + rendered_cl.len() + HTTP_BR.len()
+                };
+            }
+            let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, extra_len);
+            // SAFETY: `writer` reserved exact `extra_len` bytes matching the sum of all writes.
+            unsafe {
+                if !has_connection {
+                    writer.write_bytes_unchecked(FAST_CONNECTION_KEEP_ALIVE_LINE);
+                }
+                if !has_content_type {
+                    writer.write_bytes_unchecked(FAST_DEFAULT_CONTENT_TYPE_LINE);
+                }
+                if emit_cl {
+                    if body.is_empty() {
+                        writer.write_bytes_unchecked(FAST_CONTENT_LENGTH_ZERO_LINE);
+                    } else {
+                        writer.write_bytes_unchecked(FAST_CONTENT_LENGTH_PREFIX);
+                        writer.write_bytes_unchecked(rendered_cl);
+                        writer.write_byte_unchecked(b'\r');
+                        writer.write_byte_unchecked(b'\n');
+                    }
+                }
+                writer.write_byte_unchecked(b'\r');
+                writer.write_byte_unchecked(b'\n');
+                writer.write_bytes_unchecked(body);
+            }
+            let _: usize = writer.finish();
+            if let Some(buf) = compressed_body {
+                return_compress_buffer(buf);
+            }
+            return;
         }
         let mut has_connection: bool = false;
         let mut has_content_type: bool = false;
@@ -1400,8 +1328,6 @@ impl Response {
         }
         let mut compressed_body: Option<Vec<u8>> = None;
         let mut emit_content_length: Option<usize> = None;
-        let mut skip_wire_cl: bool = false;
-        let mut skip_wire_te: bool = false;
         let body: &[u8] = if POPULATE_HEADERS {
             if !has_connection {
                 self.set_header_without_check(CONNECTION, KEEP_ALIVE);
@@ -1464,35 +1390,11 @@ impl Response {
                 }
             }
         } else if is_bodyless {
-            skip_wire_cl = true;
-            skip_wire_te = true;
             if status_code == HttpStatus::ResetContent.code() {
                 emit_content_length = Some(0);
             }
             &[]
-        } else if INCLUDE_BODY {
-            if let Some(encoding) = compress_type
-                && !encoding.is_unknown()
-            {
-                let mut buf: Vec<u8> = take_compress_buffer();
-                let _: bool = encoding.encode_into(self.get_body(), &mut buf);
-                compressed_body = Some(buf);
-            }
-            if has_transfer_encoding {
-                skip_wire_cl = true;
-            } else if !is_event_stream {
-                let body_len: usize = compressed_body
-                    .as_ref()
-                    .map_or_else(|| self.get_body().len(), Vec::len);
-                skip_wire_cl = true;
-                emit_content_length = Some(body_len);
-            }
-            compressed_body
-                .as_deref()
-                .unwrap_or_else(|| self.get_body().as_slice())
         } else {
-            skip_wire_cl = true;
-            skip_wire_te = true;
             let body_len: usize = self.get_body().len();
             if body_len != 0
                 && !is_event_stream
@@ -1529,19 +1431,12 @@ impl Response {
         out.reserve(head_size + body.len());
         self.write_status_line_into(out, status_code, is_default_ok);
         for (header_key, header_values) in self.get_headers().iter() {
-            if !POPULATE_HEADERS {
-                if skip_wire_cl
-                    && header_key.len() == 14
-                    && header_key.eq_ignore_ascii_case(CONTENT_LENGTH)
-                {
-                    continue;
-                }
-                if skip_wire_te
-                    && header_key.len() == 17
-                    && header_key.eq_ignore_ascii_case(TRANSFER_ENCODING)
-                {
-                    continue;
-                }
+            if !POPULATE_HEADERS
+                && ((header_key.len() == 14 && header_key.eq_ignore_ascii_case(CONTENT_LENGTH))
+                    || (header_key.len() == 17
+                        && header_key.eq_ignore_ascii_case(TRANSFER_ENCODING)))
+            {
+                continue;
             }
             if !Self::is_valid_header_name(header_key) {
                 continue;

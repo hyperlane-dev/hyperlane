@@ -31,12 +31,7 @@ pub(crate) async fn serve_h2_connection<T>(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let slot4: Pin<&mut Option<_>> = pin!(None);
-    let slot5: Pin<&mut Option<_>> = pin!(None);
-    let slot6: Pin<&mut Option<_>> = pin!(None);
-    let slot7: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 8] =
-        [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7];
+    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
     let mut active_mask: u8 = 0;
     let mut requests: Option<FuturesUnordered<_>> = None;
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
@@ -52,14 +47,18 @@ pub(crate) async fn serve_h2_connection<T>(
                     connection.graceful_shutdown();
                 }
             }
-            if active_mask != 0 {
-                for (idx, slot) in inline_slots.iter_mut().enumerate() {
-                    if let Some(fut) = slot.as_mut().as_pin_mut()
-                        && Future::poll(fut, cx).is_ready()
-                    {
-                        slot.set(None);
-                        active_mask &= !(1u8 << idx);
-                    }
+            let mut pending_mask: u8 = active_mask;
+            while pending_mask != 0 {
+                let idx: usize = pending_mask.trailing_zeros() as usize;
+                pending_mask &= pending_mask - 1;
+                let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
+                if slot
+                    .as_mut()
+                    .as_pin_mut()
+                    .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready())
+                {
+                    slot.set(None);
+                    active_mask &= !(1u8 << idx);
                 }
             }
             let mut accepted_batch: usize = 0;
@@ -67,7 +66,7 @@ pub(crate) async fn serve_h2_connection<T>(
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
                     Poll::Ready(Some(Ok((request, send_response)))) => {
-                        if active_mask != u8::MAX {
+                        if active_mask != 0x0F {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(

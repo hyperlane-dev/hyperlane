@@ -30,6 +30,7 @@ fn with_uring_slot(check: impl FnOnce(&mut UringTcpTransport)) -> bool {
         write_pos: 0,
         write_len: 0,
         pending_write: Vec::new(),
+        pending_write_pos: 0,
         send_staged: false,
         recv_inflight: false,
         send_inflight: false,
@@ -724,6 +725,29 @@ fn uring_reactor_state_machine_edges() {
             }
             reactor.complete_send(0, 4);
             assert!(reactor.slots[0].as_ref().unwrap().pending_write.is_empty());
+            {
+                let slot: &mut UringConnSlot = reactor.slots[0].as_mut().unwrap();
+                slot.send_inflight = false;
+                slot.write_pos = 0;
+                slot.write_len = 4;
+                slot.write_buf = None;
+                slot.pending_write.resize(URING_IO_BUF_SIZE + 4, b'x');
+            }
+            reactor.complete_send(0, 4);
+            assert_eq!(
+                reactor.slots[0].as_ref().unwrap().pending_write_pos,
+                URING_IO_BUF_SIZE
+            );
+            assert!(!reactor.slots[0].as_ref().unwrap().pending_write.is_empty());
+            {
+                let slot: &mut UringConnSlot = reactor.slots[0].as_mut().unwrap();
+                slot.send_inflight = false;
+                slot.write_pos = 0;
+                slot.write_len = 4;
+            }
+            reactor.complete_send(0, 4);
+            assert!(reactor.slots[0].as_ref().unwrap().pending_write.is_empty());
+            assert_eq!(reactor.slots[0].as_ref().unwrap().pending_write_pos, 0);
             {
                 let slot: &mut UringConnSlot = reactor.slots[0].as_mut().unwrap();
                 slot.send_inflight = false;
@@ -1506,7 +1530,11 @@ async fn uring_fn_helpers_and_worker_edges() {
     let client_tcp: TcpStream = TcpStream::connect(tl_addr).await.unwrap();
     let conn: TlsConnector = TlsConnector::from(h2_ccfg);
     let name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
-    let _: io::Result<TlsStream<TcpStream>> = conn.connect(name, client_tcp).await;
+    if let Ok(mut tls_client) = conn.connect(name, client_tcp).await {
+        let mut sink: [u8; 16] = [0; 16];
+        let _: Result<io::Result<usize>, Elapsed> =
+            timeout(Duration::from_secs(2), tls_client.read(&mut sink)).await;
+    }
     let _: Result<(), SendError<()>> = sh_tx.send(());
     assert!(serve_task.await.unwrap().is_ok());
     let (ready_tx, ready_rx) = sync_channel::<bool>(1);
@@ -1590,6 +1618,7 @@ async fn uring_fn_helpers_and_worker_edges() {
                 write_pos: 0,
                 write_len: 0,
                 pending_write: Vec::new(),
+                pending_write_pos: 0,
                 send_staged: false,
                 recv_inflight: false,
                 send_inflight: false,
@@ -1618,6 +1647,7 @@ async fn uring_fn_helpers_and_worker_edges() {
                 write_pos: 0,
                 write_len: 0,
                 pending_write: Vec::new(),
+                pending_write_pos: 0,
                 send_staged: false,
                 recv_inflight: false,
                 send_inflight: false,
@@ -1652,6 +1682,7 @@ async fn uring_fn_helpers_and_worker_edges() {
                 write_pos: 0,
                 write_len: 0,
                 pending_write: Vec::new(),
+                pending_write_pos: 0,
                 send_staged: false,
                 recv_inflight: false,
                 send_inflight: false,
@@ -1692,6 +1723,7 @@ async fn uring_fn_helpers_and_worker_edges() {
                     write_pos: 0,
                     write_len: 0,
                     pending_write: Vec::new(),
+                    pending_write_pos: 0,
                     send_staged: false,
                     recv_inflight: false,
                     send_inflight: false,

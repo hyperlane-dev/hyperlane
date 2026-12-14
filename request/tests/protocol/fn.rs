@@ -3639,3 +3639,74 @@ async fn test_h2_pooled_non_idempotent_post_does_not_retry_on_reset() {
     assert!(post_res.is_err());
     let _: Result<(), JoinError> = server.await;
 }
+
+#[tokio::test]
+async fn test_oversize_fixed_and_close_responses_sync_and_async() {
+    let payload: Vec<u8> = vec![b'Z'; 70_000];
+    let payload_srv: Vec<u8> = payload.clone();
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<()> = spawn(async move {
+        for idx in 0..4usize {
+            let (mut stream, _): (http_type::tokio::net::TcpStream, SocketAddr) =
+                listener.accept().await.unwrap();
+            let mut req_buf: [u8; 512] = [0u8; 512];
+            let _: usize = stream.read(&mut req_buf).await.unwrap();
+            if idx % 2 == 0 {
+                let head: String = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            stream.write_all(&payload_srv).await.unwrap();
+            let _: Result<(), io::Error> = stream.shutdown().await;
+        }
+    });
+    let url: String = format!("http://{addr}/big");
+    let a_fixed: HttpResponse = RequestBuilder::new()
+        .get(&url)
+        .keep_alive(false)
+        .timeout(5000)
+        .send_async()
+        .await
+        .unwrap();
+    assert_eq!(a_fixed.get_body().len(), payload.len());
+    let a_close: HttpResponse = RequestBuilder::new()
+        .get(&url)
+        .keep_alive(false)
+        .timeout(5000)
+        .send_async()
+        .await
+        .unwrap();
+    assert_eq!(a_close.get_body().len(), payload.len());
+    let url_s1: String = url.clone();
+    let s_fixed: HttpResponse = http_type::tokio::task::spawn_blocking(move || {
+        RequestBuilder::new()
+            .get(url_s1)
+            .keep_alive(false)
+            .timeout(5000)
+            .send()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(s_fixed.get_body().len(), payload.len());
+    let s_close: HttpResponse = http_type::tokio::task::spawn_blocking(move || {
+        RequestBuilder::new()
+            .get(url)
+            .keep_alive(false)
+            .timeout(5000)
+            .send()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(s_close.get_body().len(), payload.len());
+    server.await.unwrap();
+}
