@@ -208,5 +208,14 @@ pub(crate) const BYTE_LF: u8 = b'\n';
 /// ASCII colon byte (`':'`).
 pub(crate) const BYTE_COLON: u8 = b':';
 
+/// ASCII decimal point byte (`'.'`).
+pub(crate) const BYTE_DOT: u8 = b'.';
+
+/// ASCII lowercase exponent byte (`'e'`).
+pub(crate) const BYTE_LOWER_E: u8 = b'e';
+
+/// ASCII uppercase exponent byte (`'E'`).
+pub(crate) const BYTE_UPPER_E: u8 = b'E';
+
 /// Inline storage size in 8-byte words (`128` bytes) for [`crate::InlineRpcFuture`].
 pub(crate) const INLINE_FUT_WORDS: usize = 16;

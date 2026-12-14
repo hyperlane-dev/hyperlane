@@ -736,7 +736,9 @@ pub(crate) fn parse_simple_json_i64(bytes: &[u8], idx: &mut usize) -> Option<i64
             }
         }
     }
-    if cur < len && (bytes[cur] == b'.' || bytes[cur] == b'e' || bytes[cur] == b'E') {
+    if cur < len
+        && (bytes[cur] == BYTE_DOT || bytes[cur] == BYTE_LOWER_E || bytes[cur] == BYTE_UPPER_E)
+    {
         return None;
     }
     let signed: i64 = if neg {

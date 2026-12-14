@@ -991,16 +991,7 @@ impl Response {
         let body_slice: &[u8] = self.get_body().as_slice();
         let body_len: usize = body_slice.len();
         let mut digits: [u8; B_20] = [0; B_20];
-        let digits_bytes: &[u8] = if body_len < 10 {
-            digits[0] = b'0' + body_len as u8;
-            &digits[..1]
-        } else if body_len < 100 {
-            digits[0] = b'0' + (body_len / 10) as u8;
-            digits[1] = b'0' + (body_len % 10) as u8;
-            &digits[..2]
-        } else {
-            render_length(body_len, &mut digits).as_bytes()
-        };
+        let digits_bytes: &[u8] = render_length(body_len, &mut digits).as_bytes();
         let total_size: usize =
             prefix.len() + digits_bytes.len() + FAST_DEFAULT_HEADERS_SUFFIX.len() + body_len;
         let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total_size);
@@ -1097,18 +1088,7 @@ impl Response {
             let body_slice: &[u8] = self.get_body().as_slice();
             let body_len: usize = body_slice.len();
             let mut digits: [u8; B_20] = [0; B_20];
-            let rendered_len: &str = if body_len < 10 {
-                digits[0] = b'0' + body_len as u8;
-                // SAFETY: `digits[0]` is an ASCII digit `'0'..='9'`.
-                unsafe { str::from_utf8_unchecked(&digits[..1]) }
-            } else if body_len < 100 {
-                digits[0] = b'0' + (body_len / 10) as u8;
-                digits[1] = b'0' + (body_len % 10) as u8;
-                // SAFETY: `digits[..2]` are ASCII digits `'0'..='9'`.
-                unsafe { str::from_utf8_unchecked(&digits[..2]) }
-            } else {
-                render_length(body_len, &mut digits)
-            };
+            let rendered_len: &str = render_length(body_len, &mut digits);
             let fast_prefix: Option<&[u8]> = if is_default_ok {
                 match self.get_version() {
                     HttpVersion::Http1_1 => Some(FAST_HTTP11_200_CL_PREFIX),

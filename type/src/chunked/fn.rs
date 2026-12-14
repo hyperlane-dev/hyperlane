@@ -29,9 +29,9 @@ where
         let mut size_end: usize = 0;
         for &byte in &line {
             let digit: usize = match byte {
-                b'0'..=b'9' => (byte - b'0') as usize,
-                b'a'..=b'f' => (byte - b'a' + 10) as usize,
-                b'A'..=b'F' => (byte - b'A' + 10) as usize,
+                CHUNK_HEX_ZERO..=CHUNK_HEX_NINE => (byte - CHUNK_HEX_ZERO) as usize,
+                CHUNK_HEX_LOWER_A..=CHUNK_HEX_LOWER_F => (byte - CHUNK_HEX_LOWER_A + 10) as usize,
+                CHUNK_HEX_UPPER_A..=CHUNK_HEX_UPPER_F => (byte - CHUNK_HEX_UPPER_A + 10) as usize,
                 _ => break,
             };
             size = size

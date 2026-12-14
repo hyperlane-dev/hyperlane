@@ -173,8 +173,8 @@ use {
     libc::{
         AF_INET, AF_INET6, EAGAIN, EBUSY, ECANCELED, EFD_CLOEXEC, EFD_NONBLOCK, EINTR, EPIPE,
         IP_TTL, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_HOPS, MSG_MORE, MSG_WAITALL, POLLIN,
-        SHUT_WR, SOCK_CLOEXEC, SOCK_NONBLOCK, c_int, c_void, close, eventfd, read, setsockopt,
-        shutdown, sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t, write,
+        SHUT_WR, SOCK_CLOEXEC, SOCK_NONBLOCK, c_int, close, eventfd, read, setsockopt, shutdown,
+        sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t, write,
     },
     raw_ptr_cast::{as_c_void_mut_ptr, as_c_void_ptr, cast_mut_ptr, read_cast},
     std::{

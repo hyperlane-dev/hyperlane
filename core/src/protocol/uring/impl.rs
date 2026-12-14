@@ -229,7 +229,7 @@ impl UringReactor {
                 };
                 let can_link_close: bool = link_close
                     && !slot.recv_inflight
-                    && slot.pending_write_pos >= slot.pending_write.len()
+                    && slot.pending_write.is_empty()
                     && len <= URING_LINKED_SEND_LIMIT;
                 slot.send_inflight = true;
                 // SAFETY: The initialized unsent interval is write_pos..write_len.
@@ -260,6 +260,32 @@ impl UringReactor {
             (Some(send), None) => self.push_sqe(send),
             _ => {}
         }
+    }
+
+    /// Drains up to one I/O buffer from `pending_write` into `write_buf` without front-shifting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut UringConnSlot` - Connection slot owning `pending_write` and `write_buf`.
+    /// - `&mut Vec<Box<[u8]>>` - Pooled I/O buffer stack.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Number of bytes copied into `slot.write_buf`.
+    fn drain_pending_write(slot: &mut UringConnSlot, buf_pool: &mut Vec<Box<[u8]>>) -> usize {
+        let write_buf: &mut Box<[u8]> = slot
+            .write_buf
+            .get_or_insert_with(|| Self::take_buf_from(buf_pool));
+        let pos: usize = slot.pending_write_pos;
+        let pending_avail: usize = slot.pending_write.len().saturating_sub(pos);
+        let count: usize = pending_avail.min(write_buf.len());
+        write_buf[..count].copy_from_slice(&slot.pending_write[pos..pos + count]);
+        slot.pending_write_pos = pos + count;
+        if slot.pending_write_pos >= slot.pending_write.len() {
+            slot.pending_write.clear();
+            slot.pending_write_pos = 0;
+        }
+        count
     }
 
     /// Applies a send CQE while retaining short-send state until a linked close resolves.
@@ -296,7 +322,7 @@ impl UringReactor {
             }
             if slot.close_inflight || slot.shutdown_inflight {
                 if slot.write_pos >= slot.write_len
-                    && slot.pending_write_pos >= slot.pending_write.len()
+                    && slot.pending_write.is_empty()
                     && let Some(buf) = slot.write_buf.take()
                 {
                     Self::return_buf_to(buf_pool, buf);
@@ -311,22 +337,8 @@ impl UringReactor {
                 } else {
                     slot.write_pos = 0;
                     slot.write_len = 0;
-                    let pending_avail: usize = slot
-                        .pending_write
-                        .len()
-                        .saturating_sub(slot.pending_write_pos);
-                    if pending_avail > 0 {
-                        let write_buf: &mut Box<[u8]> = slot
-                            .write_buf
-                            .get_or_insert_with(|| Self::take_buf_from(buf_pool));
-                        let count: usize = pending_avail.min(write_buf.len());
-                        let pos: usize = slot.pending_write_pos;
-                        write_buf[..count].copy_from_slice(&slot.pending_write[pos..pos + count]);
-                        slot.pending_write_pos = pos + count;
-                        if slot.pending_write_pos >= slot.pending_write.len() {
-                            slot.pending_write.clear();
-                            slot.pending_write_pos = 0;
-                        }
+                    if !slot.pending_write.is_empty() {
+                        let count: usize = Self::drain_pending_write(slot, buf_pool);
                         slot.write_len = count;
                         slot.send_staged = true;
                         staged = true;
@@ -472,7 +484,7 @@ impl UringReactor {
                     return;
                 };
                 let can_link_shutdown: bool = !slot.shutdown_done
-                    && slot.pending_write_pos >= slot.pending_write.len()
+                    && slot.pending_write.is_empty()
                     && len <= URING_LINKED_SEND_LIMIT;
                 slot.send_inflight = true;
                 // SAFETY: The initialized unsent interval is write_pos..write_len.
@@ -525,21 +537,8 @@ impl UringReactor {
                 if slot.write_err.is_none() && slot.write_pos < slot.write_len {
                     slot.send_staged = true;
                     staged = true;
-                } else if slot.write_err.is_none()
-                    && slot.pending_write_pos < slot.pending_write.len()
-                {
-                    let write_buf: &mut Box<[u8]> = slot
-                        .write_buf
-                        .get_or_insert_with(|| Self::take_buf_from(buf_pool));
-                    let pos: usize = slot.pending_write_pos;
-                    let pending_avail: usize = slot.pending_write.len() - pos;
-                    let count: usize = pending_avail.min(write_buf.len());
-                    write_buf[..count].copy_from_slice(&slot.pending_write[pos..pos + count]);
-                    slot.pending_write_pos = pos + count;
-                    if slot.pending_write_pos >= slot.pending_write.len() {
-                        slot.pending_write.clear();
-                        slot.pending_write_pos = 0;
-                    }
+                } else if slot.write_err.is_none() && !slot.pending_write.is_empty() {
+                    let count: usize = Self::drain_pending_write(slot, buf_pool);
                     slot.write_pos = 0;
                     slot.write_len = count;
                     slot.send_staged = true;
@@ -821,10 +820,6 @@ impl AsyncWrite for UringTcpTransport {
                 if room == 0 {
                     Poll::Pending
                 } else {
-                    if slot.pending_write_pos > 0 && pending_len == 0 {
-                        slot.pending_write.clear();
-                        slot.pending_write_pos = 0;
-                    }
                     let take: usize = bytes.len().min(room);
                     slot.pending_write.extend_from_slice(&bytes[..take]);
                     Poll::Ready(Ok(take))
@@ -937,10 +932,6 @@ impl AsyncWrite for UringTcpTransport {
                 if room == 0 {
                     Poll::Pending
                 } else {
-                    if slot.pending_write_pos > 0 && pending_len == 0 {
-                        slot.pending_write.clear();
-                        slot.pending_write_pos = 0;
-                    }
                     let mut copied: usize = 0;
                     for slice_item in slices {
                         let data: &[u8] = slice_item.as_ref();
@@ -1019,8 +1010,8 @@ impl AsyncWrite for UringTcpTransport {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(EPIPE)));
                 }
                 let active: bool = slot.send_staged || slot.send_inflight;
-                let buffered: bool = slot.write_pos < slot.write_len
-                    || slot.pending_write_pos < slot.pending_write.len();
+                let buffered: bool =
+                    slot.write_pos < slot.write_len || !slot.pending_write.is_empty();
                 let pending: bool = active || buffered;
                 slot.flush_pending = pending;
                 if pending
@@ -1105,8 +1096,7 @@ impl AsyncWrite for UringTcpTransport {
                 if slot.send_staged && !slot.send_inflight {
                     link_staged = true;
                 } else {
-                    let active: bool =
-                        slot.send_inflight || slot.pending_write_pos < slot.pending_write.len();
+                    let active: bool = slot.send_inflight || !slot.pending_write.is_empty();
                     let buffered: bool = slot.write_pos < slot.write_len;
                     if active || buffered {
                         slot.flush_pending = true;
