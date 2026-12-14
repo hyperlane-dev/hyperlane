@@ -102,7 +102,7 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
             encode_scratch,
             ..
         } = &mut *ws;
-        let pool_ptr: *mut BrotliBufferPool = pool.as_mut();
+        let pool_ptr: RawPtr<BrotliBufferPool> = RawPtr::from_mut(pool.as_mut());
         let mut state: BrotliEncoderStateStruct<BrotliPoolPtr> =
             BrotliEncoderStateStruct::new(BrotliPoolPtr { pool: pool_ptr });
         state.set_parameter(
@@ -115,10 +115,11 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         let mut input_offset: usize = 0;
         let mut total_out: Option<usize> = Some(0);
         let scratch: &mut [u8] = encode_scratch.as_mut();
+        let mut ok: bool = true;
         while !state.is_finished() {
             let mut available_out: usize = scratch.len();
             let mut output_offset: usize = 0;
-            let _: bool = state.compress_stream(
+            ok = state.compress_stream(
                 BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
                 &mut available_in,
                 data,
@@ -132,8 +133,8 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
             out.extend_from_slice(&scratch[..output_offset]);
         }
         BrotliEncoderDestroyInstance(&mut state);
-    });
-    true
+        ok
+    })
 }
 
 /// Compresses the given data using the Brotli compression algorithm.

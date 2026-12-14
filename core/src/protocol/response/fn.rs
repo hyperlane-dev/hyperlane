@@ -179,6 +179,50 @@ pub fn find_line_end(bytes: &[u8]) -> Option<usize> {
     find_lf_offset(bytes).map(|index: usize| index + 1)
 }
 
+/// Builds a fast-path `200 OK` [`ParsedProtocolHead`] reusing `recycled_headers`.
+///
+/// # Arguments
+///
+/// - `usize` - Parsed content length.
+/// - `&[u8]` - Original ASCII decimal digits of the content length.
+/// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut HeaderMap` - Recycled header map reused for parsed response headers.
+///
+/// # Returns
+///
+/// - `Option<ParsedProtocolHead>` - Prebuilt protocol head when header construction succeeds.
+#[inline(always)]
+fn build_fast_200_head(
+    length: usize,
+    digits: &[u8],
+    is_head: bool,
+    recycled_headers: &mut HeaderMap,
+) -> Option<ParsedProtocolHead> {
+    let mut response: http::Response<()> = http::Response::new(());
+    *response.status_mut() = StatusCode::OK;
+    let headers: &mut HeaderMap = response.headers_mut();
+    if recycled_headers.capacity() > 0 {
+        *headers = mem::take(recycled_headers);
+        headers.clear();
+    }
+    headers.reserve(2);
+    let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
+        HeaderValue::from_static(static_len)
+    } else {
+        HeaderValue::from_bytes(digits).ok()?
+    };
+    headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_value);
+    headers.append(
+        HeaderName::from_static(CONTENT_TYPE),
+        HeaderValue::from_static(STATIC_CT_HTML_UTF8),
+    );
+    Some(ParsedProtocolHead {
+        response,
+        announced_len: Some(length),
+        suppress_body: is_head,
+    })
+}
+
 /// Attempts to parse the default `Response::build()` 200 OK head directly from a full wire buffer
 /// without scanning for the header terminator first.
 ///
@@ -224,32 +268,8 @@ pub(crate) fn try_parse_fast_200_wire(
     }
     let digits: &[u8] = &rest[..digits_len];
     let body_start: usize = prefix_len + digits_len + FAST_PROTOCOL_DEFAULT_SUFFIX.len();
-    let mut response: http::Response<()> = http::Response::new(());
-    *response.status_mut() = StatusCode::OK;
-    let headers: &mut HeaderMap = response.headers_mut();
-    if recycled_headers.capacity() > 0 {
-        *headers = mem::take(recycled_headers);
-        headers.clear();
-    }
-    headers.reserve(2);
-    let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
-        HeaderValue::from_static(static_len)
-    } else {
-        HeaderValue::from_bytes(digits).ok()?
-    };
-    headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_value);
-    headers.append(
-        HeaderName::from_static(CONTENT_TYPE),
-        HeaderValue::from_static(STATIC_CT_HTML_UTF8),
-    );
-    Some((
-        ParsedProtocolHead {
-            response,
-            announced_len: Some(length),
-            suppress_body: is_head,
-        },
-        body_start,
-    ))
+    let head: ParsedProtocolHead = build_fast_200_head(length, digits, is_head, recycled_headers)?;
+    Some((head, body_start))
 }
 
 /// Parses the remainder of a fast-path HTTP/2 gRPC `200 OK` response head after [`FAST_PROTOCOL_H2_GRPC_PREFIX`].
@@ -353,29 +373,7 @@ fn try_parse_fast_200_head(
             .checked_mul(10)?
             .checked_add((byte - ZERO_STR_U8) as usize)?;
     }
-    let mut response: http::Response<()> = http::Response::new(());
-    *response.status_mut() = StatusCode::OK;
-    let headers: &mut HeaderMap = response.headers_mut();
-    if recycled_headers.capacity() > 0 {
-        *headers = mem::take(recycled_headers);
-        headers.clear();
-    }
-    headers.reserve(2);
-    let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
-        HeaderValue::from_static(static_len)
-    } else {
-        HeaderValue::from_bytes(digits).ok()?
-    };
-    headers.append(HeaderName::from_static(CONTENT_LENGTH), cl_value);
-    headers.append(
-        HeaderName::from_static(CONTENT_TYPE),
-        HeaderValue::from_static(STATIC_CT_HTML_UTF8),
-    );
-    Some(ParsedProtocolHead {
-        response,
-        announced_len: Some(length),
-        suppress_body: is_head,
-    })
+    build_fast_200_head(length, digits, is_head, recycled_headers)
 }
 
 /// Formats an unsigned integer into ASCII decimal bytes inside a stack buffer without allocating.
@@ -656,7 +654,7 @@ pub(crate) fn parse_protocol_response_head(
     }
     headers.reserve(4);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
-    let hide_length: bool = hides_entity_length(status_code, is_head);
+    let hide_length: bool = hides_entity_length(status_code);
     let mut announced_len: Option<usize> = None;
     let mut nominated: Option<Vec<&str>> = None;
     for line in lines {

@@ -841,4 +841,32 @@ fn response_fast_paths_and_one_pass_headers_full_coverage() {
     let mut out_cl_sse: Vec<u8> = Vec::new();
     r_cl_sse_unk.build_into(&mut out_cl_sse);
     assert!(out_cl_sse.ends_with(b"data: 1\n\n"));
+    let mut r_cl_sse_invalid: Response = Response::default();
+    r_cl_sse_invalid.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["10".to_string(), "bad\r\n".to_string()]),
+    );
+    r_cl_sse_invalid.get_mut_headers().insert(
+        "x-fourteen-chr".to_string(),
+        VecDeque::from(["1".to_string()]),
+    );
+    r_cl_sse_invalid.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    r_cl_sse_invalid.set_body(b"data: 2\n\n");
+    let mut out_cl_sse_inv: Vec<u8> = Vec::new();
+    r_cl_sse_invalid.build_into(&mut out_cl_sse_inv);
+    assert!(String::from_utf8_lossy(&out_cl_sse_inv).contains("content-length:10\r\n"));
+    let mut r_cl_sse_te: Response = Response::default();
+    r_cl_sse_te.get_mut_headers().insert(
+        CONTENT_LENGTH.to_string(),
+        VecDeque::from(["10".to_string()]),
+    );
+    r_cl_sse_te.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    r_cl_sse_te.set_header(TRANSFER_ENCODING, CHUNKED);
+    r_cl_sse_te.set_header("x-fourteen-chr", "1");
+    let mut out_cl_sse_te: Vec<u8> = Vec::new();
+    r_cl_sse_te.build_into(&mut out_cl_sse_te);
+    assert!(!String::from_utf8_lossy(&out_cl_sse_te).contains("content-length:10"));
+    let mut out_head_14: Vec<u8> = Vec::new();
+    r_cl_sse_te.build_head_into(&mut out_head_14);
+    assert!(String::from_utf8_lossy(&out_head_14).contains("x-fourteen-chr:1\r\n"));
 }

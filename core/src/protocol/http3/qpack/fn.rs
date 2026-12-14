@@ -474,12 +474,10 @@ fn decode_qpack_request_inner(
     let mut scheme: Option<&str> = None;
     let mut scheme_owned: Option<String> = None;
     let mut has_path: bool = false;
-    let mut authority_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-    let mut authority_len: usize = 0;
+    let mut authority_buf: StackBuf<u8, 128> = StackBuf::new();
     let mut has_authority: bool = false;
     let mut authority_owned: Option<String> = None;
-    let mut host_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
-    let mut host_len: usize = 0;
+    let mut host_buf: StackBuf<u8, 128> = StackBuf::new();
     let mut has_host: bool = false;
     let mut host_owned: Option<String> = None;
     let mut declared_content_length: Option<usize> = None;
@@ -603,17 +601,7 @@ fn decode_qpack_request_inner(
                         }
                         has_authority = true;
                         let bytes: &[u8] = val_slice.as_bytes();
-                        if bytes.len() <= authority_buf.len() {
-                            // SAFETY: `bytes.len() <= authority_buf.len()` and `MaybeUninit<u8>` has `u8` layout.
-                            unsafe {
-                                ptr::copy_nonoverlapping(
-                                    bytes.as_ptr(),
-                                    authority_buf.as_mut_ptr().cast::<u8>(),
-                                    bytes.len(),
-                                );
-                            }
-                            authority_len = bytes.len();
-                        } else {
+                        if !authority_buf.try_extend_from_slice(bytes) {
                             authority_owned = Some(val_slice.to_owned());
                         }
                     }
@@ -658,17 +646,7 @@ fn decode_qpack_request_inner(
                     }
                     has_host = true;
                     let bytes: &[u8] = val_slice.as_bytes();
-                    if bytes.len() <= host_buf.len() {
-                        // SAFETY: `bytes.len() <= host_buf.len()` and `MaybeUninit<u8>` has `u8` layout.
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                bytes.as_ptr(),
-                                host_buf.as_mut_ptr().cast::<u8>(),
-                                bytes.len(),
-                            );
-                        }
-                        host_len = bytes.len();
-                    } else {
+                    if !host_buf.try_extend_from_slice(bytes) {
                         host_owned = Some(val_slice.to_owned());
                     }
                 }
@@ -740,13 +718,7 @@ fn decode_qpack_request_inner(
         let auth_str: Option<&str> = if has_authority {
             match authority_owned.as_deref() {
                 Some(owned) => Some(owned),
-                None => {
-                    // SAFETY: `authority_buf[..authority_len]` was copied from a validated `&str`.
-                    let initialized: &[u8] = unsafe {
-                        slice::from_raw_parts(authority_buf.as_ptr().cast::<u8>(), authority_len)
-                    };
-                    from_utf8(initialized).ok()
-                }
+                None => from_utf8(authority_buf.as_slice()).ok(),
             }
         } else {
             None
@@ -754,12 +726,7 @@ fn decode_qpack_request_inner(
         let host_str: Option<&str> = if has_host {
             match host_owned.as_deref() {
                 Some(owned) => Some(owned),
-                None => {
-                    // SAFETY: `host_buf[..host_len]` was copied from a validated `&str`.
-                    let initialized: &[u8] =
-                        unsafe { slice::from_raw_parts(host_buf.as_ptr().cast::<u8>(), host_len) };
-                    from_utf8(initialized).ok()
-                }
+                None => from_utf8(host_buf.as_slice()).ok(),
             }
         } else {
             None
@@ -1334,7 +1301,7 @@ pub(crate) fn encode_h3_response_head(
         .parse::<usize>()
         .map_err(|error: ParseIntError| ResponseError::Send(error.to_string()))?;
     validate_status_code(status_code)?;
-    let hide_length: bool = hides_entity_length(status_code, is_head);
+    let hide_length: bool = hides_entity_length(status_code);
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
     let mut parsed_lines: [(&str, &str); 32] = [("", ""); 32];
     let mut parsed_count: usize = 0;

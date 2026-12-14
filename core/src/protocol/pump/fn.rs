@@ -241,12 +241,11 @@ where
 /// # Arguments
 ///
 /// - `usize` - The response status code.
-/// - `bool` - Whether the request method was `HEAD`.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the head must not carry a content length.
-pub(crate) fn hides_entity_length(status_code: usize, _is_head: bool) -> bool {
+pub(crate) fn hides_entity_length(status_code: usize) -> bool {
     status_code < HttpStatus::Ok.code() || status_code == HttpStatus::NoContent.code()
 }
 

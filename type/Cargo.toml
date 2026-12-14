@@ -21,6 +21,7 @@ url = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+raw-ptr-cast = { workspace = true }
 serde-xml-rs = { workspace = true }
 lombok-macros = { workspace = true }
 serde_urlencoded = { workspace = true }

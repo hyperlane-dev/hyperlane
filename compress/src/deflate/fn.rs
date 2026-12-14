@@ -16,9 +16,9 @@ fn compress_raw_with_state(compressor: &mut flate2::Compress, data: &[u8], out: 
             let grow: usize = (input.len() / 2).max(DEFLATE_MIN_RESERVE);
             out.reserve(grow);
         }
-        if matches!(
+        if !matches!(
             compressor.compress_vec(input, out, FlushCompress::Finish),
-            Ok(Status::StreamEnd)
+            Ok(Status::Ok | Status::BufError)
         ) {
             return;
         }

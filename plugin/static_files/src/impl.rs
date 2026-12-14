@@ -583,15 +583,7 @@ impl StaticFilesRuntime {
             return None;
         };
         let entry: Arc<CachedRouteEntry> = Arc::new(entry_val);
-        let entry_bytes: usize = entry.raw.bytes.len()
-            + entry
-                .br
-                .as_ref()
-                .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
-            + entry
-                .gz
-                .as_ref()
-                .map_or(0, |f: &Arc<CachedFile>| f.bytes.len());
+        let entry_bytes: usize = Self::cached_entry_bytes(&entry);
         if entry.raw.bytes.len() <= max_file_cache
             && inner.cached_bytes.load(Ordering::Relaxed) + entry_bytes <= max_cache
             && let Ok(mut guard) = shard.map.write()
@@ -602,6 +594,28 @@ impl StaticFilesRuntime {
         }
         self.clear_negative_miss(cache_key, shard_idx);
         Some(Self::select_cached_variant(&entry, enc_mask))
+    }
+
+    /// Computes total cached payload bytes across raw, Brotli, and Gzip variants.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CachedRouteEntry` - Cached route entry.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total stored bytes across all variants.
+    #[inline(always)]
+    fn cached_entry_bytes(entry: &CachedRouteEntry) -> usize {
+        entry.raw.bytes.len()
+            + entry
+                .br
+                .as_ref()
+                .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
+            + entry
+                .gz
+                .as_ref()
+                .map_or(0, |f: &Arc<CachedFile>| f.bytes.len())
     }
 
     /// Resolves a matching [`CachedFile`] and `HEAD` flag for the incoming request context.

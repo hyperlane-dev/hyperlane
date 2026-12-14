@@ -412,13 +412,13 @@ impl WebSocketFrame {
                 offset += 32;
             }
             while offset + 8 <= len {
-                let w: u64 = ptr::read_unaligned(src_ptr.add(offset).cast::<u64>()) ^ mask_u64;
-                ptr::write_unaligned(dst_ptr.add(offset).cast::<u64>(), w);
+                let w: u64 = read_unaligned_at::<u64>(src_ptr, offset) ^ mask_u64;
+                write_unaligned_at::<u64>(dst_ptr, offset, w);
                 offset += 8;
             }
             while offset + 4 <= len {
-                let w: u32 = ptr::read_unaligned(src_ptr.add(offset).cast::<u32>()) ^ mask_u32;
-                ptr::write_unaligned(dst_ptr.add(offset).cast::<u32>(), w);
+                let w: u32 = read_unaligned_at::<u32>(src_ptr, offset) ^ mask_u32;
+                write_unaligned_at::<u32>(dst_ptr, offset, w);
                 offset += 4;
             }
             let mut rem_idx: usize = 0;
@@ -456,33 +456,34 @@ impl WebSocketFrame {
         if total_len == 0 {
             return vec![vec![0x81, 0x00]];
         }
-        let is_valid_utf8: bool = data_ref.is_ascii() || from_utf8(data_ref).is_ok();
+        let is_valid_utf8: bool = from_utf8(data_ref).is_ok();
         if total_len <= MAX_FRAME_SIZE {
             let first_byte: u8 = if is_valid_utf8 { 0x81 } else { 0x82 };
             if total_len < 126 {
                 let total_frame_len: usize = 2 + total_len;
                 let mut frame: Vec<u8> = Vec::with_capacity(total_frame_len);
-                // SAFETY: `frame` has capacity `2 + total_len` and all writes stay in bounds.
+                let mut writer: VecSpareWriter<'_> =
+                    VecSpareWriter::with_reserved(&mut frame, total_frame_len);
+                // SAFETY: `total_frame_len == 2 + total_len` matches the exact bytes written below.
                 unsafe {
-                    let dst: *mut u8 = frame.as_mut_ptr();
-                    dst.write(first_byte);
-                    dst.add(1).write(total_len as u8);
-                    ptr::copy_nonoverlapping(data_ref.as_ptr(), dst.add(2), total_len);
-                    frame.set_len(total_frame_len);
+                    writer.write_byte_unchecked(first_byte);
+                    writer.write_byte_unchecked(total_len as u8);
+                    writer.write_bytes_unchecked(data_ref);
                 }
+                writer.finish();
                 return vec![frame];
             }
             let total_frame_len: usize = 4 + total_len;
             let mut frame: Vec<u8> = Vec::with_capacity(total_frame_len);
-            let header_word: u32 =
-                u32::from_ne_bytes([first_byte, 126, (total_len >> 8) as u8, total_len as u8]);
-            // SAFETY: `frame` has capacity `4 + total_len` and all writes stay in bounds.
+            let header_bytes: [u8; 4] = [first_byte, 126, (total_len >> 8) as u8, total_len as u8];
+            let mut writer: VecSpareWriter<'_> =
+                VecSpareWriter::with_reserved(&mut frame, total_frame_len);
+            // SAFETY: `total_frame_len == 4 + total_len` matches the exact bytes written below.
             unsafe {
-                let dst: *mut u8 = frame.as_mut_ptr();
-                ptr::write_unaligned(dst.cast::<u32>(), header_word);
-                ptr::copy_nonoverlapping(data_ref.as_ptr(), dst.add(4), total_len);
-                frame.set_len(total_frame_len);
+                writer.write_bytes_unchecked(&header_bytes);
+                writer.write_bytes_unchecked(data_ref);
             }
+            writer.finish();
             return vec![frame];
         }
         let mut offset: usize = 0;
@@ -512,24 +513,21 @@ impl WebSocketFrame {
             let total_frame_len: usize = header_len + frame_size;
             let mut frame: Vec<u8> = Vec::with_capacity(total_frame_len);
             let end: usize = offset + frame_size;
-            // SAFETY: `frame` has exact capacity `header_len + frame_size` and every write stays in bounds.
+            let mut writer: VecSpareWriter<'_> =
+                VecSpareWriter::with_reserved(&mut frame, total_frame_len);
+            // SAFETY: `total_frame_len == header_len + frame_size` matches the exact bytes written below.
             unsafe {
-                let dst: *mut u8 = frame.as_mut_ptr();
-                dst.write(fin | opcode_byte);
+                writer.write_byte_unchecked(fin | opcode_byte);
                 if frame_size < 126 {
-                    dst.add(1).write(frame_size as u8);
+                    writer.write_byte_unchecked(frame_size as u8);
                 } else {
-                    dst.add(1).write(126);
+                    writer.write_byte_unchecked(126);
                     let len_bytes: [u8; 2] = (frame_size as u16).to_be_bytes();
-                    ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(2), 2);
+                    writer.write_bytes_unchecked(&len_bytes);
                 }
-                ptr::copy_nonoverlapping(
-                    data_ref.as_ptr().add(offset),
-                    dst.add(header_len),
-                    frame_size,
-                );
-                frame.set_len(total_frame_len);
+                writer.write_bytes_unchecked(&data_ref[offset..end]);
             }
+            writer.finish();
             frames_list.push(frame);
             offset = end;
             is_first_frame = false;

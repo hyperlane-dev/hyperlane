@@ -434,6 +434,12 @@ impl ShardedMemoryCache {
             }
         };
         if is_leader {
+            let mut guard: CacheInFlightGuard<'_> = CacheInFlightGuard {
+                inflight: &inner.inflight[idx],
+                slot: &slot,
+                key,
+                completed: false,
+            };
             let loaded: Option<CachedValue> = loader().await;
             if let Some(ref val) = loaded {
                 self.put_sync(key.to_owned(), val.clone(), ttl_ms);
@@ -445,6 +451,7 @@ impl ShardedMemoryCache {
                 map_guard.remove(key);
             }
             slot.notify.notify_waiters();
+            guard.completed = true;
             loaded
         } else {
             loop {
@@ -459,6 +466,28 @@ impl ShardedMemoryCache {
                 notified.await;
             }
         }
+    }
+}
+
+/// Releases an in-flight cache slot and wakes waiting followers if the leader is cancelled or panics.
+impl Drop for CacheInFlightGuard<'_> {
+    /// Publishes a `None` outcome, removes the key, and notifies waiters when dropped before completion.
+    fn drop(&mut self) {
+        let Self {
+            inflight,
+            slot,
+            key,
+            completed,
+        } = self;
+        if *completed {
+            return;
+        }
+        *slot.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(None);
+        let _: Option<Arc<InFlightSlot>> = inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(*key);
+        slot.notify.notify_waiters();
     }
 }
 

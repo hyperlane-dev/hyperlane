@@ -45,7 +45,7 @@ pub(crate) fn unregister_inline_hook(key: usize) {
 ///
 /// - `CompiledHook` - An inline hook when registered by [`Hook::factory`], or dynamic fallback.
 pub(crate) fn lookup_inline_hook(handler: &ServerHookHandler) -> CompiledHook {
-    let key: usize = Arc::as_ptr(handler) as *const () as usize;
+    let key: usize = addr_from_arc(handler);
     let map: RwLockReadGuard<'_, HashMap<usize, InlineStartFn>> =
         registry().read().unwrap_or_else(PoisonError::into_inner);
     if let Some(&init) = map.get(&key) {
@@ -73,48 +73,6 @@ where
     R::new(stream, ctx).await.handle(stream, ctx).await
 }
 
-/// Polls an inline future stored at `ptr`.
-///
-/// # Arguments
-///
-/// - `*mut u8` - Pointer to the pinned concrete future `F`.
-/// - `&mut task::Context<'_>` - The current task waker context.
-///
-/// # Returns
-///
-/// - `Poll<Status>` - The poll result of the concrete future.
-///
-/// # Safety
-///
-/// - `ptr` must point to a valid, pinned instance of `F` with proper alignment.
-unsafe fn poll_inline_future<F>(ptr: *mut u8, cx: &mut task::Context<'_>) -> Poll<Status>
-where
-    F: Future<Output = Status> + Send,
-{
-    // SAFETY: Caller guarantees `ptr` points to a pinned, initialized `F`.
-    let future: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *ptr.cast::<F>()) };
-    future.poll(cx)
-}
-
-/// Drops an inline future stored at `ptr`.
-///
-/// # Arguments
-///
-/// - `*mut u8` - Pointer to the initialized concrete future `F`.
-///
-/// # Safety
-///
-/// - `ptr` must point to a valid initialized `F` that will not be used again.
-unsafe fn drop_inline_future<F>(ptr: *mut u8)
-where
-    F: Future<Output = Status> + Send,
-{
-    // SAFETY: Caller guarantees `ptr` points to a valid initialized `F` dropped at most once.
-    unsafe {
-        ptr::drop_in_place(ptr.cast::<F>());
-    }
-}
-
 /// Places a concrete sendable future into the stack slot when it fits and polls it once.
 ///
 /// # Arguments
@@ -137,25 +95,24 @@ fn start_inline_future<F>(
 where
     F: Future<Output = Status> + Send + 'static,
 {
-    if mem::size_of::<F>() <= slot_len && mem::align_of::<F>() <= mem::align_of::<usize>() {
-        let dst: *mut F = slot.cast::<F>();
+    if InlineStorage::<INLINE_FUTURE_WORDS>::fits_in_bytes::<F>(slot_len) {
+        let dst: RawPtr<F> = RawPtr::from_ptr(slot.cast::<F>());
         // SAFETY: `slot` is `usize`-aligned with at least `slot_len >= size_of::<F>()` bytes.
         unsafe {
-            ptr::write(dst, future);
+            dst.write(future);
         }
-        let guard: InlineDropGuard<F> = InlineDropGuard { ptr: dst };
-        // SAFETY: `dst` points to a valid, pinned `F` inside caller inline storage.
-        let pinned: Pin<&mut F> = unsafe { Pin::new_unchecked(&mut *dst) };
-        match pinned.poll(cx) {
+        let guard: InlineDropGuard<F> = InlineDropGuard::new(dst);
+        // SAFETY: `slot` points to a valid, pinned `F` inside caller inline storage.
+        match unsafe { InlineStorage::<INLINE_FUTURE_WORDS>::poll_in_place::<F>(slot, cx) } {
             Poll::Ready(status) => {
                 drop(guard);
                 InlineStartOutcome::Ready(status)
             }
             Poll::Pending => {
-                mem::forget(guard);
+                guard.disarm();
                 InlineStartOutcome::PendingInline {
-                    poll_fn: poll_inline_future::<F>,
-                    drop_fn: drop_inline_future::<F>,
+                    poll_fn: InlineStorage::<INLINE_FUTURE_WORDS>::poll_in_place::<F>,
+                    drop_fn: InlineStorage::<INLINE_FUTURE_WORDS>::drop_in_place::<F>,
                 }
             }
         }

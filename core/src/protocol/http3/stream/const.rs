@@ -155,6 +155,9 @@ pub(crate) const H3_MAX_SETTINGS_FRAME_LEN: usize = 16 * 1024;
 /// Maximum cumulative ignored (GREASE/trailer/unknown) frame payload bytes skipped per stream.
 pub(crate) const H3_MAX_SKIP_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// Minimum budget charged per skipped HTTP/3 frame so zero-length GREASE floods cannot spin CPU.
+pub(crate) const H3_SKIP_FRAME_OVERHEAD_BYTES: usize = 64;
+
 /// Maximum continuation bytes permitted in a QPACK 6-bit prefix integer before overflow.
 pub(crate) const H3_MAX_QPACK_INT_CONTINUATIONS: u8 = 10;
 

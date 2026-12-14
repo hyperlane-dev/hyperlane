@@ -351,6 +351,7 @@ impl InMemorySessionStore {
             inner: Arc::new(InMemorySessionStoreInner {
                 max_sessions: max_sessions.max(1),
                 count: AtomicUsize::new(0),
+                purging: AtomicBool::new(false),
                 shards,
             }),
         }
@@ -432,6 +433,21 @@ impl InMemorySessionStore {
         None
     }
 
+    /// Triggers at most one concurrent expired-session sweep when capacity is reached.
+    #[inline]
+    fn try_purge_if_full(&self) {
+        let Self { inner } = self;
+        if inner.count.load(Ordering::Relaxed) >= inner.max_sessions
+            && inner
+                .purging
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _: usize = self.purge_expired();
+            inner.purging.store(false, Ordering::Release);
+        }
+    }
+
     /// Saves a shared session snapshot synchronously by borrowed ID, updating existing keys in place without cloning.
     ///
     /// # Arguments
@@ -448,9 +464,7 @@ impl InMemorySessionStore {
     ) {
         let Self { inner } = self;
         let now: u64 = session_now_secs();
-        if inner.count.load(Ordering::Relaxed) >= inner.max_sessions {
-            let _: usize = self.purge_expired();
-        }
+        self.try_purge_if_full();
         let idx: usize = session_shard_index(session_id);
         let expires_at_secs: u64 = now.saturating_add(ttl_secs.max(1));
         if let Ok(mut map) = inner.shards[idx].map.write() {
@@ -486,9 +500,7 @@ impl InMemorySessionStore {
     ) {
         let Self { inner } = self;
         let now: u64 = session_now_secs();
-        if inner.count.load(Ordering::Relaxed) >= inner.max_sessions {
-            let _: usize = self.purge_expired();
-        }
+        self.try_purge_if_full();
         let idx: usize = session_shard_index(&session_id);
         let expires_at_secs: u64 = now.saturating_add(ttl_secs.max(1));
         if let Ok(mut map) = inner.shards[idx].map.write() {

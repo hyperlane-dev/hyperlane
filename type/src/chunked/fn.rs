@@ -127,7 +127,7 @@ where
         if available.is_empty() {
             return Err(INVALID_CHUNK);
         }
-        if available.len() >= remaining + HTTP_BR_BYTES.len() {
+        if available.len().saturating_sub(HTTP_BR_BYTES.len()) >= remaining {
             body.extend_from_slice(&available[..remaining]);
             if &available[remaining..remaining + HTTP_BR_BYTES.len()] != HTTP_BR_BYTES {
                 return Err(INVALID_CHUNK);

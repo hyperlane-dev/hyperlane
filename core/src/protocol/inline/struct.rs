@@ -6,12 +6,6 @@ pub(crate) struct InlineHookGuard {
     pub(crate) key: Arc<AtomicUsize>,
 }
 
-/// Panic-safe drop guard for an in-place inline future being polled for the first time.
-pub(crate) struct InlineDropGuard<F> {
-    /// Raw pointer to the initialized future in inline storage.
-    pub(crate) ptr: *mut F,
-}
-
 /// Node inside a compiled segment-based [`RouteTrie`] preserving `Static > Dynamic > Regex` order.
 #[derive(Clone, Default)]
 pub(crate) struct RouteTrieNode {
@@ -38,10 +32,10 @@ pub(crate) struct RouteTrie {
 pub(crate) struct InlineRequestFuture<'a> {
     /// Compiled pipeline dispatch table.
     pub(super) pipeline: &'a CompiledPipeline,
-    /// The active connection stream.
-    pub(super) stream: &'a mut Stream,
-    /// The active request context.
-    pub(super) ctx: &'a mut Context,
+    /// Raw pointer to the active connection stream (avoids aliasing `&mut` across inline `.await`).
+    pub(super) stream: RawPtr<Stream>,
+    /// Raw pointer to the active request context (avoids aliasing `&mut` across inline `.await`).
+    pub(super) ctx: RawPtr<Context>,
     /// Current pipeline execution phase.
     pub(super) phase: InlinePipelinePhase,
     /// Next hook index within the active middleware slice.
@@ -53,7 +47,9 @@ pub(crate) struct InlineRequestFuture<'a> {
     /// Lifecycle state of the currently suspended hook future, if any.
     pub(super) state: InlinePollState,
     /// Single aligned inline storage slot reused across all three pipeline phases.
-    pub(super) storage: MaybeUninit<[usize; INLINE_FUTURE_WORDS]>,
+    pub(super) storage: InlineStorage<INLINE_FUTURE_WORDS>,
+    /// Binds the lifetime and exclusive borrow invariants of `stream` and `ctx`.
+    pub(super) _marker: PhantomData<(&'a mut Stream, &'a mut Context)>,
     /// Prevents moving the future after pinning.
     pub(super) _pinned: PhantomPinned,
 }

@@ -463,7 +463,7 @@ fn gzip_header_flags_and_error_branches_are_covered() {
 fn brotli_allocator_all_types_and_pool_bounds() {
     let mut pool: Box<BrotliBufferPool> = Box::default();
     let mut alloc: BrotliPoolPtr = brotli::BrotliPoolPtr {
-        pool: pool.as_mut(),
+        pool: RawPtr::from_mut(pool.as_mut()),
     };
     let empty_u8: PooledSlice<u8> = Allocator::<u8>::alloc_cell(&mut alloc, 0);
     assert!(empty_u8.slice().is_empty());
@@ -519,7 +519,7 @@ fn brotli_allocator_all_types_and_pool_bounds() {
     let mut cb_pool: Box<BrotliBufferPool> = Box::default();
     let mut cb_state: BrotliEncoderStateStruct<BrotliPoolPtr> =
         BrotliEncoderStateStruct::new(brotli::BrotliPoolPtr {
-            pool: cb_pool.as_mut(),
+            pool: RawPtr::from_mut(cb_pool.as_mut()),
         });
     cb_state.params.log_meta_block = true;
     let mut cb_in_avail: usize = 4;

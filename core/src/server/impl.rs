@@ -84,8 +84,7 @@ impl From<usize> for Server {
     /// - `Server` - A cloned `Server` instance from the given address.
     #[inline(always)]
     fn from(address: usize) -> Self {
-        let server: &Server = address.into();
-        server.clone()
+        unsafe { clone_from_addr::<Server>(address) }
     }
 }
 
@@ -107,7 +106,7 @@ impl From<usize> for &'static Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static Server {
-        unsafe { &*(address as *const Server) }
+        unsafe { ref_from_addr::<Server>(address) }
     }
 }
 
@@ -129,7 +128,7 @@ impl From<usize> for &'static mut Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static mut Server {
-        unsafe { &mut *(address as *mut Server) }
+        unsafe { mut_from_addr::<Server>(address) }
     }
 }
 
@@ -146,7 +145,7 @@ impl From<&Server> for usize {
     /// - `usize` - The memory address of the `Server` instance.
     #[inline(always)]
     fn from(server: &Server) -> Self {
-        server as *const Server as usize
+        addr_from_ref(server)
     }
 }
 
@@ -163,35 +162,33 @@ impl From<&mut Server> for usize {
     /// - `usize` - The memory address of the `Server` instance.
     #[inline(always)]
     fn from(server: &mut Server) -> Self {
-        server as *mut Server as usize
+        addr_from_mut(server)
     }
 }
 
 /// Implementation of `AsRef` trait for `Server`.
 impl AsRef<Server> for Server {
-    /// Converts `&Server` to `&Server` via memory address conversion.
+    /// Returns a shared reference to the `Server` instance.
     ///
     /// # Returns
     ///
     /// - `&Self` - A reference to the `Server` instance.
     #[inline(always)]
     fn as_ref(&self) -> &Self {
-        let address: usize = self.into();
-        address.into()
+        self
     }
 }
 
 /// Implementation of `AsMut` trait for `Server`.
 impl AsMut<Server> for Server {
-    /// Converts `&mut Server` to `&mut Server` via memory address conversion.
+    /// Returns a mutable reference to the `Server` instance.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - A mutable reference to the `Server` instance.
     #[inline(always)]
     fn as_mut(&mut self) -> &mut Self {
-        let address: usize = self.into();
-        address.into()
+        self
     }
 }
 
@@ -255,8 +252,7 @@ impl Lifetime for Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak(&self) -> &'static Self {
-        let address: usize = self.into();
-        address.into()
+        unsafe { extend_lifetime(self) }
     }
 
     /// Converts a reference to the server into a `'static` mutable reference.
@@ -271,8 +267,7 @@ impl Lifetime for Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak_mut(&self) -> &'static mut Self {
-        let address: usize = self.into();
-        address.into()
+        unsafe { extend_lifetime_mut_from_ref(self) }
     }
 }
 

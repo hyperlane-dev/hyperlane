@@ -111,7 +111,7 @@ impl Allocator<u8> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_u8)
     }
 
@@ -124,7 +124,7 @@ impl Allocator<u8> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_u8);
     }
 }
@@ -146,7 +146,7 @@ impl Allocator<u16> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_u16)
     }
 
@@ -159,7 +159,7 @@ impl Allocator<u16> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_u16);
     }
 }
@@ -181,7 +181,7 @@ impl Allocator<i32> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_i32)
     }
 
@@ -194,7 +194,7 @@ impl Allocator<i32> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_i32);
     }
 }
@@ -216,7 +216,7 @@ impl Allocator<u32> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_u32)
     }
 
@@ -229,7 +229,7 @@ impl Allocator<u32> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_u32);
     }
 }
@@ -251,7 +251,7 @@ impl Allocator<u64> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_u64)
     }
 
@@ -264,7 +264,7 @@ impl Allocator<u64> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_u64);
     }
 }
@@ -286,7 +286,7 @@ impl Allocator<Command> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_command)
     }
 
@@ -299,7 +299,7 @@ impl Allocator<Command> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_command);
     }
 }
@@ -321,7 +321,7 @@ impl Allocator<floatX> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_float)
     }
 
@@ -334,7 +334,7 @@ impl Allocator<floatX> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_float);
     }
 }
@@ -356,7 +356,7 @@ impl Allocator<v8> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_v8)
     }
 
@@ -369,7 +369,7 @@ impl Allocator<v8> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_v8);
     }
 }
@@ -391,7 +391,7 @@ impl Allocator<s16> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_s16)
     }
 
@@ -404,7 +404,7 @@ impl Allocator<s16> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_s16);
     }
 }
@@ -426,7 +426,7 @@ impl Allocator<PDF> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_pdf)
     }
 
@@ -439,7 +439,7 @@ impl Allocator<PDF> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_pdf);
     }
 }
@@ -461,7 +461,7 @@ impl Allocator<StaticCommand> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_static_command)
     }
 
@@ -474,7 +474,7 @@ impl Allocator<StaticCommand> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_static_command);
     }
 }
@@ -496,7 +496,7 @@ impl Allocator<HistogramLiteral> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_hist_literal)
     }
 
@@ -509,7 +509,7 @@ impl Allocator<HistogramLiteral> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_hist_literal);
     }
 }
@@ -531,7 +531,7 @@ impl Allocator<HistogramCommand> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_hist_command)
     }
 
@@ -544,7 +544,7 @@ impl Allocator<HistogramCommand> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_hist_command);
     }
 }
@@ -566,7 +566,7 @@ impl Allocator<HistogramDistance> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_hist_distance)
     }
 
@@ -579,7 +579,7 @@ impl Allocator<HistogramDistance> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_hist_distance);
     }
 }
@@ -601,7 +601,7 @@ impl Allocator<HistogramPair> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_hist_pair)
     }
 
@@ -614,7 +614,7 @@ impl Allocator<HistogramPair> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_hist_pair);
     }
 }
@@ -636,7 +636,7 @@ impl Allocator<ContextType> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_context_type)
     }
 
@@ -649,7 +649,7 @@ impl Allocator<ContextType> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_context_type);
     }
 }
@@ -671,7 +671,7 @@ impl Allocator<HuffmanTree> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_huffman_tree)
     }
 
@@ -684,7 +684,7 @@ impl Allocator<HuffmanTree> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_huffman_tree);
     }
 }
@@ -706,7 +706,7 @@ impl Allocator<ZopfliNode> for BrotliPoolPtr {
     fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         alloc_from_list(len, &mut pool_ref.buf_zopfli_node)
     }
 
@@ -719,7 +719,7 @@ impl Allocator<ZopfliNode> for BrotliPoolPtr {
     fn free_cell(&mut self, data: Self::AllocatedMemory) {
         let Self { pool } = self;
         // SAFETY: `pool` points to the exclusively borrowed thread-local `BrotliBufferPool` for this call.
-        let pool_ref: &mut BrotliBufferPool = unsafe { &mut **pool };
+        let pool_ref: &mut BrotliBufferPool = unsafe { pool.as_mut() };
         free_to_list(data, &mut pool_ref.buf_zopfli_node);
     }
 }

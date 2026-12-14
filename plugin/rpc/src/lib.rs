@@ -34,9 +34,7 @@ use std::{
     future::{Future, poll_fn},
     hash::{BuildHasherDefault, Hasher},
     marker::PhantomPinned,
-    mem::{MaybeUninit, align_of, size_of},
     pin::Pin,
-    ptr,
     str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -51,6 +49,7 @@ use {
         ServerHook, Status, Stream,
     },
     lombok_macros::*,
+    raw_ptr_cast::{InlineStorage, RawPtr},
     serde::{
         Deserialize, Deserializer, Serialize,
         de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},

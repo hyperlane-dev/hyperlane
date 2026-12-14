@@ -48,12 +48,10 @@ fn response_budget_handles_exact_limits_and_saturating_arithmetic() {
 
 #[test]
 fn entity_length_and_body_suppression_preserve_head_and_304_semantics() {
-    for is_head in [false, true] {
-        assert!(hides_entity_length(100, is_head));
-        assert!(hides_entity_length(204, is_head));
-        assert!(!hides_entity_length(200, is_head));
-        assert!(!hides_entity_length(304, is_head));
-    }
+    assert!(hides_entity_length(100));
+    assert!(hides_entity_length(204));
+    assert!(!hides_entity_length(200));
+    assert!(!hides_entity_length(304));
     assert!(is_bodyless_status(200, true));
     assert!(is_bodyless_status(304, false));
     assert!(!is_bodyless_status(200, false));

@@ -18,7 +18,7 @@ impl From<usize> for &'static Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static Stream {
-        unsafe { &*(address as *const Stream) }
+        unsafe { ref_from_addr::<Stream>(address) }
     }
 }
 
@@ -40,7 +40,7 @@ impl<'a> From<usize> for &'a mut Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'a mut Stream {
-        unsafe { &mut *(address as *mut Stream) }
+        unsafe { mut_from_addr::<Stream>(address) }
     }
 }
 
@@ -57,7 +57,7 @@ impl From<&Stream> for usize {
     /// - `usize` - The memory address of the `Stream` instance.
     #[inline(always)]
     fn from(stream: &Stream) -> Self {
-        stream as *const Stream as usize
+        addr_from_ref(stream)
     }
 }
 
@@ -74,35 +74,33 @@ impl From<&mut Stream> for usize {
     /// - `usize` - The memory address of the `Stream` instance.
     #[inline(always)]
     fn from(stream: &mut Stream) -> Self {
-        stream as *mut Stream as usize
+        addr_from_mut(stream)
     }
 }
 
 /// Implementation of `AsRef` trait for `Stream`.
 impl AsRef<Stream> for Stream {
-    /// Converts `&Stream` to `&Stream` via memory address conversion.
+    /// Returns a shared reference to the `Stream` instance.
     ///
     /// # Returns
     ///
     /// - `&Self` - A reference to the `Stream` instance.
     #[inline(always)]
     fn as_ref(&self) -> &Self {
-        let address: usize = self.into();
-        address.into()
+        self
     }
 }
 
 /// Implementation of `AsMut` trait for `Stream`.
 impl AsMut<Stream> for Stream {
-    /// Converts `&mut Stream` to `&mut Stream` via memory address conversion.
+    /// Returns a mutable reference to the `Stream` instance.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - A mutable reference to the `Stream` instance.
     #[inline(always)]
     fn as_mut(&mut self) -> &mut Self {
-        let address: usize = self.into();
-        address.into()
+        self
     }
 }
 
@@ -120,8 +118,7 @@ impl Lifetime for Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak(&self) -> &'static Self {
-        let address: usize = self.into();
-        address.into()
+        unsafe { extend_lifetime(self) }
     }
 
     /// Converts a reference to the stream into a `'static` mutable reference.
@@ -136,8 +133,7 @@ impl Lifetime for Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak_mut(&self) -> &'static mut Self {
-        let address: usize = self.into();
-        address.into()
+        unsafe { extend_lifetime_mut_from_ref(self) }
     }
 }
 
@@ -572,12 +568,17 @@ impl Stream {
     /// # Arguments
     ///
     /// - `&mut Request` - The request object to fill.
+    /// - `Option<RequestFraming>` - Pre-parsed request framing from leftover bytes, if any.
     ///
     /// # Returns
     ///
     /// - `Result<(), RequestError>` - Ok on success, or an error if parsing fails.
-    async fn fill_http_from_stream(&mut self, request: &mut Request) -> Result<(), RequestError> {
-        {
+    async fn fill_http_from_stream(
+        &mut self,
+        request: &mut Request,
+        mut pre_parsed_framing: Option<RequestFraming>,
+    ) -> Result<(), RequestError> {
+        if pre_parsed_framing.is_none() {
             let Stream {
                 recycled_headers,
                 parsed_keep_alive,
@@ -597,8 +598,7 @@ impl Stream {
         let mut buffer: Vec<u8> = mem::take(self.get_mut_leftover());
         self.set_leftover_start(0);
         self.set_leftover_end(0);
-        let mut pre_parsed_framing: Option<RequestFraming> = None;
-        if start >= end {
+        if pre_parsed_framing.is_none() && start >= end {
             if !self.get_write_buffer().is_empty() {
                 self.flush_write_buffer_io().await?;
             }
@@ -750,144 +750,93 @@ impl Stream {
                 }
             }
         }
-        // Direct leftover slice fast path: serve complete pipelined requests straight from
-        // `buffer[start..end]` without constructing `PooledReader` or touching the socket.
         if pre_parsed_framing.is_none() {
-            let buffered_slice: &[u8] = &buffer[start..end];
-            let Stream {
-                line_buffer,
-                line_target_start,
-                line_target_end,
-                parsed_keep_alive,
-                recycled_headers,
-                ..
-            } = self;
-            line_buffer.clear();
-            *line_target_start = 0;
-            *line_target_end = 0;
-            match request.parse_http_head_from_slice(
-                buffered_slice,
-                &config,
-                line_buffer,
-                recycled_headers,
-            )? {
-                Some((
-                    RequestFraming::Fixed(content_size),
-                    consumed,
-                    t_start,
-                    t_end,
-                    keep_alive,
-                )) => {
-                    *line_target_start = t_start;
-                    *line_target_end = t_end;
-                    *parsed_keep_alive = Some(keep_alive);
-                    start += consumed;
-                    pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
-                }
-                Some((RequestFraming::Chunked, consumed, t_start, t_end, keep_alive)) => {
-                    *line_target_start = t_start;
-                    *line_target_end = t_end;
-                    *parsed_keep_alive = Some(keep_alive);
-                    start += consumed;
-                    pre_parsed_framing = Some(RequestFraming::Chunked);
-                }
-                None => {
-                    if !self.get_write_buffer().is_empty() {
-                        self.flush_write_buffer_io().await?;
+            if !self.get_write_buffer().is_empty() {
+                self.flush_write_buffer_io().await?;
+            }
+            if start > 0 {
+                buffer.copy_within(start..end, 0);
+                end -= start;
+                start = 0;
+            }
+            let target_len: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
+                STACK_READ_BUF_SIZE
+            } else {
+                buffer_size.max(1)
+            };
+            if buffer.len() < target_len {
+                buffer.resize(target_len, 0);
+            }
+            if end < buffer.len() {
+                let stream_ref: &mut Box<dyn Transport> = self.get_mut_stream();
+                let filled_delta: usize = future::poll_fn(|cx: &mut Context<'_>| {
+                    let mut read_buf: ReadBuf<'_> = ReadBuf::new(&mut buffer[end..]);
+                    match Pin::new(&mut **stream_ref).poll_read(cx, &mut read_buf) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(Err(error)) => Poll::Ready(Err(RequestError::from(error))),
+                        Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
                     }
-                    if start > 0 {
-                        buffer.copy_within(start..end, 0);
-                        end -= start;
-                        start = 0;
-                    }
-                    let target_len: usize = if buffer_size >= DEFAULT_BUFFER_SIZE {
-                        STACK_READ_BUF_SIZE
-                    } else {
-                        buffer_size.max(1)
-                    };
-                    if buffer.len() < target_len {
-                        buffer.resize(target_len, 0);
-                    }
-                    if end < buffer.len() {
-                        let stream_ref: &mut Box<dyn Transport> = self.get_mut_stream();
-                        let filled_delta: usize = future::poll_fn(|cx: &mut Context<'_>| {
-                            let mut read_buf: ReadBuf<'_> = ReadBuf::new(&mut buffer[end..]);
-                            match Pin::new(&mut **stream_ref).poll_read(cx, &mut read_buf) {
-                                Poll::Pending => Poll::Pending,
-                                Poll::Ready(Err(error)) => {
-                                    Poll::Ready(Err(RequestError::from(error)))
+                })
+                .await?;
+                if filled_delta > 0 {
+                    end += filled_delta;
+                    let Stream {
+                        line_buffer,
+                        line_target_start,
+                        line_target_end,
+                        parsed_keep_alive,
+                        recycled_headers,
+                        ..
+                    } = self;
+                    line_buffer.clear();
+                    *line_target_start = 0;
+                    *line_target_end = 0;
+                    match request.parse_http_head_from_slice(
+                        &buffer[..end],
+                        &config,
+                        line_buffer,
+                        recycled_headers,
+                    )? {
+                        Some((
+                            RequestFraming::Fixed(content_size),
+                            consumed,
+                            t_start,
+                            t_end,
+                            keep_alive,
+                        )) => {
+                            *line_target_start = t_start;
+                            *line_target_end = t_end;
+                            *parsed_keep_alive = Some(keep_alive);
+                            let avail: usize = end - consumed;
+                            if content_size <= avail {
+                                if content_size > 0 {
+                                    let body: &mut Vec<u8> = request.get_mut_body();
+                                    body.clear();
+                                    body.extend_from_slice(
+                                        &buffer[consumed..consumed + content_size],
+                                    );
                                 }
-                                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                                let next_start: usize = consumed + content_size;
+                                if next_start < end {
+                                    self.set_leftover(buffer);
+                                    self.set_leftover_start(next_start);
+                                    self.set_leftover_end(end);
+                                } else {
+                                    return_read_buffer(buffer);
+                                }
+                                return Ok(());
                             }
-                        })
-                        .await?;
-                        if filled_delta > 0 {
-                            end += filled_delta;
-                            let Stream {
-                                line_buffer,
-                                line_target_start,
-                                line_target_end,
-                                parsed_keep_alive,
-                                recycled_headers,
-                                ..
-                            } = self;
-                            line_buffer.clear();
-                            *line_target_start = 0;
-                            *line_target_end = 0;
-                            match request.parse_http_head_from_slice(
-                                &buffer[..end],
-                                &config,
-                                line_buffer,
-                                recycled_headers,
-                            )? {
-                                Some((
-                                    RequestFraming::Fixed(content_size),
-                                    consumed,
-                                    t_start,
-                                    t_end,
-                                    keep_alive,
-                                )) => {
-                                    *line_target_start = t_start;
-                                    *line_target_end = t_end;
-                                    *parsed_keep_alive = Some(keep_alive);
-                                    let avail: usize = end - consumed;
-                                    if content_size <= avail {
-                                        if content_size > 0 {
-                                            let body: &mut Vec<u8> = request.get_mut_body();
-                                            body.clear();
-                                            body.extend_from_slice(
-                                                &buffer[consumed..consumed + content_size],
-                                            );
-                                        }
-                                        let next_start: usize = consumed + content_size;
-                                        if next_start < end {
-                                            self.set_leftover(buffer);
-                                            self.set_leftover_start(next_start);
-                                            self.set_leftover_end(end);
-                                        } else {
-                                            return_read_buffer(buffer);
-                                        }
-                                        return Ok(());
-                                    }
-                                    start = consumed;
-                                    pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
-                                }
-                                Some((
-                                    RequestFraming::Chunked,
-                                    consumed,
-                                    t_start,
-                                    t_end,
-                                    keep_alive,
-                                )) => {
-                                    *line_target_start = t_start;
-                                    *line_target_end = t_end;
-                                    *parsed_keep_alive = Some(keep_alive);
-                                    start = consumed;
-                                    pre_parsed_framing = Some(RequestFraming::Chunked);
-                                }
-                                None => {}
-                            }
+                            start = consumed;
+                            pre_parsed_framing = Some(RequestFraming::Fixed(content_size));
                         }
+                        Some((RequestFraming::Chunked, consumed, t_start, t_end, keep_alive)) => {
+                            *line_target_start = t_start;
+                            *line_target_end = t_end;
+                            *parsed_keep_alive = Some(keep_alive);
+                            start = consumed;
+                            pre_parsed_framing = Some(RequestFraming::Chunked);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -1005,16 +954,16 @@ impl Stream {
     ///
     /// # Returns
     ///
-    /// - `Option<Result<(), RequestError>>` - Completed result when satisfied synchronously, or `None` to fall back.
+    /// - `Result<Option<RequestFraming>, RequestError>` - Completed or partial framing from leftover bytes, or `None` when head is incomplete.
     #[inline(always)]
     fn try_fill_http_from_leftover(
         &mut self,
         request: &mut Request,
-    ) -> Option<Result<(), RequestError>> {
+    ) -> Result<Option<RequestFraming>, RequestError> {
         let start: usize = self.get_leftover_start();
         let end: usize = self.get_leftover_end();
         if start >= end {
-            return None;
+            return Ok(None);
         }
         let config: RequestConfig = *self.get_request_config();
         let Stream {
@@ -1034,23 +983,17 @@ impl Stream {
         *line_target_start = 0;
         *line_target_end = 0;
         let slice: &[u8] = &leftover[start..end];
-        match request.parse_http_head_from_slice(slice, &config, line_buffer, recycled_headers) {
-            Err(error) => Some(Err(error)),
-            Ok(Some((
-                RequestFraming::Fixed(content_size),
-                consumed,
-                t_start,
-                t_end,
-                keep_alive,
-            ))) => {
-                let body_start: usize = start + consumed;
-                let avail: usize = end - body_start;
-                if content_size > avail {
-                    return None;
-                }
+        match request.parse_http_head_from_slice(slice, &config, line_buffer, recycled_headers)? {
+            Some((RequestFraming::Fixed(content_size), consumed, t_start, t_end, keep_alive)) => {
                 *line_target_start = t_start;
                 *line_target_end = t_end;
                 *parsed_keep_alive = Some(keep_alive);
+                let body_start: usize = start + consumed;
+                let avail: usize = end - body_start;
+                if content_size > avail {
+                    *leftover_start = body_start;
+                    return Ok(Some(RequestFraming::Fixed(content_size)));
+                }
                 if content_size > 0 {
                     let body: &mut Vec<u8> = request.get_mut_body();
                     body.clear();
@@ -1064,9 +1007,16 @@ impl Stream {
                     *leftover_end = 0;
                     return_read_buffer(mem::take(leftover));
                 }
-                Some(Ok(()))
+                Ok(Some(RequestFraming::Fixed(0)))
             }
-            Ok(Some((RequestFraming::Chunked, _, _, _, _))) | Ok(None) => None,
+            Some((RequestFraming::Chunked, consumed, t_start, t_end, keep_alive)) => {
+                *line_target_start = t_start;
+                *line_target_end = t_end;
+                *parsed_keep_alive = Some(keep_alive);
+                *leftover_start = start + consumed;
+                Ok(Some(RequestFraming::Chunked))
+            }
+            None => Ok(None),
         }
     }
 
@@ -1092,12 +1042,16 @@ impl Stream {
         if self.get_closed() {
             return Err(RequestError::ServerClosedConnection(HttpStatus::BadRequest));
         }
-        if let Some(result) = self.try_fill_http_from_leftover(request) {
-            return result;
-        }
+        let pre_parsed_framing: Option<RequestFraming> =
+            match self.try_fill_http_from_leftover(request)? {
+                Some(RequestFraming::Fixed(0)) => return Ok(()),
+                other => other,
+            };
         let timeout_ms: u64 = self.get_request_config().get_read_timeout_ms();
         if timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
-            return self.fill_http_from_stream(request).await;
+            return self
+                .fill_http_from_stream(request, pre_parsed_framing)
+                .await;
         }
         let duration: Duration = Duration::from_millis(timeout_ms);
         let mut timer_slot: Option<Pin<Box<Sleep>>> = {
@@ -1108,7 +1062,8 @@ impl Stream {
             }
         };
         let outcome: Option<Result<(), RequestError>> = {
-            let mut reading: Pin<&mut _> = pin!(self.fill_http_from_stream(request));
+            let mut reading: Pin<&mut _> =
+                pin!(self.fill_http_from_stream(request, pre_parsed_framing));
             poll_with_timeout(reading.as_mut(), &mut timer_slot, duration).await
         };
         let Stream { read_timer, .. } = self;

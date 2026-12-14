@@ -640,18 +640,12 @@ impl BodyPart {
             return self.get_headers().get(key_ref);
         }
         if bytes.len() <= 64 {
-            let mut stack_buf: [MaybeUninit<u8>; 64] = [const { MaybeUninit::uninit() }; 64];
-            for (idx, &byte) in bytes.iter().enumerate() {
-                stack_buf[idx].write(byte.to_ascii_lowercase());
+            let mut stack_buf: StackBuf<u8, 64> = StackBuf::new();
+            for &byte in bytes {
+                let _: Result<(), u8> = stack_buf.try_push(byte.to_ascii_lowercase());
             }
-            // SAFETY: Replacing ASCII uppercase bytes with ASCII lowercase preserves UTF-8 validity,
-            // and `0..bytes.len()` were all initialized above.
-            let lower: &str = unsafe {
-                from_utf8_unchecked(slice::from_raw_parts(
-                    stack_buf.as_ptr().cast::<u8>(),
-                    bytes.len(),
-                ))
-            };
+            // SAFETY: Replacing ASCII uppercase bytes with ASCII lowercase preserves UTF-8 validity.
+            let lower: &str = unsafe { from_utf8_unchecked(stack_buf.as_slice()) };
             return self.get_headers().get(lower);
         }
         self.get_headers().get(&key_ref.to_ascii_lowercase())

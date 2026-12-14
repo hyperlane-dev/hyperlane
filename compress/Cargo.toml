@@ -16,3 +16,4 @@ exclude.workspace = true
 brotli = { workspace = true }
 flate2 = { workspace = true }
 twox-hash = { workspace = true }
+raw-ptr-cast = { workspace = true }

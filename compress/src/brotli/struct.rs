@@ -6,7 +6,7 @@ pub(crate) struct PooledSlice<T>(pub(crate) Vec<T>);
 /// Borrowed Brotli encoder allocator backed by a stable thread-local buffer pool pointer.
 pub(crate) struct BrotliPoolPtr {
     /// Non-null pointer to the exclusively borrowed thread-local [`BrotliBufferPool`].
-    pub(crate) pool: *mut BrotliBufferPool,
+    pub(crate) pool: RawPtr<BrotliBufferPool>,
 }
 
 /// Borrowed typed Brotli allocator backed by a single already-borrowed free-list.

@@ -130,7 +130,7 @@ impl From<usize> for &'static Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static Context {
-        unsafe { &*(address as *const Context) }
+        unsafe { ref_from_addr::<Context>(address) }
     }
 }
 
@@ -152,7 +152,7 @@ impl<'a> From<usize> for &'a mut Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'a mut Context {
-        unsafe { &mut *(address as *mut Context) }
+        unsafe { mut_from_addr::<Context>(address) }
     }
 }
 
@@ -169,7 +169,7 @@ impl From<&Context> for usize {
     /// - `usize` - The memory address of the `Context` instance.
     #[inline(always)]
     fn from(ctx: &Context) -> Self {
-        ctx as *const Context as usize
+        addr_from_ref(ctx)
     }
 }
 
@@ -186,35 +186,33 @@ impl From<&mut Context> for usize {
     /// - `usize` - The memory address of the `Context` instance.
     #[inline(always)]
     fn from(ctx: &mut Context) -> Self {
-        ctx as *mut Context as usize
+        addr_from_mut(ctx)
     }
 }
 
 /// Implementation of `AsRef` trait for `Context`.
 impl AsRef<Context> for Context {
-    /// Converts `&Context` to `&Context` via memory address conversion.
+    /// Returns a shared reference to the `Context` instance.
     ///
     /// # Returns
     ///
     /// - `&Self` - A reference to the `Context` instance.
     #[inline(always)]
     fn as_ref(&self) -> &Self {
-        let address: usize = self.into();
-        address.into()
+        self
     }
 }
 
 /// Implementation of `AsMut` trait for `Context`.
 impl AsMut<Context> for Context {
-    /// Converts `&mut Context` to `&mut Context` via memory address conversion.
+    /// Returns a mutable reference to the `Context` instance.
     ///
     /// # Returns
     ///
     /// - `&mut Self` - A mutable reference to the `Context` instance.
     #[inline(always)]
     fn as_mut(&mut self) -> &mut Self {
-        let address: usize = self.into();
-        address.into()
+        self
     }
 }
 
@@ -232,8 +230,7 @@ impl Lifetime for Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak(&self) -> &'static Self {
-        let address: usize = self.into();
-        address.into()
+        unsafe { extend_lifetime(self) }
     }
 
     /// Converts a reference to the context into a `'static` mutable reference.
@@ -248,8 +245,7 @@ impl Lifetime for Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak_mut(&self) -> &'static mut Self {
-        let address: usize = self.into();
-        address.into()
+        unsafe { extend_lifetime_mut_from_ref(self) }
     }
 }
 
@@ -388,7 +384,7 @@ impl Context {
     /// # Arguments
     ///
     /// - `&str` - Candidate external attribute key.
-    /// - `&'a mut [MaybeUninit<u8>; 128]` - Uninitialized stack buffer receiving `External("<key>")`.
+    /// - `&'a mut StackBuf<u8, 128>` - Uninitialized stack buffer receiving `External("<key>")`.
     ///
     /// # Returns
     ///
@@ -396,42 +392,25 @@ impl Context {
     #[inline(always)]
     fn try_format_plain_external_key<'a>(
         key: &str,
-        buf: &'a mut [MaybeUninit<u8>; 128],
+        buf: &'a mut StackBuf<u8, 128>,
     ) -> Option<&'a str> {
         let key_bytes: &[u8] = key.as_bytes();
-        let key_len: usize = key_bytes.len();
-        if key_len > EXTERNAL_ATTR_STACK_LIMIT {
+        if key_bytes.len() > EXTERNAL_ATTR_STACK_LIMIT {
             return None;
         }
-        let prefix_len: usize = EXTERNAL_ATTR_PREFIX.len();
-        let suffix_len: usize = EXTERNAL_ATTR_SUFFIX.len();
-        let total: usize = prefix_len + key_len + suffix_len;
-        // SAFETY: `key_len <= EXTERNAL_ATTR_STACK_LIMIT` guarantees `total <= 128`. Every copied
-        // byte is verified to be printable ASCII (`0x20..0x7f`) without `"` or `\`, so `0..total`
-        // is fully initialized and valid UTF-8.
-        unsafe {
-            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
-            let key_dst: *mut u8 = dst.add(prefix_len);
-            let mut idx: usize = 0;
-            while idx < key_len {
-                let byte: u8 = *key_bytes.get_unchecked(idx);
-                if !(0x20..0x7f).contains(&byte)
-                    || byte == EXTERNAL_ATTR_QUOTE
-                    || byte == EXTERNAL_ATTR_BACKSLASH
-                {
-                    return None;
-                }
-                *key_dst.add(idx) = byte;
-                idx += 1;
+        for &b in key_bytes {
+            if !(0x20..0x7f).contains(&b)
+                || b == EXTERNAL_ATTR_QUOTE
+                || b == EXTERNAL_ATTR_BACKSLASH
+            {
+                return None;
             }
-            ptr::copy_nonoverlapping(EXTERNAL_ATTR_PREFIX.as_ptr(), dst, prefix_len);
-            ptr::copy_nonoverlapping(
-                EXTERNAL_ATTR_SUFFIX.as_ptr(),
-                key_dst.add(key_len),
-                suffix_len,
-            );
-            Some(from_utf8_unchecked(slice::from_raw_parts(dst, total)))
         }
+        let _: bool = buf.try_extend_from_slice(EXTERNAL_ATTR_PREFIX);
+        let _: bool = buf.try_extend_from_slice(key_bytes);
+        let _: bool = buf.try_extend_from_slice(EXTERNAL_ATTR_SUFFIX);
+        // SAFETY: Prefix, suffix, and every validated byte in `key_bytes` are printable ASCII.
+        Some(unsafe { from_utf8_unchecked(buf.as_slice()) })
     }
 
     /// Returns the static map key for an internal framework attribute.
@@ -470,7 +449,7 @@ impl Context {
             return None;
         }
         let key: &str = key.as_ref();
-        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        let mut stack_buf: StackBuf<u8, 128> = StackBuf::new();
         if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
             return self
                 .get_attributes()
@@ -505,12 +484,8 @@ impl Context {
             let target: Option<&String> = self.get_request_target_ref();
             return match target {
                 Some(target) => {
-                    // The target is held as a plain string, so it is boxed
-                    // here to take the same downcast the map takes. This path
-                    // is not on the request path: the framework stores and
-                    // reads the target through its own field.
-                    let value: ArcAnySendSync = Arc::new(target.clone());
-                    value.downcast_ref::<V>().cloned()
+                    let any_target: &dyn Any = target;
+                    any_target.downcast_ref::<V>().cloned()
                 }
                 None => None,
             };
@@ -518,7 +493,7 @@ impl Context {
         if self.get_attributes().is_empty() {
             return None;
         }
-        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        let mut stack_buf: StackBuf<u8, 128> = StackBuf::new();
         if let Some(formatted) = Self::try_format_plain_external_key(key, &mut stack_buf) {
             return self
                 .get_attributes()
@@ -571,7 +546,7 @@ impl Context {
         V: AnySendSyncClone,
     {
         let key_str: &str = key.as_ref();
-        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        let mut stack_buf: StackBuf<u8, 128> = StackBuf::new();
         if let Some(formatted) = Self::try_format_plain_external_key(key_str, &mut stack_buf) {
             let attrs: &mut ThreadSafeAttributeStore = self.get_mut_attributes();
             if let Some(existing) = attrs.get_mut(formatted) {
@@ -617,7 +592,7 @@ impl Context {
         K: AsRef<str>,
     {
         let key_str: &str = key.as_ref();
-        let mut stack_buf: [MaybeUninit<u8>; 128] = [const { MaybeUninit::uninit() }; 128];
+        let mut stack_buf: StackBuf<u8, 128> = StackBuf::new();
         if let Some(formatted) = Self::try_format_plain_external_key(key_str, &mut stack_buf) {
             self.get_mut_attributes().remove(formatted);
             return self;

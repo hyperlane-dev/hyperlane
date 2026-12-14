@@ -1088,4 +1088,28 @@ fn test_request_reset_into_and_fast_header_parser_edges() {
         .insert(COOKIE.to_string(), VecDeque::from(["sid=42".to_string()]));
     assert_eq!(cookie_req.try_get_cookie_ref("sid"), Some("42"));
     assert_eq!(cookie_req.try_get_cookie_ref("missing"), None);
+    let long_dup_upper: String = format!("X-{}", "A".repeat(66));
+    let raw_dup_upper: String = format!(
+        "GET /dup HTTP/1.1\r\nHost: localhost\r\n{long_dup_upper}: first\r\n{long_dup_upper}: second\r\n\r\n"
+    );
+    req.reset_into(&mut local_pool);
+    line_buf.clear();
+    let _: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(
+            raw_dup_upper.as_bytes(),
+            &cfg,
+            &mut line_buf,
+            &mut local_pool,
+        )
+        .unwrap();
+    assert_eq!(
+        req.try_get_header(long_dup_upper.to_ascii_lowercase())
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut low_hdrs: RequestHeaders = hash_map_xx_hash3_64();
+    Request::insert_http_header(&mut low_hdrs, "x-low", "one");
+    Request::insert_http_header(&mut low_hdrs, "x-low", "two");
+    assert_eq!(low_hdrs.get("x-low").unwrap().len(), 2);
 }
