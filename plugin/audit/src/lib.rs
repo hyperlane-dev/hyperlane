@@ -30,8 +30,6 @@ use std::arch::{
 
 use std::{
     collections::VecDeque,
-    mem::MaybeUninit,
-    slice::from_raw_parts,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -45,5 +43,6 @@ use {
         OPTIONS, PATCH, POST, PUT, Request, ServerHook, Status, Stream, TRACE,
     },
     lombok_macros::*,
+    raw_ptr_cast::StackBuf,
     serde::{Deserialize, Serialize},
 };

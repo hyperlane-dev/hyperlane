@@ -18,4 +18,5 @@ hyperlane = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
+raw-ptr-cast = { workspace = true }
 lombok-macros = { workspace = true }

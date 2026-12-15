@@ -28,12 +28,14 @@ pub(crate) fn return_h3_buffer(mut buffer: Vec<u8>) {
         return;
     }
     buffer.clear();
-    H3_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
-        let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
-        if pool.len() < MAX_POOLED_H3_BUFFERS {
-            pool.push(buffer);
-        }
-    });
+    let _: Option<()> = H3_BUFFER_POOL
+        .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_H3_BUFFERS {
+                pool.push(buffer);
+            }
+        })
+        .ok();
 }
 
 /// Reports whether an HTTP/3 frame type is a reserved GREASE type (`0x1f * N + 0x21`).
@@ -111,6 +113,80 @@ pub(super) async fn drive_h3_uni_streams(connection: &Connection, control_state:
     .await;
 }
 
+/// Recycles a boxed HTTP/3 request slot back to worker-local pools.
+///
+/// # Arguments
+///
+/// - `Box<H3ReusableSlot>` - Heap-allocated slot to dismantle into worker pools.
+#[cold]
+pub(super) fn recycle_h3_slot(slot: Box<H3ReusableSlot>) {
+    let H3ReusableSlot {
+        ctx,
+        target,
+        stream,
+        huffman_name,
+        huffman_val,
+        recycled_headers,
+        read_timer: _,
+    } = *slot;
+    return_pooled_context(ctx);
+    return_target_buffer(target);
+    if !recycled_headers.is_empty() {
+        let _: Option<()> = PROTOCOL_HEADER_POOL
+            .try_with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+                let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+                for entry in recycled_headers {
+                    push_protocol_entry_to_pool(&mut pool_guard, entry);
+                }
+            })
+            .ok();
+    }
+    if let Some(stream) = stream {
+        H3StreamGuard::recycle_stream(stream);
+    }
+    return_h3_buffer(huffman_name);
+    return_h3_buffer(huffman_val);
+}
+
+/// Stores a finished HTTP/3 request slot in the connection-local cache or returns it to worker pools.
+///
+/// # Arguments
+///
+/// - `&mut Option<Box<H3ReusableSlot>>` - Single-slot connection-local cache.
+/// - `Box<H3ReusableSlot>` - Clean boxed slot returned by a completed request.
+#[inline(always)]
+fn store_or_recycle_h3_slot(cached: &mut Option<Box<H3ReusableSlot>>, slot: Box<H3ReusableSlot>) {
+    if cached.is_none() {
+        *cached = Some(slot);
+    } else {
+        recycle_h3_slot(slot);
+    }
+}
+
+/// Takes a reusable HTTP/3 request slot from the connection cache or builds one from worker pools.
+///
+/// # Arguments
+///
+/// - `&mut Option<Box<H3ReusableSlot>>` - Single-slot connection-local cache.
+///
+/// # Returns
+///
+/// - `Box<H3ReusableSlot>` - Pointer-sized reusable slot ready for one HTTP/3 request.
+#[inline(always)]
+fn take_h3_slot(cached: &mut Option<Box<H3ReusableSlot>>) -> Box<H3ReusableSlot> {
+    cached.take().unwrap_or_else(|| {
+        Box::new(H3ReusableSlot {
+            ctx: take_pooled_context(),
+            target: take_target_buffer(),
+            stream: None,
+            huffman_name: Vec::new(),
+            huffman_val: Vec::new(),
+            recycled_headers: Vec::new(),
+            read_timer: None,
+        })
+    })
+}
+
 /// Serves one QUIC connection speaking HTTP/3 until it closes.
 ///
 /// Opens the server unidirectional control stream with a pre-encoded empty
@@ -138,7 +214,13 @@ pub(crate) async fn serve_h3_connection(
         Err(_) => return,
     };
     let shared: &ConnectionShared = &env.shared;
-    let control_state: H3ControlState = H3ControlState::default();
+    let uni_connection: Connection = connection.clone();
+    let _uni_guard: H3UniTaskGuard = H3UniTaskGuard {
+        handle: spawn(async move {
+            let control_state: H3ControlState = H3ControlState::default();
+            drive_h3_uni_streams(&uni_connection, &control_state).await;
+        }),
+    };
     let slot0: Pin<&mut Option<_>> = pin!(None);
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
@@ -146,32 +228,34 @@ pub(crate) async fn serve_h3_connection(
     let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
     let mut active_mask: u8 = 0;
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
-    let mut uni_driver: Pin<&mut _> = pin!(drive_h3_uni_streams(&connection, &control_state));
+    let mut cached_slot: Option<Box<H3ReusableSlot>> = None;
     let mut accept_bi: Pin<&mut _> = pin!(connection.accept_bi());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
-        if Future::poll(uni_driver.as_mut(), cx).is_ready() {
-            return Poll::Ready(());
-        }
         loop {
             let mut pending_mask: u8 = active_mask;
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
                 let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
-                if slot
-                    .as_mut()
-                    .as_pin_mut()
-                    .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready())
-                {
+                let completed: Option<Box<H3ReusableSlot>> =
+                    slot.as_mut().as_pin_mut().and_then(|fut: Pin<&mut _>| {
+                        match Future::poll(fut, cx) {
+                            Poll::Ready(returned) => Some(returned),
+                            Poll::Pending => None,
+                        }
+                    });
+                if let Some(returned) = completed {
                     slot.set(None);
                     active_mask &= !(1u8 << idx);
+                    store_or_recycle_h3_slot(&mut cached_slot, returned);
                 }
             }
             let mut completed_reqs: usize = 0;
             if let Some(queue) = extra_reqs.as_mut() {
                 while !queue.is_empty() && completed_reqs < 64 {
                     match queue.poll_next_unpin(cx) {
-                        Poll::Ready(Some(_)) => {
+                        Poll::Ready(Some(returned)) => {
+                            store_or_recycle_h3_slot(&mut cached_slot, returned);
                             completed_reqs += 1;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
@@ -183,38 +267,41 @@ pub(crate) async fn serve_h3_connection(
                 match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
                         accept_bi.set(connection.accept_bi());
+                        let req_slot: Box<H3ReusableSlot> = take_h3_slot(&mut cached_slot);
                         if active_mask != 0x0F {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
-                            slot.set(Some(
-                                AssertUnwindSafe(h3_request_task(
-                                    shared,
-                                    peers,
-                                    &connection,
-                                    send,
-                                    recv,
-                                ))
-                                .catch_unwind(),
-                            ));
-                            let ready: bool = slot
+                            slot.set(Some(h3_request_task_with_slot(
+                                shared,
+                                peers,
+                                &connection,
+                                send,
+                                recv,
+                                req_slot,
+                            )));
+                            let completed: Option<Box<H3ReusableSlot>> = slot
                                 .as_mut()
                                 .as_pin_mut()
-                                .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready());
-                            if ready {
+                                .and_then(|fut: Pin<&mut _>| match Future::poll(fut, cx) {
+                                    Poll::Ready(returned) => Some(returned),
+                                    Poll::Pending => None,
+                                });
+                            if let Some(returned) = completed {
                                 slot.set(None);
+                                store_or_recycle_h3_slot(&mut cached_slot, returned);
                             } else {
                                 active_mask |= 1u8 << idx;
                             }
                         } else {
                             extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
-                                AssertUnwindSafe(h3_request_task(
+                                h3_request_task_with_slot(
                                     shared,
                                     peers,
                                     &connection,
                                     send,
                                     recv,
-                                ))
-                                .catch_unwind(),
+                                    req_slot,
+                                ),
                             );
                         }
                         accepted_bi += 1;
@@ -234,6 +321,9 @@ pub(crate) async fn serve_h3_connection(
         }
     })
     .await;
+    if let Some(slot) = cached_slot {
+        recycle_h3_slot(slot);
+    }
     let _: Option<SendStream> = control_stream.take();
 }
 
@@ -695,6 +785,7 @@ pub(super) async fn skip_h3_payload(
 /// # Returns
 ///
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - `None` if peer closed before sending headers.
+#[cfg(test)]
 pub(super) async fn read_h3_request_headers(
     connection: &Connection,
     recv: &mut RecvStream,
@@ -704,6 +795,51 @@ pub(super) async fn read_h3_request_headers(
     request: &mut Request,
     target: &mut String,
 ) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+    let mut huffman_name: Vec<u8> = Vec::new();
+    let mut huffman_val: Vec<u8> = Vec::new();
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    read_h3_request_headers_with_scratch(
+        connection,
+        recv,
+        buf,
+        pos,
+        config,
+        (request, target, &mut local_pool),
+        (&mut huffman_name, &mut huffman_val),
+    )
+    .await
+}
+
+/// Reads and decodes the initial HTTP/3 `HEADERS` frame using caller-owned Huffman scratch buffers.
+///
+/// # Arguments
+///
+/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&mut Vec<u8>` - The pooled read buffer.
+/// - `&mut usize` - Read cursor inside `buf`.
+/// - `&RequestConfig` - Security limits.
+/// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
+/// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
+///
+/// # Returns
+///
+/// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - `None` if peer closed before sending headers.
+pub(super) async fn read_h3_request_headers_with_scratch(
+    connection: &Connection,
+    recv: &mut RecvStream,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    config: &RequestConfig,
+    dest: H3DecodeDest<'_>,
+    huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+    let (request, target, local_pool): (
+        &mut Request,
+        &mut String,
+        &mut Vec<(String, VecDeque<String>)>,
+    ) = dest;
+    let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     let mut skipped_total: usize = 0;
     loop {
         compact_h3_buffer(buf, pos);
@@ -734,8 +870,12 @@ pub(super) async fn read_h3_request_headers(
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
         let payload_end: usize = *pos + payload_len;
-        let meta: H3DecodedRequestMeta =
-            decode_qpack_request(&buf[*pos..payload_end], config, request, target)?;
+        let meta: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+            &buf[*pos..payload_end],
+            config,
+            (request, target, local_pool),
+            (huffman_name, huffman_val),
+        )?;
         *pos = payload_end;
         return Ok(Some(meta));
     }
@@ -876,6 +1016,7 @@ pub(super) async fn collect_h3_data_frames(
 /// # Returns
 ///
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - Decoded head metadata, `None` on clean idle EOF, or error.
+#[cfg(test)]
 pub(super) async fn read_h3_request_headers_fast(
     connection: &Connection,
     recv: &mut RecvStream,
@@ -885,6 +1026,51 @@ pub(super) async fn read_h3_request_headers_fast(
     request: &mut Request,
     target: &mut String,
 ) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+    let mut huffman_name: Vec<u8> = Vec::new();
+    let mut huffman_val: Vec<u8> = Vec::new();
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    read_h3_request_headers_fast_with_scratch(
+        connection,
+        recv,
+        read_buf,
+        read_pos,
+        config,
+        (request, target, &mut local_pool),
+        (&mut huffman_name, &mut huffman_val),
+    )
+    .await
+}
+
+/// Attempts to decode an HTTP/3 request head directly from the first QUIC chunk using reusable scratch buffers.
+///
+/// # Arguments
+///
+/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&mut Option<Vec<u8>>` - Lazily-allocated pooled buffer populated only when trailing bytes or multi-chunk reads occur.
+/// - `&mut usize` - Read cursor inside the optional buffer.
+/// - `&RequestConfig` - Security limits.
+/// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
+/// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
+///
+/// # Returns
+///
+/// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - Decoded head metadata, `None` on clean idle EOF, or error.
+pub(super) async fn read_h3_request_headers_fast_with_scratch(
+    connection: &Connection,
+    recv: &mut RecvStream,
+    read_buf: &mut Option<Vec<u8>>,
+    read_pos: &mut usize,
+    config: &RequestConfig,
+    dest: H3DecodeDest<'_>,
+    huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+    let (request, target, local_pool): (
+        &mut Request,
+        &mut String,
+        &mut Vec<(String, VecDeque<String>)>,
+    ) = dest;
+    let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     let mut chunks: [Bytes; 2] = [Bytes::new(), Bytes::new()];
     let count: usize = match recv.read_chunks(&mut chunks).await {
         Ok(Some(count)) => count,
@@ -905,8 +1091,12 @@ pub(super) async fn read_h3_request_headers_fast(
         let header_start: usize = type_len + len_bytes;
         let frame_end: usize = header_start + payload_len;
         if frame_end <= bytes.len() {
-            let meta: H3DecodedRequestMeta =
-                decode_qpack_request(&bytes[header_start..frame_end], config, request, target)?;
+            let meta: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+                &bytes[header_start..frame_end],
+                config,
+                (request, target, local_pool),
+                (huffman_name, huffman_val),
+            )?;
             if frame_end < bytes.len() || count > 1 {
                 let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
                 if frame_end < bytes.len() {
@@ -926,7 +1116,40 @@ pub(super) async fn read_h3_request_headers_fast(
         buf.extend_from_slice(&chunks[1]);
     }
     *read_pos = 0;
-    read_h3_request_headers(connection, recv, buf, read_pos, config, request, target).await
+    read_h3_request_headers_with_scratch(
+        connection,
+        recv,
+        buf,
+        read_pos,
+        config,
+        (request, target, local_pool),
+        (huffman_name, huffman_val),
+    )
+    .await
+}
+
+/// Test helper running one HTTP/3 request task with a freshly taken reusable slot.
+///
+/// # Arguments
+///
+/// - `&ConnectionShared` - Shared server state, compiled pipeline and request limits.
+/// - `StreamPeers` - Local and remote addresses of the QUIC connection.
+/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
+/// - `SendStream` - The QUIC send stream for the response.
+/// - `RecvStream` - The QUIC receive stream for the request.
+#[cfg(test)]
+pub(crate) async fn h3_request_task(
+    shared: &ConnectionShared,
+    peers: StreamPeers,
+    connection: &Connection,
+    send_stream: SendStream,
+    recv_stream: RecvStream,
+) {
+    let mut cache: Option<Box<H3ReusableSlot>> = None;
+    let slot: Box<H3ReusableSlot> = take_h3_slot(&mut cache);
+    let returned: Box<H3ReusableSlot> =
+        h3_request_task_with_slot(shared, peers, connection, send_stream, recv_stream, slot).await;
+    recycle_h3_slot(returned);
 }
 
 /// Runs the framework lifecycle directly over one QUIC bidirectional stream speaking HTTP/3.
@@ -938,31 +1161,44 @@ pub(super) async fn read_h3_request_headers_fast(
 /// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
 /// - `SendStream` - The QUIC send stream for the response.
 /// - `RecvStream` - The QUIC receive stream for the request.
-pub(crate) async fn h3_request_task(
+/// - `Box<H3ReusableSlot>` - Pointer-sized reusable slot owning context, target, stream, and QPACK scratch.
+///
+/// # Returns
+///
+/// - `Box<H3ReusableSlot>` - Cleaned slot ready for immediate reuse on the connection.
+pub(crate) async fn h3_request_task_with_slot(
     shared: &ConnectionShared,
     peers: StreamPeers,
     connection: &Connection,
     mut send_stream: SendStream,
     mut recv_stream: RecvStream,
-) {
+    mut slot: Box<H3ReusableSlot>,
+) -> Box<H3ReusableSlot> {
     let server: &Server = &shared.server;
     let request_config: RequestConfig = shared.request_config;
     let mut read_buf: Option<Vec<u8>> = None;
     let mut read_pos: usize = 0;
-    let mut ctx: Context = take_pooled_context();
-    let mut target: String = take_target_buffer();
     let read_timeout_ms: u64 = request_config.get_read_timeout_ms();
     let max_body_size: usize = request_config.get_max_body_size();
     let read_result: Result<Option<H3DecodedRequestMeta>, RequestError> = {
+        let H3ReusableSlot {
+            ctx,
+            target,
+            huffman_name,
+            huffman_val,
+            recycled_headers,
+            read_timer,
+            ..
+        } = &mut *slot;
         let mut reading: Pin<&mut _> = pin!(async {
-            let Some(meta) = read_h3_request_headers_fast(
+            let Some(meta) = read_h3_request_headers_fast_with_scratch(
                 connection,
                 &mut recv_stream,
                 &mut read_buf,
                 &mut read_pos,
                 &request_config,
-                ctx.get_mut_request(),
-                &mut target,
+                (ctx.get_mut_request(), target, recycled_headers),
+                (huffman_name, huffman_val),
             )
             .await?
             else {
@@ -1011,8 +1247,9 @@ pub(crate) async fn h3_request_task(
         if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
             reading.await
         } else {
-            match poll_with_timeout_protocol(
+            match poll_with_reused_timeout(
                 reading.as_mut(),
+                read_timer,
                 Duration::from_millis(read_timeout_ms),
             )
             .await
@@ -1025,58 +1262,80 @@ pub(crate) async fn h3_request_task(
     if let Some(buf) = read_buf {
         return_h3_buffer(buf);
     }
+    if slot.huffman_name.capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        slot.huffman_name = Vec::new();
+    }
+    if slot.huffman_val.capacity() > MAX_POOLED_BUFFER_CAPACITY {
+        slot.huffman_val = Vec::new();
+    }
     let meta: H3DecodedRequestMeta = match read_result {
         Ok(Some(meta)) => {
             if let Some(declared) = meta.declared_content_length
-                && ctx.get_request().get_body().len() != declared
+                && slot.ctx.get_request().get_body().len() != declared
             {
                 let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
-                return_target_buffer(target);
-                h3_fail_request(
+                slot.target.clear();
+                Box::pin(h3_fail_request(
                     server,
                     request_config,
                     peers,
                     send_stream,
-                    &mut ctx,
+                    &mut slot,
                     HttpVersion::Http3,
                     RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()),
-                )
+                ))
                 .await;
-                return_pooled_context(ctx);
-                return;
+                let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+                return slot;
             }
             meta
         }
         Ok(None) => {
-            return_target_buffer(target);
-            return_pooled_context(ctx);
-            return;
+            slot.target.clear();
+            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+            return slot;
         }
         Err(error) => {
             let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
-            return_target_buffer(target);
-            h3_fail_request(
+            slot.target.clear();
+            Box::pin(h3_fail_request(
                 server,
                 request_config,
                 peers,
                 send_stream,
-                &mut ctx,
+                &mut slot,
                 HttpVersion::Http3,
                 error,
-            )
+            ))
             .await;
-            return_pooled_context(ctx);
-            return;
+            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+            return slot;
         }
     };
-    let mut stream_guard: H3StreamGuard =
-        H3StreamGuard::take(send_stream, peers, request_config, meta.is_head);
-    let stream: &mut Stream = stream_guard.stream_mut();
+    let target: String = mem::take(&mut slot.target);
+    let H3ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        recycled_headers: slot_header_pool,
+        ..
+    } = &mut *slot;
+    let stream: &mut Stream = H3StreamGuard::bind_slot(
+        stream_slot,
+        send_stream,
+        peers,
+        request_config,
+        meta.is_head,
+    );
     server
-        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
+        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, ctx, target)
         .await;
-    stream_guard.finish().await;
-    return_pooled_context(ctx);
+    H3StreamGuard::finish_bound(stream).await;
+    let mut reused_target: String = reset_protocol_slot_context(ctx, slot_header_pool)
+        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
+        .unwrap_or_default();
+    reused_target.clear();
+    slot.target = reused_target;
+    slot
 }
 
 /// Answers an HTTP/3 request that failed before a handler could run.
@@ -1087,7 +1346,7 @@ pub(crate) async fn h3_request_task(
 /// - `RequestConfig` - The parsing limits and read timeout.
 /// - `StreamPeers` - The connection's socket addresses.
 /// - `SendStream` - The QUIC send stream for the error response.
-/// - `&mut Context` - The context passed to error hooks.
+/// - `&mut H3ReusableSlot` - Reusable slot carrying context and stream storage.
 /// - `HttpVersion` - The real protocol version to stamp on the error context.
 /// - `RequestError` - The failure that stopped the request.
 #[cold]
@@ -1096,17 +1355,29 @@ pub(crate) async fn h3_fail_request(
     request_config: RequestConfig,
     peers: StreamPeers,
     send_stream: SendStream,
-    ctx: &mut Context,
+    slot: &mut H3ReusableSlot,
     version: HttpVersion,
     error: RequestError,
 ) {
+    let H3ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        ..
+    } = slot;
     ctx.get_mut_request().reset().set_version(version.clone());
     ctx.get_mut_response().reset().set_version(version.clone());
     ctx.clear_route_params();
     ctx.reset_request_attributes();
-    let mut stream_guard: H3StreamGuard =
-        H3StreamGuard::take(send_stream, peers, request_config, false);
-    let stream: &mut Stream = stream_guard.stream_mut();
-    reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
+    let stream: &mut Stream =
+        H3StreamGuard::bind_slot(stream_slot, send_stream, peers, request_config, false);
+    let _: Option<PanicData> = catch_connection_panic(reply_to_request_error(
+        server,
+        stream,
+        ctx,
+        &error,
+        Some(version),
+    ))
+    .await;
     let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+    H3StreamGuard::finish_bound(stream).await;
 }

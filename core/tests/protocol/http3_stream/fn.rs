@@ -802,6 +802,26 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
     }
     {
         let (mut cs, _cr): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+        cs.finish().unwrap();
+        let (ss, sr): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+        let mut oversized_slot: Box<H3ReusableSlot> = Box::new(H3ReusableSlot {
+            ctx: Context::default(),
+            target: String::new(),
+            stream: None,
+            huffman_name: Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 1),
+            huffman_val: Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 1),
+            recycled_headers: Vec::new(),
+            read_timer: None,
+        });
+        oversized_slot =
+            h3_request_task_with_slot(&env_low.shared, peers, &srv_conn, ss, sr, oversized_slot)
+                .await;
+        assert_eq!(oversized_slot.huffman_name.capacity(), 0);
+        assert_eq!(oversized_slot.huffman_val.capacity(), 0);
+        recycle_h3_slot(oversized_slot);
+    }
+    {
+        let (mut cs, _cr): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
         cs.write_all(&encode_h3_frame(0x21, b"g")).await.unwrap();
         cs.finish().unwrap();
         let (ss, sr): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
@@ -1553,8 +1573,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
     let g_mismatch: H3StreamGuard = H3StreamGuard::take(ss_m, peers, cfg_alt, false);
     g_mismatch.finish().await;
     let (ss_r, _cr_r): (SendStream, RecvStream) = open_pair(&cl_conn, &srv_conn).await;
-    let mut g_reuse: H3StreamGuard =
-        H3StreamGuard::take(ss_r, peers, RequestConfig::default(), false);
+    let mut g_reuse: H3StreamGuard = H3StreamGuard::take(ss_r, peers, cfg_alt, false);
     let _: &mut Stream = g_reuse.stream_mut();
     g_reuse.finish().await;
     cl_ep.close(VarInt::from_u32(0), b"done");
@@ -1669,6 +1688,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
         .unwrap();
         let got: Vec<u8> = reader.await.unwrap();
         assert!(got.len() > 64);
+        tr.state.mark_finished();
     }
     {
         let (ss, mut cr): (SendStream, RecvStream) = open_pair(&s_cl_conn, &s_srv_conn).await;
@@ -1707,6 +1727,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
         .unwrap();
         let got: Vec<u8> = reader.await.unwrap();
         assert!(got.len() > 64);
+        tr.state.mark_finished();
     }
     s_cl_ep.close(VarInt::from_u32(0), b"done");
     s_srv_ep.close(VarInt::from_u32(0), b"done");

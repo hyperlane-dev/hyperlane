@@ -102,22 +102,63 @@ fn build_huffman_tables() -> Vec<[u16; 256]> {
 /// # Returns
 ///
 /// - `Result<(), RequestError>` - `Ok(())` on valid Huffman input, or bad request.
+#[cfg(test)]
 pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), RequestError> {
+    decode_huffman_with_tables(input, out, huffman_tables())
+}
+
+/// Decodes an RFC 7541 Huffman-encoded byte slice into `out` using a preloaded lookup table.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The Huffman-encoded bytes.
+/// - `&mut Vec<u8>` - Destination buffer cleared and filled with decoded bytes.
+/// - `&[[u16; 256]]` - Pre-fetched 8-bit Huffman decode tables.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` on valid Huffman input, or bad request.
+#[inline(always)]
+fn decode_huffman_with_tables(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    tables: &[[u16; 256]],
+) -> Result<(), RequestError> {
     out.clear();
-    if input.is_empty() {
+    let input_len: usize = input.len();
+    if input_len == 0 {
         return Ok(());
     }
-    let tables: &[[u16; 256]] = huffman_tables();
-    out.reserve((input.len() * 8) / 5 + 1);
+    let max_out: usize = (input_len * 8) / 5 + 2;
+    if out.capacity() < max_out {
+        out.reserve(max_out);
+    }
+    let dst: *mut u8 = out.as_mut_ptr();
+    let mut out_len: usize = 0;
     let mut bits: u64 = 0;
     let mut avail: u32 = 0;
     let mut pos: usize = 0;
     let mut table_idx: usize = 0;
     loop {
-        while avail <= 56 && pos < input.len() {
-            bits |= (input[pos] as u64) << (56 - avail);
-            avail += 8;
-            pos += 1;
+        if avail == 0 && pos + 8 <= input_len {
+            bits = u64::from_be_bytes([
+                input[pos],
+                input[pos + 1],
+                input[pos + 2],
+                input[pos + 3],
+                input[pos + 4],
+                input[pos + 5],
+                input[pos + 6],
+                input[pos + 7],
+            ]);
+            avail = 64;
+            pos += 8;
+        } else {
+            while avail <= 56 && pos < input_len {
+                bits |= (input[pos] as u64) << (56 - avail);
+                avail += 8;
+                pos += 1;
+            }
         }
         if avail == 0 {
             break;
@@ -137,9 +178,17 @@ pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), Requ
                 if (bits & pad_mask) != pad_mask {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
+                // SAFETY: Every byte in `0..out_len` was initialized below `max_out <= out.capacity()`.
+                unsafe {
+                    out.set_len(out_len);
+                }
                 return Ok(());
             }
-            out.push(entry as u8);
+            // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len < (input_len * 8) / 5 + 2 <= out.capacity()`.
+            unsafe {
+                ptr::write(dst.add(out_len), entry as u8);
+            }
+            out_len += 1;
             bits <<= consumed;
             avail -= consumed;
             table_idx = 0;
@@ -147,6 +196,10 @@ pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), Requ
             if avail < 8 {
                 if table_idx != 0 {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                // SAFETY: Every byte in `0..out_len` was initialized below `max_out <= out.capacity()`.
+                unsafe {
+                    out.set_len(out_len);
                 }
                 return Ok(());
             }
@@ -157,6 +210,10 @@ pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), Requ
     }
     if table_idx != 0 {
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    // SAFETY: Every byte in `0..out_len` was initialized below `max_out <= out.capacity()`.
+    unsafe {
+        out.set_len(out_len);
     }
     Ok(())
 }
@@ -287,13 +344,14 @@ fn encode_prefix_int(flags: u8, prefix_bits: u8, mut val: u64, out: &mut Vec<u8>
     out.push(val as u8);
 }
 
-/// Decodes a QPACK string literal (raw or Huffman) into a slice or lazily-borrowed scratch buffer.
+/// Decodes a QPACK string literal (raw or Huffman) into a slice or reusable scratch buffer.
 ///
 /// # Arguments
 ///
 /// - `&'a [u8]` - Input slice starting at the string length prefix byte.
 /// - `u8` - Number of length prefix bits (`7` for 8-bit string, `3` for literal name).
-/// - `&mut Option<Vec<u8>>` - Lazy scratch buffer taken from the pool only when Huffman-encoded.
+/// - `&mut Vec<u8>` - Reusable scratch buffer populated only when Huffman-encoded.
+/// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman table reference.
 ///
 /// # Returns
 ///
@@ -302,7 +360,8 @@ fn encode_prefix_int(flags: u8, prefix_bits: u8, mut val: u64, out: &mut Vec<u8>
 fn decode_qpack_string<'a>(
     buf: &'a [u8],
     prefix_bits: u8,
-    scratch: &mut Option<Vec<u8>>,
+    scratch: &mut Vec<u8>,
+    tables_cache: &mut Option<&'static [[u16; 256]]>,
 ) -> Result<(&'a [u8], bool, usize), RequestError> {
     let first: u8 = *buf
         .first()
@@ -319,8 +378,8 @@ fn decode_qpack_string<'a>(
         .get(int_bytes..end)
         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
     if is_huffman {
-        let scratch_buf: &mut Vec<u8> = scratch.get_or_insert_with(take_h3_buffer);
-        decode_huffman(raw, scratch_buf)?;
+        let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+        decode_huffman_with_tables(raw, scratch, tables)?;
         Ok((&[], true, end))
     } else {
         Ok((raw, false, end))
@@ -352,6 +411,8 @@ fn validate_h3_header_name(bytes: &[u8]) -> Result<&str, RequestError> {
 
 /// Validates a decoded header value (no NUL/CR/LF/control bytes except HTAB).
 ///
+/// Uses an 8-byte SWAR ASCII fast path to avoid redundant UTF-8 scans on printable ASCII values.
+///
 /// # Arguments
 ///
 /// - `&[u8]` - The field value bytes.
@@ -361,12 +422,46 @@ fn validate_h3_header_name(bytes: &[u8]) -> Result<&str, RequestError> {
 /// - `Result<&str, RequestError>` - The validated UTF-8 header value.
 #[inline(always)]
 fn validate_h3_header_value(bytes: &[u8]) -> Result<&str, RequestError> {
-    for &byte in bytes {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    while idx + 8 <= len {
+        let word: u64 = u64::from_ne_bytes([
+            bytes[idx],
+            bytes[idx + 1],
+            bytes[idx + 2],
+            bytes[idx + 3],
+            bytes[idx + 4],
+            bytes[idx + 5],
+            bytes[idx + 6],
+            bytes[idx + 7],
+        ]);
+        let mut bad_mask: u64 = word & PROTOCOL_SWAR_HI_BITS;
+        bad_mask |= word.wrapping_sub(PROTOCOL_SWAR_SPACES) & !word & PROTOCOL_SWAR_HI_BITS;
+        let xored_del: u64 = word ^ PROTOCOL_SWAR_DEL_MASK;
+        bad_mask |=
+            xored_del.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored_del & PROTOCOL_SWAR_HI_BITS;
+        if bad_mask != 0 {
+            break;
+        }
+        idx += 8;
+    }
+    let mut has_non_ascii: bool = false;
+    while idx < len {
+        let byte: u8 = bytes[idx];
         if (byte < 0x20 && byte != b'\t') || byte == 0x7f {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
+        if byte >= 0x80 {
+            has_non_ascii = true;
+        }
+        idx += 1;
     }
-    from_utf8(bytes).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))
+    if has_non_ascii {
+        from_utf8(bytes).map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))
+    } else {
+        // SAFETY: Every byte in `bytes` was verified to be ASCII (`< 0x80`), which is valid UTF-8.
+        Ok(unsafe { from_utf8_unchecked(bytes) })
+    }
 }
 
 /// Checks whether a header value carries the `100-continue` expectation token.
@@ -397,72 +492,71 @@ fn value_has_continue_expectation(value: &str) -> bool {
 /// # Returns
 ///
 /// - `Result<H3DecodedRequestMeta, RequestError>` - Extracted framing metadata or protocol error.
+#[cfg(test)]
 pub(crate) fn decode_qpack_request(
     payload: &[u8],
     config: &RequestConfig,
     request: &mut Request,
     target: &mut String,
 ) -> Result<H3DecodedRequestMeta, RequestError> {
-    let mut name_scratch: Option<Vec<u8>> = None;
-    let mut val_scratch: Option<Vec<u8>> = None;
-    let result: Result<H3DecodedRequestMeta, RequestError> = decode_qpack_request_inner(
+    let mut name_scratch: Vec<u8> = Vec::new();
+    let mut val_scratch: Vec<u8> = Vec::new();
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    decode_qpack_request_with_scratch(
         payload,
         config,
-        request,
-        target,
-        &mut name_scratch,
-        &mut val_scratch,
-    );
-    if let Some(buf) = name_scratch {
-        return_h3_buffer(buf);
-    }
-    if let Some(buf) = val_scratch {
-        return_h3_buffer(buf);
-    }
-    result
+        (request, target, &mut local_pool),
+        (&mut name_scratch, &mut val_scratch),
+    )
 }
 
-/// Inner QPACK request decoder borrowing optional lazy Huffman scratch buffers.
+/// Decodes a QPACK request header block using caller-owned reusable scratch buffers and local header pool.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - The `HEADERS` frame payload bytes.
 /// - `&RequestConfig` - Security limits for path, headers and body size.
-/// - `&mut Request` - The pooled framework request to populate in place.
-/// - `&mut String` - The pooled target buffer to populate with the raw `:path`.
-/// - `&mut Option<Vec<u8>>` - Lazy Huffman name scratch buffer.
-/// - `&mut Option<Vec<u8>>` - Lazy Huffman value scratch buffer.
+/// - `H3DecodeDest<'_>` - Destination request, target buffer, and connection-local header pool.
+/// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable Huffman name and value scratch buffers.
 ///
 /// # Returns
 ///
 /// - `Result<H3DecodedRequestMeta, RequestError>` - Extracted framing metadata or protocol error.
-fn decode_qpack_request_inner(
+pub(crate) fn decode_qpack_request_with_scratch(
     payload: &[u8],
     config: &RequestConfig,
-    request: &mut Request,
-    target: &mut String,
-    name_scratch: &mut Option<Vec<u8>>,
-    val_scratch: &mut Option<Vec<u8>>,
+    dest: H3DecodeDest<'_>,
+    huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
 ) -> Result<H3DecodedRequestMeta, RequestError> {
+    let (request, target, local_pool): (
+        &mut Request,
+        &mut String,
+        &mut Vec<(String, VecDeque<String>)>,
+    ) = dest;
+    let (name_scratch, val_scratch): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     if payload.len() < 2 {
+        drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
     let (ric, ric_len): (u64, usize) = decode_prefix_int(payload, 8)?;
     if ric != 0 {
+        drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
     let (delta_base, base_len): (u64, usize) = decode_prefix_int(&payload[ric_len..], 7)?;
     if delta_base != 0 || payload[ric_len] & 0x80 != 0 {
+        drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
     let mut pos: usize = ric_len + base_len;
-    let needs_reset: bool = !request.get_path().is_empty()
-        || !request.get_host().is_empty()
-        || !request.get_headers().is_empty()
-        || !request.get_querys().is_empty()
-        || !request.get_body().is_empty();
-    if needs_reset {
-        request.reset();
+    if !request.get_querys().is_empty() {
+        drain_protocol_headers_to_pool(request.get_mut_querys(), local_pool);
+    }
+    if !request.get_body().is_empty() {
+        request.get_mut_body().clear();
+    }
+    if request.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS {
+        drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
     }
     request.set_version(HttpVersion::Http3);
     target.clear();
@@ -484,8 +578,15 @@ fn decode_qpack_request_inner(
     let mut expect_continue: bool = false;
     let mut seen_regular_header: bool = false;
     let mut header_count: usize = 0;
-    PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
-        let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+    let mut tables_cache: Option<&'static [[u16; 256]]> = None;
+    let prev_len: usize = request.get_headers().len();
+    let reuse_headers: bool = prev_len > 0;
+    let mut touched_mask: u32 = 0;
+    let mut new_stack: [Option<(String, VecDeque<String>)>; 4] = [None, None, None, None];
+    let mut new_len: usize = 0;
+    let mut new_overflow: Option<Vec<(String, VecDeque<String>)>> = None;
+    let mut header_seen_mask: u64 = 0;
+    let loop_res: Result<(), RequestError> = (|| -> Result<(), RequestError> {
         while pos < payload.len() {
             let first: u8 = payload[pos];
             let is_static_indexed: bool = (first & 0x80) != 0;
@@ -510,10 +611,10 @@ fn decode_qpack_request_inner(
                     .and_then(|idx: usize| QPACK_STATIC_TABLE.get(idx))
                     .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
                 let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                    decode_qpack_string(&payload[pos..], 7, val_scratch)?;
+                    decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
                 pos += val_consumed;
                 let val_bytes: &[u8] = if used_scratch {
-                    val_scratch.as_deref().unwrap_or(&[])
+                    val_scratch.as_slice()
                 } else {
                     raw_val
                 };
@@ -521,18 +622,18 @@ fn decode_qpack_request_inner(
                 (static_name, val_str)
             } else if (first & 0x20) != 0 {
                 let (raw_name, used_name_scratch, name_consumed): (&[u8], bool, usize) =
-                    decode_qpack_string(&payload[pos..], 3, name_scratch)?;
+                    decode_qpack_string(&payload[pos..], 3, name_scratch, &mut tables_cache)?;
                 pos += name_consumed;
                 let name_bytes: &[u8] = if used_name_scratch {
-                    name_scratch.as_deref().unwrap_or(&[])
+                    name_scratch.as_slice()
                 } else {
                     raw_name
                 };
                 let (raw_val, used_val_scratch, val_consumed): (&[u8], bool, usize) =
-                    decode_qpack_string(&payload[pos..], 7, val_scratch)?;
+                    decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
                 pos += val_consumed;
                 let val_bytes: &[u8] = if used_val_scratch {
-                    val_scratch.as_deref().unwrap_or(&[])
+                    val_scratch.as_slice()
                 } else {
                     raw_val
                 };
@@ -674,108 +775,136 @@ fn decode_qpack_request_inner(
                 }
                 _ => {}
             }
-            insert_pooled_map_entry(
-                request.get_mut_headers(),
-                &mut pool_guard,
-                name_slice,
-                val_slice,
-            );
-        }
-        let method: Method = method.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-        let scheme_str: Option<&str> = scheme.or(scheme_owned.as_deref());
-        if method == Method::Connect {
-            if has_path || scheme_str.is_some() || !has_authority {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            target.push_str(DEFAULT_HTTP_PATH);
-        } else {
-            let scheme_ok: bool = if scheme.is_some() {
-                has_path
+            if reuse_headers {
+                if !try_update_reused_protocol_header(
+                    request.get_mut_headers(),
+                    &mut touched_mask,
+                    name_slice,
+                    val_slice,
+                ) {
+                    stage_new_protocol_header(
+                        &mut new_stack,
+                        &mut new_len,
+                        &mut new_overflow,
+                        local_pool,
+                        name_slice,
+                        val_slice,
+                    );
+                }
             } else {
-                let scheme_value: &str =
-                    scheme_str.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-                let scheme_bytes: &[u8] = scheme_value.as_bytes();
-                let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
-                    && scheme_bytes.iter().all(|byte: &u8| {
-                        byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte)
-                    });
-                has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok()
-            };
-            if !scheme_ok {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            if (!target.starts_with(DEFAULT_HTTP_PATH)
-                && !(target == "*" && method == Method::Options))
-                || target.contains(HASH)
-            {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                insert_pooled_map_entry(
+                    request.get_mut_headers(),
+                    local_pool,
+                    &mut header_seen_mask,
+                    name_slice,
+                    val_slice,
+                );
             }
         }
-        let max_path_size: usize = config.get_max_path_size();
-        if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
-            return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
-        }
-        let auth_str: Option<&str> = if has_authority {
-            match authority_owned.as_deref() {
-                Some(owned) => Some(owned),
-                None => from_utf8(authority_buf.as_slice()).ok(),
-            }
-        } else {
-            None
-        };
-        let host_str: Option<&str> = if has_host {
-            match host_owned.as_deref() {
-                Some(owned) => Some(owned),
-                None => from_utf8(host_buf.as_slice()).ok(),
-            }
-        } else {
-            None
-        };
-        let effective_authority: &str = auth_str
-            .or(host_str)
-            .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-        if !is_valid_authority_value(effective_authority) {
+        Ok(())
+    })();
+    if let Err(error) = loop_res {
+        drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
+        return Err(error);
+    }
+    if reuse_headers {
+        finalize_reused_protocol_headers(
+            request.get_mut_headers(),
+            touched_mask,
+            prev_len,
+            &mut new_stack,
+            new_len,
+            new_overflow,
+            local_pool,
+        );
+    }
+    let method: Method = method.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let scheme_str: Option<&str> = scheme.or(scheme_owned.as_deref());
+    if method == Method::Connect {
+        if has_path || scheme_str.is_some() || !has_authority {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
-        if let (Some(auth), Some(host)) = (auth_str, host_str)
-            && !same_authority(auth, host, scheme_str)
+        target.push_str(DEFAULT_HTTP_PATH);
+    } else {
+        let scheme_ok: bool = if scheme.is_some() {
+            has_path
+        } else {
+            let scheme_value: &str =
+                scheme_str.ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+            let scheme_bytes: &[u8] = scheme_value.as_bytes();
+            let scheme_valid: bool = scheme_bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                && scheme_bytes.iter().all(|byte: &u8| {
+                    byte.is_ascii_alphanumeric() || H3_SCHEME_PUNCTUATION.contains(byte)
+                });
+            has_path && scheme_valid && scheme_value.parse::<Scheme>().is_ok()
+        };
+        if !scheme_ok {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        if (!target.starts_with(DEFAULT_HTTP_PATH) && !(target == "*" && method == Method::Options))
+            || target.contains(HASH)
         {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
-        let host_out: &mut String = request.get_mut_host();
+    }
+    let max_path_size: usize = config.get_max_path_size();
+    if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
+        return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
+    }
+    let auth_str: Option<&str> = if has_authority {
+        Some(match authority_owned.as_deref() {
+            Some(owned) => owned,
+            // SAFETY: `authority_buf` was copied directly from validated UTF-8 `val_slice`.
+            None => unsafe { from_utf8_unchecked(authority_buf.as_slice()) },
+        })
+    } else {
+        None
+    };
+    let host_str: Option<&str> = if has_host {
+        Some(match host_owned.as_deref() {
+            Some(owned) => owned,
+            // SAFETY: `host_buf` was copied directly from validated UTF-8 `val_slice`.
+            None => unsafe { from_utf8_unchecked(host_buf.as_slice()) },
+        })
+    } else {
+        None
+    };
+    let effective_authority: &str = auth_str
+        .or(host_str)
+        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    if !is_valid_authority_value(effective_authority) {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    if let (Some(auth), Some(host)) = (auth_str, host_str)
+        && auth != host
+        && !same_authority(auth, host, scheme_str)
+    {
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    }
+    let host_out: &mut String = request.get_mut_host();
+    if host_out.as_str() != effective_authority {
         host_out.clear();
         host_out.push_str(effective_authority);
-        let path_str: &str = target.as_str();
-        let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
-            Some(q) => (&path_str[..q], &path_str[q + 1..]),
-            None => (path_str, EMPTY_STR),
-        };
-        request.get_mut_path().push_str(clean_path);
-        if !query_str.is_empty() {
-            let querys: &mut RequestQuerys = request.get_mut_querys();
-            let mut param_count: usize = 0;
-            for pair in query_str.split(AND) {
-                if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
-                    break;
-                }
-                if let Some((k, v)) = pair.split_once(EQUAL) {
-                    if !k.is_empty() {
-                        param_count += 1;
-                        insert_pooled_map_entry(querys, &mut pool_guard, k, v);
-                    }
-                } else if !pair.is_empty() {
-                    param_count += 1;
-                    insert_pooled_empty_query_entry(querys, &mut pool_guard, pair);
-                }
-            }
-        }
-        let is_head: bool = method.is_head();
-        request.set_method(method);
-        Ok(H3DecodedRequestMeta {
-            declared_content_length,
-            expect_continue: expect_continue && declared_content_length != Some(0),
-            is_head,
-        })
+    }
+    let path_str: &str = target.as_str();
+    let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
+        Some(q) => (&path_str[..q], &path_str[q + 1..]),
+        None => (path_str, EMPTY_STR),
+    };
+    let req_path: &mut String = request.get_mut_path();
+    if req_path.as_str() != clean_path {
+        req_path.clear();
+        req_path.push_str(clean_path);
+    }
+    if !query_str.is_empty() {
+        fill_request_querys_from_pool(query_str, request.get_mut_querys(), local_pool);
+    }
+    let is_head: bool = method.is_head();
+    request.set_method(method);
+    Ok(H3DecodedRequestMeta {
+        declared_content_length,
+        expect_continue: expect_continue && declared_content_length != Some(0),
+        is_head,
     })
 }
 

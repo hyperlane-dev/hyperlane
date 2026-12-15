@@ -96,6 +96,9 @@ pub(crate) const HTTP_BODY_READ_CHUNK_SIZE: usize = 64 * 1024;
 /// Maximum number of query parameters accepted per request unless limits are disabled.
 pub(crate) const HTTP_MAX_QUERY_PARAM_COUNT: usize = 1024;
 
+/// Maximum existing header count reused in place across consecutive keep-alive requests.
+pub(crate) const MAX_REUSED_HEADERS: usize = 16;
+
 /// Compile-time lookup table of valid RFC 9110 HTTP header token bytes.
 pub(crate) const HTTP_HEADER_TOKEN_TABLE: [bool; 256] = {
     let mut table: [bool; 256] = [false; 256];

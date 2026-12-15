@@ -640,6 +640,36 @@ impl Server {
         return_pooled_context(ctx);
     }
 
+    /// Runs task panic hooks for a multiplexed protocol request after a handler unwinds.
+    ///
+    /// Outlined behind `Box::pin` so panic-hook state does not inflate hot HTTP/2 and HTTP/3 futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The stream carrying the request.
+    /// - `&mut Context` - The context whose handler panicked.
+    /// - `PanicData` - Captured panic payload.
+    #[cold]
+    async fn run_protocol_panic_hooks(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        panic: PanicData,
+    ) {
+        let version: HttpVersion = ctx.get_request().get_version().clone();
+        ctx.set_task_panic(panic)
+            .get_mut_response()
+            .reset()
+            .set_version(version)
+            .set_status_code(HttpStatus::InternalServerError.code());
+        stream.set_closed(false);
+        for hook in self.get_task_panic().iter() {
+            if hook(stream, ctx).await.is_reject() {
+                break;
+            }
+        }
+    }
+
     /// Serves one request already populated in `ctx` over a multiplexed protocol stream.
     ///
     /// # Arguments
@@ -655,24 +685,10 @@ impl Server {
         ctx: &mut Context,
         target: String,
     ) {
-        let panicked: Option<PanicData> = catch_connection_panic(async {
-            let _keep_alive: bool = pipeline.run_request(stream, ctx, Some(target)).await;
-        })
-        .await;
-        let Some(panic) = panicked else {
-            return;
-        };
-        let version: HttpVersion = ctx.get_request().get_version().clone();
-        ctx.set_task_panic(panic)
-            .get_mut_response()
-            .reset()
-            .set_version(version)
-            .set_status_code(HttpStatus::InternalServerError.code());
-        stream.set_closed(false);
-        for hook in self.get_task_panic().iter() {
-            if hook(stream, ctx).await.is_reject() {
-                break;
-            }
+        let panicked: Option<PanicData> =
+            catch_connection_panic(pipeline.run_request(stream, ctx, Some(target))).await;
+        if let Some(panic) = panicked {
+            Box::pin(self.run_protocol_panic_hooks(stream, ctx, panic)).await;
         }
     }
 

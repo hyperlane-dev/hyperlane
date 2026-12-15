@@ -45,9 +45,9 @@ use std::{
     any::Any,
     cell::{RefCell, RefMut},
     cmp::Ordering,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
-    fmt,
+    fmt, fs,
     future::{Future, poll_fn},
     hash::{Hash, Hasher},
     io::{self, ErrorKind, IoSlice, IoSliceMut, Write, stderr, stdout},
@@ -58,7 +58,7 @@ use std::{
     panic::AssertUnwindSafe,
     pin::{Pin, pin},
     process::abort,
-    ptr, slice,
+    ptr,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
         self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
@@ -93,7 +93,7 @@ use {
     raw_ptr_cast::{
         InlineDropGuard, InlineStorage, RawPtr, StackBuf, addr_from_arc, addr_from_mut,
         addr_from_ref, clone_from_addr, extend_lifetime, extend_lifetime_mut_from_ref,
-        mut_from_addr, ref_from_addr,
+        mut_from_addr, ref_from_addr, uninit_slice_assume_init, uninit_slice_assume_init_mut,
     },
     regex::Regex,
     rustls::{
@@ -134,7 +134,7 @@ use {
             error::{RecvError, SendError},
         },
         task::{JoinError, JoinHandle, spawn_blocking},
-        time::{Sleep, error::Elapsed, sleep, timeout},
+        time::{Instant, Sleep, error::Elapsed, sleep, sleep_until, timeout},
     },
 };
 
@@ -156,9 +156,11 @@ use {
         pki_types::ServerName,
     },
     std::{
+        env::temp_dir,
         net::{IpAddr, UdpSocket},
         panic::catch_unwind,
         path::PathBuf,
+        process,
     },
     tokio::{
         io::{DuplexStream, duplex},
@@ -180,6 +182,7 @@ use {
     std::{
         net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
         os::fd::{AsRawFd, RawFd},
+        slice,
         sync::mpsc::{SyncSender, sync_channel},
         task::Wake,
     },

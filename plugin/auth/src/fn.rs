@@ -983,8 +983,8 @@ pub(crate) fn decode_base64_into_uninit(
 /// - `Option<usize>` - Number of bytes written, or `None` when input is malformed.
 #[inline]
 pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]) -> Option<usize> {
-    let uninit_out: &mut [MaybeUninit<u8>] =
-        unsafe { from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len()) };
+    // SAFETY: `decode_base64_into_uninit` only writes initialized `u8` values into `uninit_out`.
+    let uninit_out: &mut [MaybeUninit<u8>] = unsafe { slice_as_uninit_mut(out) };
     decode_base64_into_uninit(bytes, table, uninit_out)
 }
 

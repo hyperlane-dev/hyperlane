@@ -41,7 +41,6 @@ use std::{
     io::{self, Write},
     mem::MaybeUninit,
     pin::Pin,
-    slice::{from_raw_parts, from_raw_parts_mut},
     str::from_utf8,
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -54,6 +53,7 @@ use {
         hash_map_xx_hash3_64, hash_set_xx_hash3_64,
     },
     lombok_macros::*,
+    raw_ptr_cast::{slice_as_uninit_mut, uninit_slice_assume_init},
     serde::{
         Deserialize, Deserializer, Serialize, Serializer,
         de::{self, MapAccess, Visitor},

@@ -118,12 +118,14 @@ pub(crate) fn return_compress_buffer(mut buf: Vec<u8>) {
         return;
     }
     buf.clear();
-    COMPRESS_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
-        let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
-        if pool.len() < B_16 {
-            pool.push(buf);
-        }
-    });
+    let _: Option<()> = COMPRESS_BODY_POOL
+        .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+            if pool.len() < B_16 {
+                pool.push(buf);
+            }
+        })
+        .ok();
 }
 
 /// Returns a header entry to the pool for reuse.
@@ -144,12 +146,14 @@ pub(crate) fn return_header_entry(entry: (String, VecDeque<String>)) {
     {
         return;
     }
-    HEADER_ENTRY_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
-        let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-        if pool.len() < MAX_POOLED_HEADER_ENTRIES {
-            pool.push(entry);
-        }
-    });
+    let _: Option<()> = HEADER_ENTRY_POOL
+        .try_with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+            let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_HEADER_ENTRIES {
+                pool.push(entry);
+            }
+        })
+        .ok();
 }
 
 /// Returns multiple header or query entries to the worker-local pool in a single lookup.
@@ -162,36 +166,38 @@ pub(crate) fn return_header_entries<I>(entries: I)
 where
     I: IntoIterator<Item = (String, VecDeque<String>)>,
 {
-    HEADER_ENTRY_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
-        let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-        let mut remaining: usize = MAX_POOLED_HEADER_ENTRIES.saturating_sub(pool.len());
-        if remaining == 0 {
-            return;
-        }
-        for entry in entries {
-            if entry.0.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY
-                || entry.1.capacity() > MAX_POOLED_HEADER_VALUE_CAPACITY
-            {
-                continue;
-            }
-            let values_ok: bool = if entry.1.len() == 1 {
-                entry.1[0].capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
-            } else {
-                !entry
-                    .1
-                    .iter()
-                    .any(|value: &String| value.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY)
-            };
-            if !values_ok {
-                continue;
-            }
-            pool.push(entry);
-            remaining -= 1;
+    let _: Option<()> = HEADER_ENTRY_POOL
+        .try_with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+            let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+            let mut remaining: usize = MAX_POOLED_HEADER_ENTRIES.saturating_sub(pool.len());
             if remaining == 0 {
-                break;
+                return;
             }
-        }
-    });
+            for entry in entries {
+                if entry.0.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY
+                    || entry.1.capacity() > MAX_POOLED_HEADER_VALUE_CAPACITY
+                {
+                    continue;
+                }
+                let values_ok: bool = if entry.1.len() == 1 {
+                    entry.1[0].capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
+                } else {
+                    !entry
+                        .1
+                        .iter()
+                        .any(|value: &String| value.capacity() > MAX_POOLED_HEADER_STRING_CAPACITY)
+                };
+                if !values_ok {
+                    continue;
+                }
+                pool.push(entry);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        })
+        .ok();
 }
 
 /// Polls a future once before lazily arming or reusing a connection-scoped sleep timer.
@@ -284,12 +290,14 @@ pub(crate) fn return_read_buffer(buffer: Vec<u8>) {
     if buffer.is_empty() || buffer.capacity() > MAX_POOLED_READ_BUFFER_SIZE {
         return;
     }
-    READ_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
-        let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
-        if pool.len() < MAX_POOLED_READ_BUFFERS {
-            pool.push(buffer);
-        }
-    });
+    let _: Option<()> = READ_BUFFER_POOL
+        .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_READ_BUFFERS {
+                pool.push(buffer);
+            }
+        })
+        .ok();
 }
 
 /// Validates an RFC 6455 Close control frame payload and returns the resulting request error.

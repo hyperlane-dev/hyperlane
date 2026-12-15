@@ -92,9 +92,8 @@ where
         }
         // SAFETY: Exactly `0..count` elements of `slices` were initialized above, and
         // `IoSliceMut` has no `Drop` implementation.
-        let slice_refs: &mut [IoSliceMut<'_>] = unsafe {
-            slice::from_raw_parts_mut(slices.as_mut_ptr().cast::<IoSliceMut<'_>>(), count)
-        };
+        let slice_refs: &mut [IoSliceMut<'_>] =
+            unsafe { uninit_slice_assume_init_mut(&mut slices, count) };
         let mut total: usize = 0;
         loop {
             match real_socket.poll_recv(cx, &mut slice_refs[total..], &mut metas[total..count]) {
@@ -355,7 +354,7 @@ pub(crate) fn create_quic_endpoint_set(
     bind_addr: SocketAddr,
 ) -> Result<QuicEndpointSet, Box<ServerError>> {
     let transport_config: Arc<TransportConfig> = build_quic_transport_config();
-    let workers: usize = Handle::current().metrics().num_workers();
+    let workers: usize = effective_worker_count(Handle::current().metrics().num_workers());
     if workers <= 1 {
         let domain: Domain = if bind_addr.is_ipv6() {
             Domain::IPV6

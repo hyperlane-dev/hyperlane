@@ -84,6 +84,20 @@ pub(crate) struct H2DirectTransport {
     pub(super) state: H2DirectState,
 }
 
+/// Heap-allocated reusable per-stream state kept to one pointer inside HTTP/2 request futures.
+pub(crate) struct H2ReusableSlot {
+    /// Pooled request/response context retained in place across requests on the connection.
+    pub(super) ctx: Context,
+    /// Pooled wire target buffer retained in place across requests on the connection.
+    pub(super) target: String,
+    /// Pooled HTTP/2 direct stream wrapper retained in place across requests on the connection.
+    pub(super) stream: Option<Stream>,
+    /// Connection-local header/query entry pool avoiding thread-local borrows per request.
+    pub(super) recycled_headers: Vec<(String, VecDeque<String>)>,
+    /// Reusable read-timeout sleep timer shared across requests on the connection.
+    pub(super) read_timer: Option<Pin<Box<Sleep>>>,
+}
+
 /// RAII guard borrowing a pooled boxed HTTP/2 `Stream` and returning it on drop.
 pub(crate) struct H2StreamGuard {
     /// Pooled HTTP/2 `Stream` released back to [`H2_STREAM_POOL`] on finish or drop.

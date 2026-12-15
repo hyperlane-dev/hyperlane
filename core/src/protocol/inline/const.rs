@@ -1,5 +1,5 @@
 /// Number of machine words reserved for stack-allocated inline hook futures.
-pub(crate) const INLINE_FUTURE_WORDS: usize = 96;
+pub(crate) const INLINE_FUTURE_WORDS: usize = 48;
 
 /// Maximum path segment count stored inline on the stack during trie route matching.
 pub(crate) const MAX_STACK_ROUTE_SEGS: usize = 16;

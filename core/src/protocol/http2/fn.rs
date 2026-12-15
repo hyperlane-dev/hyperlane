@@ -1,5 +1,73 @@
 use super::*;
 
+/// Recycles a boxed HTTP/2 request slot back to worker-local pools.
+///
+/// # Arguments
+///
+/// - `Box<H2ReusableSlot>` - Heap-allocated slot to dismantle into worker pools.
+#[cold]
+pub(super) fn recycle_h2_slot(slot: Box<H2ReusableSlot>) {
+    let H2ReusableSlot {
+        ctx,
+        target,
+        stream,
+        recycled_headers,
+        read_timer: _,
+    } = *slot;
+    return_pooled_context(ctx);
+    return_target_buffer(target);
+    if !recycled_headers.is_empty() {
+        let _: Option<()> = PROTOCOL_HEADER_POOL
+            .try_with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+                let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
+                for entry in recycled_headers {
+                    push_protocol_entry_to_pool(&mut pool_guard, entry);
+                }
+            })
+            .ok();
+    }
+    if let Some(stream) = stream {
+        H2StreamGuard::recycle_stream(stream);
+    }
+}
+
+/// Stores a finished HTTP/2 request slot in the connection-local cache or returns it to worker pools.
+///
+/// # Arguments
+///
+/// - `&mut Option<Box<H2ReusableSlot>>` - Single-slot connection-local cache.
+/// - `Box<H2ReusableSlot>` - Clean boxed slot returned by a completed request.
+#[inline(always)]
+fn store_or_recycle_h2_slot(cached: &mut Option<Box<H2ReusableSlot>>, slot: Box<H2ReusableSlot>) {
+    if cached.is_none() {
+        *cached = Some(slot);
+    } else {
+        recycle_h2_slot(slot);
+    }
+}
+
+/// Takes a reusable HTTP/2 request slot from the connection cache or builds one from worker pools.
+///
+/// # Arguments
+///
+/// - `&mut Option<Box<H2ReusableSlot>>` - Single-slot connection-local cache.
+///
+/// # Returns
+///
+/// - `Box<H2ReusableSlot>` - Pointer-sized reusable slot ready for one HTTP/2 request.
+#[inline(always)]
+fn take_h2_slot(cached: &mut Option<Box<H2ReusableSlot>>) -> Box<H2ReusableSlot> {
+    cached.take().unwrap_or_else(|| {
+        Box::new(H2ReusableSlot {
+            ctx: take_pooled_context(),
+            target: take_target_buffer(),
+            stream: None,
+            recycled_headers: Vec::new(),
+            read_timer: None,
+        })
+    })
+}
+
 /// Serves one HTTP/2 connection until it closes or completes graceful shutdown.
 ///
 /// The connection half stays polled for the whole lifetime of the connection:
@@ -34,6 +102,7 @@ pub(crate) async fn serve_h2_connection<T>(
     let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
     let mut active_mask: u8 = 0;
     let mut requests: Option<FuturesUnordered<_>> = None;
+    let mut cached_slot: Option<Box<H2ReusableSlot>> = None;
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     let mut shutdown_sent: bool = false;
     let mut accepting: bool = true;
@@ -52,13 +121,17 @@ pub(crate) async fn serve_h2_connection<T>(
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
                 let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
-                if slot
-                    .as_mut()
-                    .as_pin_mut()
-                    .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready())
-                {
+                let completed: Option<Box<H2ReusableSlot>> =
+                    slot.as_mut().as_pin_mut().and_then(|fut: Pin<&mut _>| {
+                        match Future::poll(fut, cx) {
+                            Poll::Ready(returned) => Some(returned),
+                            Poll::Pending => None,
+                        }
+                    });
+                if let Some(returned) = completed {
                     slot.set(None);
                     active_mask &= !(1u8 << idx);
+                    store_or_recycle_h2_slot(&mut cached_slot, returned);
                 }
             }
             let mut accepted_batch: usize = 0;
@@ -66,36 +139,33 @@ pub(crate) async fn serve_h2_connection<T>(
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
                     Poll::Ready(Some(Ok((request, send_response)))) => {
+                        let req_slot: Box<H2ReusableSlot> = take_h2_slot(&mut cached_slot);
                         if active_mask != 0x0F {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
-                            slot.set(Some(
-                                AssertUnwindSafe(h2_request_task(
-                                    shared,
-                                    peers,
-                                    request,
-                                    send_response,
-                                ))
-                                .catch_unwind(),
-                            ));
-                            let ready: bool = slot
+                            slot.set(Some(h2_request_task(
+                                shared,
+                                peers,
+                                request,
+                                send_response,
+                                req_slot,
+                            )));
+                            let completed: Option<Box<H2ReusableSlot>> = slot
                                 .as_mut()
                                 .as_pin_mut()
-                                .is_some_and(|fut: Pin<&mut _>| Future::poll(fut, cx).is_ready());
-                            if ready {
+                                .and_then(|fut: Pin<&mut _>| match Future::poll(fut, cx) {
+                                    Poll::Ready(returned) => Some(returned),
+                                    Poll::Pending => None,
+                                });
+                            if let Some(returned) = completed {
                                 slot.set(None);
+                                store_or_recycle_h2_slot(&mut cached_slot, returned);
                             } else {
                                 active_mask |= 1u8 << idx;
                             }
                         } else {
                             requests.get_or_insert_with(FuturesUnordered::new).push(
-                                AssertUnwindSafe(h2_request_task(
-                                    shared,
-                                    peers,
-                                    request,
-                                    send_response,
-                                ))
-                                .catch_unwind(),
+                                h2_request_task(shared, peers, request, send_response, req_slot),
                             );
                         }
                         accepted_batch += 1;
@@ -113,7 +183,8 @@ pub(crate) async fn serve_h2_connection<T>(
             if let Some(queue) = requests.as_mut() {
                 while !queue.is_empty() && completed_batch < 64 {
                     match queue.poll_next_unpin(cx) {
-                        Poll::Ready(Some(_)) => {
+                        Poll::Ready(Some(returned)) => {
+                            store_or_recycle_h2_slot(&mut cached_slot, returned);
                             completed_batch += 1;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
@@ -139,6 +210,9 @@ pub(crate) async fn serve_h2_connection<T>(
         }
     })
     .await;
+    if let Some(slot) = cached_slot {
+        recycle_h2_slot(slot);
+    }
 }
 
 /// Runs the framework lifecycle over one HTTP/2 request stream.
@@ -153,101 +227,119 @@ pub(crate) async fn serve_h2_connection<T>(
 /// - `StreamPeers` - The connection addresses.
 /// - `http::Request<h2::RecvStream>` - The decoded protocol request.
 /// - `SendResponse<H2BodyBuf>` - The response half of the stream.
+/// - `Box<H2ReusableSlot>` - Pointer-sized reusable slot owning context, target, and stream in place.
+///
+/// # Returns
+///
+/// - `Box<H2ReusableSlot>` - Cleaned slot ready for immediate reuse on the connection.
 pub(crate) async fn h2_request_task(
     shared: &ConnectionShared,
     peers: StreamPeers,
     request: http::Request<h2::RecvStream>,
     mut send_response: SendResponse<H2BodyBuf>,
-) {
+    mut slot: Box<H2ReusableSlot>,
+) -> Box<H2ReusableSlot> {
     let server: &Server = &shared.server;
     let request_config: RequestConfig = shared.request_config;
     let (mut parts, mut recv_stream): (Parts, h2::RecvStream) = request.into_parts();
-    let mut ctx: Context = take_pooled_context();
-    let mut target: String = take_target_buffer();
     let has_body_stream: bool = !recv_stream.is_end_stream();
-    let prepared: H2PreparedRequest = match prepare_h2_request(
+    let prepared: H2PreparedRequest = match prepare_h2_request_with_pool(
         &request_config,
         &mut parts,
         has_body_stream,
-        ctx.get_mut_request(),
-        &mut target,
+        slot.ctx.get_mut_request(),
+        &mut slot.target,
+        &mut slot.recycled_headers,
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
-            return_target_buffer(target);
-            h2_fail_request(
+            slot.target.clear();
+            Box::pin(h2_fail_request(
                 server,
                 request_config,
                 peers,
                 send_response,
-                &mut ctx,
+                &mut slot,
                 HttpVersion::Http2,
                 error,
-            )
+            ))
             .await;
-            return_pooled_context(ctx);
-            return;
+            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+            return slot;
         }
     };
-    ctx.get_mut_request().get_mut_body().clear();
+    slot.ctx.get_mut_request().get_mut_body().clear();
     let needs_body_read: bool =
         has_body_stream || !matches!(prepared.declared_content_length, None | Some(0));
     if needs_body_read
-        && let Err(error) = collect_h2_body(
+        && let Err(error) = collect_h2_body_with_timer(
             &mut send_response,
             &mut recv_stream,
             &request_config,
             prepared.declared_content_length,
             prepared.expect_continue,
-            ctx.get_mut_request().get_mut_body(),
+            slot.ctx.get_mut_request().get_mut_body(),
+            &mut slot.read_timer,
         )
         .await
     {
-        return_target_buffer(target);
-        h2_fail_request(
+        slot.target.clear();
+        Box::pin(h2_fail_request(
             server,
             request_config,
             peers,
             send_response,
-            &mut ctx,
+            &mut slot,
             HttpVersion::Http2,
             error,
-        )
+        ))
         .await;
-        return_pooled_context(ctx);
-        return;
+        let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+        return slot;
     }
     if let Some(error) = prepared.deferred_error {
-        return_target_buffer(target);
-        h2_fail_request(
+        slot.target.clear();
+        Box::pin(h2_fail_request(
             server,
             request_config,
             peers,
             send_response,
-            &mut ctx,
+            &mut slot,
             HttpVersion::Http2,
             error,
-        )
+        ))
         .await;
-        return_pooled_context(ctx);
-        return;
+        let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+        return slot;
     }
     let mut recycled_headers: HeaderMap = mem::take(&mut parts.headers);
     recycled_headers.clear();
-    let is_head: bool = ctx.get_request().get_method().is_head();
-    let mut stream_guard: H2StreamGuard = H2StreamGuard::take(
+    let is_head: bool = slot.ctx.get_request().get_method().is_head();
+    let target: String = mem::take(&mut slot.target);
+    let H2ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        recycled_headers: slot_header_pool,
+        ..
+    } = &mut *slot;
+    let stream: &mut Stream = H2StreamGuard::bind_slot(
+        stream_slot,
         send_response,
         peers,
         request_config,
         is_head,
         recycled_headers,
     );
-    let stream: &mut Stream = stream_guard.stream_mut();
     server
-        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, &mut ctx, target)
+        .run_protocol_lifecycle_in_place(&shared.pipeline, stream, ctx, target)
         .await;
-    stream_guard.finish().await;
-    return_pooled_context(ctx);
+    H2StreamGuard::finish_bound(stream).await;
+    let mut reused_target: String = reset_protocol_slot_context(ctx, slot_header_pool)
+        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
+        .unwrap_or_default();
+    reused_target.clear();
+    slot.target = reused_target;
+    slot
 }
 
 /// Answers a request that failed before a handler could run.
@@ -258,7 +350,7 @@ pub(crate) async fn h2_request_task(
 /// - `RequestConfig` - The parsing limits and read timeout.
 /// - `StreamPeers` - The connection's socket addresses.
 /// - `SendResponse<H2BodyBuf>` - The response half of the stream.
-/// - `&mut Context` - The context passed to error hooks.
+/// - `&mut H2ReusableSlot` - Reusable slot carrying context and stream storage.
 /// - `HttpVersion` - The real protocol version to stamp on the error context.
 /// - `RequestError` - The failure that stopped the request.
 #[cold]
@@ -267,24 +359,37 @@ pub(crate) async fn h2_fail_request(
     request_config: RequestConfig,
     peers: StreamPeers,
     send_response: SendResponse<H2BodyBuf>,
-    ctx: &mut Context,
+    slot: &mut H2ReusableSlot,
     version: HttpVersion,
     error: RequestError,
 ) {
+    let H2ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        ..
+    } = slot;
     ctx.get_mut_request().reset().set_version(version.clone());
     ctx.get_mut_response().reset().set_version(version.clone());
     ctx.clear_route_params();
     ctx.reset_request_attributes();
-    let mut stream_guard: H2StreamGuard = H2StreamGuard::take(
+    let stream: &mut Stream = H2StreamGuard::bind_slot(
+        stream_slot,
         send_response,
         peers,
         request_config,
         false,
         HeaderMap::new(),
     );
-    let stream: &mut Stream = stream_guard.stream_mut();
-    reply_to_request_error(server, stream, ctx, &error, Some(version)).await;
+    let _: Option<PanicData> = catch_connection_panic(reply_to_request_error(
+        server,
+        stream,
+        ctx,
+        &error,
+        Some(version),
+    ))
+    .await;
     let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+    H2StreamGuard::finish_bound(stream).await;
 }
 
 /// Converts an HTTP/2 transport error into a framework [`RequestError`].
@@ -300,7 +405,7 @@ fn h2_request_error(error: h2::Error) -> RequestError {
     RequestError::Request(error.to_string())
 }
 
-/// Collects an HTTP/2 request body into a bounded buffer.
+/// Test helper collecting an HTTP/2 request body with a fresh timer slot.
 ///
 /// # Arguments
 ///
@@ -314,6 +419,7 @@ fn h2_request_error(error: h2::Error) -> RequestError {
 /// # Returns
 ///
 /// - `Result<(), RequestError>` - `Ok(())` once the body is complete, or the failure.
+#[cfg(test)]
 pub(super) async fn collect_h2_body(
     send_response: &mut SendResponse<H2BodyBuf>,
     recv_stream: &mut h2::RecvStream,
@@ -321,6 +427,43 @@ pub(super) async fn collect_h2_body(
     declared: Option<usize>,
     expect_continue: bool,
     body: &mut Vec<u8>,
+) -> Result<(), RequestError> {
+    let mut read_timer: Option<Pin<Box<Sleep>>> = None;
+    collect_h2_body_with_timer(
+        send_response,
+        recv_stream,
+        request_config,
+        declared,
+        expect_continue,
+        body,
+        &mut read_timer,
+    )
+    .await
+}
+
+/// Collects an HTTP/2 request body into a bounded buffer using a reusable read timer.
+///
+/// # Arguments
+///
+/// - `&mut SendResponse<H2BodyBuf>` - The response sender for an optional interim response.
+/// - `&mut h2::RecvStream` - The receive half of the request stream.
+/// - `&RequestConfig` - The parsing limits to enforce.
+/// - `Option<usize>` - Validated `content-length` header value when declared.
+/// - `bool` - Whether the peer requested a `100 Continue` interim response.
+/// - `&mut Vec<u8>` - The buffer to collect the body into.
+/// - `&mut Option<Pin<Box<Sleep>>>` - Reusable read-timeout timer slot.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` once the body is complete, or the failure.
+pub(super) async fn collect_h2_body_with_timer(
+    send_response: &mut SendResponse<H2BodyBuf>,
+    recv_stream: &mut h2::RecvStream,
+    request_config: &RequestConfig,
+    declared: Option<usize>,
+    expect_continue: bool,
+    body: &mut Vec<u8>,
+    read_timer: &mut Option<Pin<Box<Sleep>>>,
 ) -> Result<(), RequestError> {
     if recv_stream.is_end_stream() {
         return match declared {
@@ -350,7 +493,7 @@ pub(super) async fn collect_h2_body(
             body,
         ));
         let bound: Duration = Duration::from_millis(read_timeout_ms);
-        match poll_with_timeout_protocol(reading.as_mut(), bound).await {
+        match poll_with_reused_timeout(reading.as_mut(), read_timer, bound).await {
             Some(collected) => collected?,
             None => return Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
         }

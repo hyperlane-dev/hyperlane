@@ -3,6 +3,48 @@ pub(crate) const FORBIDDEN_AUTHORITY_BYTES: [u8; 15] = [
     b'@', b'/', b'\\', b'?', b'#', b',', b';', b'"', b'<', b'>', b'{', b'}', 0x7c, b'^', b'`',
 ];
 
+/// Authority byte class marking forbidden control, non-ASCII, or delimiter bytes.
+pub(crate) const AUTHORITY_CLASS_INVALID: u8 = 0;
+
+/// Authority byte class marking ASCII decimal digits.
+pub(crate) const AUTHORITY_CLASS_DIGIT: u8 = 2;
+
+/// Authority byte class marking `:`, `[`, or `]`.
+pub(crate) const AUTHORITY_CLASS_SPECIAL: u8 = 3;
+
+/// Opening bracket byte starting an IPv6 literal authority.
+pub(crate) const AUTHORITY_OPEN_BRACKET: u8 = b'[';
+
+/// Closing bracket byte terminating an IPv6 literal authority.
+pub(crate) const AUTHORITY_CLOSE_BRACKET: u8 = b']';
+
+/// ASCII zero digit byte used when parsing authority ports.
+pub(crate) const AUTHORITY_ZERO_DIGIT: u8 = b'0';
+
+/// Lookup table classifying ASCII bytes for single-pass RFC 9110 authority validation.
+pub(crate) const AUTHORITY_BYTE_CLASS: [u8; 256] = {
+    let mut table: [u8; 256] = [AUTHORITY_CLASS_INVALID; 256];
+    let mut byte: usize = 0x21;
+    while byte < 0x7f {
+        table[byte] = 1;
+        byte += 1;
+    }
+    let mut digit: usize = b'0' as usize;
+    while digit <= b'9' as usize {
+        table[digit] = AUTHORITY_CLASS_DIGIT;
+        digit += 1;
+    }
+    let mut idx: usize = 0;
+    while idx < FORBIDDEN_AUTHORITY_BYTES.len() {
+        table[FORBIDDEN_AUTHORITY_BYTES[idx] as usize] = AUTHORITY_CLASS_INVALID;
+        idx += 1;
+    }
+    table[b':' as usize] = AUTHORITY_CLASS_SPECIAL;
+    table[AUTHORITY_OPEN_BRACKET as usize] = AUTHORITY_CLASS_SPECIAL;
+    table[AUTHORITY_CLOSE_BRACKET as usize] = AUTHORITY_CLASS_SPECIAL;
+    table
+};
+
 /// Byte delimiting a quoted HTTP field member.
 pub(crate) const HTTP_QUOTED_FIELD_QUOTE: u8 = b'"';
 
@@ -14,6 +56,15 @@ pub(crate) const PROTOCOL_SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR constant repeating the `\n` byte across all 8 lanes of a `u64`.
 pub(crate) const PROTOCOL_SWAR_LF_MASK: u64 = PROTOCOL_SWAR_LO_ONES * (b'\n' as u64);
+
+/// SWAR constant repeating `0x20` across all 8 lanes of a `u64` for control-byte detection.
+pub(crate) const PROTOCOL_SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
+
+/// SWAR constant repeating `0x7F` across all 8 lanes of a `u64` for DEL-byte detection.
+pub(crate) const PROTOCOL_SWAR_DEL_MASK: u64 = PROTOCOL_SWAR_LO_ONES * 0x7f;
+
+/// Maximum existing header count reused in place across consecutive multiplexed protocol requests.
+pub(crate) const MAX_PROTOCOL_REUSED_HEADERS: usize = 16;
 
 /// Byte escaping the next character inside a quoted HTTP field member.
 pub(crate) const HTTP_QUOTED_FIELD_ESCAPE: u8 = b'\\';
@@ -167,3 +218,15 @@ pub(crate) const MISSING_RESPONSE_STATUS: &str = "response head has no status co
 /// The reason returned when a collected body disagrees with its declared length.
 pub(crate) const CONTENT_LENGTH_MISMATCH: &str =
     "request body length does not match its content-length";
+
+/// Cgroup v2 CPU bandwidth limit file path inside Linux containers.
+pub(crate) const CGROUP_V2_CPU_MAX_PATH: &str = "/sys/fs/cgroup/cpu.max";
+
+/// Cgroup v1 CPU quota file path inside legacy Linux containers.
+pub(crate) const CGROUP_V1_CPU_QUOTA_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us";
+
+/// Cgroup v1 CPU period file path inside legacy Linux containers.
+pub(crate) const CGROUP_V1_CPU_PERIOD_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us";
+
+/// Unlimited quota marker inside Linux cgroup v2 `cpu.max`.
+pub(crate) const CGROUP_MAX_TOKEN: &str = "max";

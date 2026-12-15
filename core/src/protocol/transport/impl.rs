@@ -72,6 +72,9 @@ where
             out_len,
             ..
         } = self;
+        if *out_pos >= *out_len {
+            return Poll::Ready(Ok(()));
+        }
         while *out_pos < *out_len {
             match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
                 Poll::Ready(Ok(0)) => {
@@ -138,6 +141,58 @@ where
         }
     }
 
+    /// Writes an already-encrypted stack slice to `tcp`, spilling unwritten tail bytes to `out_buf`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut T` - Underlying async stream.
+    /// - `&mut task::Context<'_>` - Current task context.
+    /// - `&mut Vec<u8>` - Spillover outgoing ciphertext buffer.
+    /// - `&mut usize` - Read cursor in `out_buf`.
+    /// - `&mut usize` - Valid length in `out_buf`.
+    /// - `&[u8]` - Encrypted TLS record slice on the stack.
+    /// - `usize` - Number of plaintext bytes encrypted into `encrypted`.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<Poll<usize>>` - Accepted plaintext byte count, or I/O error.
+    #[inline(always)]
+    fn write_encrypted_stack_slice(
+        tcp: &mut T,
+        context: &mut task::Context<'_>,
+        out_buf: &mut Vec<u8>,
+        out_pos: &mut usize,
+        out_len: &mut usize,
+        encrypted: &[u8],
+        plaintext_len: usize,
+    ) -> io::Result<Poll<usize>> {
+        let encrypted_len: usize = encrypted.len();
+        match Pin::new(&mut *tcp).poll_write(context, encrypted) {
+            Poll::Ready(Ok(0)) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                TLS_TRANSMIT_WRITE_ZERO,
+            )),
+            Poll::Ready(Ok(written)) => {
+                if written < encrypted_len {
+                    let rem: usize = encrypted_len - written;
+                    *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
+                    out_buf[..rem].copy_from_slice(&encrypted[written..encrypted_len]);
+                    *out_pos = 0;
+                    *out_len = rem;
+                }
+                Ok(Poll::Ready(plaintext_len))
+            }
+            Poll::Pending => {
+                *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(encrypted_len));
+                out_buf[..encrypted_len].copy_from_slice(encrypted);
+                *out_pos = 0;
+                *out_len = encrypted_len;
+                Ok(Poll::Ready(plaintext_len))
+            }
+            Poll::Ready(Err(error)) => Err(error),
+        }
+    }
+
     /// Inner error-propagating implementation of [`Self::poll_encrypt_and_write`].
     ///
     /// # Arguments
@@ -187,41 +242,37 @@ where
                 state.map_err(io::Error::other)?;
             match state {
                 ConnectionState::WriteTraffic(mut wt) => {
+                    if !close_notify && chunk.len() <= TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP {
+                        let mut stack_out: [u8; TLS_SMALL_STACK_WRITE_BUF_SIZE] =
+                            [0; TLS_SMALL_STACK_WRITE_BUF_SIZE];
+                        let encrypted_len: usize = wt
+                            .encrypt(chunk, &mut stack_out)
+                            .map_err(io::Error::other)?;
+                        return Self::write_encrypted_stack_slice(
+                            tcp,
+                            context,
+                            out_buf,
+                            out_pos,
+                            out_len,
+                            &stack_out[..encrypted_len],
+                            chunk.len(),
+                        );
+                    }
                     if !close_notify && chunk.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP {
                         let mut stack_out: [u8; TLS_STACK_WRITE_BUF_SIZE] =
                             [0; TLS_STACK_WRITE_BUF_SIZE];
                         let encrypted_len: usize = wt
                             .encrypt(chunk, &mut stack_out)
                             .map_err(io::Error::other)?;
-                        match Pin::new(&mut *tcp).poll_write(context, &stack_out[..encrypted_len]) {
-                            Poll::Ready(Ok(0)) => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    TLS_TRANSMIT_WRITE_ZERO,
-                                ));
-                            }
-                            Poll::Ready(Ok(written)) => {
-                                if written < encrypted_len {
-                                    let rem: usize = encrypted_len - written;
-                                    *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
-                                    out_buf[..rem]
-                                        .copy_from_slice(&stack_out[written..encrypted_len]);
-                                    *out_pos = 0;
-                                    *out_len = rem;
-                                }
-                                return Ok(Poll::Ready(chunk.len()));
-                            }
-                            Poll::Pending => {
-                                *out_buf =
-                                    take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(encrypted_len));
-                                out_buf[..encrypted_len]
-                                    .copy_from_slice(&stack_out[..encrypted_len]);
-                                *out_pos = 0;
-                                *out_len = encrypted_len;
-                                return Ok(Poll::Ready(chunk.len()));
-                            }
-                            Poll::Ready(Err(error)) => return Err(error),
-                        }
+                        return Self::write_encrypted_stack_slice(
+                            tcp,
+                            context,
+                            out_buf,
+                            out_pos,
+                            out_len,
+                            &stack_out[..encrypted_len],
+                            chunk.len(),
+                        );
                     }
                     *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
                     let encrypted_len: usize = Self::encrypt_tls_record_into(
@@ -825,8 +876,7 @@ where
             }
         }
         // SAFETY: Exactly `0..filled` bytes were initialized in `scratch` above.
-        let coalesced: &[u8] =
-            unsafe { slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), filled) };
+        let coalesced: &[u8] = unsafe { uninit_slice_assume_init(&scratch, filled) };
         this.poll_encrypt_and_write(context, coalesced, false)
     }
 

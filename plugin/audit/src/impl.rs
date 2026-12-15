@@ -620,44 +620,22 @@ impl AuditPlugin {
             + actor_ref.len()
             + action_ref.len()
             + request_id_ref.len();
-        let mut suffix_stack: [MaybeUninit<u8>; AUDIT_SUFFIX_STACK_CAP] =
-            [MaybeUninit::uninit(); AUDIT_SUFFIX_STACK_CAP];
+        let mut suffix_stack: StackBuf<u8, AUDIT_SUFFIX_STACK_CAP> = StackBuf::new();
         let mut suffix_heap: Vec<u8> = Vec::new();
         let suffix_slice: &[u8] = if suffix_len <= AUDIT_SUFFIX_STACK_CAP {
-            let ptr: *mut u8 = suffix_stack.as_mut_ptr().cast::<u8>();
-            let mut pos: usize = 0;
-            unsafe {
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(method_ref.as_ptr(), method_ref.len());
-                pos += method_ref.len();
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(path_ref.as_ptr(), path_ref.len());
-                pos += path_ref.len();
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(status_bytes.as_ptr(), status_bytes.len());
-                pos += status_bytes.len();
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(actor_ref.as_ptr(), actor_ref.len());
-                pos += actor_ref.len();
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(action_ref.as_ptr(), action_ref.len());
-                pos += action_ref.len();
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(request_id_ref.as_ptr(), request_id_ref.len());
-                from_raw_parts(ptr, suffix_len)
-            }
+            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = suffix_stack.try_extend_from_slice(method_ref.as_bytes());
+            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = suffix_stack.try_extend_from_slice(path_ref.as_bytes());
+            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = suffix_stack.try_extend_from_slice(status_bytes);
+            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = suffix_stack.try_extend_from_slice(actor_ref.as_bytes());
+            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = suffix_stack.try_extend_from_slice(action_ref.as_bytes());
+            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = suffix_stack.try_extend_from_slice(request_id_ref.as_bytes());
+            suffix_stack.as_slice()
         } else {
             suffix_heap.reserve(suffix_len);
             suffix_heap.push(AUDIT_FIELD_SEP);
