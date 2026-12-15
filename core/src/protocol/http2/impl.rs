@@ -121,12 +121,14 @@ impl Drop for H2BodyBuf {
             let mut owned: Vec<u8> = mem::take(buf);
             if owned.capacity() > 0 && owned.capacity() <= MAX_POOLED_BUFFER_CAPACITY {
                 owned.clear();
-                H2_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
-                    let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
-                    if pool.len() < MAX_POOLED_H2_BODIES {
-                        pool.push(owned);
-                    }
-                });
+                let _: Option<()> = H2_BODY_POOL
+                    .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+                        let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+                        if pool.len() < MAX_POOLED_H2_BODIES {
+                            pool.push(owned);
+                        }
+                    })
+                    .ok();
             }
         }
     }
@@ -520,7 +522,7 @@ impl H2StreamGuard {
     ///
     /// - `&mut Stream` - Pooled stream wrapping an [`H2DirectTransport`].
     #[inline(always)]
-    fn release_transport(stream: &mut Stream) {
+    pub(crate) fn release_transport(stream: &mut Stream) {
         let _: Option<()> = stream
             .get_mut_stream()
             .as_any_mut()
@@ -530,20 +532,176 @@ impl H2StreamGuard {
             });
     }
 
+    /// Allocates a fresh boxed HTTP/2 `Stream` wrapping a direct transport.
+    ///
+    /// # Arguments
+    ///
+    /// - `SendResponse<H2BodyBuf>` - The response half of the HTTP/2 stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
+    /// - `RequestConfig` - The active request limits for the stream.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
+    ///
+    /// # Returns
+    ///
+    /// - `Stream` - The newly constructed direct HTTP/2 stream wrapper.
+    #[inline(always)]
+    fn new_stream(
+        send_response: SendResponse<H2BodyBuf>,
+        peers: StreamPeers,
+        request_config: RequestConfig,
+        is_head: bool,
+        mut recycled_headers: HeaderMap,
+    ) -> Stream {
+        let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
+            recycled_headers.clear();
+            recycled_headers
+        } else {
+            HeaderMap::new()
+        };
+        Stream::from_transport(
+            H2DirectTransport::new(
+                peers,
+                H2DirectState {
+                    send_response: Some(send_response),
+                    send_stream: None,
+                    pending_head: Vec::new(),
+                    pending_body: Vec::new(),
+                    pending_body_offset: 0,
+                    head_sent: false,
+                    suppress_body: is_head,
+                    is_head,
+                    announced_len: None,
+                    body_len: 0,
+                    finished: false,
+                    failed: false,
+                    direct_inflight: false,
+                    recycled_headers: retained,
+                },
+            ),
+            request_config,
+            false,
+        )
+    }
+
+    /// Reinitializes an existing boxed HTTP/2 `Stream` for a new request stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Existing HTTP/2 stream wrapper to rebind.
+    /// - `SendResponse<H2BodyBuf>` - The response half of the HTTP/2 stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
+    #[inline(always)]
+    fn reinit_stream(
+        stream: &mut Stream,
+        send_response: SendResponse<H2BodyBuf>,
+        peers: StreamPeers,
+        is_head: bool,
+        recycled_headers: HeaderMap,
+    ) {
+        let _: Option<()> = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+            .map(|transport: &mut H2DirectTransport| {
+                transport.reinit(send_response, peers, is_head, recycled_headers);
+            });
+        stream.clear_cached_addrs();
+        stream.set_closed(false);
+    }
+
+    /// Binds an in-place optional HTTP/2 `Stream` slot to a new request stream without moving `Stream`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Option<Stream>` - Reusable slot owning the boxed HTTP/2 stream wrapper.
+    /// - `SendResponse<H2BodyBuf>` - The response half of the HTTP/2 stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
+    /// - `RequestConfig` - The active request limits for the stream.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Stream` - Mutable reference to the bound stream inside `slot`.
+    #[inline(always)]
+    pub(crate) fn bind_slot(
+        slot: &mut Option<Stream>,
+        send_response: SendResponse<H2BodyBuf>,
+        peers: StreamPeers,
+        request_config: RequestConfig,
+        is_head: bool,
+        recycled_headers: HeaderMap,
+    ) -> &mut Stream {
+        if slot.is_none() {
+            *slot =
+                H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
+        }
+        let matches_config: bool = slot
+            .as_ref()
+            .is_some_and(|stream: &Stream| *stream.get_request_config() == request_config);
+        if !matches_config {
+            *slot = None;
+        }
+        match slot {
+            Some(stream) => {
+                Self::reinit_stream(stream, send_response, peers, is_head, recycled_headers);
+                stream
+            }
+            None => slot.insert(Self::new_stream(
+                send_response,
+                peers,
+                request_config,
+                is_head,
+                recycled_headers,
+            )),
+        }
+    }
+
+    /// Finalizes and releases a bound HTTP/2 `Stream` in place without moving it out of its slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/2 stream bound via [`Self::bind_slot`].
+    #[inline(always)]
+    pub(crate) async fn finish_bound(stream: &mut Stream) {
+        let already_finished: bool = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
+            .is_some_and(|transport: &mut H2DirectTransport| {
+                if transport.state.finished && !transport.state.failed {
+                    transport.state.release();
+                    true
+                } else {
+                    false
+                }
+            });
+        if !already_finished {
+            let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+            Self::release_transport(stream);
+        }
+        stream.set_closed(false);
+    }
+
     /// Returns a released HTTP/2 `Stream` to [`H2_STREAM_POOL`] when capacity remains.
     ///
     /// # Arguments
     ///
     /// - `Stream` - Released HTTP/2 stream wrapper.
     #[inline(always)]
-    fn recycle_stream(mut stream: Stream) {
+    pub(crate) fn recycle_stream(mut stream: Stream) {
         stream.set_closed(false);
-        H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| {
-            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
-            if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push(stream);
-            }
-        });
+        let _: Option<()> = H2_STREAM_POOL
+            .try_with(|pool: &RefCell<Vec<PooledH2Stream>>| {
+                let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_CONTEXTS {
+                    pool.push(stream);
+                }
+            })
+            .ok();
     }
 
     /// Takes a pooled boxed HTTP/2 `Stream` (or allocates one on first use) and binds it to the request stream.
@@ -559,60 +717,29 @@ impl H2StreamGuard {
     /// # Returns
     ///
     /// - `Self` - Guard owning the ready `Stream` until dropped.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn take(
         send_response: SendResponse<H2BodyBuf>,
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
-        mut recycled_headers: HeaderMap,
+        recycled_headers: HeaderMap,
     ) -> Self {
         let pooled: Option<Stream> =
             H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
         let stream: Stream = match pooled {
             Some(mut stream) if *stream.get_request_config() == request_config => {
-                let _: Option<()> = stream
-                    .get_mut_stream()
-                    .as_any_mut()
-                    .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-                    .map(|transport: &mut H2DirectTransport| {
-                        transport.reinit(send_response, peers, is_head, recycled_headers);
-                    });
-                stream.clear_cached_addrs();
-                stream.set_closed(false);
+                Self::reinit_stream(&mut stream, send_response, peers, is_head, recycled_headers);
                 stream
             }
-            _ => {
-                let retained: HeaderMap = if recycled_headers.capacity() <= H2_RECYCLED_HEADER_CAP {
-                    recycled_headers.clear();
-                    recycled_headers
-                } else {
-                    HeaderMap::new()
-                };
-                Stream::from_transport(
-                    H2DirectTransport::new(
-                        peers,
-                        H2DirectState {
-                            send_response: Some(send_response),
-                            send_stream: None,
-                            pending_head: Vec::new(),
-                            pending_body: Vec::new(),
-                            pending_body_offset: 0,
-                            head_sent: false,
-                            suppress_body: is_head,
-                            is_head,
-                            announced_len: None,
-                            body_len: 0,
-                            finished: false,
-                            failed: false,
-                            direct_inflight: false,
-                            recycled_headers: retained,
-                        },
-                    ),
-                    request_config,
-                    false,
-                )
-            }
+            _ => Self::new_stream(
+                send_response,
+                peers,
+                request_config,
+                is_head,
+                recycled_headers,
+            ),
         };
         Self {
             inner: ManuallyDrop::new(stream),
@@ -620,40 +747,15 @@ impl H2StreamGuard {
         }
     }
 
-    /// Returns a mutable reference to the pooled `Stream`.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Stream` - The active HTTP/2 stream wrapper.
-    #[inline(always)]
-    pub(crate) fn stream_mut(&mut self) -> &mut Stream {
-        let Self { inner, .. } = self;
-        inner
-    }
-
     /// Finalizes the HTTP/2 stream if end-of-stream was not yet emitted, then recycles it.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
         let Self { inner, recycled } = &mut self;
         *recycled = true;
         // SAFETY: `recycled` is `true`, so `Drop::drop` will not access `inner`.
         let mut stream: Stream = unsafe { ManuallyDrop::take(inner) };
-        let already_finished: bool = stream
-            .get_mut_stream()
-            .as_any_mut()
-            .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-            .is_some_and(|transport: &mut H2DirectTransport| {
-                if transport.state.finished && !transport.state.failed {
-                    transport.state.release();
-                    true
-                } else {
-                    false
-                }
-            });
-        if !already_finished {
-            let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            Self::release_transport(&mut stream);
-        }
+        Self::finish_bound(&mut stream).await;
         Self::recycle_stream(stream);
     }
 }

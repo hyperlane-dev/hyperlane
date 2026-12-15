@@ -9,7 +9,7 @@ pub(crate) const URING_SINGLE_WORKER_ACCEPT_SLOTS: usize = 8;
 pub(crate) const URING_MULTI_WORKER_ACCEPT_SLOTS: usize = 2;
 
 /// Fixed heap buffer size for each connection's `Recv` and `Send` `io_uring` operations.
-pub(crate) const URING_IO_BUF_SIZE: usize = 16 * 1024;
+pub(crate) const URING_IO_BUF_SIZE: usize = 4 * 1024;
 
 /// Maximum response tail size eligible for an in-kernel linked send and close.
 pub(crate) const URING_LINKED_SEND_LIMIT: usize = 4 * 1024;
@@ -17,7 +17,7 @@ pub(crate) const URING_LINKED_SEND_LIMIT: usize = 4 * 1024;
 /// Maximum buffered outbound bytes queued while a `Send` SQE is already in flight.
 pub(crate) const URING_PENDING_WRITE_LIMIT: usize = 64 * 1024;
 
-/// Maximum recycled 16 KiB `Box<[u8]>` buffers retained per `io_uring` worker thread.
+/// Maximum recycled 4 KiB `Box<[u8]>` buffers retained per `io_uring` worker thread.
 pub(crate) const URING_MAX_POOLED_BUFS: usize = 512;
 
 /// Bit shift separating the 8-bit operation tag from the 56-bit slot index in `user_data`.

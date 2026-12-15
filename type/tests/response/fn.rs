@@ -28,6 +28,9 @@ fn response_keeps_the_reason_phrase_that_was_set() {
 
 #[test]
 fn response_reset_restores_the_phrase_of_the_default_status() {
+    let mut empty: Response = Response::default();
+    empty.reset();
+    assert!(empty.get_headers().is_empty());
     let mut response: Response = Response::default();
     response.set_status_code(404);
     let _: Vec<u8> = response.build();
@@ -869,4 +872,40 @@ fn response_fast_paths_and_one_pass_headers_full_coverage() {
     let mut out_head_14: Vec<u8> = Vec::new();
     r_cl_sse_te.build_head_into(&mut out_head_14);
     assert!(String::from_utf8_lossy(&out_head_14).contains("x-fourteen-chr:1\r\n"));
+}
+
+#[test]
+fn response_http3_fast_path_and_no_mutation_with_connection_header() {
+    let mut r_h3: Response = Response::default();
+    r_h3.set_version(HttpVersion::Http3);
+    r_h3.set_body("hi");
+    let out_h3: Vec<u8> = r_h3.build();
+    assert_eq!(
+        String::from_utf8_lossy(&out_h3),
+        "HTTP/3 200 OK\r\ncontent-length:2\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\nhi"
+    );
+    let mut r_conn: Response = Response::default();
+    r_conn.set_header(CONNECTION, CLOSE);
+    r_conn.set_body("ok");
+    let mut out_conn: Vec<u8> = Vec::new();
+    r_conn.build_into(&mut out_conn);
+    let rendered: String = String::from_utf8_lossy(&out_conn).into_owned();
+    assert!(rendered.contains("connection:close\r\n"), "{rendered:?}");
+    assert!(
+        !rendered.contains("connection:keep-alive\r\n"),
+        "{rendered:?}"
+    );
+    assert!(rendered.ends_with("\r\n\r\nok"), "{rendered:?}");
+    let mut out_head: Vec<u8> = Vec::new();
+    r_conn.build_head_into(&mut out_head);
+    let rendered_head: String = String::from_utf8_lossy(&out_head).into_owned();
+    assert!(
+        rendered_head.contains("connection:close\r\n"),
+        "{rendered_head:?}"
+    );
+    assert!(
+        !rendered_head.contains("connection:keep-alive\r\n"),
+        "{rendered_head:?}"
+    );
+    assert!(rendered_head.ends_with("\r\n\r\n"), "{rendered_head:?}");
 }

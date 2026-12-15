@@ -584,7 +584,7 @@ impl Stream {
                 parsed_keep_alive,
                 ..
             } = self;
-            request.reset_into(recycled_headers);
+            request.reset_preserving_headers(recycled_headers);
             *parsed_keep_alive = None;
         }
         let config: RequestConfig = *self.get_request_config();
@@ -977,7 +977,7 @@ impl Stream {
             recycled_headers,
             ..
         } = self;
-        request.reset_into(recycled_headers);
+        request.reset_preserving_headers(recycled_headers);
         *parsed_keep_alive = None;
         line_buffer.clear();
         *line_target_start = 0;

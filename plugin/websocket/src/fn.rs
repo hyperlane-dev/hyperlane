@@ -295,12 +295,14 @@ pub(crate) fn return_ws_coalesce_buf(mut buf: Vec<u8>) {
         return;
     }
     buf.clear();
-    WS_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
-        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
-        if guard.len() < WS_MAX_POOLED_COALESCE_BUFS {
-            guard.push(buf);
-        }
-    });
+    let _: Option<()> = WS_COALESCE_BUF_POOL
+        .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+            if guard.len() < WS_MAX_POOLED_COALESCE_BUFS {
+                guard.push(buf);
+            }
+        })
+        .ok();
 }
 
 /// Encodes `data` into pre-framed RFC 6455 server wire bytes inside a single shared [`Arc`].

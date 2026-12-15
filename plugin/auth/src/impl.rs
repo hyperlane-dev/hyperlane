@@ -874,8 +874,8 @@ impl JwtCodec {
         let def_hdr_len: usize = default_header_b64.len();
         let (hmac_key, payload_b64, sig_b64, signed_len): (&HmacSha256Key, &str, &str, usize) =
             if bytes.len() > def_hdr_len + HMAC_SIG_B64_LEN + 2
-                && bytes[def_hdr_len] == b'.'
-                && bytes[bytes.len() - HMAC_SIG_B64_LEN - 1] == b'.'
+                && bytes[def_hdr_len] == ASCII_DOT
+                && bytes[bytes.len() - HMAC_SIG_B64_LEN - 1] == ASCII_DOT
                 && &bytes[..def_hdr_len] == default_header_b64.as_bytes()
             {
                 let second_dot: usize = bytes.len() - HMAC_SIG_B64_LEN - 1;
@@ -914,7 +914,8 @@ impl JwtCodec {
                             &mut hdr_stack,
                         )
                         .ok_or(AuthError::InvalidCredentials)?;
-                        unsafe { from_raw_parts(hdr_stack.as_ptr().cast::<u8>(), written) }
+                        // SAFETY: `decode_base64_into_uninit` initialized `0..written` bytes of `hdr_stack`.
+                        unsafe { uninit_slice_assume_init(&hdr_stack, written) }
                     } else {
                         hdr_heap =
                             base64url_decode(header_b64).ok_or(AuthError::InvalidCredentials)?;
@@ -954,7 +955,8 @@ impl JwtCodec {
                 &mut fast_stack,
             )
             .ok_or(AuthError::InvalidCredentials)?;
-            let slice: &[u8] = unsafe { from_raw_parts(fast_stack.as_ptr().cast::<u8>(), written) };
+            // SAFETY: `decode_base64_into_uninit` initialized `0..written` bytes of `fast_stack`.
+            let slice: &[u8] = unsafe { uninit_slice_assume_init(&fast_stack, written) };
             parse_jwt_claims_slice(slice)?
         } else if decoded_payload_len <= JWT_STACK_PAYLOAD_CAP {
             let mut payload_stack: [MaybeUninit<u8>; JWT_STACK_PAYLOAD_CAP] =
@@ -965,8 +967,8 @@ impl JwtCodec {
                 &mut payload_stack,
             )
             .ok_or(AuthError::InvalidCredentials)?;
-            let slice: &[u8] =
-                unsafe { from_raw_parts(payload_stack.as_ptr().cast::<u8>(), written) };
+            // SAFETY: `decode_base64_into_uninit` initialized `0..written` bytes of `payload_stack`.
+            let slice: &[u8] = unsafe { uninit_slice_assume_init(&payload_stack, written) };
             parse_jwt_claims_slice(slice)?
         } else {
             let payload_heap: Vec<u8> =

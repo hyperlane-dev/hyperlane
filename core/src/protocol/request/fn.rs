@@ -1,5 +1,37 @@
 use super::*;
 
+/// Test helper validating and populating an HTTP/2 request using a fresh local header pool.
+///
+/// # Arguments
+///
+/// - `&RequestConfig` - The parsing limits to enforce.
+/// - `&mut Parts` - The decoded HTTP/2 request head parts.
+/// - `bool` - Whether the request stream still carries body frames (`!is_end_stream`).
+/// - `&mut Request` - The recycled framework request to populate in place.
+/// - `&mut String` - The recycled buffer receiving the original wire target.
+///
+/// # Returns
+///
+/// - `Result<H2PreparedRequest, RequestError>` - Extracted framing metadata or immediate head error.
+#[cfg(test)]
+pub(crate) fn prepare_h2_request(
+    config: &RequestConfig,
+    parts: &mut Parts,
+    has_body_stream: bool,
+    request: &mut Request,
+    target: &mut String,
+) -> Result<H2PreparedRequest, RequestError> {
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    prepare_h2_request_with_pool(
+        config,
+        parts,
+        has_body_stream,
+        request,
+        target,
+        &mut local_pool,
+    )
+}
+
 /// Validates and populates a framework request from HTTP/2 parts in a single header pass.
 ///
 /// Enforces RFC 9113 §8.2.2 forbidden connection headers, parses `content-length`
@@ -14,16 +46,18 @@ use super::*;
 /// - `bool` - Whether the request stream still carries body frames (`!is_end_stream`).
 /// - `&mut Request` - The recycled framework request to populate in place.
 /// - `&mut String` - The recycled buffer receiving the original wire target.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local header/query entry cache.
 ///
 /// # Returns
 ///
 /// - `Result<H2PreparedRequest, RequestError>` - Extracted framing metadata or immediate head error.
-pub(crate) fn prepare_h2_request(
+pub(crate) fn prepare_h2_request_with_pool(
     config: &RequestConfig,
     parts: &mut Parts,
     has_body_stream: bool,
     request: &mut Request,
     target: &mut String,
+    local_pool: &mut Vec<(String, VecDeque<String>)>,
 ) -> Result<H2PreparedRequest, RequestError> {
     let max_body_size: usize = config.get_max_body_size();
     let max_header_count: usize = config.get_max_header_count();
@@ -38,100 +72,132 @@ pub(crate) fn prepare_h2_request(
     let mut header_count: usize = 0;
     let mut header_error: Option<RequestError> = None;
     let target_headers: &mut RequestHeaders = request.get_mut_headers();
-    let forbidden_res: Result<(), RequestError> = if parts.headers.is_empty() {
-        Ok(())
+    if parts.headers.is_empty() {
+        drain_protocol_headers_to_pool(target_headers, local_pool);
     } else {
-        PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
-            let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-            for (name, value) in parts.headers.iter() {
-                let key: &str = name.as_str();
-                if is_forbidden_h2_header(key, value.as_bytes()) {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                if key == CONTENT_LENGTH {
-                    if declared_content_length.is_some() {
-                        if cl_error.is_none() {
+        let prev_len: usize = target_headers.len();
+        let reuse_headers: bool = prev_len > 0 && prev_len <= MAX_PROTOCOL_REUSED_HEADERS;
+        if prev_len > MAX_PROTOCOL_REUSED_HEADERS {
+            drain_protocol_headers_to_pool(target_headers, local_pool);
+        }
+        let mut touched_mask: u32 = 0;
+        let mut new_stack: [Option<(String, VecDeque<String>)>; 4] = [None, None, None, None];
+        let mut new_len: usize = 0;
+        let mut new_overflow: Option<Vec<(String, VecDeque<String>)>> = None;
+        let mut seen_mask: u64 = 0;
+        for (name, value) in parts.headers.iter() {
+            let key: &str = name.as_str();
+            if is_forbidden_h2_header(key, value.as_bytes()) {
+                drain_protocol_headers_to_pool(target_headers, local_pool);
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            if key == CONTENT_LENGTH {
+                if declared_content_length.is_some() {
+                    if cl_error.is_none() {
+                        cl_error = Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                    }
+                } else if cl_error.is_none() {
+                    match value.to_str() {
+                        Ok(val_str) => match parse_ascii_length(val_str) {
+                            Ok(parsed) => {
+                                if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                                    && parsed > max_body_size
+                                {
+                                    cl_error = Some(RequestError::ContentLengthTooLarge(
+                                        HttpStatus::PayloadTooLarge,
+                                    ));
+                                } else {
+                                    declared_content_length = Some(parsed);
+                                }
+                            }
+                            Err(err) => cl_error = Some(err),
+                        },
+                        Err(_) => {
                             cl_error =
                                 Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
                         }
-                    } else if cl_error.is_none() {
-                        match value.to_str() {
-                            Ok(val_str) => match parse_ascii_length(val_str) {
-                                Ok(parsed) => {
-                                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                                        && parsed > max_body_size
-                                    {
-                                        cl_error = Some(RequestError::ContentLengthTooLarge(
-                                            HttpStatus::PayloadTooLarge,
-                                        ));
-                                    } else {
-                                        declared_content_length = Some(parsed);
-                                    }
-                                }
-                                Err(err) => cl_error = Some(err),
-                            },
-                            Err(_) => {
-                                cl_error = Some(RequestError::InvalidContentLength(
-                                    HttpStatus::BadRequest,
-                                ));
-                            }
-                        }
                     }
-                } else if key == HOST {
-                    host_count += 1;
-                    if host_count == 1 {
-                        match value.to_str() {
-                            Ok(val_str) => host_val = Some(val_str),
-                            Err(_) => host_invalid = true,
-                        }
-                    }
-                } else if has_body_stream
-                    && !expect_continue
-                    && key == EXPECT
-                    && contains_continue_member(value.as_bytes())
-                {
-                    expect_continue = true;
                 }
-                let Ok(val_str) = value.to_str() else {
-                    if header_error.is_none() {
-                        header_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+            } else if key == HOST {
+                host_count += 1;
+                if host_count == 1 {
+                    match value.to_str() {
+                        Ok(val_str) => host_val = Some(val_str),
+                        Err(_) => host_invalid = true,
                     }
-                    continue;
-                };
-                header_count += 1;
-                if max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
-                    && header_count > max_header_count
-                {
-                    if header_error.is_none() {
-                        header_error = Some(RequestError::TooManyHeaders(
-                            HttpStatus::RequestHeaderFieldsTooLarge,
-                        ));
-                    }
-                    continue;
                 }
-                if max_header_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
-                    && key.len() > max_header_key_size
-                {
-                    if header_error.is_none() {
-                        header_error = Some(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
-                    }
-                    continue;
-                }
-                if max_header_value_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
-                    && val_str.len() > max_header_value_size
-                {
-                    if header_error.is_none() {
-                        header_error =
-                            Some(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
-                    }
-                    continue;
-                }
-                insert_pooled_map_entry(target_headers, &mut pool_guard, key, val_str);
+            } else if has_body_stream
+                && !expect_continue
+                && key == EXPECT
+                && contains_continue_member(value.as_bytes())
+            {
+                expect_continue = true;
             }
-            Ok(())
-        })
-    };
-    forbidden_res?;
+            let Ok(val_str) = value.to_str() else {
+                if header_error.is_none() {
+                    header_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                continue;
+            };
+            header_count += 1;
+            if max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
+                && header_count > max_header_count
+            {
+                if header_error.is_none() {
+                    header_error = Some(RequestError::TooManyHeaders(
+                        HttpStatus::RequestHeaderFieldsTooLarge,
+                    ));
+                }
+                continue;
+            }
+            if max_header_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
+                && key.len() > max_header_key_size
+            {
+                if header_error.is_none() {
+                    header_error = Some(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
+                }
+                continue;
+            }
+            if max_header_value_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
+                && val_str.len() > max_header_value_size
+            {
+                if header_error.is_none() {
+                    header_error = Some(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
+                }
+                continue;
+            }
+            if reuse_headers {
+                if !try_update_reused_protocol_header(
+                    target_headers,
+                    &mut touched_mask,
+                    key,
+                    val_str,
+                ) {
+                    stage_new_protocol_header(
+                        &mut new_stack,
+                        &mut new_len,
+                        &mut new_overflow,
+                        local_pool,
+                        key,
+                        val_str,
+                    );
+                }
+            } else {
+                insert_pooled_map_entry(target_headers, local_pool, &mut seen_mask, key, val_str);
+            }
+        }
+        if reuse_headers {
+            finalize_reused_protocol_headers(
+                target_headers,
+                touched_mask,
+                prev_len,
+                &mut new_stack,
+                new_len,
+                new_overflow,
+                local_pool,
+            );
+        }
+    }
     if let Some(error) = cl_error {
         return Err(error);
     }
@@ -155,13 +221,22 @@ pub(crate) fn prepare_h2_request(
             Some(val) => !is_valid_authority_value(val),
             None => false,
         };
-        let effective_host_bad: bool = match effective_host {
-            Some(val) => !is_valid_authority_value(val),
-            None => false,
+        let same_raw: bool = matches!((authority, effective_host), (Some(a), Some(h)) if a == h);
+        let effective_host_bad: bool = if same_raw {
+            authority_bad
+        } else {
+            match effective_host {
+                Some(val) => !is_valid_authority_value(val),
+                None => false,
+            }
         };
-        let authority_mismatch: bool = match (authority, effective_host) {
-            (Some(auth), Some(host)) => !same_authority(auth, host, uri.scheme_str()),
-            _ => false,
+        let authority_mismatch: bool = if same_raw {
+            false
+        } else {
+            match (authority, effective_host) {
+                (Some(auth), Some(host)) => !same_authority(auth, host, uri.scheme_str()),
+                _ => false,
+            }
         };
         let host_bad: bool = host_count > 1
             || host_invalid
@@ -176,24 +251,25 @@ pub(crate) fn prepare_h2_request(
     }
     if deferred_error.is_none() {
         if !request.get_querys().is_empty() {
-            request.get_mut_querys().clear();
+            drain_protocol_headers_to_pool(request.get_mut_querys(), local_pool);
         }
         let clean_path: &str = raw_path;
         let clean_query: &str = raw_query.unwrap_or(EMPTY_STR);
         if !clean_query.is_empty() {
-            fill_request_querys(clean_query, request.get_mut_querys());
+            fill_request_querys_from_pool(clean_query, request.get_mut_querys(), local_pool);
         }
         let req_path: &mut String = request.get_mut_path();
-        req_path.clear();
-        req_path.push_str(clean_path);
+        if req_path.as_str() != clean_path {
+            req_path.clear();
+            req_path.push_str(clean_path);
+        }
         request.set_method(protocol_method(mem::take(&mut parts.method)));
         request.set_version(HttpVersion::Http2);
+        let target_host: &str = authority.or(effective_host).unwrap_or(EMPTY_STR);
         let host_out: &mut String = request.get_mut_host();
-        host_out.clear();
-        if let Some(auth) = authority {
-            host_out.push_str(auth);
-        } else if let Some(host) = effective_host {
-            host_out.push_str(host);
+        if host_out.as_str() != target_host {
+            host_out.clear();
+            host_out.push_str(target_host);
         }
     }
     Ok(H2PreparedRequest {
@@ -203,28 +279,257 @@ pub(crate) fn prepare_h2_request(
     })
 }
 
+/// Pushes one reusable protocol header/query entry into `local_pool` when within capacity bounds.
+///
+/// # Arguments
+///
+/// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+/// - `(String, VecDeque<String>)` - Entry to recycle.
+#[inline(always)]
+pub(crate) fn push_protocol_entry_to_pool(
+    local_pool: &mut Vec<(String, VecDeque<String>)>,
+    entry: (String, VecDeque<String>),
+) {
+    if local_pool.len() < MAX_POOLED_PROTOCOL_HEADERS
+        && entry.0.capacity() <= MAX_POOLED_STRING_CAPACITY
+        && entry.1.capacity() <= B_4
+        && entry
+            .1
+            .iter()
+            .all(|value: &String| value.capacity() <= MAX_POOLED_STRING_CAPACITY)
+    {
+        local_pool.push(entry);
+    }
+}
+
+/// Drains all entries from a protocol header or query map into `local_pool`.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Map to drain.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+#[inline(always)]
+pub(crate) fn drain_protocol_headers_to_pool(
+    map: &mut RequestHeaders,
+    local_pool: &mut Vec<(String, VecDeque<String>)>,
+) {
+    if !map.is_empty() {
+        for entry in map.drain() {
+            push_protocol_entry_to_pool(local_pool, entry);
+        }
+    }
+}
+
+/// Replaces `values` with a single string value, skipping mutation when already identical.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Reusable header value list.
+/// - `&str` - Incoming header value.
+#[inline(always)]
+fn write_single_protocol_value(values: &mut VecDeque<String>, value: &str) {
+    if values.len() == 1 {
+        if values[0].as_str() != value {
+            values[0].clear();
+            values[0].push_str(value);
+        }
+        return;
+    }
+    while values.len() > 1 {
+        values.pop_back();
+    }
+    if let Some(slot) = values.front_mut() {
+        slot.clear();
+        slot.push_str(value);
+    } else {
+        values.push_back(value.to_owned());
+    }
+}
+
+/// Attempts to update an already-present protocol header entry in place without hashing or copying unchanged values.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Existing header map from the previous request.
+/// - `&mut u32` - Bitmask of entries already matched in the current request.
+/// - `&str` - Lowercase incoming header name.
+/// - `&str` - Incoming header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `key` matched an existing entry and was updated in place.
+#[inline(always)]
+pub(crate) fn try_update_reused_protocol_header(
+    headers: &mut RequestHeaders,
+    touched_mask: &mut u32,
+    key: &str,
+    value: &str,
+) -> bool {
+    let key_bytes: &[u8] = key.as_bytes();
+    for (idx, (existing_key, existing_vals)) in headers.iter_mut().enumerate() {
+        if existing_key.as_bytes() == key_bytes {
+            let bit: u32 = 1u32 << idx;
+            if (*touched_mask & bit) == 0 {
+                *touched_mask |= bit;
+                write_single_protocol_value(existing_vals, value);
+            } else {
+                existing_vals.push_back(value.to_owned());
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Stages a newly seen protocol header entry for insertion after in-place header matching completes.
+///
+/// # Arguments
+///
+/// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline stack staging slots.
+/// - `&mut usize` - Active count of staged inline slots.
+/// - `&mut Option<Vec<(String, VecDeque<String>)>>` - Overflow staging vector beyond four new headers.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+/// - `&str` - Incoming header name.
+/// - `&str` - Incoming header value.
+#[inline(always)]
+pub(crate) fn stage_new_protocol_header(
+    new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
+    new_len: &mut usize,
+    new_overflow: &mut Option<Vec<(String, VecDeque<String>)>>,
+    local_pool: &mut Vec<(String, VecDeque<String>)>,
+    key: &str,
+    value: &str,
+) {
+    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = local_pool
+        .pop()
+        .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
+    pooled_key.clear();
+    pooled_key.push_str(key);
+    write_single_protocol_value(&mut pooled_values, value);
+    if *new_len < new_stack.len() {
+        new_stack[*new_len] = Some((pooled_key, pooled_values));
+        *new_len += 1;
+    } else {
+        new_overflow
+            .get_or_insert_with(Vec::new)
+            .push((pooled_key, pooled_values));
+    }
+}
+
+/// Inserts one staged protocol header into `headers`, appending values if the key already exists.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Destination header map.
+/// - `String` - Normalized lowercase header name.
+/// - `VecDeque<String>` - Single-value header deque.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+#[inline(always)]
+fn insert_staged_protocol_header(
+    headers: &mut RequestHeaders,
+    name: String,
+    mut values: VecDeque<String>,
+    local_pool: &mut Vec<(String, VecDeque<String>)>,
+) {
+    match headers.entry(name) {
+        Entry::Occupied(mut occupied) => {
+            occupied.get_mut().append(&mut values);
+            push_protocol_entry_to_pool(local_pool, (String::new(), values));
+        }
+        Entry::Vacant(vacant) => {
+            vacant.insert(values);
+        }
+    }
+}
+
+/// Removes untouched previous headers into `local_pool` and inserts any newly staged protocol headers.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Reused header map.
+/// - `u32` - Bitmask of previous entries matched in the current request.
+/// - `usize` - Entry count before parsing the current request.
+/// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline staged new entries.
+/// - `usize` - Number of inline staged new entries.
+/// - `Option<Vec<(String, VecDeque<String>)>>` - Overflow staged new entries.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+#[inline(always)]
+pub(crate) fn finalize_reused_protocol_headers(
+    headers: &mut RequestHeaders,
+    touched_mask: u32,
+    prev_len: usize,
+    new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
+    new_len: usize,
+    new_overflow: Option<Vec<(String, VecDeque<String>)>>,
+    local_pool: &mut Vec<(String, VecDeque<String>)>,
+) {
+    let all_mask: u32 = (1u32 << prev_len) - 1;
+    if touched_mask != all_mask {
+        let mut scan_idx: usize = 0;
+        for stale in headers.extract_if(|_: &String, _: &mut VecDeque<String>| {
+            let keep: bool = (touched_mask & (1u32 << scan_idx)) != 0;
+            scan_idx += 1;
+            !keep
+        }) {
+            push_protocol_entry_to_pool(local_pool, stale);
+        }
+    }
+    for (name, values) in new_stack.iter_mut().take(new_len).filter_map(Option::take) {
+        insert_staged_protocol_header(headers, name, values, local_pool);
+    }
+    if let Some(extra) = new_overflow {
+        for (name, values) in extra {
+            insert_staged_protocol_header(headers, name, values, local_pool);
+        }
+    }
+}
+
+/// Computes a fast 64-bit bloom bit for a protocol header or query key.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Key bytes.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit mask in `1u64 << (0..64)`.
+#[inline(always)]
+pub(crate) fn protocol_key_bloom_bit(key: &[u8]) -> u64 {
+    let len: usize = key.len();
+    let first: usize = key.first().copied().unwrap_or(0) as usize;
+    let last: usize = key.last().copied().unwrap_or(0) as usize;
+    let mix: usize = len.wrapping_mul(31) ^ first.wrapping_mul(17) ^ last;
+    1u64 << (mix & 63)
+}
+
 /// Inserts a key/value entry into a pooled request header or query map using an active pool borrow.
 ///
 /// # Arguments
 ///
 /// - `&mut RequestHeaders` - Destination map (headers or query parameters).
 /// - `&mut Vec<(String, VecDeque<String>)>` - Borrowed worker-local entry pool.
+/// - `&mut u64` - Per-map 64-bit bloom mask skipping redundant lookup hashing for unique keys.
 /// - `&str` - Key string to store.
 /// - `&str` - Value string to append.
 #[inline(always)]
 pub(crate) fn insert_pooled_map_entry(
     map: &mut RequestHeaders,
     pool: &mut Vec<(String, VecDeque<String>)>,
+    seen_mask: &mut u64,
     key: &str,
     value: &str,
 ) {
-    if let Some(existing) = map.get_mut(key) {
+    let bit: u64 = protocol_key_bloom_bit(key.as_bytes());
+    if (*seen_mask & bit) != 0
+        && let Some(existing) = map.get_mut(key)
+    {
         existing.push_back(value.to_owned());
         return;
     }
+    *seen_mask |= bit;
     let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
         .pop()
-        .unwrap_or_else(|| (String::new(), VecDeque::new()));
+        .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
     pooled_key.clear();
     pooled_key.push_str(key);
     if pooled_values.len() == 1 {
@@ -291,6 +596,33 @@ pub(crate) fn write_request_target(path: &str, query: Option<&str>, target: &mut
     }
 }
 
+/// Reports whether `port_bytes` is a non-empty decimal `u16` port.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate ASCII port bytes after `:`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when every byte is an ASCII digit and the numeric value fits in `u16`.
+#[inline(always)]
+fn is_valid_authority_port(port_bytes: &[u8]) -> bool {
+    if port_bytes.is_empty() {
+        return false;
+    }
+    let mut port_value: u32 = 0;
+    for &byte in port_bytes {
+        if AUTHORITY_BYTE_CLASS[byte as usize] != AUTHORITY_CLASS_DIGIT {
+            return false;
+        }
+        port_value = port_value * 10 + (byte - AUTHORITY_ZERO_DIGIT) as u32;
+        if port_value > u16::MAX as u32 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reports whether a raw `:authority` or `host` header value has valid RFC 9110 authority syntax.
 ///
 /// # Arguments
@@ -301,40 +633,47 @@ pub(crate) fn write_request_target(path: &str, query: Option<&str>, target: &mut
 ///
 /// - `bool` - `true` when the value is syntactically valid and contains no userinfo or control bytes.
 pub(crate) fn is_valid_authority_value(value: &str) -> bool {
-    if value.is_empty() {
+    let bytes: &[u8] = value.as_bytes();
+    if bytes.is_empty() {
         return false;
     }
-    for byte in value.bytes() {
-        if byte <= 0x20 || byte >= 0x7f || FORBIDDEN_AUTHORITY_BYTES.contains(&byte) {
+    if bytes[0] == AUTHORITY_OPEN_BRACKET {
+        let mut close_idx: usize = 0;
+        let mut idx: usize = 1;
+        while idx < bytes.len() {
+            let byte: u8 = bytes[idx];
+            if byte == AUTHORITY_CLOSE_BRACKET {
+                close_idx = idx;
+                break;
+            }
+            if !byte.is_ascii_hexdigit() && byte != COLON_U8 && byte != POINT_U8 {
+                return false;
+            }
+            idx += 1;
+        }
+        if close_idx <= 1 {
             return false;
         }
+        let rest: &[u8] = &bytes[close_idx + 1..];
+        if rest.is_empty() {
+            return true;
+        }
+        return rest[0] == COLON_U8 && is_valid_authority_port(&rest[1..]);
     }
-    let (host, port): (&str, Option<&str>) = split_authority_port(value);
-    if host.starts_with('[') {
-        let Some(inner) = host
-            .strip_prefix('[')
-            .and_then(|s: &str| s.strip_suffix(']'))
-        else {
-            return false;
-        };
-        if inner.is_empty()
-            || !inner
-                .bytes()
-                .all(|b: u8| b.is_ascii_hexdigit() || b == COLON_U8 || b == POINT_U8)
-        {
+    let mut idx: usize = 0;
+    while idx < bytes.len() {
+        let byte: u8 = bytes[idx];
+        let class: u8 = AUTHORITY_BYTE_CLASS[byte as usize];
+        if class == AUTHORITY_CLASS_INVALID {
             return false;
         }
-    } else if host.contains('[') || host.contains(']') || host.contains(':') {
-        return false;
-    }
-    if let Some(port) = port {
-        let all_digits: bool = port.bytes().all(|b: u8| b.is_ascii_digit());
-        if port.is_empty() || !all_digits {
-            return false;
+        if class == AUTHORITY_CLASS_SPECIAL {
+            if byte != COLON_U8 || idx == 0 {
+                return false;
+            }
+            return is_valid_authority_port(&bytes[idx + 1..]);
         }
-        if port.parse::<u16>().is_err() {
-            return false;
-        }
+        idx += 1;
     }
     true
 }
@@ -517,6 +856,37 @@ pub fn split_authority_port(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Parses a query string into `querys` using a caller-owned entry pool.
+///
+/// # Arguments
+///
+/// - `&str` - The query string.
+/// - `&mut RequestQuerys` - The map to fill.
+/// - `&mut Vec<(String, VecDeque<String>)>` - Reusable entry pool.
+#[inline(always)]
+pub(crate) fn fill_request_querys_from_pool(
+    query: &str,
+    querys: &mut RequestQuerys,
+    pool: &mut Vec<(String, VecDeque<String>)>,
+) {
+    let mut seen_mask: u64 = if querys.is_empty() { 0 } else { u64::MAX };
+    let mut param_count: usize = 0;
+    for pair in query.split(AND) {
+        if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
+            break;
+        }
+        if let Some((key, value)) = pair.split_once(EQUAL) {
+            if !key.is_empty() {
+                param_count += 1;
+                insert_pooled_map_entry(querys, pool, &mut seen_mask, key, value);
+            }
+        } else if !pair.is_empty() {
+            param_count += 1;
+            insert_pooled_empty_query_entry(querys, pool, pair);
+        }
+    }
+}
+
 /// Parses a query string into the request's query map.
 ///
 /// A key that repeats keeps every value, because a single valued map would
@@ -526,27 +896,14 @@ pub fn split_authority_port(authority: &str) -> (&str, Option<&str>) {
 ///
 /// - `&str` - The query string.
 /// - `&mut RequestQuerys` - The map to fill.
+#[cfg(test)]
 pub fn fill_request_querys(query: &str, querys: &mut RequestQuerys) {
     if query.is_empty() {
         return;
     }
     PROTOCOL_HEADER_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
         let mut pool_guard: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
-        let mut param_count: usize = 0;
-        for pair in query.split(AND) {
-            if param_count >= PROTOCOL_MAX_QUERY_PARAM_COUNT {
-                break;
-            }
-            if let Some((key, value)) = pair.split_once(EQUAL) {
-                if !key.is_empty() {
-                    param_count += 1;
-                    insert_pooled_map_entry(querys, &mut pool_guard, key, value);
-                }
-            } else if !pair.is_empty() {
-                param_count += 1;
-                insert_pooled_empty_query_entry(querys, &mut pool_guard, pair);
-            }
-        }
+        fill_request_querys_from_pool(query, querys, &mut pool_guard);
     });
 }
 

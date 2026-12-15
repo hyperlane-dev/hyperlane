@@ -58,14 +58,9 @@ impl Context {
     #[inline(always)]
     #[must_use]
     pub fn build_response(&mut self) -> Vec<u8> {
-        let is_head: bool = self
-            .try_get_original_head()
-            .unwrap_or_else(|| self.get_request().get_method().is_head());
-        if is_head {
-            self.get_mut_response().build_head()
-        } else {
-            self.get_mut_response().build()
-        }
+        let mut out: Vec<u8> = Vec::new();
+        self.build_response_into(&mut out);
+        out
     }
 
     /// Appends the serialized response for the incoming request into `out`.

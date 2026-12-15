@@ -79,6 +79,30 @@ pub(crate) struct H3DirectTransport {
     pub(super) state: H3DirectState,
 }
 
+/// Heap-allocated reusable per-stream state kept to one pointer inside HTTP/3 request futures.
+pub(crate) struct H3ReusableSlot {
+    /// Pooled request/response context retained in place across requests on the connection.
+    pub(super) ctx: Context,
+    /// Pooled wire target buffer retained in place across requests on the connection.
+    pub(super) target: String,
+    /// Pooled HTTP/3 direct stream wrapper retained in place across requests on the connection.
+    pub(super) stream: Option<Stream>,
+    /// Reusable QPACK Huffman name decode scratch buffer.
+    pub(super) huffman_name: Vec<u8>,
+    /// Reusable QPACK Huffman value decode scratch buffer.
+    pub(super) huffman_val: Vec<u8>,
+    /// Connection-local header/query entry pool avoiding thread-local borrows per request.
+    pub(super) recycled_headers: Vec<(String, VecDeque<String>)>,
+    /// Reusable read-timeout sleep timer shared across requests on the connection.
+    pub(super) read_timer: Option<Pin<Box<Sleep>>>,
+}
+
+/// RAII guard aborting the background HTTP/3 unidirectional stream task when the connection exits.
+pub(super) struct H3UniTaskGuard {
+    /// Background task accepting and driving peer unidirectional control and QPACK streams.
+    pub(super) handle: JoinHandle<()>,
+}
+
 /// RAII guard borrowing a pooled boxed HTTP/3 `Stream` and returning it on drop.
 pub(crate) struct H3StreamGuard {
     /// Pooled HTTP/3 `Stream` released back to [`H3_STREAM_POOL`] on drop.

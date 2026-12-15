@@ -1112,4 +1112,90 @@ fn test_request_reset_into_and_fast_header_parser_edges() {
     Request::insert_http_header(&mut low_hdrs, "x-low", "one");
     Request::insert_http_header(&mut low_hdrs, "x-low", "two");
     assert_eq!(low_hdrs.get("x-low").unwrap().len(), 2);
+    let raw_bloom_collision: &[u8] =
+        b"GET /bloom HTTP/1.1\r\nHost: localhost\r\nx-aa: 1\r\nx-ba: 2\r\nx-aa: 3\r\n\r\n";
+    req.reset_into(&mut local_pool);
+    line_buf.clear();
+    local_pool.push((
+        String::new(),
+        VecDeque::from(["old1".to_string(), "old2".to_string()]),
+    ));
+    local_pool.push((String::new(), VecDeque::new()));
+    let _: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw_bloom_collision, &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert_eq!(req.try_get_header("x-aa").unwrap().len(), 2);
+    assert_eq!(req.try_get_header("x-ba").unwrap().len(), 1);
+}
+
+#[test]
+fn parse_http_head_reused_headers_covers_all_paths() {
+    let cfg: RequestConfig = RequestConfig::low_security();
+    let mut req: Request = Request::default();
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut line_buf: String = String::new();
+    let long_lower: String = format!("x-{}", "a".repeat(66));
+    let long_upper: String = format!("X-{}", "B".repeat(66));
+    let raw_seed: String = format!(
+        "GET /seed HTTP/1.1\r\nHost: localhost\r\nx-multi: m1\r\nx-multi: m2\r\n{long_lower}: lv1\r\nx-stale: old\r\n\r\n"
+    );
+    let _: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw_seed.as_bytes(), &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    req.reset_preserving_headers(&mut local_pool);
+    let raw_reuse: String = format!(
+        "GET /reuse HTTP/1.1\r\nHost: localhost\r\nx-multi: single\r\n{long_lower}: lv2\r\n{long_upper}: uv1\r\nx-n1: 1\r\nx-n2: 2\r\nx-n3: 3\r\nx-n4: 4\r\nx-n5: 5\r\nx-n1: 1b\r\nx-n5: 5b\r\n\r\n"
+    );
+    let _: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw_reuse.as_bytes(), &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert_eq!(
+        req.try_get_header("x-multi").unwrap(),
+        VecDeque::from(["single".to_string()])
+    );
+    assert!(req.try_get_header("x-stale").is_none());
+    assert_eq!(
+        req.try_get_header(&long_lower).unwrap(),
+        VecDeque::from(["lv2".to_string()])
+    );
+    assert_eq!(
+        req.try_get_header(long_upper.to_ascii_lowercase()).unwrap(),
+        VecDeque::from(["uv1".to_string()])
+    );
+    assert_eq!(
+        req.try_get_header("x-n1").unwrap(),
+        VecDeque::from(["1".to_string(), "1b".to_string()])
+    );
+    assert_eq!(
+        req.try_get_header("x-n5").unwrap(),
+        VecDeque::from(["5".to_string(), "5b".to_string()])
+    );
+    req.reset_preserving_headers(&mut local_pool);
+    let long_new_lower: String = format!("x-{}", "c".repeat(66));
+    let raw_long_new: String =
+        format!("GET /long-new HTTP/1.1\r\nHost: localhost\r\n{long_new_lower}: nv\r\n\r\n");
+    let _: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(
+            raw_long_new.as_bytes(),
+            &cfg,
+            &mut line_buf,
+            &mut local_pool,
+        )
+        .unwrap();
+    assert_eq!(
+        req.try_get_header(&long_new_lower).unwrap(),
+        VecDeque::from(["nv".to_string()])
+    );
+    let mut many_raw: String = String::from("GET /many HTTP/1.1\r\nHost: localhost\r\n");
+    for i in 0..18usize {
+        many_raw.push_str(&format!("x-many-{i}: v{i}\r\n"));
+    }
+    many_raw.push_str("\r\n");
+    req.reset_into(&mut local_pool);
+    let _: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(many_raw.as_bytes(), &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(req.get_headers().len() > MAX_REUSED_HEADERS);
+    req.reset_preserving_headers(&mut local_pool);
+    assert!(req.get_headers().is_empty());
 }

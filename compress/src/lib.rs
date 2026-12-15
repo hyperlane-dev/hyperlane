@@ -54,6 +54,8 @@ use {
     },
     core::hash::{BuildHasherDefault, Hasher},
     flate2::{self, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status},
-    raw_ptr_cast::RawPtr,
+    raw_ptr_cast::{
+        RawPtr, read_le_u32_unaligned, read_le_u64_unaligned, read_unaligned_at, write_unaligned_at,
+    },
     twox_hash::xxhash3_64::{self, DEFAULT_SECRET_LENGTH, RawHasher, SecretBuffer},
 };

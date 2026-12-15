@@ -518,22 +518,25 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
         Some(RequestError::InvalidUrlHost(_))
     ));
     let mut map: RequestHeaders = RequestHeaders::default();
+    let mut seen_mask: u64 = 0;
     let mut pool: Vec<(String, VecDeque<String>)> = (0..MAX_POOLED_PROTOCOL_HEADERS + 2)
         .map(|_: usize| (String::new(), VecDeque::new()))
         .collect();
-    insert_pooled_map_entry(&mut map, &mut pool, "k", "v1");
-    insert_pooled_map_entry(&mut map, &mut pool, "k", "v2");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "k", "v1");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "k", "v2");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "x-aa", "va");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "x-ba", "vb");
     pool.truncate(2);
-    insert_pooled_map_entry(&mut map, &mut pool, "k", "v3");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "k", "v3");
     pool.push((
         String::new(),
         VecDeque::from(vec!["a".to_owned(), "b".to_owned()]),
     ));
-    insert_pooled_map_entry(&mut map, &mut pool, "k2", "v3");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "k2", "v3");
     pool.push((String::new(), VecDeque::from(vec!["only".to_owned()])));
-    insert_pooled_map_entry(&mut map, &mut pool, "k3", "v4");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "k3", "v4");
     pool.push((String::new(), VecDeque::new()));
-    insert_pooled_map_entry(&mut map, &mut pool, "k4", "v5");
+    insert_pooled_map_entry(&mut map, &mut pool, &mut seen_mask, "k4", "v5");
     insert_pooled_empty_query_entry(&mut map, &mut pool, "empty_k");
     insert_pooled_empty_query_entry(&mut map, &mut pool, "empty_k");
     for bad in [
@@ -545,6 +548,8 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
         "[::1",
         "[]",
         "[::g]",
+        "[::1]foo",
+        "[::1]:",
         "a[b",
         "a]b",
         "a:b:c",
@@ -593,6 +598,69 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
     assert_eq!(protocol_method(http::Method::POST), Method::Post);
     assert_eq!(protocol_method(http::Method::PUT), Method::Put);
     assert_eq!(protocol_method(http::Method::DELETE), Method::Delete);
+    assert_eq!(parse_cgroup_v2_cpu_max("100000 100000\n"), Some(1));
+    assert_eq!(parse_cgroup_v2_cpu_max("250000 100000"), Some(3));
+    assert_eq!(parse_cgroup_v2_cpu_max("max 100000"), None);
+    assert_eq!(parse_cgroup_v2_cpu_max("0 100000"), None);
+    assert_eq!(parse_cgroup_v2_cpu_max("100000 0"), None);
+    assert_eq!(parse_cgroup_v2_cpu_max("bad 100000"), None);
+    assert_eq!(parse_cgroup_v2_cpu_max("100000 bad"), None);
+    assert_eq!(parse_cgroup_v2_cpu_max("only_one"), None);
+    assert_eq!(parse_cgroup_v2_cpu_max(""), None);
+    assert_eq!(parse_cgroup_v1_cpu_quota("100000\n", "100000\n"), Some(1));
+    assert_eq!(parse_cgroup_v1_cpu_quota("150000", "100000"), Some(2));
+    assert_eq!(parse_cgroup_v1_cpu_quota("-1", "100000"), None);
+    assert_eq!(parse_cgroup_v1_cpu_quota("100000", "0"), None);
+    assert_eq!(parse_cgroup_v1_cpu_quota("bad", "100000"), None);
+    assert_eq!(parse_cgroup_v1_cpu_quota("100000", "bad"), None);
+    assert_eq!(resolve_effective_workers(4, Some(1)), 1);
+    assert_eq!(resolve_effective_workers(4, Some(8)), 4);
+    assert_eq!(resolve_effective_workers(4, None), 4);
+    assert_eq!(resolve_effective_workers(0, None), 1);
+    assert!(effective_worker_count(2) >= 1);
+    let tmp_dir: PathBuf = temp_dir().join(format!("hyperlane_cgroup_test_{}", process::id()));
+    let _: Result<(), io::Error> = fs::create_dir_all(&tmp_dir);
+    let v2_path: PathBuf = tmp_dir.join("cpu.max");
+    let v1_q_path: PathBuf = tmp_dir.join("cpu.cfs_quota_us");
+    let v1_p_path: PathBuf = tmp_dir.join("cpu.cfs_period_us");
+    let missing_path: PathBuf = tmp_dir.join("missing");
+    fs::write(&v2_path, "100000 100000\n").unwrap();
+    assert_eq!(
+        read_cgroup_cpu_limit_from_paths(
+            v2_path.to_str().unwrap(),
+            missing_path.to_str().unwrap(),
+            missing_path.to_str().unwrap()
+        ),
+        Some(1)
+    );
+    fs::write(&v2_path, "max 100000\n").unwrap();
+    fs::write(&v1_q_path, "200000\n").unwrap();
+    fs::write(&v1_p_path, "100000\n").unwrap();
+    assert_eq!(
+        read_cgroup_cpu_limit_from_paths(
+            v2_path.to_str().unwrap(),
+            v1_q_path.to_str().unwrap(),
+            v1_p_path.to_str().unwrap()
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        read_cgroup_cpu_limit_from_paths(
+            missing_path.to_str().unwrap(),
+            v1_q_path.to_str().unwrap(),
+            missing_path.to_str().unwrap()
+        ),
+        None
+    );
+    assert_eq!(
+        read_cgroup_cpu_limit_from_paths(
+            missing_path.to_str().unwrap(),
+            missing_path.to_str().unwrap(),
+            missing_path.to_str().unwrap()
+        ),
+        None
+    );
+    let _: Result<(), io::Error> = fs::remove_dir_all(&tmp_dir);
     assert_eq!(protocol_method(http::Method::PATCH), Method::Patch);
     assert_eq!(protocol_method(http::Method::HEAD), Method::Head);
     assert_eq!(protocol_method(http::Method::OPTIONS), Method::Options);
@@ -1078,20 +1146,39 @@ async fn response_and_pump_codec_helpers_full_coverage() {
         .map(|i: usize| (format!("a{i}"), Arc::clone(&dummy_arc)))
         .collect();
     return_attr_entries(many_attrs.into_iter());
-    let r_now: Option<u8> =
-        poll_with_timeout_protocol(pin!(async { 7u8 }), Duration::from_millis(50)).await;
+    let mut timer_slot: Option<Pin<Box<Sleep>>> = None;
+    let r_now: Option<u8> = poll_with_reused_timeout(
+        pin!(async { 7u8 }),
+        &mut timer_slot,
+        Duration::from_millis(50),
+    )
+    .await;
     assert_eq!(r_now, Some(7u8));
-    let r_soon: Option<()> = poll_with_timeout_protocol(
+    let r_soon: Option<()> = poll_with_reused_timeout(
         pin!(sleep(Duration::from_millis(5))),
+        &mut timer_slot,
         Duration::from_millis(500),
     )
     .await;
     assert_eq!(r_soon, Some(()));
-    let r_zero: Option<()> =
-        poll_with_timeout_protocol(pin!(sleep(Duration::from_millis(500))), Duration::ZERO).await;
-    assert_eq!(r_zero, None);
-    let r_to: Option<()> = poll_with_timeout_protocol(
+    let r_zero: Option<()> = poll_with_reused_timeout(
         pin!(sleep(Duration::from_millis(500))),
+        &mut timer_slot,
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(r_zero, None);
+    let mut short_timer: Option<Pin<Box<Sleep>>> = Some(Box::pin(sleep(Duration::from_millis(5))));
+    let r_reset: Option<()> = poll_with_reused_timeout(
+        pin!(sleep(Duration::from_millis(20))),
+        &mut short_timer,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(r_reset, Some(()));
+    let r_to: Option<()> = poll_with_reused_timeout(
+        pin!(sleep(Duration::from_millis(500))),
+        &mut timer_slot,
         Duration::from_millis(5),
     )
     .await;
@@ -1714,4 +1801,237 @@ fn qpack_decoder_and_encoder_full_coverage() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
+    let low_cfg: RequestConfig = RequestConfig::low_security();
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut req: Request = Request::default();
+    let mut target: String = String::new();
+    let mut parts_many: Parts = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://example.com/many")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    for i in 0..18usize {
+        parts_many.headers.insert(
+            HeaderName::from_bytes(format!("x-h{i}").as_bytes()).unwrap(),
+            HeaderValue::from_str(&format!("v{i}")).unwrap(),
+        );
+    }
+    let _: H2PreparedRequest = prepare_h2_request_with_pool(
+        &low_cfg,
+        &mut parts_many,
+        false,
+        &mut req,
+        &mut target,
+        &mut local_pool,
+    )
+    .unwrap();
+    assert!(req.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS);
+    let mut parts_small: Parts = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://example.com/small")
+        .header("x-keep", "v1")
+        .header("x-keep", "v2")
+        .header("x-stale", "old")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let _: H2PreparedRequest = prepare_h2_request_with_pool(
+        &low_cfg,
+        &mut parts_small,
+        false,
+        &mut req,
+        &mut target,
+        &mut local_pool,
+    )
+    .unwrap();
+    assert_eq!(req.try_get_header("x-keep").unwrap().len(), 2);
+    local_pool.push((String::new(), VecDeque::new()));
+    local_pool.push((
+        String::new(),
+        VecDeque::from(["a".to_owned(), "b".to_owned()]),
+    ));
+    let mut parts_reuse: Parts = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://example.com/small")
+        .header("x-keep", "one")
+        .header("x-keep", "two")
+        .header("x-n1", "1")
+        .header("x-n2", "2")
+        .header("x-n3", "3")
+        .header("x-n4", "4")
+        .header("x-n5", "5")
+        .header("x-n1", "1b")
+        .header("x-n5", "5b")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let _: H2PreparedRequest = prepare_h2_request_with_pool(
+        &low_cfg,
+        &mut parts_reuse,
+        false,
+        &mut req,
+        &mut target,
+        &mut local_pool,
+    )
+    .unwrap();
+    assert_eq!(
+        req.try_get_header("x-keep").unwrap(),
+        VecDeque::from(["one".to_owned(), "two".to_owned()])
+    );
+    assert!(req.try_get_header("x-stale").is_none());
+    assert_eq!(
+        req.try_get_header("x-n1").unwrap(),
+        VecDeque::from(["1".to_owned(), "1b".to_owned()])
+    );
+    assert_eq!(
+        req.try_get_header("x-n5").unwrap(),
+        VecDeque::from(["5".to_owned(), "5b".to_owned()])
+    );
+    let mut empty_vals_headers: RequestHeaders = req.get_headers().clone();
+    empty_vals_headers.insert("x-empty".to_owned(), VecDeque::new());
+    let mut mask: u32 = 0;
+    assert!(try_update_reused_protocol_header(
+        &mut empty_vals_headers,
+        &mut mask,
+        "x-empty",
+        "filled",
+    ));
+    let mut over_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    push_protocol_entry_to_pool(
+        &mut over_pool,
+        (
+            "k".repeat(MAX_POOLED_STRING_CAPACITY + 2),
+            VecDeque::from(["v".to_owned()]),
+        ),
+    );
+    push_protocol_entry_to_pool(
+        &mut over_pool,
+        ("k".to_owned(), VecDeque::with_capacity(B_4 + 4)),
+    );
+    push_protocol_entry_to_pool(
+        &mut over_pool,
+        (
+            "k".to_owned(),
+            VecDeque::from(["v".repeat(MAX_POOLED_STRING_CAPACITY + 2)]),
+        ),
+    );
+    assert!(over_pool.is_empty());
+    let mut full_pool: Vec<(String, VecDeque<String>)> = (0..MAX_POOLED_PROTOCOL_HEADERS)
+        .map(|_: usize| (String::new(), VecDeque::new()))
+        .collect();
+    push_protocol_entry_to_pool(&mut full_pool, ("k".to_owned(), VecDeque::new()));
+    assert_eq!(full_pool.len(), MAX_POOLED_PROTOCOL_HEADERS);
+    let mut name_scratch: Vec<u8> = Vec::new();
+    let mut val_scratch: Vec<u8> = Vec::new();
+    let mut qpack_req: Request = Request::default();
+    for i in 0..18usize {
+        qpack_req
+            .get_mut_headers()
+            .insert(format!("x-q{i}"), VecDeque::from([format!("v{i}")]));
+    }
+    let mut qpack_payload: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    qpack_payload.push(0x50);
+    qpack_payload.push(11);
+    qpack_payload.extend_from_slice(b"example.com");
+    qpack_payload.push(0x20 | 5);
+    qpack_payload.extend_from_slice(b"x-utf");
+    let utf8_val: &[u8] = "é12345678".as_bytes();
+    qpack_payload.push(utf8_val.len() as u8);
+    qpack_payload.extend_from_slice(utf8_val);
+    let _: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+        &qpack_payload,
+        &low_cfg,
+        (&mut qpack_req, &mut target, &mut local_pool),
+        (&mut name_scratch, &mut val_scratch),
+    )
+    .unwrap();
+    assert_eq!(
+        qpack_req.try_get_header("x-utf").unwrap(),
+        VecDeque::from(["é12345678".to_owned()])
+    );
+    let mut qpack_auth_host: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    qpack_auth_host.push(0x50);
+    qpack_auth_host.push(15);
+    qpack_auth_host.extend_from_slice(b"example.com:443");
+    qpack_auth_host.push(0x20 | 4);
+    qpack_auth_host.extend_from_slice(b"host");
+    qpack_auth_host.push(11);
+    qpack_auth_host.extend_from_slice(b"example.com");
+    let _: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+        &qpack_auth_host,
+        &low_cfg,
+        (&mut qpack_req, &mut target, &mut local_pool),
+        (&mut name_scratch, &mut val_scratch),
+    )
+    .unwrap();
+    let _: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+        &qpack_payload,
+        &low_cfg,
+        (&mut qpack_req, &mut target, &mut local_pool),
+        (&mut name_scratch, &mut val_scratch),
+    )
+    .unwrap();
+    let mut slot_ctx: Context = Context::default();
+    slot_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .reserve(MAX_POOLED_PROTOCOL_HEADERS + 4);
+    for i in 0..(MAX_PROTOCOL_REUSED_HEADERS + 2) {
+        slot_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-s{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    slot_ctx
+        .get_mut_request()
+        .get_mut_querys()
+        .reserve(MAX_POOLED_PROTOCOL_HEADERS + 4);
+    slot_ctx
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("q".to_owned(), VecDeque::from(["1".to_owned()]));
+    *slot_ctx.get_mut_request().get_mut_body() = Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 4);
+    *slot_ctx.get_mut_request().get_mut_path() =
+        String::with_capacity(MAX_POOLED_STRING_CAPACITY + 4);
+    *slot_ctx.get_mut_request().get_mut_host() =
+        String::with_capacity(MAX_POOLED_STRING_CAPACITY + 4);
+    slot_ctx
+        .get_mut_response()
+        .get_mut_headers()
+        .reserve(MAX_POOLED_PROTOCOL_HEADERS + 4);
+    *slot_ctx.get_mut_response().get_mut_reason_phrase() =
+        String::with_capacity(MAX_POOLED_STRING_CAPACITY + 4);
+    *slot_ctx.get_mut_response().get_mut_body() =
+        Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 4);
+    let _: Option<String> = reset_protocol_slot_context(&mut slot_ctx, &mut local_pool);
+    assert_eq!(slot_ctx.get_request().get_headers().capacity(), 0);
+    assert_eq!(slot_ctx.get_request().get_querys().capacity(), 0);
+    assert_eq!(slot_ctx.get_request().get_body().capacity(), 0);
+    assert_eq!(slot_ctx.get_request().get_path().capacity(), 0);
+    assert_eq!(slot_ctx.get_request().get_host().capacity(), 0);
+    assert_eq!(slot_ctx.get_response().get_headers().capacity(), 0);
+    assert_eq!(slot_ctx.get_response().get_reason_phrase().capacity(), 0);
+    assert_eq!(slot_ctx.get_response().get_body().capacity(), 0);
+    for i in 0..(MAX_PROTOCOL_REUSED_HEADERS + 2) {
+        slot_ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-t{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    let _: Option<String> = reset_protocol_slot_context(&mut slot_ctx, &mut local_pool);
+    assert!(slot_ctx.get_request().get_headers().is_empty());
+    slot_ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .reserve(MAX_POOLED_PROTOCOL_HEADERS + 4);
+    let _: Option<String> = reset_protocol_slot_context(&mut slot_ctx, &mut local_pool);
+    assert_eq!(slot_ctx.get_request().get_headers().capacity(), 0);
 }

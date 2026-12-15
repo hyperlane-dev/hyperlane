@@ -809,16 +809,18 @@ impl Response {
     /// - `&mut Self` - A mutable reference to self for chaining.
     #[inline(always)]
     pub fn reset(&mut self) -> &mut Self {
-        let http_status: HttpStatus = HttpStatus::default();
-        self.set_version(HttpVersion::Http1_1);
-        self.set_status_code(http_status.code());
-        let phrase: &'static str = HttpStatus::phrase_ref(http_status.code());
-        let stored: &mut String = self.get_mut_reason_phrase();
-        if stored.as_str() != phrase {
-            stored.clear();
-            stored.push_str(phrase);
+        if !self.get_version().is_http1_1() {
+            self.set_version(HttpVersion::Http1_1);
         }
-        self.recycle_headers();
+        self.set_status_code(HttpStatus::Ok.code());
+        let stored: &mut String = self.get_mut_reason_phrase();
+        if stored.as_str() != OK {
+            stored.clear();
+            stored.push_str(OK);
+        }
+        if !self.get_headers().is_empty() {
+            self.recycle_headers();
+        }
         self.get_mut_body().clear();
         self
     }
@@ -985,13 +987,12 @@ impl Response {
     /// # Arguments
     ///
     /// - `&[u8]` - Pre-rendered status line and `content-length:` prefix bytes.
+    /// - `&[u8]` - Pre-rendered decimal ASCII digits of `body.len()`.
     /// - `&mut Vec<u8>` - Destination wire buffer.
     #[inline(always)]
-    fn write_fast_default_200_into(&self, prefix: &[u8], out: &mut Vec<u8>) {
+    fn write_fast_default_200_into(&self, prefix: &[u8], digits_bytes: &[u8], out: &mut Vec<u8>) {
         let body_slice: &[u8] = self.get_body().as_slice();
         let body_len: usize = body_slice.len();
-        let mut digits: [u8; B_20] = [0; B_20];
-        let digits_bytes: &[u8] = render_length(body_len, &mut digits).as_bytes();
         let total_size: usize =
             prefix.len() + digits_bytes.len() + FAST_DEFAULT_HEADERS_SUFFIX.len() + body_len;
         let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total_size);
@@ -1019,10 +1020,20 @@ impl Response {
         if self.get_headers().is_empty()
             && self.get_status_code() == HttpStatus::Ok.code()
             && self.get_reason_phrase().as_str() == OK
-            && matches!(self.get_version(), HttpVersion::Http1_1)
         {
-            self.write_fast_default_200_into(FAST_HTTP11_200_CL_PREFIX, out);
-            return;
+            let fast_prefix: Option<&[u8]> = match self.get_version() {
+                HttpVersion::Http1_1 => Some(FAST_HTTP11_200_CL_PREFIX),
+                HttpVersion::Http2 => Some(FAST_HTTP2_200_CL_PREFIX),
+                HttpVersion::Http3 => Some(FAST_HTTP3_200_CL_PREFIX),
+                _ => None,
+            };
+            if let Some(prefix) = fast_prefix {
+                let mut digits: [u8; B_20] = [0; B_20];
+                let digits_bytes: &[u8] =
+                    render_length(self.get_body().len(), &mut digits).as_bytes();
+                self.write_fast_default_200_into(prefix, digits_bytes, out);
+                return;
+            }
         }
         Self::build_wire_into::<true, false>(self, out);
     }
@@ -1100,7 +1111,7 @@ impl Response {
                 None
             };
             if let Some(prefix) = fast_prefix {
-                self.write_fast_default_200_into(prefix, out);
+                self.write_fast_default_200_into(prefix, rendered_len.as_bytes(), out);
             } else {
                 let raw_version: &str = self.get_version().as_str();
                 let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))

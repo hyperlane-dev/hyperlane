@@ -1,5 +1,14 @@
 use super::*;
 
+/// Aborts the background HTTP/3 unidirectional stream task when the connection exits.
+impl Drop for H3UniTaskGuard {
+    /// Cancels the spawned unidirectional stream driver task.
+    fn drop(&mut self) {
+        let Self { handle } = self;
+        handle.abort();
+    }
+}
+
 /// Inherent implementation of [`H3DirectState`].
 impl H3DirectState {
     /// Reinitializes pooled state for a new QUIC send stream while retaining `pending_wire` capacity.
@@ -74,7 +83,9 @@ impl H3DirectState {
     #[inline(always)]
     pub(super) fn mark_finished(&mut self) {
         self.set_finished(true);
-        let _: Option<SendStream> = self.get_mut_send_stream().take();
+        if let Some(mut stream) = self.get_mut_send_stream().take() {
+            let _: Result<(), _> = stream.finish();
+        }
     }
 
     /// Drains an in-flight direct response wire buffer and finalizes completion state.
@@ -342,14 +353,90 @@ impl H3StreamGuard {
     ///
     /// - `Stream` - The released stream wrapper to recycle.
     #[inline(always)]
-    fn recycle_stream(mut stream: Stream) {
+    pub(crate) fn recycle_stream(mut stream: Stream) {
         stream.set_closed(false);
-        H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| {
-            let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
-            if pool.len() < MAX_POOLED_CONTEXTS {
-                pool.push(stream);
+        let _: Option<()> = H3_STREAM_POOL
+            .try_with(|pool: &RefCell<Vec<PooledH3Stream>>| {
+                let mut pool: RefMut<'_, Vec<Stream>> = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_CONTEXTS {
+                    pool.push(stream);
+                }
+            })
+            .ok();
+    }
+
+    /// Binds an in-place optional HTTP/3 `Stream` slot to a new QUIC send stream without moving `Stream`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Option<Stream>` - Reusable slot owning the boxed HTTP/3 stream wrapper.
+    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
+    /// - `RequestConfig` - The active request limits for the stream.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Stream` - Mutable reference to the bound stream inside `slot`.
+    #[inline(always)]
+    pub(crate) fn bind_slot(
+        slot: &mut Option<Stream>,
+        send_stream: SendStream,
+        peers: StreamPeers,
+        request_config: RequestConfig,
+        is_head: bool,
+    ) -> &mut Stream {
+        if slot.is_none() {
+            *slot =
+                H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
+        }
+        let matches_config: bool = slot
+            .as_ref()
+            .is_some_and(|stream: &Stream| *stream.get_request_config() == request_config);
+        if !matches_config {
+            *slot = None;
+        }
+        match slot {
+            Some(stream) => {
+                let _: Option<()> = stream
+                    .get_mut_stream()
+                    .as_any_mut()
+                    .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+                    .map(|transport: &mut H3DirectTransport| {
+                        transport.reinit(send_stream, peers, is_head);
+                    });
+                stream.clear_cached_addrs();
+                stream.set_closed(false);
+                stream
             }
-        });
+            None => slot.insert(Self::new_stream(
+                send_stream,
+                peers,
+                request_config,
+                is_head,
+            )),
+        }
+    }
+
+    /// Finalizes and releases a bound HTTP/3 `Stream` in place without moving it out of its slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot`].
+    #[inline(always)]
+    pub(crate) async fn finish_bound(stream: &mut Stream) {
+        let already_finished: bool = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+            .is_some_and(|transport: &mut H3DirectTransport| {
+                transport.state.finished && !transport.state.failed
+            });
+        if !already_finished {
+            let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+        }
+        Self::release_transport(stream);
+        stream.set_closed(false);
     }
 
     /// Takes a pooled boxed HTTP/3 `Stream` (or allocates one on first use) and binds it to the send stream.
@@ -364,6 +451,7 @@ impl H3StreamGuard {
     /// # Returns
     ///
     /// - `Self` - Guard owning the ready `Stream` until dropped.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn take(
         send_stream: SendStream,
@@ -399,6 +487,7 @@ impl H3StreamGuard {
     /// # Returns
     ///
     /// - `&mut Stream` - The active HTTP/3 stream wrapper.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn stream_mut(&mut self) -> &mut Stream {
         let Self { inner, .. } = self;
@@ -406,23 +495,14 @@ impl H3StreamGuard {
     }
 
     /// Finalizes the QUIC send stream if not yet finished, then recycles the pooled `Stream`.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) async fn finish(mut self) {
         let Self { inner, recycled } = &mut self;
         *recycled = true;
         // SAFETY: `recycled` is now `true`, so `Drop` will not touch `inner`.
         let mut stream: Stream = unsafe { ManuallyDrop::take(inner) };
-        let already_finished: bool = stream
-            .get_mut_stream()
-            .as_any_mut()
-            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-            .is_some_and(|transport: &mut H3DirectTransport| {
-                transport.state.finished && !transport.state.failed
-            });
-        if !already_finished {
-            let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-        }
-        Self::release_transport(&mut stream);
+        Self::finish_bound(&mut stream).await;
         Self::recycle_stream(stream);
     }
 }

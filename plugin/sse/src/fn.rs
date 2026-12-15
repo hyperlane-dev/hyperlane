@@ -328,12 +328,14 @@ pub(crate) fn return_sse_coalesce_buf(mut buf: Vec<u8>) {
         return;
     }
     buf.clear();
-    SSE_COALESCE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
-        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
-        if guard.len() < SSE_MAX_POOLED_COALESCE_BUFS {
-            guard.push(buf);
-        }
-    });
+    let _: Option<()> = SSE_COALESCE_BUF_POOL
+        .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+            if guard.len() < SSE_MAX_POOLED_COALESCE_BUFS {
+                guard.push(buf);
+            }
+        })
+        .ok();
 }
 
 /// Prepares SSE response headers and builds the initial response head plus optional retry hint.

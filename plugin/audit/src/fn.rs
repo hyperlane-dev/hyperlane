@@ -572,29 +572,14 @@ pub(crate) fn compute_record_hash_with_suffix(
     {
         let total_len: usize = seq_bytes.len() + 1 + timestamp_bytes.len() + 1 + 64 + suffix.len();
         if total_len <= AUDIT_FAST_MSG_STACK_CAP {
-            let mut msg_stack: [MaybeUninit<u8>; AUDIT_FAST_MSG_STACK_CAP] =
-                [MaybeUninit::uninit(); AUDIT_FAST_MSG_STACK_CAP];
-            let ptr: *mut u8 = msg_stack.as_mut_ptr().cast::<u8>();
-            let msg_slice: &[u8] = unsafe {
-                let mut pos: usize = 0;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(seq_bytes.as_ptr(), seq_bytes.len());
-                pos += seq_bytes.len();
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(timestamp_bytes.as_ptr(), timestamp_bytes.len());
-                pos += timestamp_bytes.len();
-                ptr.add(pos).write(AUDIT_FIELD_SEP);
-                pos += 1;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(prev_hash.as_ptr(), 64);
-                pos += 64;
-                ptr.add(pos)
-                    .copy_from_nonoverlapping(suffix.as_ptr(), suffix.len());
-                from_raw_parts(ptr, total_len)
-            };
-            return sha256_oneshot_aarch64_or_sw(msg_slice, has_aarch64_sha2());
+            let mut msg_stack: StackBuf<u8, AUDIT_FAST_MSG_STACK_CAP> = StackBuf::new();
+            let _: bool = msg_stack.try_extend_from_slice(seq_bytes);
+            let _: Result<(), u8> = msg_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = msg_stack.try_extend_from_slice(timestamp_bytes);
+            let _: Result<(), u8> = msg_stack.try_push(AUDIT_FIELD_SEP);
+            let _: bool = msg_stack.try_extend_from_slice(prev_hash);
+            let _: bool = msg_stack.try_extend_from_slice(suffix);
+            return sha256_oneshot_aarch64_or_sw(msg_stack.as_slice(), has_aarch64_sha2());
         }
     }
     let mut hasher: AuditSha256 = AuditSha256::new();

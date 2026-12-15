@@ -294,7 +294,7 @@ pub(crate) fn poll_local_ready_slots() {
                         if !slot.closing
                             && let Some(task) = slot.task.take()
                         {
-                            let waker: Waker = slot.waker.clone();
+                            let waker: Waker = mem::replace(&mut slot.waker, Waker::noop().clone());
                             return Some((slot_id, task, waker));
                         }
                     }
@@ -329,6 +329,7 @@ pub(crate) fn poll_local_ready_slots() {
                                 true
                             } else {
                                 slot.task = pending_task.take();
+                                slot.waker = waker;
                                 false
                             }
                         });
@@ -830,7 +831,8 @@ where
     };
     let listener_fd: RawFd = std_listener.as_raw_fd();
     let tokio_handle: Handle = Handle::current();
-    let worker_count: usize = tokio_handle.metrics().num_workers().clamp(1, 64);
+    let worker_count: usize =
+        effective_worker_count(tokio_handle.metrics().num_workers()).clamp(1, 64);
     let accept_slot_count: usize = if worker_count > 1 {
         URING_MULTI_WORKER_ACCEPT_SLOTS
     } else {

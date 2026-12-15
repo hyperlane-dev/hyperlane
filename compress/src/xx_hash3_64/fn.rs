@@ -54,9 +54,8 @@ fn avalanche_xxh3(mut value: u64) -> u64 {
 pub(crate) unsafe fn hash_short_prefix(input_ptr: *const u8, len: usize) -> u64 {
     if len > 8 {
         // SAFETY: `9 <= len <= 16` guarantees both 8-byte reads are in bounds.
-        let first: u64 = unsafe { u64::from_le(ptr::read_unaligned(input_ptr.cast::<u64>())) };
-        let last: u64 =
-            unsafe { u64::from_le(ptr::read_unaligned(input_ptr.add(len - 8).cast::<u64>())) };
+        let first: u64 = unsafe { read_le_u64_unaligned(input_ptr, 0) };
+        let last: u64 = unsafe { read_le_u64_unaligned(input_ptr, len - 8) };
         let low: u64 = XXH3_SECRET_9_16_LO ^ first;
         let high: u64 = XXH3_SECRET_9_16_HI ^ last;
         let mul_result: u128 = (low as u128).wrapping_mul(high as u128);
@@ -68,9 +67,8 @@ pub(crate) unsafe fn hash_short_prefix(input_ptr: *const u8, len: usize) -> u64 
     }
     if len >= 4 {
         // SAFETY: `4 <= len <= 8` guarantees both 4-byte reads are in bounds.
-        let first: u32 = unsafe { u32::from_le(ptr::read_unaligned(input_ptr.cast::<u32>())) };
-        let last: u32 =
-            unsafe { u32::from_le(ptr::read_unaligned(input_ptr.add(len - 4).cast::<u32>())) };
+        let first: u32 = unsafe { read_le_u32_unaligned(input_ptr, 0) };
+        let last: u32 = unsafe { read_le_u32_unaligned(input_ptr, len - 4) };
         let combined: u64 = (last as u64) | ((first as u64) << 32);
         let mut value: u64 = XXH3_SECRET_4_8 ^ combined;
         value ^= value.rotate_left(49) ^ value.rotate_left(24);

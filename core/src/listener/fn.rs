@@ -725,12 +725,12 @@ pub(crate) async fn serve_h1_stream(env: ConnectionEnv, stream: &mut Stream) {
 /// # Returns
 ///
 /// - `Option<PanicData>` - `None` when the connection finished normally.
-pub(crate) async fn catch_connection_panic<F>(connection: F) -> Option<PanicData>
+pub(crate) async fn catch_connection_panic<F, T>(connection: F) -> Option<PanicData>
 where
-    F: Future<Output = ()>,
+    F: Future<Output = T>,
 {
     match AssertUnwindSafe(connection).catch_unwind().await {
-        Ok(()) => None,
+        Ok(_) => None,
         Err(payload) => Some(panic_data_from_payload(payload)),
     }
 }

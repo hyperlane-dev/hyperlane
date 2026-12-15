@@ -30,12 +30,14 @@ pub(crate) fn return_tls_buffer(buf: Vec<u8>) {
     if buf.capacity() == 0 || buf.capacity() > TLS_MAX_INCOMING_BUFFER {
         return;
     }
-    TLS_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
-        let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
-        if pool.len() < MAX_POOLED_TLS_BUFFERS {
-            pool.push(buf);
-        }
-    });
+    let _: Option<()> = TLS_BUFFER_POOL
+        .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_TLS_BUFFERS {
+                pool.push(buf);
+            }
+        })
+        .ok();
 }
 
 /// Encodes a pending rustls handshake or control record into `out_buf`, growing up to `max_out`.

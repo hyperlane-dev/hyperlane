@@ -311,34 +311,227 @@ impl Request {
         &mut self,
         local_pool: &mut Vec<(String, VecDeque<String>)>,
     ) -> &mut Self {
+        self.reset_preserving_headers(local_pool);
+        Self::drain_map_into_pool(self.get_mut_headers(), local_pool);
+        self
+    }
+
+    /// Resets non-header request fields while keeping small header maps intact for in-place keep-alive reuse.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local header/query entry cache.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Self` - A mutable reference to self for chaining.
+    #[inline(always)]
+    pub(crate) fn reset_preserving_headers(
+        &mut self,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) -> &mut Self {
         self.set_method(Method::default());
         self.get_mut_host().clear();
         self.set_version(HttpVersion::default());
         self.get_mut_path().clear();
-        let querys: &mut RequestQuerys = self.get_mut_querys();
-        if !querys.is_empty() {
-            for entry in querys.drain() {
-                if local_pool.len() < MAX_POOLED_HEADER_ENTRIES
-                    && entry.0.capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
-                    && entry.1.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
-                {
-                    local_pool.push(entry);
-                }
-            }
-        }
-        let headers: &mut RequestHeaders = self.get_mut_headers();
-        if !headers.is_empty() {
-            for entry in headers.drain() {
-                if local_pool.len() < MAX_POOLED_HEADER_ENTRIES
-                    && entry.0.capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
-                    && entry.1.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
-                {
-                    local_pool.push(entry);
-                }
-            }
+        Self::drain_map_into_pool(self.get_mut_querys(), local_pool);
+        if self.get_headers().len() > MAX_REUSED_HEADERS {
+            Self::drain_map_into_pool(self.get_mut_headers(), local_pool);
         }
         self.get_mut_body().clear();
         self
+    }
+
+    /// Drains all entries from a header or query map into the connection-local pool.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut RequestHeaders` - Map to drain.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+    #[inline(always)]
+    fn drain_map_into_pool(
+        map: &mut RequestHeaders,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) {
+        if !map.is_empty() {
+            for entry in map.drain() {
+                Self::push_entry_to_local_pool(local_pool, entry);
+            }
+        }
+    }
+
+    /// Pushes one reusable header/query entry into `local_pool` when within capacity bounds.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+    /// - `(String, VecDeque<String>)` - Entry to recycle.
+    #[inline(always)]
+    fn push_entry_to_local_pool(
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+        entry: (String, VecDeque<String>),
+    ) {
+        if local_pool.len() < MAX_POOLED_HEADER_ENTRIES
+            && entry.0.capacity() <= MAX_POOLED_HEADER_STRING_CAPACITY
+            && entry.1.capacity() <= MAX_POOLED_HEADER_VALUE_CAPACITY
+        {
+            local_pool.push(entry);
+        }
+    }
+
+    /// Attempts to update an already-present keep-alive header entry in place without hashing or copying unchanged values.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut RequestHeaders` - Existing header map from the previous request.
+    /// - `&mut u32` - Bitmask of entries already matched in the current request.
+    /// - `&str` - Lowercase incoming header name.
+    /// - `&str` - Incoming header value.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `key` matched an existing entry and was updated in place.
+    #[inline(always)]
+    fn try_update_reused_header(
+        headers: &mut RequestHeaders,
+        touched_mask: &mut u32,
+        key: &str,
+        value: &str,
+    ) -> bool {
+        let key_bytes: &[u8] = key.as_bytes();
+        for (idx, (existing_key, existing_vals)) in headers.iter_mut().enumerate() {
+            if existing_key.as_bytes() == key_bytes {
+                let bit: u32 = 1u32 << idx;
+                if (*touched_mask & bit) == 0 {
+                    *touched_mask |= bit;
+                    if existing_vals.len() == 1 {
+                        if existing_vals[0].as_str() != value {
+                            existing_vals[0].clear();
+                            existing_vals[0].push_str(value);
+                        }
+                    } else {
+                        Self::write_pooled_header_value(existing_vals, value);
+                    }
+                } else {
+                    existing_vals.push_back(value.to_owned());
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Stages a newly seen header entry for insertion after in-place keep-alive header matching completes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline stack staging slots.
+    /// - `&mut usize` - Active count of staged inline slots.
+    /// - `&mut Option<Vec<(String, VecDeque<String>)>>` - Overflow staging vector beyond four new headers.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+    /// - `&str` - Incoming header name.
+    /// - `bool` - Whether `key` contains uppercase ASCII bytes.
+    /// - `&str` - Incoming header value.
+    #[inline(always)]
+    fn stage_new_reused_header(
+        new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
+        new_len: &mut usize,
+        new_overflow: &mut Option<Vec<(String, VecDeque<String>)>>,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+        key: &str,
+        needs_lowercase: bool,
+        value: &str,
+    ) {
+        let (mut name, mut values): (String, VecDeque<String>) = local_pool
+            .pop()
+            .or_else(take_header_entry)
+            .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
+        name.clear();
+        if needs_lowercase {
+            // SAFETY: `key` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
+            let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
+            name_vec.extend_from_slice(key.as_bytes());
+            name_vec.make_ascii_lowercase();
+        } else {
+            name.push_str(key);
+        }
+        Self::write_pooled_header_value(&mut values, value);
+        if *new_len < new_stack.len() {
+            new_stack[*new_len] = Some((name, values));
+            *new_len += 1;
+        } else {
+            new_overflow
+                .get_or_insert_with(Vec::new)
+                .push((name, values));
+        }
+    }
+
+    /// Inserts one staged header entry into `headers`, appending values if the key already exists.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut RequestHeaders` - Destination header map.
+    /// - `String` - Normalized lowercase header name.
+    /// - `VecDeque<String>` - Single-value header deque.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+    #[inline(always)]
+    fn insert_staged_reused_header(
+        headers: &mut RequestHeaders,
+        name: String,
+        mut values: VecDeque<String>,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) {
+        match headers.entry(name) {
+            Entry::Occupied(mut occupied) => {
+                occupied.get_mut().append(&mut values);
+                Self::push_entry_to_local_pool(local_pool, (String::new(), values));
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(values);
+            }
+        }
+    }
+
+    /// Removes untouched previous headers into `local_pool` and inserts any newly staged headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut RequestHeaders` - Reused header map.
+    /// - `u32` - Bitmask of previous entries matched in the current request.
+    /// - `usize` - Entry count before parsing the current request.
+    /// - `&mut [Option<(String, VecDeque<String>)>; 4]` - Inline staged new entries.
+    /// - `usize` - Number of inline staged new entries.
+    /// - `Option<Vec<(String, VecDeque<String>)>>` - Overflow staged new entries.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+    #[inline(always)]
+    fn finalize_reused_headers(
+        headers: &mut RequestHeaders,
+        touched_mask: u32,
+        prev_len: usize,
+        new_stack: &mut [Option<(String, VecDeque<String>)>; 4],
+        new_len: usize,
+        new_overflow: Option<Vec<(String, VecDeque<String>)>>,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) {
+        let all_mask: u32 = (1u32 << prev_len) - 1;
+        if touched_mask != all_mask {
+            let mut scan_idx: usize = 0;
+            for stale in headers.extract_if(|_: &String, _: &mut VecDeque<String>| {
+                let keep: bool = (touched_mask & (1u32 << scan_idx)) != 0;
+                scan_idx += 1;
+                !keep
+            }) {
+                Self::push_entry_to_local_pool(local_pool, stale);
+            }
+        }
+        for (name, values) in new_stack.iter_mut().take(new_len).filter_map(Option::take) {
+            Self::insert_staged_reused_header(headers, name, values, local_pool);
+        }
+        if let Some(extra) = new_overflow {
+            for (name, values) in extra {
+                Self::insert_staged_reused_header(headers, name, values, local_pool);
+            }
+        }
     }
 
     /// Hands the query entries to the pool and empties the query map.
@@ -824,6 +1017,44 @@ impl Request {
         line_buffer: &mut String,
         local_pool: &mut Vec<(String, VecDeque<String>)>,
     ) -> Result<Option<ParsedHttpHead>, RequestError> {
+        let result: Result<Option<ParsedHttpHead>, RequestError> =
+            self.parse_http_head_from_slice_inner(buffer, config, line_buffer, local_pool);
+        match result {
+            Ok(Some(parsed)) => Ok(Some(parsed)),
+            Ok(None) => {
+                self.reset_into(local_pool);
+                line_buffer.clear();
+                Ok(None)
+            }
+            Err(error) => {
+                if !self.get_headers().is_empty() {
+                    Self::drain_map_into_pool(self.get_mut_headers(), local_pool);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Inner implementation of [`Self::parse_http_head_from_slice`] allowing unified cleanup on error or incomplete heads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - The buffered unread bytes from the stream.
+    /// - `&RequestConfig` - Security limits for path, headers and body.
+    /// - `&mut String` - The stream's request-line buffer populated for downstream inspection.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local header entry cache.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<ParsedHttpHead>, RequestError>` - Parsed head framing or `None` when incomplete.
+    #[inline(always)]
+    fn parse_http_head_from_slice_inner(
+        &mut self,
+        buffer: &[u8],
+        config: &RequestConfig,
+        line_buffer: &mut String,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+    ) -> Result<Option<ParsedHttpHead>, RequestError> {
         let Some(first_lf) = r#fn::find_byte_swar(buffer, BR_U8) else {
             return Ok(None);
         };
@@ -888,7 +1119,15 @@ impl Request {
         if !query.is_empty() {
             Self::fill_http_querys_from_pool(query, querys, local_pool, max_query_count)?;
         }
-        let mut lower_buf: [u8; STACK_HEADER_KEY_LIMIT] = [0u8; STACK_HEADER_KEY_LIMIT];
+        let prev_len: usize = headers.len();
+        let reuse_headers: bool = prev_len > 0 && prev_len <= MAX_REUSED_HEADERS;
+        let mut touched_mask: u32 = 0;
+        let mut new_stack: [Option<(String, VecDeque<String>)>; 4] = [None, None, None, None];
+        let mut new_len: usize = 0;
+        let mut new_overflow: Option<Vec<(String, VecDeque<String>)>> = None;
+        let mut lower_buf: [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT] =
+            [const { MaybeUninit::uninit() }; STACK_HEADER_KEY_LIMIT];
+        let mut seen_mask: u64 = 0;
         loop {
             let rest: &[u8] = &buffer[pos..];
             let Some(rel_lf) = r#fn::find_byte_swar(rest, BR_U8) else {
@@ -923,7 +1162,7 @@ impl Request {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
                 if scan_idx < STACK_HEADER_KEY_LIMIT {
-                    lower_buf[scan_idx] = lowered;
+                    lower_buf[scan_idx].write(lowered);
                 } else if lowered != byte {
                     has_upper = true;
                 }
@@ -937,9 +1176,6 @@ impl Request {
                 ));
             }
             let raw_val: &[u8] = &raw_line[colon_pos + 1..];
-            let Some(is_ascii_val) = r#fn::validate_header_value_swar(raw_val) else {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            };
             let mut val_start: usize = 0;
             let mut val_end: usize = raw_val.len();
             while val_start < val_end
@@ -952,11 +1188,15 @@ impl Request {
             {
                 val_end -= 1;
             }
+            let trimmed_val: &[u8] = &raw_val[val_start..val_end];
+            let Some(is_ascii_val) = r#fn::validate_header_value_swar(trimmed_val) else {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            };
             let value: &str = if is_ascii_val {
-                // SAFETY: `is_ascii_val` guarantees every byte in `raw_val` is ASCII (< 0x80).
-                unsafe { from_utf8_unchecked(&raw_val[val_start..val_end]) }
+                // SAFETY: `is_ascii_val` guarantees every byte in `trimmed_val` is ASCII (< 0x80).
+                unsafe { from_utf8_unchecked(trimmed_val) }
             } else {
-                match from_utf8(&raw_val[val_start..val_end]) {
+                match from_utf8(trimmed_val) {
                     Ok(text) => text,
                     Err(_) => {
                         return Err(RequestError::ReadConnection(HttpStatus::BadRequest));
@@ -965,8 +1205,10 @@ impl Request {
             };
             Self::check_http_header_value_size(value, max_header_value_size)?;
             if colon_pos <= STACK_HEADER_KEY_LIMIT {
-                // SAFETY: Every byte in `lower_buf[..colon_pos]` came from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
-                let lower_key: &str = unsafe { from_utf8_unchecked(&lower_buf[..colon_pos]) };
+                // SAFETY: Every index in `0..colon_pos` was initialized from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
+                let lower_bytes: &[u8] = unsafe { uninit_slice_assume_init(&lower_buf, colon_pos) };
+                // SAFETY: Every byte in `lower_bytes` came from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
+                let lower_key: &str = unsafe { from_utf8_unchecked(lower_bytes) };
                 match colon_pos {
                     4 if lower_key == HOST => {
                         if host_seen || !is_valid_http_host(value) {
@@ -1012,17 +1254,72 @@ impl Request {
                     }
                     _ => {}
                 }
-                Self::insert_http_header_from_pool(headers, local_pool, lower_key, false, value);
+                if reuse_headers {
+                    if !Self::try_update_reused_header(headers, &mut touched_mask, lower_key, value)
+                    {
+                        Self::stage_new_reused_header(
+                            &mut new_stack,
+                            &mut new_len,
+                            &mut new_overflow,
+                            local_pool,
+                            lower_key,
+                            false,
+                            value,
+                        );
+                    }
+                } else {
+                    Self::insert_http_header_from_pool(
+                        headers,
+                        local_pool,
+                        &mut seen_mask,
+                        lower_key,
+                        false,
+                        value,
+                    );
+                }
             } else {
                 // SAFETY: Every byte passed `HTTP_HEADER_TOKEN_LOWER_TABLE`, which only accepts ASCII (< 0x80).
                 let key: &str = unsafe { from_utf8_unchecked(&raw_line[..colon_pos]) };
-                Self::insert_http_header_from_pool(headers, local_pool, key, has_upper, value);
+                if reuse_headers {
+                    if !has_upper
+                        && Self::try_update_reused_header(headers, &mut touched_mask, key, value)
+                    {
+                        continue;
+                    }
+                    Self::stage_new_reused_header(
+                        &mut new_stack,
+                        &mut new_len,
+                        &mut new_overflow,
+                        local_pool,
+                        key,
+                        has_upper,
+                        value,
+                    );
+                } else {
+                    Self::insert_http_header_from_pool(
+                        headers,
+                        local_pool,
+                        &mut seen_mask,
+                        key,
+                        has_upper,
+                        value,
+                    );
+                }
             }
         }
         if incomplete_head {
-            self.reset_into(local_pool);
-            line_buffer.clear();
             return Ok(None);
+        }
+        if reuse_headers {
+            Self::finalize_reused_headers(
+                headers,
+                touched_mask,
+                prev_len,
+                &mut new_stack,
+                new_len,
+                new_overflow,
+                local_pool,
+            );
         }
         if *version == HTTP_HOST_REQUIRED_VERSION && !host_seen {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
@@ -1205,12 +1502,55 @@ impl Request {
         Self::insert_http_header(headers, CONTENT_LENGTH, length);
     }
 
+    /// Computes a fast 64-bit bloom bit for a lowercased ASCII header key.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Lowercased header key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Single-bit mask in `1u64 << (0..64)`.
+    #[inline(always)]
+    fn header_bloom_bit(key: &[u8]) -> u64 {
+        let len: usize = key.len();
+        let first: usize = key.first().copied().unwrap_or(0) as usize;
+        let last: usize = key.last().copied().unwrap_or(0) as usize;
+        let mix: usize = len.wrapping_mul(31) ^ first.wrapping_mul(17) ^ last;
+        1u64 << (mix & 63)
+    }
+
+    /// Writes a header value into a recycled value queue, keeping at most one slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut VecDeque<String>` - The recycled value queue to update in place.
+    /// - `&str` - The new header value to store.
+    #[inline(always)]
+    fn write_pooled_header_value(values: &mut VecDeque<String>, value: &str) {
+        if values.len() == 1 {
+            values[0].clear();
+            values[0].push_str(value);
+        } else {
+            while values.len() > 1 {
+                values.pop_back();
+            }
+            if let Some(slot) = values.front_mut() {
+                slot.clear();
+                slot.push_str(value);
+            } else {
+                values.push_back(value.to_owned());
+            }
+        }
+    }
+
     /// Stores one ASCII header using an already-borrowed worker-local entry pool.
     ///
     /// # Arguments
     ///
     /// - `&mut RequestHeaders` - The header map to store the header in.
     /// - `&mut Vec<(String, VecDeque<String>)>` - Borrowed worker-local header entry pool.
+    /// - `&mut u64` - Per-request 64-bit bloom mask of inserted lowercased header names.
     /// - `&str` - The validated ASCII header name, as it arrived.
     /// - `bool` - Whether `key` contains any ASCII uppercase character.
     /// - `&str` - The header value.
@@ -1218,12 +1558,28 @@ impl Request {
     fn insert_http_header_from_pool(
         headers: &mut RequestHeaders,
         pool: &mut Vec<(String, VecDeque<String>)>,
+        seen_mask: &mut u64,
         key: &str,
         has_upper: bool,
         value: &str,
     ) {
-        if !has_upper && let Some(existing) = headers.get_mut(key) {
-            existing.push_back(value.to_owned());
+        if !has_upper {
+            let bit: u64 = Self::header_bloom_bit(key.as_bytes());
+            if (*seen_mask & bit) != 0
+                && let Some(existing) = headers.get_mut(key)
+            {
+                existing.push_back(value.to_owned());
+                return;
+            }
+            *seen_mask |= bit;
+            let (mut name, mut values): (String, VecDeque<String>) = pool
+                .pop()
+                .or_else(take_header_entry)
+                .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
+            name.clear();
+            name.push_str(key);
+            Self::write_pooled_header_value(&mut values, value);
+            let _: Option<VecDeque<String>> = headers.insert(name, values);
             return;
         }
         let (mut name, mut values): (String, VecDeque<String>) = pool
@@ -1231,34 +1587,18 @@ impl Request {
             .or_else(take_header_entry)
             .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
         name.clear();
-        if has_upper {
-            // SAFETY: `key` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
-            let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
-            name_vec.extend_from_slice(key.as_bytes());
-            name_vec.make_ascii_lowercase();
-        } else {
-            name.push_str(key);
-        }
+        // SAFETY: `key` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
+        let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
+        name_vec.extend_from_slice(key.as_bytes());
+        name_vec.make_ascii_lowercase();
+        *seen_mask |= Self::header_bloom_bit(name.as_bytes());
         match headers.entry(name) {
             Entry::Occupied(mut occupied) => {
                 occupied.get_mut().push_back(value.to_owned());
                 pool.push((String::new(), values));
             }
             Entry::Vacant(vacant) => {
-                if values.len() == 1 {
-                    values[0].clear();
-                    values[0].push_str(value);
-                } else {
-                    while values.len() > 1 {
-                        values.pop_back();
-                    }
-                    if let Some(slot) = values.front_mut() {
-                        slot.clear();
-                        slot.push_str(value);
-                    } else {
-                        values.push_back(value.to_owned());
-                    }
-                }
+                Self::write_pooled_header_value(&mut values, value);
                 vacant.insert(values);
             }
         }

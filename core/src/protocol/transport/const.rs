@@ -14,10 +14,16 @@ pub(crate) const TLS_MAX_OUTGOING_BUFFER: usize = 256 * 1024;
 pub(crate) const TLS_MAX_PLAINTEXT_CHUNK: usize = 16 * 1024;
 
 /// Size of the uninitialized stack buffer used for zero-pool single-record TLS reads.
-pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 4 * 1024;
+pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 8 * 1024;
 
 /// Failure reported if the TCP socket accepts no bytes during TLS transmission.
 pub(crate) const TLS_TRANSMIT_WRITE_ZERO: &str = "tcp write zero during tls transmit";
+
+/// Size of the small stack buffer used to encrypt typical API/keep-alive TLS writes with minimal zeroing.
+pub(crate) const TLS_SMALL_STACK_WRITE_BUF_SIZE: usize = 256;
+
+/// Maximum plaintext length encrypted through the small stack fast path in [`TlsTransport`].
+pub(crate) const TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP: usize = 192;
 
 /// Size of the stack buffer used to encrypt small TLS writes without borrowing the buffer pool.
 pub(crate) const TLS_STACK_WRITE_BUF_SIZE: usize = 576;
