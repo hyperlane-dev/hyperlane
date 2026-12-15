@@ -25,13 +25,13 @@
 ## Installation
 
 ```sh
-cargo add hyperlane-performance
+cargo install hyperlane-performance
 ```
 
 ## Usage
 
 ```sh
-cargo run --release -p hyperlane-performance -- --help
+cargo run --release -p hyperlane-performance --bin hyperlane-performance -- --help
 ```
 
 ## Verification
