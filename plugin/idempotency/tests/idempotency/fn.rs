@@ -179,8 +179,10 @@ fn make_post_ctx(path: &str, key: Option<&str>, body: &[u8]) -> Context {
 #[test]
 fn test_idempotency_store_acquire_conflict_mismatch_replay_and_drop_cleanup() {
     let store: InMemoryIdempotencyStore = InMemoryIdempotencyStore::new(128, 1024 * 1024);
-    let fp1: u64 = compute_request_fingerprint(&Method::Post, "/pay", b"{\"amount\":100}");
-    let fp2: u64 = compute_request_fingerprint(&Method::Post, "/pay", b"{\"amount\":200}");
+    let fp1: u64 =
+        IdempotencyPlugin::compute_request_fingerprint(&Method::Post, "/pay", b"{\"amount\":100}");
+    let fp2: u64 =
+        IdempotencyPlugin::compute_request_fingerprint(&Method::Post, "/pay", b"{\"amount\":200}");
     assert_ne!(fp1, fp2);
     assert!(matches!(
         store.acquire_sync("POST|/pay|k1", fp1, 5_000),
@@ -257,13 +259,15 @@ fn test_idempotency_fingerprint_methods_keys_and_prefixes() {
         GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, CONNECT, TRACE, "PURGE",
     ];
     for (idx, method) in methods.iter().enumerate() {
-        let fp_empty: u64 = compute_request_fingerprint(method, "/p", b"");
-        let fp_one: u64 = compute_request_fingerprint(method, "/p", b"a");
-        let fp_two: u64 = compute_request_fingerprint(method, "/p", b"ab");
-        let fp_three: u64 = compute_request_fingerprint(method, "/p", b"abc");
-        let fp_four: u64 = compute_request_fingerprint(method, "/p", b"abcd");
-        let fp_eight: u64 = compute_request_fingerprint(method, "/p", b"abcdefgh");
-        let fp_sixteen: u64 = compute_request_fingerprint(method, "/p", b"0123456789abcdef");
+        let fp_empty: u64 = IdempotencyPlugin::compute_request_fingerprint(method, "/p", b"");
+        let fp_one: u64 = IdempotencyPlugin::compute_request_fingerprint(method, "/p", b"a");
+        let fp_two: u64 = IdempotencyPlugin::compute_request_fingerprint(method, "/p", b"ab");
+        let fp_three: u64 = IdempotencyPlugin::compute_request_fingerprint(method, "/p", b"abc");
+        let fp_four: u64 = IdempotencyPlugin::compute_request_fingerprint(method, "/p", b"abcd");
+        let fp_eight: u64 =
+            IdempotencyPlugin::compute_request_fingerprint(method, "/p", b"abcdefgh");
+        let fp_sixteen: u64 =
+            IdempotencyPlugin::compute_request_fingerprint(method, "/p", b"0123456789abcdef");
         assert_ne!(fp_empty, fp_one);
         assert_ne!(fp_two, fp_three);
         assert_ne!(fp_four, fp_eight);
@@ -290,9 +294,9 @@ fn test_idempotency_fingerprint_methods_keys_and_prefixes() {
     let mut dec_buf: [u8; DEC_STACK_BUF_LEN] = [0u8; DEC_STACK_BUF_LEN];
     assert_eq!(format_usize_stack(0, &mut dec_buf), b"0");
     assert_eq!(format_usize_stack(409, &mut dec_buf), b"409");
-    let empty_headers: RequestHeaders = hash_map_xx_hash3_64();
+    let empty_headers: RequestHeaders = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     assert!(find_header_back_ref(&empty_headers, DEFAULT_IDEMPOTENCY_KEY_HEADER).is_none());
-    let mut populated_headers: RequestHeaders = hash_map_xx_hash3_64();
+    let mut populated_headers: RequestHeaders = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     populated_headers.insert(
         DEFAULT_IDEMPOTENCY_KEY_HEADER.to_owned(),
         VecDeque::from(["k1".to_owned(), "k2".to_owned()]),
@@ -1220,7 +1224,8 @@ async fn subprocess_custom_store_cache_5xx() {
 fn bench_idempotency_fingerprint_and_replay_lookup() {
     let store: InMemoryIdempotencyStore = InMemoryIdempotencyStore::new(4096, 16 * 1024 * 1024);
     let body: &[u8] = b"{\"order_id\":\"ord_123456\",\"amount\":4999,\"currency\":\"USD\"}";
-    let fp: u64 = compute_request_fingerprint(&Method::Post, "/v1/charges", body);
+    let fp: u64 =
+        IdempotencyPlugin::compute_request_fingerprint(&Method::Post, "/v1/charges", body);
     let stored: Arc<StoredIdempotentResponse> = Arc::new(StoredIdempotentResponse::from_parts(
         HttpStatus::Created.code(),
         vec![("content-type".to_owned(), "application/json".to_owned())],
@@ -1231,8 +1236,11 @@ fn bench_idempotency_fingerprint_and_replay_lookup() {
     let iters: usize = 300_000;
     let start: Instant = Instant::now();
     for _ in 0..iters {
-        let computed: u64 =
-            compute_request_fingerprint(&Method::Post, black_box("/v1/charges"), black_box(body));
+        let computed: u64 = IdempotencyPlugin::compute_request_fingerprint(
+            &Method::Post,
+            black_box("/v1/charges"),
+            black_box(body),
+        );
         let lookup: IdempotencyLookup = store.acquire_sync(black_box(key), computed, 5_000);
         let _: IdempotencyLookup = black_box(lookup);
     }

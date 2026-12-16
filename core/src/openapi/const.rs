@@ -1,4 +1,4 @@
-/// OpenAPI specification version emitted by [`render_openapi_json`].
+/// OpenAPI specification version emitted by [`OpenApiEndpointMeta::render_openapi_json`].
 pub(crate) const OPENAPI_META_VERSION: &str = "3.1.0";
 
 /// Path parameter location name in OpenAPI 3.1.0.

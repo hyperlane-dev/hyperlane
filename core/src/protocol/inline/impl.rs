@@ -102,7 +102,8 @@ impl RouteTrie {
         let Self { nodes } = self;
         for node in nodes {
             if node.small_static.len() > SMALL_TRIE_STATIC_LIMIT {
-                let mut map: HashMapXxHash3_64<String, usize> = hash_map_xx_hash3_64();
+                let mut map: HashMapXxHash3_64<String, usize> =
+                    HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
                 map.reserve(node.small_static.len());
                 for (literal, child_idx) in node.small_static.drain(..) {
                     map.insert(literal, child_idx);
@@ -657,7 +658,8 @@ impl CompiledPipeline {
         } else {
             Vec::new()
         };
-        let mut static_routes: HashMapXxHash3_64<String, CompiledHook> = hash_map_xx_hash3_64();
+        let mut static_routes: HashMapXxHash3_64<String, CompiledHook> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut min_static_len: usize = usize::MAX;
         let mut max_static_len: usize = 0;
         for (path, handler) in matcher.get_static_route().iter() {

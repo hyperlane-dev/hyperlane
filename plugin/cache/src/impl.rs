@@ -128,10 +128,11 @@ impl ShardedMemoryCache {
     pub fn new(config: CacheConfig) -> Self {
         let shards: Box<[CacheShard; CACHE_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| CacheShard {
-                map: RwLock::new(hash_map_xx_hash3_64()),
+                map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
             }));
-        let inflight: InFlightShardArray =
-            Box::new(from_fn(|_: usize| Mutex::new(hash_map_xx_hash3_64())));
+        let inflight: InFlightShardArray = Box::new(from_fn(|_: usize| {
+            Mutex::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64())
+        }));
         Self {
             inner: Arc::new(ShardedMemoryCacheInner {
                 config,

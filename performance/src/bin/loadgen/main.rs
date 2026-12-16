@@ -73,7 +73,7 @@ use std::{
 use {
     h2::{Reason, server::Builder},
     http::header::CONTENT_LENGTH,
-    hyperlane_performance::generate_certificates,
+    hyperlane_performance::CertificateGenerator,
     quinn::{TransportConfig, VarInt, crypto::rustls::QuicServerConfig},
     rustls::{ServerConfig, pki_types::PrivateKeyDer},
     tokio::{io::ReadBuf, net::TcpListener, task::JoinError},
@@ -504,7 +504,7 @@ impl Outcome {
 ///
 /// - `u64` - The sample at that fraction, interpolated between its neighbours.
 #[inline(always)]
-pub fn percentile(sorted: &[u64], fraction: f64) -> u64 {
+fn percentile(sorted: &[u64], fraction: f64) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
@@ -536,7 +536,7 @@ pub fn percentile(sorted: &[u64], fraction: f64) -> u64 {
 ///
 /// - `Option<usize>` - The offset of the needle, when it is present.
 #[inline(always)]
-pub fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -572,7 +572,7 @@ fn starts_with_name_ignore_case(line: &[u8], name: &[u8]) -> bool {
 /// # Returns
 ///
 /// - `usize` - The announced body length, or zero when the head carries none.
-pub fn parse_content_length(head: &[u8]) -> usize {
+fn parse_content_length(head: &[u8]) -> usize {
     let mut index: usize = 0;
     while index < head.len() {
         let rest: &[u8] = &head[index..];
@@ -1133,7 +1133,7 @@ where
 ///
 /// - `Result<Outcome, String>` - The outcome of the run, or the reason it could
 ///   not run.
-pub async fn run(config: Config) -> Result<Outcome, String> {
+async fn run(config: Config) -> Result<Outcome, String> {
     let cases: Vec<Case> = build_cases();
     let barrier: Arc<Barrier> = Arc::new(Barrier::new(config.get_connections()));
     let warmup_until: Instant = Instant::now() + Duration::from_secs(config.get_warmup_secs());

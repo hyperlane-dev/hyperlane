@@ -9,7 +9,7 @@ use super::*;
 /// # Returns
 ///
 /// - `Result<Vec<MeasurementRow>, String>` - The rows, or the read or parse error.
-fn load_rows(path: &Path) -> Result<Vec<MeasurementRow>, String> {
+pub(crate) fn load_rows(path: &Path) -> Result<Vec<MeasurementRow>, String> {
     let contents: String = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -43,7 +43,7 @@ fn load_rows(path: &Path) -> Result<Vec<MeasurementRow>, String> {
 /// # Returns
 ///
 /// - `Cells` - The grouped measurements.
-fn group_rows(rows: Vec<MeasurementRow>) -> Cells {
+pub(crate) fn group_rows(rows: Vec<MeasurementRow>) -> Cells {
     let mut grouped: Cells = BTreeMap::new();
     for row in rows {
         let MeasurementRow {
@@ -116,7 +116,7 @@ fn extrema(values: &[f64]) -> (f64, f64) {
 /// # Returns
 ///
 /// - `String` - The formatted report line.
-fn describe(label: &str, results: &BTreeMap<u32, MeasurementResult>) -> String {
+pub(crate) fn describe(label: &str, results: &BTreeMap<u32, MeasurementResult>) -> String {
     let mut rps: Vec<f64> = Vec::new();
     let mut p50: Vec<f64> = Vec::new();
     let mut p99: Vec<f64> = Vec::new();
@@ -147,7 +147,7 @@ fn describe(label: &str, results: &BTreeMap<u32, MeasurementResult>) -> String {
 /// # Returns
 ///
 /// - `(&'static str, String)` - The verdict and its reason.
-fn verdict_for(
+pub(crate) fn verdict_for(
     baseline: &BTreeMap<u32, MeasurementResult>,
     candidate: &BTreeMap<u32, MeasurementResult>,
     control: &BTreeMap<u32, MeasurementResult>,
@@ -199,49 +199,4 @@ fn verdict_for(
         return (REGRESSION_VERDICT, detail);
     }
     (WITHIN_NOISE_VERDICT, detail)
-}
-
-/// Renders a raw JSON Lines measurement file as a performance report.
-///
-/// # Arguments
-///
-/// - `&Path` - The raw measurement file.
-///
-/// # Returns
-///
-/// - `Result<String, String>` - The complete report, or a broken measurement error.
-pub fn render_report(path: &Path) -> Result<String, String> {
-    let rows: Vec<MeasurementRow> = load_rows(path)?;
-    if rows.is_empty() {
-        return Err(NO_MEASUREMENTS_ERROR.to_owned());
-    }
-    let grouped: Cells = group_rows(rows);
-    let empty: BTreeMap<u32, MeasurementResult> = BTreeMap::new();
-    let mut report: String = String::new();
-    report.push_str(REPORT_HEADER);
-    for (cell, variants) in grouped {
-        report.push_str(&format!(
-            "\n{} / {} / concurrency {}\n",
-            cell.protocol, cell.mode, cell.connections
-        ));
-        for variant in [BASELINE_VARIANT, CANDIDATE_VARIANT, CONTROL_VARIANT] {
-            if let Some(results) = variants.get(variant) {
-                report.push_str(&describe(variant, results));
-            }
-        }
-        let baseline: &BTreeMap<u32, MeasurementResult> =
-            variants.get(BASELINE_VARIANT).unwrap_or(&empty);
-        let candidate: &BTreeMap<u32, MeasurementResult> =
-            variants.get(CANDIDATE_VARIANT).unwrap_or(&empty);
-        let control: &BTreeMap<u32, MeasurementResult> =
-            variants.get(CONTROL_VARIANT).unwrap_or(&empty);
-        if baseline.is_empty() || candidate.is_empty() {
-            report.push_str(&format!("  incomplete: {NOT_PAIRED_REASON}\n"));
-            continue;
-        }
-        let (verdict, reason) = verdict_for(baseline, candidate, control);
-        report.push_str(&format!("  => {verdict}: {reason}\n"));
-    }
-    report.push_str(REPORT_FOOTER);
-    Ok(report)
 }

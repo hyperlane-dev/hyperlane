@@ -17,7 +17,7 @@ use super::*;
 ///
 /// - `Result<Arc<rustls::ServerConfig>, Box<ServerError>>` - The TLS configuration, or
 ///   the first failure while reading the PEM material.
-pub fn build_server_tls_config(
+pub(crate) fn build_server_tls_config(
     tls: &TlsConfig,
     alpn: &[u8],
     versions: &[&'static SupportedProtocolVersion],
@@ -69,7 +69,7 @@ pub fn build_server_tls_config(
 ///
 /// - `Result<Arc<rustls::ServerConfig>, Box<ServerError>>` - The TLS configuration, or
 ///   the first failure while reading the PEM material.
-pub fn build_stream_tls_config(
+pub(crate) fn build_stream_tls_config(
     tls: &TlsConfig,
     protocol: &ServerProtocol,
 ) -> Result<Arc<rustls::ServerConfig>, Box<ServerError>> {
@@ -92,7 +92,7 @@ pub fn build_stream_tls_config(
 ///
 /// - `Result<Arc<rustls::ServerConfig>, Box<ServerError>>` - The TLS configuration, or
 ///   the first failure while reading the PEM material.
-pub fn build_quic_tls_config(
+pub(crate) fn build_quic_tls_config(
     tls: &TlsConfig,
 ) -> Result<Arc<rustls::ServerConfig>, Box<ServerError>> {
     let versions: &[&'static SupportedProtocolVersion] = &[&TLS13];

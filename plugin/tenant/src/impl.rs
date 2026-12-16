@@ -167,6 +167,24 @@ impl TenantConfig {
 
 /// Resolution engine for [`TenantPlugin`].
 impl TenantPlugin {
+    /// Validates that a tenant identifier is non-empty, `<= MAX_TENANT_ID_LEN`, and `[a-zA-Z0-9_-]`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Candidate tenant ID.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when syntactically valid.
+    #[inline(always)]
+    pub fn is_valid_tenant_id(id: &str) -> bool {
+        let bytes: &[u8] = id.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_TENANT_ID_LEN {
+            return false;
+        }
+        bytes.iter().all(|&b: &u8| TENANT_ID_LUT[b as usize])
+    }
+
     /// Compiles a standalone [`TenantPlugin`] from `config` and an optional custom [`TenantResolver`].
     ///
     /// # Arguments
@@ -202,9 +220,10 @@ impl TenantPlugin {
             .map(|p: &String| normalize_prefix(p))
             .collect::<Vec<String>>()
             .into_boxed_slice();
-        let mut registry: HashMapXxHash3_64<String, TenantRecord> = hash_map_xx_hash3_64();
+        let mut registry: HashMapXxHash3_64<String, TenantRecord> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prebuilt_contexts: HashMapXxHash3_64<String, [ArcAnySendSync; 4]> =
-            hash_map_xx_hash3_64();
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         for rec in config.get_tenants() {
             if rec.get_status() == TenantStatus::Active {
                 let tenant_id: &String = rec.get_id();
@@ -388,7 +407,7 @@ impl TenantPlugin {
                 && let Some(val) = find_request_header_back(headers, header_lower.as_str())
             {
                 let trimmed: &str = val.trim();
-                if is_valid_tenant_id(trimmed) {
+                if TenantPlugin::is_valid_tenant_id(trimmed) {
                     return Some((trimmed, TenantSource::Header));
                 }
             }

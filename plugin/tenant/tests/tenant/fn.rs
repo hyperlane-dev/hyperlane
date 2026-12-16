@@ -64,10 +64,12 @@ impl TenantResolver for MapResolver {
 
 #[test]
 fn test_tenant_helpers_and_context_lookup() {
-    assert!(!is_valid_tenant_id(""));
-    assert!(!is_valid_tenant_id(&"a".repeat(MAX_TENANT_ID_LEN + 1)));
-    assert!(!is_valid_tenant_id("bad id!"));
-    assert!(is_valid_tenant_id("acme_1-2"));
+    assert!(!TenantPlugin::is_valid_tenant_id(""));
+    assert!(!TenantPlugin::is_valid_tenant_id(
+        &"a".repeat(MAX_TENANT_ID_LEN + 1)
+    ));
+    assert!(!TenantPlugin::is_valid_tenant_id("bad id!"));
+    assert!(TenantPlugin::is_valid_tenant_id("acme_1-2"));
     assert_eq!(normalize_prefix(""), "/");
     assert_eq!(normalize_prefix("///"), "/");
     assert_eq!(normalize_prefix("/t/"), "/t");

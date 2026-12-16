@@ -38,8 +38,8 @@ use std::{
 use {
     hyperlane::{
         AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, COOKIE, Context, HashMapXxHash3_64,
-        HttpStatus, Request, RequestQuerys, Response, ResponseError, ServerHook, Status, Stream,
-        TRANSFER_ENCODING, VARY, hash_map_xx_hash3_64,
+        HashMapXxHash3_64Factory, HttpStatus, Request, RequestQuerys, Response, ResponseError,
+        ServerHook, Status, Stream, TRANSFER_ENCODING, VARY,
         tokio::sync::{Notify, futures::Notified},
     },
     lombok_macros::*,

@@ -52,6 +52,86 @@ impl TemplateConfig {
             base_directory: TEMPLATE_CONFIG_BASE_DIRECTORY.to_string(),
         }
     }
+
+    /// Execute template generation.
+    ///
+    /// # Arguments
+    ///
+    /// - `TemplateType` - Type of template component.
+    /// - `&str` - Name of the component.
+    /// - `Option<ModelSubType>` - Optional model subtype for model components.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), TemplateError>` - Success or error.
+    pub async fn execute_template(
+        template_type: TemplateType,
+        component_name: &str,
+        model_sub_type: Option<ModelSubType>,
+    ) -> Result<(), TemplateError> {
+        validate_component_name(component_name)?;
+        if template_type == TemplateType::Model && model_sub_type.is_none() {
+            return Err(TemplateError::InvalidModelSubType(
+                ERROR_MISSING_MODEL_SUB_TYPE.to_string(),
+            ));
+        }
+        let config: TemplateConfig =
+            TemplateConfig::new(template_type, component_name.to_string(), model_sub_type);
+        let base_path: PathBuf = PathBuf::from(&config.base_directory);
+        let dir_name: String = get_directory_name(&config.template_type);
+        let type_dir: PathBuf = base_path.join(&dir_name);
+        let target_dir: PathBuf = type_dir.join(&config.component_name);
+        if target_dir.exists() {
+            return Err(TemplateError::DirectoryExists(
+                target_dir.to_string_lossy().to_string(),
+            ));
+        }
+        ensure_directory(&type_dir).await?;
+        let canonical_base: PathBuf = canonicalize(&base_path).await?;
+        let canonical_type: PathBuf = canonicalize(&type_dir).await?;
+        if !canonical_type.starts_with(&canonical_base) {
+            return Err(TemplateError::IoError(io::Error::new(
+                ErrorKind::PermissionDenied,
+                ERROR_INVALID_COMPONENT_NAME,
+            )));
+        }
+        match config.template_type {
+            TemplateType::Controller => {
+                create_controller_template(&target_dir, &config.component_name).await?
+            }
+            TemplateType::View => create_view_template(&target_dir, &config.component_name).await?,
+            TemplateType::Service => {
+                create_service_template(&target_dir, &config.component_name).await?
+            }
+            TemplateType::Domain => {
+                create_domain_template(&target_dir, &config.component_name).await?
+            }
+            TemplateType::Mapper => {
+                create_mapper_template(&target_dir, &config.component_name).await?
+            }
+            TemplateType::Utils => {
+                create_utils_template(&target_dir, &config.component_name).await?
+            }
+            TemplateType::Exception => {
+                create_exception_template(&target_dir, &config.component_name).await?
+            }
+            TemplateType::Repository => {
+                create_repository_template(&target_dir, &config.component_name).await?
+            }
+            TemplateType::Model => {
+                let sub_type: ModelSubType =
+                    config.model_sub_type.unwrap_or(ModelSubType::Application);
+                create_model_template(&target_dir, &config.component_name, &sub_type).await?;
+            }
+        }
+        let _: Result<(), io::Error> = format_generated_path(&target_dir).await;
+        log::info!(
+            "Created {dir_name} '{}' at {}",
+            config.component_name,
+            target_dir.display()
+        );
+        Ok(())
+    }
 }
 
 impl FromStr for ModelSubType {

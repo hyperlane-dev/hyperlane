@@ -203,7 +203,7 @@ impl GraphqlAstCache {
         let shards: Box<[AstCacheShard; GRAPHQL_AST_CACHE_SHARDS]> =
             Box::new(from_fn(|_: usize| AstCacheShard {
                 state: RwLock::new(AstCacheShardState {
-                    map: hash_map_xx_hash3_64(),
+                    map: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
                     order: VecDeque::with_capacity(GRAPHQL_AST_SHARD_MAX_ENTRIES),
                 }),
             }));
@@ -260,6 +260,28 @@ impl GraphqlAstCache {
 
 /// Schema registration and GraphQL execution engine for [`GraphqlPlugin`].
 impl GraphqlPlugin {
+    /// Parses a GraphQL operation document into a [`ParsedOperation`] with DoS depth and complexity limits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - GraphQL query document string.
+    /// - `&Map<String, Value>` - Request variables map.
+    /// - `usize` - Maximum nesting depth.
+    /// - `usize` - Maximum total field selections.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<ParsedOperation, String>` - Parsed operation AST or error message.
+    pub fn parse_graphql_document(
+        query: &str,
+        vars: &Map<String, Value>,
+        max_depth: usize,
+        max_fields: usize,
+    ) -> Result<ParsedOperation, String> {
+        let builder: DirectGraphqlBuilder<'_> = DirectGraphqlBuilder { vars };
+        parse_document_with(&builder, query, max_depth, max_fields)
+    }
+
     /// Creates a new [`GraphqlPlugin`] with empty query and mutation registries.
     ///
     /// # Arguments
@@ -272,8 +294,8 @@ impl GraphqlPlugin {
     pub fn new(config: GraphqlConfig) -> Self {
         Self {
             config,
-            queries: hash_map_xx_hash3_64(),
-            mutations: hash_map_xx_hash3_64(),
+            queries: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+            mutations: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             ast_cache: GraphqlAstCache::new(),
         }
     }

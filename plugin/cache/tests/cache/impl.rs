@@ -3,7 +3,7 @@ use super::*;
 impl Default for MockCacheStore {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(hash_map_xx_hash3_64()),
+            entries: Mutex::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
         }
     }
 }

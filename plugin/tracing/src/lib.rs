@@ -15,9 +15,9 @@ mod r#trait;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*};
+pub use {r#const::*, r#struct::*, r#trait::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     cell::Cell,

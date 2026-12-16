@@ -14,7 +14,7 @@ fn temporary_directory(label: &str) -> PathBuf {
 #[test]
 fn generates_a_verified_certificate_chain() {
     let directory: PathBuf = temporary_directory("verified");
-    match generate_certificates(&directory) {
+    match CertificateGenerator::generate_certificates(&directory) {
         Ok(()) => {}
         Err(error) => panic!("{error}"),
     }
@@ -78,7 +78,8 @@ fn rejects_certificate_target_under_a_file() {
     fs::create_dir_all(&base).unwrap();
     let blocker: PathBuf = base.join("blocker");
     fs::write(&blocker, b"x").unwrap();
-    let result: Result<(), String> = generate_certificates(&blocker.join("certs"));
+    let result: Result<(), String> =
+        CertificateGenerator::generate_certificates(&blocker.join("certs"));
     let _: Result<(), io::Error> = fs::remove_dir_all(&base);
     assert!(result.is_err());
 }

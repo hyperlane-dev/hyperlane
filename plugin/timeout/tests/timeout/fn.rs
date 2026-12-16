@@ -39,16 +39,18 @@ async fn test_timeout_future_helper() {
         ATTR_REQUEST_DEADLINE,
         RequestDeadline::from_instant(Instant::now(), 25),
     );
-    let fast: Result<u32, TimeoutError> = timeout_future(&ctx, async { 42u32 }).await;
+    let fast: Result<u32, TimeoutError> =
+        TimeoutPlugin::timeout_future(&ctx, async { 42u32 }).await;
     assert_eq!(fast, Ok(42));
-    let slow: Result<u32, TimeoutError> = timeout_future(&ctx, async {
+    let slow: Result<u32, TimeoutError> = TimeoutPlugin::timeout_future(&ctx, async {
         tokio::time::sleep(Duration::from_millis(120)).await;
         7u32
     })
     .await;
     assert_eq!(slow, Err(TimeoutError::DeadlineExceeded));
     let empty_ctx: Context = Context::default();
-    let no_deadline: Result<u32, TimeoutError> = timeout_future(&empty_ctx, async { 9u32 }).await;
+    let no_deadline: Result<u32, TimeoutError> =
+        TimeoutPlugin::timeout_future(&empty_ctx, async { 9u32 }).await;
     assert_eq!(no_deadline, Ok(9));
     let mut expired_ctx: Context = Context::default();
     expired_ctx.set_attribute(
@@ -56,7 +58,7 @@ async fn test_timeout_future_helper() {
         RequestDeadline::from_instant(Instant::now(), 0),
     );
     let immediate_err: Result<u32, TimeoutError> =
-        timeout_future(&expired_ctx, async { 1u32 }).await;
+        TimeoutPlugin::timeout_future(&expired_ctx, async { 1u32 }).await;
     assert_eq!(immediate_err, Err(TimeoutError::DeadlineExceeded));
 }
 
@@ -81,18 +83,24 @@ fn test_timeout_helpers_formatting_deadline_and_attrs() {
     assert_eq!(parse_ascii_u64(b"12x"), None);
     assert_eq!(parse_ascii_u64(b"999999999999999999999"), None);
     assert_eq!(parse_ascii_u64(b"18446744073709551616"), None);
-    assert_eq!(parse_timeout_header_ms(""), None);
-    assert_eq!(parse_timeout_header_ms("   "), None);
-    assert_eq!(parse_timeout_header_ms("0"), None);
-    assert_eq!(parse_timeout_header_ms("0ms"), None);
-    assert_eq!(parse_timeout_header_ms("0s"), None);
-    assert_eq!(parse_timeout_header_ms("250ms"), Some(250));
-    assert_eq!(parse_timeout_header_ms("badms"), None);
-    assert_eq!(parse_timeout_header_ms("bads"), None);
-    assert_eq!(parse_timeout_header_ms("bad"), None);
-    assert_eq!(parse_timeout_header_ms("1a2"), None);
-    assert_eq!(parse_timeout_header_ms("999999999999999999999"), None);
-    assert_eq!(parse_timeout_header_ms("18446744073709551616"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms(""), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("   "), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("0"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("0ms"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("0s"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("250ms"), Some(250));
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("badms"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("bads"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("bad"), None);
+    assert_eq!(TimeoutPlugin::parse_timeout_header_ms("1a2"), None);
+    assert_eq!(
+        TimeoutPlugin::parse_timeout_header_ms("999999999999999999999"),
+        None
+    );
+    assert_eq!(
+        TimeoutPlugin::parse_timeout_header_ms("18446744073709551616"),
+        None
+    );
     let mut buf: [u8; 20] = [0u8; 20];
     assert_eq!(format_u64_decimal_stack(0, &mut buf), "0");
     assert_eq!(format_u64_decimal_stack(7, &mut buf), "7");

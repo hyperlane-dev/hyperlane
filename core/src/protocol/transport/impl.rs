@@ -876,7 +876,7 @@ where
             }
         }
         // SAFETY: Exactly `0..filled` bytes were initialized in `scratch` above.
-        let coalesced: &[u8] = unsafe { uninit_slice_assume_init(&scratch, filled) };
+        let coalesced: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&scratch, filled) };
         this.poll_encrypt_and_write(context, coalesced, false)
     }
 

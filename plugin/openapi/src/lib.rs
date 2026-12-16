@@ -29,8 +29,7 @@ use {
     hyperlane::{
         ArcAnySendSync, CACHE_CONTROL, CONTENT_TYPE, Context, ETAG, HttpStatus, IF_NONE_MATCH,
         Method, OpenApiEndpointMeta, Request, RequestHeaders, Response, ResponseError, ServerHook,
-        Status, Stream, XxHash3_64, collect_openapi_endpoints, extract_openapi_path_params,
-        normalize_openapi_path,
+        Status, Stream, XxHash3_64,
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},

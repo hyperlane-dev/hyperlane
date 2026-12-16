@@ -20,7 +20,7 @@ fn put_req_header(req: &mut Request, key: &str, value: &str) {
 #[test]
 fn test_etag_generation_304_and_if_match_412() {
     let body: &[u8] = b"{\"version\":1,\"items\":[1,2,3]}";
-    let expected: String = compute_etag(body, EtagStrength::Strong);
+    let expected: String = EtagPlugin::compute_etag(body, EtagStrength::Strong);
     let validator: Arc<dyn EtagValidator> = Arc::new(FixedValidator {
         tag: expected.clone(),
     });
@@ -56,18 +56,21 @@ impl EtagValidator for MissingValidator {
 
 #[test]
 fn test_etag_helpers_weak_if_match_and_prefixes() {
-    let weak: String = compute_etag(b"hello", EtagStrength::Weak);
+    let weak: String = EtagPlugin::compute_etag(b"hello", EtagStrength::Weak);
     assert!(weak.starts_with("W/\""));
     assert_eq!(weak.len(), 20usize);
-    assert!(matches_if_match_strong("*", Some("\"abc\"")));
-    assert!(!matches_if_match_strong("*", None));
-    assert!(!matches_if_match_strong("\"abc\"", None));
-    assert!(!matches_if_match_strong("W/\"abc\"", Some("W/\"abc\"")));
-    assert!(matches_if_match_strong(
+    assert!(EtagPlugin::matches_if_match_strong("*", Some("\"abc\"")));
+    assert!(!EtagPlugin::matches_if_match_strong("*", None));
+    assert!(!EtagPlugin::matches_if_match_strong("\"abc\"", None));
+    assert!(!EtagPlugin::matches_if_match_strong(
+        "W/\"abc\"",
+        Some("W/\"abc\"")
+    ));
+    assert!(EtagPlugin::matches_if_match_strong(
         "W/\"abc\", \"def\"",
         Some("\"def\"")
     ));
-    assert!(!matches_if_match_strong(
+    assert!(!EtagPlugin::matches_if_match_strong(
         "\"abc\", \"ghi\"",
         Some("\"def\"")
     ));
@@ -88,7 +91,7 @@ fn test_etag_helpers_weak_if_match_and_prefixes() {
 
 #[test]
 fn test_etag_check_if_match_all_branches() {
-    let tag: String = compute_etag(b"payload", EtagStrength::Strong);
+    let tag: String = EtagPlugin::compute_etag(b"payload", EtagStrength::Strong);
     let validator: Arc<dyn EtagValidator> = Arc::new(FixedValidator { tag: tag.clone() });
     let mut disabled_cfg: EtagConfig = EtagConfig::default();
     disabled_cfg.set_enforce_if_match(false);
@@ -250,7 +253,7 @@ fn test_etag_apply_response_all_branches() {
             .try_get_header_back(ETAG)
             .is_some()
     );
-    let empty_tag: String = compute_etag(&[], EtagStrength::Strong);
+    let empty_tag: String = EtagPlugin::compute_etag(&[], EtagStrength::Strong);
     let mut empty_no_hdr_ctx: Context = Context::default();
     empty_no_hdr_ctx
         .get_mut_request()
@@ -312,7 +315,7 @@ fn test_etag_apply_response_all_branches() {
         .set_body(b"ab");
     assert!(!weak_plugin.apply_response(&mut small_ctx));
     let weak_body: &[u8] = b"weak-body-data";
-    let weak_tag: String = compute_etag(weak_body, EtagStrength::Weak);
+    let weak_tag: String = EtagPlugin::compute_etag(weak_body, EtagStrength::Weak);
     let mut weak_no_hdr_ctx: Context = Context::default();
     weak_no_hdr_ctx
         .get_mut_request()
@@ -391,7 +394,7 @@ async fn test_etag_global_singleton_and_hooks() {
         resp_hook_uninit.handle(&mut stream, &mut ctx).await,
         Status::Continue
     );
-    let expected: String = compute_etag(b"entity", EtagStrength::Strong);
+    let expected: String = EtagPlugin::compute_etag(b"entity", EtagStrength::Strong);
     let validator: Arc<dyn EtagValidator> = Arc::new(FixedValidator {
         tag: expected.clone(),
     });

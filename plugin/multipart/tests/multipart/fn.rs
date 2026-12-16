@@ -21,38 +21,70 @@ async fn read_available(client: &mut TcpStream) -> String {
 
 #[test]
 fn test_multipart_helpers_magic_sniffing_bmh_and_errors() {
-    assert_eq!(extract_boundary("application/json; boundary=abc"), None);
-    assert_eq!(extract_boundary("multipart/form-data"), None);
     assert_eq!(
-        extract_boundary("multipart/form-data; a=1; something=else; boundary=\"QUOTED\""),
+        MultipartPlugin::extract_boundary("application/json; boundary=abc"),
+        None
+    );
+    assert_eq!(
+        MultipartPlugin::extract_boundary("multipart/form-data"),
+        None
+    );
+    assert_eq!(
+        MultipartPlugin::extract_boundary(
+            "multipart/form-data; a=1; something=else; boundary=\"QUOTED\""
+        ),
         Some("QUOTED")
     );
-    assert_eq!(extract_boundary("multipart/form-data; boundary=\"\""), None);
-    let long_boundary: String = format!("multipart/form-data; boundary={}", "b".repeat(71));
-    assert_eq!(extract_boundary(&long_boundary), None);
-    assert_eq!(sanitize_filename("dir/a\x01:b.txt"), "ab.txt");
-    assert_eq!(sanitize_filename("/path/..."), FALLBACK_FILENAME);
     assert_eq!(
-        sniff_magic_mime(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+        MultipartPlugin::extract_boundary("multipart/form-data; boundary=\"\""),
+        None
+    );
+    let long_boundary: String = format!("multipart/form-data; boundary={}", "b".repeat(71));
+    assert_eq!(MultipartPlugin::extract_boundary(&long_boundary), None);
+    assert_eq!(
+        MultipartPlugin::sanitize_filename("dir/a\x01:b.txt"),
+        "ab.txt"
+    );
+    assert_eq!(
+        MultipartPlugin::sanitize_filename("/path/..."),
+        FALLBACK_FILENAME
+    );
+    assert_eq!(
+        MultipartPlugin::sniff_magic_mime(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
         Some(MIME_PNG)
     );
-    assert_eq!(sniff_magic_mime(&[0xff, 0xd8, 0xff]), Some(MIME_JPEG));
-    assert_eq!(sniff_magic_mime(b"GIF87a"), Some(MIME_GIF));
-    assert_eq!(sniff_magic_mime(b"GIF89a"), Some(MIME_GIF));
-    assert_eq!(sniff_magic_mime(b"RIFF1234WEBP"), Some(MIME_WEBP));
-    assert_eq!(sniff_magic_mime(b"RIFF1234XXXX"), None);
-    assert_eq!(sniff_magic_mime(b"%PDF-1.7"), Some(MIME_PDF));
-    assert_eq!(sniff_magic_mime(&[b'P', b'K', 0x03, 0x04]), Some(MIME_ZIP));
-    assert_eq!(sniff_magic_mime(&[0x1f, 0x8b]), Some(MIME_GZIP));
-    assert_eq!(sniff_magic_mime(b""), None);
-    assert_eq!(sniff_magic_mime(b"x"), None);
-    assert_eq!(sniff_magic_mime(b"xy"), None);
-    assert_eq!(sniff_magic_mime(b"xyz"), None);
-    assert_eq!(sniff_magic_mime(b"xyzw"), None);
-    assert_eq!(sniff_magic_mime(b"xyzwa"), None);
-    assert_eq!(sniff_magic_mime(b"xyzwab"), None);
-    assert_eq!(sniff_magic_mime(b"xyzwabcd"), None);
-    assert_eq!(sniff_magic_mime(b"xyzwabcdefgh"), None);
+    assert_eq!(
+        MultipartPlugin::sniff_magic_mime(&[0xff, 0xd8, 0xff]),
+        Some(MIME_JPEG)
+    );
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"GIF87a"), Some(MIME_GIF));
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"GIF89a"), Some(MIME_GIF));
+    assert_eq!(
+        MultipartPlugin::sniff_magic_mime(b"RIFF1234WEBP"),
+        Some(MIME_WEBP)
+    );
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"RIFF1234XXXX"), None);
+    assert_eq!(
+        MultipartPlugin::sniff_magic_mime(b"%PDF-1.7"),
+        Some(MIME_PDF)
+    );
+    assert_eq!(
+        MultipartPlugin::sniff_magic_mime(&[b'P', b'K', 0x03, 0x04]),
+        Some(MIME_ZIP)
+    );
+    assert_eq!(
+        MultipartPlugin::sniff_magic_mime(&[0x1f, 0x8b]),
+        Some(MIME_GZIP)
+    );
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b""), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"x"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"xy"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyz"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzw"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzwa"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzwab"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzwabcd"), None);
+    assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzwabcdefgh"), None);
     let empty_skip: [u8; BMH_TABLE_LEN] = build_bmh_skip_table(b"");
     assert_eq!(find_bytes_bmh(b"abc", b"", &empty_skip), None);
     let skip_abx: [u8; BMH_TABLE_LEN] = build_bmh_skip_table(b"abX");

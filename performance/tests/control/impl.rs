@@ -56,7 +56,7 @@ impl TempCertDir {
             .unwrap_or_default()
             .as_nanos();
         let path: PathBuf = temp_dir().join(format!("hyperlane-ctrl-{label}-{}-{nonce}", id()));
-        generate_certificates(&path).unwrap();
+        CertificateGenerator::generate_certificates(&path).unwrap();
         Self { path }
     }
 

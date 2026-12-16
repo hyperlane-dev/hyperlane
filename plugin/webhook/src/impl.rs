@@ -186,7 +186,7 @@ impl HmacSha256Key {
     pub fn new(secret: &[u8]) -> Self {
         let mut key_block: [u8; 64] = [0u8; 64];
         if secret.len() > 64 {
-            let hashed: [u8; 32] = sha256(secret);
+            let hashed: [u8; 32] = WebhookVerifier::sha256(secret);
             key_block[..32].copy_from_slice(&hashed);
         } else {
             key_block[..secret.len()].copy_from_slice(secret);
@@ -748,9 +748,11 @@ impl CompiledEndpoint {
             None => trimmed_sig,
         };
         let provided: [u8; 32] = if is_base64 {
-            decode_base64_32(stripped).ok_or(WebhookRejectReason::MalformedSignature)?
+            WebhookVerifier::decode_base64_32(stripped)
+                .ok_or(WebhookRejectReason::MalformedSignature)?
         } else {
-            decode_hex_32(stripped).ok_or(WebhookRejectReason::MalformedSignature)?
+            WebhookVerifier::decode_hex_32(stripped)
+                .ok_or(WebhookRejectReason::MalformedSignature)?
         };
         let (raw_ts_opt, ts_val_opt): (Option<&str>, Option<u64>) =
             match timestamp_header.as_deref() {
@@ -780,7 +782,7 @@ impl CompiledEndpoint {
                 }
                 _ => secret.key.sign(body),
             };
-            if constant_time_eq(&expected, &provided) && matched.is_none() {
+            if WebhookVerifier::constant_time_eq(&expected, &provided) && matched.is_none() {
                 matched = Some((secret.id.as_str(), expected));
             }
         }
@@ -847,7 +849,7 @@ impl CompiledEndpoint {
                                     parsed_ts = val.parse::<u64>().ok();
                                 }
                             } else if key == version_str
-                                && let Some(provided) = decode_hex_32(v)
+                                && let Some(provided) = WebhookVerifier::decode_hex_32(v)
                             {
                                 if stack_len < STRIPE_STACK_CANDIDATES {
                                     stack_cands[stack_len] = provided;
@@ -876,12 +878,16 @@ impl CompiledEndpoint {
                                 .key
                                 .sign_parts(&[raw_ts.as_bytes(), STRIPE_TIMESTAMP_SEP, body]);
                         for cand in &stack_cands[..stack_len] {
-                            if constant_time_eq(&expected, cand) && matched.is_none() {
+                            if WebhookVerifier::constant_time_eq(&expected, cand)
+                                && matched.is_none()
+                            {
                                 matched = Some((secret.id.as_str(), expected));
                             }
                         }
                         for cand in &extra_cands {
-                            if constant_time_eq(&expected, cand) && matched.is_none() {
+                            if WebhookVerifier::constant_time_eq(&expected, cand)
+                                && matched.is_none()
+                            {
                                 matched = Some((secret.id.as_str(), expected));
                             }
                         }
@@ -937,6 +943,224 @@ impl CompiledEndpoint {
 
 /// Compiled webhook verifier engine backing [`WebhookPlugin`].
 impl WebhookVerifier {
+    /// Returns the current Unix epoch timestamp in whole seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Seconds since Unix epoch.
+    #[inline]
+    pub fn webhook_now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| dur.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// Computes the FIPS 180-4 SHA-256 digest of `data` with zero heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit SHA-256 digest.
+    #[inline]
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        sha256_finish_from(SHA256_INIT, 0, data)
+    }
+
+    /// Computes the RFC 4231 HMAC-SHA256 authentication tag of `data` under `key` with zero heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Secret key bytes.
+    /// - `&[u8]` - Message payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit HMAC-SHA256 digest.
+    #[inline]
+    pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        if key.len() <= 64 {
+            let pre: HmacSha256Key = THREAD_HMAC_KEY_CACHE.with(|cell: &RefCell<CachedHmacKey>| {
+                let mut cache: RefMut<'_, CachedHmacKey> = cell.borrow_mut();
+                if usize::from(cache.key_len) == key.len() && cache.key_bytes[..key.len()] == *key {
+                    return cache.pre;
+                }
+                let computed: HmacSha256Key = HmacSha256Key::new(key);
+                cache.key_bytes[..key.len()].copy_from_slice(key);
+                cache.key_len = key.len() as u8;
+                cache.pre = computed;
+                computed
+            });
+            return pre.sign(data);
+        }
+        HmacSha256Key::new(key).sign(data)
+    }
+
+    /// Compares two byte slices in constant time with respect to their contents using 8-byte word XORs.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - First byte slice.
+    /// - `&[u8]` - Second byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff both slices have identical length and contents.
+    #[inline]
+    pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
+        let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+        let mut diff64: u64 = 0;
+        for i in 0..a_chunks.len() {
+            diff64 |= u64::from_ne_bytes(a_chunks[i]) ^ u64::from_ne_bytes(b_chunks[i]);
+        }
+        let mut diff8: u8 = 0;
+        for i in 0..a_rem.len() {
+            diff8 |= a_rem[i] ^ b_rem[i];
+        }
+        diff64 == 0 && diff8 == 0
+    }
+
+    /// Encodes a 32-byte digest into a 64-character lowercase hexadecimal string using a 2-byte pair LUT.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8; 32]` - 256-bit digest.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - 64-character lowercase hex string.
+    #[inline]
+    pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
+        let mut buf: Vec<u8> = vec![0u8; 64];
+        for i in 0..32usize {
+            let pair: [u8; 2] = HEX_ENCODE_PAIRS[bytes[i] as usize];
+            buf[i * 2] = pair[0];
+            buf[i * 2 + 1] = pair[1];
+        }
+        String::from_utf8(buf).unwrap_or_default()
+    }
+
+    /// Decodes a 64-character ASCII hex digest directly onto the stack using a branchless 256-entry LUT.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - 64-character hex string.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<[u8; 32]>` - Decoded 32-byte digest.
+    #[inline]
+    pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+        let raw: &[u8; 64] = hex_str.trim().as_bytes().try_into().ok()?;
+        let mut out: [u8; 32] = [0u8; 32];
+        let mut err: u8 = 0;
+        for i in 0..32usize {
+            let hi: u8 = HEX_DECODE_LUT[raw[i * 2] as usize];
+            let lo: u8 = HEX_DECODE_LUT[raw[i * 2 + 1] as usize];
+            err |= hi | lo;
+            out[i] = (hi << 4) | lo;
+        }
+        if (err & 0xF0) != 0 {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Encodes a 32-byte digest into standard padded RFC 4648 base64 (44 characters).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8; 32]` - 256-bit digest.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Standard padded base64 string.
+    #[inline]
+    pub fn encode_base64_32(bytes: &[u8; 32]) -> String {
+        let mut out: Vec<u8> = vec![0u8; 44];
+        let mut src: usize = 0;
+        let mut dst: usize = 0;
+        while src < 30 {
+            let triple: u32 = ((bytes[src] as u32) << 16)
+                | ((bytes[src + 1] as u32) << 8)
+                | (bytes[src + 2] as u32);
+            out[dst] = BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize];
+            out[dst + 1] = BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize];
+            out[dst + 2] = BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize];
+            out[dst + 3] = BASE64_ALPHABET[(triple & 0x3F) as usize];
+            src += 3;
+            dst += 4;
+        }
+        let pair: u32 = ((bytes[30] as u32) << 16) | ((bytes[31] as u32) << 8);
+        out[40] = BASE64_ALPHABET[((pair >> 18) & 0x3F) as usize];
+        out[41] = BASE64_ALPHABET[((pair >> 12) & 0x3F) as usize];
+        out[42] = BASE64_ALPHABET[((pair >> 6) & 0x3F) as usize];
+        out[43] = BYTE_EQ;
+        String::from_utf8(out).unwrap_or_default()
+    }
+
+    /// Decodes a 32-byte RFC 4648 base64 digest (44-char padded or 43-char unpadded) using a branchless LUT.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Base64-encoded 32-byte digest.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<[u8; 32]>` - Decoded 32-byte digest.
+    #[inline]
+    pub fn decode_base64_32(encoded: &str) -> Option<[u8; 32]> {
+        let trimmed: &[u8] = encoded.trim().as_bytes();
+        let unpadded: &[u8] = match trimmed.len() {
+            44 if trimmed[43] == BYTE_EQ => &trimmed[..43],
+            43 => trimmed,
+            _ => return None,
+        };
+        let mut out: [u8; 32] = [0u8; 32];
+        let mut err: u8 = 0;
+        let mut out_idx: usize = 0;
+        let mut i: usize = 0;
+        while i < 40 {
+            let a: u8 = BASE64_DECODE_LUT[unpadded[i] as usize];
+            let b: u8 = BASE64_DECODE_LUT[unpadded[i + 1] as usize];
+            let c: u8 = BASE64_DECODE_LUT[unpadded[i + 2] as usize];
+            let d: u8 = BASE64_DECODE_LUT[unpadded[i + 3] as usize];
+            err |= a;
+            err |= b;
+            err |= c;
+            err |= d;
+            let hi_part: u32 = (u32::from(a) << 18) | (u32::from(b) << 12);
+            let lo_part: u32 = (u32::from(c) << 6) | u32::from(d);
+            let triple: u32 = hi_part | lo_part;
+            out[out_idx] = (triple >> 16) as u8;
+            out[out_idx + 1] = ((triple >> 8) & 0xFF) as u8;
+            out[out_idx + 2] = (triple & 0xFF) as u8;
+            out_idx += 3;
+            i += 4;
+        }
+        let a: u8 = BASE64_DECODE_LUT[unpadded[40] as usize];
+        let b: u8 = BASE64_DECODE_LUT[unpadded[41] as usize];
+        let c: u8 = BASE64_DECODE_LUT[unpadded[42] as usize];
+        err |= a;
+        err |= b;
+        err |= c;
+        if (err & 0xC0) != 0 || (c & 0x03) != 0 {
+            return None;
+        }
+        let pair_hi: u32 = (u32::from(a) << 18) | (u32::from(b) << 12);
+        let pair: u32 = pair_hi | (u32::from(c) << 6);
+        out[30] = (pair >> 16) as u8;
+        out[31] = ((pair >> 8) & 0xFF) as u8;
+        Some(out)
+    }
+
     /// Precompiles all endpoints, HMAC-SHA256 midstates, replay cache, and error wire buffers.
     ///
     /// # Arguments
@@ -1099,7 +1323,7 @@ impl WebhookVerifier {
         Ok(Some(event))
     }
 
-    /// Verifies a request context using [`webhook_now_secs`] lazily after endpoint matching.
+    /// Verifies a request context using [`WebhookVerifier::webhook_now_secs`] lazily after endpoint matching.
     ///
     /// # Arguments
     ///
@@ -1119,7 +1343,7 @@ impl WebhookVerifier {
             return Ok(None);
         };
         let now_secs: u64 = if endpoint.needs_now {
-            webhook_now_secs()
+            WebhookVerifier::webhook_now_secs()
         } else {
             0
         };
@@ -1150,7 +1374,7 @@ impl WebhookVerifier {
             return Ok(());
         };
         let now_secs: u64 = if endpoint.needs_now {
-            webhook_now_secs()
+            WebhookVerifier::webhook_now_secs()
         } else {
             0
         };

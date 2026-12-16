@@ -678,13 +678,13 @@ impl StaticFilesRuntime {
     fn populate_response(&self, ctx: &mut Context, file: &CachedFile, is_head: bool) {
         let Self { inner } = self;
         let is_not_modified: bool = get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH)
-            .is_some_and(|inm: &str| if_none_match_matches(inm, &file.etag));
+            .is_some_and(|inm: &str| StaticFilesPlugin::if_none_match_matches(inm, &file.etag));
         let total: usize = file.bytes.len();
         let range_eval: Option<Option<(usize, usize)>> = if is_not_modified {
             None
         } else {
             get_request_header_back_ref(ctx.get_request(), RANGE)
-                .map(|range_val: &str| parse_byte_range(range_val, total))
+                .map(|range_val: &str| StaticFilesPlugin::parse_byte_range(range_val, total))
         };
         let cache_control: &str = inner.config.get_cache_control();
         let response: &mut Response = ctx.get_mut_response();
@@ -820,8 +820,9 @@ impl StaticFilesRuntime {
             let extra_headers: &ResponseHeaders = resp.get_headers();
             let headers_empty: bool = extra_headers.is_empty();
             let is_not_modified: bool =
-                get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH)
-                    .is_some_and(|inm: &str| if_none_match_matches(inm, &file.etag));
+                get_request_header_back_ref(ctx.get_request(), IF_NONE_MATCH).is_some_and(
+                    |inm: &str| StaticFilesPlugin::if_none_match_matches(inm, &file.etag),
+                );
             if is_not_modified {
                 let wire: &[u8] = file.get_wire_304(cache_control);
                 if headers_empty {
@@ -861,6 +862,204 @@ impl StaticFilesRuntime {
 
 /// Inherent implementation of [`StaticFilesPlugin`].
 impl StaticFilesPlugin {
+    /// Safely joins an untrusted relative URL path onto a canonicalized `root_dir`, rejecting traversal and dotfiles.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Canonicalized root directory.
+    /// - `&str` - Raw URL relative path (after stripping mount prefix).
+    /// - `bool` - Whether hidden dotfiles/dotdirs (segments beginning with `.`) are permitted.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<PathBuf>` - Validated filesystem path inside `root_dir`, or `None` on traversal/escape.
+    #[inline]
+    pub fn resolve_safe_path(
+        root_dir: &Path,
+        relative_url: &str,
+        allow_dotfiles: bool,
+    ) -> Option<PathBuf> {
+        let (safe_rel, has_special): (Cow<'_, str>, bool) =
+            validate_and_decode_relative_with_special(relative_url, allow_dotfiles)?;
+        join_validated_safe_path(root_dir, safe_rel.as_ref(), has_special, allow_dotfiles)
+    }
+
+    /// Resolves the MIME `Content-Type` string for `path` with a zero-allocation fast table for common web assets.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Target file path.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Canonical MIME type (defaults to `application/octet-stream`).
+    #[inline]
+    pub fn mime_for_path(path: &Path) -> &'static str {
+        let raw: &[u8] = path.as_os_str().as_encoded_bytes();
+        let mut end: usize = raw.len();
+        while end > 0 && raw[end - 1] == BYTE_SLASH {
+            end -= 1;
+        }
+        let mut i: usize = end;
+        let mut dot_pos: usize = end;
+        while i > 0 {
+            i -= 1;
+            let b: u8 = raw[i];
+            if b == BYTE_DOT {
+                dot_pos = i;
+                break;
+            }
+            if b == BYTE_SLASH {
+                return APPLICATION_OCTET_STREAM;
+            }
+        }
+        if dot_pos == end || dot_pos == 0 || raw[dot_pos - 1] == BYTE_SLASH {
+            return APPLICATION_OCTET_STREAM;
+        }
+        let bytes: &[u8] = &raw[dot_pos + 1..end];
+        if bytes.is_empty() {
+            return APPLICATION_OCTET_STREAM;
+        }
+        if let Some(fast_mime) = fast_web_mime(bytes) {
+            return fast_mime;
+        }
+        let Ok(ext_str) = from_utf8(bytes) else {
+            return APPLICATION_OCTET_STREAM;
+        };
+        let parsed: FileExtension = if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+            FileExtension::parse(ext_str)
+        } else if bytes.len() <= MIME_EXT_STACK_CAP {
+            let mut stack_buf: [u8; MIME_EXT_STACK_CAP] = [0u8; MIME_EXT_STACK_CAP];
+            for (dst, &src) in stack_buf.iter_mut().zip(bytes.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            FileExtension::parse(from_utf8(&stack_buf[..bytes.len()]).unwrap_or_default())
+        } else {
+            FileExtension::parse(ext_str.to_ascii_lowercase())
+        };
+        let mime: &'static str = parsed.get_content_type();
+        if mime.is_empty() {
+            APPLICATION_OCTET_STREAM
+        } else {
+            mime
+        }
+    }
+
+    /// Checks whether an `If-None-Match` header matches `etag` (handling `*`, comma lists, and `W/` weak prefixes).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming `If-None-Match` header value.
+    /// - `&str` - Resource strong `ETag`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the client validator matches (`304 Not Modified`).
+    #[inline]
+    pub fn if_none_match_matches(header: &str, etag: &str) -> bool {
+        let trimmed: &str = header.trim();
+        if trimmed == ETAG_WILDCARD || trimmed == etag {
+            return true;
+        }
+        trimmed.split(',').any(|token: &str| {
+            let candidate: &str = token.trim();
+            let normalized: &str = candidate
+                .strip_prefix(WEAK_ETAG_PREFIX)
+                .unwrap_or(candidate);
+            normalized == etag
+        })
+    }
+
+    /// Parses a single RFC 9110 byte `Range` header (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Range` header value.
+    /// - `usize` - Total resource length in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(usize, usize)>` - Inclusive `(start, end)` byte offsets, or `None` when unsatisfiable/invalid.
+    #[inline]
+    pub fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)> {
+        if total_len == 0 {
+            return None;
+        }
+        let raw: &[u8] = header.as_bytes();
+        let mut pos: usize = 0;
+        let mut end_pos: usize = raw.len();
+        while pos < end_pos && is_range_ows(raw[pos]) {
+            pos += 1;
+        }
+        while end_pos > pos && is_range_ows(raw[end_pos - 1]) {
+            end_pos -= 1;
+        }
+        let bytes: &[u8] = &raw[pos..end_pos];
+        if bytes.len() <= RANGE_BYTES_PREFIX_BYTES.len()
+            || bytes[..RANGE_BYTES_PREFIX_BYTES.len()] != *RANGE_BYTES_PREFIX_BYTES
+        {
+            return None;
+        }
+        let mut i: usize = RANGE_BYTES_PREFIX_BYTES.len();
+        let len: usize = bytes.len();
+        while is_range_ows(bytes[i]) {
+            i += 1;
+        }
+        let start_begin: usize = i;
+        let mut start: usize = 0;
+        while i < len {
+            let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
+            if d < 10 {
+                start = start.checked_mul(10)?.checked_add(usize::from(d))?;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let has_start: bool = i > start_begin;
+        while i < len && is_range_ows(bytes[i]) {
+            i += 1;
+        }
+        if i >= len || bytes[i] != BYTE_DASH {
+            return None;
+        }
+        i += 1;
+        while i < len && is_range_ows(bytes[i]) {
+            i += 1;
+        }
+        let end_begin: usize = i;
+        let mut end_val: usize = 0;
+        while i < len {
+            let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
+            if d < 10 {
+                end_val = end_val.checked_mul(10)?.checked_add(usize::from(d))?;
+                i += 1;
+            } else {
+                return None;
+            }
+        }
+        let has_end: bool = i > end_begin;
+        if !has_start {
+            if !has_end || end_val == 0 {
+                return None;
+            }
+            let s: usize = total_len.saturating_sub(end_val);
+            return Some((s, total_len - 1));
+        }
+        if start >= total_len {
+            return None;
+        }
+        let end: usize = if has_end {
+            end_val.min(total_len - 1)
+        } else {
+            total_len - 1
+        };
+        if start > end {
+            return None;
+        }
+        Some((start, end))
+    }
+
     /// Initializes the global [`StaticFilesPlugin`] once from `config`.
     ///
     /// # Arguments

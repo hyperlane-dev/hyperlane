@@ -13,9 +13,9 @@ impl Default for RouteMatcher {
     #[inline(always)]
     fn default() -> Self {
         Self {
-            static_route: hash_map_xx_hash3_64(),
-            dynamic_route: hash_map_xx_hash3_64(),
-            regex_route: hash_map_xx_hash3_64(),
+            static_route: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+            dynamic_route: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+            regex_route: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
         }
     }
 }

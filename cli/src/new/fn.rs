@@ -9,7 +9,7 @@ use super::*;
 /// # Returns
 ///
 /// - `Result<(), NewError>` - Ok if valid, error otherwise
-fn validate_project_name(name: &str) -> Result<(), NewError> {
+pub(crate) fn validate_project_name(name: &str) -> Result<(), NewError> {
     if name.is_empty() {
         return Err(NewError::InvalidName(ERROR_PROJECT_NAME_EMPTY.to_string()));
     }
@@ -31,7 +31,7 @@ fn validate_project_name(name: &str) -> Result<(), NewError> {
 /// # Returns
 ///
 /// - `Result<(), NewError>` - Ok if git is available, error otherwise
-async fn check_git_available() -> Result<(), NewError> {
+pub(crate) async fn check_git_available() -> Result<(), NewError> {
     let output: Output = Command::new("git")
         .arg(GIT_FLAG_VERSION)
         .stdout(Stdio::null())
@@ -55,7 +55,7 @@ async fn check_git_available() -> Result<(), NewError> {
 /// # Returns
 ///
 /// - `Result<(), NewError>` - Success or error
-async fn git_clone(config: &NewProjectConfig) -> Result<(), NewError> {
+pub(crate) async fn git_clone(config: &NewProjectConfig) -> Result<(), NewError> {
     let project_path: PathBuf = PathBuf::from(&config.project_name);
     if project_path.exists() {
         return Err(NewError::ProjectExists(config.project_name.clone()));
@@ -75,28 +75,4 @@ async fn git_clone(config: &NewProjectConfig) -> Result<(), NewError> {
         let stderr: String = String::from_utf8_lossy(&output.stderr).to_string();
         Err(NewError::CloneFailed(stderr))
     }
-}
-
-/// Execute new command to create a project from template
-///
-/// # Arguments
-///
-/// - `&str` - Name of the project to create
-///
-/// # Returns
-///
-/// - `Result<(), NewError>` - Success or error
-pub async fn execute_new(project_name: &str) -> Result<(), NewError> {
-    validate_project_name(project_name)?;
-    check_git_available().await?;
-    let config: NewProjectConfig = NewProjectConfig::new(project_name.to_string());
-    log::info!(
-        "Creating new project '{}' from template...",
-        config.project_name
-    );
-    git_clone(&config).await?;
-    log::info!("Successfully created project '{}'", config.project_name);
-    log::info!("  cd {}", config.project_name);
-    log::info!("  cargo build");
-    Ok(())
 }

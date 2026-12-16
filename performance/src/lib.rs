@@ -11,7 +11,7 @@ mod runner;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {certificate::generate_certificates, report::render_report, runner::run};
+pub use {certificate::CertificateGenerator, report::BenchmarkReport, runner::BenchmarkRunner};
 
 pub(crate) use {config::*, context::*};
 

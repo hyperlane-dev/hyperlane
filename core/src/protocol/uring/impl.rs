@@ -11,7 +11,13 @@ impl UringWakeState {
         if !signaled.swap(true, sync::atomic::Ordering::SeqCst) {
             let val: u64 = 1;
             // SAFETY: `eventfd` is a valid open nonblocking eventfd and `val` is an 8-byte u64.
-            let _: isize = unsafe { write(*eventfd, as_c_void_ptr(&val), mem::size_of::<u64>()) };
+            let _: isize = unsafe {
+                write(
+                    *eventfd,
+                    RawCast::as_c_void_ptr(&val),
+                    mem::size_of::<u64>(),
+                )
+            };
         }
     }
 

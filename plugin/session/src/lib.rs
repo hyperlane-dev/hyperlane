@@ -16,9 +16,9 @@ mod r#type;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#struct::*, r#trait::*, r#type::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 #[cfg(target_arch = "aarch64")]
 #[cfg(target_feature = "sha2")]

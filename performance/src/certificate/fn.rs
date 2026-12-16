@@ -55,7 +55,7 @@ fn copy_certificate_file(source: &Path, destination: &Path) -> Result<(), String
 /// # Returns
 ///
 /// - `Result<(), String>` - Success, or the failed generation step.
-fn generate_in_work(target: &Path, work: &Path) -> Result<(), String> {
+pub(crate) fn generate_in_work(target: &Path, work: &Path) -> Result<(), String> {
     let ca_key: PathBuf = work.join(CA_KEY_NAME);
     let ca_pem: PathBuf = work.join(CA_FILE_NAME);
     let leaf_key: PathBuf = work.join(LEAF_KEY_FILE_NAME);
@@ -143,46 +143,4 @@ fn generate_in_work(target: &Path, work: &Path) -> Result<(), String> {
         target_leaf.display().to_string(),
     ];
     run_openssl("the chain verification", &verify_args)
-}
-
-/// Generates a certificate authority and a verified server certificate.
-///
-/// # Arguments
-///
-/// - `&Path` - The directory that receives `ca.pem`, `leaf.pem` and `leaf.key`.
-///
-/// # Returns
-///
-/// - `Result<(), String>` - Success, or the failed generation or cleanup step.
-pub fn generate_certificates(target: &Path) -> Result<(), String> {
-    match fs::create_dir_all(target) {
-        Ok(()) => {}
-        Err(error) => {
-            return Err(format!("could not create {}: {error}", target.display()));
-        }
-    }
-    let nonce: u128 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let work: PathBuf = env::temp_dir().join(format!("{CERT_WORK_PREFIX}{}-{nonce}", id()));
-    match fs::create_dir(&work) {
-        Ok(()) => {}
-        Err(error) => {
-            return Err(format!(
-                "could not create temporary directory {}: {error}",
-                work.display()
-            ));
-        }
-    }
-    let result: Result<(), String> = generate_in_work(target, &work);
-    let cleanup: Result<(), io::Error> = fs::remove_dir_all(&work);
-    match (result, cleanup) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(format!(
-            "could not remove temporary directory {}: {error}",
-            work.display()
-        )),
-        (Ok(()), Ok(())) => Ok(()),
-    }
 }

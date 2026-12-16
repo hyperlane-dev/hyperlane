@@ -31,10 +31,10 @@ async fn test_session_signed_cookie_dirty_tracking_regeneration_and_destroy() {
         .unwrap()
         .1;
     assert_eq!(
-        verify_session_cookie(raw_cookie_val, &secret).as_deref(),
+        SessionPlugin::verify_session_cookie(raw_cookie_val, &secret).as_deref(),
         Some(first_id.as_str())
     );
-    assert!(verify_session_cookie(&format!("{raw_cookie_val}0"), &secret).is_none());
+    assert!(SessionPlugin::verify_session_cookie(&format!("{raw_cookie_val}0"), &secret).is_none());
     let mut req2: Context = Context::default();
     req2.get_mut_request().get_mut_headers().insert(
         COOKIE.to_owned(),
@@ -129,15 +129,17 @@ fn test_session_crypto_cookie_hash_and_context_helpers() {
     let digest_70: [u8; 32] = sha256(&[b'b'; 70]);
     assert_ne!(digest_70, [0u8; 32]);
     let long_key: [u8; 131] = [0xaau8; 131];
-    let signed: String = sign_session_cookie("sid-1", &long_key);
+    let signed: String = SessionPlugin::sign_session_cookie("sid-1", &long_key);
     assert_eq!(
-        verify_session_cookie(&signed, &long_key).as_deref(),
+        SessionPlugin::verify_session_cookie(&signed, &long_key).as_deref(),
         Some("sid-1")
     );
-    assert!(verify_session_cookie(&signed, b"wrong").is_none());
-    assert!(verify_session_cookie("nodot", &long_key).is_none());
-    assert!(verify_session_cookie(&format!(".{}", "0".repeat(64)), &long_key).is_none());
-    assert!(verify_session_cookie("id.short", &long_key).is_none());
+    assert!(SessionPlugin::verify_session_cookie(&signed, b"wrong").is_none());
+    assert!(SessionPlugin::verify_session_cookie("nodot", &long_key).is_none());
+    assert!(
+        SessionPlugin::verify_session_cookie(&format!(".{}", "0".repeat(64)), &long_key).is_none()
+    );
+    assert!(SessionPlugin::verify_session_cookie("id.short", &long_key).is_none());
     let pre: HmacSha256Key = precompute_hmac_sha256_key(&long_key);
     assert_eq!(verify_session_cookie_with_key(&signed, &pre), Some("sid-1"));
     assert_eq!(verify_session_cookie_with_key("nodot", &pre), None);

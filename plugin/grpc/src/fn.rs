@@ -21,41 +21,6 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         .map(String::as_str)
 }
 
-/// Parses a gRPC `grpc-timeout` header value (`<1..8 digits><H|M|S|m|u|n>`) into a [`Duration`].
-///
-/// # Arguments
-///
-/// - `&str` - Raw `grpc-timeout` header value.
-///
-/// # Returns
-///
-/// - `Option<Duration>` - Parsed timeout duration, or `None` when malformed.
-#[inline]
-pub fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
-    let bytes: &[u8] = raw.trim().as_bytes();
-    let len: usize = bytes.len();
-    if !(2..=9).contains(&len) {
-        return None;
-    }
-    let unit: u8 = bytes[len - 1];
-    let mut value: u64 = 0;
-    for &b in &bytes[..len - 1] {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value * 10 + (b - ASCII_ZERO) as u64;
-    }
-    match unit {
-        TIMEOUT_UNIT_HOURS => Some(Duration::from_secs(value.saturating_mul(3600))),
-        TIMEOUT_UNIT_MINUTES => Some(Duration::from_secs(value.saturating_mul(60))),
-        TIMEOUT_UNIT_SECONDS => Some(Duration::from_secs(value)),
-        TIMEOUT_UNIT_MILLIS => Some(Duration::from_millis(value)),
-        TIMEOUT_UNIT_MICROS => Some(Duration::from_micros(value)),
-        TIMEOUT_UNIT_NANOS => Some(Duration::from_nanos(value)),
-        _ => None,
-    }
-}
-
 /// Finds the index of the first byte in `bytes` that requires gRPC percent-encoding using 8-byte SWAR.
 ///
 /// # Arguments
@@ -92,84 +57,6 @@ pub(crate) fn find_first_grpc_unsafe(bytes: &[u8]) -> Option<usize> {
         }
     }
     None
-}
-
-/// Percent-encodes a gRPC status message per the gRPC over HTTP/2 specification.
-///
-/// # Arguments
-///
-/// - `&str` - Raw UTF-8 status message.
-///
-/// # Returns
-///
-/// - `String` - Wire-safe percent-encoded header value.
-#[inline]
-pub fn percent_encode_grpc_message(raw: &str) -> String {
-    let bytes: &[u8] = raw.as_bytes();
-    let Some(start_escape) = find_first_grpc_unsafe(bytes) else {
-        return raw.to_owned();
-    };
-    let mut out: String = String::with_capacity(bytes.len() + 16);
-    out.push_str(&raw[..start_escape]);
-    let mut safe_start: usize = start_escape;
-    let mut idx: usize = start_escape;
-    while idx < bytes.len() {
-        let byte: u8 = bytes[idx];
-        if !((0x20..=0x7e).contains(&byte) && byte != ASCII_PERCENT) {
-            if safe_start < idx {
-                out.push_str(&raw[safe_start..idx]);
-            }
-            out.push('%');
-            out.push(GRPC_HEX_UPPER[(byte >> 4) as usize] as char);
-            out.push(GRPC_HEX_UPPER[(byte & 0x0f) as usize] as char);
-            safe_start = idx + 1;
-        }
-        idx += 1;
-    }
-    if safe_start < bytes.len() {
-        out.push_str(&raw[safe_start..]);
-    }
-    out
-}
-
-/// Reports whether a `Content-Type` header value matches `application/grpc` (or `+proto`/`+json`).
-///
-/// # Arguments
-///
-/// - `&str` - Raw `Content-Type` header value.
-///
-/// # Returns
-///
-/// - `bool` - `true` when the media type is gRPC.
-#[inline]
-pub fn is_grpc_content_type(content_type: &str) -> bool {
-    let mut bytes: &[u8] = content_type.as_bytes();
-    while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
-        bytes = &bytes[1..];
-    }
-    let prefix: &[u8] = GRPC_CONTENT_TYPE.as_bytes();
-    let prefix_len: usize = prefix.len();
-    if bytes.len() < prefix_len {
-        return false;
-    }
-    if &bytes[..prefix_len] != prefix && !bytes[..prefix_len].eq_ignore_ascii_case(prefix) {
-        return false;
-    }
-    if bytes.len() == prefix_len {
-        return true;
-    }
-    let next: u8 = bytes[prefix_len];
-    if next == ASCII_PLUS || next == ASCII_SEMICOLON {
-        return true;
-    }
-    if next.is_ascii_whitespace() {
-        let mut rest: &[u8] = &bytes[prefix_len + 1..];
-        while !rest.is_empty() && rest[0].is_ascii_whitespace() {
-            rest = &rest[1..];
-        }
-        return rest.is_empty() || rest[0] == ASCII_SEMICOLON;
-    }
-    false
 }
 
 /// Parses a `grpc-encoding` header token into a [`Compress`] algorithm.

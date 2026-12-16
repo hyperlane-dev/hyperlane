@@ -69,7 +69,8 @@ fn test_url_parse_error_display_message() {
 
 #[test]
 fn test_request_headers_alias_is_single_valued_map() {
-    let mut headers: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
+    let mut headers: HashMapXxHash3_64<String, String> =
+        HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     assert!(headers.is_empty());
     headers.insert("accept".to_string(), "*/*".to_string());
     assert_eq!(headers.len(), 1usize);

@@ -18,9 +18,9 @@ mod r#type;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::{
@@ -48,12 +48,12 @@ use std::{
 
 use {
     hyperlane::{
-        AUTHORIZATION, ArcAnySendSync, Context, HashMapXxHash3_64, HashSetXxHash3_64, HttpStatus,
-        Request, Response, ResponseError, ServerHook, Status, Stream, WWW_AUTHENTICATE, X_API_KEY,
-        hash_map_xx_hash3_64, hash_set_xx_hash3_64,
+        AUTHORIZATION, ArcAnySendSync, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
+        HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Request, Response, ResponseError,
+        ServerHook, Status, Stream, WWW_AUTHENTICATE, X_API_KEY,
     },
     lombok_macros::*,
-    raw_ptr_cast::{slice_as_uninit_mut, uninit_slice_assume_init},
+    raw_ptr_cast::RawCast,
     serde::{
         Deserialize, Deserializer, Serialize, Serializer,
         de::{self, MapAccess, Visitor},

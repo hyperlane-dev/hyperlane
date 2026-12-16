@@ -136,7 +136,7 @@ fn test_response_set_headers_replaces_map() {
     let mut response: HttpResponse = HttpResponse::from_bytes(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Empty:\r\n\r\nhello",
     );
-    let mut replacement: HashMapXxHash3_64<String, String> = new_response_headers();
+    let mut replacement: HashMapXxHash3_64<String, String> = HttpResponse::new_response_headers();
     replacement.insert("x-only".to_string(), "1".to_string());
     response.set_headers(replacement);
     assert_eq!(response.headers.len(), 1usize);
@@ -180,7 +180,7 @@ fn test_response_text_replaces_invalid_utf8() {
 
 #[test]
 fn test_new_response_headers_starts_empty() {
-    let mut headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    let mut headers: HashMapXxHash3_64<String, String> = HttpResponse::new_response_headers();
     assert!(headers.is_empty());
     headers.insert("k".to_string(), "v".to_string());
     assert_eq!(headers.len(), 1usize);
@@ -233,13 +233,14 @@ fn test_response_from_bytes_parsing_edge_cases_and_helpers() {
     assert_eq!(trailing_crlf_body.bytes(), b"line1");
     let long_key_upper: String = format!("X-{}", "A".repeat(70));
     let long_key_lower: String = long_key_upper.to_ascii_lowercase();
-    let mut long_headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    let mut long_headers: HashMapXxHash3_64<String, String> = HttpResponse::new_response_headers();
     long_headers.insert(long_key_lower, "found".to_owned());
     let mut long_resp: HttpResponse = HttpResponse::default();
     long_resp.set_headers(long_headers);
     assert_eq!(long_resp.get_header(&long_key_upper), Some("found"));
     assert!(long_resp.set_cookies().is_empty());
-    let mut cookie_headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    let mut cookie_headers: HashMapXxHash3_64<String, String> =
+        HttpResponse::new_response_headers();
     cookie_headers.insert("set-cookie".to_owned(), "\n=noname\nsid=ok".to_owned());
     let mut cookie_resp: HttpResponse = HttpResponse::default();
     cookie_resp.set_headers(cookie_headers);
@@ -247,7 +248,7 @@ fn test_response_from_bytes_parsing_edge_cases_and_helpers() {
     assert_eq!(parsed_cookies.len(), 1);
     assert_eq!(parsed_cookies.get("sid").map(String::as_str), Some("ok"));
     let compressed: Vec<u8> = Compress::Gzip.encode(b"compressed-body", 4096).into_owned();
-    let mut gzip_headers: HashMapXxHash3_64<String, String> = new_response_headers();
+    let mut gzip_headers: HashMapXxHash3_64<String, String> = HttpResponse::new_response_headers();
     gzip_headers.insert("content-encoding".to_owned(), "gzip".to_owned());
     let mut gzip_resp: HttpResponse = HttpResponse::default();
     gzip_resp.set_headers(gzip_headers);

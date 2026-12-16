@@ -575,7 +575,7 @@ impl Cookie {
     {
         let cookie_ref: &str = trim_cookie_slice(cookie.as_ref());
         if cookie_ref.is_empty() {
-            return hash_map_xx_hash3_64();
+            return HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         }
         let bytes: &[u8] = cookie_ref.as_bytes();
         let len: usize = bytes.len();

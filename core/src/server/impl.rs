@@ -84,7 +84,7 @@ impl From<usize> for Server {
     /// - `Server` - A cloned `Server` instance from the given address.
     #[inline(always)]
     fn from(address: usize) -> Self {
-        unsafe { clone_from_addr::<Server>(address) }
+        unsafe { RawAddr::clone_from_addr::<Server>(address) }
     }
 }
 
@@ -106,7 +106,7 @@ impl From<usize> for &'static Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static Server {
-        unsafe { ref_from_addr::<Server>(address) }
+        unsafe { RawAddr::ref_from_addr::<Server>(address) }
     }
 }
 
@@ -128,7 +128,7 @@ impl From<usize> for &'static mut Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static mut Server {
-        unsafe { mut_from_addr::<Server>(address) }
+        unsafe { RawAddr::mut_from_addr::<Server>(address) }
     }
 }
 
@@ -145,7 +145,7 @@ impl From<&Server> for usize {
     /// - `usize` - The memory address of the `Server` instance.
     #[inline(always)]
     fn from(server: &Server) -> Self {
-        addr_from_ref(server)
+        RawAddr::addr_from_ref(server)
     }
 }
 
@@ -162,7 +162,7 @@ impl From<&mut Server> for usize {
     /// - `usize` - The memory address of the `Server` instance.
     #[inline(always)]
     fn from(server: &mut Server) -> Self {
-        addr_from_mut(server)
+        RawAddr::addr_from_mut(server)
     }
 }
 
@@ -252,7 +252,7 @@ impl Lifetime for Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak(&self) -> &'static Self {
-        unsafe { extend_lifetime(self) }
+        unsafe { RawAddr::extend_lifetime(self) }
     }
 
     /// Converts a reference to the server into a `'static` mutable reference.
@@ -267,7 +267,7 @@ impl Lifetime for Server {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak_mut(&self) -> &'static mut Self {
-        unsafe { extend_lifetime_mut_from_ref(self) }
+        unsafe { RawAddr::extend_lifetime_mut_from_ref(self) }
     }
 }
 

@@ -285,7 +285,7 @@ impl ServerHook for SendMiddleware {
 /// # Returns
 ///
 /// - `Result<(), String>` - Nothing, or the reason the server could not start.
-pub async fn serve() -> Result<(), String> {
+async fn serve() -> Result<(), String> {
     let address: String = match var(ENV_ADDRESS) {
         Ok(address) => address,
         Err(_) => DEFAULT_ADDRESS.to_owned(),

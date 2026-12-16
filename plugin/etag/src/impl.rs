@@ -68,6 +68,76 @@ impl EtagConfig {
 
 /// Request precondition and response conditional evaluation methods for [`EtagPlugin`].
 impl EtagPlugin {
+    /// Computes a 64-bit `XxHash3_64` digest of `body`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Response body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - 64-bit digest.
+    #[inline(always)]
+    pub fn hash_entity_bytes(body: &[u8]) -> u64 {
+        let mut hasher: XxHash3_64 = XxHash3_64::default();
+        hasher.write(body);
+        hasher.finish()
+    }
+
+    /// Computes a formatted strong or weak ETag string for `body`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Representation bytes.
+    /// - `EtagStrength` - Strong or weak tag format.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Formatted HTTP `ETag` header value.
+    pub fn compute_etag(body: &[u8], strength: EtagStrength) -> String {
+        let digest: u64 = Self::hash_entity_bytes(body);
+        match strength {
+            EtagStrength::Strong => {
+                let buf: [u8; 18] = format_strong_etag_stack(digest);
+                unsafe { String::from_utf8_unchecked(buf.to_vec()) }
+            }
+            EtagStrength::Weak => {
+                let buf: [u8; 20] = format_weak_etag_stack(digest);
+                unsafe { String::from_utf8_unchecked(buf.to_vec()) }
+            }
+        }
+    }
+
+    /// Evaluates an RFC 9110 §13.1.1 `If-Match` header against `current_etag` using strong comparison.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `If-Match` header value.
+    /// - `Option<&str>` - Current entity tag of the target resource (`None` if resource does not exist).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the `If-Match` precondition succeeds.
+    pub fn matches_if_match_strong(header_value: &str, current_etag: Option<&str>) -> bool {
+        let trimmed: &str = header_value.trim();
+        if trimmed == "*" {
+            return current_etag.is_some();
+        }
+        let Some(current) = current_etag else {
+            return false;
+        };
+        if current.starts_with(WEAK_PREFIX) {
+            return false;
+        }
+        for token in trimmed.split(',') {
+            let cand: &str = token.trim();
+            if !cand.starts_with(WEAK_PREFIX) && cand == current {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Compiles a standalone [`EtagPlugin`] with an optional [`EtagValidator`].
     ///
     /// # Arguments
@@ -91,7 +161,7 @@ impl EtagPlugin {
             .set_header(CONTENT_TYPE, DEFAULT_PRECONDITION_CONTENT_TYPE)
             .set_body(DEFAULT_PRECONDITION_BODY);
         let precondition_failed_wire: Vec<u8> = r412.build();
-        let empty_etag: String = compute_etag(&[], config.get_strength());
+        let empty_etag: String = EtagPlugin::compute_etag(&[], config.get_strength());
         Self {
             config,
             exempt_prefixes,
@@ -202,7 +272,7 @@ impl EtagPlugin {
             return true;
         }
         let current: Option<String> = val_impl.current_etag(request);
-        matches_if_match_strong(if_match_val, current.as_deref())
+        EtagPlugin::matches_if_match_strong(if_match_val, current.as_deref())
     }
 
     /// Generates an ETag if absent and converts matching `If-None-Match` GET/HEAD responses to `304`.
@@ -261,7 +331,7 @@ impl EtagPlugin {
                 ctx.get_mut_response().set_header(ETAG, tag);
                 is_match
             } else {
-                let digest: u64 = hash_entity_bytes(body);
+                let digest: u64 = EtagPlugin::hash_entity_bytes(body);
                 match config.get_strength() {
                     EtagStrength::Strong => {
                         let buf: [u8; 18] = format_strong_etag_stack(digest);

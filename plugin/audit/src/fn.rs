@@ -636,68 +636,6 @@ pub(crate) fn compute_record_hash_bytes(
     hasher.finalize_hex()
 }
 
-/// Computes the canonical hash-chain digest for an [`AuditRecord`] given its fields.
-///
-/// # Arguments
-///
-/// - `&AuditRecord` - Audit record whose `entry_hash` is computed.
-///
-/// # Returns
-///
-/// - `String` - 64-character lowercase hex SHA-256 chain hash.
-pub fn compute_record_hash(record: &AuditRecord) -> String {
-    let digest: [u8; 64] = compute_record_hash_bytes(
-        (
-            record.get_sequence(),
-            record.get_timestamp_ms(),
-            record.get_status_code(),
-        ),
-        record.get_prev_hash().as_bytes(),
-        (record.get_method(), record.get_path()),
-        (
-            record.get_actor(),
-            record.get_action(),
-            record.get_request_id(),
-        ),
-    );
-    unsafe { String::from_utf8_unchecked(digest.to_vec()) }
-}
-
-/// Verifies cryptographic hash-chain integrity across an ordered slice of [`AuditRecord`]s.
-///
-/// # Arguments
-///
-/// - `&[AuditRecord]` - Ordered slice of consecutive audit records.
-///
-/// # Returns
-///
-/// - `bool` - `true` iff every record's `entry_hash` and `prev_hash` link are cryptographically valid.
-pub fn verify_audit_chain(records: &[AuditRecord]) -> bool {
-    let mut expected_prev: Option<&str> = None;
-    for rec in records {
-        if let Some(prev) = expected_prev
-            && rec.get_prev_hash().as_str() != prev
-        {
-            return false;
-        }
-        let recomputed: [u8; 64] = compute_record_hash_bytes(
-            (
-                rec.get_sequence(),
-                rec.get_timestamp_ms(),
-                rec.get_status_code(),
-            ),
-            rec.get_prev_hash().as_bytes(),
-            (rec.get_method(), rec.get_path()),
-            (rec.get_actor(), rec.get_action(), rec.get_request_id()),
-        );
-        if recomputed.as_slice() != rec.get_entry_hash().as_bytes() {
-            return false;
-        }
-        expected_prev = Some(rec.get_entry_hash().as_str());
-    }
-    true
-}
-
 /// Converts a `SystemTime` into Unix epoch milliseconds, saturating to `0` before the epoch.
 ///
 /// # Arguments
@@ -788,30 +726,4 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 #[inline(always)]
 pub(crate) fn is_mutating_method(method: &Method) -> bool {
     !method.is_get() && !method.is_head() && !method.is_options()
-}
-
-/// Attaches an authenticated actor identifier to `ctx` for audit trail attribution.
-///
-/// # Arguments
-///
-/// - `&mut Context` - Active Hyperlane context.
-/// - `S` - Actor/user/service identifier.
-pub fn set_audit_actor<S>(ctx: &mut Context, actor: S)
-where
-    S: Into<String>,
-{
-    ctx.set_attribute(ATTR_AUDIT_ACTOR, actor.into());
-}
-
-/// Attaches a semantic action name (for example `"billing.refund"`) to `ctx`.
-///
-/// # Arguments
-///
-/// - `&mut Context` - Active Hyperlane context.
-/// - `S` - Semantic action label.
-pub fn set_audit_action<S>(ctx: &mut Context, action: S)
-where
-    S: Into<String>,
-{
-    ctx.set_attribute(ATTR_AUDIT_ACTION, action.into());
 }

@@ -67,8 +67,8 @@ fn test_logger_init_sets_max_level() {
         .build();
     Log::log(&logger, &fallback_target);
     set_max_level(LevelFilter::Info);
-    print_help();
-    print_version();
+    HelpPrinter::print_help();
+    VersionPrinter::print_version();
     let skipped: Record<'_> = Record::builder()
         .args(format_args!("skipped"))
         .level(Level::Trace)

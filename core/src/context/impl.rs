@@ -125,7 +125,7 @@ impl From<usize> for &'static Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static Context {
-        unsafe { ref_from_addr::<Context>(address) }
+        unsafe { RawAddr::ref_from_addr::<Context>(address) }
     }
 }
 
@@ -147,7 +147,7 @@ impl<'a> From<usize> for &'a mut Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'a mut Context {
-        unsafe { mut_from_addr::<Context>(address) }
+        unsafe { RawAddr::mut_from_addr::<Context>(address) }
     }
 }
 
@@ -164,7 +164,7 @@ impl From<&Context> for usize {
     /// - `usize` - The memory address of the `Context` instance.
     #[inline(always)]
     fn from(ctx: &Context) -> Self {
-        addr_from_ref(ctx)
+        RawAddr::addr_from_ref(ctx)
     }
 }
 
@@ -181,7 +181,7 @@ impl From<&mut Context> for usize {
     /// - `usize` - The memory address of the `Context` instance.
     #[inline(always)]
     fn from(ctx: &mut Context) -> Self {
-        addr_from_mut(ctx)
+        RawAddr::addr_from_mut(ctx)
     }
 }
 
@@ -225,7 +225,7 @@ impl Lifetime for Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak(&self) -> &'static Self {
-        unsafe { extend_lifetime(self) }
+        unsafe { RawAddr::extend_lifetime(self) }
     }
 
     /// Converts a reference to the context into a `'static` mutable reference.
@@ -240,7 +240,7 @@ impl Lifetime for Context {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak_mut(&self) -> &'static mut Self {
-        unsafe { extend_lifetime_mut_from_ref(self) }
+        unsafe { RawAddr::extend_lifetime_mut_from_ref(self) }
     }
 }
 

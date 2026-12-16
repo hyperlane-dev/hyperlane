@@ -8,17 +8,17 @@ use std::{path::PathBuf, process::exit};
 #[tokio::main]
 async fn main() {
     Logger::init(log::LevelFilter::Info);
-    let args: Args = parse_args();
+    let args: Args = Args::parse_args();
     match args.get_command() {
         CommandType::Watch => {
-            if let Err(error) = execute_watch().await {
+            if let Err(error) = WatchRunner::execute_watch().await {
                 log::error!("watch failed: {error}");
                 exit(1);
             }
         }
         CommandType::New => {
             if let Some(project_name) = args.get_project_name() {
-                if let Err(error) = execute_new(&project_name).await {
+                if let Err(error) = NewProjectConfig::execute_new(&project_name).await {
                     log::error!("new failed: {error}");
                     exit(1);
                 }
@@ -52,8 +52,12 @@ async fn main() {
                 log::error!("Error: Model type requires subtype (application|request|response)");
                 exit(1);
             }
-            if let Err(error) =
-                execute_template(template_type, &component_name, args.get_model_sub_type()).await
+            if let Err(error) = TemplateConfig::execute_template(
+                template_type,
+                &component_name,
+                args.get_model_sub_type(),
+            )
+            .await
             {
                 log::error!("template failed: {error}");
                 exit(1);
@@ -61,7 +65,7 @@ async fn main() {
         }
         CommandType::Fmt => {
             let target_root: PathBuf = args.get_fmt_path().unwrap_or_else(|| PathBuf::from("."));
-            match execute_fmt(&target_root, args.get_fmt_check()).await {
+            match HyperlaneFormatter::execute_fmt(&target_root, args.get_fmt_check()).await {
                 Ok(report) => {
                     log::info!(
                         "hyperlane fmt completed: text={}/{}, rust_attrs={}/{}",
@@ -77,7 +81,7 @@ async fn main() {
                 }
             }
         }
-        CommandType::Help => print_help(),
-        CommandType::Version => print_version(),
+        CommandType::Help => HelpPrinter::print_help(),
+        CommandType::Version => VersionPrinter::print_version(),
     }
 }

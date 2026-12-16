@@ -874,7 +874,7 @@ pub(crate) fn parse_final_response_head(
     {
         HashMap::with_capacity_and_hasher(4, BuildHasherDefault::default())
     } else {
-        new_response_headers()
+        HttpResponse::new_response_headers()
     };
     let mut lower_buf: [u8; STACK_RESP_HEADER_KEY_LIMIT] = [0u8; STACK_RESP_HEADER_KEY_LIMIT];
     while pos < headers_bytes.len() {

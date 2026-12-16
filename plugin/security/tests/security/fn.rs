@@ -10,24 +10,24 @@ fn to_hex(bytes: &[u8]) -> String {
 
 #[test]
 fn test_security_sha256_and_rfc4231_hmac_vectors() {
-    let abc_hash: [u8; 32] = sha256(b"abc");
+    let abc_hash: [u8; 32] = SecurityPlugin::sha256(b"abc");
     assert_eq!(
         to_hex(&abc_hash),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     let case1_key: [u8; 20] = [0x0bu8; 20];
-    let case1_mac: [u8; 32] = hmac_sha256(&case1_key, b"Hi There");
+    let case1_mac: [u8; 32] = SecurityPlugin::hmac_sha256(&case1_key, b"Hi There");
     assert_eq!(
         to_hex(&case1_mac),
         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
     );
-    let case2_mac: [u8; 32] = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    let case2_mac: [u8; 32] = SecurityPlugin::hmac_sha256(b"Jefe", b"what do ya want for nothing?");
     assert_eq!(
         to_hex(&case2_mac),
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
     let case6_key: [u8; 131] = [0xaau8; 131];
-    let case6_mac: [u8; 32] = hmac_sha256(
+    let case6_mac: [u8; 32] = SecurityPlugin::hmac_sha256(
         &case6_key,
         b"Test Using Larger Than Block-Size Key - Hash Key First",
     );
@@ -49,9 +49,9 @@ fn test_security_headers_csrf_and_request_guards() {
         .with_csrf(CsrfConfig::enabled(secret.to_vec()))
         .with_guard(guard);
     let plugin: SecurityPlugin = SecurityPlugin::new(cfg, Vec::new());
-    let token: String = issue_csrf_token(secret, "nonce-12345");
-    assert!(verify_csrf_token(secret, &token));
-    assert!(!verify_csrf_token(b"wrong-secret", &token));
+    let token: String = SecurityPlugin::issue_csrf_token(secret, "nonce-12345");
+    assert!(SecurityPlugin::verify_csrf_token(secret, &token));
+    assert!(!SecurityPlugin::verify_csrf_token(b"wrong-secret", &token));
     let mut ok_ctx: Context = Context::default();
     ok_ctx
         .get_mut_request()
@@ -165,9 +165,12 @@ fn test_security_sha256_scalar_padding_and_crypto_helpers() {
     abc_block[3] = 0x80;
     abc_block[56..64].copy_from_slice(&(24u64).to_be_bytes());
     sha256_compress_scalar(&mut scalar_state, &abc_block);
-    assert_eq!(sha256_state_to_bytes(&scalar_state), sha256(b"abc"));
+    assert_eq!(
+        sha256_state_to_bytes(&scalar_state),
+        SecurityPlugin::sha256(b"abc")
+    );
     let msg_60: [u8; 60] = [b'x'; 60];
-    let digest_60: [u8; 32] = sha256(&msg_60);
+    let digest_60: [u8; 32] = SecurityPlugin::sha256(&msg_60);
     let mut ref_state: [u32; 8] = SHA256_INIT;
     let mut b1: [u8; 64] = [0u8; 64];
     b1[..60].copy_from_slice(&msg_60);
@@ -177,13 +180,25 @@ fn test_security_sha256_scalar_padding_and_crypto_helpers() {
     b2[56..64].copy_from_slice(&(480u64).to_be_bytes());
     sha256_compress_scalar(&mut ref_state, &b2);
     assert_eq!(digest_60, sha256_state_to_bytes(&ref_state));
-    assert!(!constant_time_eq(b"short", b"longer"));
-    assert!(constant_time_eq(b"0123456789", b"0123456789"));
-    assert!(!constant_time_eq(b"0123456789", b"0123456780"));
-    assert!(!constant_time_eq(b"0123456789", b"X123456789"));
-    assert!(!verify_csrf_token(b"k", "no-dot-here"));
-    assert!(!verify_csrf_token(b"k", &format!(".{}", "0".repeat(64))));
-    assert!(!verify_csrf_token(b"k", "nonce.short"));
+    assert!(!SecurityPlugin::constant_time_eq(b"short", b"longer"));
+    assert!(SecurityPlugin::constant_time_eq(
+        b"0123456789",
+        b"0123456789"
+    ));
+    assert!(!SecurityPlugin::constant_time_eq(
+        b"0123456789",
+        b"0123456780"
+    ));
+    assert!(!SecurityPlugin::constant_time_eq(
+        b"0123456789",
+        b"X123456789"
+    ));
+    assert!(!SecurityPlugin::verify_csrf_token(b"k", "no-dot-here"));
+    assert!(!SecurityPlugin::verify_csrf_token(
+        b"k",
+        &format!(".{}", "0".repeat(64))
+    ));
+    assert!(!SecurityPlugin::verify_csrf_token(b"k", "nonce.short"));
     let pre: HmacSha256Key = precompute_hmac_sha256_key(b"k");
     assert!(!verify_csrf_token_with_key(&pre, "no-dot"));
     assert!(!verify_csrf_token_with_key(
@@ -206,36 +221,36 @@ fn test_security_sha256_scalar_padding_and_crypto_helpers() {
 
 #[test]
 fn test_security_path_traversal_cookies_and_header_lookup() {
-    assert!(!has_path_traversal("/ok"));
-    assert!(!has_path_traversal("/api/v1/users/profile"));
-    assert!(!has_path_traversal("/file.txt"));
-    assert!(!has_path_traversal("/a%20b"));
-    assert!(has_path_traversal("/a\\b"));
-    assert!(has_path_traversal("/a\0b"));
-    assert!(has_path_traversal("/abc\\defgh"));
-    assert!(has_path_traversal("/abc\0defgh"));
-    assert!(has_path_traversal("/abcdefgh/../x"));
-    assert!(!has_path_traversal("/abcdefgh."));
-    assert!(!has_path_traversal("/abcdefgh/.a"));
-    assert!(has_path_traversal("/abcdefgh/.%2e/x"));
-    assert!(has_path_traversal("/abcdefgh/.%2E/x"));
-    assert!(!has_path_traversal("/abcdefgh%"));
-    assert!(!has_path_traversal("/abcdefgh%2"));
-    assert!(has_path_traversal("/abcdefgh%00x"));
-    assert!(!has_path_traversal("/abcdefgh%01x"));
-    assert!(has_path_traversal("/abcdefgh%5cx"));
-    assert!(has_path_traversal("/abcdefgh%5Cx"));
-    assert!(!has_path_traversal("/abcdefgh%5ax"));
-    assert!(!has_path_traversal("/abcdefgh%20x"));
-    assert!(has_path_traversal("/abcdefgh%2e."));
-    assert!(!has_path_traversal("/abcdefgh%2E"));
-    assert!(has_path_traversal("/abcdefgh%2e%2e"));
-    assert!(has_path_traversal("/abcdefgh%2E%2E"));
-    assert!(!has_path_traversal("/abcdefgh%2ex"));
-    assert!(!has_path_traversal("/abcdefgh%2e%20"));
-    assert!(!has_path_traversal("/abcdefgh%2e%3e"));
-    assert!(!has_path_traversal("/abcdefgh%2e%2a"));
-    assert!(!has_path_traversal("/abcdefgh%2e%"));
+    assert!(!SecurityPlugin::has_path_traversal("/ok"));
+    assert!(!SecurityPlugin::has_path_traversal("/api/v1/users/profile"));
+    assert!(!SecurityPlugin::has_path_traversal("/file.txt"));
+    assert!(!SecurityPlugin::has_path_traversal("/a%20b"));
+    assert!(SecurityPlugin::has_path_traversal("/a\\b"));
+    assert!(SecurityPlugin::has_path_traversal("/a\0b"));
+    assert!(SecurityPlugin::has_path_traversal("/abc\\defgh"));
+    assert!(SecurityPlugin::has_path_traversal("/abc\0defgh"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh/../x"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh."));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh/.a"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh/.%2e/x"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh/.%2E/x"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%2"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh%00x"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%01x"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh%5cx"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh%5Cx"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%5ax"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%20x"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh%2e."));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%2E"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh%2e%2e"));
+    assert!(SecurityPlugin::has_path_traversal("/abcdefgh%2E%2E"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%2ex"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%2e%20"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%2e%3e"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%2e%2a"));
+    assert!(!SecurityPlugin::has_path_traversal("/abcdefgh%2e%"));
     assert_eq!(find_cookie_value("a=1", "a", false), None);
     assert_eq!(find_cookie_value("", "a", true), None);
     assert_eq!(find_cookie_value("   ;   ", "csrf", true), None);
@@ -489,7 +504,7 @@ fn test_security_violations_headers_guards_and_ensure_paths() {
         full_plugin.inspect_request(&mismatch_csrf),
         Err(SecurityViolation::CsrfInvalid)
     );
-    let forged: String = issue_csrf_token(b"wrong-key", "n1");
+    let forged: String = SecurityPlugin::issue_csrf_token(b"wrong-key", "n1");
     let mut forged_csrf: Context = safe_get_ctx.clone();
     forged_csrf.get_mut_request().set_method(Method::Post);
     forged_csrf.get_mut_request().get_mut_headers().insert(

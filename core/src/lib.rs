@@ -90,11 +90,7 @@ use {
         crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicServerConfig},
         udp::{BATCH_SIZE, RecvMeta, Transmit},
     },
-    raw_ptr_cast::{
-        InlineDropGuard, InlineStorage, RawPtr, StackBuf, addr_from_arc, addr_from_mut,
-        addr_from_ref, clone_from_addr, extend_lifetime, extend_lifetime_mut_from_ref,
-        mut_from_addr, ref_from_addr, uninit_slice_assume_init, uninit_slice_assume_init_mut,
-    },
+    raw_ptr_cast::{InlineDropGuard, InlineStorage, RawAddr, RawCast, RawPtr, StackBuf},
     regex::Regex,
     rustls::{
         self, SupportedCipherSuite, SupportedProtocolVersion,
@@ -178,7 +174,6 @@ use {
         SHUT_WR, SOCK_CLOEXEC, SOCK_NONBLOCK, c_int, close, eventfd, read, setsockopt, shutdown,
         sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t, write,
     },
-    raw_ptr_cast::{as_c_void_mut_ptr, as_c_void_ptr, cast_mut_ptr, read_cast},
     std::{
         net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
         os::fd::{AsRawFd, RawFd},

@@ -18,9 +18,9 @@ mod r#trait;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -37,9 +37,9 @@ use std::{
 use {
     http_request::{HttpRequest, HttpResponse, RequestBuilder, RequestError},
     hyperlane::{
-        CONNECTION, Context, HOST, HashMapXxHash3_64, HttpStatus, KEEP_ALIVE, PROXY_AUTHENTICATE,
-        PROXY_AUTHORIZATION, Request, Response, ResponseError, ServerHook, Status, Stream, TE,
-        TRANSFER_ENCODING, UPGRADE, hash_map_xx_hash3_64,
+        CONNECTION, Context, HOST, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus,
+        KEEP_ALIVE, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, Request, Response, ResponseError,
+        ServerHook, Status, Stream, TE, TRANSFER_ENCODING, UPGRADE,
     },
     lombok_macros::*,
 };

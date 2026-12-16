@@ -29,8 +29,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HashSetXxHash3_64, HttpStatus, Method, RETRY_AFTER, Request,
-        Response, ResponseError, ServerHook, Status, Stream, hash_set_xx_hash3_64,
+        CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Method,
+        RETRY_AFTER, Request, Response, ResponseError, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

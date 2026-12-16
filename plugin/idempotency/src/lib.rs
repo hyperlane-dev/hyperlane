@@ -18,9 +18,9 @@ mod r#type;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
@@ -39,9 +39,9 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONNECT, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
-        Context, DELETE, GET, HEAD, HashMapXxHash3_64, HttpStatus, Method, OPTIONS, PATCH, POST,
-        PUT, RETRY_AFTER, Request, RequestHeaders, Response, ResponseError, ServerHook, Status,
-        Stream, TEXT_EVENT_STREAM, TRACE, TRANSFER_ENCODING, hash_map_xx_hash3_64,
+        Context, DELETE, GET, HEAD, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus,
+        Method, OPTIONS, PATCH, POST, PUT, RETRY_AFTER, Request, RequestHeaders, Response,
+        ResponseError, ServerHook, Status, Stream, TEXT_EVENT_STREAM, TRACE, TRANSFER_ENCODING,
     },
     lombok_macros::*,
 };

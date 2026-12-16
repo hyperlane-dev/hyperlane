@@ -152,7 +152,8 @@ fn all_exported_macros_expand_and_register() {
     let mut ctx: Context = Context::default();
     assert_eq!(expand_context_macro(&mut ctx), 0);
     assert_eq!(ExpandRoute::__HYPERLANE_ROUTE_PATH, "/expand");
-    let endpoints: Vec<&'static OpenApiEndpointMeta> = collect_openapi_endpoints();
+    let endpoints: Vec<&'static OpenApiEndpointMeta> =
+        OpenApiEndpointMeta::collect_openapi_endpoints();
     assert!(
         endpoints
             .iter()
@@ -185,7 +186,7 @@ fn all_exported_macros_expand_and_register() {
         json!(["pending_review", "confirmed"])
     );
     let _statuses: [OrderStatus; 2] = [OrderStatus::PendingReview, OrderStatus::Confirmed];
-    let doc_str: String = render_openapi_json("Orders API", "1.0.0");
+    let doc_str: String = OpenApiEndpointMeta::render_openapi_json("Orders API", "1.0.0");
     let doc: Value = from_str(&doc_str).unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
     let post_op: &Value = &doc["paths"]["/orders/{org_id}"]["post"];

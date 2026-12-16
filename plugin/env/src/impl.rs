@@ -101,6 +101,31 @@ impl Display for SecretValue {
 
 /// Layered loading, typed extraction, and Hyperlane [`ServerConfig`] assembly for [`EnvPlugin`].
 impl EnvPlugin {
+    /// Parses `.env` text into an ordered key-value map supporting quotes, `export`, comments, and `${VAR}`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - `.env` document content.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<BTreeMap<String, String>, EnvError>` - Parsed key-value map or syntax error.
+    pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, EnvError> {
+        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed: &str = raw_line.trim_ascii();
+            if trimmed.is_empty() || trimmed.as_bytes()[0] == b'#' {
+                continue;
+            }
+            let line_no: usize = idx + 1;
+            let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
+            let value: String =
+                parse_env_value(val_trim, line_no, |k: &str| out.get(k).map(String::as_str))?;
+            let _: Option<String> = out.insert(key.to_owned(), value);
+        }
+        Ok(out)
+    }
+
     /// Creates an empty [`EnvPlugin`] with no prefix.
     ///
     /// # Returns
@@ -131,7 +156,8 @@ impl EnvPlugin {
     ///
     /// - `Result<Self, EnvError>` - Loaded environment configuration or syntax error.
     pub fn from_dotenv_str(content: &str) -> Result<Self, EnvError> {
-        let mut values: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
+        let mut values: HashMapXxHash3_64<String, String> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         parse_dotenv_into_map(content, &mut values)?;
         Ok(Self {
             prefix: String::new(),

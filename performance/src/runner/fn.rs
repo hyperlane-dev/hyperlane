@@ -222,7 +222,7 @@ fn ensure_certificates(config: &Config) -> Result<(), String> {
         return Ok(());
     }
     log("generating the benchmark certificate material");
-    generate_certificates(&config.certs)
+    CertificateGenerator::generate_certificates(&config.certs)
 }
 
 /// Builds one Docker image from a harness target.
@@ -446,7 +446,7 @@ fn remove_containers(containers: &[String]) {
 }
 
 /// Removes benchmark containers when a runner invocation ends.
-fn cleanup() {
+pub(crate) fn cleanup() {
     let args: Vec<String> = vec![
         DOCKER_PS.to_owned(),
         PS_ALL_QUIET_FLAG.to_owned(),
@@ -991,7 +991,7 @@ fn run_bench(config: &Config, first: &str, second: &str) -> Result<(), String> {
 /// # Returns
 ///
 /// - `Result<(), String>` - Success, or a usage or operation error.
-fn dispatch(config: &Config, args: &[String]) -> Result<(), String> {
+pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<(), String> {
     let Some(command) = args.first() else {
         return Err(USAGE.to_owned());
     };
@@ -1011,31 +1011,15 @@ fn dispatch(config: &Config, args: &[String]) -> Result<(), String> {
                 Some(path) => Path::new(path),
                 None => &default_path,
             };
-            let report: String = render_report(path)?;
+            let report: String = BenchmarkReport::render_report(path)?;
             print!("{report}");
             Ok(())
         }
         CERTIFICATES_COMMAND if args.len() == 2 => {
-            generate_certificates(Path::new(&args[1]))?;
+            CertificateGenerator::generate_certificates(Path::new(&args[1]))?;
             println!("the benchmark certificate material is ready in {}", args[1]);
             Ok(())
         }
         _ => Err(USAGE.to_owned()),
     }
-}
-
-/// Runs the benchmark orchestrator, reporter or certificate generator.
-///
-/// # Arguments
-///
-/// - `&[String]` - The arguments without the program name.
-///
-/// # Returns
-///
-/// - `Result<(), String>` - Success, or a usage, configuration or operation error.
-pub fn run(args: &[String]) -> Result<(), String> {
-    let config: Config = config_from_env()?;
-    let result: Result<(), String> = dispatch(&config, args);
-    cleanup();
-    result
 }

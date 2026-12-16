@@ -49,8 +49,8 @@ fn test_canary_deterministic_bucketing_distribution_and_override() {
 
 #[test]
 fn test_canary_helpers_rules_context_reuse_and_response_headers() {
-    let b1: u16 = bucket_basis_points("exp-a", "user-1");
-    let b2: u16 = bucket_basis_points("exp-a", "user-1");
+    let b1: u16 = CanaryPlugin::bucket_basis_points("exp-a", "user-1");
+    let b2: u16 = CanaryPlugin::bucket_basis_points("exp-a", "user-1");
     assert_eq!(b1, b2);
     assert!(b1 < BASIS_POINTS_MAX);
     assert_eq!(

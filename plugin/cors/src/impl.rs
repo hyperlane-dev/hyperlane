@@ -40,7 +40,7 @@ impl AllowOrigin {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+        let mut set: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
         for origin in origins {
             let normalized: String = origin.as_ref().trim().to_ascii_lowercase();
             if !normalized.is_empty() {

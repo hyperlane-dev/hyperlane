@@ -69,7 +69,7 @@ fn test_new_project_config_new_keeps_given_name() {
 
 #[tokio::test]
 async fn test_execute_new_rejects_empty_project_name() {
-    let result: Result<(), NewError> = execute_new("").await;
+    let result: Result<(), NewError> = NewProjectConfig::execute_new("").await;
     assert!(result.is_err());
     let error: NewError = result.unwrap_err();
     assert!(error.to_string().contains("Invalid project name"));
@@ -78,21 +78,21 @@ async fn test_execute_new_rejects_empty_project_name() {
 
 #[tokio::test]
 async fn test_execute_new_rejects_path_separators() {
-    let slash: Result<(), NewError> = execute_new("a/b").await;
+    let slash: Result<(), NewError> = NewProjectConfig::execute_new("a/b").await;
     assert!(
         slash
             .unwrap_err()
             .to_string()
             .contains("invalid characters")
     );
-    let backslash: Result<(), NewError> = execute_new("a\\b").await;
+    let backslash: Result<(), NewError> = NewProjectConfig::execute_new("a\\b").await;
     assert!(
         backslash
             .unwrap_err()
             .to_string()
             .contains("invalid characters")
     );
-    let colon: Result<(), NewError> = execute_new("a:b").await;
+    let colon: Result<(), NewError> = NewProjectConfig::execute_new("a:b").await;
     assert!(
         colon
             .unwrap_err()
@@ -103,15 +103,15 @@ async fn test_execute_new_rejects_path_separators() {
 
 #[tokio::test]
 async fn test_execute_new_rejects_dot_and_dash_prefix() {
-    let dot: Result<(), NewError> = execute_new(".hidden").await;
+    let dot: Result<(), NewError> = NewProjectConfig::execute_new(".hidden").await;
     assert!(dot.unwrap_err().to_string().contains("cannot start"));
-    let dash: Result<(), NewError> = execute_new("-flag").await;
+    let dash: Result<(), NewError> = NewProjectConfig::execute_new("-flag").await;
     assert!(dash.unwrap_err().to_string().contains("cannot start"));
 }
 
 #[tokio::test]
 async fn test_execute_new_name_check_precedes_git_probe() {
-    let result: Result<(), NewError> = execute_new("..").await;
+    let result: Result<(), NewError> = NewProjectConfig::execute_new("..").await;
     let error: NewError = result.unwrap_err();
     assert!(matches!(error, NewError::InvalidName(message) if message.contains("cannot start")));
 }

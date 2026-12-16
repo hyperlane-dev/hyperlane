@@ -1,0 +1,5 @@
+use super::*;
+
+/// Factory for creating `Rc<RwLock<T>>` wrappers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RcRwLockFactory;

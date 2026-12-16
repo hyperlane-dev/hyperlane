@@ -946,7 +946,7 @@ async fn run_h2_request_on_sender(
     let mut headers: HashMapXxHash3_64<String, String> = if h2_headers_len > 0 {
         HashMap::with_capacity_and_hasher(h2_headers_len, BuildHasherDefault::default())
     } else {
-        new_response_headers()
+        HttpResponse::new_response_headers()
     };
     let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
     let mut redirect_url: Option<Vec<u8>> = None;

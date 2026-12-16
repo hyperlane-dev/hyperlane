@@ -11,7 +11,7 @@ impl Default for HttpResponse {
             version: HttpVersion::default(),
             status_code: HttpStatus::Unknown.code(),
             reason_phrase: HttpStatus::Unknown.to_string(),
-            headers: new_response_headers(),
+            headers: Self::new_response_headers(),
             body: Vec::new(),
         }
     }
@@ -19,6 +19,15 @@ impl Default for HttpResponse {
 
 /// Inherent implementation of [`HttpResponse`].
 impl HttpResponse {
+    /// Construct an empty response header map.
+    ///
+    /// # Returns
+    ///
+    /// - `HashMapXxHash3_64<String, String>` - A new, empty response header map.
+    pub fn new_response_headers() -> HashMapXxHash3_64<String, String> {
+        HashMapXxHash3_64Factory::hash_map_xx_hash3_64()
+    }
+
     /// Construct from raw response bytes (status line + headers + body).
     ///
     /// # Arguments
@@ -132,7 +141,7 @@ impl HttpResponse {
             if pos < response.len() && !response[pos..].starts_with(HTTP_BR_BYTES) {
                 HashMap::with_capacity_and_hasher(4, BuildHasherDefault::default())
             } else {
-                new_response_headers()
+                Self::new_response_headers()
             };
         let mut body_start: usize = response.len();
         while pos < response.len() {
@@ -400,7 +409,8 @@ impl HttpResponse {
     /// - `Option<HashMapXxHash3_64<String, String>>` - Parsed cookie map, or `None` when `Set-Cookie` is absent.
     pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
         let header: &str = self.get_header(SET_COOKIE)?;
-        let mut cookies: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
+        let mut cookies: HashMapXxHash3_64<String, String> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         for line in header.split(SET_COOKIE_DELIMITER) {
             if line.is_empty() {
                 continue;

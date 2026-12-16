@@ -1,25 +1,5 @@
 use super::*;
 
-/// Canonicalizes `ip` by converting IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4.
-///
-/// # Arguments
-///
-/// - `IpAddr` - Raw IPv4 or IPv6 address.
-///
-/// # Returns
-///
-/// - `IpAddr` - Canonicalized IP address.
-#[inline]
-pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-    }
-}
-
 /// Computes the 32-bit network mask for an IPv4 CIDR prefix length.
 ///
 /// # Arguments
@@ -206,13 +186,13 @@ pub(crate) fn parse_forwarded_ip_bytes(mut bytes: &[u8]) -> Option<IpAddr> {
         let after_open: &str = &trimmed[1..];
         let end_bracket: usize = after_open.find(']')?;
         let host: &str = &after_open[..end_bracket];
-        return IpAddr::from_str(host).ok().map(canonicalize_ip);
+        return IpAddr::from_str(host).ok().map(ClientIp::canonicalize_ip);
     }
     if let Ok(ip) = IpAddr::from_str(trimmed) {
-        return Some(canonicalize_ip(ip));
+        return Some(ClientIp::canonicalize_ip(ip));
     }
     if let Ok(sock) = SocketAddr::from_str(trimmed) {
-        return Some(canonicalize_ip(sock.ip()));
+        return Some(ClientIp::canonicalize_ip(sock.ip()));
     }
     None
 }

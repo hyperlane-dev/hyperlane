@@ -412,13 +412,13 @@ impl WebSocketFrame {
                 offset += 32;
             }
             while offset + 8 <= len {
-                let w: u64 = read_unaligned_at::<u64>(src_ptr, offset) ^ mask_u64;
-                write_unaligned_at::<u64>(dst_ptr, offset, w);
+                let w: u64 = RawCast::read_unaligned_at::<u64>(src_ptr, offset) ^ mask_u64;
+                RawCast::write_unaligned_at::<u64>(dst_ptr, offset, w);
                 offset += 8;
             }
             while offset + 4 <= len {
-                let w: u32 = read_unaligned_at::<u32>(src_ptr, offset) ^ mask_u32;
-                write_unaligned_at::<u32>(dst_ptr, offset, w);
+                let w: u32 = RawCast::read_unaligned_at::<u32>(src_ptr, offset) ^ mask_u32;
+                RawCast::write_unaligned_at::<u32>(dst_ptr, offset, w);
                 offset += 4;
             }
             let mut rem_idx: usize = 0;

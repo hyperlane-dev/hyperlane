@@ -777,7 +777,7 @@ async fn request_parsing_methods_queries_headers_and_accessors() {
     assert!(Request::check_http_header_value_size("abcdef", 3).is_err());
     HEADER_ENTRY_POOL
         .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
-    let mut querys: RequestQuerys = hash_map_xx_hash3_64();
+    let mut querys: RequestQuerys = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     assert!(Request::fill_http_querys("barefirst", &mut querys, 10).is_ok());
     querys.clear();
     assert!(Request::fill_http_querys("=skip&a=1&a=2&flag&flag&&b=3", &mut querys, 10).is_ok());
@@ -790,12 +790,12 @@ async fn request_parsing_methods_queries_headers_and_accessors() {
         "k2".to_string(),
         VecDeque::from(["v1".to_string(), "v2".to_string()]),
     ));
-    let mut querys2: RequestQuerys = hash_map_xx_hash3_64();
+    let mut querys2: RequestQuerys = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     assert!(Request::fill_http_querys("x=1&y=2", &mut querys2, 10).is_ok());
     for _ in 0..MAX_POOLED_HEADER_ENTRIES {
         return_header_entry(("p".to_string(), VecDeque::from(["v".to_string()])));
     }
-    let mut querys3: RequestQuerys = hash_map_xx_hash3_64();
+    let mut querys3: RequestQuerys = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     assert!(Request::fill_http_querys("dup=1&dup=2", &mut querys3, 10).is_ok());
     HEADER_ENTRY_POOL
         .with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| pool.borrow_mut().clear());
@@ -1108,7 +1108,7 @@ fn test_request_reset_into_and_fast_header_parser_edges() {
             .len(),
         2
     );
-    let mut low_hdrs: RequestHeaders = hash_map_xx_hash3_64();
+    let mut low_hdrs: RequestHeaders = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     Request::insert_http_header(&mut low_hdrs, "x-low", "one");
     Request::insert_http_header(&mut low_hdrs, "x-low", "two");
     assert_eq!(low_hdrs.get("x-low").unwrap().len(), 2);
