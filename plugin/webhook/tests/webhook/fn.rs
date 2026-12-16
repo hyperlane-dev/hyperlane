@@ -68,35 +68,36 @@ async fn send_raw(port: u16, req: &str) -> Result<String, String> {
 #[test]
 fn test_webhook_fips180_sha256_and_rfc4231_hmac_vectors() {
     assert_eq!(
-        encode_hex_32(&sha256(b"")),
+        WebhookVerifier::encode_hex_32(&WebhookVerifier::sha256(b"")),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
     assert_eq!(
-        encode_hex_32(&sha256(b"abc")),
+        WebhookVerifier::encode_hex_32(&WebhookVerifier::sha256(b"abc")),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(
-        encode_hex_32(&sha256(
+        WebhookVerifier::encode_hex_32(&WebhookVerifier::sha256(
             b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
         )),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
     );
     let case1_key: [u8; 20] = [0x0bu8; 20];
-    let case1_mac: [u8; 32] = hmac_sha256(&case1_key, b"Hi There");
+    let case1_mac: [u8; 32] = WebhookVerifier::hmac_sha256(&case1_key, b"Hi There");
     assert_eq!(
-        encode_hex_32(&case1_mac),
+        WebhookVerifier::encode_hex_32(&case1_mac),
         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
     );
-    let case2_mac: [u8; 32] = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    let case2_mac: [u8; 32] =
+        WebhookVerifier::hmac_sha256(b"Jefe", b"what do ya want for nothing?");
     assert_eq!(
-        encode_hex_32(&case2_mac),
+        WebhookVerifier::encode_hex_32(&case2_mac),
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
     let case3_key: [u8; 20] = [0xaau8; 20];
     let case3_data: [u8; 50] = [0xddu8; 50];
-    let case3_mac: [u8; 32] = hmac_sha256(&case3_key, &case3_data);
+    let case3_mac: [u8; 32] = WebhookVerifier::hmac_sha256(&case3_key, &case3_data);
     assert_eq!(
-        encode_hex_32(&case3_mac),
+        WebhookVerifier::encode_hex_32(&case3_mac),
         "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
     );
     let case4_key: [u8; 25] = [
@@ -104,38 +105,47 @@ fn test_webhook_fips180_sha256_and_rfc4231_hmac_vectors() {
         0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
     ];
     let case4_data: [u8; 50] = [0xcdu8; 50];
-    let case4_mac: [u8; 32] = hmac_sha256(&case4_key, &case4_data);
+    let case4_mac: [u8; 32] = WebhookVerifier::hmac_sha256(&case4_key, &case4_data);
     assert_eq!(
-        encode_hex_32(&case4_mac),
+        WebhookVerifier::encode_hex_32(&case4_mac),
         "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
     );
     let case6_key: [u8; 131] = [0xaau8; 131];
-    let case6_mac: [u8; 32] = hmac_sha256(
+    let case6_mac: [u8; 32] = WebhookVerifier::hmac_sha256(
         &case6_key,
         b"Test Using Larger Than Block-Size Key - Hash Key First",
     );
     assert_eq!(
-        encode_hex_32(&case6_mac),
+        WebhookVerifier::encode_hex_32(&case6_mac),
         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
     );
-    let case7_mac: [u8; 32] = hmac_sha256(
+    let case7_mac: [u8; 32] = WebhookVerifier::hmac_sha256(
         &case6_key,
         b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
     );
     assert_eq!(
-        encode_hex_32(&case7_mac),
+        WebhookVerifier::encode_hex_32(&case7_mac),
         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
     );
     let split_mac: [u8; 32] =
         HmacSha256Key::new(b"Jefe").sign_parts(&[b"what do ya ", b"want for ", b"nothing?"]);
     assert_eq!(split_mac, case2_mac);
-    assert!(constant_time_eq(&case1_mac, &case1_mac));
-    assert!(!constant_time_eq(&case1_mac, &case2_mac));
-    assert!(!constant_time_eq(&case1_mac, &case1_mac[..31]));
-    let b64: String = encode_base64_32(&case1_mac);
-    assert_eq!(decode_base64_32(&b64), Some(case1_mac));
-    assert_eq!(decode_base64_32(b64.trim_end_matches('=')), Some(case1_mac));
-    assert_eq!(decode_hex_32(&encode_hex_32(&case2_mac)), Some(case2_mac));
+    assert!(WebhookVerifier::constant_time_eq(&case1_mac, &case1_mac));
+    assert!(!WebhookVerifier::constant_time_eq(&case1_mac, &case2_mac));
+    assert!(!WebhookVerifier::constant_time_eq(
+        &case1_mac,
+        &case1_mac[..31]
+    ));
+    let b64: String = WebhookVerifier::encode_base64_32(&case1_mac);
+    assert_eq!(WebhookVerifier::decode_base64_32(&b64), Some(case1_mac));
+    assert_eq!(
+        WebhookVerifier::decode_base64_32(b64.trim_end_matches('=')),
+        Some(case1_mac)
+    );
+    assert_eq!(
+        WebhookVerifier::decode_hex_32(&WebhookVerifier::encode_hex_32(&case2_mac)),
+        Some(case2_mac)
+    );
 }
 
 #[test]
@@ -171,8 +181,8 @@ fn test_webhook_schemes_rotation_skew_and_replay_defense() {
         HmacSha256Key::new(b"whsec_new_secret").sign_parts(&[ts_str.as_bytes(), b".", body]);
     let stripe_hdr: String = format!(
         "t={ts_str},v1={},v1={}",
-        encode_hex_32(&[0x11u8; 32]),
-        encode_hex_32(&stripe_sig)
+        WebhookVerifier::encode_hex_32(&[0x11u8; 32]),
+        WebhookVerifier::encode_hex_32(&stripe_sig)
     );
     let mut stripe_ctx: Context = Context::default();
     stripe_ctx
@@ -207,13 +217,16 @@ fn test_webhook_schemes_rotation_skew_and_replay_defense() {
         .set_body(body.to_vec());
     stale_ctx.get_mut_request().get_mut_headers().insert(
         HEADER_STRIPE_SIGNATURE.to_owned(),
-        VecDeque::from([format!("t={stale_ts_str},v1={}", encode_hex_32(&stale_sig))]),
+        VecDeque::from([format!(
+            "t={stale_ts_str},v1={}",
+            WebhookVerifier::encode_hex_32(&stale_sig)
+        )]),
     );
     assert_eq!(
         verifier.verify_context_at(&mut stale_ctx, now),
         Err(WebhookRejectReason::TimestampOutOfRange)
     );
-    let gh_sig: [u8; 32] = hmac_sha256(b"gh_secret_123", body);
+    let gh_sig: [u8; 32] = WebhookVerifier::hmac_sha256(b"gh_secret_123", body);
     let mut gh_ctx: Context = Context::default();
     gh_ctx
         .get_mut_request()
@@ -222,7 +235,10 @@ fn test_webhook_schemes_rotation_skew_and_replay_defense() {
         .set_body(body.to_vec());
     gh_ctx.get_mut_request().get_mut_headers().insert(
         HEADER_GITHUB_SIGNATURE_256.to_owned(),
-        VecDeque::from([format!("sha256={}", encode_hex_32(&gh_sig))]),
+        VecDeque::from([format!(
+            "sha256={}",
+            WebhookVerifier::encode_hex_32(&gh_sig)
+        )]),
     );
     gh_ctx.get_mut_request().get_mut_headers().insert(
         HEADER_GITHUB_DELIVERY.to_owned(),
@@ -234,7 +250,7 @@ fn test_webhook_schemes_rotation_skew_and_replay_defense() {
         .unwrap();
     assert_eq!(gh_ev.get_secret_id(), "gh-primary");
     assert_eq!(gh_ev.try_get_delivery_id().as_deref(), Some("deliv-001"));
-    let shop_sig: [u8; 32] = hmac_sha256(b"shop_secret_456", body);
+    let shop_sig: [u8; 32] = WebhookVerifier::hmac_sha256(b"shop_secret_456", body);
     let mut shop_ctx: Context = Context::default();
     shop_ctx
         .get_mut_request()
@@ -243,7 +259,7 @@ fn test_webhook_schemes_rotation_skew_and_replay_defense() {
         .set_body(body.to_vec());
     shop_ctx.get_mut_request().get_mut_headers().insert(
         HEADER_SHOPIFY_HMAC_SHA256.to_owned(),
-        VecDeque::from([encode_base64_32(&shop_sig)]),
+        VecDeque::from([WebhookVerifier::encode_base64_32(&shop_sig)]),
     );
     let shop_ev: WebhookEvent = verifier
         .verify_context_at(&mut shop_ctx, now)
@@ -291,7 +307,7 @@ async fn test_webhook_end_to_end_hyperlane_server() -> Result<(), String> {
         .route::<WebhookEchoRoute>("/webhooks/stripe");
     let (ctrl, port): (ServerControlHook, u16) = start_server(&mut server).await?;
     let body: &str = "{\"event\":\"charge.succeeded\",\"amount\":4200}";
-    let now_str: String = webhook_now_secs().to_string();
+    let now_str: String = WebhookVerifier::webhook_now_secs().to_string();
     let mac: [u8; 32] = HmacSha256Key::new(b"whsec_live_rotation").sign_parts(&[
         now_str.as_bytes(),
         b".",
@@ -299,7 +315,7 @@ async fn test_webhook_end_to_end_hyperlane_server() -> Result<(), String> {
     ]);
     let valid_req: String = format!(
         "POST /webhooks/stripe HTTP/1.1\r\nHost: 127.0.0.1\r\nStripe-Signature: t={now_str},v1={}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        encode_hex_32(&mac),
+        WebhookVerifier::encode_hex_32(&mac),
         body.len()
     );
     let ok_resp: String = send_raw(port, &valid_req).await?;
@@ -315,7 +331,7 @@ async fn test_webhook_end_to_end_hyperlane_server() -> Result<(), String> {
     );
     let bad_req: String = format!(
         "POST /webhooks/stripe HTTP/1.1\r\nHost: 127.0.0.1\r\nStripe-Signature: t={now_str},v1={}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        encode_hex_32(&[0xAAu8; 32]),
+        WebhookVerifier::encode_hex_32(&[0xAAu8; 32]),
         body.len()
     );
     let bad_resp: String = send_raw(port, &bad_req).await?;
@@ -377,16 +393,19 @@ fn test_webhook_scalar_sha256_streaming_and_helpers() {
     abc_block[3] = 0x80;
     abc_block[56..64].copy_from_slice(&(24u64).to_be_bytes());
     sha256_compress_scalar(&mut scalar_state, &abc_block);
-    assert_eq!(sha256_state_to_bytes(&scalar_state), sha256(b"abc"));
+    assert_eq!(
+        sha256_state_to_bytes(&scalar_state),
+        WebhookVerifier::sha256(b"abc")
+    );
     let mut st: Sha256State = Sha256State::default();
     st.update(&[b'a'; 10]);
     st.update(&[b'a'; 10]);
     st.update(&[b'a'; 108]);
     let d128: [u8; 32] = st.finalize();
-    assert_eq!(d128, sha256(&[b'a'; 128]));
+    assert_eq!(d128, WebhookVerifier::sha256(&[b'a'; 128]));
     let mut st58: Sha256State = Sha256State::new();
     st58.update(&[b'b'; 58]);
-    assert_eq!(st58.finalize(), sha256(&[b'b'; 58]));
+    assert_eq!(st58.finalize(), WebhookVerifier::sha256(&[b'b'; 58]));
     let mut hasher: DigestIdentityHasher = DigestIdentityHasher::default();
     hasher.write(&[1u8; 16]);
     assert_ne!(hasher.finish(), 0u64);
@@ -396,12 +415,12 @@ fn test_webhook_scalar_sha256_streaming_and_helpers() {
     assert_eq!(hasher.finish(), 0x010203u64);
     let key: HmacSha256Key = HmacSha256Key::new(b"secret");
     assert_eq!(
-        hmac_sha256(b"cache-k1", b"m"),
-        hmac_sha256(b"cache-k1", b"m")
+        WebhookVerifier::hmac_sha256(b"cache-k1", b"m"),
+        WebhookVerifier::hmac_sha256(b"cache-k1", b"m")
     );
     assert_ne!(
-        hmac_sha256(b"cache-k1", b"m"),
-        hmac_sha256(b"cache-k2", b"m")
+        WebhookVerifier::hmac_sha256(b"cache-k1", b"m"),
+        WebhookVerifier::hmac_sha256(b"cache-k2", b"m")
     );
     assert!(format!("{key:?}").contains(DEBUG_REDACTED));
     let sec: WebhookSecret = WebhookSecret::new("k1", b"secret".to_vec());
@@ -428,14 +447,23 @@ fn test_webhook_scalar_sha256_streaming_and_helpers() {
         key.sign_parts(&[b"1234567890", b".", &mid_c]),
         key.sign(&concat_mid)
     );
-    assert!(constant_time_eq(b"0123456789", b"0123456789"));
-    assert!(!constant_time_eq(b"0123456789", b"0123456780"));
-    assert_eq!(decode_hex_32("short"), None);
-    assert_eq!(decode_hex_32(&"z".repeat(64)), None);
-    assert_eq!(decode_base64_32("short"), None);
-    assert_eq!(decode_base64_32(&"A".repeat(44)), None);
-    assert_eq!(decode_base64_32(&"!".repeat(43)), None);
-    assert_eq!(decode_base64_32(&format!("{}B", "A".repeat(42))), None);
+    assert!(WebhookVerifier::constant_time_eq(
+        b"0123456789",
+        b"0123456789"
+    ));
+    assert!(!WebhookVerifier::constant_time_eq(
+        b"0123456789",
+        b"0123456780"
+    ));
+    assert_eq!(WebhookVerifier::decode_hex_32("short"), None);
+    assert_eq!(WebhookVerifier::decode_hex_32(&"z".repeat(64)), None);
+    assert_eq!(WebhookVerifier::decode_base64_32("short"), None);
+    assert_eq!(WebhookVerifier::decode_base64_32(&"A".repeat(44)), None);
+    assert_eq!(WebhookVerifier::decode_base64_32(&"!".repeat(43)), None);
+    assert_eq!(
+        WebhookVerifier::decode_base64_32(&format!("{}B", "A".repeat(42))),
+        None
+    );
     let empty_hdrs: RequestHeaders = RequestHeaders::default();
     assert_eq!(find_header_back_ref(&empty_hdrs, "x"), None);
     assert_eq!(normalize_prefix("/"), "/");
@@ -605,8 +633,8 @@ fn test_webhook_replay_cache_and_endpoint_edge_cases() {
     );
     let ts_s: String = now.to_string();
     let good_mac: [u8; 32] = HmacSha256Key::new(b"k1").sign_parts(&[ts_s.as_bytes(), b".", body]);
-    let good_hex: String = encode_hex_32(&good_mac);
-    let dummy_hex: String = encode_hex_32(&[0x22u8; 32]);
+    let good_hex: String = WebhookVerifier::encode_hex_32(&good_mac);
+    let dummy_hex: String = WebhookVerifier::encode_hex_32(&[0x22u8; 32]);
     let mut many_v1: String = format!("t={ts_s}");
     for _ in 0..STRIPE_STACK_CANDIDATES {
         many_v1.push_str(",v1=");
@@ -705,7 +733,10 @@ fn test_webhook_replay_cache_and_endpoint_edge_cases() {
     let mut gh_no_ts: Context = gh_bad_prefix.clone();
     gh_no_ts.get_mut_request().get_mut_headers().insert(
         HEADER_GITHUB_SIGNATURE_256.to_owned(),
-        VecDeque::from([format!("sha256={}", encode_hex_32(&gh_mac))]),
+        VecDeque::from([format!(
+            "sha256={}",
+            WebhookVerifier::encode_hex_32(&gh_mac)
+        )]),
     );
     assert_eq!(
         multi_verifier.verify_context_at(&mut gh_no_ts, now),
@@ -753,7 +784,7 @@ fn test_webhook_replay_cache_and_endpoint_edge_cases() {
         .set_body(body.to_vec());
     raw_ctx.get_mut_request().get_mut_headers().insert(
         "x-sig".to_owned(),
-        VecDeque::from([encode_hex_32(&[0x99u8; 32])]),
+        VecDeque::from([WebhookVerifier::encode_hex_32(&[0x99u8; 32])]),
     );
     raw_ctx
         .get_mut_request()
@@ -785,14 +816,14 @@ fn bench_webhook_precomputed_hmac_verification() {
     let body: &[u8] =
         b"{\"id\":\"evt_1234567890\",\"type\":\"payment_intent.succeeded\",\"amount\":9900}";
     let expected: [u8; 32] = key.sign_parts(&[ts, b".", body]);
-    let hex_sig: String = encode_hex_32(&expected);
+    let hex_sig: String = WebhookVerifier::encode_hex_32(&expected);
     let iters: usize = 300_000;
     let start: Instant = Instant::now();
     let mut verified: usize = 0;
     for _ in 0..iters {
         let computed: [u8; 32] = key.sign_parts(&[black_box(ts), b".", black_box(body)]);
-        let provided: [u8; 32] = decode_hex_32(black_box(&hex_sig)).unwrap();
-        if constant_time_eq(&computed, &provided) {
+        let provided: [u8; 32] = WebhookVerifier::decode_hex_32(black_box(&hex_sig)).unwrap();
+        if WebhookVerifier::constant_time_eq(&computed, &provided) {
             verified += 1;
         }
     }

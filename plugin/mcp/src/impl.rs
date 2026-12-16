@@ -1316,15 +1316,15 @@ impl McpRegistry {
     pub fn new() -> Self {
         let shards: Arc<[McpSessionShard; MCP_SESSION_SHARD_COUNT]> =
             Arc::new(from_fn(|_: usize| McpSessionShard {
-                map: RwLock::new(hash_map_xx_hash3_64()),
+                map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
             }));
         Self {
             small_tools: Vec::new(),
             small_resources: Vec::new(),
             small_prompts: Vec::new(),
-            tools: hash_map_xx_hash3_64(),
-            resources: hash_map_xx_hash3_64(),
-            prompts: hash_map_xx_hash3_64(),
+            tools: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+            resources: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+            prompts: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             tools_list_cache: Arc::new(OnceLock::new()),
             resources_list_cache: Arc::new(OnceLock::new()),
             prompts_list_cache: Arc::new(OnceLock::new()),

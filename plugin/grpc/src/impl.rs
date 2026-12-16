@@ -109,7 +109,7 @@ impl GrpcError {
     /// - `String` - Wire-safe percent-encoded message.
     #[inline]
     pub fn encoded_message(&self) -> String {
-        percent_encode_grpc_message(self.get_message())
+        GrpcPlugin::percent_encode_grpc_message(self.get_message())
     }
 }
 
@@ -394,7 +394,7 @@ impl Default for GrpcRouter {
     fn default() -> Self {
         Self {
             small_methods: Vec::new(),
-            methods: hash_map_xx_hash3_64(),
+            methods: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             interceptors: Vec::new(),
         }
     }
@@ -587,6 +587,119 @@ impl GrpcRouter {
 
 /// Inherent implementation of [`GrpcPlugin`].
 impl GrpcPlugin {
+    /// Parses a gRPC `grpc-timeout` header value (`<1..8 digits><H|M|S|m|u|n>`) into a [`Duration`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `grpc-timeout` header value.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Duration>` - Parsed timeout duration, or `None` when malformed.
+    #[inline]
+    pub fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
+        let bytes: &[u8] = raw.trim().as_bytes();
+        let len: usize = bytes.len();
+        if !(2..=9).contains(&len) {
+            return None;
+        }
+        let unit: u8 = bytes[len - 1];
+        let mut value: u64 = 0;
+        for &b in &bytes[..len - 1] {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + (b - ASCII_ZERO) as u64;
+        }
+        match unit {
+            TIMEOUT_UNIT_HOURS => Some(Duration::from_secs(value.saturating_mul(3600))),
+            TIMEOUT_UNIT_MINUTES => Some(Duration::from_secs(value.saturating_mul(60))),
+            TIMEOUT_UNIT_SECONDS => Some(Duration::from_secs(value)),
+            TIMEOUT_UNIT_MILLIS => Some(Duration::from_millis(value)),
+            TIMEOUT_UNIT_MICROS => Some(Duration::from_micros(value)),
+            TIMEOUT_UNIT_NANOS => Some(Duration::from_nanos(value)),
+            _ => None,
+        }
+    }
+
+    /// Percent-encodes a gRPC status message per the gRPC over HTTP/2 specification.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw UTF-8 status message.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Wire-safe percent-encoded header value.
+    #[inline]
+    pub fn percent_encode_grpc_message(raw: &str) -> String {
+        let bytes: &[u8] = raw.as_bytes();
+        let Some(start_escape) = find_first_grpc_unsafe(bytes) else {
+            return raw.to_owned();
+        };
+        let mut out: String = String::with_capacity(bytes.len() + 16);
+        out.push_str(&raw[..start_escape]);
+        let mut safe_start: usize = start_escape;
+        let mut idx: usize = start_escape;
+        while idx < bytes.len() {
+            let byte: u8 = bytes[idx];
+            if !((0x20..=0x7e).contains(&byte) && byte != ASCII_PERCENT) {
+                if safe_start < idx {
+                    out.push_str(&raw[safe_start..idx]);
+                }
+                out.push('%');
+                out.push(GRPC_HEX_UPPER[(byte >> 4) as usize] as char);
+                out.push(GRPC_HEX_UPPER[(byte & 0x0f) as usize] as char);
+                safe_start = idx + 1;
+            }
+            idx += 1;
+        }
+        if safe_start < bytes.len() {
+            out.push_str(&raw[safe_start..]);
+        }
+        out
+    }
+
+    /// Reports whether a `Content-Type` header value matches `application/grpc` (or `+proto`/`+json`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Content-Type` header value.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the media type is gRPC.
+    #[inline]
+    pub fn is_grpc_content_type(content_type: &str) -> bool {
+        let mut bytes: &[u8] = content_type.as_bytes();
+        while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        }
+        let prefix: &[u8] = GRPC_CONTENT_TYPE.as_bytes();
+        let prefix_len: usize = prefix.len();
+        if bytes.len() < prefix_len {
+            return false;
+        }
+        if &bytes[..prefix_len] != prefix && !bytes[..prefix_len].eq_ignore_ascii_case(prefix) {
+            return false;
+        }
+        if bytes.len() == prefix_len {
+            return true;
+        }
+        let next: u8 = bytes[prefix_len];
+        if next == ASCII_PLUS || next == ASCII_SEMICOLON {
+            return true;
+        }
+        if next.is_ascii_whitespace() {
+            let mut rest: &[u8] = &bytes[prefix_len + 1..];
+            while !rest.is_empty() && rest[0].is_ascii_whitespace() {
+                rest = &rest[1..];
+            }
+            return rest.is_empty() || rest[0] == ASCII_SEMICOLON;
+        }
+        false
+    }
+
     /// Initializes the global [`GrpcPlugin`] once with `config` and `router`.
     ///
     /// # Arguments
@@ -666,7 +779,7 @@ impl ServerHook for GrpcHook {
         };
         let req: &Request = ctx.get_request();
         let is_grpc: bool =
-            request_header_back(req, CONTENT_TYPE).is_some_and(is_grpc_content_type);
+            request_header_back(req, CONTENT_TYPE).is_some_and(GrpcPlugin::is_grpc_content_type);
         if !is_grpc {
             return Status::Continue;
         }
@@ -680,7 +793,7 @@ impl ServerHook for GrpcHook {
         let req_encoding: Compress =
             parse_grpc_encoding(request_header_back(req, GRPC_ENCODING_HEADER));
         let deadline: Option<Duration> =
-            request_header_back(req, GRPC_TIMEOUT_HEADER).and_then(parse_grpc_timeout);
+            request_header_back(req, GRPC_TIMEOUT_HEADER).and_then(GrpcPlugin::parse_grpc_timeout);
         let config: &GrpcConfig = plugin.get_config();
         let (status, encoded_msg, wire_body): (GrpcStatus, String, Vec<u8>) = plugin
             .get_router()
@@ -740,7 +853,7 @@ impl ServerHook for GrpcHook {
             return Some(Status::Continue);
         }
         let req: &Request = ctx.get_request();
-        if !request_header_back(req, CONTENT_TYPE).is_some_and(is_grpc_content_type) {
+        if !request_header_back(req, CONTENT_TYPE).is_some_and(GrpcPlugin::is_grpc_content_type) {
             return Some(Status::Continue);
         }
         None

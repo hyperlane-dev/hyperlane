@@ -100,7 +100,7 @@ pub(crate) fn continue_response() -> http::Response<()> {
 /// # Returns
 ///
 /// - `Option<usize>` - The byte offset where the body starts, when a complete
-pub fn find_head_end(buffer: &[u8]) -> Option<usize> {
+pub(crate) fn find_head_end(buffer: &[u8]) -> Option<usize> {
     let len: usize = buffer.len();
     let mut line_start: usize = 0;
     while line_start < len {
@@ -175,7 +175,7 @@ fn find_lf_offset(bytes: &[u8]) -> Option<usize> {
 ///
 /// - `Option<usize>` - The line length including its terminator, or `None` when
 #[cfg(test)]
-pub fn find_line_end(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn find_line_end(bytes: &[u8]) -> Option<usize> {
     find_lf_offset(bytes).map(|index: usize| index + 1)
 }
 
@@ -780,7 +780,7 @@ pub(crate) fn parse_protocol_response_head(
 ///
 /// - `Result<(usize, HeaderMap), ResponseError>` - The status code and the
 #[cfg(test)]
-pub fn parse_response_head(head: &[u8]) -> Result<(usize, HeaderMap), ResponseError> {
+pub(crate) fn parse_response_head(head: &[u8]) -> Result<(usize, HeaderMap), ResponseError> {
     let text: &str =
         from_utf8(head).map_err(|error: Utf8Error| ResponseError::Send(error.to_string()))?;
     let mut lines: Split<'_, &'static str> = text.split(CRLF);
@@ -837,7 +837,7 @@ pub fn parse_response_head(head: &[u8]) -> Result<(usize, HeaderMap), ResponseEr
 ///
 /// - `bool` - `true` when the head carries a `transfer-encoding` field.
 #[cfg(test)]
-pub fn has_transfer_encoding(headers: &HeaderMap) -> bool {
+pub(crate) fn has_transfer_encoding(headers: &HeaderMap) -> bool {
     headers.contains_key(TRANSFER_ENCODING)
 }
 
@@ -858,7 +858,7 @@ pub fn has_transfer_encoding(headers: &HeaderMap) -> bool {
 ///
 /// - `Result<Option<usize>, ResponseError>` - The announced length, `None` when
 #[cfg(test)]
-pub fn parse_content_length(headers: &HeaderMap) -> Result<Option<usize>, ResponseError> {
+pub(crate) fn parse_content_length(headers: &HeaderMap) -> Result<Option<usize>, ResponseError> {
     let mut announced: Option<usize> = None;
     for value in headers.get_all(CONTENT_LENGTH).iter() {
         let Ok(value) = value.to_str() else {
@@ -896,7 +896,7 @@ pub fn parse_content_length(headers: &HeaderMap) -> Result<Option<usize>, Respon
 ///
 /// - `bool` - Whether the `Connection` header nominates the name.
 #[cfg(test)]
-pub fn connection_nominates(headers: &HeaderMap, name: &str) -> bool {
+pub(crate) fn connection_nominates(headers: &HeaderMap, name: &str) -> bool {
     if name.eq_ignore_ascii_case(CONNECTION) {
         return true;
     }

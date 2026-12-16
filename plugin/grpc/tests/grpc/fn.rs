@@ -32,15 +32,21 @@ fn test_grpc_frame_roundtrip_compression_bounds_and_timeout_parser() {
             .get_status(),
         GrpcStatus::ResourceExhausted
     );
-    assert_eq!(parse_grpc_timeout("5S"), Some(Duration::from_secs(5)));
-    assert_eq!(parse_grpc_timeout("250m"), Some(Duration::from_millis(250)));
-    assert_eq!(parse_grpc_timeout("bad"), None);
-    assert!(is_grpc_content_type(
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("5S"),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("250m"),
+        Some(Duration::from_millis(250))
+    );
+    assert_eq!(GrpcPlugin::parse_grpc_timeout("bad"), None);
+    assert!(GrpcPlugin::is_grpc_content_type(
         "application/grpc+proto; charset=utf-8"
     ));
-    assert!(!is_grpc_content_type("application/json"));
+    assert!(!GrpcPlugin::is_grpc_content_type("application/json"));
     assert_eq!(
-        percent_encode_grpc_message("ok %100\r\n"),
+        GrpcPlugin::percent_encode_grpc_message("ok %100\r\n"),
         "ok %25100%0D%0A"
     );
 }
@@ -137,39 +143,67 @@ fn test_grpc_status_error_config_and_fn_helpers() {
         Some(GRPC_CONTENT_TYPE)
     );
     assert_eq!(request_header_back(&req, "x-none"), None);
-    assert_eq!(parse_grpc_timeout(""), None);
-    assert_eq!(parse_grpc_timeout("S"), None);
-    assert_eq!(parse_grpc_timeout("123456789S"), None);
-    assert_eq!(parse_grpc_timeout("1aS"), None);
-    assert_eq!(parse_grpc_timeout("5X"), None);
-    assert_eq!(parse_grpc_timeout("1H"), Some(Duration::from_secs(3600)));
-    assert_eq!(parse_grpc_timeout("2M"), Some(Duration::from_secs(120)));
-    assert_eq!(parse_grpc_timeout("3S"), Some(Duration::from_secs(3)));
-    assert_eq!(parse_grpc_timeout("4m"), Some(Duration::from_millis(4)));
-    assert_eq!(parse_grpc_timeout("5u"), Some(Duration::from_micros(5)));
-    assert_eq!(parse_grpc_timeout("6n"), Some(Duration::from_nanos(6)));
-    assert_eq!(percent_encode_grpc_message("clean"), "clean");
+    assert_eq!(GrpcPlugin::parse_grpc_timeout(""), None);
+    assert_eq!(GrpcPlugin::parse_grpc_timeout("S"), None);
+    assert_eq!(GrpcPlugin::parse_grpc_timeout("123456789S"), None);
+    assert_eq!(GrpcPlugin::parse_grpc_timeout("1aS"), None);
+    assert_eq!(GrpcPlugin::parse_grpc_timeout("5X"), None);
     assert_eq!(
-        percent_encode_grpc_message("clean ascii message over 8 bytes"),
+        GrpcPlugin::parse_grpc_timeout("1H"),
+        Some(Duration::from_secs(3600))
+    );
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("2M"),
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("3S"),
+        Some(Duration::from_secs(3))
+    );
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("4m"),
+        Some(Duration::from_millis(4))
+    );
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("5u"),
+        Some(Duration::from_micros(5))
+    );
+    assert_eq!(
+        GrpcPlugin::parse_grpc_timeout("6n"),
+        Some(Duration::from_nanos(6))
+    );
+    assert_eq!(GrpcPlugin::percent_encode_grpc_message("clean"), "clean");
+    assert_eq!(
+        GrpcPlugin::percent_encode_grpc_message("clean ascii message over 8 bytes"),
         "clean ascii message over 8 bytes"
     );
-    assert_eq!(percent_encode_grpc_message("1234567\nok"), "1234567%0Aok");
-    assert_eq!(percent_encode_grpc_message("1234567\x7f"), "1234567%7F");
-    assert_eq!(percent_encode_grpc_message("a\rb"), "a%0Db");
-    assert_eq!(percent_encode_grpc_message("a%b"), "a%25b");
-    assert_eq!(percent_encode_grpc_message("a%"), "a%25");
-    assert!(!is_grpc_content_type(""));
-    assert!(!is_grpc_content_type("   "));
-    assert!(!is_grpc_content_type("app"));
-    assert!(is_grpc_content_type("  application/grpc"));
-    assert!(is_grpc_content_type("APPLICATION/GRPC"));
-    assert!(is_grpc_content_type("application/grpc"));
-    assert!(is_grpc_content_type("application/grpc+proto"));
-    assert!(is_grpc_content_type("application/grpc; charset=utf-8"));
-    assert!(is_grpc_content_type("application/grpc   "));
-    assert!(is_grpc_content_type("application/grpc  ; charset=utf-8"));
-    assert!(!is_grpc_content_type("application/grpc  extra"));
-    assert!(!is_grpc_content_type("application/grpcx"));
+    assert_eq!(
+        GrpcPlugin::percent_encode_grpc_message("1234567\nok"),
+        "1234567%0Aok"
+    );
+    assert_eq!(
+        GrpcPlugin::percent_encode_grpc_message("1234567\x7f"),
+        "1234567%7F"
+    );
+    assert_eq!(GrpcPlugin::percent_encode_grpc_message("a\rb"), "a%0Db");
+    assert_eq!(GrpcPlugin::percent_encode_grpc_message("a%b"), "a%25b");
+    assert_eq!(GrpcPlugin::percent_encode_grpc_message("a%"), "a%25");
+    assert!(!GrpcPlugin::is_grpc_content_type(""));
+    assert!(!GrpcPlugin::is_grpc_content_type("   "));
+    assert!(!GrpcPlugin::is_grpc_content_type("app"));
+    assert!(GrpcPlugin::is_grpc_content_type("  application/grpc"));
+    assert!(GrpcPlugin::is_grpc_content_type("APPLICATION/GRPC"));
+    assert!(GrpcPlugin::is_grpc_content_type("application/grpc"));
+    assert!(GrpcPlugin::is_grpc_content_type("application/grpc+proto"));
+    assert!(GrpcPlugin::is_grpc_content_type(
+        "application/grpc; charset=utf-8"
+    ));
+    assert!(GrpcPlugin::is_grpc_content_type("application/grpc   "));
+    assert!(GrpcPlugin::is_grpc_content_type(
+        "application/grpc  ; charset=utf-8"
+    ));
+    assert!(!GrpcPlugin::is_grpc_content_type("application/grpc  extra"));
+    assert!(!GrpcPlugin::is_grpc_content_type("application/grpcx"));
     assert_eq!(parse_grpc_encoding(None), Compress::Unknown);
     assert_eq!(parse_grpc_encoding(Some("")), Compress::Unknown);
     assert_eq!(parse_grpc_encoding(Some("   ")), Compress::Unknown);

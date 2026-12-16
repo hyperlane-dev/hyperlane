@@ -477,7 +477,7 @@ impl MultipartFormData {
     {
         let raw_bytes: &[u8] = body.as_ref();
         if raw_bytes.is_empty() {
-            return hash_map_xx_hash3_64();
+            return HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         }
         let decoded: Cow<'_, str> = String::from_utf8_lossy(raw_bytes);
         let estimated: usize = raw_bytes.iter().filter(|byte: &&u8| **byte == b'&').count() + 1;

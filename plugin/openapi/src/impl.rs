@@ -293,10 +293,12 @@ impl OpenApiSpec {
     ///
     /// - `Self` - Updated OpenAPI 3.1.0 specification.
     pub fn with_discovered_routes(mut self) -> Self {
-        let endpoints: Vec<&'static OpenApiEndpointMeta> = collect_openapi_endpoints();
+        let endpoints: Vec<&'static OpenApiEndpointMeta> =
+            OpenApiEndpointMeta::collect_openapi_endpoints();
         for meta in endpoints {
-            let norm_path: String = normalize_openapi_path(meta.get_path());
-            let inferred_path_params: Vec<String> = extract_openapi_path_params(&norm_path);
+            let norm_path: String = OpenApiEndpointMeta::normalize_openapi_path(meta.get_path());
+            let inferred_path_params: Vec<String> =
+                OpenApiEndpointMeta::extract_openapi_path_params(&norm_path);
             let mut op: OpenApiOperation = OpenApiOperation::new(meta.get_summary());
             if let Some(desc) = meta.try_get_description() {
                 op = op.with_description(desc);

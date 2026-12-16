@@ -79,11 +79,7 @@ use {
     core::hash::BuildHasherDefault,
     hex::encode,
     lombok_macros::*,
-    raw_ptr_cast::{
-        StackBuf, VecSpareWriter, addr_from_mut, addr_from_ref, extend_lifetime,
-        extend_lifetime_mut_from_ref, mut_from_addr, read_unaligned_at, ref_from_addr,
-        uninit_slice_assume_init, write_unaligned_at,
-    },
+    raw_ptr_cast::{RawAddr, RawCast, StackBuf, VecSpareWriter},
     serde::{Deserialize, Serialize, de::DeserializeOwned},
     serde_json::{from_slice, from_str},
     tokio::{

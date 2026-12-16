@@ -39,8 +39,8 @@ fn test_audit_hash_chain_redaction_and_tamper_detection() {
     put_req_header(ctx1.get_mut_request(), "authorization", "Bearer secret-jwt");
     put_req_header(ctx1.get_mut_request(), "x-client", "web-app");
     ctx1.get_mut_response().set_status_code(201);
-    set_audit_actor(&mut ctx1, "user:42");
-    set_audit_action(&mut ctx1, "order.create");
+    AuditPlugin::set_audit_actor(&mut ctx1, "user:42");
+    AuditPlugin::set_audit_action(&mut ctx1, "order.create");
     let r1: AuditRecord = plugin.record_context(&ctx1);
     let mut ctx2: Context = Context::default();
     ctx2.get_mut_request()
@@ -52,19 +52,19 @@ fn test_audit_hash_chain_redaction_and_tamper_detection() {
     assert_eq!(r2.get_prev_hash(), r1.get_entry_hash());
     assert_eq!(r1.get_actor(), "user:42");
     assert_eq!(r1.get_action(), "order.create");
-    assert_eq!(compute_record_hash(&r1), *r1.get_entry_hash());
+    assert_eq!(AuditRecord::compute_record_hash(&r1), *r1.get_entry_hash());
     assert!(
         r1.get_headers()
             .iter()
             .any(|(k, v): &(String, String)| k == "authorization" && v == REDACTED_VALUE)
     );
     let mut snap: Vec<AuditRecord> = plugin.memory_sink().unwrap().snapshot();
-    assert!(verify_audit_chain(&snap));
-    assert!(verify_audit_chain(&[]));
+    assert!(AuditRecord::verify_audit_chain(&snap));
+    assert!(AuditRecord::verify_audit_chain(&[]));
     let broken_link: Vec<AuditRecord> = vec![r1.clone(), r1.clone()];
-    assert!(!verify_audit_chain(&broken_link));
+    assert!(!AuditRecord::verify_audit_chain(&broken_link));
     snap[0].status_code = 500;
-    assert!(!verify_audit_chain(&snap));
+    assert!(!AuditRecord::verify_audit_chain(&snap));
     let mut sha: AuditSha256 = AuditSha256::new();
     sha.update(b"abc");
     let hex_bytes: [u8; 64] = sha.finalize_hex();
@@ -230,7 +230,7 @@ fn test_audit_sink_filters_headers_heap_suffix_and_poisoned_locks() {
     assert_eq!(rec_start_only.get_request_id(), "req-99");
     assert_eq!(rec_start_only.get_actor(), ANONYMOUS_ACTOR);
     assert_eq!(rec_start_only.get_action(), EMPTY_STR);
-    set_audit_actor(&mut ctx_long, "svc");
+    AuditPlugin::set_audit_actor(&mut ctx_long, "svc");
     let rec_with_start_and_actor: AuditRecord = plugin.record_context(&ctx_long);
     assert_eq!(rec_with_start_and_actor.get_actor(), "svc");
     let rec_evict: AuditRecord = plugin.record_context(&ctx_long);

@@ -104,35 +104,6 @@ pub(crate) fn fp_hash_bytes(mut seed: u64, data: &[u8]) -> u64 {
     fp_mix(seed ^ FP_SECRET3, (len as u64) ^ FP_SECRET0)
 }
 
-/// Computes a zero-allocation 64-bit request fingerprint over `(method, path, body)`.
-///
-/// # Arguments
-///
-/// - `&Method` - HTTP request method.
-/// - `&str` - Request path.
-/// - `&[u8]` - Raw request body bytes.
-///
-/// # Returns
-///
-/// - `u64` - Deterministic 64-bit request payload fingerprint.
-#[inline]
-pub fn compute_request_fingerprint(method: &Method, path: &str, body: &[u8]) -> u64 {
-    let seed: u64 = match method {
-        Method::Get => 1 ^ FP_SECRET0,
-        Method::Post => 2 ^ FP_SECRET0,
-        Method::Put => 3 ^ FP_SECRET0,
-        Method::Delete => 4 ^ FP_SECRET0,
-        Method::Patch => 5 ^ FP_SECRET0,
-        Method::Head => 6 ^ FP_SECRET0,
-        Method::Options => 7 ^ FP_SECRET0,
-        Method::Connect => 8 ^ FP_SECRET0,
-        Method::Trace => 9 ^ FP_SECRET0,
-        Method::Unknown(raw) => fp_hash_bytes(10 ^ FP_SECRET0, raw.as_bytes()),
-    };
-    let after_path: u64 = fp_hash_bytes(seed, path.as_bytes());
-    fp_hash_bytes(after_path ^ FP_SECRET1, body)
-}
-
 /// Maps an HTTP [`Method`] to a borrowed string slice without allocating.
 ///
 /// # Arguments

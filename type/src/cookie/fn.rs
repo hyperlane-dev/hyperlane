@@ -43,7 +43,7 @@ pub(crate) fn trim_cookie_slice(input: &str) -> &str {
 ///
 /// - `bool` - `true` when the name is a token.
 #[inline(always)]
-pub fn is_cookie_name_valid(name: &str) -> bool {
+pub(crate) fn is_cookie_name_valid(name: &str) -> bool {
     let bytes: &[u8] = name.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -75,7 +75,7 @@ pub fn is_cookie_name_valid(name: &str) -> bool {
 ///
 /// - `bool` - `true` when the value may appear in a header.
 #[inline(always)]
-pub fn is_cookie_value_valid(value: &str) -> bool {
+pub(crate) fn is_cookie_value_valid(value: &str) -> bool {
     for &byte in value.as_bytes() {
         if COOKIE_VALUE_FORBIDDEN_LUT[byte as usize] {
             return false;
@@ -99,7 +99,7 @@ pub fn is_cookie_value_valid(value: &str) -> bool {
 ///
 /// - `bool` - `true` when the attribute value may appear in a header.
 #[inline(always)]
-pub fn is_cookie_attribute_valid(attribute: &str) -> bool {
+pub(crate) fn is_cookie_attribute_valid(attribute: &str) -> bool {
     for &byte in attribute.as_bytes() {
         if is_control_byte(byte) || byte == SEMICOLON_U8 {
             return false;
@@ -118,7 +118,7 @@ pub fn is_cookie_attribute_valid(attribute: &str) -> bool {
 ///
 /// - `bool` - `true` when the byte is a control byte.
 #[inline(always)]
-pub fn is_control_byte(byte: u8) -> bool {
+pub(crate) fn is_control_byte(byte: u8) -> bool {
     byte <= COOKIE_CTL_LAST || byte == COOKIE_DELETE
 }
 
@@ -132,6 +132,6 @@ pub fn is_control_byte(byte: u8) -> bool {
 ///
 /// - `bool` - `true` when the byte may appear in a token.
 #[inline(always)]
-pub fn is_token_byte(byte: u8) -> bool {
+pub(crate) fn is_token_byte(byte: u8) -> bool {
     COOKIE_TOKEN_LUT[byte as usize]
 }

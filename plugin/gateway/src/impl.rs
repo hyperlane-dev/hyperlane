@@ -611,7 +611,8 @@ impl GatewayRuntime {
         let mut segment_routes: Option<Arc<HashMapXxHash3_64<String, Box<[usize]>>>> = None;
         let mut root_routes: Arc<[usize]> = Arc::from(Vec::new());
         if compiled.len() > GATEWAY_ROUTE_INDEX_THRESHOLD {
-            let mut buckets: HashMapXxHash3_64<String, Vec<usize>> = hash_map_xx_hash3_64();
+            let mut buckets: HashMapXxHash3_64<String, Vec<usize>> =
+                HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
             let mut roots: Vec<usize> = Vec::new();
             for (idx, item) in compiled.iter().enumerate() {
                 let seg: &str = first_path_segment(&item.normalized_prefix);
@@ -621,7 +622,8 @@ impl GatewayRuntime {
                     buckets.entry(seg.to_owned()).or_default().push(idx);
                 }
             }
-            let mut frozen: HashMapXxHash3_64<String, Box<[usize]>> = hash_map_xx_hash3_64();
+            let mut frozen: HashMapXxHash3_64<String, Box<[usize]>> =
+                HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
             for (seg, list) in buckets {
                 frozen.insert(seg, list.into_boxed_slice());
             }
@@ -709,7 +711,7 @@ impl GatewayRuntime {
             {
                 for &idx in candidates.iter() {
                     let compiled: &CompiledRoute = &routes[idx];
-                    if !path_matches_prefix(path, &compiled.normalized_prefix) {
+                    if !GatewayPlugin::path_matches_prefix(path, &compiled.normalized_prefix) {
                         continue;
                     }
                     if let Some(ref required_host) = compiled.normalized_host {
@@ -738,7 +740,7 @@ impl GatewayRuntime {
             return None;
         }
         for compiled in routes.iter() {
-            if !path_matches_prefix(path, &compiled.normalized_prefix) {
+            if !GatewayPlugin::path_matches_prefix(path, &compiled.normalized_prefix) {
                 continue;
             }
             if let Some(ref required_host) = compiled.normalized_host {
@@ -882,7 +884,7 @@ impl GatewayRuntime {
             }
             if (name_len == HEADER_CONTENT_LENGTH.len()
                 && name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH))
-                || is_hop_by_hop_header(name, &extra_hop)
+                || GatewayPlugin::is_hop_by_hop_header(name, &extra_hop)
             {
                 continue;
             }
@@ -970,7 +972,7 @@ impl GatewayRuntime {
                 for (name, value) in resp.get_headers() {
                     if (name.len() == HEADER_CONTENT_LENGTH.len()
                         && name.eq_ignore_ascii_case(HEADER_CONTENT_LENGTH))
-                        || is_hop_by_hop_header(name, &resp_extra_hop)
+                        || GatewayPlugin::is_hop_by_hop_header(name, &resp_extra_hop)
                     {
                         continue;
                     }
@@ -1067,6 +1069,118 @@ impl GatewayRuntime {
 
 /// Inherent implementation of [`GatewayPlugin`].
 impl GatewayPlugin {
+    /// Reports whether `path` matches `prefix` on an exact path-segment boundary.
+    ///
+    /// For example, `"/api"` matches `"/api"` and `"/api/orders"`, but never `"/apiv2"`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    /// - `&str` - Normalized route prefix.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `path` falls under `prefix`.
+    #[inline(always)]
+    pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+        let p_bytes: &[u8] = prefix.as_bytes();
+        let plen: usize = p_bytes.len();
+        if plen == 1 && p_bytes[0] == ASCII_SLASH {
+            return true;
+        }
+        let path_bytes: &[u8] = path.as_bytes();
+        if path_bytes.len() < plen {
+            return false;
+        }
+        if path_bytes.len() > plen && path_bytes[plen] != ASCII_SLASH {
+            return false;
+        }
+        if plen > 0 && path_bytes[plen - 1] != p_bytes[plen - 1] {
+            return false;
+        }
+        &path_bytes[..plen] == p_bytes
+    }
+
+    /// Rewrites an incoming path + optional query string onto `base_url`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Normalized upstream base URL (no trailing slash).
+    /// - `&str` - Incoming request path.
+    /// - `&str` - Incoming query string (without leading `?`).
+    /// - `&str` - Normalized matched prefix.
+    /// - `bool` - Whether to strip `prefix` from the forwarded path.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Complete upstream URL ready for `http-request`.
+    #[inline]
+    pub fn build_upstream_url(
+        base_url: &str,
+        path: &str,
+        query: &str,
+        prefix: &str,
+        strip_prefix: bool,
+    ) -> String {
+        let forward_path: &str = if strip_prefix && prefix != "/" {
+            let stripped: &str = path.strip_prefix(prefix).unwrap_or(path);
+            if stripped.is_empty() { "/" } else { stripped }
+        } else if path.is_empty() {
+            "/"
+        } else {
+            path
+        };
+        let extra: usize = if query.is_empty() { 0 } else { 1 + query.len() };
+        let mut url: String = String::with_capacity(base_url.len() + forward_path.len() + extra);
+        url.push_str(base_url);
+        url.push_str(forward_path);
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(query);
+        }
+        url
+    }
+
+    /// Reports whether `name` is an RFC 9110 hop-by-hop header that proxies must not forward.
+    ///
+    /// Uses length-dispatched zero-allocation ASCII case-insensitive comparison for standard
+    /// hop-by-hop headers and only consults `extra_connection_headers` when non-empty.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Header name (any casing).
+    /// - `&HashSet<String>` - Additional lowercased header names nominated by `Connection`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the header must be stripped before forwarding.
+    #[inline(always)]
+    pub fn is_hop_by_hop_header(name: &str, extra_connection_headers: &HashSet<String>) -> bool {
+        let is_standard: bool = match name.len() {
+            2 => name.eq_ignore_ascii_case(TE),
+            7 => name.eq_ignore_ascii_case(UPGRADE) || name.eq_ignore_ascii_case(HEADER_TRAILER),
+            10 => name.eq_ignore_ascii_case(CONNECTION) || name.eq_ignore_ascii_case(KEEP_ALIVE),
+            16 => name.eq_ignore_ascii_case(HEADER_PROXY_CONNECTION),
+            17 => name.eq_ignore_ascii_case(TRANSFER_ENCODING),
+            18 => name.eq_ignore_ascii_case(PROXY_AUTHENTICATE),
+            19 => name.eq_ignore_ascii_case(PROXY_AUTHORIZATION),
+            _ => false,
+        };
+        if is_standard {
+            return true;
+        }
+        if extra_connection_headers.is_empty() {
+            return false;
+        }
+        if extra_connection_headers.contains(name) {
+            return true;
+        }
+        if !name.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+            return false;
+        }
+        extra_connection_headers.contains(&name.to_ascii_lowercase())
+    }
+
     /// Initializes the global [`GatewayPlugin`] once with `config`.
     ///
     /// # Arguments

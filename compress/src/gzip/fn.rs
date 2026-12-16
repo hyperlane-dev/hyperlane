@@ -93,7 +93,7 @@ fn gzip_reserve_hint(input_len: usize) -> usize {
 ///
 /// - `bool` - `true` when compression succeeded; `false` on error.
 #[inline]
-pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     let reserve_hint: usize = gzip_reserve_hint(data.len());
     if out.capacity() - out.len() < reserve_hint {
         out.reserve(reserve_hint);
@@ -123,7 +123,7 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 /// - `Cow<'_, [u8]>` - The compressed data. If compression is successful, the
 ///   compressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
 ///   is returned.
-pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let hint: usize = gzip_reserve_hint(data.len());
     let initial_capacity: usize = if data.len() <= 16_384 {
         hint
@@ -151,7 +151,7 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
 /// - `Cow<'_, [u8]>` - The decompressed data. If decompression is successful, the
 ///   decompressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
 ///   is returned.
-pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.len() < GZIP_HEADER_LEN + GZIP_TRAILER_LEN {
         return Cow::Owned(Vec::new());
     }

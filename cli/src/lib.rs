@@ -31,7 +31,7 @@ pub(crate) use std::{
 };
 
 pub(crate) use {
-    crate_cli::{UnifiedFmtReport, execute_unified_fmt, format_workspace_text_files},
+    crate_cli::{UnifiedFmtReport, WorkspaceFormatter},
     log::{
         Level, LevelFilter, Metadata, Record, SetLoggerError, max_level, set_logger, set_max_level,
     },

@@ -1,21 +1,5 @@
 use super::*;
 
-/// Computes a 64-bit `XxHash3_64` digest of `body`.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Response body bytes.
-///
-/// # Returns
-///
-/// - `u64` - 64-bit digest.
-#[inline(always)]
-pub fn hash_entity_bytes(body: &[u8]) -> u64 {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(body);
-    hasher.finish()
-}
-
 /// Formats `digest` as a stack-allocated quoted strong ETag (`"<16 hex>"`).
 ///
 /// # Arguments
@@ -58,60 +42,6 @@ pub(crate) fn format_weak_etag_stack(digest: u64) -> [u8; 20] {
         out[4 + i * 2] = HEX_PAIR_LUT[pair + 1];
     }
     out
-}
-
-/// Computes a formatted strong or weak ETag string for `body`.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Representation bytes.
-/// - `EtagStrength` - Strong or weak tag format.
-///
-/// # Returns
-///
-/// - `String` - Formatted HTTP `ETag` header value.
-pub fn compute_etag(body: &[u8], strength: EtagStrength) -> String {
-    let digest: u64 = hash_entity_bytes(body);
-    match strength {
-        EtagStrength::Strong => {
-            let buf: [u8; 18] = format_strong_etag_stack(digest);
-            unsafe { String::from_utf8_unchecked(buf.to_vec()) }
-        }
-        EtagStrength::Weak => {
-            let buf: [u8; 20] = format_weak_etag_stack(digest);
-            unsafe { String::from_utf8_unchecked(buf.to_vec()) }
-        }
-    }
-}
-
-/// Evaluates an RFC 9110 §13.1.1 `If-Match` header against `current_etag` using strong comparison.
-///
-/// # Arguments
-///
-/// - `&str` - Raw `If-Match` header value.
-/// - `Option<&str>` - Current entity tag of the target resource (`None` if resource does not exist).
-///
-/// # Returns
-///
-/// - `bool` - `true` when the `If-Match` precondition succeeds.
-pub fn matches_if_match_strong(header_value: &str, current_etag: Option<&str>) -> bool {
-    let trimmed: &str = header_value.trim();
-    if trimmed == "*" {
-        return current_etag.is_some();
-    }
-    let Some(current) = current_etag else {
-        return false;
-    };
-    if current.starts_with(WEAK_PREFIX) {
-        return false;
-    }
-    for token in trimmed.split(',') {
-        let cand: &str = token.trim();
-        if !cand.starts_with(WEAK_PREFIX) && cand == current {
-            return true;
-        }
-    }
-    false
 }
 
 /// Reports whether `status` carries no body (`1xx`, `204`, `304`).

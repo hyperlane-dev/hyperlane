@@ -15,9 +15,9 @@ mod r#struct;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+pub use {r#const::*, r#enum::*, r#struct::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     borrow::Cow,
@@ -32,4 +32,6 @@ use std::{
     time::Duration,
 };
 
-use hyperlane::{HashMapXxHash3_64, ServerConfig, ServerProtocol, TlsConfig, hash_map_xx_hash3_64};
+use hyperlane::{
+    HashMapXxHash3_64, HashMapXxHash3_64Factory, ServerConfig, ServerProtocol, TlsConfig,
+};

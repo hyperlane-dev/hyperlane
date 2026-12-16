@@ -18,7 +18,7 @@ impl From<usize> for &'static Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'static Stream {
-        unsafe { ref_from_addr::<Stream>(address) }
+        unsafe { RawAddr::ref_from_addr::<Stream>(address) }
     }
 }
 
@@ -40,7 +40,7 @@ impl<'a> From<usize> for &'a mut Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     fn from(address: usize) -> &'a mut Stream {
-        unsafe { mut_from_addr::<Stream>(address) }
+        unsafe { RawAddr::mut_from_addr::<Stream>(address) }
     }
 }
 
@@ -57,7 +57,7 @@ impl From<&Stream> for usize {
     /// - `usize` - The memory address of the `Stream` instance.
     #[inline(always)]
     fn from(stream: &Stream) -> Self {
-        addr_from_ref(stream)
+        RawAddr::addr_from_ref(stream)
     }
 }
 
@@ -74,7 +74,7 @@ impl From<&mut Stream> for usize {
     /// - `usize` - The memory address of the `Stream` instance.
     #[inline(always)]
     fn from(stream: &mut Stream) -> Self {
-        addr_from_mut(stream)
+        RawAddr::addr_from_mut(stream)
     }
 }
 
@@ -118,7 +118,7 @@ impl Lifetime for Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak(&self) -> &'static Self {
-        unsafe { extend_lifetime(self) }
+        unsafe { RawAddr::extend_lifetime(self) }
     }
 
     /// Converts a reference to the stream into a `'static` mutable reference.
@@ -133,7 +133,7 @@ impl Lifetime for Stream {
     ///   that was previously converted from a reference and is managed by the runtime.
     #[inline(always)]
     unsafe fn leak_mut(&self) -> &'static mut Self {
-        unsafe { extend_lifetime_mut_from_ref(self) }
+        unsafe { RawAddr::extend_lifetime_mut_from_ref(self) }
     }
 }
 

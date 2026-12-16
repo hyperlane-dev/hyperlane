@@ -269,8 +269,8 @@ impl Default for Request {
             host: String::new(),
             version: HttpVersion::default(),
             path: String::new(),
-            querys: hash_map_xx_hash3_64(),
-            headers: hash_map_xx_hash3_64(),
+            querys: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+            headers: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             body: Vec::new(),
         }
     }
@@ -1206,7 +1206,8 @@ impl Request {
             Self::check_http_header_value_size(value, max_header_value_size)?;
             if colon_pos <= STACK_HEADER_KEY_LIMIT {
                 // SAFETY: Every index in `0..colon_pos` was initialized from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
-                let lower_bytes: &[u8] = unsafe { uninit_slice_assume_init(&lower_buf, colon_pos) };
+                let lower_bytes: &[u8] =
+                    unsafe { RawCast::uninit_slice_assume_init(&lower_buf, colon_pos) };
                 // SAFETY: Every byte in `lower_bytes` came from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
                 let lower_key: &str = unsafe { from_utf8_unchecked(lower_bytes) };
                 match colon_pos {
@@ -2195,7 +2196,8 @@ impl Request {
         if values.len() == 1 {
             return Some(Cookie::parse(&values[0]));
         }
-        let mut merged: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
+        let mut merged: HashMapXxHash3_64<String, String> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         for header_value in values {
             let parsed: HashMapXxHash3_64<String, String> = Cookie::parse(header_value);
             for (name, value) in parsed {

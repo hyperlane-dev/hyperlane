@@ -19,9 +19,9 @@ pub struct AuditRecord {
     /// Request processing latency in microseconds.
     #[get(type(copy))]
     pub(crate) latency_us: u64,
-    /// Actor identity (from [`set_audit_actor`] or `"anonymous"`).
+    /// Actor identity (from [`AuditPlugin::set_audit_actor`] or `"anonymous"`).
     pub(crate) actor: String,
-    /// Semantic action label (from [`set_audit_action`] or empty).
+    /// Semantic action label (from [`AuditPlugin::set_audit_action`] or empty).
     pub(crate) action: String,
     /// Correlation ID extracted from request headers, if present.
     pub(crate) request_id: String,

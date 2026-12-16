@@ -15,9 +15,9 @@ mod r#struct;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+pub use {r#const::*, r#enum::*, r#struct::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     collections::VecDeque,

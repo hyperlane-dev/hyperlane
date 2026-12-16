@@ -477,7 +477,8 @@ impl ConcurrencyLimiter {
             .collect();
         let (exempt_small, exempt_set): (Box<[String]>, Option<HashSetXxHash3_64<String>>) =
             if non_empty_exempt.len() > EXEMPT_SET_THRESHOLD {
-                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
                 for path in non_empty_exempt {
                     set.insert(path);
                 }

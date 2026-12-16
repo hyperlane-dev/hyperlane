@@ -172,7 +172,8 @@ impl MaintenancePlugin {
             if unique_exempt.len() <= EXEMPT_SET_THRESHOLD {
                 (unique_exempt.into_boxed_slice(), None)
             } else {
-                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
                 for path in unique_exempt {
                     set.insert(path);
                 }

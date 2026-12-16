@@ -17,9 +17,9 @@ mod r#trait;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*};
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     array::from_fn,
@@ -32,8 +32,8 @@ use std::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, Method, Request, ResponseError,
-        ServerHook, Status, Stream, XxHash3_64, hash_map_xx_hash3_64,
+        CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus, Method,
+        Request, ResponseError, ServerHook, Status, Stream, XxHash3_64,
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},

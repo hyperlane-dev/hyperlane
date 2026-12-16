@@ -15,7 +15,7 @@ impl HmacSha256Key {
     pub(crate) fn new(key: &[u8]) -> Self {
         let mut key_block: [u8; 64] = [0u8; 64];
         if key.len() > 64 {
-            let hashed: [u8; 32] = sha256(key);
+            let hashed: [u8; 32] = JwtCodec::sha256(key);
             key_block[..32].copy_from_slice(&hashed);
         } else {
             key_block[..key.len()].copy_from_slice(key);
@@ -594,7 +594,7 @@ impl JwtClaims {
     where
         S: Into<String>,
     {
-        let now: u64 = auth_now_secs();
+        let now: u64 = JwtCodec::auth_now_secs();
         Self {
             sub: subject.into(),
             iss: None,
@@ -663,6 +663,130 @@ impl JwtClaims {
 
 /// Inherent implementation of [`JwtCodec`].
 impl JwtCodec {
+    /// Returns the current Unix epoch timestamp in whole seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Seconds since Unix epoch.
+    #[inline(always)]
+    pub fn auth_now_secs() -> u64 {
+        let anchor: &AuthClockAnchor = AUTH_CLOCK_ANCHOR.get_or_init(|| {
+            let unix_secs: u64 = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|dur: Duration| dur.as_secs())
+                .unwrap_or(0);
+            AuthClockAnchor {
+                instant: Instant::now(),
+                unix_secs,
+            }
+        });
+        anchor
+            .unix_secs
+            .wrapping_add(anchor.instant.elapsed().as_secs())
+    }
+
+    /// Computes the FIPS 180-4 SHA-256 digest of `data`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit SHA-256 digest.
+    #[inline]
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        sha256_finish_from(SHA256_INIT, 0, data)
+    }
+
+    /// Computes the RFC 4231 HMAC-SHA256 tag of `data` under `key` with zero heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Secret key bytes.
+    /// - `&[u8]` - Input message bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+    #[inline]
+    pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            hmac_sha256_dispatch(key, data, has_aarch64_sha2())
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            HmacSha256Key::new(key).mac(data)
+        }
+    }
+
+    /// Compares two byte slices in constant time with respect to their contents.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - First byte slice.
+    /// - `&[u8]` - Second byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when lengths and bytes are identical.
+    #[inline]
+    pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff: u8 = 0;
+        for i in 0..a.len() {
+            diff |= a[i] ^ b[i];
+        }
+        diff == 0
+    }
+
+    /// Encodes `input` using unpadded RFC 4648 base64url.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw bytes to encode.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Unpadded base64url string.
+    #[inline]
+    pub fn base64url_encode(input: &[u8]) -> String {
+        let mut buf: Vec<u8> = Vec::with_capacity((input.len() * 4).div_ceil(3));
+        base64url_encode_into(input, &mut buf);
+        String::from_utf8(buf).unwrap_or_default()
+    }
+
+    /// Decodes an unpadded RFC 4648 base64url string.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Base64url-encoded string.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<u8>>` - Decoded bytes, or `None` if malformed.
+    #[inline]
+    pub fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+        decode_base64_inner(input, true)
+    }
+
+    /// Decodes a standard RFC 4648 base64 string (used by HTTP Basic authentication).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Standard base64-encoded string.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Vec<u8>>` - Decoded bytes, or `None` if malformed.
+    #[inline]
+    pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+        decode_base64_inner(input, false)
+    }
+
     /// Creates an HS256 [`JwtCodec`] signed and verified with `secret`.
     ///
     /// # Arguments
@@ -684,8 +808,8 @@ impl JwtCodec {
             active_default_hmac: default_hmac,
             default_kid: None,
             default_header_b64: DEFAULT_HS256_HEADER_B64.to_owned(),
-            keyring: hash_map_xx_hash3_64(),
-            keyring_hmac: hash_map_xx_hash3_64(),
+            keyring: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
+            keyring_hmac: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             leeway_secs: DEFAULT_JWT_LEEWAY_SECS,
             required_issuer: None,
             required_audience: None,
@@ -915,10 +1039,10 @@ impl JwtCodec {
                         )
                         .ok_or(AuthError::InvalidCredentials)?;
                         // SAFETY: `decode_base64_into_uninit` initialized `0..written` bytes of `hdr_stack`.
-                        unsafe { uninit_slice_assume_init(&hdr_stack, written) }
+                        unsafe { RawCast::uninit_slice_assume_init(&hdr_stack, written) }
                     } else {
-                        hdr_heap =
-                            base64url_decode(header_b64).ok_or(AuthError::InvalidCredentials)?;
+                        hdr_heap = JwtCodec::base64url_decode(header_b64)
+                            .ok_or(AuthError::InvalidCredentials)?;
                         &hdr_heap
                     };
                     let header: JwtHeaderRef<'_> =
@@ -956,7 +1080,7 @@ impl JwtCodec {
             )
             .ok_or(AuthError::InvalidCredentials)?;
             // SAFETY: `decode_base64_into_uninit` initialized `0..written` bytes of `fast_stack`.
-            let slice: &[u8] = unsafe { uninit_slice_assume_init(&fast_stack, written) };
+            let slice: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&fast_stack, written) };
             parse_jwt_claims_slice(slice)?
         } else if decoded_payload_len <= JWT_STACK_PAYLOAD_CAP {
             let mut payload_stack: [MaybeUninit<u8>; JWT_STACK_PAYLOAD_CAP] =
@@ -968,18 +1092,19 @@ impl JwtCodec {
             )
             .ok_or(AuthError::InvalidCredentials)?;
             // SAFETY: `decode_base64_into_uninit` initialized `0..written` bytes of `payload_stack`.
-            let slice: &[u8] = unsafe { uninit_slice_assume_init(&payload_stack, written) };
+            let slice: &[u8] =
+                unsafe { RawCast::uninit_slice_assume_init(&payload_stack, written) };
             parse_jwt_claims_slice(slice)?
         } else {
             let payload_heap: Vec<u8> =
-                base64url_decode(payload_b64).ok_or(AuthError::InvalidCredentials)?;
+                JwtCodec::base64url_decode(payload_b64).ok_or(AuthError::InvalidCredentials)?;
             parse_jwt_claims_slice(&payload_heap)?
         };
         let JwtClaims {
             iss, aud, exp, nbf, ..
         } = &claims;
         if exp.is_some() || nbf.is_some() {
-            let now_secs: u64 = now_override.unwrap_or_else(auth_now_secs);
+            let now_secs: u64 = now_override.unwrap_or_else(JwtCodec::auth_now_secs);
             if let Some(exp_val) = *exp
                 && now_secs > exp_val.saturating_add(*leeway_secs)
             {
@@ -1240,7 +1365,7 @@ impl ApiKeyAuthenticator {
                 let candidate_bytes: &[u8] = candidate.trim().as_bytes();
                 let mut matched_idx: Option<usize> = None;
                 for (idx, (secret, _, _)) in entries.iter().enumerate() {
-                    if constant_time_eq(candidate_bytes, secret) {
+                    if JwtCodec::constant_time_eq(candidate_bytes, secret) {
                         matched_idx = Some(idx);
                     }
                 }
@@ -1278,7 +1403,7 @@ impl BasicAuthenticator {
     /// - `Self` - Empty HTTP Basic authenticator.
     pub fn new() -> Self {
         Self {
-            users: hash_map_xx_hash3_64(),
+            users: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
         }
     }
 
@@ -1371,7 +1496,7 @@ impl BasicAuthenticator {
                     let raw_opt: Option<&[u8]> = if decoded_len <= BASIC_STACK_CAP {
                         decode_base64_into(trimmed_b64, &BASE64_STD_DECODE_TABLE, &mut stack_buf)
                             .map(|written: usize| &stack_buf[..written])
-                    } else if let Some(buf) = base64_decode(encoded) {
+                    } else if let Some(buf) = JwtCodec::base64_decode(encoded) {
                         heap_buf = buf;
                         Some(heap_buf.as_slice())
                     } else {
@@ -1383,7 +1508,10 @@ impl BasicAuthenticator {
                             None => Err(AuthError::InvalidCredentials),
                             Some((user, pass)) => match users.get(user) {
                                 Some((expected_pass, roles))
-                                    if constant_time_eq(pass.as_bytes(), expected_pass) =>
+                                    if JwtCodec::constant_time_eq(
+                                        pass.as_bytes(),
+                                        expected_pass,
+                                    ) =>
                                 {
                                     Ok(AuthPrincipal {
                                         subject: user.to_owned(),
@@ -1545,7 +1673,8 @@ impl AuthPlugin {
         let has_required_roles: bool = !config.get_required_roles().is_empty();
         let exempt_set: Option<HashSetXxHash3_64<String>> =
             if config.get_exempt_paths().len() > EXEMPT_SET_THRESHOLD {
-                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
                 for path in config.get_exempt_paths() {
                     set.insert(path.clone());
                 }

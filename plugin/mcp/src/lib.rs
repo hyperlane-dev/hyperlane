@@ -40,8 +40,8 @@ use std::{
 
 use {
     hyperlane::{
-        APPLICATION_JSON, CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, ORIGIN, Request,
-        ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        APPLICATION_JSON, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
+        HttpStatus, ORIGIN, Request, ResponseError, ServerHook, Status, Stream,
     },
     lombok_macros::*,
     serde::{

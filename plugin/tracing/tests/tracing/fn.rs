@@ -15,7 +15,7 @@ impl SpanExporter for MemoryExporter {
 #[test]
 fn test_tracing_w3c_parse_propagate_and_span_export() {
     let valid_tp: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-    let parsed: Option<(String, String, bool)> = parse_traceparent(valid_tp);
+    let parsed: Option<(String, String, bool)> = TraceContext::parse_traceparent(valid_tp);
     assert_eq!(
         parsed,
         Some((
@@ -24,18 +24,30 @@ fn test_tracing_w3c_parse_propagate_and_span_export() {
             true
         ))
     );
-    assert!(parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
-    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none());
-    assert!(parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
+    assert!(
+        TraceContext::parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
     assert_eq!(
-        parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"),
+        TraceContext::parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"),
         Some((
             "4bf92f3577b34da6a3ce929d0e0e4736".to_owned(),
             "00f067aa0ba902b7".to_owned(),
             true
         ))
     );
-    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01").is_none());
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01")
+            .is_none()
+    );
     assert!(
         parse_traceparent_stack("00x4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
             .is_none()
@@ -175,13 +187,13 @@ fn test_tracing_rejects_invalid_header_values_on_response_emit() {
 #[test]
 fn test_tracing_generators_formatters_and_attr_helpers() {
     LOCAL_TRACE_RNG.with(|c: &Cell<(u64, u64)>| c.set((0, 0)));
-    let tid1: String = generate_trace_id();
-    let tid2: String = generate_trace_id();
+    let tid1: String = TraceContext::generate_trace_id();
+    let tid2: String = TraceContext::generate_trace_id();
     assert_eq!(tid1.len(), 32);
     assert_ne!(tid1, tid2);
     LOCAL_TRACE_RNG.with(|c: &Cell<(u64, u64)>| c.set((0, 0)));
-    let sid1: String = generate_span_id();
-    let sid2: String = generate_span_id();
+    let sid1: String = TraceContext::generate_span_id();
+    let sid2: String = TraceContext::generate_span_id();
     assert_eq!(sid1.len(), 16);
     assert_ne!(sid1, sid2);
     LOCAL_TRACE_RNG.with(|c: &Cell<(u64, u64)>| c.set((0, 0)));
@@ -189,28 +201,49 @@ fn test_tracing_generators_formatters_and_attr_helpers() {
     let (tb2, sb2): ([u8; 32], [u8; 16]) = generate_trace_and_span_id_bytes();
     assert_ne!(tb1, tb2);
     assert_ne!(sb1, sb2);
-    let tp_s: String = format_traceparent(&tid1, &sid1, true);
-    let tp_u: String = format_traceparent(&tid1, &sid1, false);
+    let tp_s: String = TraceContext::format_traceparent(&tid1, &sid1, true);
+    let tp_u: String = TraceContext::format_traceparent(&tid1, &sid1, false);
     assert!(tp_s.ends_with("-01"));
     assert!(tp_u.ends_with("-00"));
     assert_eq!(
-        format_traceparent("short", &sid1, true),
+        TraceContext::format_traceparent("short", &sid1, true),
         format!("00-short-{sid1}-01")
     );
     assert_eq!(
-        format_traceparent(&tid1, "short", false),
+        TraceContext::format_traceparent(&tid1, "short", false),
         format!("00-{tid1}-short-00")
     );
-    assert!(parse_traceparent("short").is_none());
-    assert!(parse_traceparent("00X4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
-    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736X00f067aa0ba902b7-01").is_none());
-    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7X01").is_none());
-    assert!(parse_traceparent("zz-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
-    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz").is_none());
-    assert!(parse_traceparent("00-zzf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none());
-    assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none());
+    assert!(TraceContext::parse_traceparent("short").is_none());
     assert!(
-        !parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
+        TraceContext::parse_traceparent("00X4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736X00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7X01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("zz-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-zzf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+            .is_none()
+    );
+    assert!(
+        !TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
             .unwrap()
             .2
     );

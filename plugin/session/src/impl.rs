@@ -187,7 +187,7 @@ impl SessionHandle {
             .lock()
             .map(|mut guard: MutexGuard<'_, SessionState>| {
                 if guard.id.is_empty() {
-                    guard.id = generate_session_id();
+                    guard.id = SessionPlugin::generate_session_id();
                 }
                 guard.id.clone()
             })
@@ -226,7 +226,7 @@ impl SessionHandle {
         let Self { inner } = self;
         if let Ok(mut guard) = inner.state.lock() {
             if guard.id.is_empty() {
-                guard.id = generate_session_id();
+                guard.id = SessionPlugin::generate_session_id();
             }
             Arc::make_mut(&mut guard.values).insert(key.into(), value.into());
             guard.dirty = true;
@@ -263,7 +263,7 @@ impl SessionHandle {
     /// - `String` - Newly generated session identifier.
     pub fn regenerate_id(&self) -> String {
         let Self { inner } = self;
-        let next_id: String = generate_session_id();
+        let next_id: String = SessionPlugin::generate_session_id();
         if let Ok(mut guard) = inner.state.lock() {
             if guard.previous_id.is_none() && guard.existed {
                 guard.previous_id = Some(guard.id.clone());
@@ -723,6 +723,62 @@ impl SessionCompiled {
 
 /// Inherent implementation of [`SessionPlugin`].
 impl SessionPlugin {
+    /// Generates an unpredictable 128-bit lowercase hexadecimal session identifier.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - 32-character hexadecimal session identifier.
+    #[inline]
+    pub fn generate_session_id() -> String {
+        let buf: [u8; 32] = generate_session_id_bytes();
+        from_utf8(&buf).unwrap_or_default().to_owned()
+    }
+
+    /// Signs `session_id` with `secret` into `"<session_id>.<hex_hmac>"`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw session identifier.
+    /// - `&[u8]` - HMAC-SHA256 signing secret.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Signed cookie value.
+    pub fn sign_session_cookie(session_id: &str, secret: &[u8]) -> String {
+        let mac: [u8; 32] = hmac_sha256(secret, session_id.as_bytes());
+        let hex: [u8; 64] = encode_hex_32_stack(&mac);
+        let mut out: String = String::with_capacity(session_id.len() + 1 + hex.len());
+        out.push_str(session_id);
+        out.push(COOKIE_SIG_DELIMITER);
+        out.push_str(from_utf8(&hex).unwrap_or_default());
+        out
+    }
+
+    /// Verifies a signed session cookie value in constant time and returns the underlying session ID.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw cookie value (`"<id>.<hex_hmac>"`).
+    /// - `&[u8]` - HMAC-SHA256 signing secret.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<String>` - Verified session identifier, or `None` if tampered or malformed.
+    #[inline]
+    pub fn verify_session_cookie(cookie_value: &str, secret: &[u8]) -> Option<String> {
+        let (id, provided_sig): (&str, &str) = cookie_value.split_once(COOKIE_SIG_DELIMITER)?;
+        if id.is_empty() || provided_sig.len() != 64 {
+            return None;
+        }
+        let expected_mac: [u8; 32] = hmac_sha256(secret, id.as_bytes());
+        let expected_sig: [u8; 64] = encode_hex_32_stack(&expected_mac);
+        if constant_time_eq(provided_sig.as_bytes(), &expected_sig) {
+            Some(id.to_owned())
+        } else {
+            None
+        }
+    }
+
     /// Constructs a [`SessionPlugin`] with precompiled cookie templates and optional direct store fast path.
     ///
     /// # Arguments
@@ -1188,7 +1244,7 @@ impl SessionPlugin {
                 emit_clear = compiled.valid_cookie_config;
             } else {
                 if guard.id.is_empty() {
-                    guard.id = generate_session_id();
+                    guard.id = SessionPlugin::generate_session_id();
                 }
                 mem_store.save_sync_shared(
                     &guard.id,
@@ -1271,7 +1327,7 @@ impl SessionPlugin {
             return;
         }
         if state.id.is_empty() {
-            state.id = generate_session_id();
+            state.id = SessionPlugin::generate_session_id();
         }
         let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
         let stack_len: Option<usize> = self

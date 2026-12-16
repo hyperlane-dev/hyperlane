@@ -113,21 +113,33 @@ impl core::hash::Hasher for XxHash3_64 {
                 let dst: *mut u8 = prefix.as_mut_ptr().add(current_len).cast::<u8>();
                 if incoming_len <= 16 {
                     if incoming_len >= 8 {
-                        write_unaligned_at(dst, 0, read_unaligned_at::<u64>(src, 0));
-                        write_unaligned_at(
+                        RawCast::write_unaligned_at(
+                            dst,
+                            0,
+                            RawCast::read_unaligned_at::<u64>(src, 0),
+                        );
+                        RawCast::write_unaligned_at(
                             dst,
                             incoming_len - 8,
-                            read_unaligned_at::<u64>(src, incoming_len - 8),
+                            RawCast::read_unaligned_at::<u64>(src, incoming_len - 8),
                         );
                     } else if incoming_len >= 4 {
-                        write_unaligned_at(dst, 0, read_unaligned_at::<u32>(src, 0));
-                        write_unaligned_at(
+                        RawCast::write_unaligned_at(
+                            dst,
+                            0,
+                            RawCast::read_unaligned_at::<u32>(src, 0),
+                        );
+                        RawCast::write_unaligned_at(
                             dst,
                             incoming_len - 4,
-                            read_unaligned_at::<u32>(src, incoming_len - 4),
+                            RawCast::read_unaligned_at::<u32>(src, incoming_len - 4),
                         );
                     } else if incoming_len >= 2 {
-                        write_unaligned_at(dst, 0, read_unaligned_at::<u16>(src, 0));
+                        RawCast::write_unaligned_at(
+                            dst,
+                            0,
+                            RawCast::read_unaligned_at::<u16>(src, 0),
+                        );
                         dst.add(incoming_len - 1).write(*src.add(incoming_len - 1));
                     } else if incoming_len == 1 {
                         dst.write(*src);
@@ -175,7 +187,7 @@ impl core::hash::Hasher for XxHash3_64 {
         if current_len.saturating_add(4) <= HASH_PREFIX_CAPACITY {
             // SAFETY: `current_len + 4 <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
             unsafe {
-                write_unaligned_at(prefix.as_mut_ptr().cast::<u8>(), current_len, value);
+                RawCast::write_unaligned_at(prefix.as_mut_ptr().cast::<u8>(), current_len, value);
             }
             *prefix_len = current_len + 4;
             return;
@@ -197,7 +209,7 @@ impl core::hash::Hasher for XxHash3_64 {
         if current_len.saturating_add(8) <= HASH_PREFIX_CAPACITY {
             // SAFETY: `current_len + 8 <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
             unsafe {
-                write_unaligned_at(prefix.as_mut_ptr().cast::<u8>(), current_len, value);
+                RawCast::write_unaligned_at(prefix.as_mut_ptr().cast::<u8>(), current_len, value);
             }
             *prefix_len = current_len + 8;
             return;
@@ -220,7 +232,7 @@ impl core::hash::Hasher for XxHash3_64 {
         if current_len.saturating_add(width) <= HASH_PREFIX_CAPACITY {
             // SAFETY: `current_len + size_of::<usize>() <= HASH_PREFIX_CAPACITY` and `MaybeUninit<u8>` matches `u8`.
             unsafe {
-                write_unaligned_at(prefix.as_mut_ptr().cast::<u8>(), current_len, value);
+                RawCast::write_unaligned_at(prefix.as_mut_ptr().cast::<u8>(), current_len, value);
             }
             *prefix_len = current_len + width;
             return;

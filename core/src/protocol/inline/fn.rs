@@ -45,7 +45,7 @@ pub(crate) fn unregister_inline_hook(key: usize) {
 ///
 /// - `CompiledHook` - An inline hook when registered by [`Hook::factory`], or dynamic fallback.
 pub(crate) fn lookup_inline_hook(handler: &ServerHookHandler) -> CompiledHook {
-    let key: usize = addr_from_arc(handler);
+    let key: usize = RawAddr::addr_from_arc(handler);
     let map: RwLockReadGuard<'_, HashMap<usize, InlineStartFn>> =
         registry().read().unwrap_or_else(PoisonError::into_inner);
     if let Some(&init) = map.get(&key) {

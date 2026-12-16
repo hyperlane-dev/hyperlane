@@ -19,7 +19,7 @@ fn test_problem_details_templates_titles_escaping_and_decimals() {
         400, 401, 403, 404, 405, 409, 413, 422, 429, 500, 502, 503, 504, 418,
     ];
     for status in standard_statuses {
-        let title: &str = default_title_for_status(status);
+        let title: &str = ProblemDetails::default_title_for_status(status);
         let pd: ProblemDetails = ProblemDetails::new(status, title);
         let bytes: Vec<u8> = pd.to_json_bytes();
         let parsed: ProblemDetails = from_slice(&bytes).unwrap();
@@ -59,7 +59,8 @@ fn test_problem_details_templates_titles_escaping_and_decimals() {
     let parsed_empty: ProblemDetails = from_slice(&empty_title.to_json_bytes()).unwrap();
     assert_eq!(parsed_empty.get_title(), "");
     let with_inst_only: ProblemDetails =
-        ProblemDetails::new(404, default_title_for_status(404)).with_instance("/explicit/instance");
+        ProblemDetails::new(404, ProblemDetails::default_title_for_status(404))
+            .with_instance("/explicit/instance");
     let mut inst_ctx: Context = Context::default();
     with_inst_only.apply(&mut inst_ctx);
     let parsed_inst: ProblemDetails = from_slice(inst_ctx.get_response().get_body()).unwrap();

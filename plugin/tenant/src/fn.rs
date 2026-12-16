@@ -28,24 +28,6 @@ pub(crate) fn find_request_header_back<'a>(
         .map(String::as_str)
 }
 
-/// Validates that a tenant identifier is non-empty, `<= MAX_TENANT_ID_LEN`, and `[a-zA-Z0-9_-]`.
-///
-/// # Arguments
-///
-/// - `&str` - Candidate tenant ID.
-///
-/// # Returns
-///
-/// - `bool` - `true` when syntactically valid.
-#[inline(always)]
-pub fn is_valid_tenant_id(id: &str) -> bool {
-    let bytes: &[u8] = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_TENANT_ID_LEN {
-        return false;
-    }
-    bytes.iter().all(|&b: &u8| TENANT_ID_LUT[b as usize])
-}
-
 /// Normalizes a path prefix by ensuring a leading `/` and trimming trailing `/`.
 ///
 /// # Arguments
@@ -114,7 +96,7 @@ pub(crate) fn extract_subdomain<'a>(host: &'a str, dot_base_domain: &str) -> Opt
         return None;
     }
     let sub: &'a str = &host_no_port[..split_idx];
-    if is_valid_tenant_id(sub) {
+    if TenantPlugin::is_valid_tenant_id(sub) {
         Some(sub)
     } else {
         None
@@ -139,7 +121,7 @@ pub(crate) fn extract_path_tenant<'a>(path: &'a str, path_prefix: &str) -> Optio
         Some((seg, _)) => seg,
         None => after_slash,
     };
-    if is_valid_tenant_id(segment) {
+    if TenantPlugin::is_valid_tenant_id(segment) {
         Some(segment)
     } else {
         None

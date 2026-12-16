@@ -228,7 +228,7 @@ impl InMemoryIdempotencyStore {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         let shards: Box<[IdempotencyShard; IDEMPOTENCY_SHARD_COUNT]> =
             Box::new(from_fn(|_: usize| IdempotencyShard {
-                map: RwLock::new(hash_map_xx_hash3_64()),
+                map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
             }));
         Self {
             inner: Arc::new(InMemoryIdempotencyStoreInner {
@@ -643,6 +643,35 @@ impl IdempotencyInFlightGuard {
 
 /// Process-wide singleton management and request evaluation helpers for [`IdempotencyPlugin`].
 impl IdempotencyPlugin {
+    /// Computes a zero-allocation 64-bit request fingerprint over `(method, path, body)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Method` - HTTP request method.
+    /// - `&str` - Request path.
+    /// - `&[u8]` - Raw request body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Deterministic 64-bit request payload fingerprint.
+    #[inline]
+    pub fn compute_request_fingerprint(method: &Method, path: &str, body: &[u8]) -> u64 {
+        let seed: u64 = match method {
+            Method::Get => 1 ^ FP_SECRET0,
+            Method::Post => 2 ^ FP_SECRET0,
+            Method::Put => 3 ^ FP_SECRET0,
+            Method::Delete => 4 ^ FP_SECRET0,
+            Method::Patch => 5 ^ FP_SECRET0,
+            Method::Head => 6 ^ FP_SECRET0,
+            Method::Options => 7 ^ FP_SECRET0,
+            Method::Connect => 8 ^ FP_SECRET0,
+            Method::Trace => 9 ^ FP_SECRET0,
+            Method::Unknown(raw) => fp_hash_bytes(10 ^ FP_SECRET0, raw.as_bytes()),
+        };
+        let after_path: u64 = fp_hash_bytes(seed, path.as_bytes());
+        fp_hash_bytes(after_path ^ FP_SECRET1, body)
+    }
+
     /// Initializes the global [`IdempotencyPlugin`] once with `config` and the default 64-shard store.
     ///
     /// # Arguments
@@ -1011,7 +1040,7 @@ impl IdempotencyPlugin {
         trimmed_key: &str,
         body: &[u8],
     ) -> Result<(String, u64), IdempotencyPendingReject> {
-        let fingerprint: u64 = compute_request_fingerprint(method, path, body);
+        let fingerprint: u64 = IdempotencyPlugin::compute_request_fingerprint(method, path, body);
         let in_flight_ttl_ms: u64 = self.get_config().get_in_flight_ttl_ms();
         let mut key_buf: [u8; STACK_STORAGE_KEY_CAP] = [0u8; STACK_STORAGE_KEY_CAP];
         if let Some(stack_key) = build_storage_key_stack(method, path, trimmed_key, &mut key_buf) {
@@ -1130,7 +1159,8 @@ impl ServerHook for IdempotencyRequestHook {
             if let Some(local) = plugin.get_local_store() {
                 plugin.acquire_local_sync(local, method, path, trimmed, req.get_body())
             } else {
-                let fingerprint: u64 = compute_request_fingerprint(method, path, req.get_body());
+                let fingerprint: u64 =
+                    IdempotencyPlugin::compute_request_fingerprint(method, path, req.get_body());
                 let owned_key: String = build_storage_key(method, path, trimmed);
                 let res: IdempotencyLookup = plugin
                     .get_store()

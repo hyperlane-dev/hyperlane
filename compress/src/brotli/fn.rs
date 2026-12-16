@@ -87,7 +87,7 @@ pub(crate) fn noop_metablock_cb(
 /// # Returns
 ///
 /// - `bool` - `true` when compression succeeded; `false` on error.
-pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     let lgwin: u32 = data
         .len()
         .saturating_add(BROTLI_WINDOW_GAP)
@@ -151,7 +151,7 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The compressed bytes, or an empty owned `Vec<u8>` on failure.
-pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let initial_capacity: usize = data.len().min(buffer_size).max(64);
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
     let _: bool = encode_into(data, &mut out);
@@ -172,7 +172,7 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The decompressed bytes, or an empty owned `Vec<u8>` on failure.
-pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Owned(Vec::new());
     }

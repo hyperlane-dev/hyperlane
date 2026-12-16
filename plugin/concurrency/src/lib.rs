@@ -34,8 +34,8 @@ use std::{
 
 use {
     hyperlane::{
-        ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HttpStatus, RETRY_AFTER,
-        Response, ResponseError, ServerHook, Status, Stream, hash_set_xx_hash3_64,
+        ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
+        HttpStatus, RETRY_AFTER, Response, ResponseError, ServerHook, Status, Stream,
         tokio::{
             sync::{OwnedSemaphorePermit, Semaphore},
             time::timeout,

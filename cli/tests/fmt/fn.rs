@@ -3,12 +3,14 @@ use super::*;
 #[test]
 fn test_format_hyperlane_attributes_is_idempotent() {
     let input: &str = "    #[methods( get ,  post ,  put )]\n    #[route( \"/api/v1/items\" )]\n    #[hyperlane::response_header( \"x-id\" , \"1\" )]\n    fn handle() {}\n";
-    let (once, hits1): (String, usize) = format_hyperlane_attributes_in_source(input);
+    let (once, hits1): (String, usize) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_source(input);
     assert_eq!(hits1, 3);
     assert!(once.contains("    #[methods(get, post, put)]\n"));
     assert!(once.contains("    #[route(\"/api/v1/items\")]\n"));
     assert!(once.contains("    #[hyperlane::response_header(\"x-id\", \"1\")]\n"));
-    let (twice, hits2): (String, usize) = format_hyperlane_attributes_in_source(&once);
+    let (twice, hits2): (String, usize) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_source(&once);
     assert_eq!(hits2, 0);
     assert_eq!(once, twice);
 }
@@ -24,7 +26,7 @@ async fn test_execute_fmt_runs_crate_cli_unified_then_hyperlane_attrs() {
     fs::write(&md_path, "# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |\n").unwrap();
     fs::write(&yml_path, "name: \"CI\"\non:\n- push\n").unwrap();
     fs::write(&rs_path, "#[methods( get , post )]\nfn handler() {}\n").unwrap();
-    let report: HyperlaneFmtReport = execute_fmt(&dir, false).await.unwrap();
+    let report: HyperlaneFmtReport = HyperlaneFormatter::execute_fmt(&dir, false).await.unwrap();
     assert_eq!(report.get_text_files_formatted(), 2);
     assert_eq!(report.get_rust_files_formatted(), 1);
     let md_after: String = fs::read_to_string(&md_path).unwrap();
@@ -34,7 +36,8 @@ async fn test_execute_fmt_runs_crate_cli_unified_then_hyperlane_attrs() {
     assert!(yml_after.contains("name: 'CI'"));
     assert!(yml_after.contains("  - push"));
     assert_eq!(rs_after, "#[methods(get, post)]\nfn handler() {}\n");
-    let check_report: HyperlaneFmtReport = execute_fmt(&dir, true).await.unwrap();
+    let check_report: HyperlaneFmtReport =
+        HyperlaneFormatter::execute_fmt(&dir, true).await.unwrap();
     assert_eq!(check_report.get_text_files_formatted(), 0);
     assert_eq!(check_report.get_rust_files_formatted(), 0);
     drop(fs::remove_dir_all(&dir));
@@ -49,24 +52,26 @@ fn test_format_hyperlane_attributes_handles_crlf_and_bare_cr() {
     let bare_cr_source: &str = "fn f() {\n    let s: &str = \"a\rb\";\n}\n";
     fs::write(&bare_cr_path, bare_cr_source).unwrap();
     let (scanned_write, changed_write): (usize, Vec<String>) =
-        format_hyperlane_attributes_in_workspace(&bare_cr_path, false).unwrap();
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&bare_cr_path, false).unwrap();
     assert_eq!(scanned_write, 1);
     assert!(changed_write.is_empty());
     assert_eq!(fs::read_to_string(&bare_cr_path).unwrap(), bare_cr_source);
     let (scanned_check, changed_check): (usize, Vec<String>) =
-        format_hyperlane_attributes_in_workspace(&bare_cr_path, true).unwrap();
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&bare_cr_path, true).unwrap();
     assert_eq!(scanned_check, 1);
     assert!(changed_check.is_empty());
     let crlf_path: PathBuf = dir.join("crlf.rs");
     fs::write(&crlf_path, "fn g() {}\r\n").unwrap();
-    assert!(format_hyperlane_attributes_in_workspace(&crlf_path, true).is_err());
+    assert!(
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&crlf_path, true).is_err()
+    );
     let (scanned_crlf, changed_crlf): (usize, Vec<String>) =
-        format_hyperlane_attributes_in_workspace(&crlf_path, false).unwrap();
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&crlf_path, false).unwrap();
     assert_eq!(scanned_crlf, 1);
     assert_eq!(changed_crlf.len(), 1);
     assert_eq!(fs::read_to_string(&crlf_path).unwrap(), "fn g() {}\n");
     let (scanned_after, changed_after): (usize, Vec<String>) =
-        format_hyperlane_attributes_in_workspace(&crlf_path, true).unwrap();
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&crlf_path, true).unwrap();
     assert_eq!(scanned_after, 1);
     assert!(changed_after.is_empty());
     drop(fs::remove_dir_all(&dir));
@@ -76,12 +81,12 @@ fn test_format_hyperlane_attributes_handles_crlf_and_bare_cr() {
 fn test_format_hyperlane_attributes_edge_cases() {
     let no_nl: &str = "#[methods( get , post )]";
     let (formatted_no_nl, hits_no_nl): (String, usize) =
-        format_hyperlane_attributes_in_source(no_nl);
+        HyperlaneFormatter::format_hyperlane_attributes_in_source(no_nl);
     assert_eq!(hits_no_nl, 1);
     assert_eq!(formatted_no_nl, "#[methods(get, post)]");
     let crlf_no_nl: &str = "#[methods( get , post )]\r\nfn ok() {}";
     let (formatted_crlf, hits_crlf): (String, usize) =
-        format_hyperlane_attributes_in_source(crlf_no_nl);
+        HyperlaneFormatter::format_hyperlane_attributes_in_source(crlf_no_nl);
     assert_eq!(hits_crlf, 1);
     assert_eq!(formatted_crlf, "#[methods(get, post)]\nfn ok() {}");
     let mixed: &str = concat!(
@@ -94,7 +99,7 @@ fn test_format_hyperlane_attributes_edge_cases() {
         "fn keep() {}\n"
     );
     let (formatted_mixed, hits_mixed): (String, usize) =
-        format_hyperlane_attributes_in_source(mixed);
+        HyperlaneFormatter::format_hyperlane_attributes_in_source(mixed);
     assert_eq!(hits_mixed, 2);
     assert!(formatted_mixed.contains("#[methods()]"));
     assert!(formatted_mixed.contains("#[route(\"/a,\\\"b\\\\c\\\"\", (x, [y, {z}]), \"tail\")]"));
@@ -134,27 +139,34 @@ async fn test_execute_fmt_single_file_and_cargo_workspace() {
     }
     let missing_path: PathBuf = dir.join("does_not_exist");
     let (missing_scanned, missing_changed): (usize, Vec<String>) =
-        format_hyperlane_attributes_in_workspace(&missing_path, false).unwrap();
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&missing_path, false).unwrap();
     assert_eq!(missing_scanned, 0);
     assert!(missing_changed.is_empty());
     let (txt_scanned, txt_changed): (usize, Vec<String>) =
-        format_hyperlane_attributes_in_workspace(&txt_path, false).unwrap();
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&txt_path, false).unwrap();
     assert_eq!(txt_scanned, 0);
     assert!(txt_changed.is_empty());
-    let single_report: HyperlaneFmtReport = execute_fmt(&lib_path, false).await.unwrap();
+    let single_report: HyperlaneFmtReport = HyperlaneFormatter::execute_fmt(&lib_path, false)
+        .await
+        .unwrap();
     assert_eq!(single_report.get_rust_files_formatted(), 1);
     let root_rs: PathBuf = dir.join("build.rs");
     fs::write(&root_rs, "#[methods( get , post )]\nfn main() {}\n").unwrap();
-    let root_rs_report: HyperlaneFmtReport = execute_fmt(&root_rs, false).await.unwrap();
+    let root_rs_report: HyperlaneFmtReport = HyperlaneFormatter::execute_fmt(&root_rs, false)
+        .await
+        .unwrap();
     assert_eq!(root_rs_report.get_rust_files_formatted(), 1);
     fs::write(&nested_rs, "#[methods( get , post )]\nfn sub() {}\n").unwrap();
-    let ws_report: HyperlaneFmtReport = execute_fmt(&manifest_path, false).await.unwrap();
+    let ws_report: HyperlaneFmtReport = HyperlaneFormatter::execute_fmt(&manifest_path, false)
+        .await
+        .unwrap();
     assert_eq!(ws_report.get_rust_files_formatted(), 1);
-    let clean_report: HyperlaneFmtReport = execute_fmt(&dir, false).await.unwrap();
+    let clean_report: HyperlaneFmtReport =
+        HyperlaneFormatter::execute_fmt(&dir, false).await.unwrap();
     assert_eq!(clean_report.get_rust_files_formatted(), 0);
-    let check_ok: HyperlaneFmtReport = execute_fmt(&dir, true).await.unwrap();
+    let check_ok: HyperlaneFmtReport = HyperlaneFormatter::execute_fmt(&dir, true).await.unwrap();
     assert_eq!(check_ok.get_rust_files_formatted(), 0);
     fs::write(&lib_path, "pub fn demo(){let x:i32=1;let _:i32=x;}\n").unwrap();
-    assert!(execute_fmt(&dir, true).await.is_err());
+    assert!(HyperlaneFormatter::execute_fmt(&dir, true).await.is_err());
     drop(fs::remove_dir_all(&dir));
 }

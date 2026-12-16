@@ -65,7 +65,7 @@ impl Default for Response {
             version: HttpVersion::Http1_1,
             status_code: HttpStatus::Ok.code(),
             reason_phrase: OK.to_owned(),
-            headers: hash_map_xx_hash3_64(),
+            headers: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
             body: Vec::new(),
         }
     }
@@ -852,7 +852,8 @@ impl Response {
     /// - `Option<HashMapXxHash3_64<String, String>>` - The parsed cookies if the `Set-Cookie` header exists, otherwise `None`.
     #[inline(always)]
     pub fn try_get_cookies(&self) -> Option<HashMapXxHash3_64<String, String>> {
-        let mut cookies: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
+        let mut cookies: HashMapXxHash3_64<String, String> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut found_header: bool = false;
         for (name, values) in self.get_headers() {
             if !name.eq_ignore_ascii_case(SET_COOKIE) {

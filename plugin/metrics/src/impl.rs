@@ -586,9 +586,9 @@ impl MetricsRegistry {
                 custom_gauge_count: AtomicUsize::new(0),
                 custom_histogram_count: AtomicUsize::new(0),
                 custom_est_bytes: AtomicUsize::new(0),
-                custom_counters: RwLock::new(hash_map_xx_hash3_64()),
-                custom_gauges: RwLock::new(hash_map_xx_hash3_64()),
-                custom_histograms: RwLock::new(hash_map_xx_hash3_64()),
+                custom_counters: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+                custom_gauges: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+                custom_histograms: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
             }),
         }
     }

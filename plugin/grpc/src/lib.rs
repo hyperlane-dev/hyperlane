@@ -17,9 +17,9 @@ mod r#type;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*, r#trait::*, r#type::*};
+pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*, r#type::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     collections::VecDeque,
@@ -35,8 +35,8 @@ use std::{
 use {
     http_compress::Compress,
     hyperlane::{
-        CONTENT_TYPE, Context, HashMapXxHash3_64, HttpStatus, Request, Response, ResponseError,
-        ServerHook, Status, Stream, hash_map_xx_hash3_64, tokio::time::timeout,
+        CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus, Request,
+        Response, ResponseError, ServerHook, Status, Stream, tokio::time::timeout,
     },
     lombok_macros::*,
 };

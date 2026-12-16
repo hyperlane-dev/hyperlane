@@ -16,9 +16,9 @@ mod r#type;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#fn::*, r#struct::*};
+pub use {r#const::*, r#struct::*};
 
-pub(crate) use {r#static::*, r#type::*};
+pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     array::from_fn,

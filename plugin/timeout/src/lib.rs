@@ -2,7 +2,7 @@
 //!
 //! Global and per-prefix request deadline budgets for Hyperlane with
 //! `X-Request-Timeout` header clamping, [`RequestDeadline`] context propagation,
-//! [`timeout_future`] async helper, and automatic `504 Gateway Timeout` replies.
+//! [`TimeoutPlugin::timeout_future`] async helper, and automatic `504 Gateway Timeout` replies.
 
 mod r#const;
 mod r#enum;
@@ -15,9 +15,9 @@ mod r#struct;
 #[path = "../tests/mod.rs"]
 mod tests;
 
-pub use {r#const::*, r#enum::*, r#fn::*, r#struct::*};
+pub use {r#const::*, r#enum::*, r#struct::*};
 
-pub(crate) use r#static::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     cmp::Reverse,

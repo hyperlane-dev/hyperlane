@@ -122,7 +122,7 @@ pub(crate) fn decompress_raw_into(data: &[u8], out: &mut Vec<u8>) -> Option<usiz
 ///
 /// - `bool` - `true` when compression succeeded; `false` on error.
 #[inline]
-pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     out.reserve(data.len().saturating_add(16).max(32));
     compress_raw_into(data, out);
     true
@@ -145,7 +145,7 @@ pub fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 /// - `Cow<'_, [u8]>` - The compressed data. If compression is successful, the
 ///   compressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
 ///   is returned.
-pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let initial_capacity: usize = data
         .len()
         .saturating_add(16)
@@ -166,7 +166,7 @@ pub fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The decompressed data.
-pub fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Owned(Vec::new());
     }

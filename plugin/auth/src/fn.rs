@@ -1,27 +1,5 @@
 use super::*;
 
-/// Returns the current Unix epoch timestamp in whole seconds.
-///
-/// # Returns
-///
-/// - `u64` - Seconds since Unix epoch.
-#[inline(always)]
-pub fn auth_now_secs() -> u64 {
-    let anchor: &AuthClockAnchor = AUTH_CLOCK_ANCHOR.get_or_init(|| {
-        let unix_secs: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|dur: Duration| dur.as_secs())
-            .unwrap_or(0);
-        AuthClockAnchor {
-            instant: Instant::now(),
-            unix_secs,
-        }
-    });
-    anchor
-        .unix_secs
-        .wrapping_add(anchor.instant.elapsed().as_secs())
-}
-
 /// Borrows the last value of a lowercased HTTP request header without heap allocation.
 ///
 /// # Arguments
@@ -482,20 +460,6 @@ pub(crate) fn sha256_finish_from(init_state: [u32; 8], prefix_bytes: u64, data: 
     }
 }
 
-/// Computes the FIPS 180-4 SHA-256 digest of `data`.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Input byte slice.
-///
-/// # Returns
-///
-/// - `[u8; 32]` - 256-bit SHA-256 digest.
-#[inline]
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    sha256_finish_from(SHA256_INIT, 0, data)
-}
-
 /// Executes one register-rotating SHA-256 compression step without shifting all 8 state words.
 ///
 /// # Arguments
@@ -784,50 +748,6 @@ pub(crate) fn hmac_sha256_dispatch(key: &[u8], data: &[u8], use_hw: bool) -> [u8
     }
 }
 
-/// Computes the RFC 4231 HMAC-SHA256 tag of `data` under `key` with zero heap allocations.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Secret key bytes.
-/// - `&[u8]` - Input message bytes.
-///
-/// # Returns
-///
-/// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
-#[inline]
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        hmac_sha256_dispatch(key, data, has_aarch64_sha2())
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
-    {
-        HmacSha256Key::new(key).mac(data)
-    }
-}
-
-/// Compares two byte slices in constant time with respect to their contents.
-///
-/// # Arguments
-///
-/// - `&[u8]` - First byte slice.
-/// - `&[u8]` - Second byte slice.
-///
-/// # Returns
-///
-/// - `bool` - `true` when lengths and bytes are identical.
-#[inline]
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
-
 /// Constant-time equality comparison specialized for 32-byte MAC digests using 64-bit words.
 ///
 /// # Arguments
@@ -884,22 +804,6 @@ pub(crate) fn base64url_encode_into(input: &[u8], out: &mut Vec<u8>) {
         tail[1] = BASE64URL_ALPHABET[((val >> 12) & 0x3F) as usize];
         tail[2] = BASE64URL_ALPHABET[((val >> 6) & 0x3F) as usize];
     }
-}
-
-/// Encodes `input` using unpadded RFC 4648 base64url.
-///
-/// # Arguments
-///
-/// - `&[u8]` - Raw bytes to encode.
-///
-/// # Returns
-///
-/// - `String` - Unpadded base64url string.
-#[inline]
-pub fn base64url_encode(input: &[u8]) -> String {
-    let mut buf: Vec<u8> = Vec::with_capacity((input.len() * 4).div_ceil(3));
-    base64url_encode_into(input, &mut buf);
-    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Decodes base64 or base64url bytes into an uninitialized slice using a 256-byte lookup table.
@@ -984,7 +888,7 @@ pub(crate) fn decode_base64_into_uninit(
 #[inline]
 pub(crate) fn decode_base64_into(bytes: &[u8], table: &[u8; 256], out: &mut [u8]) -> Option<usize> {
     // SAFETY: `decode_base64_into_uninit` only writes initialized `u8` values into `uninit_out`.
-    let uninit_out: &mut [MaybeUninit<u8>] = unsafe { slice_as_uninit_mut(out) };
+    let uninit_out: &mut [MaybeUninit<u8>] = unsafe { RawCast::slice_as_uninit_mut(out) };
     decode_base64_into_uninit(bytes, table, uninit_out)
 }
 
@@ -1059,34 +963,6 @@ pub(crate) fn decode_base64_inner(input: &str, url_safe: bool) -> Option<Vec<u8>
     let written: usize = decode_base64_into(bytes, table, &mut out)?;
     out.truncate(written);
     Some(out)
-}
-
-/// Decodes an unpadded RFC 4648 base64url string.
-///
-/// # Arguments
-///
-/// - `&str` - Base64url-encoded string.
-///
-/// # Returns
-///
-/// - `Option<Vec<u8>>` - Decoded bytes, or `None` if malformed.
-#[inline]
-pub fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    decode_base64_inner(input, true)
-}
-
-/// Decodes a standard RFC 4648 base64 string (used by HTTP Basic authentication).
-///
-/// # Arguments
-///
-/// - `&str` - Standard base64-encoded string.
-///
-/// # Returns
-///
-/// - `Option<Vec<u8>>` - Decoded bytes, or `None` if malformed.
-#[inline]
-pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    decode_base64_inner(input, false)
 }
 
 /// Returns a cloned preallocated rejection marker token for `kind` without heap allocation.
@@ -1448,7 +1324,7 @@ pub(crate) fn encode_hs256_header_b64(default_kid: Option<&str>) -> String {
         kid: Some(kid.to_owned()),
     };
     let json_bytes: Vec<u8> = to_vec(&header).unwrap_or_default();
-    base64url_encode(&json_bytes)
+    JwtCodec::base64url_encode(&json_bytes)
 }
 
 /// Appends a JSON-quoted string to `buf`, avoiding `serde_json` overhead when no escaping is needed.

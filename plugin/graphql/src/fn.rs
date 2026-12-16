@@ -532,28 +532,6 @@ pub(crate) fn parse_cached_graphql_document(
     parse_document_with(&CachedGraphqlBuilder, query, max_depth, max_fields)
 }
 
-/// Parses a GraphQL operation document into a [`ParsedOperation`] with DoS depth and complexity limits.
-///
-/// # Arguments
-///
-/// - `&str` - GraphQL query document string.
-/// - `&Map<String, Value>` - Request variables map.
-/// - `usize` - Maximum nesting depth.
-/// - `usize` - Maximum total field selections.
-///
-/// # Returns
-///
-/// - `Result<ParsedOperation, String>` - Parsed operation AST or error message.
-pub fn parse_graphql_document(
-    query: &str,
-    vars: &Map<String, Value>,
-    max_depth: usize,
-    max_fields: usize,
-) -> Result<ParsedOperation, String> {
-    let builder: DirectGraphqlBuilder<'_> = DirectGraphqlBuilder { vars };
-    parse_document_with(&builder, query, max_depth, max_fields)
-}
-
 /// Projects a JSON value according to cached sub-field selections, moving subtrees without cloning when names are unique.
 ///
 /// # Arguments

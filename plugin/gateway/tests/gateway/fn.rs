@@ -2,22 +2,34 @@ use super::*;
 
 #[test]
 fn test_gateway_prefix_boundary_hop_by_hop_and_weighted_selection() {
-    assert!(path_matches_prefix("/api", "/api"));
-    assert!(path_matches_prefix("/api/v1/users", "/api"));
-    assert!(!path_matches_prefix("/apiv2/users", "/api"));
+    assert!(GatewayPlugin::path_matches_prefix("/api", "/api"));
+    assert!(GatewayPlugin::path_matches_prefix("/api/v1/users", "/api"));
+    assert!(!GatewayPlugin::path_matches_prefix("/apiv2/users", "/api"));
     assert_eq!(
-        build_upstream_url("http://127.0.0.1:9000", "/api/users", "a=1", "/api", true),
+        GatewayPlugin::build_upstream_url(
+            "http://127.0.0.1:9000",
+            "/api/users",
+            "a=1",
+            "/api",
+            true
+        ),
         "http://127.0.0.1:9000/users?a=1"
     );
     assert_eq!(
-        build_upstream_url("http://127.0.0.1:9000", "/api", "", "/api", true),
+        GatewayPlugin::build_upstream_url("http://127.0.0.1:9000", "/api", "", "/api", true),
         "http://127.0.0.1:9000/"
     );
     let extra: HashSet<String> = HashSet::from(["x-internal-hop".to_owned()]);
-    assert!(is_hop_by_hop_header("Connection", &extra));
-    assert!(is_hop_by_hop_header("Transfer-Encoding", &extra));
-    assert!(is_hop_by_hop_header("X-Internal-Hop", &extra));
-    assert!(!is_hop_by_hop_header("X-Request-Id", &extra));
+    assert!(GatewayPlugin::is_hop_by_hop_header("Connection", &extra));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "Transfer-Encoding",
+        &extra
+    ));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "X-Internal-Hop",
+        &extra
+    ));
+    assert!(!GatewayPlugin::is_hop_by_hop_header("X-Request-Id", &extra));
     let mut route: GatewayRoute = GatewayRoute::new(
         "/svc",
         vec![
@@ -190,22 +202,22 @@ fn test_gateway_fn_helpers_and_edge_cases() {
     assert_eq!(normalize_prefix("/"), "/");
     assert_eq!(normalize_prefix("api/"), "/api");
     assert_eq!(normalize_prefix("/api/v1/"), "/api/v1");
-    assert!(path_matches_prefix("/anything", "/"));
-    assert!(path_matches_prefix("a", "a"));
-    assert!(!path_matches_prefix("/a", "/api"));
-    assert!(!path_matches_prefix("/apx", "/api"));
-    assert!(!path_matches_prefix("/xpi", "/api"));
-    assert!(path_matches_prefix("/a", ""));
+    assert!(GatewayPlugin::path_matches_prefix("/anything", "/"));
+    assert!(GatewayPlugin::path_matches_prefix("a", "a"));
+    assert!(!GatewayPlugin::path_matches_prefix("/a", "/api"));
+    assert!(!GatewayPlugin::path_matches_prefix("/apx", "/api"));
+    assert!(!GatewayPlugin::path_matches_prefix("/xpi", "/api"));
+    assert!(GatewayPlugin::path_matches_prefix("/a", ""));
     assert_eq!(
-        build_upstream_url("http://u", "/x", "", "/", true),
+        GatewayPlugin::build_upstream_url("http://u", "/x", "", "/", true),
         "http://u/x"
     );
     assert_eq!(
-        build_upstream_url("http://u", "", "", "/api", false),
+        GatewayPlugin::build_upstream_url("http://u", "", "", "/api", false),
         "http://u/"
     );
     assert_eq!(
-        build_upstream_url("http://u", "/api/x", "", "/api", false),
+        GatewayPlugin::build_upstream_url("http://u", "/api/x", "", "/api", false),
         "http://u/api/x"
     );
     let mut qreq: Request = Request::default();
@@ -232,28 +244,56 @@ fn test_gateway_fn_helpers_and_edge_cases() {
     assert!(with_q.contains("k=1"));
     assert!(with_q.contains("k=2"));
     let empty_extra: HashSet<String> = HashSet::new();
-    assert!(is_hop_by_hop_header("TE", &empty_extra));
-    assert!(is_hop_by_hop_header("Upgrade", &empty_extra));
-    assert!(is_hop_by_hop_header("Trailer", &empty_extra));
-    assert!(!is_hop_by_hop_header("abcdefg", &empty_extra));
-    assert!(is_hop_by_hop_header("Connection", &empty_extra));
-    assert!(is_hop_by_hop_header("Keep-Alive", &empty_extra));
-    assert!(!is_hop_by_hop_header("0123456789", &empty_extra));
-    assert!(is_hop_by_hop_header("Proxy-Connection", &empty_extra));
-    assert!(is_hop_by_hop_header("Transfer-Encoding", &empty_extra));
-    assert!(is_hop_by_hop_header("Proxy-Authenticate", &empty_extra));
-    assert!(is_hop_by_hop_header("Proxy-Authorization", &empty_extra));
-    assert!(!is_hop_by_hop_header("x-other", &empty_extra));
+    assert!(GatewayPlugin::is_hop_by_hop_header("TE", &empty_extra));
+    assert!(GatewayPlugin::is_hop_by_hop_header("Upgrade", &empty_extra));
+    assert!(GatewayPlugin::is_hop_by_hop_header("Trailer", &empty_extra));
+    assert!(!GatewayPlugin::is_hop_by_hop_header(
+        "abcdefg",
+        &empty_extra
+    ));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "Connection",
+        &empty_extra
+    ));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "Keep-Alive",
+        &empty_extra
+    ));
+    assert!(!GatewayPlugin::is_hop_by_hop_header(
+        "0123456789",
+        &empty_extra
+    ));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "Proxy-Connection",
+        &empty_extra
+    ));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "Transfer-Encoding",
+        &empty_extra
+    ));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "Proxy-Authenticate",
+        &empty_extra
+    ));
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "Proxy-Authorization",
+        &empty_extra
+    ));
+    assert!(!GatewayPlugin::is_hop_by_hop_header(
+        "x-other",
+        &empty_extra
+    ));
     let extra: HashSet<String> = HashSet::from(["x-hop".to_owned()]);
-    assert!(is_hop_by_hop_header("x-hop", &extra));
-    assert!(!is_hop_by_hop_header("x-miss", &extra));
-    assert!(is_hop_by_hop_header("X-Hop", &extra));
-    assert!(!is_hop_by_hop_header("X-Miss", &extra));
+    assert!(GatewayPlugin::is_hop_by_hop_header("x-hop", &extra));
+    assert!(!GatewayPlugin::is_hop_by_hop_header("x-miss", &extra));
+    assert!(GatewayPlugin::is_hop_by_hop_header("X-Hop", &extra));
+    assert!(!GatewayPlugin::is_hop_by_hop_header("X-Miss", &extra));
     let mut tokens: HashSet<String> = HashSet::new();
     collect_custom_connection_tokens(", , keep-alive, close, X-Custom-Hop", &mut tokens);
     assert!(tokens.contains("x-custom-hop"));
     assert_eq!(tokens.len(), 1usize);
-    let mut resp_hdrs: HashMapXxHash3_64<String, String> = hash_map_xx_hash3_64();
+    let mut resp_hdrs: HashMapXxHash3_64<String, String> =
+        HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     assert!(extract_response_connection_tokens(&resp_hdrs).is_empty());
     resp_hdrs.insert(CONNECTION.to_owned(), "close, x-resp-hop".to_owned());
     let resp_tokens: HashSet<String> = extract_response_connection_tokens(&resp_hdrs);

@@ -1,5 +1,9 @@
 use super::*;
 
+/// Renderer for performance benchmark reports.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BenchmarkReport;
+
 /// The load generator result fields used by the report.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct MeasurementResult {

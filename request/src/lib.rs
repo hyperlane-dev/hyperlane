@@ -19,9 +19,9 @@ pub use {client::*, request::*, response::*};
 
 pub use http_type::{
     ACCEPT, ACCEPT_ANY, BR_BYTES, COLON_U8, CONTENT_LENGTH, CONTENT_TYPE, Compress, ContentType,
-    HOST, HTTP_BR_BYTES, HTTPS_LOWERCASE, HashMapXxHash3_64, HttpStatus, HttpUrlComponents,
-    HttpVersion, LOCATION, Method, Protocol, QUERY, RequestError, SPACE_U8, TAB_U8, USER_AGENT,
-    hash_map_xx_hash3_64,
+    HOST, HTTP_BR_BYTES, HTTPS_LOWERCASE, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus,
+    HttpUrlComponents, HttpVersion, LOCATION, Method, Protocol, QUERY, RequestError, SPACE_U8,
+    TAB_U8, USER_AGENT,
 };
 
 pub use std::{

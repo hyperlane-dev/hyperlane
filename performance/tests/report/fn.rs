@@ -27,7 +27,7 @@ fn report_for(name: &str, rows: &[String]) -> Result<String, String> {
         Ok(()) => {}
         Err(error) => return Err(format!("{error}")),
     }
-    let result: Result<String, String> = render_report(&path);
+    let result: Result<String, String> = BenchmarkReport::render_report(&path);
     match fs::remove_dir_all(&directory) {
         Ok(()) => result,
         Err(error) => Err(format!("{error}")),
@@ -126,7 +126,7 @@ fn reports_an_incomplete_cell() {
 fn rejects_missing_measurements() {
     let directory: PathBuf = temporary_directory("missing");
     let path: PathBuf = directory.join("absent.jsonl");
-    let result: Result<String, String> = render_report(&path);
+    let result: Result<String, String> = BenchmarkReport::render_report(&path);
     match fs::remove_dir_all(&directory) {
         Ok(()) => {}
         Err(error) => panic!("{error}"),
@@ -143,7 +143,7 @@ fn rejects_a_broken_measurement() {
 #[test]
 fn rejects_reading_a_directory_as_measurements() {
     let directory: PathBuf = temporary_directory("dir-read");
-    let result: Result<String, String> = render_report(&directory);
+    let result: Result<String, String> = BenchmarkReport::render_report(&directory);
     let _: Result<(), io::Error> = fs::remove_dir_all(&directory);
     assert!(result.is_err());
 }

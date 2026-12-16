@@ -129,7 +129,7 @@ fn test_openapi_macro_inventory_discovery_and_core_render() {
         filter_param.try_get_description().as_deref(),
         Some("Merged filter")
     );
-    let raw_json: String = render_openapi_json("Core API", "9.9.9");
+    let raw_json: String = OpenApiEndpointMeta::render_openapi_json("Core API", "9.9.9");
     assert!(raw_json.contains("\"openapi\":\"3.1.0\""));
     assert!(raw_json.contains("\"/macro-users/{id}\""));
     assert!(raw_json.contains("\"/macro-orders\""));

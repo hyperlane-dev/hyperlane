@@ -719,7 +719,7 @@ fn is_forbidden_h2_header(name: &str, value: &[u8]) -> bool {
 /// - `Result<(), RequestError>` - `Ok(())` when the authority is unambiguous, or
 ///   `RequestError::InvalidUrlHost` when it is not.
 #[cfg(test)]
-pub fn check_request_authority(headers: &HeaderMap, uri: &Uri) -> Result<(), RequestError> {
+pub(crate) fn check_request_authority(headers: &HeaderMap, uri: &Uri) -> Result<(), RequestError> {
     let host_count: usize = headers.get_all(HOST).iter().count();
     if host_count > 1 {
         return Err(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
@@ -775,7 +775,7 @@ pub fn check_request_authority(headers: &HeaderMap, uri: &Uri) -> Result<(), Req
 /// # Returns
 ///
 /// - `bool` - `true` when both values name the same host.
-pub fn same_authority(authority: &str, host: &str, scheme: Option<&str>) -> bool {
+pub(crate) fn same_authority(authority: &str, host: &str, scheme: Option<&str>) -> bool {
     if authority.eq_ignore_ascii_case(host) {
         return true;
     }
@@ -815,7 +815,10 @@ pub fn same_authority(authority: &str, host: &str, scheme: Option<&str>) -> bool
 ///
 /// - `(String, Option<String>)` - The normalized host, and the normalized port.
 #[cfg(test)]
-pub fn normalize_authority(authority: &str, scheme: Option<&str>) -> (String, Option<String>) {
+pub(crate) fn normalize_authority(
+    authority: &str,
+    scheme: Option<&str>,
+) -> (String, Option<String>) {
     let (host, port): (&str, Option<&str>) = split_authority_port(authority);
     let host: String = host.to_ascii_lowercase();
     let port: Option<String> = port.map(|port: &str| port.to_owned());
@@ -839,7 +842,7 @@ pub fn normalize_authority(authority: &str, scheme: Option<&str>) -> (String, Op
 /// # Returns
 ///
 /// - `(&str, Option<&str>)` - The host, and the port when the value carries one.
-pub fn split_authority_port(authority: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_authority_port(authority: &str) -> (&str, Option<&str>) {
     let authority: &str = authority.trim();
     if authority.starts_with('[') {
         return match authority.find(']') {
@@ -897,7 +900,7 @@ pub(crate) fn fill_request_querys_from_pool(
 /// - `&str` - The query string.
 /// - `&mut RequestQuerys` - The map to fill.
 #[cfg(test)]
-pub fn fill_request_querys(query: &str, querys: &mut RequestQuerys) {
+pub(crate) fn fill_request_querys(query: &str, querys: &mut RequestQuerys) {
     if query.is_empty() {
         return;
     }
@@ -916,7 +919,7 @@ pub fn fill_request_querys(query: &str, querys: &mut RequestQuerys) {
 /// # Returns
 ///
 /// - `Method` - The framework method.
-pub fn protocol_method(method: http::Method) -> Method {
+pub(crate) fn protocol_method(method: http::Method) -> Method {
     if method == http::Method::GET {
         return Method::Get;
     }
@@ -956,7 +959,7 @@ pub fn protocol_method(method: http::Method) -> Method {
 /// # Returns
 ///
 /// - `bool` - `true` when the header must not cross the protocol boundary.
-pub fn is_hop_by_hop(name: &str) -> bool {
+pub(crate) fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name,
         CONNECTION
@@ -1043,7 +1046,7 @@ pub(crate) fn parse_ascii_length(value: &str) -> Result<usize, RequestError> {
 /// # Returns
 ///
 /// - `bool` - `true` when no body bytes may be emitted.
-pub fn is_bodyless_status(status_code: usize, is_head: bool) -> bool {
+pub(crate) fn is_bodyless_status(status_code: usize, is_head: bool) -> bool {
     is_head
         || status_code < 200
         || status_code == HttpStatus::NoContent.code()
@@ -1067,7 +1070,7 @@ pub fn is_bodyless_status(status_code: usize, is_head: bool) -> bool {
 /// # Returns
 ///
 /// - `Result<(), RequestError>` - `Ok(())` while the body stays within the cap, or payload-too-large error.
-pub fn push_bounded_body(
+pub(crate) fn push_bounded_body(
     limit: usize,
     body: &mut Vec<u8>,
     chunk: Bytes,
@@ -1093,7 +1096,7 @@ pub fn push_bounded_body(
 ///
 /// - `String` - The target including its query string and query separator.
 #[cfg(test)]
-pub fn request_target(path: &str, query: Option<&str>) -> String {
+pub(crate) fn request_target(path: &str, query: Option<&str>) -> String {
     match query {
         Some(query) => {
             let mut target: String = String::with_capacity(path.len() + query.len() + 1);

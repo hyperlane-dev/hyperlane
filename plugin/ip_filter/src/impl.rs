@@ -111,7 +111,7 @@ impl IpNet {
     ///
     /// - `Self` - Canonicalized single-host [`IpNet`].
     pub fn from_host(ip: IpAddr) -> Self {
-        match canonicalize_ip(ip) {
+        match ClientIp::canonicalize_ip(ip) {
             IpAddr::V4(v4) => Self::V4 {
                 network: u32::from(v4),
                 mask: u32::MAX,
@@ -136,7 +136,7 @@ impl IpNet {
     /// - `bool` - `true` when `ip` matches this network.
     #[inline]
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (*self, canonicalize_ip(ip)) {
+        match (*self, ClientIp::canonicalize_ip(ip)) {
             (Self::V4 { network, mask, .. }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
             (Self::V6 { network, mask, .. }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
             _ => false,
@@ -164,6 +164,26 @@ impl FromStr for IpNet {
 
 /// Context extraction helper for [`ClientIp`].
 impl ClientIp {
+    /// Canonicalizes `ip` by converting IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4.
+    ///
+    /// # Arguments
+    ///
+    /// - `IpAddr` - Raw IPv4 or IPv6 address.
+    ///
+    /// # Returns
+    ///
+    /// - `IpAddr` - Canonicalized IP address.
+    #[inline]
+    pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            },
+        }
+    }
+
     /// Retrieves the [`ClientIp`] injected by [`IpFilterHook`] from `ctx`.
     ///
     /// # Arguments
@@ -379,7 +399,7 @@ impl CidrTable {
         if self.is_empty() {
             return false;
         }
-        self.contains_canonical(canonicalize_ip(ip))
+        self.contains_canonical(ClientIp::canonicalize_ip(ip))
     }
 
     /// Tests whether an already-canonicalized `ip` matches any compiled CIDR entry without re-canonicalizing.
@@ -718,7 +738,8 @@ impl CompiledIpFilter {
             if unique_exempt.len() <= EXEMPT_SET_THRESHOLD {
                 (unique_exempt.into_boxed_slice(), None)
             } else {
-                let mut set: HashSetXxHash3_64<String> = hash_set_xx_hash3_64();
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
                 for path in unique_exempt {
                     set.insert(path);
                 }
@@ -837,7 +858,7 @@ impl CompiledIpFilter {
             trusted_proxies,
             ..
         } = self;
-        let canonical_peer: IpAddr = canonicalize_ip(peer_ip?);
+        let canonical_peer: IpAddr = ClientIp::canonicalize_ip(peer_ip?);
         if trusted_proxies.is_empty() || !trusted_proxies.contains_canonical(canonical_peer) {
             return Some(ClientIp {
                 ip: canonical_peer,
@@ -934,7 +955,7 @@ impl CompiledIpFilter {
     /// - `bool` - `true` when permitted; `false` when rejected.
     #[inline]
     pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
-        self.is_canonical_ip_allowed(canonicalize_ip(ip))
+        self.is_canonical_ip_allowed(ClientIp::canonicalize_ip(ip))
     }
 
     /// Stores [`ClientIp`] in `ctx`, reusing any unique existing `Arc` slot in place.

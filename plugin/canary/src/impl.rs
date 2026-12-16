@@ -173,6 +173,26 @@ impl CanaryConfig {
 
 /// Evaluation and assignment methods for [`CanaryPlugin`].
 impl CanaryPlugin {
+    /// Computes a deterministic basis-point bucket in `0..10_000` from `experiment` and `subject`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Experiment or feature-flag name.
+    /// - `&str` - Sticky bucketing subject key (for example user ID or session ID).
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Bucket value in `0..10_000`.
+    #[inline(always)]
+    pub fn bucket_basis_points(experiment: &str, subject: &str) -> u16 {
+        let mut hasher: XxHash3_64 = XxHash3_64::default();
+        hasher.write(experiment.as_bytes());
+        hasher.write_u8(BUCKET_HASH_SEP);
+        hasher.write(subject.as_bytes());
+        let digest: u64 = hasher.finish();
+        (digest % u64::from(BASIS_POINTS_MAX)) as u16
+    }
+
     /// Compiles `config` into sorted cumulative-threshold experiment tables.
     ///
     /// # Arguments

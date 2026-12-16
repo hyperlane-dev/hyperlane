@@ -162,6 +162,105 @@ impl MultipartConfig {
 
 /// Parsing and validation engine for [`MultipartPlugin`].
 impl MultipartPlugin {
+    /// Extracts the `boundary` token from a `multipart/form-data; boundary=...` header value.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Content-Type` header string.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Boundary string without surrounding quotes, if valid.
+    pub fn extract_boundary(content_type: &str) -> Option<&str> {
+        let mut parts = content_type.split(';');
+        let media: &str = parts.next()?.trim();
+        if !media.eq_ignore_ascii_case(MULTIPART_FORM_DATA_PREFIX) {
+            return None;
+        }
+        for param in parts {
+            let p: &str = param.trim();
+            if p.len() > BOUNDARY_PARAM_PREFIX.len()
+                && p.as_bytes()[..BOUNDARY_PARAM_PREFIX.len()]
+                    .eq_ignore_ascii_case(BOUNDARY_PARAM_PREFIX.as_bytes())
+            {
+                let raw: &str = p[BOUNDARY_PARAM_PREFIX.len()..].trim();
+                let unquoted: &str = raw
+                    .strip_prefix('"')
+                    .and_then(|s: &str| s.strip_suffix('"'))
+                    .unwrap_or(raw);
+                if !unquoted.is_empty() && unquoted.len() <= 70 {
+                    return Some(unquoted);
+                }
+            }
+        }
+        None
+    }
+
+    /// Sanitizes an uploaded filename against directory traversal, path separators, and control bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `filename` parameter supplied by the client.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Safe basename containing only printable non-separator characters.
+    pub fn sanitize_filename(raw: &str) -> String {
+        let leaf: &str = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(FALLBACK_FILENAME)
+            .trim();
+        let mut clean: String = String::with_capacity(leaf.len().min(128));
+        for ch in leaf.chars().take(128) {
+            if ch.is_control() || ch == ':' {
+                continue;
+            }
+            clean.push(ch);
+        }
+        let trimmed: &str = clean.trim_matches('.');
+        if trimmed.is_empty() {
+            FALLBACK_FILENAME.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    /// Inspects leading magic bytes of `data` to identify common binary file formats.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - File content bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static str>` - Detected MIME type when a known magic signature matches.
+    #[inline]
+    pub fn sniff_magic_mime(data: &[u8]) -> Option<&'static str> {
+        if data.len() >= 8 && data[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+            return Some(MIME_PNG);
+        }
+        if data.len() >= 3 && data[..3] == [0xff, 0xd8, 0xff] {
+            return Some(MIME_JPEG);
+        }
+        if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+            return Some(MIME_GIF);
+        }
+        if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+            return Some(MIME_WEBP);
+        }
+        if data.len() >= 5 && &data[..5] == b"%PDF-" {
+            return Some(MIME_PDF);
+        }
+        if data.len() >= 4 && data[..4] == [b'P', b'K', 0x03, 0x04] {
+            return Some(MIME_ZIP);
+        }
+        if data.len() >= 2 && data[..2] == [0x1f, 0x8b] {
+            return Some(MIME_GZIP);
+        }
+        None
+    }
+
     /// Compiles a standalone [`MultipartPlugin`] from `config`.
     ///
     /// # Arguments
@@ -280,8 +379,8 @@ impl MultipartPlugin {
         if config.get_max_total_bytes() > 0 && body.len() > config.get_max_total_bytes() {
             return Err(MultipartError::TotalTooLarge);
         }
-        let boundary: &str =
-            extract_boundary(content_type).ok_or(MultipartError::MissingBoundary)?;
+        let boundary: &str = MultipartPlugin::extract_boundary(content_type)
+            .ok_or(MultipartError::MissingBoundary)?;
         let boundary_bytes: &[u8] = boundary.as_bytes();
         let mut delim_stack: [u8; 72] = [0u8; 72];
         delim_stack[0] = BYTE_DASH;
@@ -350,7 +449,7 @@ impl MultipartPlugin {
                     return Err(MultipartError::FileTooLarge);
                 }
                 let effective_mime: &str = if config.get_sniff_mime()
-                    && let Some(sniffed) = sniff_magic_mime(payload)
+                    && let Some(sniffed) = MultipartPlugin::sniff_magic_mime(payload)
                 {
                     sniffed
                 } else {
@@ -361,7 +460,7 @@ impl MultipartPlugin {
                 }
                 parsed.files.push(UploadedFile {
                     field_name: field_name.to_owned(),
-                    filename: sanitize_filename(fname),
+                    filename: MultipartPlugin::sanitize_filename(fname),
                     content_type: effective_mime.to_owned(),
                     data: payload.to_vec(),
                 });

@@ -135,7 +135,7 @@ fn run_subprocess_test(exact_name: &str) {
 fn test_ip_filter_cidr_canonicalization_and_radix_lookup() {
     let mapped_v6: IpAddr = IpAddr::from_str("::ffff:10.20.30.40").unwrap();
     assert_eq!(
-        canonicalize_ip(mapped_v6),
+        ClientIp::canonicalize_ip(mapped_v6),
         IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))
     );
     let net_from_mapped: IpNet = IpNet::parse("::ffff:10.0.0.0/104").unwrap();

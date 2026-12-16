@@ -123,29 +123,44 @@ async fn test_static_files_cache_etag_range_sidecar_and_traversal_defense() {
 #[test]
 fn test_resolve_safe_path_and_join_validated_safe_path() {
     let root: &Path = Path::new("/srv/www");
-    assert_eq!(resolve_safe_path(root, "", false), Some(root.to_path_buf()));
     assert_eq!(
-        resolve_safe_path(root, "///", false),
+        StaticFilesPlugin::resolve_safe_path(root, "", false),
         Some(root.to_path_buf())
     );
     assert_eq!(
-        resolve_safe_path(root, "/app.js", false),
+        StaticFilesPlugin::resolve_safe_path(root, "///", false),
+        Some(root.to_path_buf())
+    );
+    assert_eq!(
+        StaticFilesPlugin::resolve_safe_path(root, "/app.js", false),
         Some(root.join("app.js"))
     );
     assert_eq!(
-        resolve_safe_path(root, "/./sub//file.txt", false),
+        StaticFilesPlugin::resolve_safe_path(root, "/./sub//file.txt", false),
         Some(root.join("sub").join("file.txt"))
     );
-    assert_eq!(resolve_safe_path(root, "/../etc/passwd", false), None);
-    assert_eq!(resolve_safe_path(root, "/.env", false), None);
     assert_eq!(
-        resolve_safe_path(root, "/.env", true),
+        StaticFilesPlugin::resolve_safe_path(root, "/../etc/passwd", false),
+        None
+    );
+    assert_eq!(
+        StaticFilesPlugin::resolve_safe_path(root, "/.env", false),
+        None
+    );
+    assert_eq!(
+        StaticFilesPlugin::resolve_safe_path(root, "/.env", true),
         Some(root.join(".env"))
     );
-    assert_eq!(resolve_safe_path(root, "/a\0b", false), None);
-    assert_eq!(resolve_safe_path(root, "/a\\b", false), None);
     assert_eq!(
-        resolve_safe_path(root, "/a%20b/c.txt", false),
+        StaticFilesPlugin::resolve_safe_path(root, "/a\0b", false),
+        None
+    );
+    assert_eq!(
+        StaticFilesPlugin::resolve_safe_path(root, "/a\\b", false),
+        None
+    );
+    assert_eq!(
+        StaticFilesPlugin::resolve_safe_path(root, "/a%20b/c.txt", false),
         Some(root.join("a b/c.txt"))
     );
     assert_eq!(
@@ -171,30 +186,36 @@ fn test_resolve_safe_path_and_join_validated_safe_path() {
 
 #[test]
 fn test_mime_for_path_and_fast_web_mime() {
-    assert_eq!(mime_for_path(Path::new("README")), APPLICATION_OCTET_STREAM);
-    assert_eq!(mime_for_path(Path::new("///")), APPLICATION_OCTET_STREAM);
     assert_eq!(
-        mime_for_path(Path::new("dir/file")),
+        StaticFilesPlugin::mime_for_path(Path::new("README")),
         APPLICATION_OCTET_STREAM
     );
     assert_eq!(
-        mime_for_path(Path::new("dir/a.js/")),
+        StaticFilesPlugin::mime_for_path(Path::new("///")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        StaticFilesPlugin::mime_for_path(Path::new("dir/file")),
+        APPLICATION_OCTET_STREAM
+    );
+    assert_eq!(
+        StaticFilesPlugin::mime_for_path(Path::new("dir/a.js/")),
         APPLICATION_JAVASCRIPT
     );
     assert_eq!(
-        mime_for_path(Path::new(".gitignore")),
+        StaticFilesPlugin::mime_for_path(Path::new(".gitignore")),
         APPLICATION_OCTET_STREAM
     );
     assert_eq!(
-        mime_for_path(Path::new("dir/.env")),
+        StaticFilesPlugin::mime_for_path(Path::new("dir/.env")),
         APPLICATION_OCTET_STREAM
     );
     assert_eq!(
-        mime_for_path(Path::new(OsStr::from_bytes(b"a.\xff"))),
+        StaticFilesPlugin::mime_for_path(Path::new(OsStr::from_bytes(b"a.\xff"))),
         APPLICATION_OCTET_STREAM
     );
     assert_eq!(
-        mime_for_path(Path::new("trailing.")),
+        StaticFilesPlugin::mime_for_path(Path::new("trailing.")),
         APPLICATION_OCTET_STREAM
     );
     let fast_cases: [(&str, &str); 23] = [
@@ -223,9 +244,12 @@ fn test_mime_for_path_and_fast_web_mime() {
         ("a.webm", VIDEO_WEBM),
     ];
     for (name, expected) in fast_cases {
-        assert_eq!(mime_for_path(Path::new(name)), expected);
+        assert_eq!(StaticFilesPlugin::mime_for_path(Path::new(name)), expected);
     }
-    assert_eq!(mime_for_path(Path::new("a.woff2")), FONT_WOFF2);
+    assert_eq!(
+        StaticFilesPlugin::mime_for_path(Path::new("a.woff2")),
+        FONT_WOFF2
+    );
     assert_eq!(fast_web_mime(b"rs"), None);
     assert_eq!(fast_web_mime(b"jx"), None);
     assert_eq!(fast_web_mime(b"bmp"), None);
@@ -236,55 +260,92 @@ fn test_mime_for_path_and_fast_web_mime() {
     assert_eq!(fast_web_mime(b"hello"), None);
     assert_eq!(fast_web_mime(b"c"), None);
     assert_eq!(fast_web_mime(b"custom"), None);
-    let bmp_lower: &str = mime_for_path(Path::new("a.bmp"));
+    let bmp_lower: &str = StaticFilesPlugin::mime_for_path(Path::new("a.bmp"));
     assert_ne!(bmp_lower, APPLICATION_OCTET_STREAM);
-    let bmp_upper: &str = mime_for_path(Path::new("a.BMP"));
+    let bmp_upper: &str = StaticFilesPlugin::mime_for_path(Path::new("a.BMP"));
     assert_eq!(bmp_upper, bmp_lower);
-    let unknown_lower: &str = mime_for_path(Path::new("a.unknownextxyz"));
+    let unknown_lower: &str = StaticFilesPlugin::mime_for_path(Path::new("a.unknownextxyz"));
     assert_eq!(unknown_lower, APPLICATION_OCTET_STREAM);
-    let unknown_long_upper: &str = mime_for_path(Path::new("a.ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"));
+    let unknown_long_upper: &str =
+        StaticFilesPlugin::mime_for_path(Path::new("a.ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"));
     assert_eq!(unknown_long_upper, APPLICATION_OCTET_STREAM);
 }
 
 #[test]
 fn test_if_none_match_range_and_formatting_helpers() {
-    assert!(if_none_match_matches("*", "\"1-2\""));
-    assert!(if_none_match_matches(" \"1-2\" ", "\"1-2\""));
-    assert!(if_none_match_matches("\"a\", W/\"1-2\"", "\"1-2\""));
-    assert!(if_none_match_matches("\"a\", \"1-2\"", "\"1-2\""));
-    assert!(!if_none_match_matches("\"a\", \"b\"", "\"1-2\""));
-    assert_eq!(parse_byte_range("bytes=0-1", 0), None);
-    assert_eq!(parse_byte_range("items=0-1", 10), None);
-    assert_eq!(parse_byte_range("bytes=0-1, 2-3", 10), None);
-    assert_eq!(parse_byte_range("bytes=0", 10), None);
-    assert_eq!(parse_byte_range("bytes=-4", 10), Some((6, 9)));
-    assert_eq!(parse_byte_range("bytes=-99", 10), Some((0, 9)));
-    assert_eq!(parse_byte_range("bytes=-0", 10), None);
-    assert_eq!(parse_byte_range("bytes=-abc", 10), None);
-    assert_eq!(parse_byte_range("bytes=abc-5", 10), None);
-    assert_eq!(parse_byte_range("bytes=10-12", 10), None);
-    assert_eq!(parse_byte_range("bytes=5-", 10), Some((5, 9)));
-    assert_eq!(parse_byte_range("bytes=2-99", 10), Some((2, 9)));
-    assert_eq!(parse_byte_range("bytes=2-abc", 10), None);
-    assert_eq!(parse_byte_range("bytes=7-3", 10), None);
+    assert!(StaticFilesPlugin::if_none_match_matches("*", "\"1-2\""));
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        " \"1-2\" ",
+        "\"1-2\""
+    ));
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "\"a\", W/\"1-2\"",
+        "\"1-2\""
+    ));
+    assert!(StaticFilesPlugin::if_none_match_matches(
+        "\"a\", \"1-2\"",
+        "\"1-2\""
+    ));
+    assert!(!StaticFilesPlugin::if_none_match_matches(
+        "\"a\", \"b\"",
+        "\"1-2\""
+    ));
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=0-1", 0), None);
+    assert_eq!(StaticFilesPlugin::parse_byte_range("items=0-1", 10), None);
     assert_eq!(
-        parse_byte_range("bytes=999999999999999999999999999-1", 10),
+        StaticFilesPlugin::parse_byte_range("bytes=0-1, 2-3", 10),
+        None
+    );
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=0", 10), None);
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range("bytes=-4", 10),
+        Some((6, 9))
+    );
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range("bytes=-99", 10),
+        Some((0, 9))
+    );
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=-0", 10), None);
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=-abc", 10), None);
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=abc-5", 10), None);
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=10-12", 10), None);
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range("bytes=5-", 10),
+        Some((5, 9))
+    );
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range("bytes=2-99", 10),
+        Some((2, 9))
+    );
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=2-abc", 10), None);
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=7-3", 10), None);
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range("bytes=999999999999999999999999999-1", 10),
         None
     );
     assert_eq!(
-        parse_byte_range("bytes=0-999999999999999999999999999", 10),
+        StaticFilesPlugin::parse_byte_range("bytes=0-999999999999999999999999999", 10),
         None
     );
     assert_eq!(
-        parse_byte_range("bytes=-999999999999999999999999999", 10),
+        StaticFilesPlugin::parse_byte_range("bytes=-999999999999999999999999999", 10),
         None
     );
-    assert_eq!(parse_byte_range("bytes=-", 10), None);
-    assert_eq!(parse_byte_range("bytes=  0 - 4 ", 10), Some((0, 4)));
-    assert_eq!(parse_byte_range("bytes=\t-4\t", 10), Some((6, 9)));
-    assert_eq!(parse_byte_range(" \tbytes=0-4\t ", 10), Some((0, 4)));
-    assert_eq!(parse_byte_range("   ", 10), None);
-    assert_eq!(parse_byte_range("bytes=", 10), None);
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=-", 10), None);
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range("bytes=  0 - 4 ", 10),
+        Some((0, 4))
+    );
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range("bytes=\t-4\t", 10),
+        Some((6, 9))
+    );
+    assert_eq!(
+        StaticFilesPlugin::parse_byte_range(" \tbytes=0-4\t ", 10),
+        Some((0, 4))
+    );
+    assert_eq!(StaticFilesPlugin::parse_byte_range("   ", 10), None);
+    assert_eq!(StaticFilesPlugin::parse_byte_range("bytes=", 10), None);
     let mut hex_buf: [u8; 32] = [0u8; 32];
     let pos0: usize = write_hex_u64_compact(0, &mut hex_buf, 0);
     assert_eq!(&hex_buf[..pos0], b"0");

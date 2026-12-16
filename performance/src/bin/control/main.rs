@@ -62,7 +62,7 @@ use {
     h2::Reason,
     h3::client,
     http::{Method, Request},
-    hyperlane_performance::generate_certificates,
+    hyperlane_performance::CertificateGenerator,
     quinn::crypto::rustls::QuicClientConfig,
     rustls::{ClientConfig, RootCertStore},
     tokio::{
@@ -85,7 +85,7 @@ pub(crate) type Http3Connection = h3::server::Connection<h3_quinn::Connection, B
 /// # Returns
 ///
 /// - `Result<(), String>` - Nothing, or the reason the server could not start.
-pub async fn serve() -> Result<(), String> {
+async fn serve() -> Result<(), String> {
     let address: String = match var(ENV_ADDRESS) {
         Ok(address) => address,
         Err(_) => DEFAULT_ADDRESS.to_owned(),

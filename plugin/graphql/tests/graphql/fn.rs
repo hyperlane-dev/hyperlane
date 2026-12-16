@@ -129,7 +129,7 @@ async fn make_test_stream() -> (Stream, TcpStream) {
 fn test_graphql_parser_values_trivia_errors_and_materialize() {
     let mut vars: Map<String, Value> = Map::new();
     let _: Option<Value> = vars.insert("x".to_owned(), json!(10));
-    let parsed: ParsedOperation = parse_graphql_document(
+    let parsed: ParsedOperation = GraphqlPlugin::parse_graphql_document(
         "query _Op($x: Int = (1)) { # comment\n _a, b: field_1(s: \"\", esc: \"a\\\"\\\\\\n\\r\\t\\x\", arr: [1, 2], darr: [1, $x, 3], obj: { k: -5, f1: 1.5e+2, f2: 2E-1, b1: true, b2: false, n: null, en: ACTIVE }, dobj: { k: 1, v: $x, z: 2 }) { id } }",
         &vars,
         8,
@@ -140,9 +140,13 @@ fn test_graphql_parser_values_trivia_errors_and_materialize() {
     assert_eq!(parsed.get_name(), "_Op");
     assert_eq!(parsed.get_selections()[0].response_key(), "_a");
     assert_eq!(parsed.get_selections()[1].response_key(), "b");
-    let static_only: ParsedOperation =
-        parse_graphql_document("{ a(k: 1, b: \"hi\") { sub } } # eof comment", &vars, 8, 32)
-            .unwrap();
+    let static_only: ParsedOperation = GraphqlPlugin::parse_graphql_document(
+        "{ a(k: 1, b: \"hi\") { sub } } # eof comment",
+        &vars,
+        8,
+        32,
+    )
+    .unwrap();
     assert_eq!(static_only.get_selections()[0].response_key(), "a");
     let mut pos: usize = 0;
     let num_eof: CachedArgValue =
@@ -202,10 +206,10 @@ fn test_graphql_parser_values_trivia_errors_and_materialize() {
         "{ a(x: @) }",
     ];
     for q in invalid_queries {
-        assert!(parse_graphql_document(q, &vars, 2, 2).is_err());
+        assert!(GraphqlPlugin::parse_graphql_document(q, &vars, 2, 2).is_err());
     }
     for bad_num in ["{ a(x: 1..2) }", "{ a(x: 1e999) }", "{ a(x: -) }"] {
-        assert!(parse_graphql_document(bad_num, &vars, 4, 4).is_err());
+        assert!(GraphqlPlugin::parse_graphql_document(bad_num, &vars, 4, 4).is_err());
     }
 }
 

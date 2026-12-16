@@ -45,31 +45,34 @@ inventory::submit! {
 #[test]
 fn openapi_path_normalization_and_param_extraction() {
     assert_eq!(
-        normalize_openapi_path("/users/{id:[0-9]{1,3}}/posts/{slug}"),
+        OpenApiEndpointMeta::normalize_openapi_path("/users/{id:[0-9]{1,3}}/posts/{slug}"),
         "/users/{id}/posts/{slug}"
     );
     assert_eq!(
-        normalize_openapi_path("/unclosed/{id/literal"),
+        OpenApiEndpointMeta::normalize_openapi_path("/unclosed/{id/literal"),
         "/unclosed/{id/literal"
     );
     assert_eq!(
-        normalize_openapi_path("/double/{a:b:c}/plain"),
+        OpenApiEndpointMeta::normalize_openapi_path("/double/{a:b:c}/plain"),
         "/double/{a}/plain"
     );
     assert_eq!(
-        normalize_openapi_path("/nested/{id:[a{b:c}]}/end"),
+        OpenApiEndpointMeta::normalize_openapi_path("/nested/{id:[a{b:c}]}/end"),
         "/nested/{id}/end"
     );
-    let params: Vec<String> =
-        extract_openapi_path_params("/a/{id}/b/{id}/c/{}/d/{name}/e/{unclosed");
+    let params: Vec<String> = OpenApiEndpointMeta::extract_openapi_path_params(
+        "/a/{id}/b/{id}/c/{}/d/{name}/e/{unclosed",
+    );
     assert_eq!(params, vec!["id".to_string(), "name".to_string()]);
 }
 
 #[test]
 fn openapi_collect_and_render_json_covers_all_fields() {
-    let endpoints: Vec<&'static OpenApiEndpointMeta> = collect_openapi_endpoints();
+    let endpoints: Vec<&'static OpenApiEndpointMeta> =
+        OpenApiEndpointMeta::collect_openapi_endpoints();
     assert!(endpoints.len() >= 3);
-    let rendered: String = render_openapi_json("Test \"API\"\n\t\x08", "1.0\\r\r");
+    let rendered: String =
+        OpenApiEndpointMeta::render_openapi_json("Test \"API\"\n\t\x08", "1.0\\r\r");
     assert!(rendered.contains("\"openapi\":\"3.1.0\""));
     assert!(rendered.contains("\"/items/{id}/tags/{tag}\""));
     assert!(rendered.contains("\"deprecated\":true"));

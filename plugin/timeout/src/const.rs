@@ -17,7 +17,7 @@ pub const DEFAULT_TIMEOUT_CONTENT_TYPE: &str = "application/json; charset=utf-8"
 pub const DEFAULT_TIMEOUT_BODY: &[u8] =
     br#"{"error":"gateway_timeout","message":"request deadline exceeded"}"#;
 
-/// Error message returned when [`timeout_future`] expires.
+/// Error message returned when [`TimeoutPlugin::timeout_future`] expires.
 pub(crate) const ERR_DEADLINE_EXCEEDED: &str = "request deadline exceeded";
 
 /// Root slash path constant.

@@ -11,19 +11,22 @@ fn to_hex(bytes: &[u8]) -> String {
 #[test]
 fn test_auth_sha256_hmac_rfc4231_and_jwt_rotation_and_security() {
     assert_eq!(
-        to_hex(&sha256(b"abc")),
+        to_hex(&JwtCodec::sha256(b"abc")),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(
-        to_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+        to_hex(&JwtCodec::hmac_sha256(
+            b"Jefe",
+            b"what do ya want for nothing?"
+        )),
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
     assert_eq!(
-        to_hex(&hmac_sha256(&[0x0bu8; 20], b"Hi There")),
+        to_hex(&JwtCodec::hmac_sha256(&[0x0bu8; 20], b"Hi There")),
         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
     );
     assert_eq!(
-        to_hex(&hmac_sha256(
+        to_hex(&JwtCodec::hmac_sha256(
             &[0xaau8; 131],
             b"Test Using Larger Than Block-Size Key - Hash Key First"
         )),
@@ -53,8 +56,8 @@ fn test_auth_sha256_hmac_rfc4231_and_jwt_rotation_and_security() {
         codec.decode_at(&token, expired_at),
         Err(AuthError::TokenExpired)
     );
-    let alg_none_header: String = base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
-    let payload: String = base64url_encode(br#"{"sub":"attacker"}"#);
+    let alg_none_header: String = JwtCodec::base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload: String = JwtCodec::base64url_encode(br#"{"sub":"attacker"}"#);
     let forged: String = format!("{alg_none_header}.{payload}.AAAA");
     assert_eq!(codec.decode(&forged), Err(AuthError::UnsupportedAlgorithm));
 }
@@ -105,11 +108,11 @@ async fn test_auth_composite_jwt_apikey_and_basic_authenticators() {
 #[test]
 fn test_auth_sha256_hw_matches_sw_and_jwt_extra_claims_roundtrip() {
     assert_eq!(
-        to_hex(&sha256(b"")),
+        to_hex(&JwtCodec::sha256(b"")),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
     assert_eq!(
-        to_hex(&sha256(
+        to_hex(&JwtCodec::sha256(
             b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
         )),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
@@ -120,7 +123,7 @@ fn test_auth_sha256_hw_matches_sw_and_jwt_extra_claims_roundtrip() {
         for i in 0..len {
             payload.push(((i * 31 + 17) & 0xFF) as u8);
         }
-        let fast_digest: [u8; 32] = sha256(&payload);
+        let fast_digest: [u8; 32] = JwtCodec::sha256(&payload);
         let sw_digest: [u8; 32] =
             sha256_words_to_bytes(sha256_finish_words_sw(SHA256_INIT, 0, &payload));
         assert_eq!(fast_digest, sw_digest, "sha256 mismatch at len={len}");
@@ -134,7 +137,7 @@ fn test_auth_sha256_hw_matches_sw_and_jwt_extra_claims_roundtrip() {
             let msg: Vec<u8> = (0..msg_len)
                 .map(|i: usize| (i as u8).wrapping_mul(13))
                 .collect();
-            let oneshot: [u8; 32] = hmac_sha256(&key, &msg);
+            let oneshot: [u8; 32] = JwtCodec::hmac_sha256(&key, &msg);
             let keyed: [u8; 32] = precomputed.mac(&msg);
             assert_eq!(oneshot, keyed, "hmac mismatch key={key_len} msg={msg_len}");
         }
@@ -162,18 +165,18 @@ fn test_auth_sha256_hw_matches_sw_and_jwt_extra_claims_roundtrip() {
     assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","iat":null,"iat":0}"#).is_err());
     assert!(from_slice::<JwtClaims>(br#"{"sub":"alice","jti":null,"jti":"id"}"#).is_err());
     let dup_payload_b64: String =
-        base64url_encode(br#"{"sub":"alice","exp":null,"exp":9999999999}"#);
+        JwtCodec::base64url_encode(br#"{"sub":"alice","exp":null,"exp":9999999999}"#);
     let signing_input: String = format!("{DEFAULT_HS256_HEADER_B64}.{dup_payload_b64}");
-    let dup_sig: [u8; 32] = hmac_sha256(b"extra-claims-secret", signing_input.as_bytes());
-    let dup_token: String = format!("{signing_input}.{}", base64url_encode(&dup_sig));
+    let dup_sig: [u8; 32] = JwtCodec::hmac_sha256(b"extra-claims-secret", signing_input.as_bytes());
+    let dup_token: String = format!("{signing_input}.{}", JwtCodec::base64url_encode(&dup_sig));
     assert_eq!(codec.decode(&dup_token), Err(AuthError::InvalidCredentials));
     let escaped_claims: JwtClaims = JwtClaims::new("user\"quoted", 600).with_roles(["a\\b"]);
     let escaped_tok: String = codec.encode(&escaped_claims).unwrap();
     assert_eq!(codec.decode(&escaped_tok).unwrap(), escaped_claims);
-    let empty_roles_payload: String = base64url_encode(br#"{"sub":"u1","roles":[]}"#);
+    let empty_roles_payload: String = JwtCodec::base64url_encode(br#"{"sub":"u1","roles":[]}"#);
     let er_input: String = format!("{DEFAULT_HS256_HEADER_B64}.{empty_roles_payload}");
-    let er_sig: [u8; 32] = hmac_sha256(b"extra-claims-secret", er_input.as_bytes());
-    let er_tok: String = format!("{er_input}.{}", base64url_encode(&er_sig));
+    let er_sig: [u8; 32] = JwtCodec::hmac_sha256(b"extra-claims-secret", er_input.as_bytes());
+    let er_tok: String = format!("{er_input}.{}", JwtCodec::base64url_encode(&er_sig));
     let er_decoded: JwtClaims = codec.decode(&er_tok).unwrap();
     assert_eq!(er_decoded.get_sub(), "u1");
     assert!(er_decoded.get_roles().is_empty());
@@ -187,10 +190,10 @@ fn test_auth_sha256_hw_matches_sw_and_jwt_extra_claims_roundtrip() {
     assert_eq!(owned_key_claims.try_get_aud().as_deref(), Some("a"));
     assert_eq!(owned_key_claims.try_get_jti().as_deref(), Some("j"));
     assert_eq!(strip_auth_scheme("bearer", "bearer"), None);
-    let leading_zero_payload: String = base64url_encode(br#"{"sub":"u1","exp":01}"#);
+    let leading_zero_payload: String = JwtCodec::base64url_encode(br#"{"sub":"u1","exp":01}"#);
     let lz_input: String = format!("{DEFAULT_HS256_HEADER_B64}.{leading_zero_payload}");
-    let lz_sig: [u8; 32] = hmac_sha256(b"extra-claims-secret", lz_input.as_bytes());
-    let lz_tok: String = format!("{lz_input}.{}", base64url_encode(&lz_sig));
+    let lz_sig: [u8; 32] = JwtCodec::hmac_sha256(b"extra-claims-secret", lz_input.as_bytes());
+    let lz_tok: String = format!("{lz_input}.{}", JwtCodec::base64url_encode(&lz_sig));
     assert_eq!(codec.decode(&lz_tok), Err(AuthError::InvalidCredentials));
 }
 
@@ -299,7 +302,7 @@ fn test_auth_crypto_dispatch_base64_json_fast_parser_and_serde() {
     }
     let sw_key: HmacSha256Key = HmacSha256Key::new(b"k");
     assert_eq!(sw_key.mac_sw(b"v"), sw_key.mac(b"v"));
-    assert!(!constant_time_eq(b"a", b"ab"));
+    assert!(!JwtCodec::constant_time_eq(b"a", b"ab"));
     let mut tiny_out: [u8; 1] = [0u8; 1];
     assert_eq!(
         decode_base64_into(b"A", &BASE64URL_DECODE_TABLE, &mut tiny_out),
@@ -333,12 +336,12 @@ fn test_auth_crypto_dispatch_base64_json_fast_parser_and_serde() {
         JwtCodec::new(b"secret").decode(&wrong_hdr_same_len),
         Err(AuthError::InvalidCredentials)
     );
-    assert_eq!(base64url_decode("A"), None);
-    assert_eq!(base64url_decode("YQ").unwrap(), b"a");
-    assert_eq!(base64url_decode("YWI").unwrap(), b"ab");
-    assert_eq!(base64url_decode("YWJj").unwrap(), b"abc");
-    assert_eq!(base64_decode("YWJj").unwrap(), b"abc");
-    assert_eq!(base64_decode("A"), None);
+    assert_eq!(JwtCodec::base64url_decode("A"), None);
+    assert_eq!(JwtCodec::base64url_decode("YQ").unwrap(), b"a");
+    assert_eq!(JwtCodec::base64url_decode("YWI").unwrap(), b"ab");
+    assert_eq!(JwtCodec::base64url_decode("YWJj").unwrap(), b"abc");
+    assert_eq!(JwtCodec::base64_decode("YWJj").unwrap(), b"abc");
+    assert_eq!(JwtCodec::base64_decode("A"), None);
     let _: ArcAnySendSync = auth_reject_token(AuthRejectKind::Unauthorized);
     let _: ArcAnySendSync = auth_reject_token(AuthRejectKind::Forbidden);
     assert_eq!(skip_json_ws(b" \t\n\rx", 0), 4);
@@ -475,28 +478,31 @@ async fn test_auth_jwt_codec_authenticators_and_plugin_hook_matrix() {
         "{{\"alg\":\"HS256\",\"typ\":\"JWT\",\"pad\":\"{}\"}}",
         "p".repeat(JWT_STACK_HEADER_CAP + 16)
     );
-    let long_hdr_b64: String = base64url_encode(long_hdr_json.as_bytes());
-    let min_pay_b64: String = base64url_encode(br#"{"sub":"u1"}"#);
+    let long_hdr_b64: String = JwtCodec::base64url_encode(long_hdr_json.as_bytes());
+    let min_pay_b64: String = JwtCodec::base64url_encode(br#"{"sub":"u1"}"#);
     let lh_input: String = format!("{long_hdr_b64}.{min_pay_b64}");
-    let lh_sig: [u8; 32] = hmac_sha256(b"s1", lh_input.as_bytes());
-    let lh_tok: String = format!("{lh_input}.{}", base64url_encode(&lh_sig));
+    let lh_sig: [u8; 32] = JwtCodec::hmac_sha256(b"s1", lh_input.as_bytes());
+    let lh_tok: String = format!("{lh_input}.{}", JwtCodec::base64url_encode(&lh_sig));
     assert_eq!(plain_codec.decode(&lh_tok).unwrap().get_sub(), "u1");
-    let kid_hdr_b64: String = base64url_encode(br#"{"alg":"HS256","kid":"k1"}"#);
+    let kid_hdr_b64: String = JwtCodec::base64url_encode(br#"{"alg":"HS256","kid":"k1"}"#);
     let kh_input: String = format!("{kid_hdr_b64}.{min_pay_b64}");
-    let kh_sig: [u8; 32] = hmac_sha256(b"k1-sec-v2", kh_input.as_bytes());
-    let kh_tok: String = format!("{kh_input}.{}", base64url_encode(&kh_sig));
+    let kh_sig: [u8; 32] = JwtCodec::hmac_sha256(b"k1-sec-v2", kh_input.as_bytes());
+    let kh_tok: String = format!("{kh_input}.{}", JwtCodec::base64url_encode(&kh_sig));
     let codec_no_req: JwtCodec =
         JwtCodec::new(b"s1".to_vec()).with_key("k1", b"k1-sec-v2".to_vec());
     assert_eq!(codec_no_req.decode(&kh_tok).unwrap().get_sub(), "u1");
-    let bad_kid_hdr: String = base64url_encode(br#"{"alg":"HS256","kid":"missing"}"#);
-    let bkh_tok: String = format!("{bad_kid_hdr}.{min_pay_b64}.{}", base64url_encode(&kh_sig));
+    let bad_kid_hdr: String = JwtCodec::base64url_encode(br#"{"alg":"HS256","kid":"missing"}"#);
+    let bkh_tok: String = format!(
+        "{bad_kid_hdr}.{min_pay_b64}.{}",
+        JwtCodec::base64url_encode(&kh_sig)
+    );
     assert_eq!(
         codec_no_req.decode(&bkh_tok),
         Err(AuthError::InvalidCredentials)
     );
     let wrong_sig_tok: String = format!(
         "{DEFAULT_HS256_HEADER_B64}.{min_pay_b64}.{}",
-        base64url_encode(&[7u8; 32])
+        JwtCodec::base64url_encode(&[7u8; 32])
     );
     assert_eq!(
         plain_codec.decode(&wrong_sig_tok),
@@ -602,7 +608,7 @@ async fn test_auth_jwt_codec_authenticators_and_plugin_hook_matrix() {
         basic_auth.authenticate(&basic_ctx).await,
         Err(AuthError::InvalidCredentials)
     );
-    let long_cred_b64: String = base64url_encode(format!("u:{long_pass}").as_bytes())
+    let long_cred_b64: String = JwtCodec::base64url_encode(format!("u:{long_pass}").as_bytes())
         .replace('-', "+")
         .replace('_', "/");
     basic_ctx.get_mut_request().get_mut_headers().insert(
@@ -626,7 +632,7 @@ async fn test_auth_jwt_codec_authenticators_and_plugin_hook_matrix() {
         basic_auth.authenticate(&basic_ctx).await,
         Err(AuthError::InvalidCredentials)
     );
-    let no_colon_b64: String = base64url_encode(b"nocolon");
+    let no_colon_b64: String = JwtCodec::base64url_encode(b"nocolon");
     basic_ctx.get_mut_request().get_mut_headers().insert(
         AUTHORIZATION.to_owned(),
         VecDeque::from([format!("Basic {no_colon_b64}")]),
@@ -635,7 +641,7 @@ async fn test_auth_jwt_codec_authenticators_and_plugin_hook_matrix() {
         basic_auth.authenticate(&basic_ctx).await,
         Err(AuthError::InvalidCredentials)
     );
-    let bad_pass_b64: String = base64url_encode(b"u:wrong");
+    let bad_pass_b64: String = JwtCodec::base64url_encode(b"u:wrong");
     basic_ctx.get_mut_request().get_mut_headers().insert(
         AUTHORIZATION.to_owned(),
         VecDeque::from([format!("Basic {bad_pass_b64}")]),

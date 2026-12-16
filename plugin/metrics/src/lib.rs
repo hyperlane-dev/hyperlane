@@ -34,7 +34,7 @@ use std::{
 use {
     hyperlane::{
         AUTHORIZATION, ArcAnySendSync, CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64,
-        HttpStatus, Request, ResponseError, ServerHook, Status, Stream, hash_map_xx_hash3_64,
+        HashMapXxHash3_64Factory, HttpStatus, Request, ResponseError, ServerHook, Status, Stream,
     },
     lombok_macros::*,
 };

@@ -1,5 +1,9 @@
 use super::*;
 
+/// Formatter runner for `hyperlane fmt`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HyperlaneFormatter;
+
 /// Structured formatting summary returned by `hyperlane fmt`.
 #[derive(Clone, Data, Debug, Default, Eq, New, PartialEq)]
 pub struct HyperlaneFmtReport {

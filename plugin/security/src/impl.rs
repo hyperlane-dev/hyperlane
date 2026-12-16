@@ -253,6 +253,179 @@ impl SecurityConfig {
 
 /// Inherent implementation of [`SecurityPlugin`].
 impl SecurityPlugin {
+    /// Computes the FIPS 180-4 SHA-256 digest of `data`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit SHA-256 digest.
+    #[inline]
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        sha256_finalize_from_state(SHA256_INIT, data, 0)
+    }
+
+    /// Computes the RFC 4231 HMAC-SHA256 authentication code of `data` under `key`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Secret HMAC key bytes.
+    /// - `&[u8]` - Message payload bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+    #[inline]
+    pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        let pre: HmacSha256Key = precompute_hmac_sha256_key(key);
+        hmac_sha256_with_key(&pre, data)
+    }
+
+    /// Compares two byte slices in constant time with respect to their contents using 8-byte word XORs.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - First byte slice.
+    /// - `&[u8]` - Second byte slice.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` iff both slices have identical length and contents.
+    #[inline]
+    pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
+        let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+        let mut diff64: u64 = 0;
+        for i in 0..a_chunks.len() {
+            diff64 |= u64::from_ne_bytes(a_chunks[i]) ^ u64::from_ne_bytes(b_chunks[i]);
+        }
+        let mut diff8: u8 = 0;
+        for i in 0..a_rem.len() {
+            diff8 |= a_rem[i] ^ b_rem[i];
+        }
+        diff64 == 0 && diff8 == 0
+    }
+
+    /// Issues a stateless HMAC-SHA256 signed CSRF token `"<nonce>.<hex_mac>"`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Server-side CSRF HMAC secret.
+    /// - `&str` - Caller-supplied unique nonce (must not contain `'.'`).
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Signed CSRF token suitable for double-submit cookie and header transport.
+    pub fn issue_csrf_token(secret: &[u8], nonce: &str) -> String {
+        let mac: [u8; 32] = Self::hmac_sha256(secret, nonce.as_bytes());
+        let sig_bytes: [u8; 64] = encode_hex_32_stack(&mac);
+        let mut out: String = String::with_capacity(nonce.len() + 1 + sig_bytes.len());
+        out.push_str(nonce);
+        out.push('.');
+        out.push_str(from_utf8(&sig_bytes).unwrap_or_default());
+        out
+    }
+
+    /// Verifies a stateless HMAC-SHA256 signed CSRF token in constant time.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Server-side CSRF HMAC secret.
+    /// - `&str` - Candidate CSRF token (`"<nonce>.<hex_mac>"`).
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the token signature is valid under `secret`.
+    #[inline]
+    pub fn verify_csrf_token(secret: &[u8], token: &str) -> bool {
+        let Some((nonce, provided_sig)) = token.split_once('.') else {
+            return false;
+        };
+        if nonce.is_empty() || provided_sig.len() != 64 {
+            return false;
+        }
+        let expected_mac: [u8; 32] = Self::hmac_sha256(secret, nonce.as_bytes());
+        let expected_sig: [u8; 64] = encode_hex_32_stack(&expected_mac);
+        Self::constant_time_eq(provided_sig.as_bytes(), &expected_sig)
+    }
+
+    /// Detects raw or percent-encoded path traversal (`..`, `%2e%2e`), backslashes, or NUL bytes via 8-byte SWAR scanning.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming URL path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when a suspicious path-traversal sequence is present.
+    #[inline]
+    pub fn has_path_traversal(path: &str) -> bool {
+        let bytes: &[u8] = path.as_bytes();
+        let len: usize = bytes.len();
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        let mut start: usize = chunks.len() * 8;
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let w: u64 = u64::from_ne_bytes(*chunk);
+            let d: u64 = w ^ SWAR_DOT_MASK;
+            let p: u64 = w ^ SWAR_PCT_MASK;
+            let b: u64 = w ^ SWAR_BSLASH_MASK;
+            let hit: u64 = ((w.wrapping_sub(SWAR_LO_ONES) & !w)
+                | (d.wrapping_sub(SWAR_LO_ONES) & !d)
+                | (p.wrapping_sub(SWAR_LO_ONES) & !p)
+                | (b.wrapping_sub(SWAR_LO_ONES) & !b))
+                & SWAR_HI_BITS;
+            if hit != 0 {
+                start = ci * 8;
+                break;
+            }
+        }
+        if start == chunks.len() * 8 {
+            let mut has_interesting: bool = false;
+            for &b in rem {
+                if b == 0 || b == BYTE_BACKSLASH {
+                    return true;
+                }
+                if b == BYTE_DOT || b == BYTE_PERCENT {
+                    has_interesting = true;
+                }
+            }
+            if !has_interesting {
+                return false;
+            }
+        }
+        let mut i: usize = start;
+        while i < len {
+            let b: u8 = bytes[i];
+            if b == BYTE_BACKSLASH || b == 0 {
+                return true;
+            }
+            if b == BYTE_DOT {
+                if (i + 1 < len && bytes[i + 1] == BYTE_DOT) || is_encoded_dot_at(bytes, i + 1) {
+                    return true;
+                }
+            } else if b == BYTE_PERCENT && i + 2 < len {
+                let b1: u8 = bytes[i + 1];
+                let b2: u8 = bytes[i + 2];
+                if (b1 == BYTE_ZERO && b2 == BYTE_ZERO)
+                    || (b1 == BYTE_FIVE && (b2 == BYTE_LOWER_C || b2 == BYTE_UPPER_C))
+                    || (b1 == BYTE_TWO
+                        && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E)
+                        && ((i + 3 < len && bytes[i + 3] == BYTE_DOT)
+                            || is_encoded_dot_at(bytes, i + 3)))
+                {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// Compiles a standalone [`SecurityPlugin`] instance (useful for direct invocation or testing).
     ///
     /// # Arguments
@@ -361,7 +534,7 @@ impl SecurityPlugin {
         if guard.get_max_body_bytes() > 0 && request.get_body().len() > guard.get_max_body_bytes() {
             return Err(SecurityViolation::BodyTooLarge);
         }
-        if guard.get_block_path_traversal() && has_path_traversal(path) {
+        if guard.get_block_path_traversal() && SecurityPlugin::has_path_traversal(path) {
             return Err(SecurityViolation::PathTraversal);
         }
         if !guard.get_allowed_hosts().is_empty() {
@@ -396,7 +569,7 @@ impl SecurityPlugin {
             else {
                 return Err(SecurityViolation::CsrfInvalid);
             };
-            if !constant_time_eq(header_token.as_bytes(), cookie_token.as_bytes()) {
+            if !SecurityPlugin::constant_time_eq(header_token.as_bytes(), cookie_token.as_bytes()) {
                 return Err(SecurityViolation::CsrfInvalid);
             }
             if !verify_csrf_token_with_key(pre, header_token) {

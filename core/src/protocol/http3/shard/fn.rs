@@ -93,7 +93,7 @@ where
         // SAFETY: Exactly `0..count` elements of `slices` were initialized above, and
         // `IoSliceMut` has no `Drop` implementation.
         let slice_refs: &mut [IoSliceMut<'_>] =
-            unsafe { uninit_slice_assume_init_mut(&mut slices, count) };
+            unsafe { RawCast::uninit_slice_assume_init_mut(&mut slices, count) };
         let mut total: usize = 0;
         loop {
             match real_socket.poll_recv(cx, &mut slice_refs[total..], &mut metas[total..count]) {
