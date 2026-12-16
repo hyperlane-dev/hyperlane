@@ -55,6 +55,7 @@ Keep human-facing `README.md` files strictly free of AI/agent governance per `~/
 
 ### Mandatory Pre-Merge Gate Sequence
 
-1. **Formatting**: Run `crate fmt` and `cargo run -p hyperlane-cli -- fmt` twice, then pass `crate fmt --check`, `cargo run -p hyperlane-cli -- fmt --check`, and `cargo fmt --all -- --check`.
-2. **Static Analysis, Tests & Coverage**: Pass `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo test --workspace --all-features`, `cargo check --release --workspace --all-features`, `crate coverage --line-threshold 100 --branch-threshold 100 --inc-line-threshold 100 --inc-branch-threshold 100 --base-ref origin/master --show-missed`, plus `~/.agents/skills/rust-standards` and `~/.agents/skills/unit-testing-standards` gates.
-3. **Version Bump & PR Delivery**: Bump `[workspace.package].version` and internal `[workspace.dependencies]` pins together, run `crate sync`, verify docs, and deliver via PR per `~/.agents/skills/git-standards`.
+1. **README & Benchmark Freshness**: Before every commit, update all root and sub-package `README.md` code examples to the latest syntax, keep content current, and re-run release benchmarks to refresh any published performance figures.
+2. **Formatting**: Run `crate fmt` and `cargo run -p hyperlane-cli -- fmt` twice, then pass `crate fmt --check`, `cargo run -p hyperlane-cli -- fmt --check`, and `cargo fmt --all -- --check`.
+3. **Static Analysis, Tests & Coverage**: Pass `cargo clippy --workspace --all-features --all-targets -- -D warnings`, `cargo test --workspace --all-features`, `cargo check --release --workspace --all-features`, `crate coverage --line-threshold 100 --branch-threshold 100 --inc-line-threshold 100 --inc-branch-threshold 100 --base-ref origin/master --show-missed`, plus `~/.agents/skills/rust-standards` and `~/.agents/skills/unit-testing-standards` gates.
+4. **Version Bump & PR Delivery**: Bump `[workspace.package].version` and internal `[workspace.dependencies]` pins together, run `crate sync`, verify docs, and deliver via PR per `~/.agents/skills/git-standards`.
