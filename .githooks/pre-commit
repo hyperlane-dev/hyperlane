@@ -39,9 +39,9 @@ if ! command -v crate >/dev/null 2>&1; then
 fi
 
 echo "pre-commit (.githooks/hyperlane): building hyperlane-cli ..."
-cargo build --locked --release -p hyperlane-cli
+cargo build --locked -p hyperlane-cli
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-HYPERLANE_BIN="$TARGET_DIR/release/hyperlane"
+HYPERLANE_BIN="$TARGET_DIR/debug/hyperlane"
 
 python3 - "$REPO_ROOT" "$HYPERLANE_BIN" <<'PY'
 import os
@@ -68,14 +68,26 @@ def git_nul(*args: str) -> set[str]:
     return {os.fsdecode(part) for part in out.split(b"\0") if part}
 
 
-pre_dirty = git_nul("diff", "--name-only", "-z")
+def git_diff_bytes() -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(repo), "diff"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    ).stdout
 
-print("pre-commit (.githooks/hyperlane): running crate fmt + hyperlane fmt (double-pass) ...", flush=True)
-for _ in range(2):
+
+pre_dirty = git_nul("diff", "--name-only", "-z")
+pre_diff = git_diff_bytes()
+
+print("pre-commit (.githooks/hyperlane): running crate fmt + hyperlane fmt ...", flush=True)
+for pass_idx in range(2):
     for binary in (crate_bin, hyperlane_bin):
         result = subprocess.run([binary, "fmt"], cwd=str(repo))
         if result.returncode != 0:
             sys.exit(result.returncode)
+    if pass_idx == 0 and git_diff_bytes() == pre_diff:
+        break
 
 post_dirty = git_nul("diff", "--name-only", "-z")
 if "Cargo.lock" in post_dirty:
@@ -152,11 +164,11 @@ fi
 echo "pre-commit (.githooks/hyperlane): [ci coverage] enforcing 100% full & incremental line/branch coverage (base: $BASE_REF) ..."
 COV_TARGET_ARGS=()
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
-    COV_TARGET_ARGS+=(--target-dir "$CARGO_TARGET_DIR")
+    COV_TARGET_ARGS+=(--target-dir "${CARGO_TARGET_DIR%/}/llvm-cov-target")
 fi
 crate coverage --locked \
-    --line-threshold 99 \
-    --branch-threshold 99 \
+    --line-threshold 100 \
+    --branch-threshold 100 \
     --inc-line-threshold 100 \
     --inc-branch-threshold 100 \
     --base-ref "$BASE_REF" \
