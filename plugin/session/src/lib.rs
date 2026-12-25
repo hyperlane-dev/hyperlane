@@ -29,7 +29,7 @@ use std::arch::aarch64::{
 };
 use std::{
     array::from_fn,
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     collections::{HashMap, VecDeque, hash_map::Entry},
     future::Future,
     hash::{BuildHasher, Hasher},
@@ -40,7 +40,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {

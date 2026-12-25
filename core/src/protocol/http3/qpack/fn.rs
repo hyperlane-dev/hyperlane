@@ -971,10 +971,60 @@ pub(crate) fn decode_qpack_request_cached(
 /// - `&[u8]` - Lowercase header name bytes.
 /// - `&[u8]` - Header value bytes.
 /// - `&mut Vec<u8>` - Destination QPACK header block buffer.
-#[inline(always)]
+#[inline]
 fn encode_qpack_header(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
-    match name {
-        QPACK_CONTENT_TYPE_NAME => match value {
+    match name.len() {
+        4 => {
+            if name == QPACK_DATE_NAME {
+                out.push(0x50 | 6);
+                encode_prefix_int(0x00, 7, value.len() as u64, out);
+                out.extend_from_slice(value);
+                return;
+            }
+            if name == QPACK_ETAG_NAME {
+                out.push(0x50 | 7);
+                encode_prefix_int(0x00, 7, value.len() as u64, out);
+                out.extend_from_slice(value);
+                return;
+            }
+            if name == QPACK_VARY_NAME {
+                match value {
+                    QPACK_VARY_AE => {
+                        out.push(0xC0 | 59);
+                        return;
+                    }
+                    QPACK_VARY_ORIGIN => {
+                        out.push(0xC0 | 60);
+                        return;
+                    }
+                    _ => {
+                        encode_prefix_int(0x50, 4, 59, out);
+                        encode_prefix_int(0x00, 7, value.len() as u64, out);
+                        out.extend_from_slice(value);
+                        return;
+                    }
+                }
+            }
+        }
+        6 if name == QPACK_SERVER_NAME => {
+            encode_prefix_int(0x50, 4, 92, out);
+            encode_prefix_int(0x00, 7, value.len() as u64, out);
+            out.extend_from_slice(value);
+            return;
+        }
+        8 if name == QPACK_LOCATION_NAME => {
+            out.push(0x50 | 12);
+            encode_prefix_int(0x00, 7, value.len() as u64, out);
+            out.extend_from_slice(value);
+            return;
+        }
+        10 if name == QPACK_SET_COOKIE_NAME => {
+            out.push(0x50 | 14);
+            encode_prefix_int(0x00, 7, value.len() as u64, out);
+            out.extend_from_slice(value);
+            return;
+        }
+        12 if name == QPACK_CONTENT_TYPE_NAME => match value {
             QPACK_CONTENT_TYPE_HTML => {
                 out.push(0xC0 | 52);
                 return;
@@ -991,6 +1041,22 @@ fn encode_qpack_header(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
                 out.push(0xC0 | 46);
                 return;
             }
+            QPACK_CT_CSS => {
+                out.push(0xC0 | 51);
+                return;
+            }
+            QPACK_CT_JS => {
+                out.push(0xC0 | 45);
+                return;
+            }
+            QPACK_CT_PNG => {
+                out.push(0xC0 | 50);
+                return;
+            }
+            QPACK_CT_JPEG => {
+                out.push(0xC0 | 49);
+                return;
+            }
             _ => {
                 encode_prefix_int(0x50, 4, 44, out);
                 encode_prefix_int(0x00, 7, value.len() as u64, out);
@@ -998,7 +1064,45 @@ fn encode_qpack_header(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
                 return;
             }
         },
-        name if name == CONTENT_LENGTH.as_bytes() => {
+        13 => {
+            if name == QPACK_CACHE_CONTROL_NAME {
+                match value {
+                    QPACK_CC_MAX_AGE_0 => {
+                        out.push(0xC0 | 36);
+                        return;
+                    }
+                    QPACK_CC_NO_CACHE => {
+                        out.push(0xC0 | 39);
+                        return;
+                    }
+                    QPACK_CC_NO_STORE => {
+                        out.push(0xC0 | 40);
+                        return;
+                    }
+                    QPACK_CC_PUBLIC_YEAR => {
+                        out.push(0xC0 | 41);
+                        return;
+                    }
+                    _ => {
+                        encode_prefix_int(0x50, 4, 36, out);
+                        encode_prefix_int(0x00, 7, value.len() as u64, out);
+                        out.extend_from_slice(value);
+                        return;
+                    }
+                }
+            }
+            if name == QPACK_ACCEPT_RANGES_NAME {
+                if value == QPACK_AR_BYTES {
+                    out.push(0xC0 | 32);
+                    return;
+                }
+                encode_prefix_int(0x50, 4, 32, out);
+                encode_prefix_int(0x00, 7, value.len() as u64, out);
+                out.extend_from_slice(value);
+                return;
+            }
+        }
+        14 if name == CONTENT_LENGTH.as_bytes() => {
             if value == b"0" {
                 out.push(0xC0 | 4);
                 return;
@@ -1008,26 +1112,54 @@ fn encode_qpack_header(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
             out.extend_from_slice(value);
             return;
         }
-        QPACK_SET_COOKIE_NAME => {
-            out.push(0x50 | 14);
+        15 if name == QPACK_X_FRAME_OPTIONS_NAME => match value {
+            QPACK_XFO_DENY => {
+                encode_prefix_int(0xC0, 6, 97, out);
+                return;
+            }
+            QPACK_XFO_SAMEORIGIN => {
+                encode_prefix_int(0xC0, 6, 98, out);
+                return;
+            }
+            _ => {
+                encode_prefix_int(0x50, 4, 97, out);
+                encode_prefix_int(0x00, 7, value.len() as u64, out);
+                out.extend_from_slice(value);
+                return;
+            }
+        },
+        16 if name == QPACK_CONTENT_ENCODING_NAME => match value {
+            QPACK_CE_BR => {
+                out.push(0xC0 | 42);
+                return;
+            }
+            QPACK_CE_GZIP => {
+                out.push(0xC0 | 43);
+                return;
+            }
+            _ => {
+                encode_prefix_int(0x50, 4, 42, out);
+                encode_prefix_int(0x00, 7, value.len() as u64, out);
+                out.extend_from_slice(value);
+                return;
+            }
+        },
+        22 if name == QPACK_X_CONTENT_TYPE_OPTIONS_NAME => {
+            if value == QPACK_NOSNIFF {
+                out.push(0xC0 | 61);
+                return;
+            }
+            encode_prefix_int(0x50, 4, 61, out);
             encode_prefix_int(0x00, 7, value.len() as u64, out);
             out.extend_from_slice(value);
             return;
         }
-        QPACK_LOCATION_NAME => {
-            out.push(0x50 | 12);
-            encode_prefix_int(0x00, 7, value.len() as u64, out);
-            out.extend_from_slice(value);
-            return;
-        }
-        QPACK_SERVER_NAME => {
-            encode_prefix_int(0x50, 4, 92, out);
-            encode_prefix_int(0x00, 7, value.len() as u64, out);
-            out.extend_from_slice(value);
-            return;
-        }
-        QPACK_DATE_NAME => {
-            out.push(0x50 | 6);
+        27 if name == QPACK_ACAO_NAME => {
+            if value == QPACK_WILDCARD {
+                out.push(0xC0 | 35);
+                return;
+            }
+            encode_prefix_int(0x50, 4, 35, out);
             encode_prefix_int(0x00, 7, value.len() as u64, out);
             out.extend_from_slice(value);
             return;

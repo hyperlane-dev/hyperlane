@@ -129,6 +129,9 @@ impl EtagPlugin {
         if current.starts_with(WEAK_PREFIX) {
             return false;
         }
+        if trimmed == current {
+            return true;
+        }
         for token in trimmed.split(',') {
             let cand: &str = token.trim();
             if !cand.starts_with(WEAK_PREFIX) && cand == current {

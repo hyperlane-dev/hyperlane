@@ -94,6 +94,22 @@ pub(crate) const WIRE_CL_PREFIX: &[u8] = b"content-length:";
 /// Prebuilt `Content-Length: 0` wire header line for `205 Reset Content`.
 pub(crate) const WIRE_CL_ZERO: &[u8] = b"content-length:0\r\n";
 
+/// Milliseconds per second used by the monotonic idempotency clock anchor.
+pub(crate) const IDEMP_MILLIS_PER_SEC: u64 = 1_000;
+
+/// Two-digit ASCII decimal lookup table for fast integer formatting.
+pub(crate) const IDEMP_DIGITS_200: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 /// First wyhash secret constant used for zero-allocation 64-bit request fingerprinting.
 pub(crate) const FP_SECRET0: u64 = 0xa076_1d64_78bd_642f;
 

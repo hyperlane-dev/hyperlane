@@ -95,6 +95,72 @@ pub(crate) fn encode_multipart_parts(parts: &[BodyPart]) -> (String, Vec<u8>) {
     (content_type, body)
 }
 
+/// Formats a `usize` into ASCII decimal digits inside `buf` using a 2-digit lookup table.
+///
+/// # Arguments
+///
+/// - `usize` - Non-negative integer to format.
+/// - `&mut [u8; 20]` - Stack scratch buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Subslice of `buf` holding the ASCII decimal representation.
+#[inline(always)]
+fn format_req_usize(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
+    let mut pos: usize = 20;
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = REQ_DIGITS_200[pair];
+        buf[pos + 1] = REQ_DIGITS_200[pair + 1];
+    }
+    if value < 10 {
+        pos -= 1;
+        buf[pos] = ZERO_STR_U8 + (value as u8);
+    } else {
+        let pair: usize = value * 2;
+        pos -= 2;
+        buf[pos] = REQ_DIGITS_200[pair];
+        buf[pos + 1] = REQ_DIGITS_200[pair + 1];
+    }
+    &buf[pos..]
+}
+
+/// Resolves common outgoing HTTP/2 request header names to zero-allocation static `HeaderName` handles.
+///
+/// # Arguments
+///
+/// - `&str` - Outgoing request header name (any ASCII case).
+///
+/// # Returns
+///
+/// - `Option<HeaderName>` - Static header name when matched, or `None`.
+#[inline(always)]
+fn try_static_req_header_name(name: &str) -> Option<HeaderName> {
+    match name.len() {
+        6 if name.eq_ignore_ascii_case(ACCEPT) => Some(HeaderName::from_static(ACCEPT)),
+        6 if name.eq_ignore_ascii_case(COOKIE) => Some(HeaderName::from_static(COOKIE)),
+        6 if name.eq_ignore_ascii_case(REQ_HDR_ORIGIN) => {
+            Some(HeaderName::from_static(REQ_HDR_ORIGIN))
+        }
+        10 if name.eq_ignore_ascii_case(USER_AGENT) => Some(HeaderName::from_static(USER_AGENT)),
+        12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
+            Some(HeaderName::from_static(CONTENT_TYPE))
+        }
+        13 if name.eq_ignore_ascii_case(HEADER_AUTHORIZATION) => {
+            Some(HeaderName::from_static(HEADER_AUTHORIZATION))
+        }
+        13 if name.eq_ignore_ascii_case(REQ_HDR_CACHE_CONTROL) => {
+            Some(HeaderName::from_static(REQ_HDR_CACHE_CONTROL))
+        }
+        15 if name.eq_ignore_ascii_case(REQ_HDR_ACCEPT_ENCODING) => {
+            Some(HeaderName::from_static(REQ_HDR_ACCEPT_ENCODING))
+        }
+        _ => None,
+    }
+}
+
 /// Parses standard lowercase ASCII `http://` or `https://` URLs directly into borrowed slices.
 ///
 /// Falls back to `None` for IPv6 literals, userinfo, uppercase/IDNA hosts, dot-segments,
@@ -108,13 +174,20 @@ pub(crate) fn encode_multipart_parts(parts: &[BodyPart]) -> (String, Vec<u8>) {
 ///
 /// - `Option<FastUrlParts<'_>>` - Borrowed URL components when the fast path applies.
 pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
-    let (scheme, remainder): (&str, &str) = url.split_once(SCHEME_SEPARATOR)?;
-    let is_https: bool = if scheme.eq_ignore_ascii_case(HTTP_SCHEME) {
-        false
-    } else if scheme.eq_ignore_ascii_case(HTTPS_LOWERCASE) {
-        true
+    let (is_https, remainder): (bool, &str) = if let Some(rest) = url.strip_prefix(FAST_HTTP_PREFIX)
+    {
+        (false, rest)
+    } else if let Some(rest) = url.strip_prefix(FAST_HTTPS_PREFIX) {
+        (true, rest)
     } else {
-        return None;
+        let (scheme, rest): (&str, &str) = url.split_once(SCHEME_SEPARATOR)?;
+        if scheme.eq_ignore_ascii_case(HTTP_SCHEME) {
+            (false, rest)
+        } else if scheme.eq_ignore_ascii_case(HTTPS_LOWERCASE) {
+            (true, rest)
+        } else {
+            return None;
+        }
     };
     let auth_end: usize = remainder
         .find([URL_SLASH, URL_QUERY, URL_FRAGMENT])
@@ -158,6 +231,7 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
     let mut ipv4_val: u16 = 0;
     let mut ipv4_digits: u8 = 0;
     let mut ipv4_ok: bool = true;
+    let mut saw_x_label: bool = host_bytes[0] == b'x';
     for (idx, &byte) in host_bytes.iter().enumerate() {
         let ok: bool = byte.is_ascii_lowercase()
             || byte.is_ascii_digit()
@@ -191,6 +265,9 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
                 ipv4_ok = false;
             }
         } else {
+            if prev == POINT_U8 && byte == b'x' {
+                saw_x_label = true;
+            }
             all_numeric_or_dot = false;
         }
         prev = byte;
@@ -200,9 +277,10 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
             return None;
         }
     } else if host_bytes[last_label_start].is_ascii_digit()
-        || host
-            .split('.')
-            .any(|label: &str| label.starts_with(PUNYCODE_PREFIX))
+        || (saw_x_label
+            && host
+                .split('.')
+                .any(|label: &str| label.starts_with(PUNYCODE_PREFIX)))
     {
         return None;
     }
@@ -313,33 +391,14 @@ pub(crate) fn build_wire_request_parts_into(
         }
         if !is_default_port {
             out.push(COLON_U8);
-            let mut port_digits: [u8; 5] = [0u8; 5];
-            let mut port_val: u16 = target.port;
-            let mut p_idx: usize = port_digits.len();
-            while port_val > 0 {
-                p_idx -= 1;
-                port_digits[p_idx] = ZERO_STR_U8 + (port_val % 10) as u8;
-                port_val /= 10;
-            }
-            out.extend_from_slice(&port_digits[p_idx..]);
+            let mut port_digits: [u8; 20] = [0u8; 20];
+            out.extend_from_slice(format_req_usize(usize::from(target.port), &mut port_digits));
         }
         out.extend_from_slice(HTTP_BR_BYTES);
         out.extend_from_slice(CONTENT_LENGTH.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
         let mut digits: [u8; 20] = [0u8; 20];
-        let mut n: usize = body_slice.len();
-        let mut idx: usize = digits.len();
-        if n == 0 {
-            idx -= 1;
-            digits[idx] = ZERO_STR_U8;
-        } else {
-            while n > 0 {
-                idx -= 1;
-                digits[idx] = ZERO_STR_U8 + (n % 10) as u8;
-                n /= 10;
-            }
-        }
-        out.extend_from_slice(&digits[idx..]);
+        out.extend_from_slice(format_req_usize(body_slice.len(), &mut digits));
         out.extend_from_slice(tail);
         if !body_slice.is_empty() {
             out.extend_from_slice(body_slice);
@@ -353,16 +412,13 @@ pub(crate) fn build_wire_request_parts_into(
     let mut has_connection: bool = false;
     let mut header_cap: usize = 96;
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case(HOST) {
-            has_host = true;
-        } else if name.eq_ignore_ascii_case(CONTENT_LENGTH) {
-            has_content_length = true;
-        } else if name.eq_ignore_ascii_case(ACCEPT) {
-            has_accept = true;
-        } else if name.eq_ignore_ascii_case(USER_AGENT) {
-            has_user_agent = true;
-        } else if name.eq_ignore_ascii_case(CONNECTION) {
-            has_connection = true;
+        match name.len() {
+            4 if name.eq_ignore_ascii_case(HOST) => has_host = true,
+            6 if name.eq_ignore_ascii_case(ACCEPT) => has_accept = true,
+            10 if name.eq_ignore_ascii_case(USER_AGENT) => has_user_agent = true,
+            10 if name.eq_ignore_ascii_case(CONNECTION) => has_connection = true,
+            14 if name.eq_ignore_ascii_case(CONTENT_LENGTH) => has_content_length = true,
+            _ => {}
         }
         header_cap += name.len() + value.len() + 4;
     }
@@ -413,15 +469,8 @@ pub(crate) fn build_wire_request_parts_into(
         }
         if !is_default_port {
             out.push(COLON_U8);
-            let mut port_digits: [u8; 5] = [0u8; 5];
-            let mut port_val: u16 = target.port;
-            let mut p_idx: usize = port_digits.len();
-            while port_val > 0 {
-                p_idx -= 1;
-                port_digits[p_idx] = ZERO_STR_U8 + (port_val % 10) as u8;
-                port_val /= 10;
-            }
-            out.extend_from_slice(&port_digits[p_idx..]);
+            let mut port_digits: [u8; 20] = [0u8; 20];
+            out.extend_from_slice(format_req_usize(usize::from(target.port), &mut port_digits));
         }
         out.extend_from_slice(HTTP_BR_BYTES);
     }
@@ -429,19 +478,7 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(CONTENT_LENGTH.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
         let mut digits: [u8; 20] = [0u8; 20];
-        let mut n: usize = body_slice.len();
-        let mut idx: usize = digits.len();
-        if n == 0 {
-            idx -= 1;
-            digits[idx] = ZERO_STR_U8;
-        } else {
-            while n > 0 {
-                idx -= 1;
-                digits[idx] = ZERO_STR_U8 + (n % 10) as u8;
-                n /= 10;
-            }
-        }
-        out.extend_from_slice(&digits[idx..]);
+        out.extend_from_slice(format_req_usize(body_slice.len(), &mut digits));
         out.extend_from_slice(HTTP_BR_BYTES);
     }
     if !has_accept {
@@ -724,18 +761,11 @@ fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
     let needs_brackets: bool = url.host.contains(':') && !url.host.starts_with('[');
     let is_default_port: bool = (url.is_https && url.port == HTTPS_DEFAULT_PORT)
         || (!url.is_https && url.port == HTTP_DEFAULT_PORT);
-    let mut port_buf: [u8; 5] = [0u8; 5];
+    let mut port_buf: [u8; 20] = [0u8; 20];
     let port_slice: &[u8] = if is_default_port {
         &[]
     } else {
-        let mut val: u16 = url.port;
-        let mut p_idx: usize = port_buf.len();
-        while val > 0 {
-            p_idx -= 1;
-            port_buf[p_idx] = ZERO_STR_U8 + (val % 10) as u8;
-            val /= 10;
-        }
-        &port_buf[p_idx..]
+        format_req_usize(usize::from(url.port), &mut port_buf)
     };
     let path_bytes: &[u8] = if url.path.is_empty() {
         DEFAULT_HTTP_PATH.as_bytes()
@@ -888,21 +918,26 @@ async fn run_h2_request_on_sender(
     let mut has_accept: bool = false;
     let mut has_user_agent: bool = false;
     for (name, value) in request.get_headers() {
-        if name.eq_ignore_ascii_case(HOST)
-            || name.eq_ignore_ascii_case(CONNECTION)
-            || name.eq_ignore_ascii_case("keep-alive")
-            || name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("upgrade")
-        {
+        let skip_hop_by_hop: bool = match name.len() {
+            4 => name.eq_ignore_ascii_case(HOST),
+            7 => name.eq_ignore_ascii_case(REQ_HDR_UPGRADE),
+            10 => name.eq_ignore_ascii_case(CONNECTION) || name.eq_ignore_ascii_case(KEEP_ALIVE),
+            17 => name.eq_ignore_ascii_case(HEADER_TRANSFER_ENCODING),
+            _ => false,
+        };
+        if skip_hop_by_hop {
             continue;
         }
-        if name.eq_ignore_ascii_case(ACCEPT) {
+        if name.len() == 6 && name.eq_ignore_ascii_case(ACCEPT) {
             has_accept = true;
-        } else if name.eq_ignore_ascii_case(USER_AGENT) {
+        } else if name.len() == 10 && name.eq_ignore_ascii_case(USER_AGENT) {
             has_user_agent = true;
         }
-        let header_name: HeaderName = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| RequestError::Request(INVALID_REQUEST_HEADER.to_owned()))?;
+        let header_name: HeaderName = match try_static_req_header_name(name) {
+            Some(static_name) => static_name,
+            None => HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| RequestError::Request(INVALID_REQUEST_HEADER.to_owned()))?,
+        };
         let header_value: HeaderValue = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| RequestError::Request(INVALID_REQUEST_HEADER.to_owned()))?;
         req_headers.append(header_name, header_value);

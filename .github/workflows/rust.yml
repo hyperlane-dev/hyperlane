@@ -517,6 +517,7 @@ jobs:
             "hyperlane-plugin-problem-details"
             "hyperlane-plugin-proxy-protocol"
             "hyperlane-plugin-rate-limit"
+            "hyperlane-plugin-rbac"
             "hyperlane-plugin-rewrite"
             "hyperlane-plugin-rpc"
             "hyperlane-plugin-scheduler"

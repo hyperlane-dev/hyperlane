@@ -69,6 +69,14 @@ pub(crate) struct IdempotencyShard {
     pub(crate) map: RwLock<HashMapXxHash3_64<String, IdempotencySlot>>,
 }
 
+/// Monotonic wall-clock anchor avoiding repeated `SystemTime::now()` syscalls per idempotency check.
+pub(crate) struct IdempotencyClockAnchor {
+    /// Monotonic baseline instant captured at startup.
+    pub(crate) instant: Instant,
+    /// Unix epoch timestamp in milliseconds captured at `instant`.
+    pub(crate) unix_ms: u64,
+}
+
 /// Shared interior state of [`InMemoryIdempotencyStore`].
 pub(crate) struct InMemoryIdempotencyStoreInner {
     /// Maximum tracked keys across all 64 shards.
