@@ -21,6 +21,7 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
+    array::from_fn,
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
@@ -28,8 +29,9 @@ use std::{
     str::from_utf8,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    thread_local,
 };
 
 use {

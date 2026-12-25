@@ -1,5 +1,15 @@
 use super::*;
 
+/// Returns the calling thread's dedicated telemetry stripe index (`0..CSRF_METRIC_STRIPES`).
+///
+/// # Returns
+///
+/// - `usize` - Cache-line-isolated metric stripe index.
+#[inline(always)]
+pub(crate) fn current_csrf_stripe() -> usize {
+    CSRF_THREAD_STRIPE.with(|idx: &usize| *idx)
+}
+
 /// Converts eight SHA-256 state words into a 32-byte big-endian digest array.
 ///
 /// # Arguments

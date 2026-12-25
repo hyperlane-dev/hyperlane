@@ -1,28 +1,28 @@
 use super::*;
 
-/// Cache-line-isolated atomic counter avoiding false sharing across worker threads.
+/// Single cache-line-aligned per-thread telemetry counter stripe for [`CsrfMetrics`].
 #[repr(align(128))]
 #[derive(Debug, Default)]
-pub(crate) struct AlignedAtomicU64 {
-    /// Underlying relaxed atomic counter value.
-    pub(crate) value: AtomicU64,
+pub(crate) struct CsrfMetricStripe {
+    /// Requests admitted via safe HTTP method short-circuit.
+    pub(crate) allowed_safe: AtomicU64,
+    /// Requests admitted after valid token verification.
+    pub(crate) allowed_token: AtomicU64,
+    /// Requests admitted via exempt path prefix.
+    pub(crate) allowed_exempt: AtomicU64,
+    /// Requests blocked due to missing cookie or submitted token.
+    pub(crate) blocked_missing: AtomicU64,
+    /// Requests blocked due to forged, malformed, or mismatched tokens.
+    pub(crate) blocked_mismatch: AtomicU64,
+    /// Requests blocked due to Fetch Metadata, `Origin`, or `Referer` mismatch.
+    pub(crate) blocked_origin: AtomicU64,
 }
 
-/// Lock-free atomic CSRF telemetry counters.
-#[derive(Debug, Default)]
+/// 32-way sharded cache-line-aligned lock-free atomic CSRF telemetry counters.
+#[derive(Debug)]
 pub(crate) struct CsrfMetrics {
-    /// Requests admitted via safe HTTP method short-circuit.
-    pub(crate) allowed_safe: AlignedAtomicU64,
-    /// Requests admitted after valid token verification.
-    pub(crate) allowed_token: AlignedAtomicU64,
-    /// Requests admitted via exempt path prefix.
-    pub(crate) allowed_exempt: AlignedAtomicU64,
-    /// Requests blocked due to missing cookie or submitted token.
-    pub(crate) blocked_missing: AlignedAtomicU64,
-    /// Requests blocked due to forged, malformed, or mismatched tokens.
-    pub(crate) blocked_mismatch: AlignedAtomicU64,
-    /// Requests blocked due to Fetch Metadata, `Origin`, or `Referer` mismatch.
-    pub(crate) blocked_origin: AlignedAtomicU64,
+    /// Per-thread counter stripes summed lazily during [`CsrfMetrics::snapshot`].
+    pub(crate) stripes: Box<[CsrfMetricStripe; CSRF_METRIC_STRIPES]>,
 }
 
 /// Immutable point-in-time snapshot of [`CsrfPlugin`] telemetry counters.

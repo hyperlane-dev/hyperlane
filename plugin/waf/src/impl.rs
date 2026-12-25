@@ -603,6 +603,20 @@ impl AhoCorasickDfa {
     }
 }
 
+/// Default construction for [`WafMetrics`].
+impl Default for WafMetrics {
+    /// Allocates 32 zeroed cache-line-aligned telemetry stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized sharded telemetry container.
+    fn default() -> Self {
+        Self {
+            stripes: Box::new(from_fn(|_: usize| WafMetricStripe::default())),
+        }
+    }
+}
+
 /// Inherent compilation, evaluation, telemetry, and wire rejection for [`WafEngine`].
 impl WafEngine {
     /// Compiles `config` into a ready-to-serve [`WafEngine`].
@@ -749,11 +763,21 @@ impl WafEngine {
     #[inline]
     pub fn metrics(&self) -> WafMetricsSnapshot {
         let Self { metrics, .. } = self;
+        let mut inspected_total: u64 = 0;
+        let mut blocked_total: u64 = 0;
+        let mut monitored_total: u64 = 0;
+        let mut exempt_total: u64 = 0;
+        for stripe in metrics.stripes.iter() {
+            inspected_total += stripe.inspected_total.load(Ordering::Relaxed);
+            blocked_total += stripe.blocked_total.load(Ordering::Relaxed);
+            monitored_total += stripe.monitored_total.load(Ordering::Relaxed);
+            exempt_total += stripe.exempt_total.load(Ordering::Relaxed);
+        }
         WafMetricsSnapshot {
-            inspected_total: metrics.inspected_total.load(Ordering::Relaxed),
-            blocked_total: metrics.blocked_total.load(Ordering::Relaxed),
-            monitored_total: metrics.monitored_total.load(Ordering::Relaxed),
-            exempt_total: metrics.exempt_total.load(Ordering::Relaxed),
+            inspected_total,
+            blocked_total,
+            monitored_total,
+            exempt_total,
         }
     }
 
@@ -894,14 +918,15 @@ impl WafEngine {
         let Self {
             config, metrics, ..
         } = self;
+        let stripe: &WafMetricStripe = &metrics.stripes[current_waf_stripe()];
         if self.is_path_exempt(request.get_path()) {
-            let _: u64 = metrics.exempt_total.fetch_add(1, Ordering::Relaxed);
+            let _: u64 = stripe.exempt_total.fetch_add(1, Ordering::Relaxed);
             return WafDecision {
                 action: WafAction::Exempt,
                 matched: None,
             };
         }
-        let _: u64 = metrics.inspected_total.fetch_add(1, Ordering::Relaxed);
+        let _: u64 = stripe.inspected_total.fetch_add(1, Ordering::Relaxed);
         let Some(hit) = self.find_first_match(request) else {
             return WafDecision {
                 action: WafAction::Allow,
@@ -910,14 +935,14 @@ impl WafEngine {
         };
         match config.get_mode() {
             WafMode::Block => {
-                let _: u64 = metrics.blocked_total.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = stripe.blocked_total.fetch_add(1, Ordering::Relaxed);
                 WafDecision {
                     action: WafAction::Block,
                     matched: Some(hit),
                 }
             }
             WafMode::Monitor => {
-                let _: u64 = metrics.monitored_total.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = stripe.monitored_total.fetch_add(1, Ordering::Relaxed);
                 WafDecision {
                     action: WafAction::Monitor,
                     matched: Some(hit),

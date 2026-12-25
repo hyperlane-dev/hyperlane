@@ -22,4 +22,6 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     /// Thread-local pool of reusable scratch buffers for zero-allocation response body compression.
     pub(crate) static COMPRESS_BODY_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    /// Thread-local pool of reusable outbound response wire buffers recycled across `Stream` drops.
+    pub(crate) static WRITE_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }

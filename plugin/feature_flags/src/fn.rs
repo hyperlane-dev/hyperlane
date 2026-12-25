@@ -1,5 +1,15 @@
 use super::*;
 
+/// Returns the calling thread's dedicated telemetry stripe index (`0..FEATURE_FLAGS_METRIC_STRIPES`).
+///
+/// # Returns
+///
+/// - `usize` - Cache-line-isolated metric stripe index.
+#[inline(always)]
+pub(crate) fn current_feature_flags_stripe() -> usize {
+    FEATURE_FLAGS_THREAD_STRIPE.with(|idx: &usize| *idx)
+}
+
 /// Computes a deterministic basis-point bucket in `0..10_000` for `(flag_name, subject)`.
 ///
 /// # Arguments

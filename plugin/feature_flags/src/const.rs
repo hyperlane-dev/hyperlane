@@ -31,6 +31,9 @@ pub const DEFAULT_VARIANT_ON: &str = "on";
 /// Default variant label when a flag evaluates to disabled.
 pub const DEFAULT_VARIANT_OFF: &str = "off";
 
+/// Number of cache-line-aligned per-thread telemetry counter stripes (power of two).
+pub(crate) const FEATURE_FLAGS_METRIC_STRIPES: usize = 32;
+
 /// Internal context attribute key storing a staged route gate index for async wire flush.
 pub(crate) const ATTR_FEATURE_FLAGS_GATE_PENDING: &str = "hyperlane.feature_flags.gate_pending";
 

@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**45 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**46 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (45)
+## Official Plugins (46)
 
 | Crate                                                             | Path                     | Hook Order (Req / Resp) | Capabilities                                                                                                                                              |
 | :---------------------------------------------------------------- | :----------------------- | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -52,6 +52,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-csrf`](./csrf/README.md)                       | `plugin/csrf`            | `-99` / `-74`           | Zero-alloc constant-time CSRF middleware with Fetch Metadata (`Sec-Fetch-Site`/`Origin`/`Referer`) guards, HKDF-HMAC-SHA256 tokens & BREACH XOR masking   |
 | [`hyperlane-plugin-tenant`](./tenant/README.md)                   | `plugin/tenant`          | `-98` / —               | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver`, `TenantContext`, prebuilt `400`/`403`/`404`                        |
 | [`hyperlane-plugin-rate-limit`](./rate_limit/README.md)           | `plugin/rate_limit`      | `-95` / —               | 64-shard lock-free atomic GCRA & fixed-window limiter, bounded key store, `KeyExtractor`/`RateLimitStore` traits, RFC `RateLimit-*` headers               |
+| [`hyperlane-plugin-bulkhead`](./bulkhead/README.md)               | `plugin/bulkhead`        | `-93` / `86`            | Partitioned wait-free CAS bulkhead isolation, bounded FIFO wait queue with deadline eviction, AIMD/Vegas adaptive ceiling, RAII permits, prebuilt `503`   |
 | [`hyperlane-plugin-circuit-breaker`](./circuit_breaker/README.md) | `plugin/circuit_breaker` | `-92` / `88`            | Route/prefix-scoped lock-free atomic sliding-window HTTP circuit breaker (`Closed`/`Open`/`HalfOpen` probe gating), status predicate, prebuilt `503`      |
 | [`hyperlane-plugin-auth`](./auth/README.md)                       | `plugin/auth`            | `-90` / —               | Pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, extensible async `Authenticator`                                         |
 | [`hyperlane-plugin-canary`](./canary/README.md)                   | `plugin/canary`          | `-88` / `-68`           | Feature flags, A/B experiments & deterministic `XxHash3_64` basis-point sticky rollouts, forced overrides, `X-Variant` + `Vary`                           |

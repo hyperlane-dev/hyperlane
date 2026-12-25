@@ -315,31 +315,45 @@ pub(crate) async fn h2_request_task(
     slot.ctx.get_mut_request().get_mut_body().clear();
     let needs_body_read: bool =
         has_body_stream || !matches!(prepared.declared_content_length, None | Some(0));
-    if needs_body_read
-        && let Err(error) = Box::pin(collect_h2_body_with_timer(
-            &mut send_response,
+    if needs_body_read {
+        let body_res: Result<(), RequestError> = match try_collect_h2_body_fast(
             &mut recv_stream,
             &request_config,
             prepared.declared_content_length,
             prepared.expect_continue,
             slot.ctx.get_mut_request().get_mut_body(),
-            &mut slot.read_timer,
-        ))
+        )
         .await
-    {
-        slot.target.clear();
-        Box::pin(h2_fail_request(
-            server,
-            request_config,
-            peers,
-            send_response,
-            &mut slot,
-            HttpVersion::Http2,
-            error,
-        ))
-        .await;
-        let _: Option<String> = reset_pooled_context(&mut slot.ctx);
-        return slot;
+        {
+            Some(done) => done,
+            None => {
+                Box::pin(collect_h2_body_with_timer(
+                    &mut send_response,
+                    &mut recv_stream,
+                    &request_config,
+                    prepared.declared_content_length,
+                    prepared.expect_continue,
+                    slot.ctx.get_mut_request().get_mut_body(),
+                    &mut slot.read_timer,
+                ))
+                .await
+            }
+        };
+        if let Err(error) = body_res {
+            slot.target.clear();
+            Box::pin(h2_fail_request(
+                server,
+                request_config,
+                peers,
+                send_response,
+                &mut slot,
+                HttpVersion::Http2,
+                error,
+            ))
+            .await;
+            let _: Option<String> = reset_pooled_context(&mut slot.ctx);
+            return slot;
+        }
     }
     drop(recv_stream);
     if let Some(error) = prepared.deferred_error {
@@ -436,6 +450,106 @@ pub(crate) async fn h2_fail_request(
     H2StreamGuard::finish_bound(stream).await;
 }
 
+/// Validates a declared HTTP/2 `content-length` against the final collected body length.
+///
+/// # Arguments
+///
+/// - `Option<usize>` - Declared `content-length`, if present.
+/// - `usize` - Total collected body byte length.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` when matching, or a mismatch error.
+#[inline(always)]
+fn check_h2_declared_length(declared: Option<usize>, body_len: usize) -> Result<(), RequestError> {
+    match declared {
+        None => Ok(()),
+        Some(expected) if body_len == expected => Ok(()),
+        Some(_) => Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned())),
+    }
+}
+
+/// Validates and appends one HTTP/2 DATA frame chunk and releases its flow-control window.
+///
+/// # Arguments
+///
+/// - `&mut h2::RecvStream` - The receive half of the request stream.
+/// - `usize` - Maximum allowed request body size.
+/// - `Option<usize>` - Declared `content-length`, if present.
+/// - `&mut Vec<u8>` - Destination request body buffer.
+/// - `Bytes` - Newly received DATA frame payload.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` on acceptance, or a size/mismatch error.
+#[inline(always)]
+fn append_h2_body_chunk(
+    recv_stream: &mut h2::RecvStream,
+    max_body_size: usize,
+    declared: Option<usize>,
+    body: &mut Vec<u8>,
+    data: Bytes,
+) -> Result<(), RequestError> {
+    let data_len: usize = data.len();
+    if let Some(expected) = declared
+        && data_len > expected.saturating_sub(body.len())
+    {
+        let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(data_len);
+        return Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()));
+    }
+    let collected: Result<(), RequestError> = push_bounded_body(max_body_size, body, data);
+    let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(data_len);
+    collected
+}
+
+/// Attempts to collect a single-frame HTTP/2 request body inline without boxing or timer setup.
+///
+/// Returns `Some(result)` when the body already completed or failed on the first non-blocking poll,
+/// or `None` when multi-frame streaming, `100-continue`, or pending data requires the slow path.
+///
+/// # Arguments
+///
+/// - `&mut h2::RecvStream` - The receive half of the request stream.
+/// - `&RequestConfig` - The parsing limits to enforce.
+/// - `Option<usize>` - Validated `content-length` header value when declared.
+/// - `bool` - Whether the peer requested a `100 Continue` interim response.
+/// - `&mut Vec<u8>` - The buffer to collect the body into.
+///
+/// # Returns
+///
+/// - `Option<Result<(), RequestError>>` - Completed result, or `None` to fall back to `collect_h2_body_with_timer`.
+#[inline(always)]
+pub(super) async fn try_collect_h2_body_fast(
+    recv_stream: &mut h2::RecvStream,
+    request_config: &RequestConfig,
+    declared: Option<usize>,
+    expect_continue: bool,
+    body: &mut Vec<u8>,
+) -> Option<Result<(), RequestError>> {
+    if expect_continue || recv_stream.is_end_stream() {
+        return None;
+    }
+    let max_body_size: usize = request_config.get_max_body_size();
+    let step: Poll<Option<Result<Bytes, h2::Error>>> =
+        poll_fn(|cx: &mut task::Context<'_>| Poll::Ready(recv_stream.poll_data(cx))).await;
+    match step {
+        Poll::Ready(Some(Ok(data))) => {
+            if let Err(error) =
+                append_h2_body_chunk(recv_stream, max_body_size, declared, body, data)
+            {
+                return Some(Err(error));
+            }
+            if recv_stream.is_end_stream() {
+                return Some(check_h2_declared_length(declared, body.len()));
+            }
+        }
+        Poll::Ready(Some(Err(error))) => return Some(Err(h2_request_error(error))),
+        Poll::Ready(None) => return Some(check_h2_declared_length(declared, body.len())),
+        Poll::Pending => {}
+    }
+    None
+}
+
 /// Converts an HTTP/2 transport error into a framework [`RequestError`].
 ///
 /// # Arguments
@@ -510,10 +624,7 @@ pub(super) async fn collect_h2_body_with_timer(
     read_timer: &mut Option<Pin<Box<Sleep>>>,
 ) -> Result<(), RequestError> {
     if recv_stream.is_end_stream() {
-        return match declared {
-            None | Some(0) => Ok(()),
-            Some(_) => Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned())),
-        };
+        return check_h2_declared_length(declared, body.len());
     }
     let max_body_size: usize = request_config.get_max_body_size();
     if let Some(expected) = declared
@@ -542,13 +653,7 @@ pub(super) async fn collect_h2_body_with_timer(
             None => return Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
         }
     }
-    match declared {
-        None => Ok(()),
-        Some(declared) => match body.len().cmp(&declared) {
-            Ordering::Equal => Ok(()),
-            _ => Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned())),
-        },
-    }
+    check_h2_declared_length(declared, body.len())
 }
 
 /// Drains an HTTP/2 request stream until end of body or a limit is violated.
@@ -575,15 +680,6 @@ async fn collect_h2_body_until_end(
             return Ok(());
         };
         let data: Bytes = received.map_err(h2_request_error)?;
-        let data_len: usize = data.len();
-        if let Some(expected) = declared
-            && data_len > expected.saturating_sub(body.len())
-        {
-            let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(data_len);
-            return Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()));
-        }
-        let collected: Result<(), RequestError> = push_bounded_body(max_body_size, body, data);
-        let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(data_len);
-        collected?;
+        append_h2_body_chunk(recv_stream, max_body_size, declared, body, data)?;
     }
 }

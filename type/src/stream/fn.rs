@@ -128,6 +128,42 @@ pub(crate) fn return_compress_buffer(mut buf: Vec<u8>) {
         .ok();
 }
 
+/// Takes a recycled outbound response wire buffer from the worker-local pool, if available.
+///
+/// # Returns
+///
+/// - `Option<Vec<u8>>` - Cleared wire buffer retaining capacity, or `None` when the pool is empty.
+#[inline(always)]
+pub(crate) fn take_write_buffer() -> Option<Vec<u8>> {
+    WRITE_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        pool.borrow_mut().pop().map(|mut buf: Vec<u8>| {
+            buf.clear();
+            buf
+        })
+    })
+}
+
+/// Returns an outbound response wire buffer to the worker-local pool when within bounded capacity.
+///
+/// # Arguments
+///
+/// - `Vec<u8>` - Wire buffer to recycle.
+#[inline(always)]
+pub(crate) fn return_write_buffer(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > MAX_RETAINED_WRITE_BUFFER_CAPACITY {
+        return;
+    }
+    buf.clear();
+    let _: Option<()> = WRITE_BUFFER_POOL
+        .try_with(|pool: &RefCell<Vec<Vec<u8>>>| {
+            let mut pool: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+            if pool.len() < MAX_POOLED_READ_BUFFERS {
+                pool.push(buf);
+            }
+        })
+        .ok();
+}
+
 /// Returns a header entry to the pool for reuse.
 ///
 /// # Arguments

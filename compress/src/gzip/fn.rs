@@ -1,67 +1,5 @@
 use super::*;
 
-/// Parses one RFC 1952 gzip member header starting at `offset` and returns the deflate payload offset.
-///
-/// # Arguments
-///
-/// - `&[u8]` - The complete gzip stream slice.
-/// - `usize` - The starting offset of the gzip member header.
-///
-/// # Returns
-///
-/// - `Option<usize>` - Byte offset where the raw DEFLATE stream begins, or `None` if malformed.
-fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
-    if data.len() - offset < GZIP_HEADER_LEN {
-        return None;
-    }
-    if data[offset] != GZIP_ID1
-        || data[offset + 1] != GZIP_ID2
-        || data[offset + 2] != GZIP_METHOD_DEFLATE
-    {
-        return None;
-    }
-    let flags: u8 = data[offset + 3];
-    if flags == 0 {
-        return Some(offset + GZIP_HEADER_LEN);
-    }
-    if flags & GZIP_FLAG_RESERVED != 0 {
-        return None;
-    }
-    let mut pos: usize = offset + GZIP_HEADER_LEN;
-    if flags & GZIP_FLAG_FEXTRA != 0 {
-        if data.len() - pos < 2 {
-            return None;
-        }
-        let extra_len: usize = usize::from(u16::from_le_bytes([data[pos], data[pos + 1]]));
-        pos += 2;
-        if data.len() - pos < extra_len {
-            return None;
-        }
-        pos += extra_len;
-    }
-    if flags & GZIP_FLAG_FNAME != 0 {
-        let nul_offset: usize = data[pos..].iter().position(|byte: &u8| *byte == 0)?;
-        pos += nul_offset + 1;
-    }
-    if flags & GZIP_FLAG_FCOMMENT != 0 {
-        let nul_offset: usize = data[pos..].iter().position(|byte: &u8| *byte == 0)?;
-        pos += nul_offset + 1;
-    }
-    if flags & GZIP_FLAG_FHCRC != 0 {
-        if data.len() - pos < 2 {
-            return None;
-        }
-        let mut header_crc: Crc = Crc::new();
-        header_crc.update(&data[offset..pos]);
-        let stored_crc: u16 = u16::from_le_bytes([data[pos], data[pos + 1]]);
-        if stored_crc != header_crc.sum() as u16 {
-            return None;
-        }
-        pos += 2;
-    }
-    Some(pos)
-}
-
 /// Computes the exact initial reserve size for gzip encoding of `input_len` bytes.
 ///
 /// # Arguments
@@ -150,9 +88,10 @@ pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
 
 /// Decompresses the given Gzip-compressed data.
 ///
-/// Supports both single-member and concatenated multi-member RFC 1952 gzip streams while reusing
-/// the thread-local raw DEFLATE decompressor and enforcing `MAX_DECOMPRESSED_BYTES`. If
-/// decompression fails or exceeds the limit, an empty owned `Vec<u8>` is returned.
+/// Supports both single-member and concatenated multi-member RFC 1952 gzip streams in a single
+/// fused inflate + CRC32 pass via a thread-local `flate2::Decompress::new_gzip` state while
+/// enforcing `MAX_DECOMPRESSED_BYTES`. If decompression fails or exceeds the limit, an empty
+/// owned `Vec<u8>` is returned.
 ///
 /// # Arguments
 ///
@@ -191,43 +130,25 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
             .min(MAX_DECOMPRESSED_BYTES)
     };
     let mut decompressed_data: Vec<u8> = Vec::with_capacity(initial_capacity);
-    let mut offset: usize = 0;
-    while offset < data_len {
-        let Some(deflate_start) = parse_gzip_header(data, offset) else {
-            return Cow::Owned(Vec::new());
-        };
-        let member_out_start: usize = decompressed_data.len();
-        let Some(consumed) = deflate::decompress_raw_into_bounded(
-            &data[deflate_start..],
-            &mut decompressed_data,
-            MAX_DECOMPRESSED_BYTES,
-        ) else {
-            return Cow::Owned(Vec::new());
-        };
-        let trailer_start: usize = deflate_start + consumed;
-        if data_len - trailer_start < GZIP_TRAILER_LEN {
-            return Cow::Owned(Vec::new());
+    let ok: bool = GZIP_DECOMPRESSOR.with(|cell: &RefCell<Decompress>| {
+        let mut decompressor: RefMut<'_, Decompress> = cell.borrow_mut();
+        let mut offset: usize = 0;
+        while offset < data_len {
+            let Some(consumed) = deflate::decompress_with_state(
+                &mut decompressor,
+                true,
+                &data[offset..],
+                &mut decompressed_data,
+                MAX_DECOMPRESSED_BYTES,
+            ) else {
+                return false;
+            };
+            offset += consumed;
         }
-        let trailer_end: usize = trailer_start + GZIP_TRAILER_LEN;
-        let expected_crc: u32 = u32::from_le_bytes([
-            data[trailer_start],
-            data[trailer_start + 1],
-            data[trailer_start + 2],
-            data[trailer_start + 3],
-        ]);
-        let expected_isize: u32 = u32::from_le_bytes([
-            data[trailer_start + 4],
-            data[trailer_start + 5],
-            data[trailer_start + 6],
-            data[trailer_start + 7],
-        ]);
-        let member_bytes: &[u8] = &decompressed_data[member_out_start..];
-        let mut crc: Crc = Crc::new();
-        crc.update(member_bytes);
-        if crc.sum() != expected_crc || member_bytes.len() as u32 != expected_isize {
-            return Cow::Owned(Vec::new());
-        }
-        offset = trailer_end;
+        true
+    });
+    if !ok {
+        return Cow::Owned(Vec::new());
     }
     Cow::Owned(decompressed_data)
 }

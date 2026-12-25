@@ -23,13 +23,15 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
+    array::from_fn,
     collections::VecDeque,
     fmt::{self, Display, Formatter},
     hash::Hasher,
     sync::{
         Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    thread_local,
 };
 
 use {

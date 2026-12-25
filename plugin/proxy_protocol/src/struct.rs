@@ -189,20 +189,27 @@ pub struct ProxyProtocolConfig {
     pub(crate) reject_untrusted_body: Vec<u8>,
 }
 
-/// Cache-line-aligned lock-free atomic telemetry counters for [`ProxyProtocolEngine`].
+/// Single cache-line-aligned per-thread telemetry counter stripe for [`ProxyProtocolMetrics`].
 #[repr(align(128))]
 #[derive(Debug, Default)]
-pub(crate) struct ProxyProtocolMetrics {
-    /// Total PROXY Protocol v1 headers parsed.
+pub(crate) struct ProxyProtocolMetricStripe {
+    /// Total PROXY Protocol v1 headers parsed on this stripe.
     pub(crate) v1_parsed: AtomicU64,
-    /// Total PROXY Protocol v2 headers parsed.
+    /// Total PROXY Protocol v2 headers parsed on this stripe.
     pub(crate) v2_parsed: AtomicU64,
-    /// Total requests attributed via forwarding headers.
+    /// Total requests attributed via forwarding headers on this stripe.
     pub(crate) forwarded_resolved: AtomicU64,
-    /// Total untrusted proxy headers ignored or rejected.
+    /// Total untrusted proxy headers ignored or rejected on this stripe.
     pub(crate) untrusted_ignored: AtomicU64,
-    /// Total malformed PROXY headers rejected.
+    /// Total malformed PROXY headers rejected on this stripe.
     pub(crate) rejected_malformed: AtomicU64,
+}
+
+/// 32-way sharded cache-line-aligned lock-free atomic telemetry counters for [`ProxyProtocolEngine`].
+#[derive(Debug)]
+pub(crate) struct ProxyProtocolMetrics {
+    /// Per-thread counter stripes summed lazily during [`ProxyProtocolEngine::metrics`].
+    pub(crate) stripes: Box<[ProxyProtocolMetricStripe; PROXY_PROTOCOL_METRIC_STRIPES]>,
 }
 
 /// Precompiled zero-allocation PROXY Protocol & trusted-proxy attribution engine.

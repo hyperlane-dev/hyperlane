@@ -1,24 +1,24 @@
 use super::*;
 
-/// Cache-line-isolated atomic counter preventing false sharing across worker threads.
+/// Single cache-line-aligned per-thread telemetry counter stripe for [`FeatureFlagsMetrics`].
 #[repr(align(128))]
 #[derive(Debug, Default)]
-pub(crate) struct AlignedAtomicU64 {
-    /// Underlying relaxed atomic counter value.
-    pub(crate) value: AtomicU64,
+pub(crate) struct FeatureFlagsMetricStripe {
+    /// Total flag evaluations recorded on this stripe.
+    pub(crate) evaluations: AtomicU64,
+    /// Evaluations that resolved to enabled (`true`) on this stripe.
+    pub(crate) enabled_hits: AtomicU64,
+    /// Evaluations that resolved to disabled (`false`) on this stripe.
+    pub(crate) disabled_hits: AtomicU64,
+    /// Requests rejected by a configured [`RouteFlagGate`] on this stripe.
+    pub(crate) gated_rejections: AtomicU64,
 }
 
-/// Lock-free atomic feature-flag telemetry counters.
-#[derive(Debug, Default)]
+/// 32-way sharded cache-line-aligned lock-free atomic feature-flag telemetry counters.
+#[derive(Debug)]
 pub(crate) struct FeatureFlagsMetrics {
-    /// Total flag evaluations executed.
-    pub(crate) evaluations: AlignedAtomicU64,
-    /// Evaluations that resolved to enabled (`true`).
-    pub(crate) enabled_hits: AlignedAtomicU64,
-    /// Evaluations that resolved to disabled (`false`).
-    pub(crate) disabled_hits: AlignedAtomicU64,
-    /// Requests rejected by a configured [`RouteFlagGate`].
-    pub(crate) gated_rejections: AlignedAtomicU64,
+    /// Per-thread counter stripes summed lazily during [`FeatureFlagsMetrics::snapshot`].
+    pub(crate) stripes: Box<[FeatureFlagsMetricStripe; FEATURE_FLAGS_METRIC_STRIPES]>,
 }
 
 /// Immutable point-in-time snapshot of [`FeatureFlagsPlugin`] telemetry counters.

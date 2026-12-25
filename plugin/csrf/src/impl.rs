@@ -63,30 +63,38 @@ impl Display for CsrfOutcome {
     }
 }
 
+/// Default construction for [`CsrfMetrics`].
+impl Default for CsrfMetrics {
+    /// Allocates 32 zeroed cache-line-aligned telemetry stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized sharded telemetry container.
+    fn default() -> Self {
+        Self {
+            stripes: Box::new(from_fn(|_: usize| CsrfMetricStripe::default())),
+        }
+    }
+}
+
 /// Inherent lock-free telemetry helpers for [`CsrfMetrics`].
 impl CsrfMetrics {
-    /// Records one [`CsrfOutcome`] using relaxed atomic increment.
+    /// Records one [`CsrfOutcome`] using relaxed atomic increment on the thread's stripe.
     ///
     /// # Arguments
     ///
     /// - `CsrfOutcome` - Outcome to record.
     #[inline(always)]
     pub(crate) fn record(&self, outcome: CsrfOutcome) {
-        let Self {
-            allowed_safe,
-            allowed_token,
-            allowed_exempt,
-            blocked_missing,
-            blocked_mismatch,
-            blocked_origin,
-        } = self;
+        let Self { stripes } = self;
+        let stripe: &CsrfMetricStripe = &stripes[current_csrf_stripe()];
         let counter: &AtomicU64 = match outcome {
-            CsrfOutcome::AllowSafe => &allowed_safe.value,
-            CsrfOutcome::AllowToken => &allowed_token.value,
-            CsrfOutcome::AllowExempt => &allowed_exempt.value,
-            CsrfOutcome::BlockedMissing => &blocked_missing.value,
-            CsrfOutcome::BlockedMismatch => &blocked_mismatch.value,
-            CsrfOutcome::BlockedOrigin => &blocked_origin.value,
+            CsrfOutcome::AllowSafe => &stripe.allowed_safe,
+            CsrfOutcome::AllowToken => &stripe.allowed_token,
+            CsrfOutcome::AllowExempt => &stripe.allowed_exempt,
+            CsrfOutcome::BlockedMissing => &stripe.blocked_missing,
+            CsrfOutcome::BlockedMismatch => &stripe.blocked_mismatch,
+            CsrfOutcome::BlockedOrigin => &stripe.blocked_origin,
         };
         let _: u64 = counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -98,21 +106,28 @@ impl CsrfMetrics {
     /// - `CsrfMetricsSnapshot` - Snapshot of all six telemetry counters.
     #[inline]
     pub(crate) fn snapshot(&self) -> CsrfMetricsSnapshot {
-        let Self {
+        let Self { stripes } = self;
+        let mut allowed_safe: u64 = 0;
+        let mut allowed_token: u64 = 0;
+        let mut allowed_exempt: u64 = 0;
+        let mut blocked_missing: u64 = 0;
+        let mut blocked_mismatch: u64 = 0;
+        let mut blocked_origin: u64 = 0;
+        for stripe in stripes.iter() {
+            allowed_safe += stripe.allowed_safe.load(Ordering::Relaxed);
+            allowed_token += stripe.allowed_token.load(Ordering::Relaxed);
+            allowed_exempt += stripe.allowed_exempt.load(Ordering::Relaxed);
+            blocked_missing += stripe.blocked_missing.load(Ordering::Relaxed);
+            blocked_mismatch += stripe.blocked_mismatch.load(Ordering::Relaxed);
+            blocked_origin += stripe.blocked_origin.load(Ordering::Relaxed);
+        }
+        CsrfMetricsSnapshot {
             allowed_safe,
             allowed_token,
             allowed_exempt,
             blocked_missing,
             blocked_mismatch,
             blocked_origin,
-        } = self;
-        CsrfMetricsSnapshot {
-            allowed_safe: allowed_safe.value.load(Ordering::Relaxed),
-            allowed_token: allowed_token.value.load(Ordering::Relaxed),
-            allowed_exempt: allowed_exempt.value.load(Ordering::Relaxed),
-            blocked_missing: blocked_missing.value.load(Ordering::Relaxed),
-            blocked_mismatch: blocked_mismatch.value.load(Ordering::Relaxed),
-            blocked_origin: blocked_origin.value.load(Ordering::Relaxed),
         }
     }
 }

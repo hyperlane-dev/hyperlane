@@ -28,13 +28,15 @@ use std::arch::aarch64::{
     vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
 };
 use std::{
+    array::from_fn,
     collections::VecDeque,
     fmt::{self, Display, Formatter},
     str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    thread_local,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 

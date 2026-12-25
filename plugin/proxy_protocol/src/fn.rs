@@ -1,5 +1,15 @@
 use super::*;
 
+/// Returns the calling thread's dedicated telemetry stripe index (`0..PROXY_PROTOCOL_METRIC_STRIPES`).
+///
+/// # Returns
+///
+/// - `usize` - Cache-line-isolated metric stripe index.
+#[inline(always)]
+pub(crate) fn current_proxy_protocol_stripe() -> usize {
+    PROXY_PROTOCOL_THREAD_STRIPE.with(|idx: &usize| *idx)
+}
+
 /// Updates a running Castagnoli CRC32C state with `data`.
 ///
 /// # Arguments

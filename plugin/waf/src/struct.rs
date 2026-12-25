@@ -130,18 +130,25 @@ pub(crate) struct AhoCorasickDfa {
     pub(crate) rules: Box<[CompiledRuleMeta]>,
 }
 
-/// Cache-line-aligned lock-free atomic telemetry counters for [`WafEngine`].
+/// Single cache-line-aligned per-thread telemetry counter stripe for [`WafMetrics`].
 #[repr(align(128))]
 #[derive(Debug, Default)]
-pub(crate) struct WafMetrics {
-    /// Total inspected requests.
+pub(crate) struct WafMetricStripe {
+    /// Total inspected requests recorded on this stripe.
     pub(crate) inspected_total: AtomicU64,
-    /// Total blocked requests.
+    /// Total blocked requests recorded on this stripe.
     pub(crate) blocked_total: AtomicU64,
-    /// Total monitored matches.
+    /// Total monitored matches recorded on this stripe.
     pub(crate) monitored_total: AtomicU64,
-    /// Total exempt requests.
+    /// Total exempt requests recorded on this stripe.
     pub(crate) exempt_total: AtomicU64,
+}
+
+/// 32-way sharded cache-line-aligned lock-free atomic telemetry counters for [`WafEngine`].
+#[derive(Debug)]
+pub(crate) struct WafMetrics {
+    /// Per-thread counter stripes summed lazily during [`WafEngine::metrics`].
+    pub(crate) stripes: Box<[WafMetricStripe; WAF_METRIC_STRIPES]>,
 }
 
 /// Precompiled zero-allocation Web Application Firewall engine.

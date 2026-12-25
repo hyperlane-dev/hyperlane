@@ -1471,3 +1471,208 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
     serve_h2_connection(env, peers, Ok(bad_srv_conn), sh_rx2).await;
     drop(bad_cl_io);
 }
+
+#[tokio::test]
+async fn h2_fast_body_collection_all_branch_outcomes() {
+    let peers: StreamPeers = dummy_peers();
+    let mut server: Server = Server::default();
+    server.route::<FastH2Route>("/fast");
+    let pipeline: CompiledPipeline = CompiledPipeline::from_server(&server);
+    let mut cfg_small_body: RequestConfig = RequestConfig::default();
+    cfg_small_body.set_max_body_size(6);
+    let env: ConnectionEnv = ConnectionEnv {
+        shared: Arc::new(ConnectionShared {
+            server,
+            pipeline,
+            request_config: cfg_small_body,
+            protocol: ServerProtocol::Http2,
+            tls_config: None,
+        }),
+    };
+    let (send_req, srv_conn, cl_driver): (
+        SendRequest<Bytes>,
+        h2::server::Connection<DuplexStream, H2BodyBuf>,
+        JoinHandle<()>,
+    ) = make_h2_duplex_pair(65_535).await;
+    let (_sh_tx, sh_rx): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
+    let srv_task: JoinHandle<()> =
+        spawn(serve_h2_connection(env.clone(), peers, Ok(srv_conn), sh_rx));
+
+    {
+        let mut ready_empty: SendRequest<Bytes> = send_req.clone().ready().await.unwrap();
+        let req_empty: http::Request<()> = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://localhost/fast")
+            .header("content-length", "0")
+            .body(())
+            .unwrap();
+        let (rf_empty, mut cs_empty): (ResponseFuture, h2::SendStream<Bytes>) =
+            ready_empty.send_request(req_empty, false).unwrap();
+        cs_empty.send_data(Bytes::new(), true).unwrap();
+        let mut resp_empty: http::Response<h2::RecvStream> = rf_empty.await.unwrap();
+        assert_eq!(resp_empty.status(), http::StatusCode::OK);
+        while let Some(chunk) = resp_empty.body_mut().data().await {
+            let _: Bytes = chunk.unwrap();
+        }
+    }
+
+    {
+        let mut ready_multi: SendRequest<Bytes> = send_req.clone().ready().await.unwrap();
+        let req_multi: http::Request<()> = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://localhost/fast")
+            .header("content-length", "6")
+            .body(())
+            .unwrap();
+        let (rf_multi, mut cs_multi): (ResponseFuture, h2::SendStream<Bytes>) =
+            ready_multi.send_request(req_multi, false).unwrap();
+        cs_multi
+            .send_data(Bytes::from_static(b"abc"), false)
+            .unwrap();
+        sleep(Duration::from_millis(15)).await;
+        cs_multi
+            .send_data(Bytes::from_static(b"def"), true)
+            .unwrap();
+        let mut resp_multi: http::Response<h2::RecvStream> = rf_multi.await.unwrap();
+        assert_eq!(resp_multi.status(), http::StatusCode::OK);
+        while let Some(chunk) = resp_multi.body_mut().data().await {
+            let _: Bytes = chunk.unwrap();
+        }
+    }
+
+    {
+        let mut ready_over: SendRequest<Bytes> = send_req.clone().ready().await.unwrap();
+        let req_over: http::Request<()> = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://localhost/fast")
+            .body(())
+            .unwrap();
+        let (rf_over, mut cs_over): (ResponseFuture, h2::SendStream<Bytes>) =
+            ready_over.send_request(req_over, false).unwrap();
+        cs_over
+            .send_data(Bytes::from_static(b"123456789"), true)
+            .unwrap();
+        let mut resp_over: http::Response<h2::RecvStream> = rf_over.await.unwrap();
+        assert_eq!(resp_over.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
+        while let Some(chunk) = resp_over.body_mut().data().await {
+            let _: Bytes = chunk.unwrap();
+        }
+    }
+
+    {
+        let mut ready_reset: SendRequest<Bytes> = send_req.clone().ready().await.unwrap();
+        let req_reset: http::Request<()> = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://localhost/fast")
+            .body(())
+            .unwrap();
+        let (rf_reset, mut cs_reset): (ResponseFuture, h2::SendStream<Bytes>) =
+            ready_reset.send_request(req_reset, false).unwrap();
+        cs_reset.send_reset(Reason::CANCEL);
+        let _: Result<http::Response<h2::RecvStream>, h2::Error> = rf_reset.await;
+    }
+
+    drop(send_req);
+    srv_task.await.unwrap();
+    cl_driver.await.unwrap();
+
+    let (mut send_req2, mut srv_conn2, cl_driver2): (
+        SendRequest<Bytes>,
+        h2::server::Connection<DuplexStream, H2BodyBuf>,
+        JoinHandle<()>,
+    ) = make_h2_duplex_pair(65_535).await;
+    let (_rf_end, _cs_end, mut sr_end, _srv_end): (
+        ResponseFuture,
+        h2::SendStream<Bytes>,
+        http::Request<h2::RecvStream>,
+        SendResponse<H2BodyBuf>,
+    ) = accept_one_h2(
+        &mut send_req2,
+        &mut srv_conn2,
+        http::Method::POST,
+        &[],
+        true,
+    )
+    .await;
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(
+        try_collect_h2_body_fast(
+            sr_end.body_mut(),
+            &RequestConfig::default(),
+            Some(5),
+            false,
+            &mut buf,
+        )
+        .await
+        .is_none()
+    );
+
+    let (_rf_none, mut cs_none, mut sr_none, _srv_none): (
+        ResponseFuture,
+        h2::SendStream<Bytes>,
+        http::Request<h2::RecvStream>,
+        SendResponse<H2BodyBuf>,
+    ) = accept_one_h2(
+        &mut send_req2,
+        &mut srv_conn2,
+        http::Method::POST,
+        &[],
+        false,
+    )
+    .await;
+    assert!(
+        try_collect_h2_body_fast(
+            sr_none.body_mut(),
+            &RequestConfig::default(),
+            Some(0),
+            false,
+            &mut buf,
+        )
+        .await
+        .is_none()
+    );
+    cs_none.send_trailers(HeaderMap::new()).unwrap();
+
+    let (_rf_rst, mut cs_rst, mut sr_rst, _srv_rst): (
+        ResponseFuture,
+        h2::SendStream<Bytes>,
+        http::Request<h2::RecvStream>,
+        SendResponse<H2BodyBuf>,
+    ) = accept_one_h2(
+        &mut send_req2,
+        &mut srv_conn2,
+        http::Method::POST,
+        &[],
+        false,
+    )
+    .await;
+    cs_rst.send_reset(Reason::CANCEL);
+
+    let _: Result<Option<H2AcceptItem>, Elapsed> =
+        timeout(Duration::from_millis(25), srv_conn2.accept()).await;
+    assert!(matches!(
+        try_collect_h2_body_fast(
+            sr_none.body_mut(),
+            &RequestConfig::default(),
+            Some(0),
+            false,
+            &mut buf,
+        )
+        .await,
+        Some(Ok(()))
+    ));
+    assert!(matches!(
+        try_collect_h2_body_fast(
+            sr_rst.body_mut(),
+            &RequestConfig::default(),
+            None,
+            false,
+            &mut buf,
+        )
+        .await,
+        Some(Err(_))
+    ));
+    drop(srv_conn2);
+    drop(send_req2);
+    cl_driver2.await.unwrap();
+}

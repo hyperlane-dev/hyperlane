@@ -1238,6 +1238,7 @@ fn poll_read_h3_head_fast_step(
 /// # Returns
 ///
 /// - `Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>` - `(meta, stream_finished)` on decode, `None` on clean idle EOF, or error.
+#[cfg(test)]
 pub(super) async fn read_h3_request_headers_fast_with_scratch(
     connection: &Connection,
     recv: &mut RecvStream,
@@ -1270,7 +1271,7 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
     if let Some(done) = fast_outcome {
         return Ok(done);
     }
-    Ok(read_h3_request_headers_with_scratch(
+    Ok(Box::pin(read_h3_request_headers_with_scratch(
         connection,
         recv,
         (read_buf.get_or_insert_with(take_h3_buffer), read_pos),
@@ -1278,7 +1279,7 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
         (request, target, local_pool),
         (huffman_name, huffman_val),
         last_valid_authority,
-    )
+    ))
     .await?
     .map(|meta: H3DecodedRequestMeta| (meta, false)))
 }
@@ -1311,6 +1312,9 @@ pub(crate) async fn h3_request_task(
 
 /// Runs the framework lifecycle directly over one QUIC bidirectional stream speaking HTTP/3.
 ///
+/// Attempts a zero-timer, zero-boxed single-packet head/body decode on the first poll before
+/// falling back to the outlined [`read_h3_request_slow`] future for multi-packet or delayed streams.
+///
 /// # Arguments
 ///
 /// - `&ConnectionShared` - Shared server state, compiled pipeline and request limits.
@@ -1335,61 +1339,60 @@ pub(crate) async fn h3_request_task_with_slot(
     let request_config: RequestConfig = shared.request_config;
     let mut read_buf: Option<Vec<u8>> = None;
     let mut read_pos: usize = 0;
-    let read_timeout_ms: u64 = request_config.get_read_timeout_ms();
-    let max_body_size: usize = request_config.get_max_body_size();
-    let read_result: Result<Option<H3DecodedRequestMeta>, RequestError> = {
+    let fast_read: Option<Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>> = {
         let H3ReusableSlot {
             ctx,
             target,
             huffman_name,
             huffman_val,
             recycled_headers,
-            read_timer,
             last_valid_authority,
             ..
         } = &mut *slot;
-        let mut reading: Pin<&mut _> = pin!(async {
-            let Some((meta, stream_finished)) = read_h3_request_headers_fast_with_scratch(
-                connection,
+        poll_fn(|cx: &mut task::Context<'_>| {
+            match poll_read_h3_head_fast_step(
+                cx,
                 &mut recv_stream,
                 (&mut read_buf, &mut read_pos),
                 &request_config,
                 (ctx.get_mut_request(), target, recycled_headers),
                 (huffman_name, huffman_val),
                 last_valid_authority,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            if stream_finished {
-                return Ok(Some(meta));
+            ) {
+                Poll::Ready(Ok(Some(done))) => Poll::Ready(Some(Ok(done))),
+                Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),
+                Poll::Ready(Ok(None)) | Poll::Pending => Poll::Ready(None),
             }
-            Box::pin(read_h3_remaining_body(
+        })
+        .await
+    };
+    let read_result: Result<Option<H3DecodedRequestMeta>, RequestError> = match fast_read {
+        Some(Ok(Some((meta, true)))) => Ok(Some(meta)),
+        Some(Ok(None)) => Ok(None),
+        Some(Err(error)) => Err(error),
+        Some(Ok(Some((meta, false)))) => {
+            Box::pin(read_h3_request_slow(
                 connection,
                 &mut send_stream,
                 &mut recv_stream,
                 (&mut read_buf, &mut read_pos),
-                max_body_size,
-                meta,
-                ctx.get_mut_request().get_mut_body(),
+                &request_config,
+                Some(meta),
+                &mut slot,
             ))
-            .await?;
-            Ok(Some(meta))
-        });
-        if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
-            reading.await
-        } else {
-            match poll_with_reused_timeout(
-                reading.as_mut(),
-                read_timer,
-                Duration::from_millis(read_timeout_ms),
-            )
             .await
-            {
-                Some(done) => done,
-                None => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
-            }
+        }
+        None => {
+            Box::pin(read_h3_request_slow(
+                connection,
+                &mut send_stream,
+                &mut recv_stream,
+                (&mut read_buf, &mut read_pos),
+                &request_config,
+                None,
+                &mut slot,
+            ))
+            .await
         }
     };
     if let Some(buf) = read_buf {
@@ -1469,6 +1472,92 @@ pub(crate) async fn h3_request_task_with_slot(
         .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
         .unwrap_or_default();
     slot
+}
+
+/// Outlined slow path finishing multi-packet HTTP/3 headers, body collection, and read timeout enforcement.
+///
+/// # Arguments
+///
+/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut SendStream` - The QUIC send stream for optional `100 Continue` emission.
+/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `(&mut Option<Vec<u8>>, &mut usize)` - Optional pooled leftover buffer and its read cursor.
+/// - `&RequestConfig` - Security limits and read timeout configuration.
+/// - `Option<H3DecodedRequestMeta>` - Already-decoded head metadata when only the body remains.
+/// - `&mut H3ReusableSlot` - Reusable request slot carrying context, target, scratch, and timer.
+///
+/// # Returns
+///
+/// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - Decoded head metadata, `None` on idle EOF, or error.
+#[cold]
+async fn read_h3_request_slow(
+    connection: &Connection,
+    send_stream: &mut SendStream,
+    recv_stream: &mut RecvStream,
+    read_state: (&mut Option<Vec<u8>>, &mut usize),
+    request_config: &RequestConfig,
+    initial_meta: Option<H3DecodedRequestMeta>,
+    slot: &mut H3ReusableSlot,
+) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+    let read_timeout_ms: u64 = request_config.get_read_timeout_ms();
+    let max_body_size: usize = request_config.get_max_body_size();
+    let (read_buf, read_pos): (&mut Option<Vec<u8>>, &mut usize) = read_state;
+    let H3ReusableSlot {
+        ctx,
+        target,
+        huffman_name,
+        huffman_val,
+        recycled_headers,
+        read_timer,
+        last_valid_authority,
+        ..
+    } = slot;
+    let mut reading: Pin<&mut _> = pin!(async {
+        let meta: H3DecodedRequestMeta = match initial_meta {
+            Some(meta) => meta,
+            None => {
+                let Some(meta) = read_h3_request_headers_with_scratch(
+                    connection,
+                    recv_stream,
+                    (read_buf.get_or_insert_with(take_h3_buffer), read_pos),
+                    request_config,
+                    (ctx.get_mut_request(), target, recycled_headers),
+                    (huffman_name, huffman_val),
+                    last_valid_authority,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                meta
+            }
+        };
+        read_h3_remaining_body(
+            connection,
+            send_stream,
+            recv_stream,
+            (read_buf, read_pos),
+            max_body_size,
+            meta,
+            ctx.get_mut_request().get_mut_body(),
+        )
+        .await?;
+        Ok(Some(meta))
+    });
+    if read_timeout_ms == DEFAULT_LOW_SECURITY_READ_TIMEOUT_MS {
+        reading.await
+    } else {
+        match poll_with_reused_timeout(
+            reading.as_mut(),
+            read_timer,
+            Duration::from_millis(read_timeout_ms),
+        )
+        .await
+        {
+            Some(done) => done,
+            None => Err(RequestError::ReadTimeout(HttpStatus::RequestTimeout)),
+        }
+    }
 }
 
 /// Outlined slow path collecting remaining HTTP/3 body frames when FIN was not present in the first read.
