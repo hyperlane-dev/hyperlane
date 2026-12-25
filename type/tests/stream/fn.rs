@@ -2069,3 +2069,83 @@ async fn test_stream_vectored_send_and_write_buffer_shrink() {
     drop(shrink_stream);
     assert!(reader.await.unwrap() > 80_000);
 }
+
+#[tokio::test]
+async fn write_buffer_pool_edges_and_reuse_across_response_and_head() {
+    WRITE_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().clear());
+    return_write_buffer(Vec::new());
+    return_write_buffer(Vec::with_capacity(MAX_RETAINED_WRITE_BUFFER_CAPACITY + 1));
+    assert_eq!(
+        WRITE_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow().len()),
+        0
+    );
+    for _ in 0..MAX_POOLED_READ_BUFFERS + 2 {
+        return_write_buffer(Vec::with_capacity(256));
+    }
+    assert_eq!(
+        WRITE_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow().len()),
+        MAX_POOLED_READ_BUFFERS
+    );
+    let (mut client_a, server_a): (DuplexStream, DuplexStream) = duplex(8192);
+    let mut stream_a: Stream = Stream::from_transport(
+        TestTransport::new(server_a),
+        RequestConfig::default(),
+        false,
+    );
+    let mut resp: Response = Response::default();
+    resp.set_body(b"hi");
+    stream_a.try_send_response(&mut resp).await.unwrap();
+    stream_a.try_send_response(&mut resp).await.unwrap();
+    drop(stream_a);
+    let mut out_a: Vec<u8> = Vec::new();
+    let _: usize = client_a.read_to_end(&mut out_a).await.unwrap();
+    assert!(!out_a.is_empty());
+    let (mut client_b, server_b): (DuplexStream, DuplexStream) = duplex(8192);
+    let mut stream_b: Stream = Stream::from_transport(
+        TestTransport::new(server_b),
+        RequestConfig::default(),
+        false,
+    );
+    stream_b.try_send_response_head(&mut resp).await.unwrap();
+    stream_b.try_send_response_head(&mut resp).await.unwrap();
+    drop(stream_b);
+    let mut out_b: Vec<u8> = Vec::new();
+    let _: usize = client_b.read_to_end(&mut out_b).await.unwrap();
+    assert!(!out_b.is_empty());
+    let (mut client_p, server_p): (DuplexStream, DuplexStream) = duplex(8192);
+    let mut stream_p: Stream = Stream::from_transport(
+        TestTransport::new(server_p),
+        RequestConfig::default(),
+        false,
+    );
+    client_p
+        .write_all(
+            b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let _: Request = stream_p.try_get_http_request().await.unwrap();
+    stream_p.try_send_response(&mut resp).await.unwrap();
+    let _: Request = stream_p.try_get_http_request().await.unwrap();
+    stream_p.try_send_response(&mut resp).await.unwrap();
+    drop(stream_p);
+    let mut out_p: Vec<u8> = Vec::new();
+    let _: usize = client_p.read_to_end(&mut out_p).await.unwrap();
+    assert!(!out_p.is_empty());
+    WRITE_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().clear());
+}
+
+#[tokio::test]
+async fn request_fast_header_user_agent_and_upgrade_paths() {
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(4096);
+    let mut stream: Stream =
+        Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
+    let raw: &[u8] = b"GET /ua HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench/1.0\r\nUpgrade: custom\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n";
+    client.write_all(raw).await.unwrap();
+    let req: Request = stream.try_get_http_request().await.unwrap();
+    assert_eq!(
+        req.try_get_header_front(USER_AGENT).as_deref(),
+        Some("bench/1.0")
+    );
+    assert_eq!(req.try_get_header_front(UPGRADE).as_deref(), Some("custom"));
+}

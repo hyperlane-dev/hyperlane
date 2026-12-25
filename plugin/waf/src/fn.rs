@@ -1,5 +1,15 @@
 use super::*;
 
+/// Returns the calling thread's dedicated telemetry stripe index (`0..WAF_METRIC_STRIPES`).
+///
+/// # Returns
+///
+/// - `usize` - Cache-line-isolated metric stripe index.
+#[inline(always)]
+pub(crate) fn current_waf_stripe() -> usize {
+    WAF_THREAD_STRIPE.with(|idx: &usize| *idx)
+}
+
 /// Decodes one ASCII hexadecimal digit byte into its 4-bit value (`0..=15`).
 ///
 /// # Arguments

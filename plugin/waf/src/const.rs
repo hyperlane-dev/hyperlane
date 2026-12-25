@@ -60,6 +60,9 @@ pub(crate) const HEX_DECODE_LUT: [u8; 256] = {
     lut
 };
 
+/// Number of cache-line-aligned per-thread telemetry counter stripes (power of two).
+pub(crate) const WAF_METRIC_STRIPES: usize = 32;
+
 /// Maximum number of inline exempt paths scanned linearly before hash lookup.
 pub(crate) const EXEMPT_HASH_THRESHOLD: usize = 4;
 

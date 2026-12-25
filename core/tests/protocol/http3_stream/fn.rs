@@ -2133,3 +2133,88 @@ async fn h3_fast_inline_data_and_error_branches() {
     cl_ep.close(VarInt::from_u32(0), b"done");
     srv_ep.close(VarInt::from_u32(0), b"done");
 }
+
+#[tokio::test]
+async fn h3_serve_connection_over_16_concurrent_streams() {
+    let (srv_ep, srv_conn, cl_ep, cl_conn): (Endpoint, Connection, Endpoint, Connection) =
+        make_quic_pair(65_536).await;
+    let mut server: Server = Server::default();
+    server.route::<FastH3Route>("/multi");
+    let env: ConnectionEnv = build_h3_env(server, RequestConfig::default());
+    let peers: StreamPeers = h3_test_peers();
+    let srv_conn_task: Connection = srv_conn.clone();
+    let driver: JoinHandle<()> = spawn(async move {
+        serve_h3_connection(env, peers, srv_conn_task).await;
+    });
+    let hdr_multi: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/multi"),
+        (":authority", "localhost"),
+    ]);
+    let mut senders: Vec<SendStream> = Vec::with_capacity(20);
+    let mut receivers: Vec<RecvStream> = Vec::with_capacity(20);
+    for _ in 0..20usize {
+        let (mut send, recv): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+        send.write_all(&hdr_multi).await.unwrap();
+        senders.push(send);
+        receivers.push(recv);
+    }
+    sleep(Duration::from_millis(40)).await;
+    for mut send in senders {
+        send.finish().unwrap();
+    }
+    for mut recv in receivers {
+        let wire: Vec<u8> = recv.read_to_end(65_536).await.unwrap();
+        assert!(!wire.is_empty());
+    }
+    cl_conn.close(VarInt::from_u32(0), b"done");
+    driver.await.unwrap();
+    cl_ep.close(VarInt::from_u32(0), b"done");
+    srv_ep.close(VarInt::from_u32(0), b"done");
+}
+
+#[tokio::test]
+async fn h3_delayed_single_packet_get_exercises_slow_fast_header_path() {
+    let (srv_ep, srv_conn, cl_ep, cl_conn): (Endpoint, Connection, Endpoint, Connection) =
+        make_quic_pair(65_536).await;
+    let mut server: Server = Server::default();
+    server.route::<FastH3Route>("/delayed");
+    let env: ConnectionEnv = build_h3_env(server, RequestConfig::default());
+    let peers: StreamPeers = h3_test_peers();
+    let srv_conn_task: Connection = srv_conn.clone();
+    let driver: JoinHandle<()> = spawn(async move {
+        serve_h3_connection(env, peers, srv_conn_task).await;
+    });
+    let hdr_delayed: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/delayed"),
+        (":authority", "localhost"),
+    ]);
+    let (mut send, mut recv): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    let (ss_delayed, sr_delayed): (SendStream, RecvStream) = {
+        let mut s_probe: SendStream = send;
+        s_probe.write_all(&[]).await.unwrap();
+        send = s_probe;
+        sleep(Duration::from_millis(25)).await;
+        send.write_all(&hdr_delayed).await.unwrap();
+        send.finish().unwrap();
+        let wire: Vec<u8> = recv.read_to_end(65_536).await.unwrap();
+        assert!(!wire.is_empty());
+        let (mut send2, mut recv2): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+        let _: () = sleep(Duration::from_millis(25)).await;
+        send2.write_all(&hdr_delayed).await.unwrap();
+        send2.finish().unwrap();
+        let wire2: Vec<u8> = recv2.read_to_end(65_536).await.unwrap();
+        assert!(!wire2.is_empty());
+        let (s_raw, r_raw): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+        (s_raw, r_raw)
+    };
+    drop(ss_delayed);
+    drop(sr_delayed);
+    cl_conn.close(VarInt::from_u32(0), b"done");
+    driver.await.unwrap();
+    cl_ep.close(VarInt::from_u32(0), b"done");
+    srv_ep.close(VarInt::from_u32(0), b"done");
+}

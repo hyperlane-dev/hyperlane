@@ -343,6 +343,7 @@ impl Drop for Stream {
         let Self {
             recycled_headers,
             leftover,
+            write_buffer,
             ..
         } = self;
         if !recycled_headers.is_empty() {
@@ -350,6 +351,9 @@ impl Drop for Stream {
         }
         if !leftover.is_empty() {
             return_read_buffer(mem::take(leftover));
+        }
+        if write_buffer.capacity() > 0 {
+            return_write_buffer(mem::take(write_buffer));
         }
     }
 }
@@ -1588,6 +1592,11 @@ impl Stream {
         {
             return self.write_vectored_head_and_body(response.get_body()).await;
         }
+        if self.get_write_buffer().capacity() == 0
+            && let Some(pooled) = take_write_buffer()
+        {
+            self.set_write_buffer(pooled);
+        }
         response.build_into(self.get_mut_write_buffer());
         if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
             return Ok(());
@@ -1632,6 +1641,11 @@ impl Stream {
             if let Some(res) = direct {
                 return Ok(res?);
             }
+        }
+        if self.get_write_buffer().capacity() == 0
+            && let Some(pooled) = take_write_buffer()
+        {
+            self.set_write_buffer(pooled);
         }
         response.build_head_into(self.get_mut_write_buffer());
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();

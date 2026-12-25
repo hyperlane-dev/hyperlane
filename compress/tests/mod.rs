@@ -12,4 +12,8 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use {core::hash::BuildHasherDefault, core::hash::Hasher, twox_hash::xxhash3_64};
+use {
+    core::hash::{BuildHasherDefault, Hasher},
+    flate2::Crc,
+    twox_hash::xxhash3_64,
+};

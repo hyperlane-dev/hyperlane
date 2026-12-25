@@ -49,11 +49,12 @@ pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) {
     });
 }
 
-/// Decompresses one raw DEFLATE stream from `data` into `out` up to `max_total_len` bytes.
+/// Decompresses one DEFLATE or gzip member from `data` into `out` up to `max_total_len` bytes.
 ///
 /// # Arguments
 ///
-/// - `&mut Decompress` - The raw DEFLATE decompressor state to reset and reuse.
+/// - `&mut Decompress` - The decompressor state to reset and reuse.
+/// - `bool` - Header flag passed to `Decompress::reset` (`false` for raw DEFLATE, `true` to retain gzip/zlib mode).
 /// - `&[u8]` - The compressed input bytes.
 /// - `&mut Vec<u8>` - The destination buffer to append decompressed bytes into.
 /// - `usize` - Maximum total length allowed for `out`.
@@ -62,13 +63,14 @@ pub(crate) fn compress_raw_into(data: &[u8], out: &mut Vec<u8>) {
 ///
 /// - `Option<usize>` - Number of compressed input bytes consumed on `StreamEnd`, or `None` on
 ///   error or size-limit breach.
-fn decompress_raw_with_state(
+pub(crate) fn decompress_with_state(
     decompressor: &mut Decompress,
+    keep_header_mode: bool,
     data: &[u8],
     out: &mut Vec<u8>,
     max_total_len: usize,
 ) -> Option<usize> {
-    decompressor.reset(false);
+    decompressor.reset(keep_header_mode);
     let limit: usize = max_total_len.saturating_add(1);
     loop {
         let max_room: usize = limit - out.len();
@@ -118,7 +120,7 @@ pub(crate) fn decompress_raw_into_bounded(
 ) -> Option<usize> {
     DEFLATE_DECOMPRESSOR.with(|cell: &RefCell<Decompress>| {
         let mut decompressor: RefMut<'_, Decompress> = cell.borrow_mut();
-        decompress_raw_with_state(&mut decompressor, data, out, max_total_len)
+        decompress_with_state(&mut decompressor, false, data, out, max_total_len)
     })
 }
 

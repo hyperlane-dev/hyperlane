@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-bulkhead"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """High-throughput partitioned adaptive semaphore and bounded-queue bulkhead isolation middleware for Hyperlane with wait-free CAS permit acquisition, zero-thundering-herd FIFO wait queues, deadline eviction, AIMD/Vegas adaptive concurrency ceilings, RAII permit release, and cache-line-sharded telemetry."""
+keywords = ["http", "bulkhead", "concurrency", "resilience", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

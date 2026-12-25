@@ -51,6 +51,9 @@ pub const DEFAULT_PROXY_MALFORMED_BODY: &[u8] = b"Bad Proxy Protocol Header";
 /// Default response body emitted when rejecting proxy headers from an untrusted peer in strict mode.
 pub const DEFAULT_PROXY_UNTRUSTED_BODY: &[u8] = b"Untrusted Proxy Peer";
 
+/// Number of cache-line-aligned per-thread telemetry counter stripes (power of two).
+pub(crate) const PROXY_PROTOCOL_METRIC_STRIPES: usize = 32;
+
 /// Internal [`hyperlane::Context`] attribute key staging a synchronous rejection for async flush.
 pub(crate) const ATTR_PROXY_REJECT_PENDING: &str = "hyperlane.proxy_protocol.reject_pending";
 

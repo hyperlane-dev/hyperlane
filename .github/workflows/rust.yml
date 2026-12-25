@@ -487,6 +487,7 @@ jobs:
             "hyperlane-plugin-audit"
             "hyperlane-plugin-auth"
             "hyperlane-plugin-body-limit"
+            "hyperlane-plugin-bulkhead"
             "hyperlane-plugin-cache"
             "hyperlane-plugin-canary"
             "hyperlane-plugin-circuit-breaker"

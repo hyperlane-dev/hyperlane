@@ -803,6 +803,20 @@ impl ProxyProtocolConfig {
     }
 }
 
+/// Default construction for [`ProxyProtocolMetrics`].
+impl Default for ProxyProtocolMetrics {
+    /// Allocates 32 zeroed cache-line-aligned telemetry stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized sharded telemetry container.
+    fn default() -> Self {
+        Self {
+            stripes: Box::new(from_fn(|_: usize| ProxyProtocolMetricStripe::default())),
+        }
+    }
+}
+
 /// Inherent compilation, attribution, rejection, and telemetry methods for [`ProxyProtocolEngine`].
 impl ProxyProtocolEngine {
     /// Compiles `config` into a ready-to-serve [`ProxyProtocolEngine`].
@@ -860,12 +874,24 @@ impl ProxyProtocolEngine {
     #[inline]
     pub fn metrics(&self) -> ProxyProtocolMetricsSnapshot {
         let Self { metrics, .. } = self;
+        let mut v1_parsed: u64 = 0;
+        let mut v2_parsed: u64 = 0;
+        let mut forwarded_resolved: u64 = 0;
+        let mut untrusted_ignored: u64 = 0;
+        let mut rejected_malformed: u64 = 0;
+        for stripe in metrics.stripes.iter() {
+            v1_parsed += stripe.v1_parsed.load(Ordering::Relaxed);
+            v2_parsed += stripe.v2_parsed.load(Ordering::Relaxed);
+            forwarded_resolved += stripe.forwarded_resolved.load(Ordering::Relaxed);
+            untrusted_ignored += stripe.untrusted_ignored.load(Ordering::Relaxed);
+            rejected_malformed += stripe.rejected_malformed.load(Ordering::Relaxed);
+        }
         ProxyProtocolMetricsSnapshot {
-            v1_parsed: metrics.v1_parsed.load(Ordering::Relaxed),
-            v2_parsed: metrics.v2_parsed.load(Ordering::Relaxed),
-            forwarded_resolved: metrics.forwarded_resolved.load(Ordering::Relaxed),
-            untrusted_ignored: metrics.untrusted_ignored.load(Ordering::Relaxed),
-            rejected_malformed: metrics.rejected_malformed.load(Ordering::Relaxed),
+            v1_parsed,
+            v2_parsed,
+            forwarded_resolved,
+            untrusted_ignored,
+            rejected_malformed,
         }
     }
 
@@ -885,20 +911,21 @@ impl ProxyProtocolEngine {
         let Self {
             config, metrics, ..
         } = self;
+        let stripe: &ProxyProtocolMetricStripe = &metrics.stripes[current_proxy_protocol_stripe()];
         match ProxyProtocolParser::parse(bytes, config.get_verify_crc32c()) {
             Ok((header, consumed)) => {
                 match header.get_version() {
                     ProxyVersion::V1 => {
-                        let _: u64 = metrics.v1_parsed.fetch_add(1, Ordering::Relaxed);
+                        let _: u64 = stripe.v1_parsed.fetch_add(1, Ordering::Relaxed);
                     }
                     ProxyVersion::V2 => {
-                        let _: u64 = metrics.v2_parsed.fetch_add(1, Ordering::Relaxed);
+                        let _: u64 = stripe.v2_parsed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Ok((header, consumed))
             }
             Err(err) => {
-                let _: u64 = metrics.rejected_malformed.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = stripe.rejected_malformed.fetch_add(1, Ordering::Relaxed);
                 Err(err)
             }
         }
@@ -1098,6 +1125,7 @@ impl ProxyProtocolEngine {
         peer_ip: IpAddr,
     ) -> Result<Option<ProxyClientInfo>, ProxyProtocolError> {
         let Self { metrics, .. } = self;
+        let stripe: &ProxyProtocolMetricStripe = &metrics.stripes[current_proxy_protocol_stripe()];
         let trimmed: &str = raw.trim();
         let header: ProxyHeader = if raw.as_bytes().starts_with(PROXY_V1_PREFIX) {
             if raw.ends_with('\n') {
@@ -1106,7 +1134,7 @@ impl ProxyProtocolEngine {
                 let mut line_buf: [u8; PROXY_V1_MAX_LEN] = [0u8; PROXY_V1_MAX_LEN];
                 let raw_len: usize = raw.len();
                 if raw_len + PROXY_V1_CRLF.len() > PROXY_V1_MAX_LEN {
-                    let _: u64 = metrics.rejected_malformed.fetch_add(1, Ordering::Relaxed);
+                    let _: u64 = stripe.rejected_malformed.fetch_add(1, Ordering::Relaxed);
                     return Err(ProxyProtocolError::LineTooLong);
                 }
                 line_buf[..raw_len].copy_from_slice(raw.as_bytes());
@@ -1116,7 +1144,7 @@ impl ProxyProtocolEngine {
         } else {
             let mut hex_buf: [u8; MAX_HEX_PROXY_HEADER_BYTES] = [0u8; MAX_HEX_PROXY_HEADER_BYTES];
             let Some(decoded_len) = decode_hex_stack(trimmed, &mut hex_buf) else {
-                let _: u64 = metrics.rejected_malformed.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = stripe.rejected_malformed.fetch_add(1, Ordering::Relaxed);
                 return Err(ProxyProtocolError::InvalidSignature);
             };
             self.parse_raw_header(&hex_buf[..decoded_len])?.0
@@ -1183,23 +1211,31 @@ impl ProxyProtocolEngine {
             if config.get_trust_forwarded()
                 && let Some(info) = self.resolve_forwarded(headers, canonical_peer)
             {
-                let _: u64 = metrics.forwarded_resolved.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
+                    .forwarded_resolved
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(info));
             }
             if config.get_trust_x_forwarded_for()
                 && let Some(info) = self.resolve_xff(headers, canonical_peer)
             {
-                let _: u64 = metrics.forwarded_resolved.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
+                    .forwarded_resolved
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(info));
             }
             if config.get_trust_x_real_ip()
                 && let Some(info) = self.resolve_x_real_ip(headers, canonical_peer)
             {
-                let _: u64 = metrics.forwarded_resolved.fetch_add(1, Ordering::Relaxed);
+                let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
+                    .forwarded_resolved
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(info));
             }
         } else if self.has_any_proxy_header(headers) {
-            let _: u64 = metrics.untrusted_ignored.fetch_add(1, Ordering::Relaxed);
+            let _: u64 = metrics.stripes[current_proxy_protocol_stripe()]
+                .untrusted_ignored
+                .fetch_add(1, Ordering::Relaxed);
             if config.get_strict_untrusted() {
                 return Err((
                     PendingRejectKind::Untrusted,

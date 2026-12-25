@@ -22,30 +22,6 @@ pub(crate) const GZIP_DEFAULT_LEVEL: u32 = 4;
 /// Standard RFC 1952 DEFLATE window size in bits (`32 KiB`).
 pub(crate) const GZIP_WINDOW_BITS: u8 = 15;
 
-/// First RFC 1952 magic identification byte.
-pub(crate) const GZIP_ID1: u8 = 0x1f;
-
-/// Second RFC 1952 magic identification byte.
-pub(crate) const GZIP_ID2: u8 = 0x8b;
-
-/// RFC 1952 DEFLATE compression method identifier.
-pub(crate) const GZIP_METHOD_DEFLATE: u8 = 8;
-
-/// RFC 1952 header flag indicating a 16-bit header CRC is present.
-pub(crate) const GZIP_FLAG_FHCRC: u8 = 1 << 1;
-
-/// RFC 1952 header flag indicating an optional extra field is present.
-pub(crate) const GZIP_FLAG_FEXTRA: u8 = 1 << 2;
-
-/// RFC 1952 header flag indicating a NUL-terminated original filename is present.
-pub(crate) const GZIP_FLAG_FNAME: u8 = 1 << 3;
-
-/// RFC 1952 header flag indicating a NUL-terminated comment is present.
-pub(crate) const GZIP_FLAG_FCOMMENT: u8 = 1 << 4;
-
-/// Mask of reserved RFC 1952 header flag bits that must be zero.
-pub(crate) const GZIP_FLAG_RESERVED: u8 = (1 << 5) | (1 << 6) | (1 << 7);
-
 /// Maximum ratio of trusted trailer ISIZE hint relative to compressed input length.
 pub(crate) const GZIP_HINT_MAX_RATIO: usize = 256;
 

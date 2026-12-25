@@ -37,26 +37,36 @@ impl Display for FlagReason {
     }
 }
 
+/// Default construction for [`FeatureFlagsMetrics`].
+impl Default for FeatureFlagsMetrics {
+    /// Allocates 32 zeroed cache-line-aligned telemetry stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized sharded telemetry container.
+    fn default() -> Self {
+        Self {
+            stripes: Box::new(from_fn(|_: usize| FeatureFlagsMetricStripe::default())),
+        }
+    }
+}
+
 /// Lock-free atomic telemetry recording for [`FeatureFlagsMetrics`].
 impl FeatureFlagsMetrics {
-    /// Records one flag evaluation outcome using relaxed atomic increments.
+    /// Records one flag evaluation outcome using relaxed atomic increments on the thread's stripe.
     ///
     /// # Arguments
     ///
     /// - `bool` - Whether the flag evaluated to enabled.
     #[inline(always)]
     pub(crate) fn record_evaluation(&self, enabled: bool) {
-        let Self {
-            evaluations,
-            enabled_hits,
-            disabled_hits,
-            ..
-        } = self;
-        let _: u64 = evaluations.value.fetch_add(1, Ordering::Relaxed);
+        let Self { stripes } = self;
+        let stripe: &FeatureFlagsMetricStripe = &stripes[current_feature_flags_stripe()];
+        let _: u64 = stripe.evaluations.fetch_add(1, Ordering::Relaxed);
         if enabled {
-            let _: u64 = enabled_hits.value.fetch_add(1, Ordering::Relaxed);
+            let _: u64 = stripe.enabled_hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            let _: u64 = disabled_hits.value.fetch_add(1, Ordering::Relaxed);
+            let _: u64 = stripe.disabled_hits.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -72,32 +82,28 @@ impl FeatureFlagsMetrics {
         if total == 0 {
             return;
         }
-        let Self {
-            evaluations,
-            enabled_hits,
-            disabled_hits,
-            ..
-        } = self;
-        let _: u64 = evaluations.value.fetch_add(total, Ordering::Relaxed);
+        let Self { stripes } = self;
+        let stripe: &FeatureFlagsMetricStripe = &stripes[current_feature_flags_stripe()];
+        let _: u64 = stripe.evaluations.fetch_add(total, Ordering::Relaxed);
         if enabled_count > 0 {
-            let _: u64 = enabled_hits
-                .value
+            let _: u64 = stripe
+                .enabled_hits
                 .fetch_add(enabled_count, Ordering::Relaxed);
         }
         if disabled_count > 0 {
-            let _: u64 = disabled_hits
-                .value
+            let _: u64 = stripe
+                .disabled_hits
                 .fetch_add(disabled_count, Ordering::Relaxed);
         }
     }
 
-    /// Records one route gate rejection using a relaxed atomic increment.
+    /// Records one route gate rejection using a relaxed atomic increment on the thread's stripe.
     #[inline(always)]
     pub(crate) fn record_gated_rejection(&self) {
-        let Self {
-            gated_rejections, ..
-        } = self;
-        let _: u64 = gated_rejections.value.fetch_add(1, Ordering::Relaxed);
+        let Self { stripes } = self;
+        let _: u64 = stripes[current_feature_flags_stripe()]
+            .gated_rejections
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Captures a point-in-time [`FeatureFlagsMetricsSnapshot`].
@@ -107,17 +113,22 @@ impl FeatureFlagsMetrics {
     /// - `FeatureFlagsMetricsSnapshot` - Snapshot of all telemetry counters.
     #[inline]
     pub(crate) fn snapshot(&self) -> FeatureFlagsMetricsSnapshot {
-        let Self {
+        let Self { stripes } = self;
+        let mut evaluations: u64 = 0;
+        let mut enabled_hits: u64 = 0;
+        let mut disabled_hits: u64 = 0;
+        let mut gated_rejections: u64 = 0;
+        for stripe in stripes.iter() {
+            evaluations += stripe.evaluations.load(Ordering::Relaxed);
+            enabled_hits += stripe.enabled_hits.load(Ordering::Relaxed);
+            disabled_hits += stripe.disabled_hits.load(Ordering::Relaxed);
+            gated_rejections += stripe.gated_rejections.load(Ordering::Relaxed);
+        }
+        FeatureFlagsMetricsSnapshot {
             evaluations,
             enabled_hits,
             disabled_hits,
             gated_rejections,
-        } = self;
-        FeatureFlagsMetricsSnapshot {
-            evaluations: evaluations.value.load(Ordering::Relaxed),
-            enabled_hits: enabled_hits.value.load(Ordering::Relaxed),
-            disabled_hits: disabled_hits.value.load(Ordering::Relaxed),
-            gated_rejections: gated_rejections.value.load(Ordering::Relaxed),
         }
     }
 }

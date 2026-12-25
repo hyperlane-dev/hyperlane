@@ -80,6 +80,9 @@ pub(crate) fn prepare_h2_request_with_pool(
         drain_protocol_headers_to_pool(target_headers, local_pool);
     } else {
         let prev_len: usize = target_headers.len();
+        if prev_len == 0 && target_headers.capacity() == 0 {
+            target_headers.reserve(4);
+        }
         let reuse_headers: bool = prev_len > 0 && prev_len <= MAX_PROTOCOL_REUSED_HEADERS;
         if prev_len > MAX_PROTOCOL_REUSED_HEADERS {
             drain_protocol_headers_to_pool(target_headers, local_pool);

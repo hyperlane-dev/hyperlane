@@ -442,18 +442,37 @@ impl Request {
         needs_lowercase: bool,
         value: &str,
     ) {
-        let (mut name, mut values): (String, VecDeque<String>) = local_pool
-            .pop()
-            .or_else(take_header_entry)
-            .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-        name.clear();
-        if needs_lowercase {
-            // SAFETY: `key` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
-            let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
-            name_vec.extend_from_slice(key.as_bytes());
-            name_vec.make_ascii_lowercase();
+        let mut matched_key: bool = false;
+        let (mut name, mut values): (String, VecDeque<String>) = if !needs_lowercase {
+            let key_bytes: &[u8] = key.as_bytes();
+            if let Some(pos) = local_pool
+                .iter()
+                .rposition(|entry: &(String, VecDeque<String>)| entry.0.as_bytes() == key_bytes)
+            {
+                matched_key = true;
+                local_pool.swap_remove(pos)
+            } else {
+                local_pool
+                    .pop()
+                    .or_else(take_header_entry)
+                    .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
+            }
         } else {
-            name.push_str(key);
+            local_pool
+                .pop()
+                .or_else(take_header_entry)
+                .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
+        };
+        if !matched_key {
+            name.clear();
+            if needs_lowercase {
+                // SAFETY: `key` is valid ASCII; lowercasing ASCII uppercase bytes preserves UTF-8.
+                let name_vec: &mut Vec<u8> = unsafe { name.as_mut_vec() };
+                name_vec.extend_from_slice(key.as_bytes());
+                name_vec.make_ascii_lowercase();
+            } else {
+                name.push_str(key);
+            }
         }
         Self::write_pooled_header_value(&mut values, value);
         if *new_len < new_stack.len() {
@@ -1071,8 +1090,10 @@ impl Request {
         {
             // SAFETY: `WIRE_GET_ROOT_H11_CRLF` is pure ASCII (`"GET / HTTP/1.1\r\n"`).
             let first_line: &str = unsafe { from_utf8_unchecked(first_line_bytes) };
-            line_buffer.clear();
-            line_buffer.push_str(first_line);
+            if line_buffer.as_str() != first_line {
+                line_buffer.clear();
+                line_buffer.push_str(first_line);
+            }
             Self::check_http_path_size(DEFAULT_HTTP_PATH, max_path_size)?;
             let req_path: &mut String = self.get_mut_path();
             if req_path.as_str() != DEFAULT_HTTP_PATH {
@@ -1142,7 +1163,7 @@ impl Request {
         let mut pos: usize = first_line_end;
         let mut incomplete_head: bool = false;
         if headers.capacity() == 0 {
-            headers.reserve(8);
+            headers.reserve(4);
         }
         if !query.is_empty() {
             Self::fill_http_querys_from_pool(query, querys, local_pool, max_query_count)?;
@@ -1568,8 +1589,10 @@ impl Request {
     #[inline(always)]
     fn write_pooled_header_value(values: &mut VecDeque<String>, value: &str) {
         if values.len() == 1 {
-            values[0].clear();
-            values[0].push_str(value);
+            if values[0].as_str() != value {
+                values[0].clear();
+                values[0].push_str(value);
+            }
         } else {
             while values.len() > 1 {
                 values.pop_back();

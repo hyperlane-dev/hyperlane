@@ -224,6 +224,36 @@ impl H2DirectState {
         io::Error::other(message.to_owned())
     }
 
+    /// Sends one HTTP/2 DATA frame on `send_stream` and updates stream progress state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut h2::SendStream<H2BodyBuf>` - Active HTTP/2 send stream.
+    /// - `H2BodyBuf` - The payload buffer to transmit.
+    /// - `usize` - Number of payload bytes in the frame.
+    /// - `bool` - Whether this frame completes the response stream.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<usize>` - Number of bytes accepted, or a transport error.
+    #[inline(always)]
+    pub(super) fn send_h2_chunk_on_stream(
+        &mut self,
+        send_stream: &mut h2::SendStream<H2BodyBuf>,
+        chunk: H2BodyBuf,
+        take: usize,
+        is_final: bool,
+    ) -> io::Result<usize> {
+        if let Err(error) = send_stream.send_data(chunk, is_final) {
+            return Err(self.fail(&error.to_string()));
+        }
+        self.set_body_len(self.get_body_len() + take);
+        if is_final {
+            self.set_finished(true);
+        }
+        Ok(take)
+    }
+
     /// Sends one HTTP/2 DATA frame and updates stream progress state.
     ///
     /// # Arguments
@@ -242,18 +272,15 @@ impl H2DirectState {
         take: usize,
         is_final: bool,
     ) -> io::Result<usize> {
-        let Some(send_stream) = self.get_mut_send_stream().as_mut() else {
+        let Some(mut send_stream) = self.get_mut_send_stream().take() else {
             return Err(self.fail(MISSING_SEND_CAPACITY));
         };
-        if let Err(error) = send_stream.send_data(chunk, is_final) {
-            return Err(self.fail(&error.to_string()));
+        let res: io::Result<usize> =
+            self.send_h2_chunk_on_stream(&mut send_stream, chunk, take, is_final);
+        if res.is_err() || !is_final {
+            self.set_send_stream(Some(send_stream));
         }
-        self.set_body_len(self.get_body_len() + take);
-        if is_final {
-            self.set_finished(true);
-            let _: Option<h2::SendStream<H2BodyBuf>> = self.get_mut_send_stream().take();
-        }
-        Ok(take)
+        res
     }
 
     /// Reserves flow-control capacity and sends the next prefix of a body slice.
@@ -402,22 +429,23 @@ impl H2DirectState {
             self.set_finished(true);
             return Ok(0);
         }
-        let send_stream: h2::SendStream<H2BodyBuf> =
+        let mut send_stream: h2::SendStream<H2BodyBuf> =
             match send_response.send_response(parsed.response, false) {
                 Ok(stream) => stream,
                 Err(error) => return Err(self.fail(&error.to_string())),
             };
         self.set_head_sent(true);
-        self.set_send_stream(Some(send_stream));
         if body_bytes.is_empty() {
+            self.set_send_stream(Some(send_stream));
             return Ok(0);
         }
         if parsed.announced_len == Some(body_bytes.len())
             && body_bytes.len() <= H2_DIRECT_SEND_BODY_LIMIT
         {
             let chunk: H2BodyBuf = H2BodyBuf::from_slice(body_bytes);
-            return self.send_h2_chunk_and_advance(chunk, body_bytes.len(), true);
+            return self.send_h2_chunk_on_stream(&mut send_stream, chunk, body_bytes.len(), true);
         }
+        self.set_send_stream(Some(send_stream));
         match self.poll_send_body_chunk(context, body_bytes) {
             Poll::Ready(result) => result,
             Poll::Pending => Ok(0),

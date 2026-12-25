@@ -53,7 +53,7 @@ use {
         {InputPair, InputReferenceMut},
     },
     core::hash::{BuildHasherDefault, Hasher},
-    flate2::{self, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status},
+    flate2::{self, Compression, Decompress, FlushCompress, FlushDecompress, Status},
     raw_ptr_cast::{RawCast, RawPtr},
     twox_hash::xxhash3_64::{self, DEFAULT_SECRET_LENGTH, RawHasher, SecretBuffer},
 };

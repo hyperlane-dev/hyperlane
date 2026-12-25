@@ -115,6 +115,9 @@ pub(crate) const METHOD_BIT_PATCH: u16 = 1 << 7;
 /// Method bitmask flag for `CONNECT`.
 pub(crate) const METHOD_BIT_CONNECT: u16 = 1 << 8;
 
+/// Number of cache-line-aligned per-thread telemetry counter stripes (power of two).
+pub(crate) const CSRF_METRIC_STRIPES: usize = 32;
+
 /// Stack buffer capacity for lowercasing origin/header names without heap allocation.
 pub(crate) const STACK_LOWER_CAP: usize = 256;
 
