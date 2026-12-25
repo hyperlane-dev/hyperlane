@@ -681,6 +681,14 @@ async fn test_gateway_forward_headers_interceptors_http2_active_conns_and_outcom
     ctx.get_mut_request()
         .get_mut_headers()
         .insert("X-Upper-Hdr".to_owned(), VecDeque::from(["up".to_owned()]));
+    let mut long_extra: HashSet<String> = HashSet::new();
+    let _: bool = long_extra.insert(
+        "x-very-long-hop-header-name-exceeding-sixty-four-bytes-in-total-length-test".to_owned(),
+    );
+    assert!(GatewayPlugin::is_hop_by_hop_header(
+        "X-Very-Long-Hop-Header-Name-Exceeding-Sixty-Four-Bytes-In-Total-Length-Test",
+        &long_extra
+    ));
     ctx.get_mut_request().get_mut_headers().insert(
         HEADER_X_FORWARDED_HOST.to_owned(),
         VecDeque::from(["orig.test".to_owned()]),

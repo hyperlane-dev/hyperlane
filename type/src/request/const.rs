@@ -21,6 +21,21 @@ pub(crate) const WIRE_HDR_CONTENT_LENGTH: &[u8] = b"Content-Length:";
 /// Wire bytes for the canonical `Connection:` header prefix.
 pub(crate) const WIRE_HDR_CONNECTION: &[u8] = b"Connection:";
 
+/// Wire bytes for the canonical `Accept-Encoding:` header prefix.
+pub(crate) const WIRE_HDR_ACCEPT_ENCODING: &[u8] = b"Accept-Encoding:";
+
+/// Wire bytes for the canonical `Content-Type:` header prefix.
+pub(crate) const WIRE_HDR_CONTENT_TYPE: &[u8] = b"Content-Type:";
+
+/// Wire bytes for the canonical `Cookie:` header prefix.
+pub(crate) const WIRE_HDR_COOKIE: &[u8] = b"Cookie:";
+
+/// Wire bytes for the canonical `Authorization:` header prefix.
+pub(crate) const WIRE_HDR_AUTHORIZATION: &[u8] = b"Authorization:";
+
+/// Wire suffix for the canonical ` HTTP/1.1` request-line terminator.
+pub(crate) const WIRE_SP_VERSION_1_1: &[u8] = b" HTTP/1.1";
+
 /// Wire bytes for the GET request method followed by its space delimiter.
 pub(crate) const WIRE_METHOD_GET_SP: &[u8; 4] = b"GET ";
 
@@ -47,9 +62,6 @@ pub(crate) const WIRE_METHOD_CONNECT: &[u8] = CONNECT.as_bytes();
 
 /// Wire bytes for the TRACE request method.
 pub(crate) const WIRE_METHOD_TRACE: &[u8] = TRACE.as_bytes();
-
-/// Wire bytes for the HTTP version 1.1.
-pub(crate) const WIRE_VERSION_1_1: &[u8] = HTTP_VERSION_1_1.as_bytes();
 
 /// Wire bytes for the HTTP version 1.0.
 pub(crate) const WIRE_VERSION_1_0: &[u8] = HTTP_VERSION_1_0.as_bytes();

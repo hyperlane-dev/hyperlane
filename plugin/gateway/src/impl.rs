@@ -1174,6 +1174,16 @@ impl GatewayPlugin {
         if !name.bytes().any(|b: u8| b.is_ascii_uppercase()) {
             return false;
         }
+        let name_bytes: &[u8] = name.as_bytes();
+        if name_bytes.len() <= 64 {
+            let mut stack_buf: [u8; 64] = [0u8; 64];
+            for (dst, &src) in stack_buf.iter_mut().zip(name_bytes.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: `name` is valid UTF-8 and ASCII-lowercasing bytes preserves UTF-8 validity.
+            let lowered: &str = unsafe { from_utf8_unchecked(&stack_buf[..name_bytes.len()]) };
+            return extra_connection_headers.contains(lowered);
+        }
         extra_connection_headers.contains(&name.to_ascii_lowercase())
     }
 

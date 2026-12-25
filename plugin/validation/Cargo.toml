@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-validation"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Ultra-fast compiled zero-DOM HTTP request and streaming JSON schema validation middleware for Hyperlane with O(1) exact and segment-bounded prefix routing, branchless ReDoS-proof format validators, RFC 9457 application/problem+json error responses, zero-future synchronous hot path, and 32-stripe cache-line-isolated telemetry."""
+keywords = ["http", "validation", "json-schema", "middleware", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

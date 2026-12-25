@@ -315,12 +315,22 @@ impl RouteTrie {
                 for slot in &captured[..captured_len] {
                     // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
                     let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-                    let (mut key, mut val): (String, String) = pool.pop().unwrap_or_default();
-                    key.clear();
-                    val.clear();
-                    key.push_str(param_name);
-                    val.push_str(part);
-                    params.insert(key, val);
+                    let (key, mut val): (String, String) = if let Some(pos) = pool
+                        .iter()
+                        .rposition(|entry: &(String, String)| entry.0.as_str() == param_name)
+                    {
+                        pool.swap_remove(pos)
+                    } else {
+                        let mut pair: (String, String) = pool.pop().unwrap_or_default();
+                        pair.0.clear();
+                        pair.0.push_str(param_name);
+                        pair
+                    };
+                    if val.as_str() != part {
+                        val.clear();
+                        val.push_str(part);
+                    }
+                    let _: Option<String> = params.insert(key, val);
                 }
                 if let Some(extra) = overflow {
                     for (param_name, part) in extra {
@@ -329,7 +339,7 @@ impl RouteTrie {
                         val.clear();
                         key.push_str(param_name);
                         val.push_str(part);
-                        params.insert(key, val);
+                        let _: Option<String> = params.insert(key, val);
                     }
                 }
             });
@@ -806,7 +816,11 @@ impl CompiledPipeline {
             if !small_static_routes.is_empty() {
                 let path_bytes: &[u8] = path.as_bytes();
                 for (route_path, hook) in small_static_routes.iter() {
-                    if route_path.as_bytes() == path_bytes {
+                    let route_len: usize = route_path.len();
+                    if route_len > path_len {
+                        break;
+                    }
+                    if route_len == path_len && route_path.as_bytes() == path_bytes {
                         if !params.is_empty() {
                             return_route_param_entries(params.drain());
                         }

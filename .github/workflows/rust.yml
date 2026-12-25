@@ -528,6 +528,7 @@ jobs:
             "hyperlane-plugin-tenant"
             "hyperlane-plugin-timeout"
             "hyperlane-plugin-tracing"
+            "hyperlane-plugin-validation"
             "hyperlane-plugin-waf"
             "hyperlane-plugin-webhook"
             "hyperlane-plugin-websocket"

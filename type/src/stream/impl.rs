@@ -1584,13 +1584,20 @@ impl Stream {
             }
         }
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
-        if !has_pipelined
-            && self.get_write_buffer().is_empty()
-            && response.get_body().len() >= VECTORED_BODY_THRESHOLD
-            && self.get_stream().is_write_vectored()
-            && response.try_build_head_for_vectored(self.get_mut_write_buffer())
-        {
-            return self.write_vectored_head_and_body(response.get_body()).await;
+        if !has_pipelined && self.get_write_buffer().is_empty() {
+            let mut stack_buf: [MaybeUninit<u8>; STACK_RESPONSE_BUF_CAP] =
+                [const { MaybeUninit::uninit() }; STACK_RESPONSE_BUF_CAP];
+            if let Some(written) = response.try_write_fast_http11_200_into_slice(&mut stack_buf) {
+                // SAFETY: `0..written` bytes were initialized by `try_write_fast_http11_200_into_slice`.
+                let wire: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&stack_buf, written) };
+                return Ok(self.get_mut_stream().write_all(wire).await?);
+            }
+            if response.get_body().len() >= VECTORED_BODY_THRESHOLD
+                && self.get_stream().is_write_vectored()
+                && response.try_build_head_for_vectored(self.get_mut_write_buffer())
+            {
+                return self.write_vectored_head_and_body(response.get_body()).await;
+            }
         }
         if self.get_write_buffer().capacity() == 0
             && let Some(pooled) = take_write_buffer()

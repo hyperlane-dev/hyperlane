@@ -451,6 +451,95 @@ pub(crate) fn format_usize_digits(mut value: usize, buf: &mut [u8; B_20]) -> &[u
     &buf[pos..]
 }
 
+/// Resolves common HTTP response header names to zero-allocation static `HeaderName` handles.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate response header name (any ASCII case).
+///
+/// # Returns
+///
+/// - `Option<HeaderName>` - Prebuilt static header name when matched, or `None`.
+#[inline(always)]
+fn try_static_h2_header_name(name: &str) -> Option<HeaderName> {
+    match name.len() {
+        4 if name.eq_ignore_ascii_case(DATE) => Some(HeaderName::from_static(DATE)),
+        4 if name.eq_ignore_ascii_case(ETAG) => Some(HeaderName::from_static(ETAG)),
+        4 if name.eq_ignore_ascii_case(VARY) => Some(HeaderName::from_static(VARY)),
+        6 if name.eq_ignore_ascii_case(SERVER) => Some(HeaderName::from_static(SERVER)),
+        7 if name.eq_ignore_ascii_case(STATIC_HDR_X_CACHE) => {
+            Some(HeaderName::from_static(STATIC_HDR_X_CACHE))
+        }
+        8 if name.eq_ignore_ascii_case(LOCATION) => Some(HeaderName::from_static(LOCATION)),
+        10 if name.eq_ignore_ascii_case(SET_COOKIE) => Some(HeaderName::from_static(SET_COOKIE)),
+        11 if name.eq_ignore_ascii_case(RETRY_AFTER) => Some(HeaderName::from_static(RETRY_AFTER)),
+        11 if name.eq_ignore_ascii_case(STATIC_GRPC_STATUS_HEADER) => {
+            Some(HeaderName::from_static(STATIC_GRPC_STATUS_HEADER))
+        }
+        12 if name.eq_ignore_ascii_case(STATIC_HDR_X_REQUEST_ID) => {
+            Some(HeaderName::from_static(STATIC_HDR_X_REQUEST_ID))
+        }
+        13 if name.eq_ignore_ascii_case(CACHE_CONTROL) => {
+            Some(HeaderName::from_static(CACHE_CONTROL))
+        }
+        13 if name.eq_ignore_ascii_case(ACCEPT_RANGES) => {
+            Some(HeaderName::from_static(ACCEPT_RANGES))
+        }
+        15 if name.eq_ignore_ascii_case(STATIC_HDR_X_FRAME_OPTIONS) => {
+            Some(HeaderName::from_static(STATIC_HDR_X_FRAME_OPTIONS))
+        }
+        16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+            Some(HeaderName::from_static(CONTENT_ENCODING))
+        }
+        22 if name.eq_ignore_ascii_case(STATIC_HDR_X_CONTENT_TYPE_OPTIONS) => {
+            Some(HeaderName::from_static(STATIC_HDR_X_CONTENT_TYPE_OPTIONS))
+        }
+        25 if name.eq_ignore_ascii_case(STATIC_HDR_HSTS) => {
+            Some(HeaderName::from_static(STATIC_HDR_HSTS))
+        }
+        27 if name.eq_ignore_ascii_case(ACCESS_CONTROL_ALLOW_ORIGIN) => {
+            Some(HeaderName::from_static(ACCESS_CONTROL_ALLOW_ORIGIN))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves common HTTP response header values to zero-allocation static `HeaderValue` handles.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed header value string.
+///
+/// # Returns
+///
+/// - `Option<HeaderValue>` - Prebuilt static header value when matched, or `None`.
+#[inline(always)]
+fn try_static_h2_header_value(trimmed: &str) -> Option<HeaderValue> {
+    match trimmed {
+        STATIC_CT_HTML_UTF8 => Some(HeaderValue::from_static(STATIC_CT_HTML_UTF8)),
+        STATIC_CT_PLAIN => Some(HeaderValue::from_static(STATIC_CT_PLAIN)),
+        STATIC_CT_PLAIN_UTF8 => Some(HeaderValue::from_static(STATIC_CT_PLAIN_UTF8)),
+        STATIC_CT_JSON => Some(HeaderValue::from_static(STATIC_CT_JSON)),
+        STATIC_CT_GRPC => Some(HeaderValue::from_static(STATIC_CT_GRPC)),
+        STATIC_CT_PROBLEM_JSON_UTF8 => Some(HeaderValue::from_static(STATIC_CT_PROBLEM_JSON_UTF8)),
+        STATIC_VAL_NOSNIFF => Some(HeaderValue::from_static(STATIC_VAL_NOSNIFF)),
+        STATIC_VAL_WILDCARD => Some(HeaderValue::from_static(STATIC_VAL_WILDCARD)),
+        STATIC_VAL_NO_CACHE => Some(HeaderValue::from_static(STATIC_VAL_NO_CACHE)),
+        STATIC_VAL_NO_STORE => Some(HeaderValue::from_static(STATIC_VAL_NO_STORE)),
+        STATIC_VAL_MAX_AGE_0 => Some(HeaderValue::from_static(STATIC_VAL_MAX_AGE_0)),
+        STATIC_VAL_ACCEPT_ENCODING => Some(HeaderValue::from_static(STATIC_VAL_ACCEPT_ENCODING)),
+        STATIC_VAL_ORIGIN => Some(HeaderValue::from_static(STATIC_VAL_ORIGIN)),
+        STATIC_VAL_BYTES => Some(HeaderValue::from_static(STATIC_VAL_BYTES)),
+        STATIC_VAL_DENY => Some(HeaderValue::from_static(STATIC_VAL_DENY)),
+        STATIC_VAL_SAMEORIGIN => Some(HeaderValue::from_static(STATIC_VAL_SAMEORIGIN)),
+        STATIC_VAL_BR => Some(HeaderValue::from_static(STATIC_VAL_BR)),
+        STATIC_VAL_GZIP => Some(HeaderValue::from_static(STATIC_VAL_GZIP)),
+        STATIC_VAL_HYPERLANE => Some(HeaderValue::from_static(STATIC_VAL_HYPERLANE)),
+        STATIC_GRPC_STATUS_OK => Some(HeaderValue::from_static(STATIC_GRPC_STATUS_OK)),
+        _ => None,
+    }
+}
+
 /// Builds an HTTP/2 protocol head directly from a framework [`Response`] without HTTP/1.1 serialization.
 ///
 /// Returns `None` when compression, `Transfer-Encoding`, or `Connection`-nominated headers require
@@ -592,13 +681,9 @@ pub(crate) fn build_h2_direct_head(
             });
             for raw_val in values {
                 let trimmed: &str = raw_val.trim();
-                let header_value: HeaderValue = match trimmed {
-                    STATIC_CT_HTML_UTF8 => HeaderValue::from_static(STATIC_CT_HTML_UTF8),
-                    STATIC_CT_PLAIN => HeaderValue::from_static(STATIC_CT_PLAIN),
-                    STATIC_CT_PLAIN_UTF8 => HeaderValue::from_static(STATIC_CT_PLAIN_UTF8),
-                    STATIC_CT_JSON => HeaderValue::from_static(STATIC_CT_JSON),
-                    STATIC_CT_GRPC => HeaderValue::from_static(STATIC_CT_GRPC),
-                    _ => match HeaderValue::from_bytes(trimmed.as_bytes()) {
+                let header_value: HeaderValue = match try_static_h2_header_value(trimmed) {
+                    Some(val) => val,
+                    None => match HeaderValue::from_bytes(trimmed.as_bytes()) {
                         Ok(val) => val,
                         Err(_) => continue,
                     },
@@ -607,13 +692,23 @@ pub(crate) fn build_h2_direct_head(
             }
             continue;
         }
-        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            continue;
+        let header_name: HeaderName = match try_static_h2_header_name(name) {
+            Some(static_name) => static_name,
+            None => match HeaderName::from_bytes(name.as_bytes()) {
+                Ok(parsed_name) => parsed_name,
+                Err(_) => continue,
+            },
         };
         for raw_val in values {
-            if let Ok(header_value) = HeaderValue::from_bytes(raw_val.trim().as_bytes()) {
-                headers.append(header_name.clone(), header_value);
-            }
+            let trimmed: &str = raw_val.trim();
+            let header_value: HeaderValue = match try_static_h2_header_value(trimmed) {
+                Some(static_val) => static_val,
+                None => match HeaderValue::from_bytes(trimmed.as_bytes()) {
+                    Ok(parsed_val) => parsed_val,
+                    Err(_) => continue,
+                },
+            };
+            headers.append(header_name.clone(), header_value);
         }
     }
     if !is_bodyless && !has_content_type {
@@ -741,13 +836,9 @@ pub(crate) fn parse_protocol_response_head(
             ));
         }
         if name.eq_ignore_ascii_case(CONTENT_TYPE) {
-            let header_value: HeaderValue = match trimmed_value {
-                STATIC_CT_HTML_UTF8 => HeaderValue::from_static(STATIC_CT_HTML_UTF8),
-                STATIC_CT_PLAIN => HeaderValue::from_static(STATIC_CT_PLAIN),
-                STATIC_CT_PLAIN_UTF8 => HeaderValue::from_static(STATIC_CT_PLAIN_UTF8),
-                STATIC_CT_JSON => HeaderValue::from_static(STATIC_CT_JSON),
-                STATIC_CT_GRPC => HeaderValue::from_static(STATIC_CT_GRPC),
-                _ => match HeaderValue::from_bytes(trimmed_value.as_bytes()) {
+            let header_value: HeaderValue = match try_static_h2_header_value(trimmed_value) {
+                Some(val) => val,
+                None => match HeaderValue::from_bytes(trimmed_value.as_bytes()) {
                     Ok(v) => v,
                     Err(_) => {
                         return Err(ResponseError::Send(MALFORMED_RESPONSE_HEADER.to_owned()));
@@ -778,11 +869,19 @@ pub(crate) fn parse_protocol_response_head(
             headers.append(HeaderName::from_static(CONTENT_LENGTH), header_value);
             continue;
         }
-        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            return Err(ResponseError::Send(MALFORMED_RESPONSE_HEADER.to_owned()));
+        let header_name: HeaderName = match try_static_h2_header_name(name) {
+            Some(static_name) => static_name,
+            None => match HeaderName::from_bytes(name.as_bytes()) {
+                Ok(parsed_name) => parsed_name,
+                Err(_) => return Err(ResponseError::Send(MALFORMED_RESPONSE_HEADER.to_owned())),
+            },
         };
-        let Ok(header_value) = HeaderValue::from_bytes(trimmed_value.as_bytes()) else {
-            return Err(ResponseError::Send(MALFORMED_RESPONSE_HEADER.to_owned()));
+        let header_value: HeaderValue = match try_static_h2_header_value(trimmed_value) {
+            Some(static_val) => static_val,
+            None => match HeaderValue::from_bytes(trimmed_value.as_bytes()) {
+                Ok(parsed_val) => parsed_val,
+                Err(_) => return Err(ResponseError::Send(MALFORMED_RESPONSE_HEADER.to_owned())),
+            },
         };
         let key: &str = header_name.as_str();
         if is_hop_by_hop(key) {

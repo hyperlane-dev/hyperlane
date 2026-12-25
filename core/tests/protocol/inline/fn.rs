@@ -351,8 +351,9 @@ async fn inline_request_future_states_and_drops_full_coverage() {
     srv_inline_sync_rej.route::<BigYieldHook>("/r");
     srv_inline_sync_rej.route::<YieldOnceRejectHook>("/yr");
     srv_inline_sync_rej.route::<SyncRejectHook>("/sr");
+    srv_inline_sync_rej.route::<SyncStatusHook>("/longer");
     let pipe_r: CompiledPipeline = CompiledPipeline::from_server(&srv_inline_sync_rej);
-    for path in ["/r", "/yr", "/sr"] {
+    for path in ["/r", "/yr", "/sr", "/zz"] {
         let mut ctx_r: Context = Context::default();
         ctx_r.get_mut_request().set_path(path.to_owned());
         let _: bool = pipe_r.run_request(&mut stream, &mut ctx_r, None).await;

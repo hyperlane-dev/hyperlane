@@ -2137,15 +2137,58 @@ async fn write_buffer_pool_edges_and_reuse_across_response_and_head() {
 
 #[tokio::test]
 async fn request_fast_header_user_agent_and_upgrade_paths() {
-    let (mut client, server): (DuplexStream, DuplexStream) = duplex(4096);
+    let (mut client, server): (DuplexStream, DuplexStream) = duplex(8192);
     let mut stream: Stream =
         Stream::from_transport(TestTransport::new(server), RequestConfig::default(), false);
-    let raw: &[u8] = b"GET /ua HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench/1.0\r\nUpgrade: custom\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n";
+    let raw: &[u8] = b"GET /ua?k=v&flag HTTP/1.1\r\nHost: localhost\r\nUser-Agent: bench/1.0\r\nUpgrade: custom\r\nAccept: */*\r\nAccept-Encoding: identity\r\nAccept-Language: en\r\nAuthorization: Bearer tok\r\nContent-Type: text/plain\r\nCookie: sid=1\r\nConnection: keep-alive\r\n\r\nGET /ua?k=v&flag HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /v10?a=1?b=2#h1#h2 HTTP/1.0\r\nHost: localhost\r\n\r\nGET /v10#h?q=1 HTTP/1.0\r\nHost: localhost\r\n\r\n";
     client.write_all(raw).await.unwrap();
-    let req: Request = stream.try_get_http_request().await.unwrap();
+    let mut req: Request = Request::default();
+    stream.try_fill_http_request(&mut req).await.unwrap();
     assert_eq!(
         req.try_get_header_front(USER_AGENT).as_deref(),
         Some("bench/1.0")
     );
     assert_eq!(req.try_get_header_front(UPGRADE).as_deref(), Some("custom"));
+    assert_eq!(
+        req.try_get_header_front(AUTHORIZATION).as_deref(),
+        Some("Bearer tok")
+    );
+    assert_eq!(
+        req.try_get_header_front(CONTENT_TYPE).as_deref(),
+        Some("text/plain")
+    );
+    assert_eq!(req.try_get_header_front(COOKIE).as_deref(), Some("sid=1"));
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(req.try_get_query_front("k").as_deref(), Some("v"));
+    assert!(req.get_querys().contains_key("flag"));
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(*req.get_version(), HttpVersion::Http1_0);
+    assert_eq!(req.get_path(), "/v10");
+    stream.try_fill_http_request(&mut req).await.unwrap();
+    assert_eq!(*req.get_version(), HttpVersion::Http1_0);
+    assert_eq!(req.get_path(), "/v10");
+    let mut resp_reason: Response = Response::default();
+    resp_reason
+        .set_status_code(HttpStatus::Ok.code())
+        .set_reason_phrase("Custom")
+        .set_body(b"ok");
+    stream.try_send_response(&mut resp_reason).await.unwrap();
+    let mut resp_10: Response = Response::default();
+    resp_10
+        .set_version(HttpVersion::Http1_0)
+        .set_status_code(HttpStatus::Ok.code())
+        .set_body(b"ok");
+    stream.try_send_response(&mut resp_10).await.unwrap();
+    for bad_req in [
+        &b"GET /bad\x01 HTTP/1.0\r\nHost: localhost\r\n\r\n"[..],
+        &b"GET /bad\x7f HTTP/1.0\r\nHost: localhost\r\n\r\n"[..],
+        &b"GET  HTTP/1.0\r\nHost: localhost\r\n\r\n"[..],
+        &b"GET /ok HTTP/9.9\r\nHost: localhost\r\n\r\n"[..],
+    ] {
+        let (mut c_bad, s_bad): (DuplexStream, DuplexStream) = duplex(1024);
+        let mut st_bad: Stream =
+            Stream::from_transport(TestTransport::new(s_bad), RequestConfig::default(), false);
+        c_bad.write_all(bad_req).await.unwrap();
+        assert!(st_bad.try_get_http_request().await.is_err());
+    }
 }

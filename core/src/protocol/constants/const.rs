@@ -119,11 +119,68 @@ pub(crate) const STATIC_CT_JSON: &str = "application/json";
 /// Static `application/grpc` media type for zero-allocation protocol header reuse.
 pub(crate) const STATIC_CT_GRPC: &str = "application/grpc";
 
+/// Static `application/problem+json; charset=utf-8` media type for zero-allocation protocol header reuse.
+pub(crate) const STATIC_CT_PROBLEM_JSON_UTF8: &str = "application/problem+json; charset=utf-8";
+
 /// Static `grpc-status` header name for zero-allocation gRPC protocol fast path.
 pub(crate) const STATIC_GRPC_STATUS_HEADER: &str = "grpc-status";
 
 /// Static `"0"` gRPC OK status value for zero-allocation gRPC protocol fast path.
 pub(crate) const STATIC_GRPC_STATUS_OK: &str = "0";
+
+/// Static lowercase `x-content-type-options` header name for zero-allocation H2 encoding.
+pub(crate) const STATIC_HDR_X_CONTENT_TYPE_OPTIONS: &str = "x-content-type-options";
+
+/// Static lowercase `x-frame-options` header name for zero-allocation H2 encoding.
+pub(crate) const STATIC_HDR_X_FRAME_OPTIONS: &str = "x-frame-options";
+
+/// Static lowercase `strict-transport-security` header name for zero-allocation H2 encoding.
+pub(crate) const STATIC_HDR_HSTS: &str = "strict-transport-security";
+
+/// Static lowercase `x-request-id` header name for zero-allocation H2 encoding.
+pub(crate) const STATIC_HDR_X_REQUEST_ID: &str = "x-request-id";
+
+/// Static lowercase `x-cache` header name for zero-allocation H2 encoding.
+pub(crate) const STATIC_HDR_X_CACHE: &str = "x-cache";
+
+/// Static `nosniff` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_NOSNIFF: &str = "nosniff";
+
+/// Static `*` wildcard header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_WILDCARD: &str = "*";
+
+/// Static `no-cache` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_NO_CACHE: &str = "no-cache";
+
+/// Static `no-store` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_NO_STORE: &str = "no-store";
+
+/// Static `max-age=0` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_MAX_AGE_0: &str = "max-age=0";
+
+/// Static `accept-encoding` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_ACCEPT_ENCODING: &str = "accept-encoding";
+
+/// Static `origin` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_ORIGIN: &str = "origin";
+
+/// Static `bytes` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_BYTES: &str = "bytes";
+
+/// Static `deny` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_DENY: &str = "deny";
+
+/// Static `sameorigin` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_SAMEORIGIN: &str = "sameorigin";
+
+/// Static `br` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_BR: &str = "br";
+
+/// Static `gzip` header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_GZIP: &str = "gzip";
+
+/// Static `hyperlane` server header value for zero-allocation H2 encoding.
+pub(crate) const STATIC_VAL_HYPERLANE: &str = "hyperlane";
 
 /// The reason returned when a status line carries no code the protocol allows.
 pub(crate) const INVALID_RESPONSE_STATUS: &str = "response head has an unusable status code";
