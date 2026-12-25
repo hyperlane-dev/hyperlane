@@ -839,9 +839,32 @@ impl CsrfPlugin {
     /// - `CsrfOutcome` - Outcome to attach.
     #[inline]
     pub fn put_outcome(ctx: &mut Context, outcome: CsrfOutcome) {
+        let table: &[ArcAnySendSync; 6] = CSRF_OUTCOME_ATTRS.get_or_init(|| {
+            [
+                Arc::new(CsrfOutcome::AllowSafe),
+                Arc::new(CsrfOutcome::AllowExempt),
+                Arc::new(CsrfOutcome::AllowToken),
+                Arc::new(CsrfOutcome::BlockedOrigin),
+                Arc::new(CsrfOutcome::BlockedMissing),
+                Arc::new(CsrfOutcome::BlockedMismatch),
+            ]
+        });
+        let idx: usize = match outcome {
+            CsrfOutcome::AllowSafe => 0,
+            CsrfOutcome::AllowExempt => 1,
+            CsrfOutcome::AllowToken => 2,
+            CsrfOutcome::BlockedOrigin => 3,
+            CsrfOutcome::BlockedMissing => 4,
+            CsrfOutcome::BlockedMismatch => 5,
+        };
+        let value: ArcAnySendSync = Arc::clone(&table[idx]);
+        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_CSRF_OUTCOME) {
+            *slot = value;
+            return;
+        }
         let _: Option<ArcAnySendSync> = ctx
             .get_mut_attributes()
-            .insert(ATTR_CSRF_OUTCOME.to_owned(), Arc::new(outcome));
+            .insert(ATTR_CSRF_OUTCOME.to_owned(), value);
     }
 
     /// Reads the recorded [`CsrfOutcome`] from `ctx` attributes, if present.

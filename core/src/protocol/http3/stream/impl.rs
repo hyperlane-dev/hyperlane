@@ -377,6 +377,34 @@ impl H3StreamGuard {
             .ok();
     }
 
+    /// Reinitializes an existing boxed HTTP/3 `Stream` for a new QUIC send stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Existing HTTP/3 stream wrapper to rebind.
+    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    #[inline(always)]
+    fn reinit_stream(
+        stream: &mut Stream,
+        send_stream: SendStream,
+        peers: StreamPeers,
+        is_head: bool,
+    ) {
+        let peers_changed: bool = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+            .is_some_and(|transport: &mut H3DirectTransport| {
+                transport.reinit(send_stream, peers, is_head)
+            });
+        if peers_changed {
+            stream.clear_cached_addrs();
+        }
+        stream.set_closed(false);
+    }
+
     /// Binds an in-place optional HTTP/3 `Stream` slot to a new QUIC send stream without moving `Stream`.
     ///
     /// # Arguments
@@ -398,37 +426,23 @@ impl H3StreamGuard {
         request_config: RequestConfig,
         is_head: bool,
     ) -> &mut Stream {
-        if slot.is_none() {
-            *slot =
-                H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
-        }
-        let matches_config: bool = slot
-            .as_ref()
-            .is_some_and(|stream: &Stream| *stream.get_request_config() == request_config);
-        if !matches_config {
-            *slot = None;
-        }
         match slot {
             Some(stream) => {
-                let peers_changed: bool = stream
-                    .get_mut_stream()
-                    .as_any_mut()
-                    .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-                    .is_some_and(|transport: &mut H3DirectTransport| {
-                        transport.reinit(send_stream, peers, is_head)
-                    });
-                if peers_changed {
-                    stream.clear_cached_addrs();
-                }
-                stream.set_closed(false);
+                Self::reinit_stream(stream, send_stream, peers, is_head);
                 stream
             }
-            None => slot.insert(Self::new_stream(
-                send_stream,
-                peers,
-                request_config,
-                is_head,
-            )),
+            None => {
+                let pooled: Option<Stream> = H3_STREAM_POOL
+                    .with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
+                let stream: Stream = match pooled {
+                    Some(mut stream) if *stream.get_request_config() == request_config => {
+                        Self::reinit_stream(&mut stream, send_stream, peers, is_head);
+                        stream
+                    }
+                    _ => Self::new_stream(send_stream, peers, request_config, is_head),
+                };
+                slot.insert(stream)
+            }
         }
     }
 

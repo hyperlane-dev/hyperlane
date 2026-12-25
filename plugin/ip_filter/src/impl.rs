@@ -987,8 +987,10 @@ impl CompiledIpFilter {
     /// - `&mut Context` - Active request context.
     #[inline(always)]
     pub(crate) fn mark_rejected(ctx: &mut Context) {
+        let marker: ArcAnySendSync =
+            Arc::clone(IP_FILTER_REJECTED_MARKER.get_or_init(|| Arc::new(true)));
         ctx.get_mut_attributes()
-            .insert(ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(), Arc::new(true));
+            .insert(ATTR_IP_FILTER_REJECT_MAP_KEY.to_owned(), marker);
     }
 
     /// Pops a previously recorded synchronous IP rejection marker from `ctx`, if present.

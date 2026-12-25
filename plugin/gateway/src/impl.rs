@@ -871,9 +871,17 @@ impl GatewayRuntime {
             req.get_body().clone()
         };
         let extra_hop: HashSet<String> = extract_request_connection_tokens(req);
-        let mut forward_headers: HashMap<String, String> =
-            HashMap::with_capacity(req.get_headers().len() + 3);
+        let mut builder: RequestBuilder = RequestBuilder::new();
+        builder
+            .method(req.get_method().clone())
+            .url(target_url)
+            .body(req_body)
+            .timeout(compiled.route.get_timeout_ms())
+            .retry(compiled.route.get_max_retries())
+            .keep_alive(true);
+        let active_client_ip: Option<&str> = peer_ip.filter(|ip: &&str| !ip.is_empty());
         let mut original_host: Option<&str> = None;
+        let mut existing_xff: Option<&str> = None;
         let mut has_xfh: bool = false;
         let mut has_xfp: bool = false;
         for (name, values) in req.get_headers() {
@@ -889,51 +897,39 @@ impl GatewayRuntime {
                 continue;
             }
             if let Some(last) = values.back() {
-                let key: String = if name.bytes().any(|b: u8| b.is_ascii_uppercase()) {
-                    name.to_ascii_lowercase()
-                } else {
-                    name.clone()
-                };
-                if key == HEADER_X_FORWARDED_HOST {
+                if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_FOR) {
+                    existing_xff = Some(last.as_str());
+                } else if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_HOST) {
                     has_xfh = true;
-                } else if key == HEADER_X_FORWARDED_PROTO {
+                } else if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO) {
                     has_xfp = true;
                 }
-                forward_headers.insert(key, last.clone());
+                builder.header(name.as_str(), last.as_str());
             }
         }
-        if let Some(client_ip) = peer_ip
-            && !client_ip.is_empty()
-        {
-            if let Some(prev) = forward_headers.get_mut(HEADER_X_FORWARDED_FOR) {
-                if prev.is_empty() {
-                    prev.push_str(client_ip);
-                } else {
-                    prev.reserve(XFF_SEPARATOR.len() + client_ip.len());
-                    prev.push_str(XFF_SEPARATOR);
-                    prev.push_str(client_ip);
+        if let Some(client_ip) = active_client_ip {
+            match existing_xff {
+                Some(prev) if !prev.is_empty() => {
+                    let mut combined: String =
+                        String::with_capacity(prev.len() + XFF_SEPARATOR.len() + client_ip.len());
+                    combined.push_str(prev);
+                    combined.push_str(XFF_SEPARATOR);
+                    combined.push_str(client_ip);
+                    builder.header(HEADER_X_FORWARDED_FOR, combined);
                 }
-            } else {
-                forward_headers.insert(HEADER_X_FORWARDED_FOR.to_owned(), client_ip.to_owned());
+                _ => {
+                    builder.header(HEADER_X_FORWARDED_FOR, client_ip);
+                }
             }
         }
         if let Some(host_val) = original_host
             && !has_xfh
         {
-            forward_headers.insert(HEADER_X_FORWARDED_HOST.to_owned(), host_val.to_owned());
+            builder.header(HEADER_X_FORWARDED_HOST, host_val);
         }
         if !has_xfp {
-            forward_headers.insert(HEADER_X_FORWARDED_PROTO.to_owned(), PROTO_HTTP.to_owned());
+            builder.header(HEADER_X_FORWARDED_PROTO, PROTO_HTTP);
         }
-        let mut builder: RequestBuilder = RequestBuilder::new();
-        builder
-            .method(req.get_method().clone())
-            .url(target_url)
-            .headers(forward_headers)
-            .body(req_body)
-            .timeout(compiled.route.get_timeout_ms())
-            .retry(compiled.route.get_max_retries())
-            .keep_alive(true);
         if compiled.route.get_use_http2() {
             builder.http2_only();
         }

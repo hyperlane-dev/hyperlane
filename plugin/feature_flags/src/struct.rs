@@ -249,6 +249,8 @@ pub struct FeatureFlagsPlugin {
     pub(crate) snapshot: Arc<RwLock<Arc<FlagSnapshot>>>,
     /// Cache-line-isolated lock-free telemetry counters.
     pub(crate) metrics: Arc<FeatureFlagsMetrics>,
+    /// Lock-free mirror of `snapshot.emit_response_header` for zero-lock response hook short-circuiting.
+    pub(crate) emit_response_header: Arc<AtomicBool>,
 }
 
 /// Opt-in request middleware evaluating feature flags and enforcing configured route gates.

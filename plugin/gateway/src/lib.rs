@@ -23,7 +23,7 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     fmt::{self, Write},
     net::{IpAddr, SocketAddr},
     str::from_utf8,

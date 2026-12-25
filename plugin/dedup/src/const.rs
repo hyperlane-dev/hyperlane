@@ -25,6 +25,15 @@ pub(crate) const DEDUP_SHARD_COUNT: usize = 64;
 /// Bitmask mapping a 64-bit hash to one of `DEDUP_SHARD_COUNT` shards.
 pub(crate) const DEDUP_SHARD_MASK: usize = DEDUP_SHARD_COUNT - 1;
 
+/// FNV-1a 64-bit offset basis used by inline shard hashing.
+pub(crate) const DEDUP_FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Primary odd mixing multiplier for 8-byte key chunks in inline shard hashing.
+pub(crate) const DEDUP_SHARD_MUL1: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Tail mixing multiplier for trailing bytes in inline shard hashing.
+pub(crate) const DEDUP_SHARD_MUL2: u64 = 0x517c_c1b7_2722_0a95;
+
 /// Maximum number of exact bypass paths scanned linearly before switching to an `O(1)` hash set.
 pub(crate) const BYPASS_HASH_THRESHOLD: usize = 4;
 

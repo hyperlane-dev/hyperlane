@@ -172,6 +172,15 @@ pub struct GatewayPlugin {
     pub(crate) runtime: GatewayRuntime,
 }
 
+/// Monotonic clock anchor pairing process start [`Instant`] with Unix epoch milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GatewayClockAnchor {
+    /// Monotonic baseline instant captured once at startup.
+    pub(crate) instant: Instant,
+    /// Unix epoch milliseconds captured alongside `instant`.
+    pub(crate) unix_ms: u64,
+}
+
 /// Opt-in [`ServerHook`] forwarding matched requests through [`GatewayPlugin`].
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-50)]

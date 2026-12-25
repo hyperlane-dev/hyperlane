@@ -471,6 +471,9 @@ async fn edge_cases_full_line_and_branch_coverage() {
         FeatureFlagsConfig::default().with_emit_response_header(true);
     let plugin_emit_empty: FeatureFlagsPlugin = FeatureFlagsPlugin::new(cfg_emit_empty);
     let mut ctx_empty_eval: Context = Context::default();
+    let empty_evals: FeatureFlagEvaluations =
+        plugin_emit_empty.evaluate_all(ctx_empty_eval.get_request());
+    assert!(empty_evals.get_entries().is_empty());
     plugin_emit_empty.maybe_emit_response_header(&mut ctx_empty_eval);
     assert!(
         ctx_empty_eval

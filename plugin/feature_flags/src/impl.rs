@@ -60,6 +60,37 @@ impl FeatureFlagsMetrics {
         }
     }
 
+    /// Records a batch of flag evaluation outcomes in a single relaxed atomic update per counter.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Number of flags evaluated to enabled.
+    /// - `u64` - Number of flags evaluated to disabled.
+    #[inline(always)]
+    pub(crate) fn record_evaluations_batch(&self, enabled_count: u64, disabled_count: u64) {
+        let total: u64 = enabled_count + disabled_count;
+        if total == 0 {
+            return;
+        }
+        let Self {
+            evaluations,
+            enabled_hits,
+            disabled_hits,
+            ..
+        } = self;
+        let _: u64 = evaluations.value.fetch_add(total, Ordering::Relaxed);
+        if enabled_count > 0 {
+            let _: u64 = enabled_hits
+                .value
+                .fetch_add(enabled_count, Ordering::Relaxed);
+        }
+        if disabled_count > 0 {
+            let _: u64 = disabled_hits
+                .value
+                .fetch_add(disabled_count, Ordering::Relaxed);
+        }
+    }
+
     /// Records one route gate rejection using a relaxed atomic increment.
     #[inline(always)]
     pub(crate) fn record_gated_rejection(&self) {
@@ -727,9 +758,11 @@ impl FeatureFlagsPlugin {
     /// - `Self` - Compiled plugin engine.
     pub fn new(config: FeatureFlagsConfig) -> Self {
         let compiled: FlagSnapshot = compile_snapshot(config, 1);
+        let emit_header: bool = compiled.emit_response_header;
         Self {
             snapshot: Arc::new(RwLock::new(Arc::new(compiled))),
             metrics: Arc::new(FeatureFlagsMetrics::default()),
+            emit_response_header: Arc::new(AtomicBool::new(emit_header)),
         }
     }
 
@@ -777,11 +810,17 @@ impl FeatureFlagsPlugin {
     ///
     /// - `u64` - New snapshot generation.
     pub fn reload(&self, config: FeatureFlagsConfig) -> u64 {
-        let Self { snapshot, .. } = self;
+        let Self {
+            snapshot,
+            emit_response_header,
+            ..
+        } = self;
         let mut guard: RwLockWriteGuard<'_, Arc<FlagSnapshot>> =
             snapshot.write().unwrap_or_else(PoisonError::into_inner);
         let next_gen: u64 = guard.generation + 1;
-        *guard = Arc::new(compile_snapshot(config, next_gen));
+        let compiled: FlagSnapshot = compile_snapshot(config, next_gen);
+        emit_response_header.store(compiled.emit_response_header, Ordering::Relaxed);
+        *guard = Arc::new(compiled);
         next_gen
     }
 
@@ -837,7 +876,9 @@ impl FeatureFlagsPlugin {
     ///
     /// - `FlagEvaluation` - Evaluation decision.
     pub fn evaluate_flag(&self, name: &str, request: &Request) -> FlagEvaluation {
-        let Self { snapshot, metrics } = self;
+        let Self {
+            snapshot, metrics, ..
+        } = self;
         let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
         let Some(&idx) = snap.flag_index.get(name) else {
             metrics.record_evaluation(false);
@@ -873,7 +914,9 @@ impl FeatureFlagsPlugin {
     ///
     /// - `FeatureFlagEvaluations` - Full per-request evaluation snapshot.
     pub fn evaluate_all(&self, request: &Request) -> FeatureFlagEvaluations {
-        let Self { snapshot, metrics } = self;
+        let Self {
+            snapshot, metrics, ..
+        } = self;
         let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
         Self::evaluate_snapshot(&snap, metrics, request)
     }
@@ -896,10 +939,16 @@ impl FeatureFlagsPlugin {
     ) -> FeatureFlagEvaluations {
         let subject: &str = snap.resolve_subject(request);
         let mut entries: Vec<FlagEvaluation> = Vec::with_capacity(snap.ordered.len());
+        let mut enabled_count: u64 = 0;
+        let mut disabled_count: u64 = 0;
         for compiled in snap.ordered.iter() {
             let (enabled, variant, reason, bucket): (bool, &str, FlagReason, u16) =
                 compiled.evaluate_ref(request, subject);
-            metrics.record_evaluation(enabled);
+            if enabled {
+                enabled_count += 1;
+            } else {
+                disabled_count += 1;
+            }
             entries.push(FlagEvaluation {
                 name: compiled.name.to_string(),
                 enabled,
@@ -908,6 +957,7 @@ impl FeatureFlagsPlugin {
                 bucket,
             });
         }
+        metrics.record_evaluations_batch(enabled_count, disabled_count);
         FeatureFlagEvaluations {
             subject: subject.to_owned(),
             generation: snap.generation,
@@ -1015,7 +1065,9 @@ impl FeatureFlagsPlugin {
     /// - `Option<Status>` - `Some(Status::Continue)` when allowed, or `None` when a route gate blocked.
     #[inline(always)]
     pub(crate) fn handle_request_sync(&self, ctx: &mut Context) -> Option<Status> {
-        let Self { snapshot, metrics } = self;
+        let Self {
+            snapshot, metrics, ..
+        } = self;
         let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
         let evaluations: FeatureFlagEvaluations =
             Self::evaluate_snapshot(&snap, metrics, ctx.get_request());
@@ -1048,7 +1100,9 @@ impl FeatureFlagsPlugin {
             self.send_gate_rejection(stream, ctx, &gate).await;
             return Status::Reject;
         }
-        let Self { snapshot, metrics } = self;
+        let Self {
+            snapshot, metrics, ..
+        } = self;
         let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
         let evaluations: FeatureFlagEvaluations =
             Self::evaluate_snapshot(&snap, metrics, ctx.get_request());
@@ -1069,11 +1123,15 @@ impl FeatureFlagsPlugin {
     /// - `&mut Context` - Active request context.
     #[inline]
     pub(crate) fn maybe_emit_response_header(&self, ctx: &mut Context) {
-        let Self { snapshot, .. } = self;
-        let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
-        if !snap.emit_response_header {
+        let Self {
+            snapshot,
+            emit_response_header,
+            ..
+        } = self;
+        if !emit_response_header.load(Ordering::Relaxed) {
             return;
         }
+        let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
         let header_value: Option<String> = ctx
             .try_get_attribute_ref::<FeatureFlagEvaluations, _>(ATTR_FEATURE_FLAGS)
             .map(format_response_header)

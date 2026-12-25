@@ -16,53 +16,47 @@ pub(crate) fn try_format_hyperlane_attributes_with_scratch(
     source: &str,
     scratch: &mut String,
 ) -> Option<(String, usize)> {
-    let has_crlf: bool = source.contains(FMT_CRLF);
     let mut hits: usize = 0;
-    if !has_crlf {
-        let mut out: Option<String> = None;
-        let mut offset: usize = 0;
-        for raw_line in source.split_inclusive('\n') {
-            let (line, has_nl): (&str, bool) = match raw_line.strip_suffix('\n') {
+    let mut out: Option<String> = None;
+    let mut offset: usize = 0;
+    for raw_line in source.split_inclusive('\n') {
+        let (no_nl, has_nl): (&str, bool) = match raw_line.strip_suffix('\n') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
+        };
+        let (line, had_crlf): (&str, bool) = if has_nl {
+            match no_nl.strip_suffix('\r') {
                 Some(stripped) => (stripped, true),
-                None => (raw_line, false),
-            };
-            if format_hyperlane_attr_line_into(line, scratch) {
-                hits += 1;
-                let dst: &mut String = out.get_or_insert_with(|| {
-                    let mut buf: String = String::with_capacity(source.len());
-                    buf.push_str(&source[..offset]);
-                    buf
-                });
-                dst.push_str(scratch.as_str());
-                if has_nl {
-                    dst.push('\n');
-                }
-            } else if let Some(dst) = out.as_mut() {
-                dst.push_str(raw_line);
+                None => (no_nl, false),
             }
-            offset += raw_line.len();
-        }
-        return out.map(|formatted: String| (formatted, hits));
-    }
-    let mut out: String = String::with_capacity(source.len());
-    let ends_with_newline: bool = source.ends_with('\n');
-    let mut first: bool = true;
-    for line in source.lines() {
-        if !first {
-            out.push('\n');
-        }
-        first = false;
+        } else {
+            (no_nl, false)
+        };
         if format_hyperlane_attr_line_into(line, scratch) {
             hits += 1;
-            out.push_str(scratch.as_str());
-        } else {
-            out.push_str(line);
+            let dst: &mut String = out.get_or_insert_with(|| {
+                let mut buf: String = String::with_capacity(source.len());
+                buf.push_str(&source[..offset]);
+                buf
+            });
+            dst.push_str(scratch.as_str());
+            if has_nl {
+                dst.push('\n');
+            }
+        } else if had_crlf {
+            let dst: &mut String = out.get_or_insert_with(|| {
+                let mut buf: String = String::with_capacity(source.len());
+                buf.push_str(&source[..offset]);
+                buf
+            });
+            dst.push_str(line);
+            dst.push('\n');
+        } else if let Some(dst) = out.as_mut() {
+            dst.push_str(raw_line);
         }
+        offset += raw_line.len();
     }
-    if ends_with_newline {
-        out.push('\n');
-    }
-    Some((out, hits))
+    out.map(|formatted: String| (formatted, hits))
 }
 
 /// Normalizes single-line Hyperlane attributes in `source` while reusing `scratch` across lines.

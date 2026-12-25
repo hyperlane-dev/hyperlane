@@ -513,6 +513,7 @@ jobs:
             "hyperlane-plugin-negotiate"
             "hyperlane-plugin-openapi"
             "hyperlane-plugin-problem-details"
+            "hyperlane-plugin-proxy-protocol"
             "hyperlane-plugin-rate-limit"
             "hyperlane-plugin-rewrite"
             "hyperlane-plugin-rpc"

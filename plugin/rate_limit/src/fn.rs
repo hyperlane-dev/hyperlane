@@ -346,9 +346,11 @@ pub(crate) fn apply_rate_limit_response(
 /// - `&mut Context` - Active request context.
 #[inline(always)]
 pub(crate) fn stash_rate_limit_rejected(ctx: &mut Context) {
+    let marker: ArcAnySendSync =
+        Arc::clone(RATE_LIMIT_REJECTED_MARKER.get_or_init(|| Arc::new(true)));
     let _: Option<ArcAnySendSync> = ctx
         .get_mut_attributes()
-        .insert(ATTR_RATE_LIMIT_REJECTED_MAP_KEY.to_owned(), Arc::new(true));
+        .insert(ATTR_RATE_LIMIT_REJECTED_MAP_KEY.to_owned(), marker);
 }
 
 /// Consumes any sync-rejection marker placed by `RateLimitHook::try_handle_sync`.

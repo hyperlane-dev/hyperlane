@@ -626,7 +626,7 @@ impl Stream {
     async fn fill_http_from_stream(
         &mut self,
         request: &mut Request,
-        mut pre_parsed_framing: Option<RequestFraming>,
+        pre_parsed_framing: Option<RequestFraming>,
     ) -> Result<(), RequestError> {
         if pre_parsed_framing.is_none() {
             let Stream {
@@ -639,15 +639,11 @@ impl Stream {
         }
         let config: RequestConfig = *self.get_request_config();
         let buffer_size: usize = config.get_buffer_size();
-        let max_path_size: usize = config.get_max_path_size();
         // Fast path: when no pipelined leftover bytes exist, read directly into an
         // uninitialized stack buffer inside `poll_fn` (zero future size overhead,
         // zero idle connection memory, zero `READ_BUFFER_POOL` TLS churn).
-        let mut start: usize = self.get_leftover_start();
-        let mut end: usize = self.get_leftover_end();
-        let mut buffer: Vec<u8> = mem::take(self.get_mut_leftover());
-        self.set_leftover_start(0);
-        self.set_leftover_end(0);
+        let start: usize = self.get_leftover_start();
+        let end: usize = self.get_leftover_end();
         if pre_parsed_framing.is_none() && start >= end {
             if !self.get_write_buffer().is_empty() {
                 self.flush_write_buffer_io().await?;
@@ -788,18 +784,58 @@ impl Stream {
                     return Ok(());
                 }
                 FastHttpRead::BodyPending(framing, pooled, avail) => {
-                    buffer = pooled;
-                    start = 0;
-                    end = avail;
-                    pre_parsed_framing = Some(framing);
+                    return Box::pin(self.fill_http_from_stream_slow(
+                        request,
+                        Some(framing),
+                        pooled,
+                        0,
+                        avail,
+                    ))
+                    .await;
                 }
                 FastHttpRead::IncompleteHead(pooled, filled_len) => {
-                    buffer = pooled;
-                    start = 0;
-                    end = filled_len;
+                    return Box::pin(
+                        self.fill_http_from_stream_slow(request, None, pooled, 0, filled_len),
+                    )
+                    .await;
                 }
             }
         }
+        let buffer: Vec<u8> = mem::take(self.get_mut_leftover());
+        self.set_leftover_start(0);
+        self.set_leftover_end(0);
+        Box::pin(self.fill_http_from_stream_slow(request, pre_parsed_framing, buffer, start, end))
+            .await
+    }
+
+    /// Outlined slow path for multi-read HTTP/1.1 heads, chunked transfers, and streaming request bodies.
+    ///
+    /// Keeping this fallback behind `Box::pin` shrinks the hot keep-alive connection future so
+    /// single-read requests stay compact in L1 cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Request` - The request object to fill.
+    /// - `Option<RequestFraming>` - Pre-parsed framing when the head already completed.
+    /// - `Vec<u8>` - Pooled read buffer carrying any buffered bytes.
+    /// - `usize` - Start offset of unread bytes in `buffer`.
+    /// - `usize` - End offset of unread bytes in `buffer`.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), RequestError>` - Ok on success, or an error if parsing fails.
+    #[cold]
+    async fn fill_http_from_stream_slow(
+        &mut self,
+        request: &mut Request,
+        mut pre_parsed_framing: Option<RequestFraming>,
+        mut buffer: Vec<u8>,
+        mut start: usize,
+        mut end: usize,
+    ) -> Result<(), RequestError> {
+        let config: RequestConfig = *self.get_request_config();
+        let buffer_size: usize = config.get_buffer_size();
+        let max_path_size: usize = config.get_max_path_size();
         if pre_parsed_framing.is_none() {
             if !self.get_write_buffer().is_empty() {
                 self.flush_write_buffer_io().await?;

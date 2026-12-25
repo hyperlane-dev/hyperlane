@@ -100,10 +100,14 @@ pub(crate) fn get_request_header_back_ref<'a>(
     request: &'a Request,
     lower_key: &str,
 ) -> Option<&'a str> {
-    if let Some(values) = request.get_headers().get(lower_key) {
+    let headers: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if let Some(values) = headers.get(lower_key) {
         return values.back().map(String::as_str);
     }
-    for (name, values) in request.get_headers() {
+    for (name, values) in headers {
         if name.eq_ignore_ascii_case(lower_key) {
             return values.back().map(String::as_str);
         }

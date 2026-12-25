@@ -246,7 +246,9 @@ fn build_fast_200_head(
         *headers = mem::take(recycled_headers);
         headers.clear();
     }
-    headers.reserve(2);
+    if headers.capacity() < 2 {
+        headers.reserve(2);
+    }
     let cl_value: HeaderValue = if let Some(&static_len) = STATIC_CONTENT_LENGTHS.get(length) {
         HeaderValue::from_static(static_len)
     } else {

@@ -11,3 +11,6 @@ pub(crate) static CSRF_COOKIE_VALID_MARKER: OnceLock<ArcAnySendSync> = OnceLock:
 
 /// Monotonic nonce entropy counter for issuing unique CSRF tokens without syscalls.
 pub(crate) static CSRF_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Preallocated static attribute handles for all six [`CsrfOutcome`] variants.
+pub(crate) static CSRF_OUTCOME_ATTRS: OnceLock<[ArcAnySendSync; 6]> = OnceLock::new();

@@ -499,19 +499,29 @@ pub(crate) fn is_chunked_encoding(headers_bytes: &[u8]) -> Result<bool, RequestE
 ///
 /// - `Result<usize, RequestError>` - The exact length, or an error for invalid digits or overflow.
 pub(crate) fn parse_decimal_bytes(bytes: &[u8]) -> Result<usize, RequestError> {
-    if bytes.is_empty()
-        || !bytes
-            .iter()
-            .all(|byte: &u8| (ASCII_ZERO..=ASCII_NINE).contains(byte))
-    {
+    if bytes.is_empty() {
         return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
     }
     let mut result: usize = 0;
-    for &byte in bytes {
-        result = result
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if !(ASCII_ZERO..=ASCII_NINE).contains(&byte) {
+            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+        }
+        match result
             .checked_mul(10)
             .and_then(|value: usize| value.checked_add((byte - ASCII_ZERO) as usize))
-            .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+        {
+            Some(next) => result = next,
+            None => {
+                if bytes[idx + 1..]
+                    .iter()
+                    .all(|rem: &u8| (ASCII_ZERO..=ASCII_NINE).contains(rem))
+                {
+                    return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
+                }
+                return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+            }
+        }
     }
     Ok(result)
 }

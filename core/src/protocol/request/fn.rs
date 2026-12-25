@@ -610,16 +610,19 @@ pub(crate) fn insert_pooled_empty_query_entry(
 /// - `Option<&str>` - The request query string, when one is present.
 /// - `&mut String` - The destination buffer.
 pub(crate) fn write_request_target(path: &str, query: Option<&str>, target: &mut String) {
-    target.clear();
     match query {
         Some(query) => {
+            target.clear();
             target.reserve(path.len() + query.len() + 1);
             target.push_str(path);
             target.push(QUESTION_MARK);
             target.push_str(query);
         }
         None => {
-            target.push_str(path);
+            if target.as_str() != path {
+                target.clear();
+                target.push_str(path);
+            }
         }
     }
 }

@@ -209,6 +209,11 @@ fn response_content_length_rejects_overflow_without_panicking() {
         parse_decimal_bytes(overflow.as_bytes()),
         Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))
     ));
+    let overflow_alpha: String = format!("{overflow}x");
+    assert!(matches!(
+        parse_decimal_bytes(overflow_alpha.as_bytes()),
+        Err(RequestError::InvalidContentLength(HttpStatus::BadRequest))
+    ));
     assert!(matches!(
         get_content_length(headers.as_bytes()),
         Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))

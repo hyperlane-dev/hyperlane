@@ -285,6 +285,9 @@ impl RequestBuilder {
         K: AsRef<str>,
         V: AsRef<str>,
     {
+        self.get_mut_request()
+            .get_mut_headers()
+            .reserve(headers.len());
         for (k, v) in headers {
             self.get_mut_request().set_header(k, v);
         }
