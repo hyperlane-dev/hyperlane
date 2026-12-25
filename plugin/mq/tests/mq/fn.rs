@@ -455,7 +455,7 @@ async fn test_mq_config_errors_single_group_reclaim_dlq_overflow_and_trait() {
         .unwrap();
     let ov_clone: InMemoryBroker = overflow_broker.clone();
     let _: Result<(), Box<dyn Any + Send>> = thread::spawn(move || {
-        let _w: RwLockWriteGuard<'_, Vec<Arc<TopicBroker>>> =
+        let _w: RwLockWriteGuard<'_, Vec<Option<Arc<TopicBroker>>>> =
             ov_clone.inner.overflow_topics.write().unwrap();
         panic!("poison overflow topics");
     })
@@ -557,4 +557,22 @@ async fn test_mq_plugin_singleton_and_poisoned_locks() {
         shard_broker.consume("shard_poison", DEFAULT_MQ_GROUP).await,
         Err(MqError::BrokerClosed)
     );
+    let batch_broker: InMemoryBroker =
+        InMemoryBroker::new(MqConfig::default().with_max_queue_len(2));
+    for idx in 0..3u8 {
+        let _: u64 = batch_broker
+            .publish(MqMessage::new("dlq_cap", vec![idx]))
+            .await
+            .unwrap();
+        let d: MqDelivery = batch_broker
+            .consume("dlq_cap", DEFAULT_MQ_GROUP)
+            .await
+            .unwrap()
+            .unwrap();
+        batch_broker.nack(d.get_receipt_id(), false).await.unwrap();
+    }
+    assert_eq!(batch_broker.dlq_len("dlq_cap"), 2);
+    let dlq_items: Vec<MqMessage> = batch_broker.drain_dlq("dlq_cap");
+    assert_eq!(dlq_items[0].get_payload(), &[1u8]);
+    assert_eq!(dlq_items[1].get_payload(), &[2u8]);
 }

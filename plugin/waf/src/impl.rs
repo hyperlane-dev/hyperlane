@@ -1,0 +1,1107 @@
+use super::*;
+
+/// Implements [`Display`] for [`WafCategory`].
+impl Display for WafCategory {
+    /// Formats the threat category as a stable lowercase label.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let label: &str = match self {
+            Self::SqlInjection => LABEL_CATEGORY_SQLI,
+            Self::CrossSiteScripting => LABEL_CATEGORY_XSS,
+            Self::PathTraversal => LABEL_CATEGORY_TRAVERSAL,
+            Self::CommandInjection => LABEL_CATEGORY_CMDI,
+            Self::SsrfOrXxe => LABEL_CATEGORY_SSRF_XXE,
+            Self::ScannerUserAgent => LABEL_CATEGORY_SCANNER_UA,
+            Self::Custom => LABEL_CATEGORY_CUSTOM,
+        };
+        f.write_str(label)
+    }
+}
+
+/// Implements [`Display`] for [`WafLocation`].
+impl Display for WafLocation {
+    /// Formats the matched request component as a stable lowercase label.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let label: &str = match self {
+            Self::Path => LABEL_LOCATION_PATH,
+            Self::Query => LABEL_LOCATION_QUERY,
+            Self::Header => LABEL_LOCATION_HEADER,
+            Self::UserAgent => LABEL_LOCATION_USER_AGENT,
+            Self::Body => LABEL_LOCATION_BODY,
+        };
+        f.write_str(label)
+    }
+}
+
+/// Inherent constructors for [`WafRule`].
+impl WafRule {
+    /// Creates a new signature rule.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Rule identifier convertible into `String`.
+    /// - `P` - Case-insensitive substring pattern convertible into `String`.
+    /// - `WafCategory` - Threat category assigned to this rule.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed WAF signature rule.
+    pub fn new<I, P>(id: I, pattern: P, category: WafCategory) -> Self
+    where
+        I: Into<String>,
+        P: Into<String>,
+    {
+        Self {
+            id: id.into(),
+            pattern: pattern.into(),
+            category,
+        }
+    }
+}
+
+/// Implements [`Default`] for [`WafConfig`].
+impl Default for WafConfig {
+    /// Returns a production-hardened [`WafConfig`] with all built-in rule categories enabled in [`WafMode::Block`].
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default WAF configuration.
+    fn default() -> Self {
+        Self {
+            mode: WafMode::Block,
+            enable_sqli: true,
+            enable_xss: true,
+            enable_path_traversal: true,
+            enable_cmd_injection: true,
+            enable_ssrf_xxe: true,
+            enable_scanner_ua: true,
+            inspect_path: true,
+            inspect_query: true,
+            inspect_headers: true,
+            inspect_body: true,
+            max_body_inspect_bytes: DEFAULT_MAX_BODY_INSPECT_BYTES,
+            exempt_paths: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            custom_rules: Vec::new(),
+            reject_status: HttpStatus::Forbidden,
+            reject_content_type: DEFAULT_WAF_REJECT_CONTENT_TYPE.to_owned(),
+            reject_body: DEFAULT_WAF_REJECT_BODY.to_vec(),
+        }
+    }
+}
+
+/// Inherent fluent builders for [`WafConfig`].
+impl WafConfig {
+    /// Sets the enforcement mode (`Block` or `Monitor`).
+    ///
+    /// # Arguments
+    ///
+    /// - `WafMode` - Target enforcement mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_mode(mut self, mode: WafMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+
+    /// Enables or disables built-in SQL injection signatures.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to include SQL injection signatures.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_sqli(mut self, enabled: bool) -> Self {
+        self.set_enable_sqli(enabled);
+        self
+    }
+
+    /// Enables or disables built-in cross-site scripting signatures.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to include XSS signatures.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_xss(mut self, enabled: bool) -> Self {
+        self.set_enable_xss(enabled);
+        self
+    }
+
+    /// Enables or disables built-in path traversal and LFI signatures.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to include path traversal signatures.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_path_traversal(mut self, enabled: bool) -> Self {
+        self.set_enable_path_traversal(enabled);
+        self
+    }
+
+    /// Enables or disables built-in OS command injection signatures.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to include command injection signatures.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_cmd_injection(mut self, enabled: bool) -> Self {
+        self.set_enable_cmd_injection(enabled);
+        self
+    }
+
+    /// Enables or disables built-in SSRF, XXE, and template/JNDI signatures.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to include SSRF/XXE signatures.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_ssrf_xxe(mut self, enabled: bool) -> Self {
+        self.set_enable_ssrf_xxe(enabled);
+        self
+    }
+
+    /// Enables or disables built-in scanner `User-Agent` signatures.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to include scanner `User-Agent` signatures.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_scanner_ua(mut self, enabled: bool) -> Self {
+        self.set_enable_scanner_ua(enabled);
+        self
+    }
+
+    /// Enables or disables inspection of request paths.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to inspect request paths.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_inspect_path(mut self, enabled: bool) -> Self {
+        self.set_inspect_path(enabled);
+        self
+    }
+
+    /// Enables or disables inspection of query parameter keys and values.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to inspect query parameters.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_inspect_query(mut self, enabled: bool) -> Self {
+        self.set_inspect_query(enabled);
+        self
+    }
+
+    /// Enables or disables inspection of request headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to inspect request headers.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_inspect_headers(mut self, enabled: bool) -> Self {
+        self.set_inspect_headers(enabled);
+        self
+    }
+
+    /// Enables or disables inspection of request bodies.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to inspect request bodies.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_inspect_body(mut self, enabled: bool) -> Self {
+        self.set_inspect_body(enabled);
+        self
+    }
+
+    /// Sets the maximum number of leading request body bytes scanned (`0` scans the entire body).
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum body bytes to inspect.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_body_inspect_bytes(mut self, limit: usize) -> Self {
+        self.set_max_body_inspect_bytes(limit);
+        self
+    }
+
+    /// Adds an exact request path exempt from WAF inspection.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Exact request path convertible into `String`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_path<P>(mut self, path: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_exempt_paths().push(path.into());
+        self
+    }
+
+    /// Adds a segment-bounded path prefix exempt from WAF inspection.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Route prefix convertible into `String`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_prefix<P>(mut self, prefix: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_exempt_prefixes().push(prefix.into());
+        self
+    }
+
+    /// Appends a custom signature rule to the primary payload DFA.
+    ///
+    /// # Arguments
+    ///
+    /// - `WafRule` - Custom WAF signature rule.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_custom_rule(mut self, rule: WafRule) -> Self {
+        self.get_mut_custom_rules().push(rule);
+        self
+    }
+
+    /// Overrides the HTTP status, `Content-Type`, and body emitted on blocked requests.
+    ///
+    /// # Arguments
+    ///
+    /// - `HttpStatus` - Rejection HTTP status code.
+    /// - `C` - Rejection `Content-Type` header value.
+    /// - `B` - Rejection response body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_reject_response<C, B>(
+        mut self,
+        status: HttpStatus,
+        content_type: C,
+        body: B,
+    ) -> Self
+    where
+        C: Into<String>,
+        B: Into<Vec<u8>>,
+    {
+        self.set_reject_status(status);
+        self.set_reject_content_type(content_type.into());
+        self.set_reject_body(body.into());
+        self
+    }
+}
+
+/// Inherent compilation and zero-allocation DFA matching for [`AhoCorasickDfa`].
+impl AhoCorasickDfa {
+    /// Compiles a list of `(rule_id, pattern, category)` entries into an alphabet-compressed flat-table DFA.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[(String, String, WafCategory)]` - Source rules to compile (empty patterns are ignored).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled L1-friendly flat-table Aho-Corasick DFA.
+    pub(crate) fn compile(entries: &[(String, String, WafCategory)]) -> Self {
+        let mut class_map: [u8; 256] = [0u8; 256];
+        let mut next_class: u8 = 1;
+        let mut rules: Vec<CompiledRuleMeta> = Vec::new();
+        let mut patterns: Vec<Vec<u8>> = Vec::new();
+        for (id, pattern, category) in entries.iter() {
+            if pattern.is_empty() {
+                continue;
+            }
+            let mut folded: Vec<u8> = Vec::with_capacity(pattern.len());
+            for &byte in pattern.as_bytes() {
+                let lower: u8 = byte.to_ascii_lowercase();
+                if class_map[usize::from(lower)] == 0 {
+                    let assigned: u8 = next_class;
+                    next_class = next_class.saturating_add(1);
+                    class_map[usize::from(lower)] = assigned;
+                    let upper: u8 = lower.to_ascii_uppercase();
+                    class_map[usize::from(upper)] = assigned;
+                }
+                folded.push(lower);
+            }
+            rules.push(CompiledRuleMeta {
+                id: id.clone(),
+                category: *category,
+            });
+            patterns.push(folded);
+        }
+        let stride: usize = usize::from(next_class);
+        if patterns.is_empty() {
+            return Self {
+                class_map,
+                stride,
+                transitions: vec![0u32; stride].into_boxed_slice(),
+                outputs: vec![NO_MATCH].into_boxed_slice(),
+                rules: Vec::new().into_boxed_slice(),
+            };
+        }
+        let mut transitions: Vec<u32> = vec![0u32; stride];
+        let mut outputs: Vec<u32> = vec![NO_MATCH];
+        for (rule_idx, pat) in patterns.iter().enumerate() {
+            let mut state: usize = 0;
+            for &byte in pat.iter() {
+                let cls: usize = usize::from(class_map[usize::from(byte)]);
+                let slot: usize = state * stride + cls;
+                let mut next: usize = transitions[slot] as usize;
+                if next == 0 {
+                    next = outputs.len();
+                    transitions[slot] = next as u32;
+                    transitions.resize((next + 1) * stride, 0u32);
+                    outputs.push(NO_MATCH);
+                }
+                state = next;
+            }
+            if outputs[state] == NO_MATCH {
+                outputs[state] = rule_idx as u32;
+            }
+        }
+        let num_states: usize = outputs.len();
+        let mut fail: Vec<usize> = vec![0usize; num_states];
+        let mut queue: VecDeque<usize> = VecDeque::with_capacity(num_states);
+        for &child_u32 in &transitions[1..stride] {
+            let child: usize = child_u32 as usize;
+            if child != 0 {
+                queue.push_back(child);
+            }
+        }
+        while let Some(state) = queue.pop_front() {
+            let f_state: usize = fail[state];
+            if outputs[state] == NO_MATCH {
+                outputs[state] = outputs[f_state];
+            }
+            let row_offset: usize = state * stride;
+            let fail_row_offset: usize = f_state * stride;
+            for cls in 0..stride {
+                let child: usize = transitions[row_offset + cls] as usize;
+                let fallback: u32 = transitions[fail_row_offset + cls];
+                if child != 0 {
+                    fail[child] = fallback as usize;
+                    queue.push_back(child);
+                } else {
+                    transitions[row_offset + cls] = fallback;
+                }
+            }
+        }
+        Self {
+            class_map,
+            stride,
+            transitions: transitions.into_boxed_slice(),
+            outputs: outputs.into_boxed_slice(),
+            rules: rules.into_boxed_slice(),
+        }
+    }
+
+    /// Reports whether this DFA contains zero compiled signatures.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when no patterns are compiled.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let Self { rules, .. } = self;
+        rules.is_empty()
+    }
+
+    /// Returns the number of compiled signatures in this DFA.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Signature count.
+    #[inline(always)]
+    pub(crate) fn rule_count(&self) -> usize {
+        let Self { rules, .. } = self;
+        rules.len()
+    }
+
+    /// Returns the total number of DFA states in this automaton.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - DFA state count.
+    #[inline(always)]
+    pub(crate) fn state_count(&self) -> usize {
+        let Self { outputs, .. } = self;
+        outputs.len()
+    }
+
+    /// Advances one DFA step for `byte` and returns the matched rule metadata if accepting.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut usize` - Active DFA state index.
+    /// - `u8` - Input byte to consume.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata if the target state accepts.
+    #[inline(always)]
+    fn step(&self, state: &mut usize, byte: u8) -> Option<&CompiledRuleMeta> {
+        let Self {
+            class_map,
+            stride,
+            transitions,
+            outputs,
+            rules,
+        } = self;
+        let cls: usize = usize::from(class_map[usize::from(byte)]);
+        let next: usize = transitions[*state * *stride + cls] as usize;
+        *state = next;
+        let hit: u32 = outputs[next];
+        if hit != NO_MATCH {
+            return Some(&rules[hit as usize]);
+        }
+        None
+    }
+
+    /// Scans `input` in a single zero-allocation `O(n)` pass with streaming percent-decoding.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice to inspect.
+    /// - `bool` - Whether `+` is decoded as ASCII space (`true` for query components).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
+    #[inline]
+    pub(crate) fn find_decoded(
+        &self,
+        input: &[u8],
+        decode_plus: bool,
+    ) -> Option<&CompiledRuleMeta> {
+        if self.is_empty() || input.is_empty() {
+            return None;
+        }
+        let len: usize = input.len();
+        let mut state: usize = 0;
+        let mut idx: usize = 0;
+        while idx < len {
+            let raw: u8 = input[idx];
+            let byte: u8 = if raw == BYTE_PERCENT && idx + 2 < len {
+                if let (Some(hi), Some(lo)) =
+                    (hex_nibble(input[idx + 1]), hex_nibble(input[idx + 2]))
+                {
+                    idx += 3;
+                    (hi << 4) | lo
+                } else {
+                    idx += 1;
+                    raw
+                }
+            } else if decode_plus && raw == BYTE_PLUS {
+                idx += 1;
+                BYTE_SPACE
+            } else {
+                idx += 1;
+                raw
+            };
+            if let Some(meta) = self.step(&mut state, byte) {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    /// Scans raw `input` bytes in a single zero-allocation `O(n)` pass without URL decoding.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw byte slice to inspect.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&CompiledRuleMeta>` - First matched rule metadata, if any.
+    #[inline]
+    pub(crate) fn find_raw(&self, input: &[u8]) -> Option<&CompiledRuleMeta> {
+        if self.is_empty() || input.is_empty() {
+            return None;
+        }
+        let mut state: usize = 0;
+        for &byte in input {
+            if let Some(meta) = self.step(&mut state, byte) {
+                return Some(meta);
+            }
+        }
+        None
+    }
+}
+
+/// Inherent compilation, evaluation, telemetry, and wire rejection for [`WafEngine`].
+impl WafEngine {
+    /// Compiles `config` into a ready-to-serve [`WafEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// - `WafConfig` - WAF configuration and rule selection.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Compiled zero-allocation WAF engine.
+    pub fn new(config: WafConfig) -> Self {
+        let mut payload_entries: Vec<(String, String, WafCategory)> = Vec::new();
+        if config.get_enable_sqli() {
+            for &(id, pat) in BUILTIN_SQLI_RULES.iter() {
+                payload_entries.push((id.to_owned(), pat.to_owned(), WafCategory::SqlInjection));
+            }
+        }
+        if config.get_enable_xss() {
+            for &(id, pat) in BUILTIN_XSS_RULES.iter() {
+                payload_entries.push((
+                    id.to_owned(),
+                    pat.to_owned(),
+                    WafCategory::CrossSiteScripting,
+                ));
+            }
+        }
+        if config.get_enable_path_traversal() {
+            for &(id, pat) in BUILTIN_TRAVERSAL_RULES.iter() {
+                payload_entries.push((id.to_owned(), pat.to_owned(), WafCategory::PathTraversal));
+            }
+        }
+        if config.get_enable_cmd_injection() {
+            for &(id, pat) in BUILTIN_CMDI_RULES.iter() {
+                payload_entries.push((
+                    id.to_owned(),
+                    pat.to_owned(),
+                    WafCategory::CommandInjection,
+                ));
+            }
+        }
+        if config.get_enable_ssrf_xxe() {
+            for &(id, pat) in BUILTIN_SSRF_XXE_RULES.iter() {
+                payload_entries.push((id.to_owned(), pat.to_owned(), WafCategory::SsrfOrXxe));
+            }
+        }
+        for custom in config.get_custom_rules().iter() {
+            payload_entries.push((
+                custom.get_id().clone(),
+                custom.get_pattern().clone(),
+                custom.get_category(),
+            ));
+        }
+        let mut ua_entries: Vec<(String, String, WafCategory)> = Vec::new();
+        if config.get_enable_scanner_ua() {
+            for &(id, pat) in BUILTIN_SCANNER_UA_RULES.iter() {
+                ua_entries.push((id.to_owned(), pat.to_owned(), WafCategory::ScannerUserAgent));
+            }
+        }
+        let payload_dfa: AhoCorasickDfa = AhoCorasickDfa::compile(&payload_entries);
+        let ua_dfa: AhoCorasickDfa = AhoCorasickDfa::compile(&ua_entries);
+        let raw_exempt_paths: &Vec<String> = config.get_exempt_paths();
+        let (exempt_path_set, exempt_paths_small): (
+            Option<HashSetXxHash3_64<String>>,
+            Vec<String>,
+        ) = if raw_exempt_paths.len() > EXEMPT_HASH_THRESHOLD {
+            let mut set: HashSetXxHash3_64<String> =
+                HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+            for path in raw_exempt_paths.iter() {
+                let _: bool = set.insert(path.clone());
+            }
+            (Some(set), Vec::new())
+        } else {
+            (None, raw_exempt_paths.clone())
+        };
+        let exempt_prefixes: Vec<String> = config
+            .get_exempt_prefixes()
+            .iter()
+            .map(|p: &String| normalize_prefix(p))
+            .collect();
+        let has_exemptions: bool = exempt_path_set.is_some()
+            || !exempt_paths_small.is_empty()
+            || !exempt_prefixes.is_empty();
+        let prebuilt_reject_wire: Vec<u8> = build_reject_wire(&config);
+        Self {
+            config,
+            payload_dfa,
+            ua_dfa,
+            exempt_path_set,
+            exempt_paths_small,
+            exempt_prefixes,
+            has_exemptions,
+            prebuilt_reject_wire,
+            metrics: WafMetrics::default(),
+        }
+    }
+
+    /// Returns a reference to the retained [`WafConfig`].
+    ///
+    /// # Returns
+    ///
+    /// - `&WafConfig` - Active WAF configuration.
+    #[inline(always)]
+    pub fn get_config(&self) -> &WafConfig {
+        let Self { config, .. } = self;
+        config
+    }
+
+    /// Returns the total number of active compiled signatures across payload and `User-Agent` DFAs.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total compiled signature count.
+    #[inline(always)]
+    pub fn rule_count(&self) -> usize {
+        let Self {
+            payload_dfa,
+            ua_dfa,
+            ..
+        } = self;
+        payload_dfa.rule_count() + ua_dfa.rule_count()
+    }
+
+    /// Returns the total number of compiled DFA states across payload and `User-Agent` DFAs.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total DFA state count.
+    #[inline(always)]
+    pub fn state_count(&self) -> usize {
+        let Self {
+            payload_dfa,
+            ua_dfa,
+            ..
+        } = self;
+        payload_dfa.state_count() + ua_dfa.state_count()
+    }
+
+    /// Captures a lock-free snapshot of all WAF telemetry counters.
+    ///
+    /// # Returns
+    ///
+    /// - `WafMetricsSnapshot` - Current counter snapshot.
+    #[inline]
+    pub fn metrics(&self) -> WafMetricsSnapshot {
+        let Self { metrics, .. } = self;
+        WafMetricsSnapshot {
+            inspected_total: metrics.inspected_total.load(Ordering::Relaxed),
+            blocked_total: metrics.blocked_total.load(Ordering::Relaxed),
+            monitored_total: metrics.monitored_total.load(Ordering::Relaxed),
+            exempt_total: metrics.exempt_total.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reports whether `path` bypasses inspection via an exact exempt path or prefix.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `path` is exempt from WAF inspection.
+    #[inline]
+    pub fn is_path_exempt(&self, path: &str) -> bool {
+        let Self {
+            exempt_path_set,
+            exempt_paths_small,
+            exempt_prefixes,
+            has_exemptions,
+            ..
+        } = self;
+        if !*has_exemptions {
+            return false;
+        }
+        if let Some(set) = exempt_path_set
+            && set.contains(path)
+        {
+            return true;
+        }
+        if exempt_paths_small
+            .iter()
+            .any(|exempt: &String| exempt.as_str() == path)
+        {
+            return true;
+        }
+        exempt_prefixes
+            .iter()
+            .any(|prefix: &String| prefix_matches(path, prefix))
+    }
+
+    /// Inspects `request` across enabled components and returns the first matched signature if any.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<WafMatch>` - First matched signature and component location, or `None` if clean.
+    #[inline]
+    fn find_first_match(&self, request: &Request) -> Option<WafMatch> {
+        let Self {
+            config,
+            payload_dfa,
+            ua_dfa,
+            ..
+        } = self;
+        if config.get_inspect_path()
+            && let Some(meta) = payload_dfa.find_decoded(request.get_path().as_bytes(), false)
+        {
+            return Some(WafMatch {
+                rule_id: meta.id.clone(),
+                category: meta.category,
+                location: WafLocation::Path,
+            });
+        }
+        if config.get_inspect_query() {
+            for (key, values) in request.get_querys().iter() {
+                if let Some(meta) = payload_dfa.find_decoded(key.as_bytes(), true) {
+                    return Some(WafMatch {
+                        rule_id: meta.id.clone(),
+                        category: meta.category,
+                        location: WafLocation::Query,
+                    });
+                }
+                for val in values.iter() {
+                    if let Some(meta) = payload_dfa.find_decoded(val.as_bytes(), true) {
+                        return Some(WafMatch {
+                            rule_id: meta.id.clone(),
+                            category: meta.category,
+                            location: WafLocation::Query,
+                        });
+                    }
+                }
+            }
+        }
+        if config.get_inspect_headers() {
+            for (key, values) in request.get_headers().iter() {
+                let is_ua: bool = key.eq_ignore_ascii_case(USER_AGENT);
+                for val in values.iter() {
+                    if is_ua && let Some(meta) = ua_dfa.find_raw(val.as_bytes()) {
+                        return Some(WafMatch {
+                            rule_id: meta.id.clone(),
+                            category: meta.category,
+                            location: WafLocation::UserAgent,
+                        });
+                    }
+                    if let Some(meta) = payload_dfa.find_decoded(val.as_bytes(), false) {
+                        return Some(WafMatch {
+                            rule_id: meta.id.clone(),
+                            category: meta.category,
+                            location: WafLocation::Header,
+                        });
+                    }
+                }
+            }
+        }
+        if config.get_inspect_body() {
+            let body: &[u8] = request.get_body();
+            let limit: usize = config.get_max_body_inspect_bytes();
+            let slice: &[u8] = if limit > 0 && body.len() > limit {
+                &body[..limit]
+            } else {
+                body
+            };
+            if let Some(meta) = payload_dfa.find_decoded(slice, false) {
+                return Some(WafMatch {
+                    rule_id: meta.id.clone(),
+                    category: meta.category,
+                    location: WafLocation::Body,
+                });
+            }
+        }
+        None
+    }
+
+    /// Evaluates `request` against all compiled WAF rules, updating atomic telemetry counters.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `WafDecision` - Enforcement action and optional match diagnostics.
+    #[inline]
+    pub fn evaluate(&self, request: &Request) -> WafDecision {
+        let Self {
+            config, metrics, ..
+        } = self;
+        if self.is_path_exempt(request.get_path()) {
+            let _: u64 = metrics.exempt_total.fetch_add(1, Ordering::Relaxed);
+            return WafDecision {
+                action: WafAction::Exempt,
+                matched: None,
+            };
+        }
+        let _: u64 = metrics.inspected_total.fetch_add(1, Ordering::Relaxed);
+        let Some(hit) = self.find_first_match(request) else {
+            return WafDecision {
+                action: WafAction::Allow,
+                matched: None,
+            };
+        };
+        match config.get_mode() {
+            WafMode::Block => {
+                let _: u64 = metrics.blocked_total.fetch_add(1, Ordering::Relaxed);
+                WafDecision {
+                    action: WafAction::Block,
+                    matched: Some(hit),
+                }
+            }
+            WafMode::Monitor => {
+                let _: u64 = metrics.monitored_total.fetch_add(1, Ordering::Relaxed);
+                WafDecision {
+                    action: WafAction::Monitor,
+                    matched: Some(hit),
+                }
+            }
+        }
+    }
+
+    /// Stores `waf_match` inside `ctx` attributes under [`ATTR_WAF_MATCH`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `WafMatch` - Match metadata to attach.
+    #[inline]
+    pub fn put_match(ctx: &mut Context, waf_match: WafMatch) {
+        let _: Option<ArcAnySendSync> = ctx
+            .get_mut_attributes()
+            .insert(ATTR_WAF_MATCH.to_owned(), Arc::new(waf_match));
+    }
+
+    /// Retrieves a previously recorded [`WafMatch`] from `ctx` attributes, if any.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<WafMatch>` - Cloned match metadata when a WAF rule fired.
+    #[inline]
+    pub fn get_match(ctx: &Context) -> Option<WafMatch> {
+        ctx.get_attributes()
+            .get(ATTR_WAF_MATCH)
+            .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<WafMatch>().cloned())
+    }
+
+    /// Sends the configured rejection response using prebuilt wire bytes on HTTP/1.1 or framed response on HTTP/2/HTTP/3.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
+        let Self {
+            config,
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        if ctx.get_request().get_version().is_http1_1() {
+            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            return;
+        }
+        ctx.get_mut_response()
+            .set_status_code(config.get_reject_status().code())
+            .set_header(CONTENT_TYPE, config.get_reject_content_type())
+            .set_body(config.get_reject_body().clone());
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
+}
+
+/// Process-wide singleton management for [`WafPlugin`].
+impl WafPlugin {
+    /// Initializes `slot` once with a compiled [`WafEngine`] for `config`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&OnceLock<Self>` - Target initialization slot.
+    /// - `WafConfig` - WAF configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&Self` - Reference to the initialized plugin instance.
+    pub fn init_in(slot: &OnceLock<Self>, config: WafConfig) -> &Self {
+        slot.get_or_init(|| Self {
+            engine: Arc::new(WafEngine::new(config)),
+        })
+    }
+
+    /// Initializes the global [`WafPlugin`] singleton once before server startup.
+    ///
+    /// # Arguments
+    ///
+    /// - `WafConfig` - WAF configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static Self` - Reference to the process-wide plugin instance.
+    pub fn init(config: WafConfig) -> &'static Self {
+        Self::init_in(&GLOBAL_WAF_PLUGIN, config)
+    }
+
+    /// Returns the initialized global [`WafPlugin`], or `None` if unconfigured.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Reference to the global plugin if initialized.
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        GLOBAL_WAF_PLUGIN.get()
+    }
+
+    /// Returns the shared [`WafEngine`] owned by this plugin.
+    ///
+    /// # Returns
+    ///
+    /// - `&Arc<WafEngine>` - Compiled WAF engine.
+    #[inline(always)]
+    pub fn get_engine(&self) -> &Arc<WafEngine> {
+        let Self { engine } = self;
+        engine
+    }
+
+    /// Captures a telemetry snapshot from the global [`WafPlugin`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<WafMetricsSnapshot>` - Counter snapshot when initialized.
+    #[inline]
+    pub fn metrics() -> Option<WafMetricsSnapshot> {
+        Self::get().map(|plugin: &Self| plugin.get_engine().metrics())
+    }
+}
+
+/// Implements [`ServerHook`] for [`WafHook`].
+impl ServerHook for WafHook {
+    /// Constructs a per-request [`WafHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Synchronously evaluates clean, exempt, unconfigured, or monitored requests without async futures.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when admitted/exempt/monitored/unconfigured; `None` when blocked.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = WafPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let decision: WafDecision = plugin.get_engine().evaluate(ctx.get_request());
+        let action: WafAction = decision.get_action();
+        let WafDecision { matched, .. } = decision;
+        if let Some(hit) = matched {
+            WafEngine::put_match(ctx, hit);
+        }
+        if action == WafAction::Block {
+            mark_waf_rejected(ctx);
+            return None;
+        }
+        Some(Status::Continue)
+    }
+
+    /// Flushes a blocked WAF response or evaluates direct hook invocations.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` after sending the rejection response; `Status::Continue` otherwise.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = WafPlugin::get() else {
+            return Status::Continue;
+        };
+        let engine: &WafEngine = plugin.get_engine();
+        if take_waf_rejected(ctx) {
+            engine.send_reject(stream, ctx).await;
+            return Status::Reject;
+        }
+        let decision: WafDecision = engine.evaluate(ctx.get_request());
+        let action: WafAction = decision.get_action();
+        let WafDecision { matched, .. } = decision;
+        if let Some(hit) = matched {
+            WafEngine::put_match(ctx, hit);
+        }
+        if action == WafAction::Block {
+            engine.send_reject(stream, ctx).await;
+            return Status::Reject;
+        }
+        Status::Continue
+    }
+}

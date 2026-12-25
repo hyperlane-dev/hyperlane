@@ -549,3 +549,17 @@ async fn test_rate_limit_extractors_plugin_slots_and_hook_lifecycle() {
     let _: RateLimitDecision = cap_store.check("k2");
     cap_store.inner.purging.store(false, Ordering::Relaxed);
 }
+
+#[test]
+fn test_rate_limit_indexed_exempt_paths() {
+    let slot: OnceLock<RateLimitPlugin> = OnceLock::new();
+    let plugin: &RateLimitPlugin = RateLimitPlugin::init_in(
+        &slot,
+        RateLimitPolicy::new(5, 10_000).with_exempt_paths(["/h1", "/h2", "/h3", "/h4", "/h5"]),
+    );
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request().set_path("/h5".to_owned());
+    assert!(plugin.is_path_exempt(&ctx));
+    ctx.get_mut_request().set_path("/api".to_owned());
+    assert!(!plugin.is_path_exempt(&ctx));
+}

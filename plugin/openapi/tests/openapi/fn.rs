@@ -403,4 +403,73 @@ async fn test_openapi_plugin_request_paths_and_global_hook() {
             .await,
         Status::Continue
     );
+    let mut head_spec_ctx: Context = Context::default();
+    head_spec_ctx.get_mut_request().set_method(Method::Head);
+    head_spec_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    assert_eq!(
+        global.handle_request(&mut stream, &mut head_spec_ctx).await,
+        Status::Reject
+    );
+    let head_spec_resp: String = read_available(&mut client).await;
+    assert!(head_spec_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(head_spec_resp.ends_with("\r\n\r\n"));
+    let mut head_docs_ctx: Context = Context::default();
+    head_docs_ctx.get_mut_request().set_method(Method::Head);
+    head_docs_ctx
+        .get_mut_request()
+        .set_path(DEFAULT_DOCS_PATH.to_owned());
+    assert_eq!(
+        global.handle_request(&mut stream, &mut head_docs_ctx).await,
+        Status::Reject
+    );
+    let head_docs_resp: String = read_available(&mut client).await;
+    assert!(head_docs_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(head_docs_resp.ends_with("\r\n\r\n"));
+    let mut h2_spec_200_ctx: Context = Context::default();
+    h2_spec_200_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http2)
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    assert_eq!(
+        global
+            .handle_request(&mut stream, &mut h2_spec_200_ctx)
+            .await,
+        Status::Reject
+    );
+    let h2_spec_200_resp: String = read_available(&mut client).await;
+    assert!(h2_spec_200_resp.contains("3.1.0"));
+    let mut h2_spec_304_ctx: Context = Context::default();
+    h2_spec_304_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http2)
+        .set_path(DEFAULT_SPEC_PATH.to_owned());
+    set_req_headers(
+        h2_spec_304_ctx.get_mut_request(),
+        IF_NONE_MATCH,
+        &[global.get_spec_etag()],
+    );
+    assert_eq!(
+        global
+            .handle_request(&mut stream, &mut h2_spec_304_ctx)
+            .await,
+        Status::Reject
+    );
+    let h2_spec_304_resp: String = read_available(&mut client).await;
+    assert!(h2_spec_304_resp.starts_with("HTTP/1.1 304 Not Modified"));
+    let mut h2_docs_ctx: Context = Context::default();
+    h2_docs_ctx
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_version(HttpVersion::Http2)
+        .set_path(DEFAULT_DOCS_PATH.to_owned());
+    assert_eq!(
+        global.handle_request(&mut stream, &mut h2_docs_ctx).await,
+        Status::Reject
+    );
+    let h2_docs_resp: String = read_available(&mut client).await;
+    assert!(h2_docs_resp.contains("text/html"));
 }

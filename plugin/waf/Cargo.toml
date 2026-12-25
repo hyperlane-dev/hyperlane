@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-waf"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """A zero-allocation compiled Aho-Corasick flat-table DFA Web Application Firewall plugin for the Hyperlane framework with alphabet-compressed L1-resident state tables, streaming URL-decoded inspection, built-in SQLi/XSS/LFI/CMDi/SSRF/XXE/scanner rules, Monitor/Block modes, lock-free atomic metrics, and prebuilt 403 wire responses."""
+keywords = ["http", "waf", "security", "aho-corasick", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

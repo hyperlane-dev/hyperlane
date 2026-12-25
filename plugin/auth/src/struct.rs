@@ -134,6 +134,8 @@ pub struct ApiKeyAuthenticator {
     pub(crate) header_name: String,
     /// Registered `(api_key, subject, roles)` records scanned with constant-time comparison.
     pub(crate) entries: Vec<(Vec<u8>, String, Vec<String>)>,
+    /// O(1) SHA-256 digest index mapping key hashes to `entries` positions when key count exceeds [`API_KEY_INDEX_THRESHOLD`].
+    pub(crate) key_index: HashMapXxHash3_64<[u8; 32], usize>,
 }
 
 /// Built-in [`Authenticator`] validating `Authorization: Basic <base64>` credentials.

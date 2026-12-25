@@ -463,7 +463,7 @@ impl OpenApiPlugin {
             .set_header(CONTENT_TYPE, CONTENT_TYPE_JSON)
             .set_header(ETAG, spec_etag.clone())
             .set_header(CACHE_CONTROL, config.get_cache_control())
-            .set_body(spec_json);
+            .set_body(spec_json.clone());
         let spec_wire: Vec<u8> = spec_resp.build();
         let mut not_mod_resp: Response = Response::default();
         not_mod_resp
@@ -471,21 +471,24 @@ impl OpenApiPlugin {
             .set_header(ETAG, spec_etag.clone())
             .set_header(CACHE_CONTROL, config.get_cache_control());
         let spec_not_modified_wire: Vec<u8> = not_mod_resp.build();
-        let docs_html: String = render_docs_html(
+        let docs_html: Vec<u8> = render_docs_html(
             config.get_spec().get_info().get_title(),
             config.get_spec().get_info().get_version(),
             config.get_spec_path(),
-        );
+        )
+        .into_bytes();
         let mut docs_resp: Response = Response::default();
         docs_resp
             .set_status_code(HttpStatus::Ok.code())
             .set_header(CONTENT_TYPE, CONTENT_TYPE_HTML)
             .set_header(CACHE_CONTROL, config.get_cache_control())
-            .set_body(docs_html.into_bytes());
+            .set_body(docs_html.clone());
         let docs_wire: Vec<u8> = docs_resp.build();
         Self {
             config,
             spec_etag,
+            spec_json,
+            docs_html,
             spec_wire,
             spec_not_modified_wire,
             docs_wire,
@@ -548,6 +551,59 @@ impl OpenApiPlugin {
         docs_wire
     }
 
+    /// Sends the selected OpenAPI response using prebuilt wire bytes on HTTP/1.1 or protocol-framed context response for `HEAD` and HTTP/2/HTTP/3.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    /// - `u8` - Selected OpenAPI wire response kind.
+    async fn send_wire_kind(&self, stream: &mut Stream, ctx: &mut Context, wire_kind: u8) {
+        let Self {
+            config,
+            spec_etag,
+            spec_json,
+            docs_html,
+            spec_wire,
+            spec_not_modified_wire,
+            docs_wire,
+        } = self;
+        let is_head: bool = ctx.get_request().get_method().is_head();
+        if ctx.get_request().get_version().is_http1_1()
+            && (!is_head || wire_kind == OPENAPI_WIRE_SPEC_304)
+        {
+            let wire: &[u8] = match wire_kind {
+                OPENAPI_WIRE_SPEC_304 => spec_not_modified_wire,
+                OPENAPI_WIRE_DOCS_200 => docs_wire,
+                _ => spec_wire,
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return;
+        }
+        let resp: &mut Response = ctx.get_mut_response();
+        match wire_kind {
+            OPENAPI_WIRE_SPEC_304 => {
+                resp.set_status_code(HttpStatus::NotModified.code())
+                    .set_header(ETAG, spec_etag.clone())
+                    .set_header(CACHE_CONTROL, config.get_cache_control());
+            }
+            OPENAPI_WIRE_DOCS_200 => {
+                resp.set_status_code(HttpStatus::Ok.code())
+                    .set_header(CONTENT_TYPE, CONTENT_TYPE_HTML)
+                    .set_header(CACHE_CONTROL, config.get_cache_control())
+                    .set_body(docs_html.clone());
+            }
+            _ => {
+                resp.set_status_code(HttpStatus::Ok.code())
+                    .set_header(CONTENT_TYPE, CONTENT_TYPE_JSON)
+                    .set_header(ETAG, spec_etag.clone())
+                    .set_header(CACHE_CONTROL, config.get_cache_control())
+                    .set_body(spec_json.clone());
+            }
+        }
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
+
     /// Evaluates whether a request matches an OpenAPI endpoint and stashes its wire selector synchronously.
     ///
     /// # Arguments
@@ -597,41 +653,32 @@ impl OpenApiPlugin {
     /// - `Status` - `Status::Continue` on unmatched routes; `Status::Reject` after sending OpenAPI output.
     #[inline(always)]
     pub(crate) async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        let Self {
-            config,
-            spec_etag,
-            spec_wire,
-            spec_not_modified_wire,
-            docs_wire,
-            ..
-        } = self;
         if let Some(wire_kind) = take_openapi_wire_kind(ctx) {
-            let wire: &[u8] = match wire_kind {
-                OPENAPI_WIRE_SPEC_304 => spec_not_modified_wire,
-                OPENAPI_WIRE_DOCS_200 => docs_wire,
-                _ => spec_wire,
-            };
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            self.send_wire_kind(stream, ctx, wire_kind).await;
             return Status::Reject;
         }
+        let Self {
+            config, spec_etag, ..
+        } = self;
         let method: &Method = ctx.get_request().get_method();
         if !method.is_get() && !method.is_head() {
             return Status::Continue;
         }
         let path: &str = ctx.get_request().get_path();
         if path == config.get_spec_path().as_str() {
-            let wire: &[u8] = if matches_spec_etag(ctx.get_request(), spec_etag) {
-                spec_not_modified_wire
+            let wire_kind: u8 = if matches_spec_etag(ctx.get_request(), spec_etag) {
+                OPENAPI_WIRE_SPEC_304
             } else {
-                spec_wire
+                OPENAPI_WIRE_SPEC_200
             };
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            self.send_wire_kind(stream, ctx, wire_kind).await;
             return Status::Reject;
         }
         if let Some(docs_path) = config.try_get_docs_path()
             && path == docs_path.as_str()
         {
-            let _: Result<(), ResponseError> = stream.try_send(docs_wire).await;
+            self.send_wire_kind(stream, ctx, OPENAPI_WIRE_DOCS_200)
+                .await;
             return Status::Reject;
         }
         Status::Continue

@@ -82,7 +82,8 @@ fn gzip_reserve_hint(input_len: usize) -> usize {
 
 /// Appends a Gzip-compressed representation of `data` directly into `out`.
 ///
-/// Reuses `out`'s existing capacity and the thread-local raw DEFLATE compressor state.
+/// Uses a thread-local `flate2::Compress::new_gzip` state for single-pass fused CRC32 + DEFLATE
+/// encoding without re-reading the input buffer.
 ///
 /// # Arguments
 ///
@@ -98,20 +99,24 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
     if out.capacity() - out.len() < reserve_hint {
         out.reserve(reserve_hint);
     }
-    out.extend_from_slice(&GZIP_DEFAULT_HEADER);
-    let mut crc: Crc = Crc::new();
-    crc.update(data);
-    deflate::compress_raw_into(data, out);
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    if data.len() <= GZIP_FAST_MAX_BYTES {
+        GZIP_FAST_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
+            let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
+            deflate::compress_with_state(&mut compressor, data, out);
+        });
+        return true;
+    }
+    GZIP_COMPRESSOR.with(|cell: &RefCell<flate2::Compress>| {
+        let mut compressor: RefMut<'_, flate2::Compress> = cell.borrow_mut();
+        deflate::compress_with_state(&mut compressor, data, out);
+    });
     true
 }
 
 /// Compresses the given data using Gzip compression.
 ///
-/// This function writes an RFC 1952 gzip header, compresses the payload using the thread-local
-/// reusable raw DEFLATE compressor, and appends the CRC32 and ISIZE trailer. If compression fails,
-/// an empty owned `Vec<u8>` is returned.
+/// Compresses the payload in a single fused CRC32 + DEFLATE pass via a thread-local reusable gzip
+/// compressor state.
 ///
 /// # Arguments
 ///
@@ -120,9 +125,7 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 ///
 /// # Returns
 ///
-/// - `Cow<'_, [u8]>` - The compressed data. If compression is successful, the
-///   compressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
-///   is returned.
+/// - `Cow<'_, [u8]>` - The compressed data as an owned `Vec<u8>`.
 pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let hint: usize = gzip_reserve_hint(data.len());
     let initial_capacity: usize = if data.len() <= 16_384 {
@@ -152,10 +155,10 @@ pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
 ///   decompressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
 ///   is returned.
 pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
-    if data.len() < GZIP_HEADER_LEN + GZIP_TRAILER_LEN {
+    let data_len: usize = data.len();
+    if data_len < GZIP_HEADER_LEN + GZIP_TRAILER_LEN {
         return Cow::Owned(Vec::new());
     }
-    let data_len: usize = data.len();
     let trailer_hint: usize = usize::try_from(u32::from_le_bytes([
         data[data_len - 4],
         data[data_len - 3],
@@ -170,7 +173,7 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
         trailer_hint
             .saturating_add(GZIP_HINT_HEADROOM)
             .min(buffer_size.max(GZIP_HINT_DIRECT_CAP))
-            .min(MAX_DECOMPRESSED_BYTES + 1)
+            .min(MAX_DECOMPRESSED_BYTES.saturating_add(1))
     } else {
         data_len
             .saturating_mul(4)
@@ -184,9 +187,11 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
             return Cow::Owned(Vec::new());
         };
         let member_out_start: usize = decompressed_data.len();
-        let Some(consumed) =
-            deflate::decompress_raw_into(&data[deflate_start..], &mut decompressed_data)
-        else {
+        let Some(consumed) = deflate::decompress_raw_into_bounded(
+            &data[deflate_start..],
+            &mut decompressed_data,
+            MAX_DECOMPRESSED_BYTES,
+        ) else {
             return Cow::Owned(Vec::new());
         };
         let trailer_start: usize = deflate_start + consumed;

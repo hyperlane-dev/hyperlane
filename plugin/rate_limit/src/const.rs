@@ -22,6 +22,9 @@ pub const DEFAULT_RATE_LIMIT_MAX_KEYS: usize = 65_536;
 /// Number of independent lock-striped shards (`64`, power of two).
 pub(crate) const RATE_LIMIT_SHARD_COUNT: usize = 64;
 
+/// Maximum exempt-path count scanned linearly before indexing into a hash set.
+pub(crate) const EXEMPT_PATH_SET_THRESHOLD: usize = 4;
+
 /// Nanoseconds per millisecond conversion factor.
 pub(crate) const NANOS_PER_MS: u64 = 1_000_000;
 

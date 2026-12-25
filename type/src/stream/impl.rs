@@ -515,7 +515,57 @@ impl Stream {
         } = self;
         let result: Result<(), io::Error> = stream.write_all(write_buffer).await;
         write_buffer.clear();
+        if write_buffer.capacity() > MAX_RETAINED_WRITE_BUFFER_CAPACITY {
+            write_buffer.shrink_to(DEFAULT_RETAINED_WRITE_BUFFER_CAPACITY);
+        }
         result
+    }
+
+    /// Writes a serialized head stored in `write_buffer` followed by `body` using vectored I/O.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Uncompressed response body bytes transmitted directly without copying.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Ok once both head and body are fully written.
+    async fn write_vectored_head_and_body(&mut self, body: &[u8]) -> Result<(), ResponseError> {
+        let Self {
+            stream,
+            write_buffer,
+            ..
+        } = self;
+        let head_len: usize = write_buffer.len();
+        let total_len: usize = head_len + body.len();
+        let mut written_total: usize = 0;
+        let result: io::Result<()> = future::poll_fn(|cx: &mut Context<'_>| {
+            while written_total < total_len {
+                let poll: Poll<io::Result<usize>> = if written_total < head_len {
+                    let slices: [IoSlice<'_>; 2] = [
+                        IoSlice::new(&write_buffer[written_total..]),
+                        IoSlice::new(body),
+                    ];
+                    Pin::new(&mut **stream).poll_write_vectored(cx, &slices)
+                } else {
+                    Pin::new(&mut **stream).poll_write(cx, &body[written_total - head_len..])
+                };
+                match poll {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::from(ErrorKind::WriteZero)));
+                    }
+                    Poll::Ready(Ok(written)) => {
+                        written_total += written;
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await;
+        write_buffer.clear();
+        Ok(result?)
     }
 
     /// Flushes any coalesced outbound bytes accumulated during HTTP pipelining.
@@ -1493,8 +1543,16 @@ impl Stream {
                 return Ok(res?);
             }
         }
-        response.build_into(self.get_mut_write_buffer());
         let has_pipelined: bool = self.get_leftover_start() < self.get_leftover_end();
+        if !has_pipelined
+            && self.get_write_buffer().is_empty()
+            && response.get_body().len() >= VECTORED_BODY_THRESHOLD
+            && self.get_stream().is_write_vectored()
+            && response.try_build_head_for_vectored(self.get_mut_write_buffer())
+        {
+            return self.write_vectored_head_and_body(response.get_body()).await;
+        }
+        response.build_into(self.get_mut_write_buffer());
         if has_pipelined && self.get_write_buffer().len() < PIPELINED_WRITE_FLUSH_THRESHOLD {
             return Ok(());
         }

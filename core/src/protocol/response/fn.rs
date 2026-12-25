@@ -131,36 +131,22 @@ pub(crate) fn find_head_end(buffer: &[u8]) -> Option<usize> {
 /// - `Option<usize>` - Index of the first `\n` byte, if present.
 #[inline(always)]
 fn find_lf_offset(bytes: &[u8]) -> Option<usize> {
-    let len: usize = bytes.len();
     let mut index: usize = 0;
-    while index + 8 <= len {
-        let word: u64 = u64::from_ne_bytes([
-            bytes[index],
-            bytes[index + 1],
-            bytes[index + 2],
-            bytes[index + 3],
-            bytes[index + 4],
-            bytes[index + 5],
-            bytes[index + 6],
-            bytes[index + 7],
-        ]);
+    let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for &block in chunks {
+        let word: u64 = u64::from_le_bytes(block);
         let xored: u64 = word ^ PROTOCOL_SWAR_LF_MASK;
         let has_match: u64 =
             xored.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored & PROTOCOL_SWAR_HI_BITS;
         if has_match != 0 {
-            #[cfg(target_endian = "little")]
-            let bit_index: usize = has_match.trailing_zeros() as usize;
-            #[cfg(target_endian = "big")]
-            let bit_index: usize = has_match.leading_zeros() as usize;
-            return Some(index + (bit_index >> 3));
+            return Some(index + ((has_match.trailing_zeros() as usize) >> 3));
         }
         index += 8;
     }
-    while index < len {
-        if bytes[index] == LF_U8 {
-            return Some(index);
+    for (offset, &byte) in tail.iter().enumerate() {
+        if byte == LF_U8 {
+            return Some(index + offset);
         }
-        index += 1;
     }
     None
 }

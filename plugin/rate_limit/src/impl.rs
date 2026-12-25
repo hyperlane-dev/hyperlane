@@ -914,6 +914,19 @@ impl KeyExtractor for PathAndIpKeyExtractor {
 
 /// Inherent implementation of [`RateLimitPlugin`].
 impl RateLimitPlugin {
+    /// Builds an optional O(1) lookup set when exempt path count exceeds [`EXEMPT_PATH_SET_THRESHOLD`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&[String]` - Configured exempt paths.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<HashSet<String>>` - Hash set for large lists, or `None` for small linear lists.
+    fn build_exempt_path_set(paths: &[String]) -> Option<HashSet<String>> {
+        (paths.len() > EXEMPT_PATH_SET_THRESHOLD).then(|| paths.iter().cloned().collect())
+    }
+
     /// Initializes `slot` once with the default 64-shard limiter and client-IP extractor.
     ///
     /// # Arguments
@@ -933,6 +946,8 @@ impl RateLimitPlugin {
         };
         let preformatted_limit: String = expected_limit.to_string();
         let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
+        let exempt_path_set: Option<HashSet<String>> =
+            Self::build_exempt_path_set(policy.get_exempt_paths());
         slot.get_or_init(|| Self {
             policy,
             store,
@@ -940,6 +955,7 @@ impl RateLimitPlugin {
             preformatted_limit,
             expected_limit,
             key_extractor,
+            exempt_path_set,
         })
     }
 
@@ -966,6 +982,8 @@ impl RateLimitPlugin {
             RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
         };
         let preformatted_limit: String = expected_limit.to_string();
+        let exempt_path_set: Option<HashSet<String>> =
+            Self::build_exempt_path_set(policy.get_exempt_paths());
         slot.get_or_init(|| Self {
             policy,
             store,
@@ -973,6 +991,7 @@ impl RateLimitPlugin {
             preformatted_limit,
             expected_limit,
             key_extractor,
+            exempt_path_set,
         })
     }
 
@@ -1092,7 +1111,15 @@ impl RateLimitPlugin {
     /// - `bool` - `true` when the request path bypasses rate limiting.
     #[inline(always)]
     pub(crate) fn is_path_exempt(&self, ctx: &Context) -> bool {
-        let exempt_paths: &Vec<String> = self.get_policy().get_exempt_paths();
+        let Self {
+            policy,
+            exempt_path_set,
+            ..
+        } = self;
+        if let Some(set) = exempt_path_set {
+            return set.contains(ctx.get_request().get_path());
+        }
+        let exempt_paths: &Vec<String> = policy.get_exempt_paths();
         !exempt_paths.is_empty() && {
             let path: &str = ctx.get_request().get_path();
             exempt_paths.iter().any(|exempt: &String| exempt == path)
@@ -1118,6 +1145,7 @@ impl RateLimitPlugin {
             preformatted_limit,
             expected_limit,
             key_extractor,
+            ..
         } = self;
         let decision: RateLimitDecision = if let Some(limiter) = fast_store {
             let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];

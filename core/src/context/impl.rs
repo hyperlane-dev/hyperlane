@@ -364,8 +364,11 @@ impl Context {
         let stored: &mut Option<String> = &mut self.original_target;
         match stored {
             Some(existing) => {
-                existing.clear();
-                existing.push_str(target.as_ref());
+                let target_ref: &str = target.as_ref();
+                if existing.as_str() != target_ref {
+                    existing.clear();
+                    existing.push_str(target_ref);
+                }
             }
             None => {
                 *stored = Some(target.into());

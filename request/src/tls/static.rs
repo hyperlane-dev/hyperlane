@@ -7,4 +7,4 @@ pub(crate) static DEFAULT_H1_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock:
 pub(crate) static DEFAULT_H2_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
 /// Bounded cache of custom-CA TLS client configurations keyed by `(root_fingerprint, enable_h2)`.
-pub(crate) static CUSTOM_TLS_CONFIG_CACHE: OnceLock<Mutex<CustomTlsConfigMap>> = OnceLock::new();
+pub(crate) static CUSTOM_TLS_CONFIG_CACHE: OnceLock<RwLock<CustomTlsConfigMap>> = OnceLock::new();

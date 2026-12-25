@@ -384,10 +384,11 @@ pub(crate) fn validate_component_name(component_name: &str) -> Result<(), Templa
 ///
 /// - `Result<(), io::Error>` - Success or error
 pub(crate) async fn format_generated_path(path: &Path) -> Result<(), io::Error> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_rs_files(path, &mut files)?;
+    files.sort();
     let mut cmd: Command = Command::new(CARGO_FMT_PROGRAM);
-    cmd.arg("fmt");
-    cmd.arg("--");
-    cmd.arg(path);
+    cmd.arg(FMT_ARG_FMT).arg(FMT_ARG_DOUBLE_DASH).args(&files);
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     cmd.status().await?;
     Ok(())

@@ -1278,6 +1278,7 @@ impl ApiKeyAuthenticator {
         Self {
             header_name: header_name.into().to_ascii_lowercase(),
             entries: Vec::new(),
+            key_index: HashMapXxHash3_64Factory::hash_map_xx_hash3_64(),
         }
     }
 
@@ -1299,9 +1300,15 @@ impl ApiKeyAuthenticator {
         I: IntoIterator<Item = R>,
         R: Into<String>,
     {
-        let Self { entries, .. } = &mut self;
+        let Self {
+            entries, key_index, ..
+        } = &mut self;
+        let key_bytes: Vec<u8> = api_key.into().into_bytes();
+        let idx: usize = entries.len();
+        let digest: [u8; 32] = JwtCodec::sha256(&key_bytes);
+        key_index.insert(digest, idx);
         entries.push((
-            api_key.into().into_bytes(),
+            key_bytes,
             subject.into(),
             roles.into_iter().map(Into::into).collect(),
         ));
@@ -1358,17 +1365,24 @@ impl ApiKeyAuthenticator {
         let Self {
             header_name,
             entries,
+            key_index,
         } = self;
         match request_header_back(ctx.get_request(), header_name) {
             None => Err(AuthError::MissingCredentials),
             Some(candidate) => {
                 let candidate_bytes: &[u8] = candidate.trim().as_bytes();
-                let mut matched_idx: Option<usize> = None;
-                for (idx, (secret, _, _)) in entries.iter().enumerate() {
-                    if JwtCodec::constant_time_eq(candidate_bytes, secret) {
-                        matched_idx = Some(idx);
+                let matched_idx: Option<usize> = if entries.len() > API_KEY_INDEX_THRESHOLD {
+                    let digest: [u8; 32] = JwtCodec::sha256(candidate_bytes);
+                    key_index.get(&digest).copied()
+                } else {
+                    let mut found: Option<usize> = None;
+                    for (idx, (secret, _, _)) in entries.iter().enumerate() {
+                        if JwtCodec::constant_time_eq(candidate_bytes, secret) {
+                            found = Some(idx);
+                        }
                     }
-                }
+                    found
+                };
                 match matched_idx {
                     Some(idx) => {
                         let (_, subject, roles): &(Vec<u8>, String, Vec<String>) = &entries[idx];
@@ -1882,6 +1896,48 @@ impl AuthPlugin {
             .remove(ATTR_AUTH_REJECT_MAP_KEY)
             .and_then(|raw: ArcAnySendSync| raw.downcast_ref::<AuthRejectKind>().copied())
     }
+
+    /// Sends a `401` or `403` rejection using prebuilt wire bytes on HTTP/1.1 or framed response on HTTP/2/HTTP/3.
+    ///
+    /// # Arguments
+    ///
+    /// - `AuthRejectKind` - Rejection status category (`401` or `403`).
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    pub(crate) async fn send_reject(
+        &self,
+        kind: AuthRejectKind,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) {
+        let Self {
+            config,
+            prebuilt_401_wire,
+            prebuilt_403_wire,
+            ..
+        } = self;
+        if ctx.get_request().get_version().is_http1_1() {
+            let wire: &[u8] = match kind {
+                AuthRejectKind::Forbidden => prebuilt_403_wire,
+                AuthRejectKind::Unauthorized => prebuilt_401_wire,
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return;
+        }
+        let resp: &mut Response = ctx.get_mut_response();
+        match kind {
+            AuthRejectKind::Forbidden => {
+                resp.set_status_code(HttpStatus::Forbidden.code())
+                    .set_body(Vec::new());
+            }
+            AuthRejectKind::Unauthorized => {
+                resp.set_status_code(HttpStatus::Unauthorized.code())
+                    .set_header(WWW_AUTHENTICATE, config.get_www_authenticate())
+                    .set_body(Vec::new());
+            }
+        }
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
 }
 
 /// Inherent hook execution helpers for [`AuthHook`].
@@ -1940,11 +1996,7 @@ impl AuthHook {
         ctx: &mut Context,
     ) -> Status {
         if let Some(reject_kind) = AuthPlugin::take_stashed_reject(ctx) {
-            let wire: &[u8] = match reject_kind {
-                AuthRejectKind::Forbidden => &plugin.prebuilt_403_wire,
-                AuthRejectKind::Unauthorized => &plugin.prebuilt_401_wire,
-            };
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            plugin.send_reject(reject_kind, stream, ctx).await;
             return Status::Reject;
         }
         let path: &str = ctx.get_request().get_path();
@@ -1960,19 +2012,24 @@ impl AuthHook {
         match auth_result {
             Ok(principal) => {
                 if !plugin.is_authorized(&principal) {
-                    let _: Result<(), ResponseError> =
-                        stream.try_send(&plugin.prebuilt_403_wire).await;
+                    plugin
+                        .send_reject(AuthRejectKind::Forbidden, stream, ctx)
+                        .await;
                     return Status::Reject;
                 }
                 AuthPlugin::put_principal(ctx, principal);
                 Status::Continue
             }
             Err(AuthError::Forbidden) => {
-                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_403_wire).await;
+                plugin
+                    .send_reject(AuthRejectKind::Forbidden, stream, ctx)
+                    .await;
                 Status::Reject
             }
             Err(_) => {
-                let _: Result<(), ResponseError> = stream.try_send(&plugin.prebuilt_401_wire).await;
+                plugin
+                    .send_reject(AuthRejectKind::Unauthorized, stream, ctx)
+                    .await;
                 Status::Reject
             }
         }

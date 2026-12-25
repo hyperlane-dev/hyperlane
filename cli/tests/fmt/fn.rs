@@ -13,6 +13,19 @@ fn test_format_hyperlane_attributes_is_idempotent() {
         HyperlaneFormatter::format_hyperlane_attributes_in_source(&once);
     assert_eq!(hits2, 0);
     assert_eq!(once, twice);
+    assert!(
+        HYPERLANE_ATTR_NAMES
+            .windows(2)
+            .all(|w: &[&str]| w[0] < w[1])
+    );
+    let modern: &str = "#[openapi( summary = \"List\" , tag = \"users\" )]\n#[prologue_hooks( A , B )]\nfn modern() {}\n";
+    let (modern_out, modern_hits): (String, usize) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_source(modern);
+    assert_eq!(modern_hits, 2);
+    assert_eq!(
+        modern_out,
+        "#[openapi(summary = \"List\", tag = \"users\")]\n#[prologue_hooks(A, B)]\nfn modern() {}\n"
+    );
 }
 
 #[tokio::test]

@@ -119,6 +119,9 @@ pub(crate) const H3_INTERNAL_ERROR: u32 = 0x0102;
 /// HTTP/3 `H3_STREAM_CREATION_ERROR` application error code (RFC 9114 §8.1).
 pub(crate) const H3_STREAM_CREATION_ERROR: u32 = 0x0103;
 
+/// Maximum number of reusable HTTP/3 stream slots cached locally per connection.
+pub(crate) const H3_CONN_CACHED_SLOTS: usize = 16;
+
 /// HTTP/3 `H3_CLOSED_CRITICAL_STREAM` application error code (RFC 9114 §8.1).
 pub(crate) const H3_CLOSED_CRITICAL_STREAM: u32 = 0x0104;
 

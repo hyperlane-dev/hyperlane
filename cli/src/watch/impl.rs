@@ -30,8 +30,6 @@ impl WatchRunner {
             .watch(&src_path, RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
         log::info!("Watching src/ for changes...");
-        let mut debounce: Interval = interval(Duration::from_millis(500));
-        debounce.tick().await;
         loop {
             let _: Result<(), RecvError> = rx.changed().await;
             let Some(event) = rx.borrow().clone() else {
@@ -45,7 +43,6 @@ impl WatchRunner {
                 continue;
             }
             log::warn!("File change detected: {}", event.paths[0].display());
-            debounce.reset();
             sleep(Duration::from_millis(300)).await;
             stop_cargo_run(active_child).await;
             active_child = spawn_cargo_run()?;

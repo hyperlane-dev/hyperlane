@@ -5,7 +5,6 @@ pub(crate) const TARGET_SPOOF_VALUE: &str = "/untrusted?fake=1";
 pub(crate) const TARGET_TEMP_ATTRIBUTE: &str = "request-local-marker";
 pub(crate) const TARGET_REWRITTEN_PATH: &str = "/rewritten";
 pub(crate) const TRAILING_QUESTION_TARGET: &str = "/target?";
-
 pub(crate) const TARGET_CASES: [(&str, &str); 8] = [
     ("duplicate keys", "/target?a=1&b=2&a=3"),
     ("bare flag", "/target?flag"),

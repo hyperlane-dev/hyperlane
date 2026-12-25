@@ -9,7 +9,7 @@ use std::{
 
 use {
     hyperlane::{
-        RequestConfig,
+        HttpVersion, RequestConfig,
         tokio::{
             self,
             net::{TcpListener, TcpStream},

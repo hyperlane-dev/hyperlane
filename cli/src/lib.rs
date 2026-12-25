@@ -19,6 +19,8 @@ pub use {
     command::*, config::*, fmt::*, help::*, logger::*, new::*, template::*, version::*, watch::*,
 };
 
+pub(crate) use fmt::{FMT_ARG_DOUBLE_DASH, FMT_ARG_FMT, collect_rs_files};
+
 pub(crate) use std::{
     env::args,
     ffi::OsStr,
@@ -43,6 +45,6 @@ pub(crate) use {
         signal::ctrl_c,
         sync::watch::{Receiver, Sender, channel, error::RecvError, error::SendError},
         task::{JoinHandle, spawn},
-        time::{Duration, Interval, interval, sleep},
+        time::{Duration, sleep},
     },
 };

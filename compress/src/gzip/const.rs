@@ -4,9 +4,17 @@ pub(crate) const GZIP_HEADER_LEN: usize = 10;
 /// Length in bytes of the RFC 1952 gzip member trailer (CRC32 + ISIZE).
 pub(crate) const GZIP_TRAILER_LEN: usize = 8;
 
-/// Default RFC 1952 gzip header matching `flate2::GzBuilder::new()`.
-pub(crate) const GZIP_DEFAULT_HEADER: [u8; GZIP_HEADER_LEN] =
-    [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
+/// Fast gzip compression level for typical HTTP response payloads.
+pub(crate) const GZIP_FAST_LEVEL: u32 = 1;
+
+/// Maximum payload size in bytes that uses the fast gzip level.
+pub(crate) const GZIP_FAST_MAX_BYTES: usize = 256 * 1024;
+
+/// Default gzip compression level for large payloads requiring higher density.
+pub(crate) const GZIP_DEFAULT_LEVEL: u32 = 4;
+
+/// Standard RFC 1952 DEFLATE window size in bits (`32 KiB`).
+pub(crate) const GZIP_WINDOW_BITS: u8 = 15;
 
 /// First RFC 1952 magic identification byte.
 pub(crate) const GZIP_ID1: u8 = 0x1f;

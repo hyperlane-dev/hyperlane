@@ -338,7 +338,7 @@ pub(crate) fn verify_csrf_token_with_key(pre: &HmacSha256Key, token: &str) -> bo
     SecurityPlugin::constant_time_eq(provided_sig.as_bytes(), &expected_sig)
 }
 
-/// Checks whether `bytes` starts with `%2e` or `%2E` at offset `idx`.
+/// Checks whether `bytes` starts with `%2e`, `%2E`, `%252e`, or `%252E` at offset `idx`.
 ///
 /// # Arguments
 ///
@@ -347,13 +347,44 @@ pub(crate) fn verify_csrf_token_with_key(pre: &HmacSha256Key, token: &str) -> bo
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `%2e`/`%2E` starts at `idx`.
+/// - `bool` - `true` when single- or double-encoded dot starts at `idx`.
 #[inline(always)]
 pub(crate) fn is_encoded_dot_at(bytes: &[u8], idx: usize) -> bool {
-    idx + 2 < bytes.len()
-        && bytes[idx] == BYTE_PERCENT
-        && bytes[idx + 1] == BYTE_TWO
-        && (bytes[idx + 2] == BYTE_LOWER_E || bytes[idx + 2] == BYTE_UPPER_E)
+    if idx + 2 >= bytes.len() || bytes[idx] != BYTE_PERCENT {
+        return false;
+    }
+    let b1: u8 = bytes[idx + 1];
+    let b2: u8 = bytes[idx + 2];
+    if b1 == BYTE_TWO && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E) {
+        return true;
+    }
+    idx + 4 < bytes.len()
+        && b1 == BYTE_TWO
+        && b2 == BYTE_FIVE
+        && bytes[idx + 3] == BYTE_TWO
+        && (bytes[idx + 4] == BYTE_LOWER_E || bytes[idx + 4] == BYTE_UPPER_E)
+}
+
+/// Checks whether two hex bytes at `idx..idx + 2` encode a NUL byte, backslash, or dot-traversal pair.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Path byte slice.
+/// - `usize` - Offset of the first hexadecimal digit (`idx + 1 < bytes.len()`).
+///
+/// # Returns
+///
+/// - `bool` - `true` when a suspicious percent-encoded sequence is detected.
+#[inline(always)]
+pub(crate) fn is_encoded_traversal_tail(bytes: &[u8], idx: usize) -> bool {
+    let b1: u8 = bytes[idx];
+    let b2: u8 = bytes[idx + 1];
+    (b1 == BYTE_ZERO && b2 == BYTE_ZERO)
+        || (b1 == BYTE_FIVE && (b2 == BYTE_LOWER_C || b2 == BYTE_UPPER_C))
+        || (b1 == BYTE_TWO
+            && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E)
+            && ((idx + 2 < bytes.len() && bytes[idx + 2] == BYTE_DOT)
+                || is_encoded_dot_at(bytes, idx + 2)))
 }
 
 /// Reports whether `name` is a valid RFC 6265 cookie token via 256-entry LUT.

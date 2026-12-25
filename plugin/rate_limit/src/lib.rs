@@ -23,7 +23,7 @@ pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 use std::{
     array::from_fn,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::{self, Write},
     hash::{BuildHasherDefault, Hasher},
     net::{IpAddr, SocketAddr},

@@ -252,3 +252,121 @@ impl Debug for DirectResponseTransport {
         f.write_str("DirectResponseTransport")
     }
 }
+
+pub(crate) struct VectoredMockTransport {
+    written: Vec<u8>,
+    max_chunk: usize,
+    pending_once: bool,
+    write_zero: bool,
+    fail_err: bool,
+}
+
+impl VectoredMockTransport {
+    pub(crate) fn new(
+        max_chunk: usize,
+        pending_once: bool,
+        write_zero: bool,
+        fail_err: bool,
+    ) -> Self {
+        Self {
+            written: Vec::new(),
+            max_chunk,
+            pending_once,
+            write_zero,
+            fail_err,
+        }
+    }
+}
+
+impl Transport for VectoredMockTransport {
+    fn peer_addr(&self) -> Result<SocketAddr, io::Error> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, io::Error> {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+impl AsyncRead for VectoredMockTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for VectoredMockTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this: &mut Self = self.get_mut();
+        if this.fail_err {
+            return Poll::Ready(Err(io::Error::other("vectored fail")));
+        }
+        if this.write_zero {
+            return Poll::Ready(Ok(0));
+        }
+        if this.pending_once {
+            this.pending_once = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let take: usize = buf.len().min(this.max_chunk);
+        this.written.extend_from_slice(&buf[..take]);
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this: &mut Self = self.get_mut();
+        if this.fail_err {
+            return Poll::Ready(Err(io::Error::other("vectored fail")));
+        }
+        if this.write_zero {
+            return Poll::Ready(Ok(0));
+        }
+        if this.pending_once {
+            this.pending_once = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let mut budget: usize = this.max_chunk;
+        let mut total: usize = 0;
+        for slice in bufs {
+            if budget == 0 {
+                break;
+            }
+            let take: usize = slice.len().min(budget);
+            this.written.extend_from_slice(&slice[..take]);
+            total += take;
+            budget -= take;
+        }
+        Poll::Ready(Ok(total))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Debug for VectoredMockTransport {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("VectoredMockTransport")
+    }
+}

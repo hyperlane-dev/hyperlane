@@ -573,3 +573,23 @@ fn brotli_allocator_all_types_and_pool_bounds() {
         one_mib.as_slice()
     );
 }
+
+#[test]
+fn large_fused_gzip_and_x_gzip_precedence() {
+    assert_eq!(
+        Compress::from_accept_encoding("gzip;q=0.9, x-gzip;q=0.2, deflate;q=0.5"),
+        Some(Compress::Gzip)
+    );
+    assert_eq!(
+        Compress::from_accept_encoding("x-gzip;q=0.9, gzip;q=0.2, deflate;q=0.5"),
+        Some(Compress::Gzip)
+    );
+    let large_payload: Vec<u8> = b"hyperlane large fused gzip payload ".repeat(9000);
+    let large_gz: Cow<'_, [u8]> = Compress::Gzip.encode(&large_payload, 65_536);
+    assert_eq!(
+        Compress::Gzip
+            .decode(&large_gz, large_payload.len())
+            .as_ref(),
+        large_payload.as_slice()
+    );
+}

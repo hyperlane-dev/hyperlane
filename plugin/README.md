@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**40 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**41 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (40)
+## Official Plugins (41)
 
 | Crate                                                             | Path                     | Hook Order (Req / Resp) | Capabilities                                                                                                                                              |
 | :---------------------------------------------------------------- | :----------------------- | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -45,6 +45,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-body-limit`](./body_limit/README.md)           | `plugin/body_limit`      | `-106` / —              | Global, segment-bounded per-prefix & per-MIME request payload limits checking body + `Content-Length`, prebuilt `413`                                     |
 | [`hyperlane-plugin-security`](./security/README.md)               | `plugin/security`        | `-105` / `-75`          | Prebuilt HSTS/CSP/COOP/COEP/CORP/Referrer headers, stateless HMAC-SHA256 CSRF, host/URI/body/traversal guards, `SecurityRule`                             |
 | [`hyperlane-plugin-compression`](./compression/README.md)         | `plugin/compression`     | `-104` / `-55`          | Full-duplex bounded request decompression (`br`/`gzip`/`deflate`) + `Accept-Encoding` response negotiation, MIME exclusions, `Vary` merging               |
+| [`hyperlane-plugin-waf`](./waf/README.md)                         | `plugin/waf`             | `-103` / —              | Zero-allocation alphabet-compressed Aho-Corasick flat-table DFA WAF with streaming URL-decoding, SQLi/XSS/LFI/CMDi/SSRF/XXE/scanner rules, prebuilt `403` |
 | [`hyperlane-plugin-rewrite`](./rewrite/README.md)                 | `plugin/rewrite`         | `-102` / —              | Canonical host/HTTPS redirect (`X-Forwarded-Proto`), slash normalization, `O(1)` `XxHash3_64` static table, segment-bounded prefix & regex rules          |
 | [`hyperlane-plugin-cors`](./cors/README.md)                       | `plugin/cors`            | `-100` / `-80`          | Precompiled zero-alloc CORS headers, exact/suffix/predicate origin matching, credentials safety guard, `OPTIONS` preflight                                |
 | [`hyperlane-plugin-tenant`](./tenant/README.md)                   | `plugin/tenant`          | `-98` / —               | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver`, `TenantContext`, prebuilt `400`/`403`/`404`                        |

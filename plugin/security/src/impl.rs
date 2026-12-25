@@ -408,18 +408,15 @@ impl SecurityPlugin {
                 if (i + 1 < len && bytes[i + 1] == BYTE_DOT) || is_encoded_dot_at(bytes, i + 1) {
                     return true;
                 }
-            } else if b == BYTE_PERCENT && i + 2 < len {
-                let b1: u8 = bytes[i + 1];
-                let b2: u8 = bytes[i + 2];
-                if (b1 == BYTE_ZERO && b2 == BYTE_ZERO)
-                    || (b1 == BYTE_FIVE && (b2 == BYTE_LOWER_C || b2 == BYTE_UPPER_C))
-                    || (b1 == BYTE_TWO
-                        && (b2 == BYTE_LOWER_E || b2 == BYTE_UPPER_E)
-                        && ((i + 3 < len && bytes[i + 3] == BYTE_DOT)
-                            || is_encoded_dot_at(bytes, i + 3)))
-                {
-                    return true;
-                }
+            } else if b == BYTE_PERCENT
+                && i + 2 < len
+                && (is_encoded_traversal_tail(bytes, i + 1)
+                    || (bytes[i + 1] == BYTE_TWO
+                        && bytes[i + 2] == BYTE_FIVE
+                        && i + 4 < len
+                        && is_encoded_traversal_tail(bytes, i + 3)))
+            {
+                return true;
             }
             i += 1;
         }

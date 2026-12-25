@@ -5,7 +5,7 @@ use super::*;
 use std::{collections::VecDeque, io, net::SocketAddr};
 
 use hyperlane::{
-    OpenApiParamMeta, OpenApiResponseMeta, RequestConfig, inventory,
+    HttpVersion, OpenApiParamMeta, OpenApiResponseMeta, RequestConfig, inventory,
     tokio::{
         self,
         io::AsyncReadExt,

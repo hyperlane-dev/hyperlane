@@ -135,11 +135,18 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
             .is_none()
     );
     let mut srv_small: Server = Server::default();
+    let long_static_path: String = format!("/{}", "a".repeat(66));
     srv_small.route::<SyncStatusHook>("/small");
+    srv_small.route::<SyncStatusHook>(&long_static_path);
     let pipe_small: CompiledPipeline = CompiledPipeline::from_server(&srv_small);
     params.insert("old".to_owned(), "1".to_owned());
     assert!(pipe_small.resolve_route(&mut params, "/small").is_some());
     assert!(params.is_empty());
+    assert!(
+        pipe_small
+            .resolve_route(&mut params, &long_static_path)
+            .is_some()
+    );
     params.insert("old".to_owned(), "1".to_owned());
     assert!(pipe_small.resolve_route(&mut params, "/missing").is_none());
     assert!(params.is_empty());
@@ -167,8 +174,10 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
     assert!(pipe_big.resolve_route(&mut params, "/").is_none());
     assert!(pipe_big.resolve_route(&mut params, "/dyn/42").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/dyn/43").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/dyn/43").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/dyn2/99").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/pair/1/2").is_some());
+    assert!(pipe_big.resolve_route(&mut params, "/pair/3/4").is_some());
     assert!(pipe_big.resolve_route(&mut params, "/pair/3/4").is_some());
     assert_eq!(params.get("a").map(String::as_str), Some("3"));
     assert_eq!(params.get("b").map(String::as_str), Some("4"));

@@ -617,3 +617,23 @@ async fn test_security_hooks_uninitialized_and_initialized() {
     drop(stream);
     drop(client);
 }
+
+#[test]
+fn test_security_double_encoded_traversal() {
+    assert!(SecurityPlugin::has_path_traversal("/%252e%252e/etc/passwd"));
+    assert!(SecurityPlugin::has_path_traversal("/%252E%252E/secret"));
+    assert!(SecurityPlugin::has_path_traversal("/.%252e/secret"));
+    assert!(SecurityPlugin::has_path_traversal("/%252e./secret"));
+    assert!(SecurityPlugin::has_path_traversal("/%255cwin.ini"));
+    assert!(SecurityPlugin::has_path_traversal("/%255Cwin.ini"));
+    assert!(SecurityPlugin::has_path_traversal("/file%2500.txt"));
+    assert!(!SecurityPlugin::has_path_traversal("/safe%2520path"));
+    assert!(!SecurityPlugin::has_path_traversal("/safe%25"));
+    assert!(!SecurityPlugin::has_path_traversal("/safe%252e"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%25"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%2520"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%252x"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%352e"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%242e"));
+    assert!(!SecurityPlugin::has_path_traversal("/.%253e"));
+}

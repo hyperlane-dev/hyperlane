@@ -909,3 +909,50 @@ fn response_http3_fast_path_and_no_mutation_with_connection_header() {
     );
     assert!(rendered_head.ends_with("\r\n\r\n"), "{rendered_head:?}");
 }
+
+#[test]
+fn test_response_vectored_head() {
+    let mut resp: Response = Response::default();
+    resp.add_header("X-Test", "one").add_header("X-Test", "two");
+    assert!(resp.has_header_ignore_ascii_case("X-Test"));
+    assert!(resp.has_header_ignore_ascii_case("x-test"));
+    assert!(!resp.has_header_ignore_ascii_case("x-absent"));
+    let mut head_buf: Vec<u8> = Vec::new();
+    let mut r_bodyless: Response = Response::default();
+    r_bodyless.set_status_code(HttpStatus::NoContent.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    r_bodyless.set_status_code(HttpStatus::Continue.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    r_bodyless.set_status_code(HttpStatus::ResetContent.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    r_bodyless.set_status_code(HttpStatus::NotModified.code());
+    assert!(!r_bodyless.try_build_head_for_vectored(&mut head_buf));
+    let mut r_fast: Response = Response::default();
+    r_fast.set_body(vec![b'a'; 3000]);
+    assert!(r_fast.try_build_head_for_vectored(&mut head_buf));
+    assert!(String::from_utf8_lossy(&head_buf).contains("content-length:3000\r\n"));
+    let mut r_non_h1: Response = Response::default();
+    r_non_h1
+        .set_version(HttpVersion::Http2)
+        .set_body(vec![b'b'; 3000]);
+    head_buf.clear();
+    assert!(r_non_h1.try_build_head_for_vectored(&mut head_buf));
+    let mut r_custom_status: Response = Response::default();
+    r_custom_status
+        .set_status_code(HttpStatus::Created.code())
+        .set_body(vec![b'c'; 3000]);
+    head_buf.clear();
+    assert!(r_custom_status.try_build_head_for_vectored(&mut head_buf));
+    let mut r_custom_phrase: Response = Response::default();
+    r_custom_phrase
+        .set_reason_phrase("Fine")
+        .set_body(vec![b'd'; 3000]);
+    head_buf.clear();
+    assert!(r_custom_phrase.try_build_head_for_vectored(&mut head_buf));
+    let mut r_gzip: Response = Response::default();
+    r_gzip
+        .set_header(CONTENT_ENCODING, GZIP)
+        .set_body(vec![b'e'; 3000]);
+    head_buf.clear();
+    assert!(!r_gzip.try_build_head_for_vectored(&mut head_buf));
+}

@@ -31,16 +31,22 @@ pub(super) fn recycle_h2_slot(slot: Box<H2ReusableSlot>) {
     }
 }
 
-/// Stores a finished HTTP/2 request slot in the connection-local cache or returns it to worker pools.
+/// Stores a finished HTTP/2 request slot in the connection-local stack cache or returns it to worker pools.
 ///
 /// # Arguments
 ///
-/// - `&mut Option<Box<H2ReusableSlot>>` - Single-slot connection-local cache.
+/// - `&mut [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS]` - Connection-local stack slot cache.
+/// - `&mut usize` - Active count of cached slots.
 /// - `Box<H2ReusableSlot>` - Clean boxed slot returned by a completed request.
 #[inline(always)]
-fn store_or_recycle_h2_slot(cached: &mut Option<Box<H2ReusableSlot>>, slot: Box<H2ReusableSlot>) {
-    if cached.is_none() {
-        *cached = Some(slot);
+fn store_or_recycle_h2_slot(
+    cached: &mut [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+    slot: Box<H2ReusableSlot>,
+) {
+    if *cached_len < H2_CONN_CACHED_SLOTS {
+        cached[*cached_len] = Some(slot);
+        *cached_len += 1;
     } else {
         recycle_h2_slot(slot);
     }
@@ -50,14 +56,24 @@ fn store_or_recycle_h2_slot(cached: &mut Option<Box<H2ReusableSlot>>, slot: Box<
 ///
 /// # Arguments
 ///
-/// - `&mut Option<Box<H2ReusableSlot>>` - Single-slot connection-local cache.
+/// - `&mut [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS]` - Connection-local stack slot cache.
+/// - `&mut usize` - Active count of cached slots.
 ///
 /// # Returns
 ///
 /// - `Box<H2ReusableSlot>` - Pointer-sized reusable slot ready for one HTTP/2 request.
 #[inline(always)]
-fn take_h2_slot(cached: &mut Option<Box<H2ReusableSlot>>) -> Box<H2ReusableSlot> {
-    cached.take().unwrap_or_else(|| {
+fn take_h2_slot(
+    cached: &mut [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+) -> Box<H2ReusableSlot> {
+    let slot: Option<Box<H2ReusableSlot>> = if *cached_len > 0 {
+        *cached_len -= 1;
+        cached[*cached_len].take()
+    } else {
+        None
+    };
+    slot.unwrap_or_else(|| {
         Box::new(H2ReusableSlot {
             ctx: take_pooled_context(),
             target: take_target_buffer(),
@@ -99,10 +115,27 @@ pub(crate) async fn serve_h2_connection<T>(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
-    let mut active_mask: u8 = 0;
+    let slot4: Pin<&mut Option<_>> = pin!(None);
+    let slot5: Pin<&mut Option<_>> = pin!(None);
+    let slot6: Pin<&mut Option<_>> = pin!(None);
+    let slot7: Pin<&mut Option<_>> = pin!(None);
+    let slot8: Pin<&mut Option<_>> = pin!(None);
+    let slot9: Pin<&mut Option<_>> = pin!(None);
+    let slot10: Pin<&mut Option<_>> = pin!(None);
+    let slot11: Pin<&mut Option<_>> = pin!(None);
+    let slot12: Pin<&mut Option<_>> = pin!(None);
+    let slot13: Pin<&mut Option<_>> = pin!(None);
+    let slot14: Pin<&mut Option<_>> = pin!(None);
+    let slot15: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 16] = [
+        slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
+        slot12, slot13, slot14, slot15,
+    ];
+    let mut active_mask: u16 = 0;
     let mut requests: Option<FuturesUnordered<_>> = None;
-    let mut cached_slot: Option<Box<H2ReusableSlot>> = None;
+    let mut cached_slots: [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS] =
+        [const { None }; H2_CONN_CACHED_SLOTS];
+    let mut cached_len: usize = 0;
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     let mut shutdown_sent: bool = false;
     let mut accepting: bool = true;
@@ -116,7 +149,7 @@ pub(crate) async fn serve_h2_connection<T>(
                     connection.graceful_shutdown();
                 }
             }
-            let mut pending_mask: u8 = active_mask;
+            let mut pending_mask: u16 = active_mask;
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
@@ -130,8 +163,8 @@ pub(crate) async fn serve_h2_connection<T>(
                     });
                 if let Some(returned) = completed {
                     slot.set(None);
-                    active_mask &= !(1u8 << idx);
-                    store_or_recycle_h2_slot(&mut cached_slot, returned);
+                    active_mask &= !(1u16 << idx);
+                    store_or_recycle_h2_slot(&mut cached_slots, &mut cached_len, returned);
                 }
             }
             let mut accepted_batch: usize = 0;
@@ -139,8 +172,9 @@ pub(crate) async fn serve_h2_connection<T>(
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
                     Poll::Ready(Some(Ok((request, send_response)))) => {
-                        let req_slot: Box<H2ReusableSlot> = take_h2_slot(&mut cached_slot);
-                        if active_mask != 0x0F {
+                        let req_slot: Box<H2ReusableSlot> =
+                            take_h2_slot(&mut cached_slots, &mut cached_len);
+                        if active_mask != u16::MAX {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(h2_request_task(
@@ -159,9 +193,13 @@ pub(crate) async fn serve_h2_connection<T>(
                                 });
                             if let Some(returned) = completed {
                                 slot.set(None);
-                                store_or_recycle_h2_slot(&mut cached_slot, returned);
+                                store_or_recycle_h2_slot(
+                                    &mut cached_slots,
+                                    &mut cached_len,
+                                    returned,
+                                );
                             } else {
-                                active_mask |= 1u8 << idx;
+                                active_mask |= 1u16 << idx;
                             }
                         } else {
                             requests.get_or_insert_with(FuturesUnordered::new).push(
@@ -184,7 +222,7 @@ pub(crate) async fn serve_h2_connection<T>(
                 while !queue.is_empty() && completed_batch < 64 {
                     match queue.poll_next_unpin(cx) {
                         Poll::Ready(Some(returned)) => {
-                            store_or_recycle_h2_slot(&mut cached_slot, returned);
+                            store_or_recycle_h2_slot(&mut cached_slots, &mut cached_len, returned);
                             completed_batch += 1;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
@@ -210,7 +248,10 @@ pub(crate) async fn serve_h2_connection<T>(
         }
     })
     .await;
-    if let Some(slot) = cached_slot {
+    for slot in cached_slots[..cached_len]
+        .iter_mut()
+        .filter_map(Option::take)
+    {
         recycle_h2_slot(slot);
     }
 }
