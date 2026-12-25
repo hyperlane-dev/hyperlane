@@ -1,5 +1,15 @@
 use super::*;
 
+/// Returns the calling thread's dedicated telemetry stripe index (`0..DEDUP_METRIC_STRIPES`).
+///
+/// # Returns
+///
+/// - `usize` - Cache-line-isolated telemetry stripe index.
+#[inline(always)]
+pub(crate) fn current_dedup_stripe() -> usize {
+    DEDUP_THREAD_STRIPE.with(|idx: &usize| *idx)
+}
+
 /// Computes the shard index for `key` using fast inline 8-byte word mixing.
 ///
 /// # Arguments

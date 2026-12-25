@@ -63,7 +63,7 @@ pub(crate) struct IdempotencySlot {
 }
 
 /// Cache-line-padded lock-striped shard preventing false sharing between adjacent shards.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct IdempotencyShard {
     /// Per-shard read-write locked hash table.
     pub(crate) map: RwLock<HashMapXxHash3_64<String, IdempotencySlot>>,

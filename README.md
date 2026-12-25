@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 46 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 47 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 46 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 46 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 47 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["46 Opt-In Plugins\nAuth · Bulkhead · Cache · CORS · CSRF · Dedup · Feature Flags · Gateway · GraphQL · gRPC · OpenAPI · Proxy Protocol · Rate Limit · WAF ..."]
+    App --> Plugins["47 Opt-In Plugins\nAuth · Bulkhead · Cache · CORS · CSRF · Dedup · Feature Flags · Gateway · GraphQL · gRPC · Load Shed · OpenAPI · Proxy Protocol · Rate Limit · WAF ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/hello/hyperlane
 
 ## Workspace Architecture
 
-All 55 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
+All 56 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
 
 ### Core, Wire & Tooling Crates (9)
 
@@ -155,58 +155,59 @@ All 55 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (46)
+### Opt-In Plugin Ecosystem (47)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
-| Plugin Crate                                                             | Path                      | Responsibility                                                                                                      |
-| :----------------------------------------------------------------------- | :------------------------ | :------------------------------------------------------------------------------------------------------------------ |
-| [`hyperlane-plugin-audit`](./plugin/audit/README.md)                     | `plugin/audit/`           | Tamper-evident SHA-256 hash-chained audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction       |
-| [`hyperlane-plugin-auth`](./plugin/auth/README.md)                       | `plugin/auth/`            | Pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, `AuthHook`                         |
-| [`hyperlane-plugin-body-limit`](./plugin/body_limit/README.md)           | `plugin/body_limit/`      | Granular global, segment-bounded prefix, and MIME request payload size limits with prebuilt `413` responses         |
-| [`hyperlane-plugin-bulkhead`](./plugin/bulkhead/README.md)               | `plugin/bulkhead/`        | Partitioned wait-free CAS bulkhead isolation, bounded FIFO wait queue, AIMD adaptive ceiling & prebuilt `503`       |
-| [`hyperlane-plugin-cache`](./plugin/cache/README.md)                     | `plugin/cache/`           | 64-way sharded bounded cache, single-flight coalescing, `CacheRequestHook`/`CacheResponseHook`                      |
-| [`hyperlane-plugin-canary`](./plugin/canary/README.md)                   | `plugin/canary/`          | Feature flags, A/B testing & deterministic `XxHash3_64` basis-point sticky rollouts, `X-Variant` + `Vary`           |
-| [`hyperlane-plugin-circuit-breaker`](./plugin/circuit_breaker/README.md) | `plugin/circuit_breaker/` | Route/prefix-scoped lock-free atomic sliding-window 5xx circuit breaker with half-open probe gating & `503`         |
-| [`hyperlane-plugin-compression`](./plugin/compression/README.md)         | `plugin/compression/`     | Full-duplex bounded request decompression (`br`/`gzip`/`deflate`) and `Accept-Encoding` response negotiation        |
-| [`hyperlane-plugin-concurrency`](./plugin/concurrency/README.md)         | `plugin/concurrency/`     | Lock-free atomic global & per-prefix in-flight concurrency limiter, RAII `Context` permits, load shedding `503`     |
-| [`hyperlane-plugin-cors`](./plugin/cors/README.md)                       | `plugin/cors/`            | Precompiled zero-alloc CORS headers, origin policies, preflight `OPTIONS`, `Vary` merging                           |
-| [`hyperlane-plugin-csrf`](./plugin/csrf/README.md)                       | `plugin/csrf/`            | Zero-alloc constant-time CSRF middleware, Fetch Metadata/Origin guards, HKDF-HMAC-SHA256 & BREACH XOR token masking |
-| [`hyperlane-plugin-dedup`](./plugin/dedup/README.md)                     | `plugin/dedup/`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt H1.1 wire & RAII guard |
-| [`hyperlane-plugin-env`](./plugin/env/README.md)                         | `plugin/env/`             | Zero-dep `.env` parser, layered typed config loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig`         |
-| [`hyperlane-plugin-etag`](./plugin/etag/README.md)                       | `plugin/etag/`            | Automatic strong/weak `XxHash3_64` ETag, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) concurrency        |
-| [`hyperlane-plugin-feature-flags`](./plugin/feature_flags/README.md)     | `plugin/feature_flags/`   | Zero-alloc deterministic `XxHash3_64` progressive rollouts, targeting rules, hot-reload snapshots & prebuilt gates  |
-| [`hyperlane-plugin-gateway`](./plugin/gateway/README.md)                 | `plugin/gateway/`         | Reverse proxy & API gateway over pooled `http-request` with balancing, circuit breaker, GCRA limiter                |
-| [`hyperlane-plugin-graphql`](./plugin/graphql/README.md)                 | `plugin/graphql/`         | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` resolver registry    |
-| [`hyperlane-plugin-grpc`](./plugin/grpc/README.md)                       | `plugin/grpc/`            | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`                         |
-| [`hyperlane-plugin-health`](./plugin/health/README.md)                   | `plugin/health/`          | `/healthz`, `/livez`, `/readyz` concurrent async probes, snapshot TTL cache, lock-free drain flag                   |
-| [`hyperlane-plugin-idempotency`](./plugin/idempotency/README.md)         | `plugin/idempotency/`     | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint, 64-shard replay store & in-flight lock         |
-| [`hyperlane-plugin-ip-filter`](./plugin/ip_filter/README.md)             | `plugin/ip_filter/`       | Trusted-proxy right-to-left real IP extraction, `/8` radix IPv4/IPv6 CIDR allow/denylist & prebuilt `403`           |
-| [`hyperlane-plugin-logger`](./plugin/logger/README.md)                   | `plugin/logger/`          | Non-blocking buffered console/file logger with Plain/JSON formats and CRLF/ANSI sanitization                        |
-| [`hyperlane-plugin-maintenance`](./plugin/maintenance/README.md)         | `plugin/maintenance/`     | Lock-free atomic live `Active`/`ReadOnly`/`Maintenance` gate, path/token bypasses, prebuilt `503` wire responses    |
-| [`hyperlane-plugin-mcp`](./plugin/mcp/README.md)                         | `plugin/mcp/`             | Streamable HTTP Model Context Protocol server with session TTLs and `Origin` DNS-rebinding guard                    |
-| [`hyperlane-plugin-metrics`](./plugin/metrics/README.md)                 | `plugin/metrics/`         | Lock-free atomic counters, gauges, latency histograms, and Prometheus OpenMetrics `/metrics` endpoint               |
-| [`hyperlane-plugin-mq`](./plugin/mq/README.md)                           | `plugin/mq/`              | Async `MessageBroker` trait and 64-shard `InMemoryBroker` with consumer groups, TTL, retries, DLQ                   |
-| [`hyperlane-plugin-multipart`](./plugin/multipart/README.md)             | `plugin/multipart/`       | Bounded RFC 7578 `multipart/form-data` guard, filename sanitization, magic-byte MIME sniffing & prebuilt errors     |
-| [`hyperlane-plugin-negotiate`](./plugin/negotiate/README.md)             | `plugin/negotiate/`       | `Accept-Encoding` compression and conditional `304 Not Modified` ETag middlewares                                   |
-| [`hyperlane-plugin-openapi`](./plugin/openapi/README.md)                 | `plugin/openapi/`         | OpenAPI 3.1.0 spec builder, ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` explorer          |
-| [`hyperlane-plugin-problem-details`](./plugin/problem_details/README.md) | `plugin/problem_details/` | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer                   |
-| [`hyperlane-plugin-proxy-protocol`](./plugin/proxy_protocol/README.md)   | `plugin/proxy_protocol/`  | Zero-alloc HAProxy PROXY Protocol v1/v2 parser, CRC32C TLV validator, CIDR prefix-mask & trusted `Forwarded`/`XFF`  |
-| [`hyperlane-plugin-rate-limit`](./plugin/rate_limit/README.md)           | `plugin/rate_limit/`      | 64-way sharded lock-free atomic GCRA & fixed-window rate limiter with RFC `RateLimit-*` headers                     |
-| [`hyperlane-plugin-rewrite`](./plugin/rewrite/README.md)                 | `plugin/rewrite/`         | Zero-alloc URL normalization, HTTPS/canonical-host redirects, `XxHash3_64` exact/prefix/regex rewrites              |
-| [`hyperlane-plugin-rpc`](./plugin/rpc/README.md)                         | `plugin/rpc/`             | JSON-RPC 2.0 `XxHash3_64` router with concurrent batch/notification dispatch and payload caps                       |
-| [`hyperlane-plugin-scheduler`](./plugin/scheduler/README.md)             | `plugin/scheduler/`       | Background async interval & 5-field UTC cron job scheduler with overlap guard, panic isolation & atomic metrics     |
-| [`hyperlane-plugin-security`](./plugin/security/README.md)               | `plugin/security/`        | Prebuilt HSTS/CSP/COOP/COEP/CORP headers, stateless HMAC-SHA256 CSRF, host/URI/traversal guards                     |
-| [`hyperlane-plugin-session`](./plugin/session/README.md)                 | `plugin/session/`         | 64-shard bounded session store, HMAC-SHA256 signed cookies, dirty-tracked zero-write reads                          |
-| [`hyperlane-plugin-shutdown`](./plugin/shutdown/README.md)               | `plugin/shutdown/`        | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII drain guards, LIFO callbacks                     |
-| [`hyperlane-plugin-sse`](./plugin/sse/README.md)                         | `plugin/sse/`             | WHATWG SSE framing, CRLF sanitization, 64-way sharded topic pub/sub, `Last-Event-ID` replay                         |
-| [`hyperlane-plugin-static-files`](./plugin/static_files/README.md)       | `plugin/static_files/`    | Traversal-proof static server, MIME table, hot-file cache, `.br`/`.gz` sidecars, `Range` (`206`/`416`)              |
-| [`hyperlane-plugin-tenant`](./plugin/tenant/README.md)                   | `plugin/tenant/`          | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver` & `TenantContext`             |
-| [`hyperlane-plugin-timeout`](./plugin/timeout/README.md)                 | `plugin/timeout/`         | Global & per-prefix request deadline budgets, `X-Request-Timeout` clamping, `TimeoutPlugin::timeout_future` & `504` |
-| [`hyperlane-plugin-tracing`](./plugin/tracing/README.md)                 | `plugin/tracing/`         | Lock-free 128-bit W3C Trace Context (`traceparent`/`tracestate`), `X-Request-Id`, `Server-Timing`                   |
-| [`hyperlane-plugin-waf`](./plugin/waf/README.md)                         | `plugin/waf/`             | Zero-allocation compiled Aho-Corasick flat-table DFA WAF with streaming percent-decoding & prebuilt `403` responses |
-| [`hyperlane-plugin-webhook`](./plugin/webhook/README.md)                 | `plugin/webhook/`         | Constant-time pure-Rust HMAC-SHA256 webhook verification (hex/base64/Stripe), skew guard & 64-shard replay cache    |
-| [`hyperlane-plugin-websocket`](./plugin/websocket/README.md)             | `plugin/websocket/`       | Room-based WebSocket broadcast with lag recovery, lifecycle hooks, and opt-in `WebSocketPlugin`                     |
+| Plugin Crate                                                             | Path                      | Responsibility                                                                                                       |
+| :----------------------------------------------------------------------- | :------------------------ | :------------------------------------------------------------------------------------------------------------------- |
+| [`hyperlane-plugin-audit`](./plugin/audit/README.md)                     | `plugin/audit/`           | Tamper-evident SHA-256 hash-chained audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction        |
+| [`hyperlane-plugin-auth`](./plugin/auth/README.md)                       | `plugin/auth/`            | Pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, `AuthHook`                          |
+| [`hyperlane-plugin-body-limit`](./plugin/body_limit/README.md)           | `plugin/body_limit/`      | Granular global, segment-bounded prefix, and MIME request payload size limits with prebuilt `413` responses          |
+| [`hyperlane-plugin-bulkhead`](./plugin/bulkhead/README.md)               | `plugin/bulkhead/`        | Partitioned wait-free CAS bulkhead isolation, bounded FIFO wait queue, AIMD adaptive ceiling & prebuilt `503`        |
+| [`hyperlane-plugin-cache`](./plugin/cache/README.md)                     | `plugin/cache/`           | 64-way sharded bounded cache, single-flight coalescing, `CacheRequestHook`/`CacheResponseHook`                       |
+| [`hyperlane-plugin-canary`](./plugin/canary/README.md)                   | `plugin/canary/`          | Feature flags, A/B testing & deterministic `XxHash3_64` basis-point sticky rollouts, `X-Variant` + `Vary`            |
+| [`hyperlane-plugin-circuit-breaker`](./plugin/circuit_breaker/README.md) | `plugin/circuit_breaker/` | Route/prefix-scoped lock-free atomic sliding-window 5xx circuit breaker with half-open probe gating & `503`          |
+| [`hyperlane-plugin-compression`](./plugin/compression/README.md)         | `plugin/compression/`     | Full-duplex bounded request decompression (`br`/`gzip`/`deflate`) and `Accept-Encoding` response negotiation         |
+| [`hyperlane-plugin-concurrency`](./plugin/concurrency/README.md)         | `plugin/concurrency/`     | Lock-free atomic global & per-prefix in-flight concurrency limiter, RAII `Context` permits, load shedding `503`      |
+| [`hyperlane-plugin-cors`](./plugin/cors/README.md)                       | `plugin/cors/`            | Precompiled zero-alloc CORS headers, origin policies, preflight `OPTIONS`, `Vary` merging                            |
+| [`hyperlane-plugin-csrf`](./plugin/csrf/README.md)                       | `plugin/csrf/`            | Zero-alloc constant-time CSRF middleware, Fetch Metadata/Origin guards, HKDF-HMAC-SHA256 & BREACH XOR token masking  |
+| [`hyperlane-plugin-dedup`](./plugin/dedup/README.md)                     | `plugin/dedup/`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt H1.1 wire & RAII guard  |
+| [`hyperlane-plugin-env`](./plugin/env/README.md)                         | `plugin/env/`             | Zero-dep `.env` parser, layered typed config loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig`          |
+| [`hyperlane-plugin-etag`](./plugin/etag/README.md)                       | `plugin/etag/`            | Automatic strong/weak `XxHash3_64` ETag, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) concurrency         |
+| [`hyperlane-plugin-feature-flags`](./plugin/feature_flags/README.md)     | `plugin/feature_flags/`   | Zero-alloc deterministic `XxHash3_64` progressive rollouts, targeting rules, hot-reload snapshots & prebuilt gates   |
+| [`hyperlane-plugin-gateway`](./plugin/gateway/README.md)                 | `plugin/gateway/`         | Reverse proxy & API gateway over pooled `http-request` with balancing, circuit breaker, GCRA limiter                 |
+| [`hyperlane-plugin-graphql`](./plugin/graphql/README.md)                 | `plugin/graphql/`         | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` resolver registry     |
+| [`hyperlane-plugin-grpc`](./plugin/grpc/README.md)                       | `plugin/grpc/`            | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`                          |
+| [`hyperlane-plugin-health`](./plugin/health/README.md)                   | `plugin/health/`          | `/healthz`, `/livez`, `/readyz` concurrent async probes, snapshot TTL cache, lock-free drain flag                    |
+| [`hyperlane-plugin-idempotency`](./plugin/idempotency/README.md)         | `plugin/idempotency/`     | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint, 64-shard replay store & in-flight lock          |
+| [`hyperlane-plugin-ip-filter`](./plugin/ip_filter/README.md)             | `plugin/ip_filter/`       | Trusted-proxy right-to-left real IP extraction, `/8` radix IPv4/IPv6 CIDR allow/denylist & prebuilt `403`            |
+| [`hyperlane-plugin-load-shed`](./plugin/load_shed/README.md)             | `plugin/load_shed/`       | Lock-free CoDel sojourn-time & priority-aware RED adaptive load shedding (`Critical`..`Background`) & prebuilt `503` |
+| [`hyperlane-plugin-logger`](./plugin/logger/README.md)                   | `plugin/logger/`          | Non-blocking buffered console/file logger with Plain/JSON formats and CRLF/ANSI sanitization                         |
+| [`hyperlane-plugin-maintenance`](./plugin/maintenance/README.md)         | `plugin/maintenance/`     | Lock-free atomic live `Active`/`ReadOnly`/`Maintenance` gate, path/token bypasses, prebuilt `503` wire responses     |
+| [`hyperlane-plugin-mcp`](./plugin/mcp/README.md)                         | `plugin/mcp/`             | Streamable HTTP Model Context Protocol server with session TTLs and `Origin` DNS-rebinding guard                     |
+| [`hyperlane-plugin-metrics`](./plugin/metrics/README.md)                 | `plugin/metrics/`         | Lock-free atomic counters, gauges, latency histograms, and Prometheus OpenMetrics `/metrics` endpoint                |
+| [`hyperlane-plugin-mq`](./plugin/mq/README.md)                           | `plugin/mq/`              | Async `MessageBroker` trait and 64-shard `InMemoryBroker` with consumer groups, TTL, retries, DLQ                    |
+| [`hyperlane-plugin-multipart`](./plugin/multipart/README.md)             | `plugin/multipart/`       | Bounded RFC 7578 `multipart/form-data` guard, filename sanitization, magic-byte MIME sniffing & prebuilt errors      |
+| [`hyperlane-plugin-negotiate`](./plugin/negotiate/README.md)             | `plugin/negotiate/`       | `Accept-Encoding` compression and conditional `304 Not Modified` ETag middlewares                                    |
+| [`hyperlane-plugin-openapi`](./plugin/openapi/README.md)                 | `plugin/openapi/`         | OpenAPI 3.1.0 spec builder, ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` explorer           |
+| [`hyperlane-plugin-problem-details`](./plugin/problem_details/README.md) | `plugin/problem_details/` | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer                    |
+| [`hyperlane-plugin-proxy-protocol`](./plugin/proxy_protocol/README.md)   | `plugin/proxy_protocol/`  | Zero-alloc HAProxy PROXY Protocol v1/v2 parser, CRC32C TLV validator, CIDR prefix-mask & trusted `Forwarded`/`XFF`   |
+| [`hyperlane-plugin-rate-limit`](./plugin/rate_limit/README.md)           | `plugin/rate_limit/`      | 64-way sharded lock-free atomic GCRA & fixed-window rate limiter with RFC `RateLimit-*` headers                      |
+| [`hyperlane-plugin-rewrite`](./plugin/rewrite/README.md)                 | `plugin/rewrite/`         | Zero-alloc URL normalization, HTTPS/canonical-host redirects, `XxHash3_64` exact/prefix/regex rewrites               |
+| [`hyperlane-plugin-rpc`](./plugin/rpc/README.md)                         | `plugin/rpc/`             | JSON-RPC 2.0 `XxHash3_64` router with concurrent batch/notification dispatch and payload caps                        |
+| [`hyperlane-plugin-scheduler`](./plugin/scheduler/README.md)             | `plugin/scheduler/`       | Background async interval & 5-field UTC cron job scheduler with overlap guard, panic isolation & atomic metrics      |
+| [`hyperlane-plugin-security`](./plugin/security/README.md)               | `plugin/security/`        | Prebuilt HSTS/CSP/COOP/COEP/CORP headers, stateless HMAC-SHA256 CSRF, host/URI/traversal guards                      |
+| [`hyperlane-plugin-session`](./plugin/session/README.md)                 | `plugin/session/`         | 64-shard bounded session store, HMAC-SHA256 signed cookies, dirty-tracked zero-write reads                           |
+| [`hyperlane-plugin-shutdown`](./plugin/shutdown/README.md)               | `plugin/shutdown/`        | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII drain guards, LIFO callbacks                      |
+| [`hyperlane-plugin-sse`](./plugin/sse/README.md)                         | `plugin/sse/`             | WHATWG SSE framing, CRLF sanitization, 64-way sharded topic pub/sub, `Last-Event-ID` replay                          |
+| [`hyperlane-plugin-static-files`](./plugin/static_files/README.md)       | `plugin/static_files/`    | Traversal-proof static server, MIME table, hot-file cache, `.br`/`.gz` sidecars, `Range` (`206`/`416`)               |
+| [`hyperlane-plugin-tenant`](./plugin/tenant/README.md)                   | `plugin/tenant/`          | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver` & `TenantContext`              |
+| [`hyperlane-plugin-timeout`](./plugin/timeout/README.md)                 | `plugin/timeout/`         | Global & per-prefix request deadline budgets, `X-Request-Timeout` clamping, `TimeoutPlugin::timeout_future` & `504`  |
+| [`hyperlane-plugin-tracing`](./plugin/tracing/README.md)                 | `plugin/tracing/`         | Lock-free 128-bit W3C Trace Context (`traceparent`/`tracestate`), `X-Request-Id`, `Server-Timing`                    |
+| [`hyperlane-plugin-waf`](./plugin/waf/README.md)                         | `plugin/waf/`             | Zero-allocation compiled Aho-Corasick flat-table DFA WAF with streaming percent-decoding & prebuilt `403` responses  |
+| [`hyperlane-plugin-webhook`](./plugin/webhook/README.md)                 | `plugin/webhook/`         | Constant-time pure-Rust HMAC-SHA256 webhook verification (hex/base64/Stripe), skew guard & 64-shard replay cache     |
+| [`hyperlane-plugin-websocket`](./plugin/websocket/README.md)             | `plugin/websocket/`       | Room-based WebSocket broadcast with lag recovery, lifecycle hooks, and opt-in `WebSocketPlugin`                      |
 
 ---
 
@@ -219,7 +220,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 46 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 47 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

@@ -57,7 +57,7 @@ pub(crate) struct FastDiv64 {
 }
 
 /// One cache-line-aligned lock-free time-slice bucket inside a circuit breaker's sliding-window ring.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct WindowBucket {
     /// Monotonic time-slice identifier (`(now_ms / bucket_ms) + 1`, `0` = empty).
     pub(crate) epoch_slot: AtomicU64,
@@ -67,8 +67,16 @@ pub(crate) struct WindowBucket {
     pub(crate) failures: AtomicU64,
 }
 
+/// Single cache-line-aligned per-thread rejection counter stripe preventing open-circuit false sharing.
+#[repr(align(128))]
+#[derive(Default)]
+pub(crate) struct BreakerRejectStripe {
+    /// Short-circuited `503` rejections recorded on this stripe.
+    pub(crate) rejected_count: AtomicU64,
+}
+
 /// Cache-line-isolated mutable state-machine and rejection counters preventing false sharing with read-only rule metadata.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct AlignedBreakerCounters {
     /// Monotonic timestamp (ms since `epoch`) when the breaker last opened.
     pub(crate) opened_at_ms: AtomicU64,
@@ -76,8 +84,8 @@ pub(crate) struct AlignedBreakerCounters {
     pub(crate) half_open_in_flight: AtomicU32,
     /// Consecutive successful probe completions in `HalfOpen`.
     pub(crate) half_open_successes: AtomicU32,
-    /// Cumulative count of short-circuited `503` rejections.
-    pub(crate) rejected_count: AtomicU64,
+    /// 32-way sharded cumulative short-circuited `503` rejection counters.
+    pub(crate) rejected_stripes: Box<[BreakerRejectStripe; WINDOW_MAX_STRIPES]>,
     /// Cumulative count of transitions into `Open`.
     pub(crate) tripped_count: AtomicU64,
 }

@@ -53,7 +53,7 @@ pub(crate) struct AuditChainHead {
 }
 
 /// Cache-line-aligned wrapper isolating mutable chain lock state from read-only plugin configuration.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct AlignedChainState {
     /// Short critical section guarding sequence assignment and hash chaining.
     pub(crate) inner: Mutex<AuditChainHead>,

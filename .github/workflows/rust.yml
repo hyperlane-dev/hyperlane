@@ -505,6 +505,7 @@ jobs:
             "hyperlane-plugin-health"
             "hyperlane-plugin-idempotency"
             "hyperlane-plugin-ip-filter"
+            "hyperlane-plugin-load-shed"
             "hyperlane-plugin-logger"
             "hyperlane-plugin-maintenance"
             "hyperlane-plugin-mcp"

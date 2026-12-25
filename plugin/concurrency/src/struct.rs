@@ -56,21 +56,21 @@ pub struct ConcurrencyConfig {
 }
 
 /// Cache-line-aligned `AtomicUsize` wrapper preventing false sharing across hot counters.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CachePaddedUsize {
     /// Isolated atomic value.
     pub(crate) value: AtomicUsize,
 }
 
 /// Cache-line-aligned `AtomicU64` wrapper preventing false sharing across hot counters.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CachePaddedU64 {
     /// Isolated atomic value.
     pub(crate) value: AtomicU64,
 }
 
 /// Cache-line-aligned per-thread metric stripe eliminating global `total_admitted`/`total_shed` bouncing.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CounterStripe {
     /// Cumulative admitted count recorded on this stripe.
     pub(crate) admitted: AtomicU64,
@@ -79,7 +79,7 @@ pub(crate) struct CounterStripe {
 }
 
 /// Lock-free runtime state for one compiled route-prefix concurrency rule.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CompiledPrefixLimit {
     /// Normalized prefix string (without trailing slash except `"/"`).
     pub(crate) prefix: String,

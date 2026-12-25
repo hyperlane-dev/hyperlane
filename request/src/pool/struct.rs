@@ -66,7 +66,7 @@ pub(crate) struct H1PoolStripe<T> {
 }
 
 /// Cache-line padded wrapper preventing false sharing between adjacent HTTP/1.1 pool stripes.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CachePaddedStripe<T> {
     /// Independent mutex guarding one HTTP/1.1 pool stripe.
     pub(crate) lock: Mutex<H1PoolStripe<T>>,
