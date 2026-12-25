@@ -62,3 +62,9 @@ pub(crate) const H2_MIN_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 
 /// Upper cap for HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE` even under relaxed configs.
 pub(crate) const H2_MAX_HEADER_LIST_SIZE_CAP: u32 = 1024 * 1024;
+
+/// Maximum HTTP/2 DATA frame payload size negotiated with peers.
+pub(crate) const H2_MAX_FRAME_SIZE: u32 = 32 * 1024;
+
+/// Maximum per-connection HTTP/2 outbound send buffer size.
+pub(crate) const H2_MAX_SEND_BUFFER_SIZE: usize = 1024 * 1024;

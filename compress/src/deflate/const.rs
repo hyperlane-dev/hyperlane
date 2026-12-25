@@ -1,3 +1,6 @@
+/// Pre-encoded RFC 1951 empty raw DEFLATE stream (final fixed Huffman block with single EOB).
+pub(crate) const DEFLATE_EMPTY_STREAM: &[u8] = &[0x03, 0x00];
+
 /// Minimum output buffer reserve increment during raw deflate compression and decompression.
 pub(crate) const DEFLATE_MIN_RESERVE: usize = 4096;
 

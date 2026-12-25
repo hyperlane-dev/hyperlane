@@ -578,6 +578,9 @@ impl Request {
             .strip_suffix(HTTP_HEADER_CARRIAGE_RETURN)
             .unwrap_or(trimmed_lf);
         let bytes: &[u8] = raw.as_bytes();
+        if bytes == WIRE_GET_ROOT_H11 {
+            return Ok((Method::Get, &raw[4..5], None, None, HttpVersion::Http1_1));
+        }
         let len: usize = bytes.len();
         if len == 0 || bytes[0] == SPACE_U8 {
             return Err(RequestError::HttpRequestPartsInsufficient(
@@ -1150,8 +1153,23 @@ impl Request {
             }
             header_count += 1;
             Self::check_http_header_count(header_count, max_header_count)?;
-            let (colon_pos, has_upper): (usize, bool) =
-                r#fn::scan_header_name_lower(raw_line, &mut lower_buf)?;
+            let fast_header: Option<(&'static str, usize)> = match first_byte {
+                b'H' if raw_line.starts_with(WIRE_HDR_HOST) => Some((HOST, 4)),
+                b'A' if raw_line.starts_with(WIRE_HDR_ACCEPT) => Some((ACCEPT, 6)),
+                b'U' if raw_line.starts_with(WIRE_HDR_USER_AGENT) => Some((USER_AGENT, 10)),
+                b'C' if raw_line.starts_with(WIRE_HDR_CONTENT_LENGTH) => Some((CONTENT_LENGTH, 14)),
+                b'C' if raw_line.starts_with(WIRE_HDR_CONNECTION) => Some((CONNECTION, 10)),
+                _ => None,
+            };
+            let (colon_pos, has_upper, fast_lower_key): (usize, bool, Option<&'static str>) =
+                match fast_header {
+                    Some((name, pos_colon)) => (pos_colon, false, Some(name)),
+                    None => {
+                        let (pos_colon, upper): (usize, bool) =
+                            r#fn::scan_header_name_lower(raw_line, &mut lower_buf)?;
+                        (pos_colon, upper, None)
+                    }
+                };
             if colon_pos > max_header_key_size {
                 return Err(RequestError::HeaderKeyTooLong(
                     HttpStatus::RequestHeaderFieldsTooLarge,
@@ -1187,11 +1205,16 @@ impl Request {
             };
             Self::check_http_header_value_size(value, max_header_value_size)?;
             if colon_pos <= STACK_HEADER_KEY_LIMIT {
-                // SAFETY: Every index in `0..colon_pos` was initialized from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
-                let lower_bytes: &[u8] =
-                    unsafe { RawCast::uninit_slice_assume_init(&lower_buf, colon_pos) };
-                // SAFETY: Every byte in `lower_bytes` came from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
-                let lower_key: &str = unsafe { from_utf8_unchecked(lower_bytes) };
+                let lower_key: &str = match fast_lower_key {
+                    Some(name) => name,
+                    None => {
+                        // SAFETY: Every index in `0..colon_pos` was initialized from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
+                        let lower_bytes: &[u8] =
+                            unsafe { RawCast::uninit_slice_assume_init(&lower_buf, colon_pos) };
+                        // SAFETY: Every byte in `lower_bytes` came from `HTTP_HEADER_TOKEN_LOWER_TABLE` (ASCII < 0x80).
+                        unsafe { from_utf8_unchecked(lower_bytes) }
+                    }
+                };
                 match colon_pos {
                     4 if lower_key == HOST => {
                         if host_seen || !is_valid_http_host(value) {

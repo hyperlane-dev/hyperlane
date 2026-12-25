@@ -493,6 +493,7 @@ jobs:
             "hyperlane-plugin-compression"
             "hyperlane-plugin-concurrency"
             "hyperlane-plugin-cors"
+            "hyperlane-plugin-csrf"
             "hyperlane-plugin-dedup"
             "hyperlane-plugin-env"
             "hyperlane-plugin-etag"

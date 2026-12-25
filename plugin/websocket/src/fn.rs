@@ -426,7 +426,7 @@ pub(crate) async fn send_sparse_ws_frame(
 /// # Arguments
 ///
 /// - `&mut Stream` - Active client WebSocket stream.
-/// - `&mut Receiver<Vec<u8>>` - Legacy [`BroadcastMap`] receiver.
+/// - `&mut BroadcastReceiver<Vec<u8>>` - Legacy [`BroadcastMap`] receiver.
 /// - `Vec<u8>` - First raw payload received.
 ///
 /// # Returns
@@ -435,7 +435,7 @@ pub(crate) async fn send_sparse_ws_frame(
 #[cold]
 pub(crate) async fn send_legacy_ws_frames(
     stream: &mut Stream,
-    legacy_rx: &mut Receiver<Vec<u8>>,
+    legacy_rx: &mut BroadcastReceiver<Vec<u8>>,
     first_raw: Vec<u8>,
 ) -> bool {
     let mut scratch: WsScratchBuf = take_ws_coalesce_buf();

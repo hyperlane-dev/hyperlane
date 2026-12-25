@@ -80,12 +80,13 @@ impl H3DirectState {
     }
 
     /// Marks the QUIC send stream finished and releases its handle.
+    ///
+    /// Dropping [`SendStream`] atomically invokes `finish()` and wakes the QUIC
+    /// connection driver in a single connection state lock acquisition.
     #[inline(always)]
     pub(super) fn mark_finished(&mut self) {
         self.set_finished(true);
-        if let Some(mut stream) = self.get_mut_send_stream().take() {
-            let _: Result<(), _> = stream.finish();
-        }
+        let _: Option<SendStream> = self.get_mut_send_stream().take();
     }
 
     /// Drains an in-flight direct response wire buffer and finalizes completion state.
@@ -272,14 +273,25 @@ impl H3DirectTransport {
     /// - `SendStream` - The QUIC send half of the new request stream.
     /// - `StreamPeers` - Local and remote addresses of the carrying QUIC connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when socket peer addresses changed and cached `Stream` addresses must be cleared.
     #[inline(always)]
-    pub(super) fn reinit(&mut self, send_stream: SendStream, peers: StreamPeers, is_head: bool) {
+    pub(super) fn reinit(
+        &mut self,
+        send_stream: SendStream,
+        peers: StreamPeers,
+        is_head: bool,
+    ) -> bool {
         let Self {
             peers: slot_peers,
             state,
         } = self;
+        let peers_changed: bool = *slot_peers != peers;
         *slot_peers = peers;
         state.reinit(send_stream, is_head);
+        peers_changed
     }
 }
 
@@ -398,14 +410,16 @@ impl H3StreamGuard {
         }
         match slot {
             Some(stream) => {
-                let _: Option<()> = stream
+                let peers_changed: bool = stream
                     .get_mut_stream()
                     .as_any_mut()
                     .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-                    .map(|transport: &mut H3DirectTransport| {
-                        transport.reinit(send_stream, peers, is_head);
+                    .is_some_and(|transport: &mut H3DirectTransport| {
+                        transport.reinit(send_stream, peers, is_head)
                     });
-                stream.clear_cached_addrs();
+                if peers_changed {
+                    stream.clear_cached_addrs();
+                }
                 stream.set_closed(false);
                 stream
             }
@@ -468,14 +482,16 @@ impl H3StreamGuard {
             H3_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
         let stream: Stream = match pooled {
             Some(mut stream) if *stream.get_request_config() == request_config => {
-                let _: Option<()> = stream
+                let peers_changed: bool = stream
                     .get_mut_stream()
                     .as_any_mut()
                     .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-                    .map(|transport: &mut H3DirectTransport| {
-                        transport.reinit(send_stream, peers, is_head);
+                    .is_some_and(|transport: &mut H3DirectTransport| {
+                        transport.reinit(send_stream, peers, is_head)
                     });
-                stream.clear_cached_addrs();
+                if peers_changed {
+                    stream.clear_cached_addrs();
+                }
                 stream.set_closed(false);
                 stream
             }

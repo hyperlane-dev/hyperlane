@@ -1,3 +1,6 @@
+/// Pre-encoded RFC 7932 empty Brotli stream (`WBITS=16`, `ISLAST=1`, `ISLASTEMPTY=1`).
+pub(crate) const BROTLI_EMPTY_STREAM: &[u8] = &[0x06];
+
 /// Minimum Brotli sliding window size in bits for compact L1-resident small-payload encoding.
 pub(crate) const BROTLI_MIN_WINDOW_BITS: u32 = 10;
 

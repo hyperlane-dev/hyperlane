@@ -47,24 +47,23 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
-    fmt, fs,
+    fmt,
     future::{Future, poll_fn},
     hash::{Hash, Hasher},
-    io::{self, ErrorKind, IoSlice, IoSliceMut, Write, stderr, stdout},
+    io::{self, ErrorKind, IoSlice, Write, stderr, stdout},
     marker::{PhantomData, PhantomPinned},
     mem::{self, ManuallyDrop, MaybeUninit},
     net::{self, SocketAddr},
     num::ParseIntError,
     panic::AssertUnwindSafe,
     pin::{Pin, pin},
-    process::abort,
     ptr,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
-        self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
+        self, Arc, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize},
     },
-    task::{self, Poll, Waker},
+    task::{self, Poll},
     thread,
     time::Duration,
 };
@@ -84,11 +83,9 @@ use {
     inventory::collect,
     lombok_macros::*,
     quinn::{
-        self, AsyncUdpSocket, Chunk, Connection, ConnectionId, ConnectionIdGenerator, Endpoint,
-        EndpointConfig, Incoming, ReadError, RecvStream, Runtime, SendStream, TokioRuntime,
-        TransportConfig, UdpPoller, VarInt, WriteError,
+        self, Chunk, Connection, Endpoint, EndpointConfig, Incoming, ReadError, RecvStream,
+        SendStream, TokioRuntime, TransportConfig, VarInt, WriteError,
         crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicServerConfig},
-        udp::{BATCH_SIZE, RecvMeta, Transmit},
     },
     raw_ptr_cast::{
         InlineDropGuard, InlineStorage, RawAddr, RawCast, RawPtr, StackBuf, VecSpareWriter,
@@ -97,7 +94,7 @@ use {
     rustls::{
         self, SupportedCipherSuite, SupportedProtocolVersion,
         crypto::{
-            CryptoProvider, SecureRandom,
+            CryptoProvider,
             ring::{
                 Ticketer,
                 cipher_suite::{
@@ -126,7 +123,7 @@ use {
     tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
         net::{TcpListener, TcpStream, lookup_host},
-        runtime, spawn,
+        spawn,
         sync::watch::{
             self, Receiver, Sender, channel,
             error::{RecvError, SendError},
@@ -147,32 +144,29 @@ use std::arch::x86_64::{
     __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
 };
 
-#[cfg(not(target_os = "linux"))]
-use tokio::runtime::Handle;
-
 #[cfg(all(test, not(target_os = "linux")))]
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    task::Wake,
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+#[cfg(any(target_os = "linux", test))]
+use std::{fs, sync::Mutex, task::Waker};
 
 #[cfg(test)]
 use {
     h2::client::{self, ResponseFuture, SendRequest},
     quinn::{ConnectionError, crypto::rustls::QuicClientConfig},
     rustls::{
-        ClientConfig, RootCertStore, client::UnbufferedClientConnection, crypto::GetRandomFailed,
-        pki_types::ServerName,
+        ClientConfig, RootCertStore, client::UnbufferedClientConnection, pki_types::ServerName,
     },
     std::{
         env::temp_dir,
         net::{IpAddr, UdpSocket},
-        panic::catch_unwind,
         path::PathBuf,
         process,
+        sync::MutexGuard,
     },
     tokio::{
         io::{DuplexStream, duplex},
+        runtime,
         sync::Notify,
     },
     tokio_rustls::{TlsConnector, client::TlsStream},

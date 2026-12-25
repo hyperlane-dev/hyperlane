@@ -473,6 +473,10 @@ impl H2DirectTransport {
     /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when socket peer addresses changed and cached `Stream` addresses must be cleared.
     #[inline(always)]
     pub(super) fn reinit(
         &mut self,
@@ -480,13 +484,15 @@ impl H2DirectTransport {
         peers: StreamPeers,
         is_head: bool,
         recycled_headers: HeaderMap,
-    ) {
+    ) -> bool {
         let Self {
             peers: slot_peers,
             state,
         } = self;
+        let peers_changed: bool = *slot_peers != peers;
         *slot_peers = peers;
         state.reinit(send_response, is_head, recycled_headers);
+        peers_changed
     }
 }
 
@@ -601,14 +607,16 @@ impl H2StreamGuard {
         is_head: bool,
         recycled_headers: HeaderMap,
     ) {
-        let _: Option<()> = stream
+        let peers_changed: bool = stream
             .get_mut_stream()
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H2DirectTransport>())
-            .map(|transport: &mut H2DirectTransport| {
-                transport.reinit(send_response, peers, is_head, recycled_headers);
+            .is_some_and(|transport: &mut H2DirectTransport| {
+                transport.reinit(send_response, peers, is_head, recycled_headers)
             });
-        stream.clear_cached_addrs();
+        if peers_changed {
+            stream.clear_cached_addrs();
+        }
         stream.set_closed(false);
     }
 

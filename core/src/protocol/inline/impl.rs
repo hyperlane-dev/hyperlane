@@ -680,6 +680,11 @@ impl CompiledPipeline {
                 static_routes.insert(path.clone(), compiled);
             }
         }
+        small_static_routes.sort_unstable_by(
+            |a: &(String, CompiledHook), b: &(String, CompiledHook)| {
+                a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0))
+            },
+        );
         let max_dyn_seg: usize = matcher
             .get_dynamic_route()
             .keys()
@@ -802,7 +807,8 @@ impl CompiledPipeline {
             return None;
         }
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
-        let mut stack_segs: [&str; MAX_STACK_ROUTE_SEGS] = [EMPTY_STR; MAX_STACK_ROUTE_SEGS];
+        let mut stack_segs: [MaybeUninit<&str>; MAX_STACK_ROUTE_SEGS] =
+            [const { MaybeUninit::uninit() }; MAX_STACK_ROUTE_SEGS];
         let mut overflow_segs: Option<Vec<&str>> = None;
         let mut segment_count: usize = 0;
         let mut has_empty_segment: bool = false;
@@ -817,10 +823,15 @@ impl CompiledPipeline {
                         has_empty_segment = true;
                     }
                     if segment_count < MAX_STACK_ROUTE_SEGS {
-                        stack_segs[segment_count] = part;
+                        stack_segs[segment_count].write(part);
                     } else {
-                        let vec: &mut Vec<&str> =
-                            overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                        let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| {
+                            // SAFETY: All `MAX_STACK_ROUTE_SEGS` slots were initialized before overflow.
+                            unsafe {
+                                RawCast::uninit_slice_assume_init(&stack_segs, MAX_STACK_ROUTE_SEGS)
+                            }
+                            .to_vec()
+                        });
                         vec.push(part);
                     }
                     segment_count += 1;
@@ -832,16 +843,21 @@ impl CompiledPipeline {
                 has_empty_segment = true;
             }
             if segment_count < MAX_STACK_ROUTE_SEGS {
-                stack_segs[segment_count] = last_part;
+                stack_segs[segment_count].write(last_part);
             } else {
-                let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| stack_segs.to_vec());
+                let vec: &mut Vec<&str> = overflow_segs.get_or_insert_with(|| {
+                    // SAFETY: All `MAX_STACK_ROUTE_SEGS` slots were initialized before overflow.
+                    unsafe { RawCast::uninit_slice_assume_init(&stack_segs, MAX_STACK_ROUTE_SEGS) }
+                        .to_vec()
+                });
                 vec.push(last_part);
             }
             segment_count += 1;
         }
         let seg_slice: &[&str] = match overflow_segs.as_deref() {
             Some(vec) => vec,
-            None => &stack_segs[..segment_count],
+            // SAFETY: Exactly `0..segment_count` elements of `stack_segs` were initialized above.
+            None => unsafe { RawCast::uninit_slice_assume_init(&stack_segs, segment_count) },
         };
         if !has_empty_segment {
             if *has_dynamic

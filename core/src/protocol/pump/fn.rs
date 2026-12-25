@@ -393,6 +393,7 @@ pub(crate) fn validate_status_code(status_code: usize) -> Result<(), ResponseErr
 /// # Returns
 ///
 /// - `Option<usize>` - Rounded-up CPU quota count, or `None` when unlimited or invalid.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
     let mut parts: SplitWhitespace<'_> = content.split_whitespace();
     let quota_str: &str = parts.next()?;
@@ -418,6 +419,7 @@ pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
 /// # Returns
 ///
 /// - `Option<usize>` - Rounded-up CPU quota count, or `None` when unlimited or invalid.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v1_cpu_quota(quota_str: &str, period_str: &str) -> Option<usize> {
     let quota: i64 = quota_str.trim().parse::<i64>().ok()?;
     let period: i64 = period_str.trim().parse::<i64>().ok()?;
@@ -444,6 +446,7 @@ pub(crate) fn parse_cgroup_v1_cpu_quota(quota_str: &str, period_str: &str) -> Op
 /// # Returns
 ///
 /// - `Option<usize>` - Parsed container CPU limit when bounded, or `None`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn read_cgroup_cpu_limit_from_paths(
     v2_path: &str,
     v1_quota_path: &str,
@@ -469,6 +472,7 @@ pub(crate) fn read_cgroup_cpu_limit_from_paths(
 /// # Returns
 ///
 /// - `usize` - Effective worker count (`>= 1`).
+#[cfg(any(target_os = "linux", test))]
 #[inline(always)]
 pub(crate) fn resolve_effective_workers(
     tokio_workers: usize,
@@ -493,6 +497,7 @@ pub(crate) fn resolve_effective_workers(
 /// # Returns
 ///
 /// - `usize` - Effective worker count (`>= 1`).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn effective_worker_count(tokio_workers: usize) -> usize {
     resolve_effective_workers(
         tokio_workers,

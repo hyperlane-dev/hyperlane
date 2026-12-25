@@ -637,3 +637,43 @@ fn test_security_double_encoded_traversal() {
     assert!(!SecurityPlugin::has_path_traversal("/.%242e"));
     assert!(!SecurityPlugin::has_path_traversal("/.%253e"));
 }
+
+#[test]
+fn test_security_large_host_allowlist_and_csrf_exempt_hash_sets() {
+    let long_host: String = format!("{}.example.test", "a".repeat(130));
+    let long_host_upper: String = format!("{}.EXAMPLE.TEST", "A".repeat(130));
+    let mut cfg: SecurityConfig = SecurityConfig::default();
+    cfg.get_mut_guard().set_allowed_hosts(vec![
+        "h1.example.test".to_owned(),
+        "h2.example.test".to_owned(),
+        "h3.example.test".to_owned(),
+        "h4.example.test".to_owned(),
+        "h5.example.test".to_owned(),
+        long_host.clone(),
+    ]);
+    let mut csrf_cfg: CsrfConfig = CsrfConfig::enabled(b"hash-set-secret".to_vec());
+    csrf_cfg.set_exempt_paths(vec![
+        "/hook1".to_owned(),
+        "/hook2".to_owned(),
+        "/hook3".to_owned(),
+        "/hook4".to_owned(),
+        "/hook5".to_owned(),
+    ]);
+    cfg.set_csrf(csrf_cfg);
+    let plugin: SecurityPlugin = SecurityPlugin::new(cfg, Vec::new());
+    for (host, path, expected_ok) in [
+        ("h3.example.test", "/hook1", true),
+        ("H4.Example.Test", "/hook2", true),
+        (long_host_upper.as_str(), "/hook3", true),
+        ("evil.example.test", "/hook1", false),
+        ("h1.example.test", "/protected", false),
+    ] {
+        let mut ctx: Context = Context::default();
+        ctx.get_mut_request().set_method(Method::Post);
+        ctx.get_mut_request().set_path(path.to_owned());
+        ctx.get_mut_request()
+            .get_mut_headers()
+            .insert(HOST.to_owned(), VecDeque::from([host.to_owned()]));
+        assert_eq!(plugin.inspect_request(&ctx).is_ok(), expected_ok);
+    }
+}

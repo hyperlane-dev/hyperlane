@@ -107,6 +107,10 @@ pub struct SecurityPlugin {
     pub(crate) csrf_cookie_name_valid: bool,
     /// Cached flag indicating whether `X-Powered-By` should be removed from outgoing responses.
     pub(crate) remove_powered_by: bool,
+    /// Precompiled lowercase `O(1)` host allowlist used when `allowed_hosts.len() > HASH_LOOKUP_THRESHOLD`.
+    pub(crate) allowed_hosts_set: Option<HashSetXxHash3_64<String>>,
+    /// Precompiled `O(1)` CSRF exempt path set used when `exempt_paths.len() > HASH_LOOKUP_THRESHOLD`.
+    pub(crate) csrf_exempt_set: Option<HashSetXxHash3_64<String>>,
 }
 
 /// Opt-in request middleware enforcing guards, CSRF checks, custom rules, and applying security headers.

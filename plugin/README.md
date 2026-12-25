@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**42 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**43 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (42)
+## Official Plugins (43)
 
 | Crate                                                             | Path                     | Hook Order (Req / Resp) | Capabilities                                                                                                                                              |
 | :---------------------------------------------------------------- | :----------------------- | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -48,6 +48,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-waf`](./waf/README.md)                         | `plugin/waf`             | `-103` / —              | Zero-allocation alphabet-compressed Aho-Corasick flat-table DFA WAF with streaming URL-decoding, SQLi/XSS/LFI/CMDi/SSRF/XXE/scanner rules, prebuilt `403` |
 | [`hyperlane-plugin-rewrite`](./rewrite/README.md)                 | `plugin/rewrite`         | `-102` / —              | Canonical host/HTTPS redirect (`X-Forwarded-Proto`), slash normalization, `O(1)` `XxHash3_64` static table, segment-bounded prefix & regex rules          |
 | [`hyperlane-plugin-cors`](./cors/README.md)                       | `plugin/cors`            | `-100` / `-80`          | Precompiled zero-alloc CORS headers, exact/suffix/predicate origin matching, credentials safety guard, `OPTIONS` preflight                                |
+| [`hyperlane-plugin-csrf`](./csrf/README.md)                       | `plugin/csrf`            | `-99` / `-74`           | Zero-alloc constant-time CSRF middleware with Fetch Metadata (`Sec-Fetch-Site`/`Origin`/`Referer`) guards, HKDF-HMAC-SHA256 tokens & BREACH XOR masking   |
 | [`hyperlane-plugin-tenant`](./tenant/README.md)                   | `plugin/tenant`          | `-98` / —               | Multi-tenant header/subdomain/path isolation, `XxHash3_64` registry, `TenantResolver`, `TenantContext`, prebuilt `400`/`403`/`404`                        |
 | [`hyperlane-plugin-rate-limit`](./rate_limit/README.md)           | `plugin/rate_limit`      | `-95` / —               | 64-shard lock-free atomic GCRA & fixed-window limiter, bounded key store, `KeyExtractor`/`RateLimitStore` traits, RFC `RateLimit-*` headers               |
 | [`hyperlane-plugin-circuit-breaker`](./circuit_breaker/README.md) | `plugin/circuit_breaker` | `-92` / `88`            | Route/prefix-scoped lock-free atomic sliding-window HTTP circuit breaker (`Closed`/`Open`/`HalfOpen` probe gating), status predicate, prebuilt `503`      |

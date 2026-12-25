@@ -1,5 +1,23 @@
 use super::*;
 
+/// Wire bytes for the canonical `GET / HTTP/1.1` request line.
+pub(crate) const WIRE_GET_ROOT_H11: &[u8] = b"GET / HTTP/1.1";
+
+/// Wire bytes for the canonical `Host:` header prefix.
+pub(crate) const WIRE_HDR_HOST: &[u8] = b"Host:";
+
+/// Wire bytes for the canonical `Accept:` header prefix.
+pub(crate) const WIRE_HDR_ACCEPT: &[u8] = b"Accept:";
+
+/// Wire bytes for the canonical `User-Agent:` header prefix.
+pub(crate) const WIRE_HDR_USER_AGENT: &[u8] = b"User-Agent:";
+
+/// Wire bytes for the canonical `Content-Length:` header prefix.
+pub(crate) const WIRE_HDR_CONTENT_LENGTH: &[u8] = b"Content-Length:";
+
+/// Wire bytes for the canonical `Connection:` header prefix.
+pub(crate) const WIRE_HDR_CONNECTION: &[u8] = b"Connection:";
+
 /// Wire bytes for the GET request method followed by its space delimiter.
 pub(crate) const WIRE_METHOD_GET_SP: &[u8; 4] = b"GET ";
 

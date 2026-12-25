@@ -457,6 +457,15 @@ fn gzip_header_flags_and_error_branches_are_covered() {
     let mut bad_isize: Vec<u8> = full_header_gz.clone();
     bad_isize[len_gz - 1] ^= 0xff;
     assert!(Compress::Gzip.decode(&bad_isize, 1024).is_empty());
+    let mut fname_only_gz: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 255];
+    fname_only_gz.extend_from_slice(b"name.txt\0");
+    fname_only_gz.extend_from_slice(&raw_deflate);
+    fname_only_gz.extend_from_slice(&trailer_crc);
+    fname_only_gz.extend_from_slice(&trailer_isize);
+    assert_eq!(
+        Compress::Gzip.decode(&fname_only_gz, 1024).as_ref(),
+        payload
+    );
 }
 
 #[test]
@@ -592,4 +601,9 @@ fn large_fused_gzip_and_x_gzip_precedence() {
             .as_ref(),
         large_payload.as_slice()
     );
+    for variant in [Compress::Gzip, Compress::Deflate, Compress::Br] {
+        let mut out: Vec<u8> = Vec::new();
+        assert!(variant.encode_into(&[], &mut out));
+        assert!(variant.decode(&out, 64).is_empty());
+    }
 }

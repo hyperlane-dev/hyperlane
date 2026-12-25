@@ -194,6 +194,11 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
     assert!(pipe_big.resolve_route(&mut params, &path18).is_some());
     assert!(
         pipe_big
+            .resolve_route(&mut params, "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q")
+            .is_none()
+    );
+    assert!(
+        pipe_big
             .resolve_route(&mut params, "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t")
             .is_none()
     );

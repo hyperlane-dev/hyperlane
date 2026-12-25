@@ -1,3 +1,9 @@
+/// Pre-encoded RFC 1952 empty gzip member (10-byte header + empty deflate + zero CRC32/ISIZE).
+pub(crate) const GZIP_EMPTY_STREAM: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+];
+
 /// Length in bytes of the fixed RFC 1952 gzip member header.
 pub(crate) const GZIP_HEADER_LEN: usize = 10;
 
