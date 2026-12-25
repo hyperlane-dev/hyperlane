@@ -95,6 +95,8 @@ pub(crate) struct H3ReusableSlot {
     pub(super) recycled_headers: Vec<(String, VecDeque<String>)>,
     /// Reusable read-timeout sleep timer shared across requests on the connection.
     pub(super) read_timer: Option<Pin<Box<Sleep>>>,
+    /// Last validated `:authority` string on this connection, skipping repeated syntax validation.
+    pub(super) last_valid_authority: String,
 }
 
 /// RAII guard aborting the background HTTP/3 unidirectional stream task when the connection exits.

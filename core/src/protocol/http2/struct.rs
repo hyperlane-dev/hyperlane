@@ -96,6 +96,8 @@ pub(crate) struct H2ReusableSlot {
     pub(super) recycled_headers: Vec<(String, VecDeque<String>)>,
     /// Reusable read-timeout sleep timer shared across requests on the connection.
     pub(super) read_timer: Option<Pin<Box<Sleep>>>,
+    /// Last validated `:authority` string on this connection, skipping repeated syntax validation.
+    pub(super) last_valid_authority: String,
 }
 
 /// RAII guard borrowing a pooled boxed HTTP/2 `Stream` and returning it on drop.

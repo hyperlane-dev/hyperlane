@@ -3,6 +3,9 @@ use super::*;
 /// Wire bytes for the canonical `GET / HTTP/1.1` request line.
 pub(crate) const WIRE_GET_ROOT_H11: &[u8] = b"GET / HTTP/1.1";
 
+/// Wire bytes for the canonical `GET / HTTP/1.1\r\n` request line including CRLF terminator.
+pub(crate) const WIRE_GET_ROOT_H11_CRLF: &[u8] = b"GET / HTTP/1.1\r\n";
+
 /// Wire bytes for the canonical `Host:` header prefix.
 pub(crate) const WIRE_HDR_HOST: &[u8] = b"Host:";
 

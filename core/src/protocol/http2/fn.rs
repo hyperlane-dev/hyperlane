@@ -13,6 +13,7 @@ pub(super) fn recycle_h2_slot(slot: Box<H2ReusableSlot>) {
         stream,
         recycled_headers,
         read_timer: _,
+        last_valid_authority: _,
     } = *slot;
     return_pooled_context(ctx);
     return_target_buffer(target);
@@ -80,6 +81,7 @@ fn take_h2_slot(
             stream: None,
             recycled_headers: Vec::new(),
             read_timer: None,
+            last_valid_authority: String::new(),
         })
     })
 }
@@ -291,6 +293,7 @@ pub(crate) async fn h2_request_task(
         slot.ctx.get_mut_request(),
         &mut slot.target,
         &mut slot.recycled_headers,
+        &mut slot.last_valid_authority,
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -313,7 +316,7 @@ pub(crate) async fn h2_request_task(
     let needs_body_read: bool =
         has_body_stream || !matches!(prepared.declared_content_length, None | Some(0));
     if needs_body_read
-        && let Err(error) = collect_h2_body_with_timer(
+        && let Err(error) = Box::pin(collect_h2_body_with_timer(
             &mut send_response,
             &mut recv_stream,
             &request_config,
@@ -321,7 +324,7 @@ pub(crate) async fn h2_request_task(
             prepared.expect_continue,
             slot.ctx.get_mut_request().get_mut_body(),
             &mut slot.read_timer,
-        )
+        ))
         .await
     {
         slot.target.clear();
@@ -338,6 +341,7 @@ pub(crate) async fn h2_request_task(
         let _: Option<String> = reset_pooled_context(&mut slot.ctx);
         return slot;
     }
+    drop(recv_stream);
     if let Some(error) = prepared.deferred_error {
         slot.target.clear();
         Box::pin(h2_fail_request(
@@ -353,8 +357,7 @@ pub(crate) async fn h2_request_task(
         let _: Option<String> = reset_pooled_context(&mut slot.ctx);
         return slot;
     }
-    let mut recycled_headers: HeaderMap = mem::take(&mut parts.headers);
-    recycled_headers.clear();
+    let recycled_headers: HeaderMap = mem::take(&mut parts.headers);
     let is_head: bool = slot.ctx.get_request().get_method().is_head();
     let target: String = mem::take(&mut slot.target);
     let H2ReusableSlot {
@@ -374,7 +377,9 @@ pub(crate) async fn h2_request_task(
     server
         .run_protocol_lifecycle_in_place(&shared.pipeline, stream, ctx, target)
         .await;
-    H2StreamGuard::finish_bound(stream).await;
+    if !H2StreamGuard::finish_bound_sync(stream) {
+        Box::pin(H2StreamGuard::finish_bound_slow(stream)).await;
+    }
     let mut reused_target: String = reset_protocol_slot_context(ctx, slot_header_pool)
         .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
         .unwrap_or_default();

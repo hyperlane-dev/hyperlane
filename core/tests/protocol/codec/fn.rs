@@ -96,6 +96,116 @@ fn qpack_rejects_negative_base_and_malformed_request_targets() {
     let mut negative_base: Vec<u8> = literal_block(&normal);
     negative_base[1] = 0x80;
     assert!(decode_test_request(&negative_base).is_err());
+    let overflow_prefix_int: [u8; 13] = [
+        0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+    ];
+    assert!(decode_test_request(&overflow_prefix_int).is_err());
+    let canonical_get: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's',
+        b't',
+    ];
+    let mut cached_req: Request = Request::default();
+    let mut cached_target: String = String::new();
+    let mut cached_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut cached_hn: Vec<u8> = Vec::new();
+    let mut cached_hv: Vec<u8> = Vec::new();
+    let mut cached_auth: String = String::new();
+    let cfg_default: RequestConfig = RequestConfig::default();
+    assert!(
+        decode_qpack_request_cached(
+            &canonical_get,
+            &cfg_default,
+            (&mut cached_req, &mut cached_target, &mut cached_pool),
+            (&mut cached_hn, &mut cached_hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    assert!(
+        decode_qpack_request_cached(
+            &canonical_get,
+            &cfg_default,
+            (&mut cached_req, &mut cached_target, &mut cached_pool),
+            (&mut cached_hn, &mut cached_hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    let canonical_get_other: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x0B, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.',
+        b'o', b'r', b'g',
+    ];
+    assert!(
+        decode_qpack_request_cached(
+            &canonical_get_other,
+            &cfg_default,
+            (&mut cached_req, &mut cached_target, &mut cached_pool),
+            (&mut cached_hn, &mut cached_hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    let mut h2_parts_1: http::request::Parts = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://localhost/")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut h2_parts_2: http::request::Parts = http::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://localhost/")
+        .header("expect", "100-continue")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut h2_parts_3: http::request::Parts = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("https://example.org/")
+        .header("expect", "100-continue")
+        .header("expect", "100-continue")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut h2_auth: String = String::new();
+    assert!(
+        prepare_h2_request_with_pool(
+            &cfg_default,
+            &mut h2_parts_1,
+            false,
+            &mut cached_req,
+            &mut cached_target,
+            &mut cached_pool,
+            &mut h2_auth,
+        )
+        .is_ok()
+    );
+    assert!(
+        prepare_h2_request_with_pool(
+            &cfg_default,
+            &mut h2_parts_2,
+            false,
+            &mut cached_req,
+            &mut cached_target,
+            &mut cached_pool,
+            &mut h2_auth,
+        )
+        .is_ok()
+    );
+    assert!(
+        prepare_h2_request_with_pool(
+            &cfg_default,
+            &mut h2_parts_3,
+            true,
+            &mut cached_req,
+            &mut cached_target,
+            &mut cached_pool,
+            &mut h2_auth,
+        )
+        .is_ok()
+    );
     let invalid: [(usize, &str); 6] = [
         (0, "GE T"),
         (1, "1https"),
@@ -1822,6 +1932,7 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
             HeaderValue::from_str(&format!("v{i}")).unwrap(),
         );
     }
+    let mut last_valid_authority: String = String::new();
     let _: H2PreparedRequest = prepare_h2_request_with_pool(
         &low_cfg,
         &mut parts_many,
@@ -1829,6 +1940,7 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
         &mut req,
         &mut target,
         &mut local_pool,
+        &mut last_valid_authority,
     )
     .unwrap();
     assert!(req.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS);
@@ -1849,6 +1961,7 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
         &mut req,
         &mut target,
         &mut local_pool,
+        &mut last_valid_authority,
     )
     .unwrap();
     assert_eq!(req.try_get_header("x-keep").unwrap().len(), 2);
@@ -1880,6 +1993,7 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
         &mut req,
         &mut target,
         &mut local_pool,
+        &mut last_valid_authority,
     )
     .unwrap();
     assert_eq!(

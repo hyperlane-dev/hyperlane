@@ -1,0 +1,397 @@
+use super::*;
+
+/// Computes a deterministic basis-point bucket in `0..10_000` for `(flag_name, subject)`.
+///
+/// # Arguments
+///
+/// - `&str` - Feature flag name.
+/// - `&str` - Sticky subject key.
+///
+/// # Returns
+///
+/// - `u16` - Deterministic bucket in `0..10_000`.
+#[inline(always)]
+pub(crate) fn compute_rollout_bucket(flag_name: &str, subject: &str) -> u16 {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(flag_name.as_bytes());
+    hasher.write(ROLLOUT_HASH_SEP);
+    hasher.write(subject.as_bytes());
+    (hasher.finish() % u64::from(ROLLOUT_BASIS_POINTS)) as u16
+}
+
+/// Computes an independent deterministic variant point in `0..total_weight` for `(flag_name, subject)`.
+///
+/// # Arguments
+///
+/// - `&str` - Feature flag name.
+/// - `&str` - Sticky subject key.
+/// - `u32` - Positive sum of configured variant weights.
+///
+/// # Returns
+///
+/// - `u32` - Deterministic variant selector in `0..total_weight`.
+#[inline(always)]
+pub(crate) fn compute_variant_point(flag_name: &str, subject: &str, total_weight: u32) -> u32 {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(flag_name.as_bytes());
+    hasher.write(VARIANT_HASH_SEP);
+    hasher.write(subject.as_bytes());
+    (hasher.finish() % u64::from(total_weight)) as u32
+}
+
+/// Normalizes a path prefix into canonical leading-slash, no-trailing-slash form.
+///
+/// # Arguments
+///
+/// - `&str` - Raw configured path prefix.
+///
+/// # Returns
+///
+/// - `String` - Normalized prefix (or `"/"` for root/blank inputs).
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_owned();
+    }
+    let without_trailing: &str = trimmed.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        return "/".to_owned();
+    }
+    if without_trailing.starts_with('/') {
+        without_trailing.to_owned()
+    } else {
+        format!("/{without_trailing}")
+    }
+}
+
+/// Checks whether `path` begins with segment-bounded normalized `prefix`.
+///
+/// # Arguments
+///
+/// - `&str` - Request path.
+/// - `&str` - Normalized path prefix.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `prefix` or continues with `'/'`.
+#[inline(always)]
+pub(crate) fn matches_path_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/')
+}
+
+/// Looks up the last value of `lower_key` on `request` without allocating.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Lowercased header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed header value when present.
+#[inline(always)]
+pub(crate) fn get_request_header_back_ref<'a>(
+    request: &'a Request,
+    lower_key: &str,
+) -> Option<&'a str> {
+    if let Some(values) = request.get_headers().get(lower_key) {
+        return values.back().map(String::as_str);
+    }
+    for (name, values) in request.get_headers() {
+        if name.eq_ignore_ascii_case(lower_key) {
+            return values.back().map(String::as_str);
+        }
+    }
+    None
+}
+
+/// Looks up the last value of query parameter `name` on `request` without allocating.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Query parameter key.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed query value when present.
+#[inline(always)]
+pub(crate) fn get_request_query_ref<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .get_querys()
+        .get(name)
+        .and_then(|values: &VecDeque<String>| values.back())
+        .map(String::as_str)
+}
+
+/// Extracts a named cookie value from an HTTP `Cookie` header without heap allocation.
+///
+/// # Arguments
+///
+/// - `&'a str` - Raw `Cookie` header value.
+/// - `&str` - Target cookie name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Trimmed non-empty cookie value when found.
+#[inline]
+pub(crate) fn find_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        if let Some((raw_name, raw_val)) = part.split_once('=')
+            && raw_name.trim() == target_name
+        {
+            let value: &str = raw_val.trim();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Builds a preformatted HTTP/1.1 wire rejection response for a [`RouteFlagGate`].
+///
+/// # Arguments
+///
+/// - `usize` - HTTP status code.
+/// - `&str` - `Content-Type` header value.
+/// - `&[u8]` - Response body payload.
+///
+/// # Returns
+///
+/// - `Arc<[u8]>` - Immutable prebuilt HTTP/1.1 wire bytes.
+pub(crate) fn build_prebuilt_gate_wire(
+    status: usize,
+    content_type: &str,
+    body: &[u8],
+) -> Arc<[u8]> {
+    let phrase: &'static str = HttpStatus::phrase_ref(status);
+    let len_str: String = body.len().to_string();
+    let cap: usize = HTTP11_WIRE_PREFIX.len()
+        + 4
+        + phrase.len()
+        + WIRE_HEADER_CONTENT_TYPE.len()
+        + content_type.len()
+        + WIRE_HEADER_CONTENT_LENGTH.len()
+        + len_str.len()
+        + WIRE_HEADER_TAIL.len()
+        + body.len();
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    out.extend_from_slice(HTTP11_WIRE_PREFIX.as_bytes());
+    out.extend_from_slice(status.to_string().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(phrase.as_bytes());
+    out.extend_from_slice(WIRE_HEADER_CONTENT_TYPE.as_bytes());
+    out.extend_from_slice(content_type.as_bytes());
+    out.extend_from_slice(WIRE_HEADER_CONTENT_LENGTH.as_bytes());
+    out.extend_from_slice(len_str.as_bytes());
+    out.extend_from_slice(WIRE_HEADER_TAIL.as_bytes());
+    out.extend_from_slice(body);
+    Arc::from(out)
+}
+
+/// Compiles one [`FlagDefinition`] into an immutable read-optimized [`CompiledFlag`].
+///
+/// # Arguments
+///
+/// - `&FlagDefinition` - Declarative flag definition.
+///
+/// # Returns
+///
+/// - `CompiledFlag` - Compiled read-optimized flag.
+pub(crate) fn compile_flag(def: &FlagDefinition) -> CompiledFlag {
+    let mut allowlist: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+    for item in def.get_allowlist() {
+        let _: bool = allowlist.insert(item.clone());
+    }
+    let mut blocklist: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+    for item in def.get_blocklist() {
+        let _: bool = blocklist.insert(item.clone());
+    }
+    let rules: Box<[CompiledRule]> = def
+        .get_rules()
+        .iter()
+        .map(|rule: &TargetingRule| -> CompiledRule {
+            let condition: CompiledCondition = match rule.get_condition() {
+                TargetingCondition::HeaderEquals { name, value } => {
+                    CompiledCondition::HeaderEquals {
+                        name_lower: name.to_ascii_lowercase(),
+                        value: value.clone(),
+                    }
+                }
+                TargetingCondition::QueryEquals { name, value } => CompiledCondition::QueryEquals {
+                    name: name.clone(),
+                    value: value.clone(),
+                },
+                TargetingCondition::PathPrefix(prefix) => {
+                    CompiledCondition::PathPrefix(normalize_prefix(prefix))
+                }
+            };
+            CompiledRule {
+                condition,
+                enabled: rule.get_enabled(),
+                variant: Arc::from(rule.get_variant().as_str()),
+            }
+        })
+        .collect::<Vec<CompiledRule>>()
+        .into_boxed_slice();
+    let mut variant_thresholds: Vec<(u32, Arc<str>)> = Vec::with_capacity(def.get_variants().len());
+    let mut cumulative: u32 = 0;
+    for arm in def.get_variants() {
+        let weight: u32 = arm.get_weight_bps();
+        if weight > 0 {
+            cumulative = cumulative.saturating_add(weight);
+            variant_thresholds.push((cumulative, Arc::from(arm.get_name().as_str())));
+        }
+    }
+    CompiledFlag {
+        name: Arc::from(def.get_name().as_str()),
+        enabled: def.get_enabled(),
+        kill_switch: def.get_kill_switch(),
+        rollout_bps: def.get_rollout_bps().min(ROLLOUT_BASIS_POINTS),
+        allowlist,
+        blocklist,
+        rules,
+        variant_thresholds: variant_thresholds.into_boxed_slice(),
+        variant_total_weight: cumulative,
+        default_variant: Arc::from(def.get_default_variant().as_str()),
+        off_variant: Arc::from(def.get_off_variant().as_str()),
+    }
+}
+
+/// Compiles a full [`FeatureFlagsConfig`] into an immutable [`FlagSnapshot`].
+///
+/// # Arguments
+///
+/// - `FeatureFlagsConfig` - Declarative plugin configuration.
+/// - `u64` - Snapshot generation counter.
+///
+/// # Returns
+///
+/// - `FlagSnapshot` - Compiled read-optimized snapshot.
+pub(crate) fn compile_snapshot(config: FeatureFlagsConfig, generation: u64) -> FlagSnapshot {
+    let mut flag_index: HashMapXxHash3_64<String, usize> =
+        HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+    let mut ordered_vec: Vec<CompiledFlag> = Vec::with_capacity(config.get_flags().len());
+    for def in config.get_flags() {
+        let idx: usize = ordered_vec.len();
+        let _: Option<usize> = flag_index.insert(def.get_name().clone(), idx);
+        ordered_vec.push(compile_flag(def));
+    }
+    let gates: Box<[CompiledGate]> = config
+        .get_gates()
+        .iter()
+        .map(|gate: &RouteFlagGate| -> CompiledGate {
+            let prebuilt_wire: Arc<[u8]> = build_prebuilt_gate_wire(
+                gate.get_status(),
+                gate.get_content_type(),
+                gate.get_body(),
+            );
+            CompiledGate {
+                path_prefix: normalize_prefix(gate.get_path_prefix()),
+                flag_index: flag_index
+                    .get(gate.get_flag_name())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                status: gate.get_status(),
+                content_type: Arc::from(gate.get_content_type().as_str()),
+                body: Arc::from(gate.get_body().as_slice()),
+                prebuilt_wire,
+            }
+        })
+        .collect::<Vec<CompiledGate>>()
+        .into_boxed_slice();
+    FlagSnapshot {
+        subject_header_lower: config.get_subject_header().to_ascii_lowercase(),
+        subject_cookie: config.subject_cookie.clone(),
+        fallback_subject: config.get_fallback_subject().clone(),
+        emit_response_header: config.get_emit_response_header(),
+        response_header_name: config.get_response_header_name().clone(),
+        config,
+        generation,
+        flag_index,
+        ordered: ordered_vec.into_boxed_slice(),
+        gates,
+    }
+}
+
+/// Reads an `Arc<FlagSnapshot>` from a shared [`RwLock`], recovering transparently if poisoned.
+///
+/// # Arguments
+///
+/// - `&RwLock<Arc<FlagSnapshot>>` - Shared snapshot lock.
+///
+/// # Returns
+///
+/// - `Arc<FlagSnapshot>` - Cloned handle to the active immutable snapshot.
+#[inline(always)]
+pub(crate) fn load_snapshot(lock: &RwLock<Arc<FlagSnapshot>>) -> Arc<FlagSnapshot> {
+    let guard: RwLockReadGuard<'_, Arc<FlagSnapshot>> =
+        lock.read().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(&guard)
+}
+
+/// Formats evaluated flags into a compact comma-separated `name=variant` header string.
+///
+/// # Arguments
+///
+/// - `&FeatureFlagEvaluations` - Evaluated flags for the current request.
+///
+/// # Returns
+///
+/// - `String` - Formatted response header value (empty when no flags are configured).
+pub(crate) fn format_response_header(evaluations: &FeatureFlagEvaluations) -> String {
+    let entries: &[FlagEvaluation] = evaluations.get_entries().as_slice();
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out: String = String::with_capacity(entries.len() * 16);
+    for (idx, item) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(item.get_name());
+        out.push('=');
+        out.push_str(item.get_variant());
+    }
+    out
+}
+
+/// Stores a staged route gate rejection inside `ctx` for asynchronous wire emission.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `CompiledGate` - Gate metadata to emit.
+#[inline]
+pub(crate) fn store_gate_rejection(ctx: &mut Context, gate: CompiledGate) {
+    let _: &mut Context = ctx.set_attribute(
+        ATTR_FEATURE_FLAGS_GATE_PENDING,
+        PendingGateRejection { gate },
+    );
+}
+
+/// Takes and clears a staged route gate rejection from `ctx`, if present.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<CompiledGate>` - Staged gate metadata, if any.
+#[inline]
+pub(crate) fn take_gate_rejection(ctx: &mut Context) -> Option<CompiledGate> {
+    let pending: Option<PendingGateRejection> =
+        ctx.try_get_attribute::<PendingGateRejection, _>(ATTR_FEATURE_FLAGS_GATE_PENDING);
+    if pending.is_some() {
+        let _: &mut Context = ctx.remove_attribute(ATTR_FEATURE_FLAGS_GATE_PENDING);
+    }
+    pending.map(|item: PendingGateRejection| item.gate)
+}

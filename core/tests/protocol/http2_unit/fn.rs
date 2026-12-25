@@ -226,8 +226,9 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             .poll_write_response(&mut cx, &mut resp_te, false)
             .is_none()
     );
+    let big_len: usize = H2_DIRECT_SEND_BODY_LIMIT + 32;
     let mut resp_big: Response = Response::default();
-    resp_big.set_body(vec![b'b'; 40]);
+    resp_big.set_body(vec![b'b'; big_len]);
     let p_big: Option<Poll<io::Result<()>>> =
         Pin::new(&mut tr3).poll_write_response(&mut cx, &mut resp_big, false);
     assert!(matches!(p_big, Some(Poll::Pending)));
@@ -279,7 +280,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
         .await;
         (t, c, got)
     };
-    assert_eq!(got3.len(), 40);
+    assert_eq!(got3.len(), big_len);
     assert!(
         Pin::new(&mut t3)
             .poll_write_response(&mut cx, &mut resp_big, false)
@@ -395,7 +396,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
         Pin::new(&mut tr6).poll_write(&mut cx, b"X-A: 1\r\n"),
         Poll::Ready(Ok(8))
     ));
-    let mut finish_head: Vec<u8> = b"Content-Length: 30\r\n\r\n".to_vec();
+    let mut finish_head: Vec<u8> = b"Content-Length: 40\r\n\r\n".to_vec();
     finish_head.extend_from_slice(&[b'z'; 30]);
     assert!(matches!(
         Pin::new(&mut tr6).poll_write(&mut cx, &finish_head),
@@ -891,7 +892,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
     );
     assert!(matches!(
         Pin::new(&mut tr_z)
-            .poll_write(&mut cx, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"),
+            .poll_write(&mut cx, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nbody"),
         Poll::Ready(Ok(38))
     ));
     drop(tr_z);
@@ -952,6 +953,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
         stream: None,
         recycled_headers: vec![("x-k".to_owned(), VecDeque::from(["v".to_owned()]))],
         read_timer: None,
+        last_valid_authority: String::new(),
     }));
     let (_rf_rs, mut cs_rs, _sr_rs, mut srv_resp_rs): (
         ResponseFuture,

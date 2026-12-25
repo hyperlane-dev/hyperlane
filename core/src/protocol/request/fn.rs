@@ -22,6 +22,7 @@ pub(crate) fn prepare_h2_request(
     target: &mut String,
 ) -> Result<H2PreparedRequest, RequestError> {
     let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut last_valid_authority: String = String::new();
     prepare_h2_request_with_pool(
         config,
         parts,
@@ -29,6 +30,7 @@ pub(crate) fn prepare_h2_request(
         request,
         target,
         &mut local_pool,
+        &mut last_valid_authority,
     )
 }
 
@@ -47,6 +49,7 @@ pub(crate) fn prepare_h2_request(
 /// - `&mut Request` - The recycled framework request to populate in place.
 /// - `&mut String` - The recycled buffer receiving the original wire target.
 /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local header/query entry cache.
+/// - `&mut String` - Connection-local cached last validated authority value.
 ///
 /// # Returns
 ///
@@ -58,6 +61,7 @@ pub(crate) fn prepare_h2_request_with_pool(
     request: &mut Request,
     target: &mut String,
     local_pool: &mut Vec<(String, VecDeque<String>)>,
+    last_valid_authority: &mut String,
 ) -> Result<H2PreparedRequest, RequestError> {
     let max_body_size: usize = config.get_max_body_size();
     let max_header_count: usize = config.get_max_header_count();
@@ -87,51 +91,65 @@ pub(crate) fn prepare_h2_request_with_pool(
         let mut seen_mask: u64 = 0;
         for (name, value) in parts.headers.iter() {
             let key: &str = name.as_str();
-            if is_forbidden_h2_header(key, value.as_bytes()) {
-                drain_protocol_headers_to_pool(target_headers, local_pool);
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            if key == CONTENT_LENGTH {
-                if declared_content_length.is_some() {
-                    if cl_error.is_none() {
-                        cl_error = Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-                    }
-                } else if cl_error.is_none() {
-                    match value.to_str() {
-                        Ok(val_str) => match parse_ascii_length(val_str) {
-                            Ok(parsed) => {
-                                if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                                    && parsed > max_body_size
-                                {
-                                    cl_error = Some(RequestError::ContentLengthTooLarge(
-                                        HttpStatus::PayloadTooLarge,
-                                    ));
-                                } else {
-                                    declared_content_length = Some(parsed);
-                                }
-                            }
-                            Err(err) => cl_error = Some(err),
-                        },
-                        Err(_) => {
-                            cl_error =
-                                Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+            match key {
+                CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TRANSFER_ENCODING | UPGRADE => {
+                    drain_protocol_headers_to_pool(target_headers, local_pool);
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                TE if !value
+                    .as_bytes()
+                    .eq_ignore_ascii_case(HTTP_TE_TRAILERS.as_bytes()) =>
+                {
+                    drain_protocol_headers_to_pool(target_headers, local_pool);
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                HOST => {
+                    host_count += 1;
+                    if host_count == 1 {
+                        match value.to_str() {
+                            Ok(val_str) => host_val = Some(val_str),
+                            Err(_) => host_invalid = true,
                         }
                     }
                 }
-            } else if key == HOST {
-                host_count += 1;
-                if host_count == 1 {
-                    match value.to_str() {
-                        Ok(val_str) => host_val = Some(val_str),
-                        Err(_) => host_invalid = true,
+                EXPECT
+                    if has_body_stream
+                        && !expect_continue
+                        && contains_continue_member(value.as_bytes()) =>
+                {
+                    expect_continue = true;
+                }
+                CONTENT_LENGTH => {
+                    if declared_content_length.is_some() {
+                        if cl_error.is_none() {
+                            cl_error =
+                                Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                        }
+                    } else if cl_error.is_none() {
+                        match value.to_str() {
+                            Ok(val_str) => match parse_ascii_length(val_str) {
+                                Ok(parsed) => {
+                                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                                        && parsed > max_body_size
+                                    {
+                                        cl_error = Some(RequestError::ContentLengthTooLarge(
+                                            HttpStatus::PayloadTooLarge,
+                                        ));
+                                    } else {
+                                        declared_content_length = Some(parsed);
+                                    }
+                                }
+                                Err(err) => cl_error = Some(err),
+                            },
+                            Err(_) => {
+                                cl_error = Some(RequestError::InvalidContentLength(
+                                    HttpStatus::BadRequest,
+                                ));
+                            }
+                        }
                     }
                 }
-            } else if has_body_stream
-                && !expect_continue
-                && key == EXPECT
-                && contains_continue_member(value.as_bytes())
-            {
-                expect_continue = true;
+                _ => {}
             }
             let Ok(val_str) = value.to_str() else {
                 if header_error.is_none() {
@@ -218,7 +236,17 @@ pub(crate) fn prepare_h2_request_with_pool(
     let effective_host: Option<&str> = if host_count > 0 { host_val } else { None };
     if deferred_error.is_none() {
         let authority_bad: bool = match authority {
-            Some(val) => !is_valid_authority_value(val),
+            Some(val) => {
+                if !last_valid_authority.is_empty() && last_valid_authority.as_str() == val {
+                    false
+                } else if is_valid_authority_value(val) {
+                    last_valid_authority.clear();
+                    last_valid_authority.push_str(val);
+                    false
+                } else {
+                    true
+                }
+            }
             None => false,
         };
         let same_raw: bool = matches!((authority, effective_host), (Some(a), Some(h)) if a == h);
@@ -676,24 +704,6 @@ pub(crate) fn is_valid_authority_value(value: &str) -> bool {
         idx += 1;
     }
     true
-}
-
-/// Reports whether an HTTP/2 or HTTP/3 request header name/value is a forbidden connection header.
-///
-/// # Arguments
-///
-/// - `&str` - Lowercase header name.
-/// - `&[u8]` - Raw header value bytes.
-///
-/// # Returns
-///
-/// - `bool` - `true` when RFC 9113 §8.2.2 forbids this header on incoming requests.
-fn is_forbidden_h2_header(name: &str, value: &[u8]) -> bool {
-    match name {
-        CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TRANSFER_ENCODING | UPGRADE => true,
-        TE => !value.eq_ignore_ascii_case(HTTP_TE_TRAILERS.as_bytes()),
-        _ => false,
-    }
 }
 
 /// Checks that the request authority and the host header name the same host.

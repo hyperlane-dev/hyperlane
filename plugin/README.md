@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**43 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**44 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (43)
+## Official Plugins (44)
 
 | Crate                                                             | Path                     | Hook Order (Req / Resp) | Capabilities                                                                                                                                              |
 | :---------------------------------------------------------------- | :----------------------- | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -54,6 +54,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-circuit-breaker`](./circuit_breaker/README.md) | `plugin/circuit_breaker` | `-92` / `88`            | Route/prefix-scoped lock-free atomic sliding-window HTTP circuit breaker (`Closed`/`Open`/`HalfOpen` probe gating), status predicate, prebuilt `503`      |
 | [`hyperlane-plugin-auth`](./auth/README.md)                       | `plugin/auth`            | `-90` / —               | Pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, extensible async `Authenticator`                                         |
 | [`hyperlane-plugin-canary`](./canary/README.md)                   | `plugin/canary`          | `-88` / `-68`           | Feature flags, A/B experiments & deterministic `XxHash3_64` basis-point sticky rollouts, forced overrides, `X-Variant` + `Vary`                           |
+| [`hyperlane-plugin-feature-flags`](./feature_flags/README.md)     | `plugin/feature_flags`   | `-87` / `-67`           | Zero-alloc deterministic `XxHash3_64` progressive rollouts, weighted variants, allow/blocklists, targeting rules, hot-reload snapshots & prebuilt gates   |
 | [`hyperlane-plugin-session`](./session/README.md)                 | `plugin/session`         | `-85` / `-70`           | 64-shard bounded `InMemorySessionStore` + pluggable `SessionStore`, HMAC-SHA256 signed cookies, dirty-tracked reads, `regenerate_id()`                    |
 | [`hyperlane-plugin-cache`](./cache/README.md)                     | `plugin/cache`           | `-80` / `-65`           | 64-shard bounded cache, single-flight stampede coalescing, pluggable `CacheStore`, HTTP `Cache-Control`/`Age`/`X-Cache`                                   |
 | [`hyperlane-plugin-dedup`](./dedup/README.md)                     | `plugin/dedup`           | `-79` / `-64`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt HTTP/1.1 wire sharing, RAII panic cleanup, `X-Dedup-Status`  |
