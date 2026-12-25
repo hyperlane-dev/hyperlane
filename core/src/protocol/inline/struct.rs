@@ -57,6 +57,8 @@ pub(crate) struct InlineRequestFuture<'a> {
 /// Immutable per-server dispatch table compiled once when [`Server::run`] starts.
 #[derive(Clone)]
 pub(crate) struct CompiledPipeline {
+    /// Direct fast-path slot for the `"/"` static route when registered.
+    pub(super) root_route: Option<CompiledHook>,
     /// Small static route table scanned linearly without hashing when route count is small.
     pub(super) small_static_routes: SmallStaticRoutes,
     /// Static exact-match routes used when route count exceeds [`SMALL_STATIC_ROUTE_LIMIT`].

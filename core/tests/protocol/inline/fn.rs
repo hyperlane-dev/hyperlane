@@ -136,9 +136,14 @@ fn route_trie_and_compiled_pipeline_full_coverage() {
     );
     let mut srv_small: Server = Server::default();
     let long_static_path: String = format!("/{}", "a".repeat(66));
+    srv_small.route::<SyncStatusHook>("/");
     srv_small.route::<SyncStatusHook>("/small");
     srv_small.route::<SyncStatusHook>(&long_static_path);
     let pipe_small: CompiledPipeline = CompiledPipeline::from_server(&srv_small);
+    params.insert("old".to_owned(), "1".to_owned());
+    assert!(pipe_small.resolve_route(&mut params, "/").is_some());
+    assert!(params.is_empty());
+    assert!(pipe_small.resolve_route(&mut params, "x").is_none());
     params.insert("old".to_owned(), "1".to_owned());
     assert!(pipe_small.resolve_route(&mut params, "/small").is_some());
     assert!(params.is_empty());

@@ -497,6 +497,7 @@ jobs:
             "hyperlane-plugin-dedup"
             "hyperlane-plugin-env"
             "hyperlane-plugin-etag"
+            "hyperlane-plugin-feature-flags"
             "hyperlane-plugin-gateway"
             "hyperlane-plugin-graphql"
             "hyperlane-plugin-grpc"

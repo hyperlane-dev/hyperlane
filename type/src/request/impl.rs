@@ -1063,38 +1063,53 @@ impl Request {
         };
         let first_line_end: usize = first_lf + 1;
         let first_line_bytes: &[u8] = &buffer[..first_line_end];
-        let first_line: &str = if first_line_bytes.is_ascii() {
-            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
-            unsafe { from_utf8_unchecked(first_line_bytes) }
-        } else {
-            match from_utf8(first_line_bytes) {
-                Ok(text) => text,
-                Err(_) => return Err(RequestError::ReadConnection(HttpStatus::BadRequest)),
-            }
-        };
-        line_buffer.clear();
-        line_buffer.push_str(first_line);
-        let (method, full_path, query_index, hash_index, version): (
-            Method,
-            &str,
-            Option<usize>,
-            Option<usize>,
-            HttpVersion,
-        ) = Self::parse_http_first_line_fused(first_line)?;
-        let target_start: usize = full_path.as_ptr() as usize - first_line.as_ptr() as usize;
-        let target_end: usize = target_start + full_path.len();
         let max_path_size: usize = config.get_max_path_size();
-        Self::check_http_path_size(full_path, max_path_size)?;
-        let query: &str = Self::get_http_query(full_path, query_index, hash_index);
+        let (target_start, target_end, query): (usize, usize, &str) = if first_line_bytes
+            == WIRE_GET_ROOT_H11_CRLF
+        {
+            // SAFETY: `WIRE_GET_ROOT_H11_CRLF` is pure ASCII (`"GET / HTTP/1.1\r\n"`).
+            let first_line: &str = unsafe { from_utf8_unchecked(first_line_bytes) };
+            line_buffer.clear();
+            line_buffer.push_str(first_line);
+            Self::check_http_path_size(DEFAULT_HTTP_PATH, max_path_size)?;
+            self.get_mut_path().push_str(DEFAULT_HTTP_PATH);
+            self.set_version(HttpVersion::Http1_1);
+            self.set_method(Method::Get);
+            (4, 5, EMPTY_STR)
+        } else {
+            let first_line: &str = if first_line_bytes.is_ascii() {
+                // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+                unsafe { from_utf8_unchecked(first_line_bytes) }
+            } else {
+                match from_utf8(first_line_bytes) {
+                    Ok(text) => text,
+                    Err(_) => return Err(RequestError::ReadConnection(HttpStatus::BadRequest)),
+                }
+            };
+            line_buffer.clear();
+            line_buffer.push_str(first_line);
+            let (method, full_path, query_index, hash_index, version): (
+                Method,
+                &str,
+                Option<usize>,
+                Option<usize>,
+                HttpVersion,
+            ) = Self::parse_http_first_line_fused(first_line)?;
+            let target_start: usize = full_path.as_ptr() as usize - first_line.as_ptr() as usize;
+            let target_end: usize = target_start + full_path.len();
+            Self::check_http_path_size(full_path, max_path_size)?;
+            let query: &str = Self::get_http_query(full_path, query_index, hash_index);
+            let path_slice: &str = Self::get_http_path(full_path, query_index, hash_index);
+            self.get_mut_path().push_str(path_slice);
+            self.set_version(version);
+            self.set_method(method);
+            (target_start, target_end, query)
+        };
         let max_query_count: usize = if max_path_size == DEFAULT_LOW_SECURITY_MAX_PATH_SIZE {
             usize::MAX
         } else {
             HTTP_MAX_QUERY_PARAM_COUNT
         };
-        let path_slice: &str = Self::get_http_path(full_path, query_index, hash_index);
-        self.get_mut_path().push_str(path_slice);
-        self.set_version(version);
-        self.set_method(method);
         let Request {
             querys,
             headers,

@@ -30,6 +30,18 @@ pub(crate) const WIRE_METHOD_TRACE: &[u8] = TRACE.as_bytes();
 /// Additional punctuation allowed in a URI scheme.
 pub(crate) const H3_SCHEME_PUNCTUATION: &[u8] = b"+-.";
 
+/// QPACK single-byte static index encoding for `:path /` (index 1).
+pub(crate) const QPACK_STATIC_PATH_ROOT: u8 = 0xC1;
+
+/// QPACK single-byte static index encoding for `:method GET` (index 17).
+pub(crate) const QPACK_STATIC_METHOD_GET: u8 = 0xD1;
+
+/// QPACK single-byte static index encoding for `:method POST` (index 20).
+pub(crate) const QPACK_STATIC_METHOD_POST: u8 = 0xD4;
+
+/// QPACK single-byte static index encoding for `:scheme https` (index 23).
+pub(crate) const QPACK_STATIC_SCHEME_HTTPS: u8 = 0xD7;
+
 /// QPACK match key for the content type field.
 pub(crate) const QPACK_CONTENT_TYPE_NAME: &[u8] = CONTENT_TYPE.as_bytes();
 

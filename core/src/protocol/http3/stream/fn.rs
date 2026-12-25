@@ -128,6 +128,7 @@ pub(super) fn recycle_h3_slot(slot: Box<H3ReusableSlot>) {
         huffman_val,
         recycled_headers,
         read_timer: _,
+        last_valid_authority: _,
     } = *slot;
     return_pooled_context(ctx);
     return_target_buffer(target);
@@ -199,6 +200,7 @@ fn take_h3_slot(
             huffman_val: Vec::new(),
             recycled_headers: Vec::new(),
             read_timer: None,
+            last_valid_authority: String::new(),
         })
     })
 }
@@ -839,14 +841,15 @@ pub(super) async fn read_h3_request_headers(
     let mut huffman_name: Vec<u8> = Vec::new();
     let mut huffman_val: Vec<u8> = Vec::new();
     let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut last_valid_authority: String = String::new();
     read_h3_request_headers_with_scratch(
         connection,
         recv,
-        buf,
-        pos,
+        (buf, pos),
         config,
         (request, target, &mut local_pool),
         (&mut huffman_name, &mut huffman_val),
+        &mut last_valid_authority,
     )
     .await
 }
@@ -857,11 +860,11 @@ pub(super) async fn read_h3_request_headers(
 ///
 /// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
 /// - `&mut RecvStream` - The QUIC receive stream.
-/// - `&mut Vec<u8>` - The pooled read buffer.
-/// - `&mut usize` - Read cursor inside `buf`.
+/// - `(&mut Vec<u8>, &mut usize)` - The pooled read buffer and read cursor inside it.
 /// - `&RequestConfig` - Security limits.
 /// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
 /// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
+/// - `&mut String` - Connection-local cached last validated `:authority` value.
 ///
 /// # Returns
 ///
@@ -869,12 +872,13 @@ pub(super) async fn read_h3_request_headers(
 pub(super) async fn read_h3_request_headers_with_scratch(
     connection: &Connection,
     recv: &mut RecvStream,
-    buf: &mut Vec<u8>,
-    pos: &mut usize,
+    buf_cursor: (&mut Vec<u8>, &mut usize),
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+    last_valid_authority: &mut String,
 ) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+    let (buf, pos): (&mut Vec<u8>, &mut usize) = buf_cursor;
     let (request, target, local_pool): (
         &mut Request,
         &mut String,
@@ -911,11 +915,12 @@ pub(super) async fn read_h3_request_headers_with_scratch(
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
         let payload_end: usize = *pos + payload_len;
-        let meta: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+        let meta: H3DecodedRequestMeta = decode_qpack_request_cached(
             &buf[*pos..payload_end],
             config,
             (request, target, local_pool),
             (huffman_name, huffman_val),
+            last_valid_authority,
         )?;
         *pos = payload_end;
         return Ok(Some(meta));
@@ -1070,14 +1075,15 @@ pub(super) async fn read_h3_request_headers_fast(
     let mut huffman_name: Vec<u8> = Vec::new();
     let mut huffman_val: Vec<u8> = Vec::new();
     let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut last_valid_authority: String = String::new();
     Ok(read_h3_request_headers_fast_with_scratch(
         connection,
         recv,
-        read_buf,
-        read_pos,
+        (read_buf, read_pos),
         config,
         (request, target, &mut local_pool),
         (&mut huffman_name, &mut huffman_val),
+        &mut last_valid_authority,
     )
     .await?
     .map(|(meta, _): (H3DecodedRequestMeta, bool)| meta))
@@ -1090,11 +1096,11 @@ pub(super) async fn read_h3_request_headers_fast(
 ///
 /// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
 /// - `&mut RecvStream` - The QUIC receive stream.
-/// - `&mut Option<Vec<u8>>` - Lazily-allocated pooled buffer populated only when trailing bytes or multi-chunk reads occur.
-/// - `&mut usize` - Read cursor inside the optional buffer.
+/// - `(&mut Option<Vec<u8>>, &mut usize)` - Lazily-allocated pooled buffer and its read cursor.
 /// - `&RequestConfig` - Security limits.
 /// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
 /// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
+/// - `&mut String` - Connection-local cached last validated `:authority` value.
 ///
 /// # Returns
 ///
@@ -1102,12 +1108,13 @@ pub(super) async fn read_h3_request_headers_fast(
 pub(super) async fn read_h3_request_headers_fast_with_scratch(
     connection: &Connection,
     recv: &mut RecvStream,
-    read_buf: &mut Option<Vec<u8>>,
-    read_pos: &mut usize,
+    read_state: (&mut Option<Vec<u8>>, &mut usize),
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+    last_valid_authority: &mut String,
 ) -> Result<Option<(H3DecodedRequestMeta, bool)>, RequestError> {
+    let (read_buf, read_pos): (&mut Option<Vec<u8>>, &mut usize) = read_state;
     let (request, target, local_pool): (
         &mut Request,
         &mut String,
@@ -1161,11 +1168,12 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
                 let header_start: usize = type_len + len_bytes;
                 let frame_end: usize = header_start + payload_len;
                 if frame_end <= filled {
-                    let meta: H3DecodedRequestMeta = match decode_qpack_request_with_scratch(
+                    let meta: H3DecodedRequestMeta = match decode_qpack_request_cached(
                         &bytes[header_start..frame_end],
                         config,
                         (request, target, local_pool),
                         (huffman_name, huffman_val),
+                        last_valid_authority,
                     ) {
                         Ok(meta) => meta,
                         Err(error) => return Poll::Ready(Err(error)),
@@ -1222,11 +1230,11 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
     Ok(read_h3_request_headers_with_scratch(
         connection,
         recv,
-        read_buf.get_or_insert_with(take_h3_buffer),
-        read_pos,
+        (read_buf.get_or_insert_with(take_h3_buffer), read_pos),
         config,
         (request, target, local_pool),
         (huffman_name, huffman_val),
+        last_valid_authority,
     )
     .await?
     .map(|meta: H3DecodedRequestMeta| (meta, false)))
@@ -1294,17 +1302,18 @@ pub(crate) async fn h3_request_task_with_slot(
             huffman_val,
             recycled_headers,
             read_timer,
+            last_valid_authority,
             ..
         } = &mut *slot;
         let mut reading: Pin<&mut _> = pin!(async {
             let Some((meta, stream_finished)) = read_h3_request_headers_fast_with_scratch(
                 connection,
                 &mut recv_stream,
-                &mut read_buf,
-                &mut read_pos,
+                (&mut read_buf, &mut read_pos),
                 &request_config,
                 (ctx.get_mut_request(), target, recycled_headers),
                 (huffman_name, huffman_val),
+                last_valid_authority,
             )
             .await?
             else {
@@ -1313,43 +1322,15 @@ pub(crate) async fn h3_request_task_with_slot(
             if stream_finished {
                 return Ok(Some(meta));
             }
-            let body: &mut Vec<u8> = ctx.get_mut_request().get_mut_body();
-            body.clear();
-            if let Some(expected) = meta.declared_content_length
-                && expected > 0
-            {
-                body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
-            }
-            if meta.expect_continue {
-                send_stream
-                    .write_all(H3_CONTINUE_FRAME)
-                    .await
-                    .map_err(|error: WriteError| RequestError::Request(error.to_string()))?;
-            }
-            if read_buf.is_none()
-                && !meta.expect_continue
-                && matches!(meta.declared_content_length, None | Some(0))
-            {
-                match recv_stream.read_chunk(H3_READ_CHUNK_SIZE, true).await {
-                    Ok(None) => return Ok(Some(meta)),
-                    Ok(Some(chunk)) => {
-                        let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-                        buf.extend_from_slice(&chunk.bytes);
-                        read_pos = 0;
-                    }
-                    Err(error) => return Err(RequestError::Request(error.to_string())),
-                }
-            }
-            let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-            collect_h3_data_frames(
+            Box::pin(read_h3_remaining_body(
                 connection,
+                &mut send_stream,
                 &mut recv_stream,
-                buf,
-                &mut read_pos,
+                (&mut read_buf, &mut read_pos),
                 max_body_size,
-                meta.declared_content_length,
-                body,
-            )
+                meta,
+                ctx.get_mut_request().get_mut_body(),
+            ))
             .await?;
             Ok(Some(meta))
         });
@@ -1438,13 +1419,80 @@ pub(crate) async fn h3_request_task_with_slot(
     server
         .run_protocol_lifecycle_in_place(&shared.pipeline, stream, ctx, target)
         .await;
-    H3StreamGuard::finish_bound(stream).await;
+    if !H3StreamGuard::finish_bound_sync(stream) {
+        Box::pin(H3StreamGuard::finish_bound_slow(stream)).await;
+    }
     let mut reused_target: String = reset_protocol_slot_context(ctx, slot_header_pool)
         .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
         .unwrap_or_default();
     reused_target.clear();
     slot.target = reused_target;
     slot
+}
+
+/// Outlined slow path collecting remaining HTTP/3 body frames when FIN was not present in the first read.
+///
+/// # Arguments
+///
+/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut SendStream` - The QUIC send stream for optional `100 Continue` emission.
+/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `(&mut Option<Vec<u8>>, &mut usize)` - Optional pooled leftover buffer and its read cursor.
+/// - `usize` - Maximum permitted body length.
+/// - `H3DecodedRequestMeta` - Decoded request framing metadata.
+/// - `&mut Vec<u8>` - Destination request body buffer.
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` once the body completes cleanly.
+#[cold]
+async fn read_h3_remaining_body(
+    connection: &Connection,
+    send_stream: &mut SendStream,
+    recv_stream: &mut RecvStream,
+    read_state: (&mut Option<Vec<u8>>, &mut usize),
+    max_body_size: usize,
+    meta: H3DecodedRequestMeta,
+    body: &mut Vec<u8>,
+) -> Result<(), RequestError> {
+    let (read_buf, read_pos): (&mut Option<Vec<u8>>, &mut usize) = read_state;
+    body.clear();
+    if let Some(expected) = meta.declared_content_length
+        && expected > 0
+    {
+        body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
+    }
+    if meta.expect_continue {
+        send_stream
+            .write_all(H3_CONTINUE_FRAME)
+            .await
+            .map_err(|error: WriteError| RequestError::Request(error.to_string()))?;
+    }
+    if read_buf.is_none()
+        && !meta.expect_continue
+        && matches!(meta.declared_content_length, None | Some(0))
+    {
+        match recv_stream.read_chunk(H3_READ_CHUNK_SIZE, true).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(chunk)) => {
+                let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+                buf.extend_from_slice(&chunk.bytes);
+                *read_pos = 0;
+            }
+            Err(error) => return Err(RequestError::Request(error.to_string())),
+        }
+    }
+    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+    collect_h3_data_frames(
+        connection,
+        recv_stream,
+        buf,
+        read_pos,
+        max_body_size,
+        meta.declared_content_length,
+        body,
+    )
+    .await
 }
 
 /// Answers an HTTP/3 request that failed before a handler could run.

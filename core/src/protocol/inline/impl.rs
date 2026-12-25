@@ -650,7 +650,12 @@ impl CompiledPipeline {
     /// - `Self` - The compiled zero-lock dispatch table.
     pub(crate) fn from_server(server: &Server) -> Self {
         let matcher: &RouteMatcher = server.get_route_matcher();
-        let static_count: usize = matcher.get_static_route().len();
+        let mut root_route: Option<CompiledHook> = None;
+        let has_root: bool = matcher.get_static_route().contains_key(DEFAULT_HTTP_PATH);
+        let static_count: usize = matcher
+            .get_static_route()
+            .len()
+            .saturating_sub(usize::from(has_root));
         let mut small_static_routes: SmallStaticRoutes = if static_count <= SMALL_STATIC_ROUTE_LIMIT
         {
             Vec::with_capacity(static_count)
@@ -663,6 +668,11 @@ impl CompiledPipeline {
         let mut max_static_len: usize = 0;
         let mut static_len_mask: u64 = 0;
         for (path, handler) in matcher.get_static_route().iter() {
+            let compiled: CompiledHook = lookup_inline_hook(handler);
+            if path.as_str() == DEFAULT_HTTP_PATH {
+                root_route = Some(compiled);
+                continue;
+            }
             let len: usize = path.len();
             if len < min_static_len {
                 min_static_len = len;
@@ -673,7 +683,6 @@ impl CompiledPipeline {
             if len < 64 {
                 static_len_mask |= 1u64 << len;
             }
-            let compiled: CompiledHook = lookup_inline_hook(handler);
             if static_count <= SMALL_STATIC_ROUTE_LIMIT {
                 small_static_routes.push((path.clone(), compiled));
             } else {
@@ -734,6 +743,7 @@ impl CompiledPipeline {
             .map(lookup_inline_hook)
             .collect();
         Self {
+            root_route,
             small_static_routes,
             static_routes,
             min_static_len,
@@ -766,6 +776,7 @@ impl CompiledPipeline {
         path: &str,
     ) -> Option<&CompiledHook> {
         let Self {
+            root_route,
             small_static_routes,
             static_routes,
             min_static_len,
@@ -779,6 +790,15 @@ impl CompiledPipeline {
             ..
         } = self;
         let path_len: usize = path.len();
+        if path_len == 1
+            && path.as_bytes()[0] == DEFAULT_HTTP_PATH_BYTES[0]
+            && let Some(hook) = root_route.as_ref()
+        {
+            if !params.is_empty() {
+                return_route_param_entries(params.drain());
+            }
+            return Some(hook);
+        }
         if path_len >= *min_static_len
             && path_len <= *max_static_len
             && (path_len >= 64 || ((*static_len_mask >> path_len) & 1) != 0)
@@ -955,11 +975,26 @@ impl CompiledPipeline {
             false
         };
         ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
-        if ctx.get_request().get_version().is_http1_1() {
-            ctx.get_mut_response().reset();
+        let req_version: &HttpVersion = ctx.get_request().get_version();
+        let version_differs: bool = ctx.get_response().get_version() != req_version;
+        let next_version: Option<HttpVersion> = if version_differs {
+            Some(req_version.clone())
         } else {
-            let version: HttpVersion = ctx.get_request().get_version().clone();
-            ctx.get_mut_response().reset().set_version(version);
+            None
+        };
+        let resp: &mut Response = ctx.get_mut_response();
+        resp.set_status_code(HttpStatus::Ok.code());
+        let stored_reason: &mut String = resp.get_mut_reason_phrase();
+        if stored_reason.as_str() != OK {
+            stored_reason.clear();
+            stored_reason.push_str(OK);
+        }
+        if !resp.get_headers().is_empty() {
+            resp.clear_headers();
+        }
+        resp.get_mut_body().clear();
+        if let Some(version) = next_version {
+            resp.set_version(version);
         }
         let Self {
             request_middleware, ..

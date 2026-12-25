@@ -290,11 +290,7 @@ fn decode_prefix_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), Reques
     let first: u8 = *buf
         .first()
         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-    let max_prefix: u8 = if prefix_bits == 8 {
-        u8::MAX
-    } else {
-        (1u8 << prefix_bits) - 1
-    };
+    let max_prefix: u8 = (1u8 << prefix_bits) - 1;
     let initial: u8 = first & max_prefix;
     if initial < max_prefix {
         return Ok((u64::from(initial), 1));
@@ -522,11 +518,42 @@ pub(crate) fn decode_qpack_request(
 /// # Returns
 ///
 /// - `Result<H3DecodedRequestMeta, RequestError>` - Extracted framing metadata or protocol error.
+#[cfg(test)]
 pub(crate) fn decode_qpack_request_with_scratch(
     payload: &[u8],
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<H3DecodedRequestMeta, RequestError> {
+    let mut last_valid_authority: String = String::new();
+    decode_qpack_request_cached(
+        payload,
+        config,
+        dest,
+        huffman_scratch,
+        &mut last_valid_authority,
+    )
+}
+
+/// Decodes a QPACK request header block using reusable scratch buffers, local header pool, and cached valid authority.
+///
+/// # Arguments
+///
+/// - `&[u8]` - The `HEADERS` frame payload bytes.
+/// - `&RequestConfig` - Security limits for path, headers and body size.
+/// - `H3DecodeDest<'_>` - Destination request, target buffer, and connection-local header pool.
+/// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable Huffman name and value scratch buffers.
+/// - `&mut String` - Connection-local last validated `:authority` value.
+///
+/// # Returns
+///
+/// - `Result<H3DecodedRequestMeta, RequestError>` - Extracted framing metadata or protocol error.
+pub(crate) fn decode_qpack_request_cached(
+    payload: &[u8],
+    config: &RequestConfig,
+    dest: H3DecodeDest<'_>,
+    huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
+    last_valid_authority: &mut String,
 ) -> Result<H3DecodedRequestMeta, RequestError> {
     let (request, target, local_pool): (
         &mut Request,
@@ -534,21 +561,11 @@ pub(crate) fn decode_qpack_request_with_scratch(
         &mut Vec<(String, VecDeque<String>)>,
     ) = dest;
     let (name_scratch, val_scratch): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
-    if payload.len() < 2 {
+    if payload.len() < 2 || payload[0] != 0 || payload[1] != 0 {
         drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
-    let (ric, ric_len): (u64, usize) = decode_prefix_int(payload, 8)?;
-    if ric != 0 {
-        drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
-        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-    }
-    let (delta_base, base_len): (u64, usize) = decode_prefix_int(&payload[ric_len..], 7)?;
-    if delta_base != 0 || payload[ric_len] & 0x80 != 0 {
-        drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
-        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-    }
-    let mut pos: usize = ric_len + base_len;
+    let mut pos: usize = 2;
     if !request.get_querys().is_empty() {
         drain_protocol_headers_to_pool(request.get_mut_querys(), local_pool);
     }
@@ -568,6 +585,24 @@ pub(crate) fn decode_qpack_request_with_scratch(
     let mut scheme: Option<&str> = None;
     let mut scheme_owned: Option<String> = None;
     let mut has_path: bool = false;
+    let mut is_root_path: bool = false;
+    if payload.len() >= 4 && payload[3] == QPACK_STATIC_SCHEME_HTTPS {
+        if payload[2] == QPACK_STATIC_METHOD_GET {
+            method = Some(Method::Get);
+            scheme = Some(HTTPS_SCHEME);
+            pos = 4;
+            if payload.get(4) == Some(&QPACK_STATIC_PATH_ROOT) {
+                has_path = true;
+                is_root_path = true;
+                target.push_str(DEFAULT_HTTP_PATH);
+                pos = 5;
+            }
+        } else if payload[2] == QPACK_STATIC_METHOD_POST {
+            method = Some(Method::Post);
+            scheme = Some(HTTPS_SCHEME);
+            pos = 4;
+        }
+    }
     let mut authority_buf: StackBuf<u8, 128> = StackBuf::new();
     let mut has_authority: bool = false;
     let mut authority_owned: Option<String> = None;
@@ -734,14 +769,13 @@ pub(crate) fn decode_qpack_request_with_scratch(
                 ));
             }
             match name_slice {
-                "connection" | "proxy-connection" | "keep-alive" | "upgrade"
-                | "transfer-encoding" => {
+                CONNECTION | PROXY_CONNECTION | KEEP_ALIVE | UPGRADE | TRANSFER_ENCODING => {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
-                "te" if !val_slice.eq_ignore_ascii_case("trailers") => {
+                TE if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) => {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
-                "host" => {
+                HOST => {
                     if has_host {
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
@@ -749,6 +783,11 @@ pub(crate) fn decode_qpack_request_with_scratch(
                     let bytes: &[u8] = val_slice.as_bytes();
                     if !host_buf.try_extend_from_slice(bytes) {
                         host_owned = Some(val_slice.to_owned());
+                    }
+                }
+                EXPECT => {
+                    if value_has_continue_expectation(val_slice) {
+                        expect_continue = true;
                     }
                 }
                 CONTENT_LENGTH => {
@@ -769,9 +808,6 @@ pub(crate) fn decode_qpack_request_with_scratch(
                         ));
                     }
                     declared_content_length = Some(parsed_len);
-                }
-                "expect" if value_has_continue_expectation(val_slice) => {
-                    expect_continue = true;
                 }
                 _ => {}
             }
@@ -841,8 +877,10 @@ pub(crate) fn decode_qpack_request_with_scratch(
         if !scheme_ok {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
-        if (!target.starts_with(DEFAULT_HTTP_PATH) && !(target == "*" && method == Method::Options))
-            || target.contains(HASH)
+        if !is_root_path
+            && ((!target.starts_with(DEFAULT_HTTP_PATH)
+                && !(target == "*" && method == Method::Options))
+                || target.contains(HASH))
         {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
@@ -872,8 +910,12 @@ pub(crate) fn decode_qpack_request_with_scratch(
     let effective_authority: &str = auth_str
         .or(host_str)
         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-    if !is_valid_authority_value(effective_authority) {
-        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    if last_valid_authority.is_empty() || last_valid_authority.as_str() != effective_authority {
+        if !is_valid_authority_value(effective_authority) {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
+        last_valid_authority.clear();
+        last_valid_authority.push_str(effective_authority);
     }
     if let (Some(auth), Some(host)) = (auth_str, host_str)
         && auth != host
@@ -886,18 +928,26 @@ pub(crate) fn decode_qpack_request_with_scratch(
         host_out.clear();
         host_out.push_str(effective_authority);
     }
-    let path_str: &str = target.as_str();
-    let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
-        Some(q) => (&path_str[..q], &path_str[q + 1..]),
-        None => (path_str, EMPTY_STR),
-    };
-    let req_path: &mut String = request.get_mut_path();
-    if req_path.as_str() != clean_path {
-        req_path.clear();
-        req_path.push_str(clean_path);
-    }
-    if !query_str.is_empty() {
-        fill_request_querys_from_pool(query_str, request.get_mut_querys(), local_pool);
+    if is_root_path {
+        let req_path: &mut String = request.get_mut_path();
+        if req_path.as_str() != DEFAULT_HTTP_PATH {
+            req_path.clear();
+            req_path.push_str(DEFAULT_HTTP_PATH);
+        }
+    } else {
+        let path_str: &str = target.as_str();
+        let (clean_path, query_str): (&str, &str) = match path_str.find(QUERY) {
+            Some(q) => (&path_str[..q], &path_str[q + 1..]),
+            None => (path_str, EMPTY_STR),
+        };
+        let req_path: &mut String = request.get_mut_path();
+        if req_path.as_str() != clean_path {
+            req_path.clear();
+            req_path.push_str(clean_path);
+        }
+        if !query_str.is_empty() {
+            fill_request_querys_from_pool(query_str, request.get_mut_querys(), local_pool);
+        }
     }
     let is_head: bool = method.is_head();
     request.set_method(method);

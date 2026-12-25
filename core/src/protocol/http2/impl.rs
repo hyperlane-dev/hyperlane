@@ -412,6 +412,12 @@ impl H2DirectState {
         if body_bytes.is_empty() {
             return Ok(0);
         }
+        if parsed.announced_len == Some(body_bytes.len())
+            && body_bytes.len() <= H2_DIRECT_SEND_BODY_LIMIT
+        {
+            let chunk: H2BodyBuf = H2BodyBuf::from_slice(body_bytes);
+            return self.send_h2_chunk_and_advance(chunk, body_bytes.len(), true);
+        }
         match self.poll_send_body_chunk(context, body_bytes) {
             Poll::Ready(result) => result,
             Poll::Pending => Ok(0),
@@ -668,13 +674,17 @@ impl H2StreamGuard {
         }
     }
 
-    /// Finalizes and releases a bound HTTP/2 `Stream` in place without moving it out of its slot.
+    /// Attempts to finalize and release a bound HTTP/2 `Stream` synchronously without creating an async state.
     ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Active HTTP/2 stream bound via [`Self::bind_slot`].
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the stream had already completed cleanly and was released inline.
     #[inline(always)]
-    pub(crate) async fn finish_bound(stream: &mut Stream) {
+    pub(crate) fn finish_bound_sync(stream: &mut Stream) -> bool {
         let already_finished: bool = stream
             .get_mut_stream()
             .as_any_mut()
@@ -687,11 +697,34 @@ impl H2StreamGuard {
                     false
                 }
             });
-        if !already_finished {
-            let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            Self::release_transport(stream);
+        if already_finished {
+            stream.set_closed(false);
         }
+        already_finished
+    }
+
+    /// Shuts down and releases a bound HTTP/2 `Stream` that did not finish synchronously during handling.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/2 stream bound via [`Self::bind_slot`].
+    #[cold]
+    pub(crate) async fn finish_bound_slow(stream: &mut Stream) {
+        let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+        Self::release_transport(stream);
         stream.set_closed(false);
+    }
+
+    /// Finalizes and releases a bound HTTP/2 `Stream` in place without moving it out of its slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/2 stream bound via [`Self::bind_slot`].
+    #[inline(always)]
+    pub(crate) async fn finish_bound(stream: &mut Stream) {
+        if !Self::finish_bound_sync(stream) {
+            Self::finish_bound_slow(stream).await;
+        }
     }
 
     /// Returns a released HTTP/2 `Stream` to [`H2_STREAM_POOL`] when capacity remains.

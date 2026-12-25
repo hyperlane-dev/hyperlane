@@ -432,13 +432,17 @@ impl H3StreamGuard {
         }
     }
 
-    /// Finalizes and releases a bound HTTP/3 `Stream` in place without moving it out of its slot.
+    /// Attempts to finalize and release a bound HTTP/3 `Stream` synchronously without creating an async state.
     ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot`].
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the stream had already completed cleanly and was released inline.
     #[inline(always)]
-    pub(crate) async fn finish_bound(stream: &mut Stream) {
+    pub(crate) fn finish_bound_sync(stream: &mut Stream) -> bool {
         let already_finished: bool = stream
             .get_mut_stream()
             .as_any_mut()
@@ -451,11 +455,34 @@ impl H3StreamGuard {
                     false
                 }
             });
-        if !already_finished {
-            let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-            Self::release_transport(stream);
+        if already_finished {
+            stream.set_closed(false);
         }
+        already_finished
+    }
+
+    /// Shuts down and releases a bound HTTP/3 `Stream` that did not finish synchronously during handling.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot`].
+    #[cold]
+    pub(crate) async fn finish_bound_slow(stream: &mut Stream) {
+        let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+        Self::release_transport(stream);
         stream.set_closed(false);
+    }
+
+    /// Finalizes and releases a bound HTTP/3 `Stream` in place without moving it out of its slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot`].
+    #[inline(always)]
+    pub(crate) async fn finish_bound(stream: &mut Stream) {
+        if !Self::finish_bound_sync(stream) {
+            Self::finish_bound_slow(stream).await;
+        }
     }
 
     /// Takes a pooled boxed HTTP/3 `Stream` (or allocates one on first use) and binds it to the send stream.

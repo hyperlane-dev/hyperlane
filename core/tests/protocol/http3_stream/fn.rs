@@ -812,6 +812,7 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
             huffman_val: Vec::with_capacity(MAX_POOLED_BUFFER_CAPACITY + 1),
             recycled_headers: Vec::new(),
             read_timer: None,
+            last_valid_authority: String::new(),
         });
         oversized_slot =
             h3_request_task_with_slot(&env_low.shared, peers, &srv_conn, ss, sr, oversized_slot)

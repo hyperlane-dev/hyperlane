@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-feature-flags"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """A zero-allocation, lock-free snapshot Feature Flags & Progressive Rollout middleware plugin for the Hyperlane framework featuring deterministic XxHash3_64 basis-point sticky rollouts, independent multi-variant weighted arms, O(1) allowlist/blocklist targeting, header/query/path-prefix rules, hot-reload kill switches, route gating with prebuilt HTTP/1.1 wire responses, and cache-line-aligned atomic telemetry."""
+keywords = ["http", "feature-flags", "rollout", "middleware", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
