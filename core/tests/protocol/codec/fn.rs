@@ -1058,9 +1058,69 @@ async fn response_and_pump_codec_helpers_full_coverage() {
         hdrs.insert("bad name".to_owned(), VecDeque::from(vec!["ok".to_owned()]));
         hdrs.insert(
             "x-custom".to_owned(),
-            VecDeque::from(vec!["ok".to_owned(), "\x01bad".to_owned()]),
+            VecDeque::from(vec![
+                "ok".to_owned(),
+                "\x01bad".to_owned(),
+                STATIC_CT_PROBLEM_JSON_UTF8.to_owned(),
+                STATIC_VAL_NOSNIFF.to_owned(),
+                STATIC_VAL_WILDCARD.to_owned(),
+                STATIC_VAL_NO_CACHE.to_owned(),
+                STATIC_VAL_NO_STORE.to_owned(),
+                STATIC_VAL_MAX_AGE_0.to_owned(),
+                STATIC_VAL_ACCEPT_ENCODING.to_owned(),
+                STATIC_VAL_ORIGIN.to_owned(),
+                STATIC_VAL_BYTES.to_owned(),
+                STATIC_VAL_DENY.to_owned(),
+                STATIC_VAL_SAMEORIGIN.to_owned(),
+                STATIC_VAL_BR.to_owned(),
+                STATIC_VAL_GZIP.to_owned(),
+                STATIC_VAL_HYPERLANE.to_owned(),
+                STATIC_GRPC_STATUS_OK.to_owned(),
+            ]),
         );
+        for static_hdr in [
+            DATE,
+            ETAG,
+            VARY,
+            SERVER,
+            STATIC_HDR_X_CACHE,
+            LOCATION,
+            SET_COOKIE,
+            RETRY_AFTER,
+            STATIC_GRPC_STATUS_HEADER,
+            STATIC_HDR_X_REQUEST_ID,
+            CACHE_CONTROL,
+            ACCEPT_RANGES,
+            STATIC_HDR_X_FRAME_OPTIONS,
+            CONTENT_ENCODING,
+            STATIC_HDR_X_CONTENT_TYPE_OPTIONS,
+            STATIC_HDR_HSTS,
+            ACCESS_CONTROL_ALLOW_ORIGIN,
+            "x-04",
+            "x-0006",
+            "x-00007",
+            "x-000008",
+            "x-00000010",
+            "x-000000011",
+            "x-0000000012",
+            "x-00000000013",
+            "x-0000000000015",
+            "x-00000000000016",
+            "x-00000000000000000022",
+            "x-00000000000000000000025",
+            "x-0000000000000000000000027",
+        ] {
+            if static_hdr != CONTENT_ENCODING {
+                hdrs.insert(static_hdr.to_owned(), VecDeque::from(vec!["v".to_owned()]));
+            }
+        }
     }
+    let mut r_static_ce: Response = Response::default();
+    r_static_ce.set_header(CONTENT_ENCODING, STATIC_VAL_GZIP);
+    assert!(build_h2_direct_head(&r_static_ce, false, false, &mut HeaderMap::new()).is_none());
+    let ce_wire: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nX-Frame-Options: DENY\r\n\r\n";
+    assert!(parse_protocol_response_head(ce_wire, false, &mut HeaderMap::new()).is_ok());
     r_rich.set_body(vec![b'x'; 5]);
     let mut rec_rich: HeaderMap = HeaderMap::with_capacity(4);
     assert!(

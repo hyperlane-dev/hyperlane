@@ -210,15 +210,13 @@ where
     let _: Option<()> = ROUTE_PARAM_POOL
         .try_with(|pool: &RefCell<Vec<(String, String)>>| {
             let mut pool: RefMut<'_, Vec<(String, String)>> = pool.borrow_mut();
-            for (mut key, mut val) in entries {
+            for (key, val) in entries {
                 if pool.len() >= MAX_POOLED_PROTOCOL_HEADERS {
                     break;
                 }
                 if key.capacity() <= MAX_POOLED_STRING_CAPACITY
                     && val.capacity() <= MAX_POOLED_STRING_CAPACITY
                 {
-                    key.clear();
-                    val.clear();
                     pool.push((key, val));
                 }
             }

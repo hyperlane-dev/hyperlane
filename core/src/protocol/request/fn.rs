@@ -563,7 +563,8 @@ pub(crate) fn insert_pooled_map_entry(
     key: &str,
     value: &str,
 ) {
-    let bit: u64 = protocol_key_bloom_bit(key.as_bytes());
+    let key_bytes: &[u8] = key.as_bytes();
+    let bit: u64 = protocol_key_bloom_bit(key_bytes);
     if (*seen_mask & bit) != 0
         && let Some(existing) = map.get_mut(key)
     {
@@ -571,25 +572,22 @@ pub(crate) fn insert_pooled_map_entry(
         return;
     }
     *seen_mask |= bit;
-    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
-        .pop()
-        .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-    pooled_key.clear();
-    pooled_key.push_str(key);
-    if pooled_values.len() == 1 {
-        pooled_values[0].clear();
-        pooled_values[0].push_str(value);
+    let mut matched_key: bool = false;
+    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = if let Some(pos) = pool
+        .iter()
+        .rposition(|entry: &(String, VecDeque<String>)| entry.0.as_bytes() == key_bytes)
+    {
+        matched_key = true;
+        pool.swap_remove(pos)
     } else {
-        while pooled_values.len() > 1 {
-            pooled_values.pop_back();
-        }
-        if let Some(slot) = pooled_values.front_mut() {
-            slot.clear();
-            slot.push_str(value);
-        } else {
-            pooled_values.push_back(value.to_owned());
-        }
+        pool.pop()
+            .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
+    };
+    if !matched_key {
+        pooled_key.clear();
+        pooled_key.push_str(key);
     }
+    write_single_protocol_value(&mut pooled_values, value);
     let _: Option<VecDeque<String>> = map.insert(pooled_key, pooled_values);
 }
 

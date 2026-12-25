@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**47 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**48 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (47)
+## Official Plugins (48)
 
 | Crate                                                             | Path                     | Hook Order (Req / Resp) | Capabilities                                                                                                                                               |
 | :---------------------------------------------------------------- | :----------------------- | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -63,6 +63,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-dedup`](./dedup/README.md)                     | `plugin/dedup`           | `-79` / `-64`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt HTTP/1.1 wire sharing, RAII panic cleanup, `X-Dedup-Status`   |
 | [`hyperlane-plugin-idempotency`](./idempotency/README.md)         | `plugin/idempotency`     | `-78` / `-60`           | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint (`422`), 64-shard bounded + async store, `InFlight` guard (`409`), zero-copy replay    |
 | [`hyperlane-plugin-multipart`](./multipart/README.md)             | `plugin/multipart`       | `-76` / —               | Bounded RFC 7578 `multipart/form-data` guard, traversal-proof filename sanitization, magic-byte MIME sniffing, prebuilt `400`/`413`/`415`                  |
+| [`hyperlane-plugin-validation`](./validation/README.md)           | `plugin/validation`      | `-74` / —               | Zero-DOM streaming JSON body schema & header/query validator, compiled exact/prefix routes, branchless LUT formats, RFC 9457 `400`/`422`                   |
 | [`hyperlane-plugin-etag`](./etag/README.md)                       | `plugin/etag`            | `-72` / `-58`           | Strong/weak `XxHash3_64` ETags, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) optimistic concurrency via `EtagValidator`                         |
 | [`hyperlane-plugin-rpc`](./rpc/README.md)                         | `plugin/rpc`             | `-70` / —               | JSON-RPC 2.0 `XxHash3_64` router, concurrent batch/notification dispatch, DoS caps, `RpcInterceptor`, `RpcHook`                                            |
 | [`hyperlane-plugin-grpc`](./grpc/README.md)                       | `plugin/grpc`            | `-65` / —               | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`, `GrpcInterceptor`, `GrpcHook`                                 |

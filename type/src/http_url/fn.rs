@@ -1,5 +1,49 @@
 use super::*;
 
+/// Scans 4-byte unrolled batches for URL query or fragment validation until `stop_byte` or invalid byte.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full URL remainder bytes.
+/// - `usize` - Starting index inside `bytes`.
+/// - `u8` - Required bitmask flag (`URL_MASK_QUERY` or `URL_MASK_FRAGMENT`).
+/// - `u8` - Optional delimiter byte that stops scanning (`HASH_U8` or `0` for none).
+///
+/// # Returns
+///
+/// - `Option<usize>` - Ending index on success, or `None` if an invalid byte was encountered.
+#[inline(always)]
+fn scan_url_component(bytes: &[u8], mut pos: usize, mask: u8, stop_byte: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    while pos + 4 <= len {
+        let b0: u8 = bytes[pos];
+        let b1: u8 = bytes[pos + 1];
+        let b2: u8 = bytes[pos + 2];
+        let b3: u8 = bytes[pos + 3];
+        if (URL_FAST_CHAR_MASK[b0 as usize]
+            & URL_FAST_CHAR_MASK[b1 as usize]
+            & URL_FAST_CHAR_MASK[b2 as usize]
+            & URL_FAST_CHAR_MASK[b3 as usize]
+            & mask)
+            == 0
+        {
+            break;
+        }
+        pos += 4;
+    }
+    while pos < len {
+        let byte: u8 = bytes[pos];
+        if stop_byte != 0 && byte == stop_byte {
+            return Some(pos);
+        }
+        if (URL_FAST_CHAR_MASK[byte as usize] & mask) == 0 {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(pos)
+}
+
 /// Parses a standard lowercase ASCII `http://` or `https://` URL without invoking `url::Url`.
 ///
 /// Produces results identical to `url::Url::parse` (including omitting default ports `80`/`443`
@@ -113,16 +157,7 @@ pub(crate) fn try_parse_fast_http_url(raw: &str) -> Option<HttpUrlComponents> {
     let query: Option<&str> = if pos < len && bytes[pos] == QUERY_U8 {
         pos += 1;
         let query_start: usize = pos;
-        while pos < len {
-            let byte: u8 = bytes[pos];
-            if byte == HASH_U8 {
-                break;
-            }
-            if (URL_FAST_CHAR_MASK[byte as usize] & URL_MASK_QUERY) == 0 {
-                return None;
-            }
-            pos += 1;
-        }
+        pos = scan_url_component(bytes, pos, URL_MASK_QUERY, HASH_U8)?;
         Some(&rest[query_start..pos])
     } else {
         None
@@ -130,12 +165,7 @@ pub(crate) fn try_parse_fast_http_url(raw: &str) -> Option<HttpUrlComponents> {
     let fragment: Option<&str> = if pos < len {
         pos += 1;
         let frag_start: usize = pos;
-        while pos < len {
-            if (URL_FAST_CHAR_MASK[bytes[pos] as usize] & URL_MASK_FRAGMENT) == 0 {
-                return None;
-            }
-            pos += 1;
-        }
+        pos = scan_url_component(bytes, pos, URL_MASK_FRAGMENT, 0)?;
         Some(&rest[frag_start..pos])
     } else {
         None

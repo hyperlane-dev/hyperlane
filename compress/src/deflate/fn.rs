@@ -140,7 +140,8 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(DEFLATE_EMPTY_STREAM);
         return true;
     }
-    out.reserve(data.len().saturating_add(16).max(32));
+    let reserve_hint: usize = data.len().min(16_384).saturating_add(16).max(32);
+    out.reserve(reserve_hint);
     compress_raw_into(data, out);
     true
 }

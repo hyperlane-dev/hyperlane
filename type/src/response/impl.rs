@@ -1029,6 +1029,55 @@ impl Response {
         let _: usize = writer.finish();
     }
 
+    /// Writes a canonical HTTP/1.1 `200 OK` default response directly into a caller-owned stack buffer.
+    ///
+    /// Returns `Some(written)` when the response fits inside `dst` with empty custom headers,
+    /// avoiding heap allocation and thread-local write-buffer pool churn.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [MaybeUninit<u8>]` - Uninitialized destination stack buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Total serialized wire byte count written into `dst`, or `None`.
+    #[inline(always)]
+    pub(crate) fn try_write_fast_http11_200_into_slice(
+        &self,
+        dst: &mut [MaybeUninit<u8>],
+    ) -> Option<usize> {
+        if !self.get_headers().is_empty()
+            || self.get_status_code() != HttpStatus::Ok.code()
+            || self.get_reason_phrase().as_str() != OK
+            || !self.get_version().is_http1_1()
+        {
+            return None;
+        }
+        let body_slice: &[u8] = self.get_body().as_slice();
+        let body_len: usize = body_slice.len();
+        let mut digits: [u8; B_20] = [0; B_20];
+        let digits_bytes: &[u8] = render_length(body_len, &mut digits).as_bytes();
+        let prefix_len: usize = FAST_HTTP11_200_CL_PREFIX.len();
+        let digits_len: usize = digits_bytes.len();
+        let suffix_len: usize = FAST_DEFAULT_HEADERS_SUFFIX.len();
+        let total_size: usize = prefix_len + digits_len + suffix_len + body_len;
+        if total_size > dst.len() {
+            return None;
+        }
+        // SAFETY: `total_size <= dst.len()`; all four source slices are non-overlapping with `dst`.
+        unsafe {
+            let mut out_ptr: *mut u8 = dst.as_mut_ptr().cast::<u8>();
+            ptr::copy_nonoverlapping(FAST_HTTP11_200_CL_PREFIX.as_ptr(), out_ptr, prefix_len);
+            out_ptr = out_ptr.add(prefix_len);
+            ptr::copy_nonoverlapping(digits_bytes.as_ptr(), out_ptr, digits_len);
+            out_ptr = out_ptr.add(digits_len);
+            ptr::copy_nonoverlapping(FAST_DEFAULT_HEADERS_SUFFIX.as_ptr(), out_ptr, suffix_len);
+            out_ptr = out_ptr.add(suffix_len);
+            ptr::copy_nonoverlapping(body_slice.as_ptr(), out_ptr, body_len);
+        }
+        Some(total_size)
+    }
+
     /// Appends only the HTTP head into `out` when the body can be transmitted directly via vectored I/O.
     ///
     /// # Arguments
@@ -1485,11 +1534,19 @@ impl Response {
             &[]
         };
         let extra_default_bytes: usize = if POPULATE_HEADERS {
-            FAST_CONNECTION_KEEP_ALIVE_LINE.len()
-                + FAST_DEFAULT_CONTENT_TYPE_LINE.len()
-                + FAST_CONTENT_LENGTH_PREFIX.len()
-                + B_20
-                + HTTP_BR.len()
+            let mut extra: usize = 0;
+            if !has_connection {
+                extra += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+            }
+            if !is_bodyless && !has_content_type {
+                extra += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+            }
+            if status_code == HttpStatus::ResetContent.code() {
+                extra += FAST_CONTENT_LENGTH_ZERO_LINE.len();
+            } else if !is_bodyless && !has_transfer_encoding && !is_event_stream {
+                extra += FAST_CONTENT_LENGTH_PREFIX.len() + B_20 + HTTP_BR.len();
+            }
+            extra
         } else {
             let mut extra: usize = 0;
             if !has_connection {

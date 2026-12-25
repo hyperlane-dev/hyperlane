@@ -26,7 +26,7 @@ use std::{
     collections::{HashSet, VecDeque},
     fmt::{self, Write},
     net::{IpAddr, SocketAddr},
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},

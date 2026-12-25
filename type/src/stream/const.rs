@@ -24,6 +24,9 @@ pub(crate) const STACK_READ_BUF_SIZE: usize = DEFAULT_BUFFER_SIZE * 2;
 /// Maximum coalesced outbound response bytes buffered while pipelined input remains queued.
 pub(crate) const PIPELINED_WRITE_FLUSH_THRESHOLD: usize = 16 * 1024;
 
+/// Stack buffer capacity used by `Stream::try_send_response` for zero-allocation small HTTP/1.1 responses.
+pub(crate) const STACK_RESPONSE_BUF_CAP: usize = 512;
+
 /// Minimum response body byte length that uses vectored head+body writes to avoid copying the body.
 pub(crate) const VECTORED_BODY_THRESHOLD: usize = 2 * 1024;
 

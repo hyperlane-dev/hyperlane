@@ -640,41 +640,67 @@ impl Request {
             };
             (parsed_method, first_sp + 1)
         };
-        let rest: &[u8] = &bytes[path_start..];
-        let mut rel_second_sp: usize = rest.len();
-        let mut query_index: Option<usize> = None;
-        let mut hash_index: Option<usize> = None;
-        for (idx, &byte) in rest.iter().enumerate() {
-            if byte == SPACE_U8 {
-                rel_second_sp = idx;
-                break;
+        let (second_sp, version, query_index, hash_index): (
+            usize,
+            HttpVersion,
+            Option<usize>,
+            Option<usize>,
+        ) = if len > path_start + WIRE_SP_VERSION_1_1.len() && bytes.ends_with(WIRE_SP_VERSION_1_1)
+        {
+            let target_end: usize = len - WIRE_SP_VERSION_1_1.len();
+            let path_bytes: &[u8] = &bytes[path_start..target_end];
+            let mut q_idx: Option<usize> = None;
+            let mut h_idx: Option<usize> = None;
+            for (idx, &byte) in path_bytes.iter().enumerate() {
+                if byte <= SPACE_U8 || byte == HTTP_HEADER_DELETE {
+                    return Err(RequestError::HttpRequestPartsInsufficient(
+                        HttpStatus::BadRequest,
+                    ));
+                }
+                if byte == QUERY_U8 && q_idx.is_none() && h_idx.is_none() {
+                    q_idx = Some(idx);
+                } else if byte == HASH_U8 && h_idx.is_none() {
+                    h_idx = Some(idx);
+                }
             }
-            if byte < SPACE_U8 || byte == HTTP_HEADER_DELETE {
+            (target_end, HttpVersion::Http1_1, q_idx, h_idx)
+        } else {
+            let rest: &[u8] = &bytes[path_start..];
+            let mut rel_second_sp: usize = rest.len();
+            let mut q_idx: Option<usize> = None;
+            let mut h_idx: Option<usize> = None;
+            for (idx, &byte) in rest.iter().enumerate() {
+                if byte == SPACE_U8 {
+                    rel_second_sp = idx;
+                    break;
+                }
+                if byte < SPACE_U8 || byte == HTTP_HEADER_DELETE {
+                    return Err(RequestError::HttpRequestPartsInsufficient(
+                        HttpStatus::BadRequest,
+                    ));
+                }
+                if byte == QUERY_U8 && q_idx.is_none() && h_idx.is_none() {
+                    q_idx = Some(idx);
+                } else if byte == HASH_U8 && h_idx.is_none() {
+                    h_idx = Some(idx);
+                }
+            }
+            if rel_second_sp == 0 || rel_second_sp == rest.len() {
                 return Err(RequestError::HttpRequestPartsInsufficient(
                     HttpStatus::BadRequest,
                 ));
             }
-            if byte == QUERY_U8 && query_index.is_none() && hash_index.is_none() {
-                query_index = Some(idx);
-            } else if byte == HASH_U8 && hash_index.is_none() {
-                hash_index = Some(idx);
-            }
-        }
-        if rel_second_sp == 0 || rel_second_sp == rest.len() {
-            return Err(RequestError::HttpRequestPartsInsufficient(
-                HttpStatus::BadRequest,
-            ));
-        }
-        let second_sp: usize = path_start + rel_second_sp;
-        let version_bytes: &[u8] = &bytes[second_sp + 1..];
-        let version: HttpVersion = match version_bytes {
-            WIRE_VERSION_1_1 => HttpVersion::Http1_1,
-            WIRE_VERSION_1_0 => HttpVersion::Http1_0,
-            _ => {
-                return Err(RequestError::HttpRequestPartsInsufficient(
-                    HttpStatus::BadRequest,
-                ));
-            }
+            let target_end: usize = path_start + rel_second_sp;
+            let version_bytes: &[u8] = &bytes[target_end + 1..];
+            let parsed_version: HttpVersion = match version_bytes {
+                WIRE_VERSION_1_0 => HttpVersion::Http1_0,
+                _ => {
+                    return Err(RequestError::HttpRequestPartsInsufficient(
+                        HttpStatus::BadRequest,
+                    ));
+                }
+            };
+            (target_end, parsed_version, q_idx, h_idx)
         };
         let full_path: &str = &raw[path_start..second_sp];
         Ok((method, full_path, query_index, hash_index, version))
@@ -827,6 +853,7 @@ impl Request {
         if querys.capacity() == 0 {
             querys.reserve(4);
         }
+        let mut seen_mask: u64 = if querys.is_empty() { 0 } else { u64::MAX };
         let mut count: usize = 0;
         for pair in query.split(AND_U8 as char) {
             if let Some((key, value)) = pair.split_once(EQUAL_U8 as char) {
@@ -835,55 +862,65 @@ impl Request {
                     if count > max_count {
                         return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
                     }
-                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
-                        .pop()
-                        .unwrap_or_else(|| (String::new(), VecDeque::new()));
-                    pooled_key.clear();
-                    pooled_key.push_str(key);
-                    match querys.entry(pooled_key) {
-                        Entry::Occupied(mut occupied) => {
-                            let mut val_slot: String =
-                                pooled_values.pop_front().unwrap_or_default();
-                            val_slot.clear();
-                            val_slot.push_str(value);
-                            occupied.get_mut().push_back(val_slot);
-                            pool.push((String::new(), pooled_values));
-                        }
-                        Entry::Vacant(vacant) => {
-                            if pooled_values.len() == 1 {
-                                let slot: &mut String = &mut pooled_values[0];
-                                slot.clear();
-                                slot.push_str(value);
-                            } else {
-                                while pooled_values.len() > 1 {
-                                    pooled_values.pop_back();
-                                }
-                                if let Some(slot) = pooled_values.front_mut() {
-                                    slot.clear();
-                                    slot.push_str(value);
-                                } else {
-                                    pooled_values.push_back(value.to_owned());
-                                }
-                            }
-                            vacant.insert(pooled_values);
-                        }
+                    let key_bytes: &[u8] = key.as_bytes();
+                    let bit: u64 = Self::header_bloom_bit(key_bytes);
+                    if (seen_mask & bit) != 0
+                        && let Some(existing) = querys.get_mut(key)
+                    {
+                        existing.push_back(value.to_owned());
+                        continue;
                     }
+                    seen_mask |= bit;
+                    let mut matched_key: bool = false;
+                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
+                        if let Some(pos) =
+                            pool.iter().rposition(|entry: &(String, VecDeque<String>)| {
+                                entry.0.as_bytes() == key_bytes
+                            })
+                        {
+                            matched_key = true;
+                            pool.swap_remove(pos)
+                        } else {
+                            pool.pop()
+                                .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
+                        };
+                    if !matched_key {
+                        pooled_key.clear();
+                        pooled_key.push_str(key);
+                    }
+                    Self::write_pooled_header_value(&mut pooled_values, value);
+                    let _: Option<VecDeque<String>> = querys.insert(pooled_key, pooled_values);
                 }
             } else if !pair.is_empty() {
-                if !querys.is_empty() && querys.contains_key(pair) {
+                let pair_bytes: &[u8] = pair.as_bytes();
+                let bit: u64 = Self::header_bloom_bit(pair_bytes);
+                if (seen_mask & bit) != 0 && querys.contains_key(pair) {
                     continue;
                 }
                 count += 1;
                 if count > max_count {
                     return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
                 }
-                let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = pool
-                    .pop()
-                    .unwrap_or_else(|| (String::new(), VecDeque::new()));
-                pooled_key.clear();
-                pooled_key.push_str(pair);
+                seen_mask |= bit;
+                let mut matched_key: bool = false;
+                let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
+                    if let Some(pos) =
+                        pool.iter().rposition(|entry: &(String, VecDeque<String>)| {
+                            entry.0.as_bytes() == pair_bytes
+                        })
+                    {
+                        matched_key = true;
+                        pool.swap_remove(pos)
+                    } else {
+                        pool.pop()
+                            .unwrap_or_else(|| (String::new(), VecDeque::new()))
+                    };
+                if !matched_key {
+                    pooled_key.clear();
+                    pooled_key.push_str(pair);
+                }
                 pooled_values.clear();
-                querys.insert(pooled_key, pooled_values);
+                let _: Option<VecDeque<String>> = querys.insert(pooled_key, pooled_values);
             }
         }
         Ok(())
@@ -1202,9 +1239,15 @@ impl Request {
             let fast_header: Option<(&'static str, usize)> = match first_byte {
                 b'H' if raw_line.starts_with(WIRE_HDR_HOST) => Some((HOST, 4)),
                 b'A' if raw_line.starts_with(WIRE_HDR_ACCEPT) => Some((ACCEPT, 6)),
+                b'A' if raw_line.starts_with(WIRE_HDR_ACCEPT_ENCODING) => {
+                    Some((ACCEPT_ENCODING, 15))
+                }
+                b'A' if raw_line.starts_with(WIRE_HDR_AUTHORIZATION) => Some((AUTHORIZATION, 13)),
                 b'U' if raw_line.starts_with(WIRE_HDR_USER_AGENT) => Some((USER_AGENT, 10)),
                 b'C' if raw_line.starts_with(WIRE_HDR_CONTENT_LENGTH) => Some((CONTENT_LENGTH, 14)),
+                b'C' if raw_line.starts_with(WIRE_HDR_CONTENT_TYPE) => Some((CONTENT_TYPE, 12)),
                 b'C' if raw_line.starts_with(WIRE_HDR_CONNECTION) => Some((CONNECTION, 10)),
+                b'C' if raw_line.starts_with(WIRE_HDR_COOKIE) => Some((COOKIE, 6)),
                 _ => None,
             };
             let (colon_pos, has_upper, fast_lower_key): (usize, bool, Option<&'static str>) =
