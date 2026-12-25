@@ -8,7 +8,7 @@ fn test_http_request_get_sets_method_and_url() {
     assert_eq!(request.get_url(), "http://example.com/a");
     assert_eq!(request.get_url(), "http://example.com/a");
     assert!(request.get_headers().is_empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn test_http_request_default_is_empty_request() {
     assert_eq!(request.url, "");
     assert!(request.get_method().is_unknown());
     assert!(request.get_headers().is_empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
     assert_eq!(
         *request.get_config().get_http_version(),
         HttpVersion::Http1_1
@@ -133,7 +133,7 @@ fn test_http_request_set_body_replaces_previous() {
     assert_eq!(request.get_body().get_bytes().as_slice(), b"data");
     assert_eq!(request.get_body().as_str(), Some("data"));
     request.set_body(Body::empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
     assert_eq!(request.body, Body::empty());
 }
 

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn test_body_empty_has_no_bytes() {
     let body: Body = Body::empty();
-    assert!(body.get_bytes().as_slice().is_empty());
+    assert!(body.get_bytes().is_empty());
     assert!(body.as_slice().is_empty());
     assert!(body.get_bytes().is_empty());
     assert_eq!(body.as_str(), Some(""));
@@ -13,7 +13,7 @@ fn test_body_empty_has_no_bytes() {
 fn test_body_default_equals_empty() {
     let body: Body = Body::default();
     assert_eq!(body, Body::empty());
-    assert!(body.get_bytes().as_slice().is_empty());
+    assert!(body.get_bytes().is_empty());
 }
 
 #[test]
@@ -26,7 +26,7 @@ fn test_body_from_bytes_accepts_str_and_vec() {
         from_vec.get_bytes().as_slice()
     );
     assert_eq!(from_str.as_str(), Some("hi"));
-    assert_eq!(from_str.get_bytes().as_slice().len(), 2usize);
+    assert_eq!(from_str.get_bytes().len(), 2usize);
 }
 
 #[test]

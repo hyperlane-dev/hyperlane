@@ -7,7 +7,7 @@ fn test_builder_new_builds_empty_request() {
     assert_eq!(request.get_url(), "");
     assert!(request.get_method().is_unknown());
     assert!(request.get_headers().is_empty());
-    assert!(request.get_body().get_bytes().as_slice().is_empty());
+    assert!(request.get_body().get_bytes().is_empty());
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn test_builder_body_text_stores_utf8_bytes() {
     let mut builder: RequestBuilder = RequestBuilder::new();
     let request: HttpRequest = builder.post("http://a.test/").body_text("héllo").build();
     assert_eq!(request.get_body().as_str(), Some("héllo"));
-    assert_eq!(request.get_body().get_bytes().as_slice().len(), 6usize);
+    assert_eq!(request.get_body().get_bytes().len(), 6usize);
 }
 
 #[test]
