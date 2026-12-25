@@ -822,7 +822,7 @@ fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
         return Uri::try_from(&stack[..off])
             .map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest));
     }
-    let mut owned: Vec<u8> = Vec::with_capacity(total_len);
+    let mut owned: Vec<u8> = take_client_buffer(total_len);
     owned.extend_from_slice(scheme);
     owned.extend_from_slice(b"://");
     if needs_brackets {
@@ -841,7 +841,10 @@ fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
         owned.push(QUERY_U8);
         owned.extend_from_slice(query_bytes);
     }
-    Uri::try_from(owned.as_slice()).map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest))
+    let parsed: Result<Uri, RequestError> = Uri::try_from(owned.as_slice())
+        .map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest));
+    return_client_buffer(owned);
+    parsed
 }
 
 /// Sends an HTTP/2 request body honoring stream and connection flow-control windows for payloads > 64 KiB.

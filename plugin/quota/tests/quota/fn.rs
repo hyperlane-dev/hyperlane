@@ -1,0 +1,548 @@
+use super::*;
+
+fn make_ctx(method: Method, path: &str, headers: &[(&str, &str)], version: HttpVersion) -> Context {
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request()
+        .set_method(method)
+        .set_path(path.to_owned())
+        .set_version(version);
+    for &(k, v) in headers {
+        let lower: String = k.to_ascii_lowercase();
+        let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+        vals.push_back(v.to_owned());
+        ctx.get_mut_request().get_mut_headers().insert(lower, vals);
+    }
+    ctx
+}
+
+async fn make_stream_pair() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let client_io: TcpStream = client_res.unwrap();
+    let (server_io, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    let stream: Stream = Stream::from_transport(server_io, RequestConfig::default(), false);
+    (stream, client_io)
+}
+
+#[test]
+fn quota_config_validation_and_error_display() {
+    let errors: [QuotaError; 8] = [
+        QuotaError::EmptyPlanName,
+        QuotaError::InvalidWindowSecs,
+        QuotaError::InvalidBudget,
+        QuotaError::InvalidSoftWarnBps,
+        QuotaError::NoPlansConfigured,
+        QuotaError::UnknownDefaultPlan,
+        QuotaError::EmptyRoutePath,
+        QuotaError::InvalidRouteCost,
+    ];
+    for err in errors {
+        assert!(!err.to_string().is_empty());
+    }
+    assert_eq!(
+        QuotaPlugin::compile(QuotaConfig::with_default_plan_name("free")).err(),
+        Some(QuotaError::NoPlansConfigured)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(
+            QuotaConfig::with_default_plan_name("free").with_plan(QuotaPlan::new("  ", 60, 100))
+        )
+        .err(),
+        Some(QuotaError::EmptyPlanName)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(
+            QuotaConfig::with_default_plan_name("free").with_plan(QuotaPlan::new("free", 0, 100))
+        )
+        .err(),
+        Some(QuotaError::InvalidWindowSecs)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(
+            QuotaConfig::with_default_plan_name("free").with_plan(QuotaPlan::new("free", 60, 0))
+        )
+        .err(),
+        Some(QuotaError::InvalidBudget)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(
+            QuotaConfig::with_default_plan_name("free")
+                .with_plan(QuotaPlan::new("free", 60, 100).with_soft_warn_bps(10_001))
+        )
+        .err(),
+        Some(QuotaError::InvalidSoftWarnBps)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(
+            QuotaConfig::with_default_plan_name("missing")
+                .with_plan(QuotaPlan::new("free", 60, 100))
+        )
+        .err(),
+        Some(QuotaError::UnknownDefaultPlan)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(QuotaConfig::default().with_default_cost(0)).err(),
+        Some(QuotaError::InvalidRouteCost)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(QuotaConfig::default().with_route(RouteCost::exact("   ", 5))).err(),
+        Some(QuotaError::EmptyRoutePath)
+    );
+    assert_eq!(
+        QuotaPlugin::compile(QuotaConfig::default().with_route(RouteCost::prefix("/api", 0))).err(),
+        Some(QuotaError::InvalidRouteCost)
+    );
+}
+
+#[test]
+fn quota_multi_tier_weighted_routes_soft_warn_overage_and_sliding_window() {
+    let cfg: QuotaConfig = QuotaConfig::with_default_plan_name("free")
+        .with_plan(
+            QuotaPlan::new("free", 10, 10)
+                .with_soft_warn_bps(8_000)
+                .with_overage_limit(5),
+        )
+        .with_plan(QuotaPlan::new("pro", 10, 100).with_soft_warn_bps(9_000))
+        .with_route(RouteCost::exact("/v1/search", 4).with_methods(QUOTA_METHOD_POST))
+        .with_route(RouteCost::exact("/v1/any-exact", 3))
+        .with_route(RouteCost::prefix("/v1", 2))
+        .with_route(RouteCost::prefix("v1/ai", 6).with_methods(QUOTA_METHOD_POST))
+        .with_exempt_prefix("/healthz")
+        .with_exempt_prefix("")
+        .with_exempt_prefix("/")
+        .with_key_header("X-Api-Key")
+        .with_tier_header("X-Quota-Tier")
+        .with_default_cost(1)
+        .with_max_keys(128)
+        .with_include_headers(true);
+    let mut non_root_cfg: QuotaConfig = cfg.clone();
+    non_root_cfg.set_exempt_prefixes(vec!["/healthz".to_owned(), "   ".to_owned()]);
+    let plugin: QuotaPlugin = QuotaPlugin::compile(non_root_cfg).unwrap();
+    let mut ctx_exempt: Context = make_ctx(Method::Get, "/healthz/live", &[], HttpVersion::Http1_1);
+    let d_exempt: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_exempt, 0);
+    assert_eq!(d_exempt.get_outcome(), QuotaOutcome::Bypassed);
+    assert_eq!(QuotaPlugin::decision(&ctx_exempt), Some(d_exempt));
+    let mut ctx_get_search: Context = make_ctx(
+        Method::Get,
+        "/v1/search",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    let d1: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_get_search, 1_000);
+    assert_eq!(d1.get_outcome(), QuotaOutcome::Allowed);
+    assert_eq!(d1.get_cost(), 2);
+    assert_eq!(d1.get_used(), 2);
+    assert_eq!(d1.get_remaining(), 8);
+    assert_eq!(
+        ctx_get_search
+            .get_response()
+            .try_get_header_front(HEADER_X_QUOTA_LIMIT)
+            .as_deref(),
+        Some("10")
+    );
+    assert_eq!(
+        ctx_get_search
+            .get_response()
+            .try_get_header_front(HEADER_X_QUOTA_REMAINING)
+            .as_deref(),
+        Some("8")
+    );
+    assert_eq!(
+        ctx_get_search
+            .get_response()
+            .try_get_header_front(HEADER_X_QUOTA_RESET)
+            .as_deref(),
+        Some("9")
+    );
+    assert!(
+        ctx_get_search
+            .get_response()
+            .try_get_header_front(HEADER_X_QUOTA_WARNING)
+            .is_none()
+    );
+    let mut ctx_ai: Context = make_ctx(
+        Method::Post,
+        "/v1/ai/complete",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    let d2: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_ai, 2_000);
+    assert_eq!(d2.get_outcome(), QuotaOutcome::Warned);
+    assert_eq!(d2.get_cost(), 6);
+    assert_eq!(d2.get_used(), 8);
+    assert_eq!(d2.get_remaining(), 2);
+    assert_eq!(
+        ctx_ai
+            .get_response()
+            .try_get_header_front(HEADER_X_QUOTA_WARNING)
+            .as_deref(),
+        Some(QUOTA_WARNING_SOFT)
+    );
+    let mut ctx_over: Context = make_ctx(
+        Method::Post,
+        "/v1/search",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    let d3: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_over, 3_000);
+    assert_eq!(d3.get_outcome(), QuotaOutcome::OverageAllowed);
+    assert_eq!(d3.get_cost(), 4);
+    assert_eq!(d3.get_used(), 12);
+    assert_eq!(d3.get_remaining(), 0);
+    assert_eq!(
+        ctx_over
+            .get_response()
+            .try_get_header_front(HEADER_X_QUOTA_WARNING)
+            .as_deref(),
+        Some(QUOTA_WARNING_OVERAGE)
+    );
+    let mut ctx_rej: Context = make_ctx(
+        Method::Post,
+        "/v1/search",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    let d4: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_rej, 4_000);
+    assert_eq!(d4.get_outcome(), QuotaOutcome::Rejected);
+    assert_eq!(d4.get_retry_after_secs(), 6);
+    assert_eq!(d4.get_remaining(), 0);
+    let mut ctx_slide: Context = make_ctx(
+        Method::Get,
+        "/other",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    let d5: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_slide, 15_000);
+    assert_eq!(d5.get_outcome(), QuotaOutcome::Allowed);
+    assert_eq!(d5.get_cost(), 1);
+    assert_eq!(d5.get_used(), 7);
+    let mut ctx_reset: Context = make_ctx(
+        Method::Get,
+        "/other",
+        &[("x-api-key", "k1")],
+        HttpVersion::Http1_1,
+    );
+    let d6: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_reset, 40_000);
+    assert_eq!(d6.get_outcome(), QuotaOutcome::Allowed);
+    assert_eq!(d6.get_used(), 1);
+    let mut ctx_pro: Context = make_ctx(
+        Method::Put,
+        "/v1/items",
+        &[("x-api-key", "k-pro"), ("x-quota-tier", "PRO")],
+        HttpVersion::Http1_1,
+    );
+    let d_pro: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_pro, 40_000);
+    assert_eq!(d_pro.get_plan(), "pro");
+    assert_eq!(d_pro.get_limit(), 100);
+    let mut ctx_subj: Context = make_ctx(Method::Delete, "/other", &[], HttpVersion::Http1_1);
+    QuotaPlugin::attach_subject(&mut ctx_subj, QuotaSubject::new("sub-1").with_tier("pro"));
+    let d_subj: QuotaDecision = plugin.evaluate(&mut ctx_subj);
+    assert_eq!(d_subj.get_plan(), "pro");
+    let mut ctx_blank_subj: Context = make_ctx(
+        Method::Get,
+        "/v1/any-exact",
+        &[("x-api-key", "k-pro")],
+        HttpVersion::Http1_1,
+    );
+    QuotaPlugin::attach_subject(&mut ctx_blank_subj, QuotaSubject::new("   "));
+    let d_blank_subj: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_blank_subj, 40_000);
+    assert_eq!(d_blank_subj.get_cost(), 3);
+    assert_eq!(d_blank_subj.get_outcome(), QuotaOutcome::Allowed);
+    let mut ctx_unknown_tier: Context = make_ctx(
+        Method::Patch,
+        "/other",
+        &[("x-api-key", "  "), ("x-quota-tier", "unknown")],
+        HttpVersion::Http1_1,
+    );
+    let d_anon: QuotaDecision = plugin.evaluate_at_ms(&mut ctx_unknown_tier, 50_000);
+    assert_eq!(d_anon.get_plan(), "free");
+    assert_eq!(d_anon.get_outcome(), QuotaOutcome::Allowed);
+    let stats: QuotaMetricsSnapshot = plugin.stats();
+    assert_eq!(stats.get_bypassed(), 1);
+    assert_eq!(stats.get_allowed(), 7);
+    assert_eq!(stats.get_warned(), 1);
+    assert_eq!(stats.get_overage_allowed(), 1);
+    assert_eq!(stats.get_rejected_quota(), 1);
+    assert_eq!(plugin.tracked_keys(), 4);
+}
+
+#[test]
+fn quota_root_exempt_methods_bounded_eviction_and_concurrency() {
+    let root_plugin: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::default()
+            .with_exempt_prefix("/")
+            .with_include_headers(false),
+    )
+    .unwrap();
+    let mut ctx_root: Context = make_ctx(Method::Options, "/any", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        root_plugin.evaluate(&mut ctx_root).get_outcome(),
+        QuotaOutcome::Bypassed
+    );
+    assert_eq!(method_to_bit(&Method::Head), QUOTA_METHOD_HEAD);
+    assert_eq!(method_to_bit(&Method::Options), QUOTA_METHOD_OPTIONS);
+    assert_eq!(method_to_bit(&Method::Connect), 0);
+    assert!(!path_matches_prefix("/v10/items", "/v1"));
+    assert!(path_matches_prefix("/v1", "/v1"));
+    assert!(path_matches_prefix("/v1/items", "/v1"));
+    let cap_plugin: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::with_default_plan_name("tiny")
+            .with_plan(QuotaPlan::new("tiny", 1, 10_000))
+            .with_max_keys(1)
+            .with_include_headers(false),
+    )
+    .unwrap();
+    let mut same_shard_keys: Vec<String> = Vec::new();
+    let mut candidate: usize = 0;
+    while same_shard_keys.len() < 4 {
+        let key: String = format!("evict-key-{candidate}");
+        if quota_shard_idx(&key) == 0 {
+            same_shard_keys.push(key);
+        }
+        candidate += 1;
+    }
+    let mut c0: Context = make_ctx(
+        Method::Get,
+        "/",
+        &[("x-api-key", &same_shard_keys[0])],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        cap_plugin.evaluate_at_ms(&mut c0, 100).get_outcome(),
+        QuotaOutcome::Allowed
+    );
+    let mut c1: Context = make_ctx(
+        Method::Get,
+        "/",
+        &[("x-api-key", &same_shard_keys[1])],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        cap_plugin.evaluate_at_ms(&mut c1, 200).get_outcome(),
+        QuotaOutcome::Allowed
+    );
+    let mut c2: Context = make_ctx(
+        Method::Get,
+        "/",
+        &[("x-api-key", &same_shard_keys[2])],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        cap_plugin.evaluate_at_ms(&mut c2, 5_000).get_outcome(),
+        QuotaOutcome::Allowed
+    );
+    assert!(cap_plugin.tracked_keys() <= 1);
+    let existing_slot: Arc<QuotaSlot> = cap_plugin.inner.store.get_or_insert_slow(
+        &same_shard_keys[2],
+        quota_shard_idx(&same_shard_keys[2]),
+        5_000,
+    );
+    let plan_ref: &CompiledPlan = &cap_plugin.inner.plans[0];
+    existing_slot.charge_unconditional(plan_ref, 2, 5_000);
+    existing_slot.charge_unconditional(plan_ref, 3, 6_000);
+    existing_slot.charge_unconditional(plan_ref, 4, 20_000);
+    let conc_plugin: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::with_default_plan_name("burst")
+            .with_plan(QuotaPlan::new("burst", 60, 50))
+            .with_include_headers(false),
+    )
+    .unwrap();
+    let allowed_total: usize = scope(|s: &Scope<'_, '_>| -> usize {
+        let mut handles: Vec<ScopedJoinHandle<'_, usize>> = Vec::new();
+        for _ in 0..4usize {
+            let p: QuotaPlugin = conc_plugin.clone();
+            handles.push(s.spawn(move || -> usize {
+                let mut ok: usize = 0;
+                for _ in 0..25usize {
+                    let mut c: Context = make_ctx(
+                        Method::Get,
+                        "/burst",
+                        &[("x-api-key", "shared")],
+                        HttpVersion::Http1_1,
+                    );
+                    if p.evaluate_at_ms(&mut c, 1_000).get_outcome() == QuotaOutcome::Allowed {
+                        ok += 1;
+                    }
+                }
+                ok
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h: ScopedJoinHandle<'_, usize>| h.join().unwrap())
+            .sum::<usize>()
+    });
+    assert_eq!(allowed_total, 50);
+}
+
+#[tokio::test]
+async fn quota_hooks_wire_429_monitor_and_response_byte_metering() {
+    let (mut uninit_stream, _uninit_client): (Stream, TcpStream) = make_stream_pair().await;
+    let mut uninit_ctx: Context = make_ctx(Method::Get, "/", &[], HttpVersion::Http1_1);
+    assert_eq!(
+        QuotaRequestHook::try_handle_sync(&mut uninit_stream, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let req_hook_u: QuotaRequestHook =
+        QuotaRequestHook::new(&mut uninit_stream, &mut uninit_ctx).await;
+    assert_eq!(
+        req_hook_u.handle(&mut uninit_stream, &mut uninit_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        QuotaResponseHook::try_handle_sync(&mut uninit_stream, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let resp_hook_u: QuotaResponseHook =
+        QuotaResponseHook::new(&mut uninit_stream, &mut uninit_ctx).await;
+    assert_eq!(
+        resp_hook_u
+            .handle(&mut uninit_stream, &mut uninit_ctx)
+            .await,
+        Status::Continue
+    );
+    let monitor_plugin: QuotaPlugin = QuotaPlugin::compile(
+        QuotaConfig::with_default_plan_name("mon")
+            .with_plan(QuotaPlan::new("mon", 60, 1))
+            .with_mode(QuotaMode::Monitor),
+    )
+    .unwrap();
+    let mut mon_ctx1: Context = make_ctx(
+        Method::Get,
+        "/m",
+        &[("x-api-key", "m1")],
+        HttpVersion::Http1_1,
+    );
+    assert!(monitor_plugin.try_enforce_sync(&mut mon_ctx1));
+    let mut mon_ctx2: Context = make_ctx(
+        Method::Get,
+        "/m",
+        &[("x-api-key", "m1")],
+        HttpVersion::Http1_1,
+    );
+    assert!(monitor_plugin.try_enforce_sync(&mut mon_ctx2));
+    assert_eq!(
+        QuotaPlugin::decision(&mon_ctx2).unwrap().get_outcome(),
+        QuotaOutcome::Rejected
+    );
+    let meter_disabled: QuotaPlugin = QuotaPlugin::compile(QuotaConfig::default()).unwrap();
+    assert_eq!(meter_disabled.meter_response_bytes(&mon_ctx1), 0);
+    let _: &QuotaPlugin = QuotaPlugin::init(
+        QuotaConfig::with_default_plan_name("api")
+            .with_plan(QuotaPlan::new("api", 60, 4))
+            .with_response_bytes_per_unit(100),
+    )
+    .unwrap();
+    assert!(QuotaPlugin::get().is_some());
+    let (mut stream1, _client1): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx1: Context = make_ctx(
+        Method::Get,
+        "/data",
+        &[("x-api-key", "hook-user")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        QuotaRequestHook::try_handle_sync(&mut stream1, &mut ctx1),
+        Some(Status::Continue)
+    );
+    ctx1.get_mut_response().set_body(vec![b'x'; 250]);
+    assert_eq!(
+        QuotaResponseHook::try_handle_sync(&mut stream1, &mut ctx1),
+        Some(Status::Continue)
+    );
+    let mut empty_body_ctx: Context = make_ctx(
+        Method::Get,
+        "/data",
+        &[("x-api-key", "hook-user-empty")],
+        HttpVersion::Http1_1,
+    );
+    let resp_hook_empty: QuotaResponseHook =
+        QuotaResponseHook::new(&mut stream1, &mut empty_body_ctx).await;
+    assert_eq!(
+        resp_hook_empty
+            .handle(&mut stream1, &mut empty_body_ctx)
+            .await,
+        Status::Continue
+    );
+    let mut no_key_ctx: Context = make_ctx(Method::Get, "/untracked", &[], HttpVersion::Http1_1);
+    no_key_ctx.get_mut_response().set_body(vec![b'z'; 120]);
+    assert_eq!(
+        QuotaPlugin::get()
+            .unwrap()
+            .meter_response_bytes(&no_key_ctx),
+        0
+    );
+    let (mut stream2, mut client2): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx2: Context = make_ctx(
+        Method::Get,
+        "/data",
+        &[("x-api-key", "hook-user")],
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        QuotaRequestHook::try_handle_sync(&mut stream2, &mut ctx2),
+        None
+    );
+    let req_hook2: QuotaRequestHook = QuotaRequestHook::new(&mut stream2, &mut ctx2).await;
+    assert_eq!(
+        req_hook2.handle(&mut stream2, &mut ctx2).await,
+        Status::Reject
+    );
+    drop(stream2);
+    let mut wire_h1: Vec<u8> = Vec::new();
+    let _: usize = client2.read_to_end(&mut wire_h1).await.unwrap();
+    let text_h1: String = String::from_utf8(wire_h1).unwrap();
+    assert!(text_h1.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+    assert!(text_h1.contains("retry-after:"));
+    assert!(text_h1.ends_with("{\"error\":\"quota_exceeded\",\"status\":429}"));
+    let (mut stream3, mut client3): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx3: Context = make_ctx(
+        Method::Get,
+        "/data",
+        &[("x-api-key", "hook-user")],
+        HttpVersion::Http2,
+    );
+    let req_hook3: QuotaRequestHook = QuotaRequestHook::new(&mut stream3, &mut ctx3).await;
+    assert_eq!(
+        req_hook3.handle(&mut stream3, &mut ctx3).await,
+        Status::Reject
+    );
+    drop(stream3);
+    let mut wire_h2: Vec<u8> = Vec::new();
+    let _: usize = client3.read_to_end(&mut wire_h2).await.unwrap();
+    let text_h2: String = String::from_utf8(wire_h2).unwrap();
+    assert!(text_h2.contains("429 Too Many Requests"));
+    assert!(text_h2.contains(CONTENT_TYPE));
+    let (mut stream4, mut client4): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx4: Context = make_ctx(
+        Method::Head,
+        "/data",
+        &[("x-api-key", "hook-user")],
+        HttpVersion::Http1_1,
+    );
+    let req_hook4: QuotaRequestHook = QuotaRequestHook::new(&mut stream4, &mut ctx4).await;
+    assert_eq!(
+        req_hook4.handle(&mut stream4, &mut ctx4).await,
+        Status::Reject
+    );
+    drop(stream4);
+    let mut wire_head: Vec<u8> = Vec::new();
+    let _: usize = client4.read_to_end(&mut wire_head).await.unwrap();
+    let text_head: String = String::from_utf8(wire_head).unwrap();
+    assert!(text_head.contains("429 Too Many Requests"));
+    assert!(!text_head.contains("quota_exceeded"));
+    let (mut stream5, _client5): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx5: Context = make_ctx(
+        Method::Get,
+        "/data",
+        &[("x-api-key", "fresh-direct-handle")],
+        HttpVersion::Http1_1,
+    );
+    let req_hook5: QuotaRequestHook = QuotaRequestHook::new(&mut stream5, &mut ctx5).await;
+    assert_eq!(
+        req_hook5.handle(&mut stream5, &mut ctx5).await,
+        Status::Continue
+    );
+}

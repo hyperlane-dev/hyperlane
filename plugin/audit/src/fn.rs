@@ -660,7 +660,15 @@ pub(crate) fn unix_ms_from_system_time(now: SystemTime) -> u64 {
 /// - `u64` - Milliseconds since Unix epoch.
 #[inline]
 pub(crate) fn current_unix_ms() -> u64 {
-    unix_ms_from_system_time(SystemTime::now())
+    let anchor: &AuditClockAnchor = AUDIT_CLOCK_ANCHOR.get_or_init(|| AuditClockAnchor {
+        instant: Instant::now(),
+        unix_ms: unix_ms_from_system_time(SystemTime::now()),
+    });
+    let elapsed: Duration = anchor.instant.elapsed();
+    anchor
+        .unix_ms
+        .wrapping_add(elapsed.as_secs().wrapping_mul(1000))
+        .wrapping_add(u64::from(elapsed.subsec_millis()))
 }
 
 /// Normalizes a path prefix by ensuring a leading `/` and trimming trailing `/`.

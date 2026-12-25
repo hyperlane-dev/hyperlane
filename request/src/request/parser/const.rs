@@ -101,9 +101,11 @@ pub(crate) const TOO_MANY_INTERIM_RESPONSES: &str = "Too many interim HTTP respo
 pub(crate) const CHUNK_EXTENSION_SEPARATOR: u8 = b';';
 
 /// SWAR constant with the lowest bit set in every byte lane of a `u64`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const REQ_SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR constant with the highest bit set in every byte lane of a `u64`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const REQ_SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR constant repeating `\n` across all 8 lanes of a `u64`.

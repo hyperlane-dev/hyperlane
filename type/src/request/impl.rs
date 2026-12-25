@@ -1681,8 +1681,10 @@ impl Request {
                 .pop()
                 .or_else(take_header_entry)
                 .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-            name.clear();
-            name.push_str(key);
+            if name.as_str() != key {
+                name.clear();
+                name.push_str(key);
+            }
             Self::write_pooled_header_value(&mut values, value);
             let _: Option<VecDeque<String>> = headers.insert(name, values);
             return;

@@ -1,6 +1,18 @@
 /// Number of independent lock stripes in the HTTP/1.1 connection pool (must be a power of two <= 64).
 pub(crate) const H1_POOL_STRIPES: usize = 16;
 
+/// Number of cache-line-aligned shards in the HTTP/2 connection pool (must be a power of two).
+pub(crate) const H2_POOL_SHARDS: usize = 16;
+
+/// Maximum idle HTTP/2 senders retained per shard (`16 * 64 = 1024` total).
+pub(crate) const H2_POOL_MAX_PER_SHARD: usize = POOL_MAX_IDLE_TOTAL / H2_POOL_SHARDS;
+
+/// FNV-1a 64-bit offset basis used to hash origin keys onto HTTP/2 pool shards.
+pub(crate) const H2_POOL_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a 64-bit prime multiplier used to hash origin keys onto HTTP/2 pool shards.
+pub(crate) const H2_POOL_HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 /// Idle keep-alive timeout before a pooled connection is discarded (seconds).
 pub(crate) const POOL_IDLE_TTL_SECS: u64 = 60;
 

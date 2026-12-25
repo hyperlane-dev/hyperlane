@@ -465,3 +465,29 @@ async fn test_proxy_tunnel_and_transport_read_write_flush_shutdown() {
     assert_eq!(sync_result, b"hi-sync");
     server.await.unwrap();
 }
+
+#[test]
+fn test_simd_header_value_validation_and_h2_shard_hashing() {
+    let shard_a: usize = h2_pool_shard_idx(true, "Api.Example.COM", 443);
+    let shard_b: usize = h2_pool_shard_idx(true, "api.example.com", 443);
+    assert_eq!(shard_a, shard_b);
+    assert!(shard_a < H2_POOL_SHARDS);
+    assert_eq!(
+        validate_header_value_ascii(b"application/json; charset=utf-8; boundary=0123456789abcdef"),
+        Some(true)
+    );
+    assert_eq!(
+        validate_header_value_ascii(b"01234567\t89abcdef-tail"),
+        Some(true)
+    );
+    assert_eq!(
+        validate_header_value_ascii(b"0123456789abcde\xc3\xa9-tail"),
+        Some(false)
+    );
+    assert_eq!(validate_header_value_ascii(b"0123456789abcdef\x00"), None);
+    assert_eq!(validate_header_value_ascii(b"0123456\x0d89abcdef"), None);
+    assert_eq!(validate_header_value_ascii(b"0123456\x7f89abcdef"), None);
+    assert_eq!(validate_header_value_ascii(b"short\tval"), Some(true));
+    assert_eq!(validate_header_value_ascii(b"short\xc3\xa9"), Some(false));
+    assert_eq!(validate_header_value_ascii(b"bad\x0a"), None);
+}

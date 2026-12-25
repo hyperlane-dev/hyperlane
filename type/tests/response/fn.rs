@@ -956,3 +956,24 @@ fn test_response_vectored_head() {
     head_buf.clear();
     assert!(!r_gzip.try_build_head_for_vectored(&mut head_buf));
 }
+
+#[test]
+fn response_pool_key_reuse_and_identical_value_fast_path() {
+    let mut resp: Response = Response::default();
+    resp.set_body(b"hello");
+    let first_wire: Vec<u8> = resp.build();
+    assert!(first_wire.ends_with(b"hello"));
+    resp.reset();
+    resp.set_body(b"hello");
+    let second_wire: Vec<u8> = resp.build();
+    assert_eq!(first_wire, second_wire);
+    resp.set_header(CONTENT_TYPE, "text/html; charset=utf-8");
+    resp.set_header(CONTENT_TYPE, "application/json");
+    resp.add_header("x-multi", "v1");
+    resp.add_header("x-multi", "v2");
+    resp.set_header("x-multi", "v1");
+    assert_eq!(resp.try_get_header_front("x-multi").as_deref(), Some("v1"));
+    resp.add_header("x-multi", "v2");
+    resp.set_header("x-multi", "v3");
+    assert_eq!(resp.try_get_header_front("x-multi").as_deref(), Some("v3"));
+}

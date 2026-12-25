@@ -776,10 +776,19 @@ pub(crate) fn build_prebuilt_reject_wire(
 /// - `String` - 32-character hexadecimal nonce string.
 pub(crate) fn generate_nonce_hex(key: &HmacSha256Key) -> String {
     let seq: u64 = CSRF_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos: u128 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d: Duration| d.as_nanos())
-        .unwrap_or(0);
+    let anchor: &CsrfClockAnchor = CSRF_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_nanos: u128 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d: Duration| d.as_nanos())
+            .unwrap_or(0);
+        CsrfClockAnchor {
+            instant: Instant::now(),
+            unix_nanos,
+        }
+    });
+    let nanos: u128 = anchor
+        .unix_nanos
+        .wrapping_add(anchor.instant.elapsed().as_nanos());
     let mut seed: [u8; 24] = [0u8; 24];
     seed[0..8].copy_from_slice(&seq.to_le_bytes());
     seed[8..24].copy_from_slice(&nanos.to_le_bytes());

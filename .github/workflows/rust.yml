@@ -516,6 +516,7 @@ jobs:
             "hyperlane-plugin-openapi"
             "hyperlane-plugin-problem-details"
             "hyperlane-plugin-proxy-protocol"
+            "hyperlane-plugin-quota"
             "hyperlane-plugin-rate-limit"
             "hyperlane-plugin-rbac"
             "hyperlane-plugin-rewrite"

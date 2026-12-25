@@ -116,6 +116,14 @@ pub(crate) struct AuditSha256 {
     pub(crate) total_bytes: u64,
 }
 
+/// Monotonic wall-clock anchor avoiding per-event `SystemTime::now()` syscalls.
+pub(crate) struct AuditClockAnchor {
+    /// Monotonic baseline captured at first audit timestamp query.
+    pub(crate) instant: Instant,
+    /// Unix epoch timestamp in milliseconds captured at `instant`.
+    pub(crate) unix_ms: u64,
+}
+
 /// Opt-in request middleware capturing entry timestamps for audited requests.
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-118)]

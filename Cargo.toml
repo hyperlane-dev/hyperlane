@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.9.0"
+version = "24.10.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -81,6 +81,7 @@ members = [
     "plugin/openapi",
     "plugin/problem_details",
     "plugin/proxy_protocol",
+    "plugin/quota",
     "plugin/rate_limit",
     "plugin/rbac",
     "plugin/rewrite",
@@ -102,13 +103,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.9.0" }
-http-type = { path = "type", version = "24.9.0" }
-hyperlane-core = { path = "core", version = "24.9.0" }
-http-request = { path = "request", version = "24.9.0" }
-http-compress = { path = "compress", version = "24.9.0" }
-http-constant = { path = "constant", version = "24.9.0" }
-hyperlane-macros = { path = "macros", version = "24.9.0" }
+hyperlane = { path = ".", version = "24.10.0" }
+http-type = { path = "type", version = "24.10.0" }
+hyperlane-core = { path = "core", version = "24.10.0" }
+http-request = { path = "request", version = "24.10.0" }
+http-compress = { path = "compress", version = "24.10.0" }
+http-constant = { path = "constant", version = "24.10.0" }
+hyperlane-macros = { path = "macros", version = "24.10.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"

@@ -32,6 +32,8 @@ impl H3DirectState {
         self.set_failed(false);
         self.set_direct_inflight(false);
         self.set_direct_complete(false);
+        self.set_pending_chunks([Bytes::new(), Bytes::new()]);
+        self.set_pending_chunks_start(H3_PENDING_CHUNKS_EMPTY);
     }
 
     /// Cleans up stream handles and trims oversized buffers before returning state to the pool.
@@ -54,6 +56,8 @@ impl H3DirectState {
         self.set_pending_wire_offset(0);
         self.set_direct_inflight(false);
         self.set_direct_complete(false);
+        self.set_pending_chunks([Bytes::new(), Bytes::new()]);
+        self.set_pending_chunks_start(H3_PENDING_CHUNKS_EMPTY);
     }
 
     /// Resets the underlying QUIC send stream with `H3_INTERNAL_ERROR`.
@@ -124,7 +128,75 @@ impl H3DirectState {
         }
     }
 
-    /// Attempts to write all remaining bytes in `pending_wire` onto the QUIC send stream.
+    /// Attempts to write all remaining vectored `pending_chunks` onto the QUIC send stream.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<()>>` - `Ready(Ok(()))` when all chunks are transmitted, or `Pending` under backpressure.
+    #[inline(always)]
+    pub(super) fn poll_drain_pending_chunks(
+        &mut self,
+        context: &mut task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        while self.get_pending_chunks_start() < H3_PENDING_CHUNKS_EMPTY {
+            let start: usize = usize::from(self.get_pending_chunks_start());
+            let Self {
+                send_stream,
+                pending_chunks,
+                pending_chunks_start,
+                ..
+            } = self;
+            let Some(stream) = send_stream.as_mut() else {
+                return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
+            };
+            let active: &mut [Bytes] = &mut pending_chunks[start..];
+            let poll_res: Poll<Result<usize, WriteError>> = {
+                match pin!(stream.write_chunks(active)).as_mut().poll(context) {
+                    Poll::Ready(Ok(written)) => Poll::Ready(Ok(written.chunks)),
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Pending => Poll::Pending,
+                }
+            };
+            match poll_res {
+                Poll::Ready(Ok(chunks)) => {
+                    *pending_chunks_start += chunks as u8;
+                }
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(self.fail(&error.to_string())));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Appends an HTTP/3 `DATA` frame header and queues `body`, using vectored `Bytes` chunks for medium/large payloads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Non-empty response body payload slice.
+    #[inline(always)]
+    pub(super) fn queue_data_body(&mut self, body: &[u8]) {
+        let wire: &mut Vec<u8> = self.get_mut_pending_wire();
+        wire.push(H3_FRAME_DATA as u8);
+        encode_varint(body.len() as u64, wire);
+        if body.len() >= H3_VECTORED_BODY_THRESHOLD {
+            let head_chunk: Bytes = Bytes::copy_from_slice(wire.as_slice());
+            wire.clear();
+            self.set_pending_wire_offset(0);
+            self.set_pending_chunks([head_chunk, Bytes::copy_from_slice(body)]);
+            self.set_pending_chunks_start(0);
+        } else {
+            wire.extend_from_slice(body);
+            self.set_pending_wire_offset(0);
+        }
+    }
+
+    /// Attempts to write all remaining bytes in `pending_chunks` and `pending_wire` onto the QUIC send stream.
     ///
     /// # Arguments
     ///
@@ -138,6 +210,12 @@ impl H3DirectState {
         &mut self,
         context: &mut task::Context<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.get_pending_chunks_start() < H3_PENDING_CHUNKS_EMPTY {
+            match self.poll_drain_pending_chunks(context) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+        }
         while self.get_pending_wire_offset() < self.get_pending_wire().len() {
             let start: usize = self.get_pending_wire_offset();
             let Self {
@@ -198,13 +276,11 @@ impl H3DirectState {
             caller_len - body_bytes.len() + accepted_body
         };
         if accepted_body > 0 {
-            let wire: &mut Vec<u8> = self.get_mut_pending_wire();
-            wire.push(H3_FRAME_DATA as u8);
-            encode_varint(accepted_body as u64, wire);
-            wire.extend_from_slice(&head_body[..accepted_body]);
+            self.queue_data_body(&head_body[..accepted_body]);
             self.set_body_len(accepted_body);
+        } else {
+            self.set_pending_wire_offset(0);
         }
-        self.set_pending_wire_offset(0);
         let is_complete: bool =
             meta.suppress_body || self.try_get_announced_len() == Some(accepted_body);
         match self.poll_drain_pending_wire(context) {
@@ -338,6 +414,8 @@ impl H3StreamGuard {
                     failed: false,
                     direct_inflight: false,
                     direct_complete: false,
+                    pending_chunks: [Bytes::new(), Bytes::new()],
+                    pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
                 },
             ),
             request_config,
@@ -708,13 +786,11 @@ impl Transport for H3DirectTransport {
             response.get_body().as_slice()
         };
         if !body.is_empty() {
-            let wire: &mut Vec<u8> = state.get_mut_pending_wire();
-            wire.push(H3_FRAME_DATA as u8);
-            encode_varint(body.len() as u64, wire);
-            wire.extend_from_slice(body);
+            state.queue_data_body(body);
             state.body_len = body.len();
+        } else {
+            state.pending_wire_offset = 0;
         }
-        state.pending_wire_offset = 0;
         state.direct_complete = meta.suppress_body || state.announced_len == Some(body.len());
         Some(state.poll_direct_inflight(context))
     }
@@ -765,7 +841,9 @@ impl AsyncWrite for H3DirectTransport {
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
-        if state.pending_wire_offset < state.pending_wire.len() {
+        if state.pending_wire_offset < state.pending_wire.len()
+            || state.pending_chunks_start < H3_PENDING_CHUNKS_EMPTY
+        {
             match state.poll_drain_pending_wire(context) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -832,12 +910,8 @@ impl AsyncWrite for H3DirectTransport {
             return Poll::Ready(Err(state.fail(OVERFLOWING_RESPONSE_BODY)));
         }
         state.body_len += accepted;
-        let wire: &mut Vec<u8> = state.get_mut_pending_wire();
-        wire.clear();
-        wire.push(H3_FRAME_DATA as u8);
-        encode_varint(accepted as u64, wire);
-        wire.extend_from_slice(&bytes[..accepted]);
-        state.pending_wire_offset = 0;
+        state.get_mut_pending_wire().clear();
+        state.queue_data_body(&bytes[..accepted]);
         let is_complete: bool = state.announced_len == Some(state.body_len);
         match state.poll_drain_pending_wire(context) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),

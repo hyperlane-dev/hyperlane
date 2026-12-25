@@ -3,6 +3,9 @@ use super::*;
 /// Global process-wide [`WebhookPlugin`] singleton initialized via [`WebhookPlugin::init`].
 pub(crate) static WEBHOOK_PLUGIN: OnceLock<WebhookPlugin> = OnceLock::new();
 
+/// Process-wide monotonic wall-clock anchor eliminating per-verification `SystemTime::now()` syscalls.
+pub(crate) static WEBHOOK_CLOCK_ANCHOR: OnceLock<WebhookClockAnchor> = OnceLock::new();
+
 /// Static zero-allocation reject marker for `401 Unauthorized` webhook rejections.
 pub(crate) static WEBHOOK_REJECT_UNAUTH: OnceLock<ArcAnySendSync> = OnceLock::new();
 

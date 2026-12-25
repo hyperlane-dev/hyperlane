@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-quota"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Ultra-fast multi-tier cost-weighted sliding-quota and usage-metering middleware for Hyperlane with 64-way cache-line-isolated lock-free atomic window accounting, O(1) exact and segment-bounded prefix route-cost lookup, soft-warning and overage tiers, optional response payload byte metering, zero-future synchronous hot path, prebuilt HTTP/1.1 429 wire responses, and 32-stripe cache-line-isolated telemetry."""
+keywords = ["http", "quota", "metering", "rate-limit", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

@@ -1828,27 +1828,31 @@ impl HttpRequest {
             .write_all(connect_request.as_bytes())
             .map_err(Self::map_request_error)?;
         proxy_stream.flush().map_err(Self::map_request_error)?;
-        let mut raw_resp: Vec<u8> = Vec::with_capacity(512);
+        let mut raw_resp: Vec<u8> = take_client_buffer(512);
         let mut chunk: [u8; 512] = [0u8; 512];
         let head_end: usize = loop {
             if let Some(pos) = find_double_crlf(&raw_resp, 0) {
                 break pos;
             }
             if raw_resp.len() >= MAX_CONNECT_HEAD_BYTES {
+                return_client_buffer(raw_resp);
                 return Err(RequestError::Request(PROXY_HEAD_TOO_LARGE.to_owned()));
             }
             let n: usize = proxy_stream
                 .read(&mut chunk)
                 .map_err(Self::map_request_error)?;
             if n == 0 {
+                return_client_buffer(raw_resp);
                 return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
             }
             raw_resp.extend_from_slice(&chunk[..n]);
         };
         if !Self::is_connect_success_head(&raw_resp[..head_end]) {
+            return_client_buffer(raw_resp);
             return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
         }
         let pre_read: Vec<u8> = raw_resp[head_end + 4..].to_vec();
+        return_client_buffer(raw_resp);
         if is_https {
             let tls_cfg: Arc<ClientConfig> = self.tls_client_config();
             let dns: ServerName<'static> = Self::server_name_for_host(&target_host)?;
@@ -2052,13 +2056,14 @@ impl HttpRequest {
             .flush()
             .await
             .map_err(Self::map_request_error)?;
-        let mut raw_resp: Vec<u8> = Vec::with_capacity(512);
+        let mut raw_resp: Vec<u8> = take_client_buffer(512);
         let mut chunk: [u8; 512] = [0u8; 512];
         let head_end: usize = loop {
             if let Some(pos) = find_double_crlf(&raw_resp, 0) {
                 break pos;
             }
             if raw_resp.len() >= MAX_CONNECT_HEAD_BYTES {
+                return_client_buffer(raw_resp);
                 return Err(RequestError::Request(PROXY_HEAD_TOO_LARGE.to_owned()));
             }
             let n: usize = proxy_stream
@@ -2066,14 +2071,17 @@ impl HttpRequest {
                 .await
                 .map_err(Self::map_request_error)?;
             if n == 0 {
+                return_client_buffer(raw_resp);
                 return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
             }
             raw_resp.extend_from_slice(&chunk[..n]);
         };
         if !Self::is_connect_success_head(&raw_resp[..head_end]) {
+            return_client_buffer(raw_resp);
             return Err(RequestError::Request(PROXY_CONNECT_FAILED.to_owned()));
         }
         let pre_read: Vec<u8> = raw_resp[head_end + 4..].to_vec();
+        return_client_buffer(raw_resp);
         if is_https {
             let tls_cfg: Arc<ClientConfig> = if enable_h2 {
                 self.tls_client_config_h2()

@@ -1257,3 +1257,29 @@ fn simd_header_name_value_and_byte_scan_paths() {
     assert_eq!(colon_long, 85);
     assert!(upper_long);
 }
+
+#[test]
+fn lowercase_fast_headers_and_pool_key_reuse() {
+    let cfg: RequestConfig = RequestConfig::default();
+    let mut line_buf: String = String::new();
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut req: Request = Request::default();
+    let raw: &[u8] = b"GET /lower HTTP/1.1\r\nhost: example.com\r\naccept: */*\r\naccept-encoding: gzip\r\nauthorization: Bearer tok\r\nuser-agent: agent/1\r\ncontent-length: 0\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\ncookie: a=1\r\nhcustom: x\r\nacustom: y\r\nucustom: z\r\nccustom: w\r\n\r\n";
+    let first: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw, &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(first.is_some());
+    assert_eq!(req.get_host(), "example.com");
+    assert_eq!(req.try_get_header_front(COOKIE).as_deref(), Some("a=1"));
+    req.reset_into(&mut local_pool);
+    assert!(!local_pool.is_empty());
+    let second: Option<(RequestFraming, usize, usize, usize, bool)> = req
+        .parse_http_head_from_slice(raw, &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(second.is_some());
+    assert_eq!(req.try_get_header_front(ACCEPT).as_deref(), Some("*/*"));
+    assert_eq!(
+        req.try_get_header_front(USER_AGENT).as_deref(),
+        Some("agent/1")
+    );
+}

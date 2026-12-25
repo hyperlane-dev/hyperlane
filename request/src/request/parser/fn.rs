@@ -545,7 +545,8 @@ pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
 
 /// Check a field value for forbidden control bytes and report whether it is pure ASCII.
 ///
-/// Uses an 8-byte SWAR fast path for printable ASCII slices (`0x20..=0x7E`) of length `>= 8`.
+/// Uses 16-byte SIMD (`aarch64` NEON / `x86_64` SSE2) with an 8-byte SWAR fallback for
+/// printable ASCII slices (`0x20..=0x7E`).
 ///
 /// # Arguments
 ///
@@ -559,7 +560,53 @@ pub(crate) fn validate_header_value_ascii(value: &[u8]) -> Option<bool> {
     let len: usize = value.len();
     let mut idx: usize = 0;
     let mut high_or: u8 = 0;
-    if len >= 8 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = value.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_space: uint8x16_t = vdupq_n_u8(0x20);
+            let v_del: uint8x16_t = vdupq_n_u8(0x7f);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, v_space), vcgeq_u8(chunk, v_del));
+                if vmaxvq_u8(bad) != 0 {
+                    for &byte in &value[idx..idx + 16] {
+                        if byte.is_ascii_control() && byte != TAB_U8 {
+                            return None;
+                        }
+                        high_or |= byte;
+                    }
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = value.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let v_space: __m128i = _mm_set1_epi8(0x20);
+            let v_del: __m128i = _mm_set1_epi8(0x7f);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let bad: __m128i =
+                    _mm_or_si128(_mm_cmpgt_epi8(v_space, chunk), _mm_cmpeq_epi8(chunk, v_del));
+                if _mm_movemask_epi8(bad) != 0 {
+                    for &byte in &value[idx..idx + 16] {
+                        if byte.is_ascii_control() && byte != TAB_U8 {
+                            return None;
+                        }
+                        high_or |= byte;
+                    }
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
         while idx + 8 <= len {
             let chunk: [u8; 8] = [
                 value[idx],
@@ -950,7 +997,7 @@ pub(crate) fn parse_final_response_head(
         && pos < headers_bytes.len()
         && !headers_bytes[pos..].starts_with(HTTP_BR_BYTES)
     {
-        HashMap::with_capacity_and_hasher(4, BuildHasherDefault::default())
+        HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default())
     } else {
         HttpResponse::new_response_headers()
     };
