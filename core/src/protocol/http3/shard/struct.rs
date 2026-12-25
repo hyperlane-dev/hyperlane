@@ -18,6 +18,7 @@ pub(crate) struct ShardDatagram {
 }
 
 /// Per-shard incoming datagram queue, recycled buffer pool, and driver waker.
+#[repr(align(128))]
 pub(crate) struct ShardQueueState {
     /// Queued datagrams awaiting consumption by the shard's `EndpointDriver`.
     pub(super) queue: VecDeque<ShardDatagram>,

@@ -107,4 +107,5 @@ pub(crate) const REQ_SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 pub(crate) const REQ_SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR constant repeating `\n` across all 8 lanes of a `u64`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const REQ_SWAR_LF_MASK: u64 = REQ_SWAR_LO_ONES * (b'\n' as u64);

@@ -120,7 +120,7 @@ pub(crate) fn find_head_end(buffer: &[u8]) -> Option<usize> {
     None
 }
 
-/// Finds the offset of the next `\n` byte using 8-byte SWAR scanning.
+/// Finds the offset of the next `\n` byte using 16-byte SIMD (NEON/SSE2) or 8-byte SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -131,24 +131,79 @@ pub(crate) fn find_head_end(buffer: &[u8]) -> Option<usize> {
 /// - `Option<usize>` - Index of the first `\n` byte, if present.
 #[inline(always)]
 fn find_lf_offset(bytes: &[u8]) -> Option<usize> {
-    let mut index: usize = 0;
-    let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for &block in chunks {
-        let word: u64 = u64::from_le_bytes(block);
-        let xored: u64 = word ^ PROTOCOL_SWAR_LF_MASK;
-        let has_match: u64 =
-            xored.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored & PROTOCOL_SWAR_HI_BITS;
-        if has_match != 0 {
-            return Some(index + ((has_match.trailing_zeros() as usize) >> 3));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vlf: uint8x16_t = vdupq_n_u8(LF_U8);
+            while index + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(index));
+                let eq: uint8x16_t = vceqq_u8(chunk, vlf);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(index + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                index += 16;
+            }
         }
-        index += 8;
-    }
-    for (offset, &byte) in tail.iter().enumerate() {
-        if byte == LF_U8 {
-            return Some(index + offset);
+        for (offset, &byte) in bytes[index..].iter().enumerate() {
+            if byte == LF_U8 {
+                return Some(index + offset);
+            }
         }
+        None
     }
-    None
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vlf: __m128i = _mm_set1_epi8(LF_U8 as i8);
+            while index + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(index).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vlf));
+                if mask != 0 {
+                    return Some(index + (mask.trailing_zeros() as usize));
+                }
+                index += 16;
+            }
+        }
+        for (offset, &byte) in bytes[index..].iter().enumerate() {
+            if byte == LF_U8 {
+                return Some(index + offset);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut index: usize = 0;
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let xored: u64 = word ^ PROTOCOL_SWAR_LF_MASK;
+            let has_match: u64 =
+                xored.wrapping_sub(PROTOCOL_SWAR_LO_ONES) & !xored & PROTOCOL_SWAR_HI_BITS;
+            if has_match != 0 {
+                return Some(index + ((has_match.trailing_zeros() as usize) >> 3));
+            }
+            index += 8;
+        }
+        for (offset, &byte) in tail.iter().enumerate() {
+            if byte == LF_U8 {
+                return Some(index + offset);
+            }
+        }
+        None
+    }
 }
 
 /// Finds the length of the next line, including its terminator.
@@ -362,7 +417,7 @@ fn try_parse_fast_200_head(
     build_fast_200_head(length, digits, is_head, recycled_headers)
 }
 
-/// Formats an unsigned integer into ASCII decimal bytes inside a stack buffer without allocating.
+/// Formats an unsigned integer into ASCII decimal bytes inside a stack buffer using a 2-digit LUT.
 ///
 /// # Arguments
 ///
@@ -374,15 +429,22 @@ fn try_parse_fast_200_head(
 /// - `&[u8]` - Subslice of `buf` containing the ASCII decimal digits.
 #[inline(always)]
 pub(crate) fn format_usize_digits(mut value: usize, buf: &mut [u8; B_20]) -> &[u8] {
-    if value == 0 {
-        buf[B_20 - 1] = ZERO_STR_U8;
-        return &buf[B_20 - 1..];
-    }
     let mut pos: usize = B_20;
-    while value > 0 {
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = PROTOCOL_DIGITS_200[pair];
+        buf[pos + 1] = PROTOCOL_DIGITS_200[pair + 1];
+    }
+    if value < 10 {
         pos -= 1;
-        buf[pos] = ZERO_STR_U8 + (value % 10) as u8;
-        value /= 10;
+        buf[pos] = ZERO_STR_U8 + (value as u8);
+    } else {
+        let pair: usize = value * 2;
+        pos -= 2;
+        buf[pos] = PROTOCOL_DIGITS_200[pair];
+        buf[pos + 1] = PROTOCOL_DIGITS_200[pair + 1];
     }
     &buf[pos..]
 }

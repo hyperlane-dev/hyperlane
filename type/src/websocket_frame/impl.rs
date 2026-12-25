@@ -398,18 +398,86 @@ impl WebSocketFrame {
         let mut offset: usize = 0;
         // SAFETY: `out` has capacity `len`, `src` has length `len`, and every unaligned read/write stays within `0..len`.
         unsafe {
-            while offset + 32 <= len {
-                let w0: u64 = ptr::read_unaligned(src_ptr.add(offset).cast::<u64>()) ^ mask_u64;
-                let w1: u64 = ptr::read_unaligned(src_ptr.add(offset + 8).cast::<u64>()) ^ mask_u64;
-                let w2: u64 =
-                    ptr::read_unaligned(src_ptr.add(offset + 16).cast::<u64>()) ^ mask_u64;
-                let w3: u64 =
-                    ptr::read_unaligned(src_ptr.add(offset + 24).cast::<u64>()) ^ mask_u64;
-                ptr::write_unaligned(dst_ptr.add(offset).cast::<u64>(), w0);
-                ptr::write_unaligned(dst_ptr.add(offset + 8).cast::<u64>(), w1);
-                ptr::write_unaligned(dst_ptr.add(offset + 16).cast::<u64>(), w2);
-                ptr::write_unaligned(dst_ptr.add(offset + 24).cast::<u64>(), w3);
-                offset += 32;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mask_16: [u8; 16] = [
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                ];
+                let vmask: uint8x16_t = vld1q_u8(mask_16.as_ptr());
+                while offset + 32 <= len {
+                    let v0: uint8x16_t = veorq_u8(vld1q_u8(src_ptr.add(offset)), vmask);
+                    let v1: uint8x16_t = veorq_u8(vld1q_u8(src_ptr.add(offset + 16)), vmask);
+                    vst1q_u8(dst_ptr.add(offset), v0);
+                    vst1q_u8(dst_ptr.add(offset + 16), v1);
+                    offset += 32;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mask_16: [u8; 16] = [
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                    mask_key[0],
+                    mask_key[1],
+                    mask_key[2],
+                    mask_key[3],
+                ];
+                let vmask: __m128i = _mm_loadu_si128(mask_16.as_ptr().cast::<__m128i>());
+                while offset + 32 <= len {
+                    let v0: __m128i = _mm_xor_si128(
+                        _mm_loadu_si128(src_ptr.add(offset).cast::<__m128i>()),
+                        vmask,
+                    );
+                    let v1: __m128i = _mm_xor_si128(
+                        _mm_loadu_si128(src_ptr.add(offset + 16).cast::<__m128i>()),
+                        vmask,
+                    );
+                    _mm_storeu_si128(dst_ptr.add(offset).cast::<__m128i>(), v0);
+                    _mm_storeu_si128(dst_ptr.add(offset + 16).cast::<__m128i>(), v1);
+                    offset += 32;
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                while offset + 32 <= len {
+                    let w0: u64 = ptr::read_unaligned(src_ptr.add(offset).cast::<u64>()) ^ mask_u64;
+                    let w1: u64 =
+                        ptr::read_unaligned(src_ptr.add(offset + 8).cast::<u64>()) ^ mask_u64;
+                    let w2: u64 =
+                        ptr::read_unaligned(src_ptr.add(offset + 16).cast::<u64>()) ^ mask_u64;
+                    let w3: u64 =
+                        ptr::read_unaligned(src_ptr.add(offset + 24).cast::<u64>()) ^ mask_u64;
+                    ptr::write_unaligned(dst_ptr.add(offset).cast::<u64>(), w0);
+                    ptr::write_unaligned(dst_ptr.add(offset + 8).cast::<u64>(), w1);
+                    ptr::write_unaligned(dst_ptr.add(offset + 16).cast::<u64>(), w2);
+                    ptr::write_unaligned(dst_ptr.add(offset + 24).cast::<u64>(), w3);
+                    offset += 32;
+                }
             }
             while offset + 8 <= len {
                 let w: u64 = RawCast::read_unaligned_at::<u64>(src_ptr, offset) ^ mask_u64;

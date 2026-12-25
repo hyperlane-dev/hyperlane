@@ -1199,3 +1199,61 @@ fn parse_http_head_reused_headers_covers_all_paths() {
     req.reset_preserving_headers(&mut local_pool);
     assert!(req.get_headers().is_empty());
 }
+
+#[test]
+fn simd_header_name_value_and_byte_scan_paths() {
+    assert_eq!(find_byte_swar(b"0123456789abcdef\nrest", b'\n'), Some(16));
+    assert_eq!(find_byte_swar(b"0123456789abcde\nrest", b'\n'), Some(15));
+    assert_eq!(
+        find_byte_swar(b"0123456789abcdef0123456789abcdef", b'\n'),
+        None
+    );
+    assert_eq!(find_byte_swar(b"short", b'\n'), None);
+    assert_eq!(find_byte_swar(b"short\n", b'\n'), Some(5));
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcdef_printable_ascii"),
+        Some(true)
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\tef_tab_inside"),
+        Some(true)
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\xc3\xa9_utf8_chunk"),
+        Some(false)
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\x01f_bad_ctrl"),
+        None
+    );
+    assert_eq!(
+        validate_header_value_swar(b"0123456789abcd\x7ff_bad_del"),
+        None
+    );
+    assert_eq!(validate_header_value_swar(b"tail\x7f"), None);
+    let mut lower_buf: [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT] =
+        [const { MaybeUninit::uninit() }; STACK_HEADER_KEY_LIMIT];
+    let (colon_simd, upper_simd): (usize, bool) =
+        scan_header_name_lower(b"X-Custom-Header-Name_1234: value", &mut lower_buf).unwrap();
+    assert_eq!(colon_simd, 25);
+    assert!(!upper_simd);
+    let lowered_slice: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&lower_buf, colon_simd) };
+    assert_eq!(lowered_slice, b"x-custom-header-name_1234");
+    let (colon_punct, upper_punct): (usize, bool) =
+        scan_header_name_lower(b"X-Token!#$%&'*+.^`|~: val", &mut lower_buf).unwrap();
+    assert_eq!(colon_punct, 20);
+    assert!(!upper_punct);
+    let (colon_fast, upper_fast): (usize, bool) =
+        scan_header_name_lower(b"User-Agent: bench/1.0", &mut lower_buf).unwrap();
+    assert_eq!(colon_fast, 10);
+    assert!(!upper_fast);
+    assert!(scan_header_name_lower(b":leading", &mut lower_buf).is_err());
+    assert!(scan_header_name_lower(b":0123456789abcdef", &mut lower_buf).is_err());
+    assert!(scan_header_name_lower(b"no-colon-at-all", &mut lower_buf).is_err());
+    assert!(scan_header_name_lower(b"Bad Space: val", &mut lower_buf).is_err());
+    let long_upper_line: String = format!("{}: v", "X-Long-Header-Key".repeat(5));
+    let (colon_long, upper_long): (usize, bool) =
+        scan_header_name_lower(long_upper_line.as_bytes(), &mut lower_buf).unwrap();
+    assert_eq!(colon_long, 85);
+    assert!(upper_long);
+}

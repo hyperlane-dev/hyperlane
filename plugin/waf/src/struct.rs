@@ -131,7 +131,7 @@ pub(crate) struct AhoCorasickDfa {
 }
 
 /// Cache-line-aligned lock-free atomic telemetry counters for [`WafEngine`].
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Debug, Default)]
 pub(crate) struct WafMetrics {
     /// Total inspected requests.

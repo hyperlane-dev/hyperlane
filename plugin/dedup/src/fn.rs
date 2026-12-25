@@ -1,0 +1,173 @@
+use super::*;
+
+/// Computes the shard index for `key` using `XxHash3_64`.
+///
+/// # Arguments
+///
+/// - `&str` - Derived singleflight key.
+///
+/// # Returns
+///
+/// - `usize` - Shard index in `0..DEDUP_SHARD_COUNT`.
+#[inline(always)]
+pub(crate) fn dedup_shard_index(key: &str) -> usize {
+    let mut hasher: XxHash3_64 = XxHash3_64::default();
+    hasher.write(key.as_bytes());
+    (hasher.finish() as usize) & DEDUP_SHARD_MASK
+}
+
+/// Acquires `shard`'s mutex while recovering transparently from any poisoned lock state.
+///
+/// # Arguments
+///
+/// - `&DedupShard` - Target singleflight shard.
+///
+/// # Returns
+///
+/// - `MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>>` - Locked shard flight map.
+#[inline(always)]
+pub(crate) fn lock_shard(
+    shard: &DedupShard,
+) -> MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> {
+    shard.flights.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Normalizes a bypass path prefix by trimming trailing slashes while preserving root `"/"`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw path prefix string.
+///
+/// # Returns
+///
+/// - `String` - Normalized prefix string.
+pub(crate) fn normalize_prefix(raw: &str) -> String {
+    let trimmed: &str = raw.trim().trim_end_matches(PATH_SLASH_CHAR);
+    if trimmed.is_empty() {
+        PATH_SLASH.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Reports whether `path` matches `prefix` on a path segment boundary.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&str` - Normalized path prefix.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `prefix` or begins with `prefix/` (or `prefix == "/"`).
+#[inline(always)]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == PATH_SLASH {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
+}
+
+/// Stores the active leader RAII guard inside `ctx` for pickup by [`DedupResponseHook`].
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `DedupLeaderGuard` - Active leader flight guard.
+#[inline(always)]
+pub(crate) fn put_leader_guard(ctx: &mut Context, guard: DedupLeaderGuard) {
+    let boxed: ArcAnySendSync = Arc::new(Mutex::new(Some(guard)));
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_LEADER_GUARD.to_owned(), boxed);
+}
+
+/// Extracts and removes the active leader RAII guard from `ctx`, if present.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<DedupLeaderGuard>` - Leader guard owned by this request, if any.
+#[inline(always)]
+pub(crate) fn take_leader_guard(ctx: &mut Context) -> Option<DedupLeaderGuard> {
+    let attr: ArcAnySendSync = ctx.get_mut_attributes().remove(ATTR_DEDUP_LEADER_GUARD)?;
+    let cell: &Mutex<Option<DedupLeaderGuard>> = attr.downcast_ref()?;
+    cell.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// Marks `ctx` as having bypassed singleflight coalescing so [`DedupResponseHook`] can stamp `BYPASS`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+#[inline(always)]
+pub(crate) fn mark_bypassed(ctx: &mut Context) {
+    let marker: ArcAnySendSync = Arc::new(true);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_BYPASSED.to_owned(), marker);
+}
+
+/// Consumes and clears any bypass marker stashed on `ctx`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the request was marked bypassed.
+#[inline(always)]
+pub(crate) fn take_bypassed(ctx: &mut Context) -> bool {
+    ctx.get_mut_attributes()
+        .remove(ATTR_DEDUP_BYPASSED)
+        .is_some()
+}
+
+/// Serializes a captured [`CoalescedResponse`] into a reusable HTTP/1.1 wire buffer.
+///
+/// # Arguments
+///
+/// - `&CoalescedResponse` - Captured leader response fields.
+/// - `bool` - Whether to append `X-Dedup-Status: COALESCED`.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Complete HTTP/1.1 wire response bytes ready for zero-serialization broadcast.
+pub(crate) fn build_coalesced_h11_wire(resp: &CoalescedResponse, emit_header: bool) -> Vec<u8> {
+    let mut wire_resp: Response = Response::default();
+    wire_resp.set_status_code(resp.get_status_code());
+    for (name, value) in resp.get_headers() {
+        wire_resp.add_header(name, value);
+    }
+    if emit_header {
+        wire_resp.set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_COALESCED);
+    }
+    wire_resp.set_body(resp.get_body());
+    wire_resp.build()
+}
+
+/// Awaits `flight`'s single-assignment [`DedupOutcome`] without holding any mutex.
+///
+/// # Arguments
+///
+/// - `&DedupFlight` - Shared in-flight coordination cell.
+///
+/// # Returns
+///
+/// - `DedupOutcome` - Terminal outcome published by the leader.
+pub(crate) async fn await_flight_outcome(flight: &DedupFlight) -> DedupOutcome {
+    loop {
+        let notified: Notified<'_> = flight.notify.notified();
+        if let Some(outcome) = flight.outcome.get() {
+            return outcome.clone();
+        }
+        notified.await;
+    }
+}

@@ -1070,7 +1070,7 @@ pub(super) async fn read_h3_request_headers_fast(
     let mut huffman_name: Vec<u8> = Vec::new();
     let mut huffman_val: Vec<u8> = Vec::new();
     let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
-    read_h3_request_headers_fast_with_scratch(
+    Ok(read_h3_request_headers_fast_with_scratch(
         connection,
         recv,
         read_buf,
@@ -1079,10 +1079,12 @@ pub(super) async fn read_h3_request_headers_fast(
         (request, target, &mut local_pool),
         (&mut huffman_name, &mut huffman_val),
     )
-    .await
+    .await?
+    .map(|(meta, _): (H3DecodedRequestMeta, bool)| meta))
 }
 
-/// Attempts to decode an HTTP/3 request head directly from the first QUIC chunk using reusable scratch buffers.
+/// Attempts to decode an HTTP/3 request head (and optional single inline `DATA` frame) directly
+/// from a stack read buffer without `Bytes` allocation, buffer pooling, or a second FIN poll.
 ///
 /// # Arguments
 ///
@@ -1096,7 +1098,7 @@ pub(super) async fn read_h3_request_headers_fast(
 ///
 /// # Returns
 ///
-/// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - Decoded head metadata, `None` on clean idle EOF, or error.
+/// - `Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>` - `(meta, stream_finished)` on decode, `None` on clean idle EOF, or error.
 pub(super) async fn read_h3_request_headers_fast_with_scratch(
     connection: &Connection,
     recv: &mut RecvStream,
@@ -1105,68 +1107,129 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
-) -> Result<Option<H3DecodedRequestMeta>, RequestError> {
+) -> Result<Option<(H3DecodedRequestMeta, bool)>, RequestError> {
     let (request, target, local_pool): (
         &mut Request,
         &mut String,
         &mut Vec<(String, VecDeque<String>)>,
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
-    let mut chunks: [Bytes; 2] = [Bytes::new(), Bytes::new()];
-    let count: usize = match recv.read_chunks(&mut chunks).await {
-        Ok(Some(count)) => count,
-        Ok(None) => return Ok(None),
-        Err(error) => return Err(RequestError::Request(error.to_string())),
-    };
-    let bytes: &[u8] = &chunks[0];
-    if let Some((frame_type, type_len)) = decode_varint(bytes)
-        && frame_type == H3_FRAME_HEADERS
-        && let Some((payload_len_u64, len_bytes)) = decode_varint(&bytes[type_len..])
-    {
-        let payload_len: usize = usize::try_from(payload_len_u64).unwrap_or(usize::MAX);
-        if payload_len > H3_MAX_HEADERS_FRAME_LEN {
-            return Err(RequestError::HeaderValueTooLong(
-                HttpStatus::RequestHeaderFieldsTooLarge,
-            ));
-        }
-        let header_start: usize = type_len + len_bytes;
-        let frame_end: usize = header_start + payload_len;
-        if frame_end <= bytes.len() {
-            let meta: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
-                &bytes[header_start..frame_end],
-                config,
-                (request, target, local_pool),
-                (huffman_name, huffman_val),
-            )?;
-            if frame_end < bytes.len() || count > 1 {
-                let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-                if frame_end < bytes.len() {
-                    buf.extend_from_slice(&bytes[frame_end..]);
+    let max_body_size: usize = config.get_max_body_size();
+    let fast_outcome: Option<Option<(H3DecodedRequestMeta, bool)>> =
+        poll_fn(|cx: &mut task::Context<'_>| -> Poll<H3FastReadResult> {
+            let mut stack_buf: [MaybeUninit<u8>; H3_READ_CHUNK_SIZE] =
+                [const { MaybeUninit::uninit() }; H3_READ_CHUNK_SIZE];
+            let mut filled: usize = 0;
+            let mut fin_seen: bool = false;
+            while filled < H3_READ_CHUNK_SIZE {
+                let mut slice_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack_buf[filled..]);
+                match Pin::new(&mut *recv).poll_read(cx, &mut slice_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let delta: usize = slice_buf.filled().len();
+                        if delta == 0 {
+                            fin_seen = true;
+                            break;
+                        }
+                        filled += delta;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(RequestError::Request(error.to_string())));
+                    }
+                    Poll::Pending => {
+                        if filled == 0 {
+                            return Poll::Pending;
+                        }
+                        break;
+                    }
                 }
-                if count > 1 {
-                    buf.extend_from_slice(&chunks[1]);
-                }
-                *read_pos = 0;
             }
-            return Ok(Some(meta));
-        }
+            if filled == 0 {
+                return Poll::Ready(Ok(Some(None)));
+            }
+            // SAFETY: `0..filled` bytes in `stack_buf` were initialized by `AsyncRead::poll_read`.
+            let bytes: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&stack_buf, filled) };
+            if let Some((frame_type, type_len)) = decode_varint(bytes)
+                && frame_type == H3_FRAME_HEADERS
+                && let Some((payload_len_u64, len_bytes)) = decode_varint(&bytes[type_len..])
+            {
+                let payload_len: usize = usize::try_from(payload_len_u64).unwrap_or(usize::MAX);
+                if payload_len > H3_MAX_HEADERS_FRAME_LEN {
+                    return Poll::Ready(Err(RequestError::HeaderValueTooLong(
+                        HttpStatus::RequestHeaderFieldsTooLarge,
+                    )));
+                }
+                let header_start: usize = type_len + len_bytes;
+                let frame_end: usize = header_start + payload_len;
+                if frame_end <= filled {
+                    let meta: H3DecodedRequestMeta = match decode_qpack_request_with_scratch(
+                        &bytes[header_start..frame_end],
+                        config,
+                        (request, target, local_pool),
+                        (huffman_name, huffman_val),
+                    ) {
+                        Ok(meta) => meta,
+                        Err(error) => return Poll::Ready(Err(error)),
+                    };
+                    let body: &mut Vec<u8> = request.get_mut_body();
+                    body.clear();
+                    if frame_end == filled {
+                        return Poll::Ready(Ok(Some(Some((meta, fin_seen)))));
+                    }
+                    let tail: &[u8] = &bytes[frame_end..filled];
+                    if fin_seen
+                        && !meta.expect_continue
+                        && let Some((tail_type, tail_type_len)) = decode_varint(tail)
+                        && tail_type == H3_FRAME_DATA
+                        && let Some((data_len_u64, data_len_bytes)) =
+                            decode_varint(&tail[tail_type_len..])
+                    {
+                        let data_start: usize = tail_type_len + data_len_bytes;
+                        let rem_len: usize = tail.len() - data_start;
+                        if data_len_u64 == rem_len as u64 {
+                            if let Some(expected) = meta.declared_content_length
+                                && rem_len > expected
+                            {
+                                return Poll::Ready(Err(RequestError::Request(
+                                    CONTENT_LENGTH_MISMATCH.to_owned(),
+                                )));
+                            }
+                            if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                                && rem_len > max_body_size
+                            {
+                                return Poll::Ready(Err(RequestError::ContentLengthTooLarge(
+                                    HttpStatus::PayloadTooLarge,
+                                )));
+                            }
+                            body.extend_from_slice(&tail[data_start..]);
+                            return Poll::Ready(Ok(Some(Some((meta, true)))));
+                        }
+                    }
+                    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+                    buf.extend_from_slice(tail);
+                    *read_pos = 0;
+                    return Poll::Ready(Ok(Some(Some((meta, false)))));
+                }
+            }
+            let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+            buf.extend_from_slice(bytes);
+            *read_pos = 0;
+            Poll::Ready(Ok(None))
+        })
+        .await?;
+    if let Some(done) = fast_outcome {
+        return Ok(done);
     }
-    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-    buf.extend_from_slice(bytes);
-    if count > 1 {
-        buf.extend_from_slice(&chunks[1]);
-    }
-    *read_pos = 0;
-    read_h3_request_headers_with_scratch(
+    Ok(read_h3_request_headers_with_scratch(
         connection,
         recv,
-        buf,
+        read_buf.get_or_insert_with(take_h3_buffer),
         read_pos,
         config,
         (request, target, local_pool),
         (huffman_name, huffman_val),
     )
-    .await
+    .await?
+    .map(|meta: H3DecodedRequestMeta| (meta, false)))
 }
 
 /// Test helper running one HTTP/3 request task with a freshly taken reusable slot.
@@ -1234,7 +1297,7 @@ pub(crate) async fn h3_request_task_with_slot(
             ..
         } = &mut *slot;
         let mut reading: Pin<&mut _> = pin!(async {
-            let Some(meta) = read_h3_request_headers_fast_with_scratch(
+            let Some((meta, stream_finished)) = read_h3_request_headers_fast_with_scratch(
                 connection,
                 &mut recv_stream,
                 &mut read_buf,
@@ -1247,6 +1310,9 @@ pub(crate) async fn h3_request_task_with_slot(
             else {
                 return Ok(None);
             };
+            if stream_finished {
+                return Ok(Some(meta));
+            }
             let body: &mut Vec<u8> = ctx.get_mut_request().get_mut_body();
             body.clear();
             if let Some(expected) = meta.declared_content_length

@@ -99,7 +99,7 @@ pub(crate) struct StashedCacheHit {
 }
 
 /// Cache-line-aligned mutable cache metrics isolated from read-only shard pointers and configuration.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CacheCounters {
     /// Lock-free count of live entries across all shards.
     pub(crate) entry_count: AtomicUsize,
@@ -110,7 +110,7 @@ pub(crate) struct CacheCounters {
 }
 
 /// Cache-line padded shard container preventing false sharing between adjacent shard locks.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct CacheShard {
     /// Read-write guarded per-shard map of cached entries.
     pub(crate) map: RwLock<HashMapXxHash3_64<String, Arc<CacheEntry>>>,

@@ -258,37 +258,94 @@ pub(crate) fn chunked_body_end(body_bytes: &[u8]) -> Result<Option<usize>, Reque
 /// - `Option<usize>` - Relative index of the first `\n` byte, if present.
 #[inline(always)]
 fn find_lf_swar(bytes: &[u8]) -> Option<usize> {
-    let len: usize = bytes.len();
-    let mut index: usize = 0;
-    while index + 8 <= len {
-        let word: u64 = u64::from_ne_bytes([
-            bytes[index],
-            bytes[index + 1],
-            bytes[index + 2],
-            bytes[index + 3],
-            bytes[index + 4],
-            bytes[index + 5],
-            bytes[index + 6],
-            bytes[index + 7],
-        ]);
-        let xored: u64 = word ^ REQ_SWAR_LF_MASK;
-        let has_match: u64 = xored.wrapping_sub(REQ_SWAR_LO_ONES) & !xored & REQ_SWAR_HI_BITS;
-        if has_match != 0 {
-            #[cfg(target_endian = "little")]
-            let bit_index: usize = has_match.trailing_zeros() as usize;
-            #[cfg(not(target_endian = "little"))]
-            let bit_index: usize = has_match.leading_zeros() as usize;
-            return Some(index + (bit_index >> 3));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vlf: uint8x16_t = vdupq_n_u8(b'\n');
+            while index + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(index));
+                let eq: uint8x16_t = vceqq_u8(chunk, vlf);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(index + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                index += 16;
+            }
         }
-        index += 8;
-    }
-    while index < len {
-        if bytes[index] == b'\n' {
-            return Some(index);
+        while index < len {
+            if bytes[index] == b'\n' {
+                return Some(index);
+            }
+            index += 1;
         }
-        index += 1;
+        None
     }
-    None
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut index: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vlf: __m128i = _mm_set1_epi8(b'\n' as i8);
+            while index + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(index).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vlf));
+                if mask != 0 {
+                    return Some(index + (mask.trailing_zeros() as usize));
+                }
+                index += 16;
+            }
+        }
+        while index < len {
+            if bytes[index] == b'\n' {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let len: usize = bytes.len();
+        let mut index: usize = 0;
+        while index + 8 <= len {
+            let word: u64 = u64::from_ne_bytes([
+                bytes[index],
+                bytes[index + 1],
+                bytes[index + 2],
+                bytes[index + 3],
+                bytes[index + 4],
+                bytes[index + 5],
+                bytes[index + 6],
+                bytes[index + 7],
+            ]);
+            let xored: u64 = word ^ REQ_SWAR_LF_MASK;
+            let has_match: u64 = xored.wrapping_sub(REQ_SWAR_LO_ONES) & !xored & REQ_SWAR_HI_BITS;
+            if has_match != 0 {
+                #[cfg(target_endian = "little")]
+                let bit_index: usize = has_match.trailing_zeros() as usize;
+                #[cfg(not(target_endian = "little"))]
+                let bit_index: usize = has_match.leading_zeros() as usize;
+                return Some(index + (bit_index >> 3));
+            }
+            index += 8;
+        }
+        while index < len {
+            if bytes[index] == b'\n' {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
 }
 
 /// Locate `\r\n\r\n` (end of response headers) starting at `start`.

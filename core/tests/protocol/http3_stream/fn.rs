@@ -1732,3 +1732,396 @@ async fn h3_direct_transport_and_guard_full_coverage() {
     s_cl_ep.close(VarInt::from_u32(0), b"done");
     s_srv_ep.close(VarInt::from_u32(0), b"done");
 }
+
+#[tokio::test]
+async fn h3_fast_inline_data_and_error_branches() {
+    let (srv_ep, srv_conn, cl_ep, cl_conn): (Endpoint, Connection, Endpoint, Connection) =
+        make_quic_pair(65_536).await;
+    let hdr_cl2: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/echo"),
+        (":authority", "localhost"),
+        ("content-length", "2"),
+    ]);
+    let mut cl_mismatch: Vec<u8> = hdr_cl2.clone();
+    cl_mismatch.push(H3_FRAME_DATA as u8);
+    cl_mismatch.push(5);
+    cl_mismatch.extend_from_slice(b"hello");
+    let (mut cs1, _cr1): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs1.write_all(&cl_mismatch).await.unwrap();
+    cs1.finish().unwrap();
+    let (_ss1, mut sr1): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb1: Option<Vec<u8>> = None;
+    let mut rp1: usize = 0;
+    let mut req1: Request = Request::default();
+    let mut tgt1: String = String::new();
+    let cfg_default: RequestConfig = RequestConfig::default();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr1,
+            &mut rb1,
+            &mut rp1,
+            &cfg_default,
+            &mut req1,
+            &mut tgt1,
+        )
+        .await
+        .is_err()
+    );
+    let hdr_no_cl: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/echo"),
+        (":authority", "localhost"),
+    ]);
+    let mut too_big: Vec<u8> = hdr_no_cl.clone();
+    too_big.push(H3_FRAME_DATA as u8);
+    too_big.push(5);
+    too_big.extend_from_slice(b"hello");
+    let (mut cs2, _cr2): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs2.write_all(&too_big).await.unwrap();
+    cs2.finish().unwrap();
+    let (_ss2, mut sr2): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb2: Option<Vec<u8>> = None;
+    let mut rp2: usize = 0;
+    let mut req2: Request = Request::default();
+    let mut tgt2: String = String::new();
+    let mut cfg_small: RequestConfig = RequestConfig::default();
+    cfg_small.set_max_body_size(3);
+    assert!(matches!(
+        read_h3_request_headers_fast(
+            &srv_conn, &mut sr2, &mut rb2, &mut rp2, &cfg_small, &mut req2, &mut tgt2,
+        )
+        .await,
+        Err(RequestError::ContentLengthTooLarge(_))
+    ));
+    let mut ok_inline: Vec<u8> = hdr_no_cl;
+    ok_inline.push(H3_FRAME_DATA as u8);
+    ok_inline.push(5);
+    ok_inline.extend_from_slice(b"hello");
+    let (mut cs3, _cr3): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs3.write_all(&ok_inline).await.unwrap();
+    cs3.finish().unwrap();
+    let (_ss3, mut sr3): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb3: Option<Vec<u8>> = None;
+    let mut rp3: usize = 0;
+    let mut req3: Request = Request::default();
+    let mut tgt3: String = String::new();
+    let ok_meta: Option<H3DecodedRequestMeta> = read_h3_request_headers_fast(
+        &srv_conn,
+        &mut sr3,
+        &mut rb3,
+        &mut rp3,
+        &cfg_default,
+        &mut req3,
+        &mut tgt3,
+    )
+    .await
+    .unwrap();
+    assert!(ok_meta.is_some());
+    assert_eq!(req3.get_body().as_slice(), b"hello");
+    assert!(rb3.is_none());
+    let mut cfg_low_sec: RequestConfig = RequestConfig::default();
+    cfg_low_sec.set_max_body_size(DEFAULT_LOW_SECURITY_MAX_BODY_SIZE);
+    let mut ok_cl_exact: Vec<u8> = hdr_cl2;
+    ok_cl_exact.push(H3_FRAME_DATA as u8);
+    ok_cl_exact.push(2);
+    ok_cl_exact.extend_from_slice(b"hi");
+    let (mut cs4, _cr4): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs4.write_all(&ok_cl_exact).await.unwrap();
+    cs4.finish().unwrap();
+    let (_ss4, mut sr4): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb4: Option<Vec<u8>> = None;
+    let mut rp4: usize = 0;
+    let mut req4: Request = Request::default();
+    let mut tgt4: String = String::new();
+    let ok_meta4: Option<H3DecodedRequestMeta> = read_h3_request_headers_fast(
+        &srv_conn,
+        &mut sr4,
+        &mut rb4,
+        &mut rp4,
+        &cfg_low_sec,
+        &mut req4,
+        &mut tgt4,
+    )
+    .await
+    .unwrap();
+    assert!(ok_meta4.is_some());
+    assert_eq!(req4.get_body().as_slice(), b"hi");
+    let mut big_payload: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/big"),
+        (":authority", "localhost"),
+    ]);
+    big_payload.extend_from_slice(&encode_h3_frame(H3_FRAME_DATA, &vec![b'x'; 4200]));
+    let (mut cs5, _cr5): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs5.write_all(&big_payload).await.unwrap();
+    cs5.finish().unwrap();
+    let (_ss5, mut sr5): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    sleep(Duration::from_millis(20)).await;
+    let mut rb5: Option<Vec<u8>> = None;
+    let mut rp5: usize = 0;
+    let mut req5: Request = Request::default();
+    let mut tgt5: String = String::new();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr5,
+            &mut rb5,
+            &mut rp5,
+            &cfg_default,
+            &mut req5,
+            &mut tgt5,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(rb5.is_some());
+    let (mut cs6, _cr6): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs6.write_all(&[H3_FRAME_HEADERS as u8, 2, 0x01, 0x00])
+        .await
+        .unwrap();
+    cs6.finish().unwrap();
+    let (_ss6, mut sr6): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut rb6: Option<Vec<u8>> = None;
+    let mut rp6: usize = 0;
+    let mut req6: Request = Request::default();
+    let mut tgt6: String = String::new();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr6,
+            &mut rb6,
+            &mut rp6,
+            &cfg_default,
+            &mut req6,
+            &mut tgt6,
+        )
+        .await
+        .is_err()
+    );
+    let hdr_expect: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/exp"),
+        (":authority", "localhost"),
+        ("expect", "100-continue"),
+    ]);
+    let mut expect_tail: Vec<u8> = hdr_expect;
+    expect_tail.push(H3_FRAME_DATA as u8);
+    expect_tail.push(2);
+    expect_tail.extend_from_slice(b"ok");
+    let hdr_get: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/t"),
+        (":authority", "localhost"),
+    ]);
+    let mut tail_bad_varint: Vec<u8> = hdr_get.clone();
+    tail_bad_varint.push(0xC0);
+    let mut tail_grease: Vec<u8> = hdr_get.clone();
+    tail_grease.extend_from_slice(&[0x21, 0x00]);
+    let mut tail_bad_data_len: Vec<u8> = hdr_get.clone();
+    tail_bad_data_len.extend_from_slice(&[H3_FRAME_DATA as u8, 0xC0]);
+    let mut tail_two_data: Vec<u8> = hdr_get.clone();
+    tail_two_data.extend_from_slice(&[H3_FRAME_DATA as u8, 1, b'a', H3_FRAME_DATA as u8, 1, b'b']);
+    let mut grease_then_hdr: Vec<u8> = vec![0x21, 0x00];
+    grease_then_hdr.extend_from_slice(&hdr_get);
+    let tail_cases: [Vec<u8>; 6] = [
+        expect_tail,
+        tail_bad_varint,
+        tail_grease,
+        tail_bad_data_len,
+        tail_two_data,
+        grease_then_hdr,
+    ];
+    for case_bytes in tail_cases {
+        let (mut cs, _cr): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+        cs.write_all(&case_bytes).await.unwrap();
+        cs.finish().unwrap();
+        let (_ss, mut sr): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+        let mut rb: Option<Vec<u8>> = None;
+        let mut rp: usize = 0;
+        let mut req: Request = Request::default();
+        let mut tgt: String = String::new();
+        assert!(
+            read_h3_request_headers_fast(
+                &srv_conn,
+                &mut sr,
+                &mut rb,
+                &mut rp,
+                &cfg_default,
+                &mut req,
+                &mut tgt,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+    let mut no_fin_tail: Vec<u8> = hdr_get.clone();
+    no_fin_tail.extend_from_slice(&[H3_FRAME_DATA as u8, 2, b'h', b'i']);
+    let (mut cs_nf, _cr_nf): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_nf.write_all(&no_fin_tail).await.unwrap();
+    let (_ss_nf, mut sr_nf): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    sleep(Duration::from_millis(20)).await;
+    let mut rb_nf: Option<Vec<u8>> = None;
+    let mut rp_nf: usize = 0;
+    let mut req_nf: Request = Request::default();
+    let mut tgt_nf: String = String::new();
+    assert!(
+        read_h3_request_headers_fast(
+            &srv_conn,
+            &mut sr_nf,
+            &mut rb_nf,
+            &mut rp_nf,
+            &cfg_default,
+            &mut req_nf,
+            &mut tgt_nf,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(rb_nf.is_some());
+    cs_nf.finish().unwrap();
+    let mut server: Server = Server::default();
+    server.route::<FastH3Route>("/t");
+    server.route::<FastH3Route>("/cl5");
+    let env: ConnectionEnv = build_h3_env(server, cfg_default);
+    let peers: StreamPeers = h3_test_peers();
+    let (mut cs_t1, mut cr_t1): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t1.write_all(&hdr_get).await.unwrap();
+    let (ss_t1, sr_t1): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env1: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn1: Connection = srv_conn.clone();
+    let h1: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env1, peers, &srv_conn1, ss_t1, sr_t1).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_t1.finish().unwrap();
+    h1.await.unwrap();
+    let resp1: Vec<u8> = cr_t1.read_to_end(65_536).await.unwrap();
+    assert!(!resp1.is_empty());
+    let hdr_cl5: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/cl5"),
+        (":authority", "localhost"),
+        ("content-length", "5"),
+    ]);
+    let (mut cs_t2, mut cr_t2): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t2.write_all(&hdr_cl5).await.unwrap();
+    let (ss_t2, sr_t2): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env2: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn2: Connection = srv_conn.clone();
+    let h2: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env2, peers, &srv_conn2, ss_t2, sr_t2).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_t2
+        .write_all(&[H3_FRAME_DATA as u8, 5, b'h', b'e', b'l', b'l', b'o'])
+        .await
+        .unwrap();
+    cs_t2.finish().unwrap();
+    h2.await.unwrap();
+    let resp2: Vec<u8> = cr_t2.read_to_end(65_536).await.unwrap();
+    assert!(!resp2.is_empty());
+    let (mut cs_t3, _cr_t3): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t3.write_all(&hdr_get).await.unwrap();
+    let (ss_t3, sr_t3): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env3: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn3: Connection = srv_conn.clone();
+    let h3: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env3, peers, &srv_conn3, ss_t3, sr_t3).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    let _: Result<(), quinn::ClosedStream> = cs_t3.reset(VarInt::from_u32(1));
+    h3.await.unwrap();
+    let hdr_cl0: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/cl5"),
+        (":authority", "localhost"),
+        ("content-length", "0"),
+    ]);
+    let (mut cs_t4, mut cr_t4): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_t4.write_all(&hdr_cl0).await.unwrap();
+    let (ss_t4, sr_t4): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let env4: Arc<ConnectionShared> = env.shared.clone();
+    let srv_conn4: Connection = srv_conn.clone();
+    let h4: JoinHandle<()> = spawn(async move {
+        h3_request_task(&env4, peers, &srv_conn4, ss_t4, sr_t4).await;
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_t4.finish().unwrap();
+    h4.await.unwrap();
+    let resp4: Vec<u8> = cr_t4.read_to_end(65_536).await.unwrap();
+    assert!(!resp4.is_empty());
+    let (mut cs_pend, _cr_pend): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_pend.write_all(&[0u8]).await.unwrap();
+    let (_ss_pend, mut sr_pend): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let mut dummy_byte: [u8; 1] = [0u8; 1];
+    sr_pend.read_exact(&mut dummy_byte).await.unwrap();
+    let srv_conn_pend: Connection = srv_conn.clone();
+    let cfg_pend: RequestConfig = cfg_default;
+    let h_pend: JoinHandle<Option<H3DecodedRequestMeta>> = spawn(async move {
+        let mut rb: Option<Vec<u8>> = None;
+        let mut rp: usize = 0;
+        let mut req: Request = Request::default();
+        let mut tgt: String = String::new();
+        read_h3_request_headers_fast(
+            &srv_conn_pend,
+            &mut sr_pend,
+            &mut rb,
+            &mut rp,
+            &cfg_pend,
+            &mut req,
+            &mut tgt,
+        )
+        .await
+        .unwrap()
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_pend.write_all(&hdr_get).await.unwrap();
+    cs_pend.finish().unwrap();
+    assert!(h_pend.await.unwrap().is_some());
+    let (mut cs_split, _cr_split): (SendStream, RecvStream) = cl_conn.open_bi().await.unwrap();
+    cs_split.write_all(&hdr_get[..4]).await.unwrap();
+    let (_ss_split, mut sr_split): (SendStream, RecvStream) = srv_conn.accept_bi().await.unwrap();
+    let srv_conn_split: Connection = srv_conn.clone();
+    let cfg_split: RequestConfig = cfg_default;
+    let h_split: JoinHandle<Option<H3DecodedRequestMeta>> = spawn(async move {
+        let mut rb: Option<Vec<u8>> = None;
+        let mut rp: usize = 0;
+        let mut req: Request = Request::default();
+        let mut tgt: String = String::new();
+        read_h3_request_headers_fast(
+            &srv_conn_split,
+            &mut sr_split,
+            &mut rb,
+            &mut rp,
+            &cfg_split,
+            &mut req,
+            &mut tgt,
+        )
+        .await
+        .unwrap()
+    });
+    sleep(Duration::from_millis(25)).await;
+    cs_split.write_all(&hdr_get[4..]).await.unwrap();
+    cs_split.finish().unwrap();
+    assert!(h_split.await.unwrap().is_some());
+    let mut digits_buf: [u8; B_20] = [0; B_20];
+    assert_eq!(format_usize_digits(0, &mut digits_buf), b"0");
+    assert_eq!(format_usize_digits(9, &mut digits_buf), b"9");
+    assert_eq!(format_usize_digits(42, &mut digits_buf), b"42");
+    assert_eq!(format_usize_digits(12_345, &mut digits_buf), b"12345");
+    assert_eq!(find_head_end(b"0123456789abcdef0123456789abcdef"), None);
+    cl_ep.close(VarInt::from_u32(0), b"done");
+    srv_ep.close(VarInt::from_u32(0), b"done");
+}

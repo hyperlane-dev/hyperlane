@@ -55,6 +55,7 @@ pub(crate) const PROTOCOL_SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 pub(crate) const PROTOCOL_SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR constant repeating the `\n` byte across all 8 lanes of a `u64`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const PROTOCOL_SWAR_LF_MASK: u64 = PROTOCOL_SWAR_LO_ONES * (b'\n' as u64);
 
 /// SWAR constant repeating `0x20` across all 8 lanes of a `u64` for control-byte detection.
@@ -227,6 +228,9 @@ pub(crate) const CGROUP_V1_CPU_QUOTA_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_qu
 
 /// Cgroup v1 CPU period file path inside legacy Linux containers.
 pub(crate) const CGROUP_V1_CPU_PERIOD_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us";
+
+/// Two-digit ASCII decimal lookup table (`00`..`99`) for fast branch-minimal length formatting.
+pub(crate) const PROTOCOL_DIGITS_200: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 /// Unlimited quota marker inside Linux cgroup v2 `cpu.max`.
 pub(crate) const CGROUP_MAX_TOKEN: &str = "max";
