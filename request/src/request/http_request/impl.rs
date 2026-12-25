@@ -2355,7 +2355,12 @@ impl HttpRequest {
     where
         K: AsRef<str>,
     {
-        let normalized: String = Self::normalize_header_key(key.as_ref());
+        let raw: &str = key.as_ref();
+        if !raw.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+            self.get_mut_headers().remove(raw);
+            return self;
+        }
+        let normalized: String = Self::normalize_header_key(raw);
         self.get_mut_headers().remove(&normalized);
         self
     }

@@ -1,16 +1,31 @@
 use super::*;
 
-/// Returns the current Unix timestamp in milliseconds.
+/// Returns the current Unix timestamp in milliseconds via a monotonic 64-bit clock anchor.
 ///
 /// # Returns
 ///
 /// - `u64` - Milliseconds since Unix epoch.
-#[inline]
+#[inline(always)]
 pub(crate) fn gateway_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_millis() as u64)
-        .unwrap_or(0)
+    let anchor: &GatewayClockAnchor = GATEWAY_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| {
+                dur.as_secs()
+                    .wrapping_mul(MILLIS_PER_SECOND)
+                    .wrapping_add(u64::from(dur.subsec_millis()))
+            })
+            .unwrap_or(0);
+        GatewayClockAnchor {
+            instant: Instant::now(),
+            unix_ms,
+        }
+    });
+    let elapsed: Duration = anchor.instant.elapsed();
+    anchor
+        .unix_ms
+        .wrapping_add(elapsed.as_secs().wrapping_mul(MILLIS_PER_SECOND))
+        .wrapping_add(u64::from(elapsed.subsec_millis()))
 }
 
 /// Borrows the last value of a lowercased HTTP request header without heap allocation.

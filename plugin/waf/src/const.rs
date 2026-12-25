@@ -34,6 +34,32 @@ pub(crate) const BYTE_SPACE: u8 = b' ';
 /// Sentinel value indicating no matching rule terminates at a DFA state.
 pub(crate) const NO_MATCH: u32 = u32::MAX;
 
+/// High bit set on pre-multiplied DFA transition entries whose target state accepts.
+pub(crate) const WAF_ACCEPT_BIT: u32 = 1u32 << 31;
+
+/// Bitmask extracting the pre-multiplied row offset from a DFA transition entry.
+pub(crate) const WAF_STATE_OFFSET_MASK: u32 = WAF_ACCEPT_BIT - 1;
+
+/// Sentinel value inside [`HEX_DECODE_LUT`] indicating a non-hexadecimal byte.
+pub(crate) const HEX_INVALID: u8 = 0xff;
+
+/// Branchless 256-byte ASCII hex digit lookup table (`0..=15` or [`HEX_INVALID`]).
+pub(crate) const HEX_DECODE_LUT: [u8; 256] = {
+    let mut lut: [u8; 256] = [HEX_INVALID; 256];
+    let mut i: usize = 0;
+    while i < 10 {
+        lut[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < 6 {
+        lut[b'a' as usize + j] = (10 + j) as u8;
+        lut[b'A' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    lut
+};
+
 /// Maximum number of inline exempt paths scanned linearly before hash lookup.
 pub(crate) const EXEMPT_HASH_THRESHOLD: usize = 4;
 

@@ -626,6 +626,44 @@ impl H2StreamGuard {
         stream.set_closed(false);
     }
 
+    /// Pops a matching pooled HTTP/2 `Stream` or constructs a new one.
+    ///
+    /// # Arguments
+    ///
+    /// - `SendResponse<H2BodyBuf>` - The response half of the HTTP/2 stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying TCP connection.
+    /// - `RequestConfig` - The active request limits for the stream.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `HeaderMap` - Cleared `HeaderMap` recycled from the incoming request.
+    ///
+    /// # Returns
+    ///
+    /// - `Stream` - Bound HTTP/2 stream wrapper ready for handling.
+    #[inline(always)]
+    fn take_stream(
+        send_response: SendResponse<H2BodyBuf>,
+        peers: StreamPeers,
+        request_config: RequestConfig,
+        is_head: bool,
+        recycled_headers: HeaderMap,
+    ) -> Stream {
+        let pooled: Option<Stream> =
+            H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
+        match pooled {
+            Some(mut stream) if *stream.get_request_config() == request_config => {
+                Self::reinit_stream(&mut stream, send_response, peers, is_head, recycled_headers);
+                stream
+            }
+            _ => Self::new_stream(
+                send_response,
+                peers,
+                request_config,
+                is_head,
+                recycled_headers,
+            ),
+        }
+    }
+
     /// Binds an in-place optional HTTP/2 `Stream` slot to a new request stream without moving `Stream`.
     ///
     /// # Arguments
@@ -649,22 +687,12 @@ impl H2StreamGuard {
         is_head: bool,
         recycled_headers: HeaderMap,
     ) -> &mut Stream {
-        if slot.is_none() {
-            *slot =
-                H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
-        }
-        let matches_config: bool = slot
-            .as_ref()
-            .is_some_and(|stream: &Stream| *stream.get_request_config() == request_config);
-        if !matches_config {
-            *slot = None;
-        }
         match slot {
             Some(stream) => {
                 Self::reinit_stream(stream, send_response, peers, is_head, recycled_headers);
                 stream
             }
-            None => slot.insert(Self::new_stream(
+            None => slot.insert(Self::take_stream(
                 send_response,
                 peers,
                 request_config,
@@ -767,21 +795,13 @@ impl H2StreamGuard {
         is_head: bool,
         recycled_headers: HeaderMap,
     ) -> Self {
-        let pooled: Option<Stream> =
-            H2_STREAM_POOL.with(|pool: &RefCell<Vec<PooledH2Stream>>| pool.borrow_mut().pop());
-        let stream: Stream = match pooled {
-            Some(mut stream) if *stream.get_request_config() == request_config => {
-                Self::reinit_stream(&mut stream, send_response, peers, is_head, recycled_headers);
-                stream
-            }
-            _ => Self::new_stream(
-                send_response,
-                peers,
-                request_config,
-                is_head,
-                recycled_headers,
-            ),
-        };
+        let stream: Stream = Self::take_stream(
+            send_response,
+            peers,
+            request_config,
+            is_head,
+            recycled_headers,
+        );
         Self {
             inner: ManuallyDrop::new(stream),
             recycled: false,

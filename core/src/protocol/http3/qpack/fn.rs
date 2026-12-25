@@ -576,7 +576,6 @@ pub(crate) fn decode_qpack_request_cached(
         drain_protocol_headers_to_pool(request.get_mut_headers(), local_pool);
     }
     request.set_version(HttpVersion::Http3);
-    target.clear();
     let max_header_count: usize = config.get_max_header_count();
     let max_key_size: usize = config.get_max_header_key_size();
     let max_val_size: usize = config.get_max_header_value_size();
@@ -594,7 +593,10 @@ pub(crate) fn decode_qpack_request_cached(
             if payload.get(4) == Some(&QPACK_STATIC_PATH_ROOT) {
                 has_path = true;
                 is_root_path = true;
-                target.push_str(DEFAULT_HTTP_PATH);
+                if target.as_str() != DEFAULT_HTTP_PATH {
+                    target.clear();
+                    target.push_str(DEFAULT_HTTP_PATH);
+                }
                 pos = 5;
             }
         } else if payload[2] == QPACK_STATIC_METHOD_POST {
@@ -729,7 +731,10 @@ pub(crate) fn decode_qpack_request_cached(
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         has_path = true;
-                        target.push_str(val_slice);
+                        if target.as_str() != val_slice {
+                            target.clear();
+                            target.push_str(val_slice);
+                        }
                     }
                     ":authority" => {
                         if has_authority {
@@ -860,6 +865,7 @@ pub(crate) fn decode_qpack_request_cached(
         if has_path || scheme_str.is_some() || !has_authority {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
+        target.clear();
         target.push_str(DEFAULT_HTTP_PATH);
     } else {
         let scheme_ok: bool = if scheme.is_some() {

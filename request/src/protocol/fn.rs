@@ -953,9 +953,9 @@ async fn run_h2_request_on_sender(
     for (name, value) in proto_resp.headers() {
         let key_str: &str = name.as_str();
         let val_bytes: &[u8] = value.as_bytes();
-        let val_str: String = match from_utf8(val_bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => String::from_utf8_lossy(val_bytes).into_owned(),
+        let val_cow: Cow<'_, str> = match from_utf8(val_bytes) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(val_bytes),
         };
         if is_redirect_status && key_str == LOCATION && redirect_url.is_none() {
             redirect_url = Some(val_bytes.to_vec());
@@ -964,9 +964,9 @@ async fn run_h2_request_on_sender(
             && let Some(existing) = headers.get_mut(SET_COOKIE)
         {
             existing.push(SET_COOKIE_DELIMITER);
-            existing.push_str(&val_str);
+            existing.push_str(val_cow.as_ref());
         } else {
-            headers.insert(key_str.to_owned(), val_str);
+            headers.insert(key_str.to_owned(), val_cow.into_owned());
         }
     }
     let mut body: Vec<u8> = Vec::new();

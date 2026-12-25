@@ -232,19 +232,19 @@ impl CoalescedPayload {
 
 /// Inherent completion helpers for [`DedupLeaderGuard`].
 impl DedupLeaderGuard {
-    /// Finalizes this leader flight, removes its shard entry, publishes `outcome`, and wakes followers.
+    /// Removes this leader flight from its shard table and marks the guard finished.
     ///
-    /// # Arguments
-    ///
-    /// - `DedupOutcome` - Terminal outcome broadcast to waiting followers.
-    pub(crate) fn complete(mut self, outcome: DedupOutcome) {
+    /// Removing the shard entry before inspecting follower reference counts guarantees
+    /// that no new follower can attach to `self.flight` afterward.
+    #[inline]
+    pub(crate) fn detach_from_shard(&mut self) {
         let Self {
             engine,
             shard_idx,
             key,
             flight,
             finished,
-        } = &mut self;
+        } = self;
         *finished = true;
         let removed: bool = {
             let mut map: MutexGuard<'_, HashMapXxHash3_64<String, Arc<DedupFlight>>> =
@@ -265,11 +265,42 @@ impl DedupLeaderGuard {
                 .active_flights
                 .fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    /// Reports whether any waiting followers still hold a clone of this leader's flight handle.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when at least one follower is awaiting this flight's outcome.
+    #[inline(always)]
+    pub(crate) fn has_followers(&self) -> bool {
+        let Self { flight, .. } = self;
+        Arc::strong_count(flight) > 1
+    }
+
+    /// Publishes `outcome` to already-detached waiting followers and wakes them.
+    ///
+    /// # Arguments
+    ///
+    /// - `DedupOutcome` - Terminal outcome broadcast to waiting followers.
+    #[inline]
+    pub(crate) fn publish_detached(self, outcome: DedupOutcome) {
+        let Self { engine, flight, .. } = &self;
         if matches!(outcome, DedupOutcome::Aborted) {
             engine.metrics.aborted_total.fetch_add(1, Ordering::Relaxed);
         }
         let _: Result<(), DedupOutcome> = flight.outcome.set(outcome);
         flight.notify.notify_waiters();
+    }
+
+    /// Finalizes this leader flight, removes its shard entry, publishes `outcome`, and wakes followers.
+    ///
+    /// # Arguments
+    ///
+    /// - `DedupOutcome` - Terminal outcome broadcast to waiting followers.
+    pub(crate) fn complete(mut self, outcome: DedupOutcome) {
+        self.detach_from_shard();
+        self.publish_detached(outcome);
     }
 }
 
@@ -653,31 +684,34 @@ impl DedupEngine {
     pub fn handle_response(&self, ctx: &mut Context) -> Status {
         let Self { inner } = self;
         let emit_header: bool = inner.config.get_emit_status_header();
-        if let Some(guard) = take_leader_guard(ctx) {
+        if let Some(mut guard) = take_leader_guard(ctx) {
             let resp: &Response = ctx.get_response();
             let status_code: usize = resp.get_status_code();
             let status_eligible: bool =
                 inner.config.get_coalesce_error_statuses() || (200..400).contains(&status_code);
             let body_eligible: bool = resp.get_body().len() <= inner.config.get_max_body_bytes();
             if status_eligible && body_eligible {
-                let mut headers: Vec<(String, String)> =
-                    Vec::with_capacity(resp.get_headers().len());
-                for (name, values) in resp.get_headers() {
-                    if !name.eq_ignore_ascii_case(HEADER_X_DEDUP_STATUS) {
-                        for val in values {
-                            headers.push((name.clone(), val.clone()));
+                guard.detach_from_shard();
+                if guard.has_followers() {
+                    let mut headers: Vec<(String, String)> =
+                        Vec::with_capacity(resp.get_headers().len());
+                    for (name, values) in resp.get_headers() {
+                        if !name.eq_ignore_ascii_case(HEADER_X_DEDUP_STATUS) {
+                            for val in values {
+                                headers.push((name.clone(), val.clone()));
+                            }
                         }
                     }
+                    let payload: Arc<CoalescedPayload> = Arc::new(CoalescedPayload {
+                        response: CoalescedResponse {
+                            status_code,
+                            headers,
+                            body: resp.get_body().clone(),
+                        },
+                        wire_h11: OnceLock::new(),
+                    });
+                    guard.publish_detached(DedupOutcome::Completed(payload));
                 }
-                let payload: Arc<CoalescedPayload> = Arc::new(CoalescedPayload {
-                    response: CoalescedResponse {
-                        status_code,
-                        headers,
-                        body: resp.get_body().clone(),
-                    },
-                    wire_h11: OnceLock::new(),
-                });
-                guard.complete(DedupOutcome::Completed(payload));
             } else {
                 guard.complete(DedupOutcome::Aborted);
             }

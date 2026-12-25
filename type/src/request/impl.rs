@@ -312,11 +312,13 @@ impl Request {
         local_pool: &mut Vec<(String, VecDeque<String>)>,
     ) -> &mut Self {
         self.reset_preserving_headers(local_pool);
+        self.get_mut_host().clear();
+        self.get_mut_path().clear();
         Self::drain_map_into_pool(self.get_mut_headers(), local_pool);
         self
     }
 
-    /// Resets non-header request fields while keeping small header maps intact for in-place keep-alive reuse.
+    /// Resets non-header request fields while keeping small header maps, host, and path intact for keep-alive reuse.
     ///
     /// # Arguments
     ///
@@ -331,9 +333,7 @@ impl Request {
         local_pool: &mut Vec<(String, VecDeque<String>)>,
     ) -> &mut Self {
         self.set_method(Method::default());
-        self.get_mut_host().clear();
         self.set_version(HttpVersion::default());
-        self.get_mut_path().clear();
         Self::drain_map_into_pool(self.get_mut_querys(), local_pool);
         if self.get_headers().len() > MAX_REUSED_HEADERS {
             Self::drain_map_into_pool(self.get_mut_headers(), local_pool);
@@ -1030,6 +1030,8 @@ impl Request {
                 Ok(None)
             }
             Err(error) => {
+                self.get_mut_host().clear();
+                self.get_mut_path().clear();
                 if !self.get_headers().is_empty() {
                     Self::drain_map_into_pool(self.get_mut_headers(), local_pool);
                 }
@@ -1072,7 +1074,11 @@ impl Request {
             line_buffer.clear();
             line_buffer.push_str(first_line);
             Self::check_http_path_size(DEFAULT_HTTP_PATH, max_path_size)?;
-            self.get_mut_path().push_str(DEFAULT_HTTP_PATH);
+            let req_path: &mut String = self.get_mut_path();
+            if req_path.as_str() != DEFAULT_HTTP_PATH {
+                req_path.clear();
+                req_path.push_str(DEFAULT_HTTP_PATH);
+            }
             self.set_version(HttpVersion::Http1_1);
             self.set_method(Method::Get);
             (4, 5, EMPTY_STR)
@@ -1100,7 +1106,11 @@ impl Request {
             Self::check_http_path_size(full_path, max_path_size)?;
             let query: &str = Self::get_http_query(full_path, query_index, hash_index);
             let path_slice: &str = Self::get_http_path(full_path, query_index, hash_index);
-            self.get_mut_path().push_str(path_slice);
+            let req_path: &mut String = self.get_mut_path();
+            if req_path.as_str() != path_slice {
+                req_path.clear();
+                req_path.push_str(path_slice);
+            }
             self.set_version(version);
             self.set_method(method);
             (target_start, target_end, query)
@@ -1232,12 +1242,17 @@ impl Request {
                 };
                 match colon_pos {
                     4 if lower_key == HOST => {
-                        if host_seen || !is_valid_http_host(value) {
+                        if host_seen {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
+                        if host.is_empty() || host.as_str() != value {
+                            if !is_valid_http_host(value) {
+                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                            }
+                            host.clear();
+                            host.push_str(value);
+                        }
                         host_seen = true;
-                        host.clear();
-                        host.push_str(value);
                     }
                     7 if lower_key == UPGRADE => {
                         is_ws_upgrade = value.eq_ignore_ascii_case(WEBSOCKET);
@@ -1342,8 +1357,11 @@ impl Request {
                 local_pool,
             );
         }
-        if *version == HTTP_HOST_REQUIRED_VERSION && !host_seen {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        if !host_seen {
+            if *version == HTTP_HOST_REQUIRED_VERSION {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            host.clear();
         }
         let keep_alive: bool = if conn_close {
             is_ws_upgrade

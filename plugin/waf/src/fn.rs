@@ -11,12 +11,8 @@ use super::*;
 /// - `Option<u8>` - Decoded nibble value or `None` for non-hex bytes.
 #[inline(always)]
 pub(crate) fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    let val: u8 = HEX_DECODE_LUT[usize::from(byte)];
+    if val != HEX_INVALID { Some(val) } else { None }
 }
 
 /// Normalizes a route prefix to always start with `/` and omit trailing slashes except for `/`.
@@ -89,9 +85,10 @@ pub(crate) fn build_reject_wire(config: &WafConfig) -> Vec<u8> {
 /// - `&mut Context` - Active request context.
 #[inline(always)]
 pub(crate) fn mark_waf_rejected(ctx: &mut Context) {
+    let marker: ArcAnySendSync = Arc::clone(WAF_REJECTED_MARKER.get_or_init(|| Arc::new(true)));
     let _: Option<ArcAnySendSync> = ctx
         .get_mut_attributes()
-        .insert(ATTR_WAF_REJECTED_MARKER.to_owned(), Arc::new(true));
+        .insert(ATTR_WAF_REJECTED_MARKER.to_owned(), marker);
 }
 
 /// Consumes a previously stashed synchronous WAF rejection marker from `ctx`.

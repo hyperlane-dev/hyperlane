@@ -446,6 +446,16 @@ impl AhoCorasickDfa {
                 }
             }
         }
+        for slot in &mut transitions {
+            let next_state: usize = *slot as usize;
+            let row_offset: u32 = (next_state * stride) as u32;
+            let accept_flag: u32 = if outputs[next_state] != NO_MATCH {
+                WAF_ACCEPT_BIT
+            } else {
+                0
+            };
+            *slot = row_offset | accept_flag;
+        }
         Self {
             class_map,
             stride,
@@ -508,10 +518,11 @@ impl AhoCorasickDfa {
             rules,
         } = self;
         let cls: usize = usize::from(class_map[usize::from(byte)]);
-        let next: usize = transitions[*state * *stride + cls] as usize;
-        *state = next;
-        let hit: u32 = outputs[next];
-        if hit != NO_MATCH {
+        let raw: u32 = transitions[*state + cls];
+        let next_offset: usize = (raw & WAF_STATE_OFFSET_MASK) as usize;
+        *state = next_offset;
+        if (raw & WAF_ACCEPT_BIT) != 0 {
+            let hit: u32 = outputs[next_offset / *stride];
             return Some(&rules[hit as usize]);
         }
         None
@@ -535,6 +546,9 @@ impl AhoCorasickDfa {
     ) -> Option<&CompiledRuleMeta> {
         if self.is_empty() || input.is_empty() {
             return None;
+        }
+        if !input.contains(&BYTE_PERCENT) && (!decode_plus || !input.contains(&BYTE_PLUS)) {
+            return self.find_raw(input);
         }
         let len: usize = input.len();
         let mut state: usize = 0;

@@ -380,11 +380,9 @@ pub(crate) async fn h2_request_task(
     if !H2StreamGuard::finish_bound_sync(stream) {
         Box::pin(H2StreamGuard::finish_bound_slow(stream)).await;
     }
-    let mut reused_target: String = reset_protocol_slot_context(ctx, slot_header_pool)
+    slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
         .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
         .unwrap_or_default();
-    reused_target.clear();
-    slot.target = reused_target;
     slot
 }
 

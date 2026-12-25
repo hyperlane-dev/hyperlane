@@ -1,6 +1,6 @@
 use super::*;
 
-/// Computes the shard index for `key` using `XxHash3_64`.
+/// Computes the shard index for `key` using fast inline 8-byte word mixing.
 ///
 /// # Arguments
 ///
@@ -11,9 +11,20 @@ use super::*;
 /// - `usize` - Shard index in `0..DEDUP_SHARD_COUNT`.
 #[inline(always)]
 pub(crate) fn dedup_shard_index(key: &str) -> usize {
-    let mut hasher: XxHash3_64 = XxHash3_64::default();
-    hasher.write(key.as_bytes());
-    (hasher.finish() as usize) & DEDUP_SHARD_MASK
+    let bytes: &[u8] = key.as_bytes();
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    let mut hash: u64 = DEDUP_FNV1A_OFFSET_BASIS ^ (bytes.len() as u64);
+    for chunk in chunks {
+        hash = (hash ^ u64::from_ne_bytes(*chunk)).wrapping_mul(DEDUP_SHARD_MUL1);
+    }
+    if !rem.is_empty() {
+        let mut tail: u64 = 0;
+        for &b in rem {
+            tail = (tail << 8) | u64::from(b);
+        }
+        hash = (hash ^ tail).wrapping_mul(DEDUP_SHARD_MUL2);
+    }
+    ((hash ^ (hash >> 32)) as usize) & DEDUP_SHARD_MASK
 }
 
 /// Acquires `shard`'s mutex while recovering transparently from any poisoned lock state.
@@ -108,7 +119,7 @@ pub(crate) fn take_leader_guard(ctx: &mut Context) -> Option<DedupLeaderGuard> {
 /// - `&mut Context` - Active request context.
 #[inline(always)]
 pub(crate) fn mark_bypassed(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::new(true);
+    let marker: ArcAnySendSync = Arc::clone(DEDUP_BYPASSED_MARKER.get_or_init(|| Arc::new(true)));
     let _: Option<ArcAnySendSync> = ctx
         .get_mut_attributes()
         .insert(ATTR_DEDUP_BYPASSED.to_owned(), marker);

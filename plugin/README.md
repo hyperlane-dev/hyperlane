@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**44 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**45 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,11 +29,12 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (44)
+## Official Plugins (45)
 
 | Crate                                                             | Path                     | Hook Order (Req / Resp) | Capabilities                                                                                                                                              |
 | :---------------------------------------------------------------- | :----------------------- | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-tracing`](./tracing/README.md)                 | `plugin/tracing`         | `-130` / `90`           | Lock-free 128-bit W3C `traceparent`/`tracestate`, `X-Request-Id`, `Server-Timing`, pluggable `SpanExporter`                                               |
+| [`hyperlane-plugin-proxy-protocol`](./proxy_protocol/README.md)   | `plugin/proxy_protocol`  | `-128` / —              | Zero-alloc HAProxy PROXY Protocol v1/v2 binary & ASCII parser, CRC32C TLV validator, CIDR prefix-mask table, trusted `Forwarded`/`XFF` attribution        |
 | [`hyperlane-plugin-ip-filter`](./ip_filter/README.md)             | `plugin/ip_filter`       | `-125` / —              | Anti-spoofing right-to-left proxy peeling (`XFF`/`Forwarded`/`X-Real-IP`), `ClientIp` `Context` attr, `/8` radix IPv4/IPv6 CIDR filter, prebuilt `403`    |
 | [`hyperlane-plugin-logger`](./logger/README.md)                   | `plugin/logger`          | `-120` / `100`          | Non-blocking buffered console/file logging, Plain/JSON formats, `LogSink` trait, CRLF/ANSI sanitization                                                   |
 | [`hyperlane-plugin-audit`](./audit/README.md)                     | `plugin/audit`           | `-118` / `92`           | Tamper-evident SHA-256 hash-chained security audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                                    |

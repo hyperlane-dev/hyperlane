@@ -498,6 +498,18 @@ fn test_csrf_evaluate_matrix_and_metrics() {
     assert_eq!(snap.get_blocked_missing(), 4);
     assert_eq!(snap.get_blocked_mismatch(), 1);
     assert_eq!(snap.get_blocked_origin(), 5);
+    let mut outcome_ctx: Context = Context::default();
+    for outcome in [
+        CsrfOutcome::AllowSafe,
+        CsrfOutcome::AllowExempt,
+        CsrfOutcome::AllowToken,
+        CsrfOutcome::BlockedOrigin,
+        CsrfOutcome::BlockedMissing,
+        CsrfOutcome::BlockedMismatch,
+    ] {
+        CsrfPlugin::put_outcome(&mut outcome_ctx, outcome);
+        assert_eq!(CsrfPlugin::get_outcome(&outcome_ctx), Some(outcome));
+    }
 
     let trusted_plugin: CsrfPlugin = CsrfPlugin::new(
         CsrfConfig::new(b"trusted-secret")
