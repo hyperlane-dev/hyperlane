@@ -3598,7 +3598,7 @@ impl WebSocket {
     /// - `&mut Stream` - Active WebSocket client stream.
     /// - `&mut Context` - Active connection context.
     /// - `String` - Room key owned for cleanup after the receiver drops.
-    /// - `Receiver<Vec<u8>>` - Pre-existing legacy broadcast receiver.
+    /// - `BroadcastReceiver<Vec<u8>>` - Pre-existing legacy broadcast receiver.
     /// - `ServerHookHandler` - Connected hook handler.
     /// - `(ServerHookHandler, ServerHookHandler, ServerHookHandler)` - Request, sended, and closed hooks.
     #[cold]
@@ -3607,7 +3607,7 @@ impl WebSocket {
         stream: &mut Stream,
         ctx: &mut Context,
         key: String,
-        mut legacy_rx: Receiver<Vec<u8>>,
+        mut legacy_rx: BroadcastReceiver<Vec<u8>>,
         connected_hook: ServerHookHandler,
         hooks: (ServerHookHandler, ServerHookHandler, ServerHookHandler),
     ) {
@@ -3776,7 +3776,7 @@ impl WebSocket {
             && let Some((legacy_key, legacy_rx)) = broadcast_type.with_key(|key: &str| {
                 broadcast_map
                     .subscribe(key)
-                    .map(|rx: Receiver<Vec<u8>>| (key.to_owned(), rx))
+                    .map(|rx: BroadcastReceiver<Vec<u8>>| (key.to_owned(), rx))
             })
         {
             drop(broadcast_type);

@@ -21,6 +21,9 @@ fn parse_gzip_header(data: &[u8], offset: usize) -> Option<usize> {
         return None;
     }
     let flags: u8 = data[offset + 3];
+    if flags == 0 {
+        return Some(offset + GZIP_HEADER_LEN);
+    }
     if flags & GZIP_FLAG_RESERVED != 0 {
         return None;
     }
@@ -95,6 +98,10 @@ fn gzip_reserve_hint(input_len: usize) -> usize {
 /// - `bool` - `true` when compression succeeded; `false` on error.
 #[inline]
 pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    if data.is_empty() {
+        out.extend_from_slice(GZIP_EMPTY_STREAM);
+        return true;
+    }
     let reserve_hint: usize = gzip_reserve_hint(data.len());
     if out.capacity() - out.len() < reserve_hint {
         out.reserve(reserve_hint);
@@ -127,6 +134,9 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 ///
 /// - `Cow<'_, [u8]>` - The compressed data as an owned `Vec<u8>`.
 pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+    if data.is_empty() {
+        return Cow::Borrowed(GZIP_EMPTY_STREAM);
+    }
     let hint: usize = gzip_reserve_hint(data.len());
     let initial_capacity: usize = if data.len() <= 16_384 {
         hint

@@ -939,7 +939,12 @@ async fn h2_direct_transport_and_guard_full_coverage() {
         http::Request<h2::RecvStream>,
         SendResponse<H2BodyBuf>,
     ) = accept_one_h2(&mut send_req, &mut srv_conn, http::Method::GET, &[], true).await;
-    let g_reuse: H2StreamGuard = H2StreamGuard::take(sr_r, peers, cfg_alt, false, HeaderMap::new());
+    let peers_alt: StreamPeers = StreamPeers {
+        local: peers.local,
+        remote: SocketAddr::new(peers.remote.ip(), peers.remote.port().wrapping_add(1)),
+    };
+    let g_reuse: H2StreamGuard =
+        H2StreamGuard::take(sr_r, peers_alt, cfg_alt, false, HeaderMap::new());
     g_reuse.finish().await;
     recycle_h2_slot(Box::new(H2ReusableSlot {
         ctx: Context::default(),

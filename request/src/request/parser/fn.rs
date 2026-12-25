@@ -160,13 +160,22 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
         Some(end) => line[..end].trim_ascii_end(),
         None => line,
     };
-    if size_bytes.is_empty() || !size_bytes.iter().all(u8::is_ascii_hexdigit) {
+    if size_bytes.is_empty() {
         return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
     }
-    let size: usize = from_utf8(size_bytes)
-        .ok()
-        .and_then(|value: &str| usize::from_str_radix(value, 16).ok())
-        .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+    let mut size: usize = 0;
+    for &byte in size_bytes {
+        let nibble: usize = match byte {
+            b'0'..=b'9' => usize::from(byte - b'0'),
+            b'a'..=b'f' => usize::from(byte - b'a' + 10),
+            b'A'..=b'F' => usize::from(byte - b'A' + 10),
+            _ => return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest)),
+        };
+        size = size
+            .checked_mul(16)
+            .and_then(|v: usize| v.checked_add(nibble))
+            .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+    }
     if size > MAX_RESPONSE_CHUNK_SIZE {
         return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
     }

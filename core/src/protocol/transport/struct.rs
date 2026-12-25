@@ -54,7 +54,7 @@ pub(crate) struct ConnectionEnv {
 }
 
 /// The real socket addresses of the connection carrying a request stream.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StreamPeers {
     /// The local address of the carrying connection.
     pub(crate) local: SocketAddr,

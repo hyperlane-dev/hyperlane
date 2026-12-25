@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-csrf"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """A zero-allocation, constant-time CSRF protection middleware plugin for the Hyperlane framework featuring Fetch Metadata (Sec-Fetch-Site/Origin/Referer) O(1) guards, HKDF-HMAC-SHA256 signed double-submit cookie & synchronizer token verification with BREACH XOR masking, Block/Monitor modes, cache-line-aligned atomic telemetry, and prebuilt 403 wire responses."""
+keywords = ["http", "csrf", "security", "middleware", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

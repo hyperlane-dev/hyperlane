@@ -93,7 +93,8 @@ impl ServerHook for TestWsBreakLegacySendHook {
             && let Some(key) = ctx.try_get_attribute::<String, _>("key")
         {
             let _: Option<Broadcast<Vec<u8>>> = ws.get_broadcast_map().unsubscribe(&key);
-            let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+            let dead_rx: BroadcastReceiver<Vec<u8>> =
+                ws.get_broadcast_map().subscribe_or_insert(&key, 4);
             drop(dead_rx);
         }
         ctx.get_mut_response().set_body(b"boom");
@@ -121,7 +122,8 @@ impl ServerHook for TestWsBreakSparseSendHook {
                     }
                 }
             }
-            let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+            let dead_rx: BroadcastReceiver<Vec<u8>> =
+                ws.get_broadcast_map().subscribe_or_insert(&key, 4);
             drop(dead_rx);
         }
         ctx.get_mut_response().set_body(b"boom");

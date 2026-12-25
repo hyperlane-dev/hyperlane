@@ -134,6 +134,10 @@ pub(crate) fn decompress_raw_into_bounded(
 /// - `bool` - `true` when compression succeeded; `false` on error.
 #[inline]
 pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    if data.is_empty() {
+        out.extend_from_slice(DEFLATE_EMPTY_STREAM);
+        return true;
+    }
     out.reserve(data.len().saturating_add(16).max(32));
     compress_raw_into(data, out);
     true
@@ -157,6 +161,9 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 ///   compressed data is returned as an owned `Vec<u8>`. If an error occurs, an empty owned `Vec<u8>`
 ///   is returned.
 pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+    if data.is_empty() {
+        return Cow::Borrowed(DEFLATE_EMPTY_STREAM);
+    }
     let initial_capacity: usize = data
         .len()
         .saturating_add(16)

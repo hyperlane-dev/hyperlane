@@ -47,6 +47,12 @@ pub(crate) const COOKIE_TOKEN_PUNCTUATION: &[u8] = b"!#$%&'*+-.^_`|~";
 /// Stack buffer length for lowercasing custom header names without heap allocation.
 pub(crate) const STACK_HEADER_NAME_LEN: usize = 64;
 
+/// Maximum entry count scanned linearly before promoting host/path allowlists to `O(1)` hash sets.
+pub(crate) const HASH_LOOKUP_THRESHOLD: usize = 4;
+
+/// Stack buffer length for lowercasing `Host` headers during `O(1)` hash-set lookup.
+pub(crate) const STACK_HOST_LOWER_LEN: usize = 128;
+
 /// Semicolon delimiter separating cookie pairs in a `Cookie` header.
 pub(crate) const COOKIE_PAIR_DELIMITER: char = ';';
 

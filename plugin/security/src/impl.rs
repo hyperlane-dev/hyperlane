@@ -444,6 +444,28 @@ impl SecurityPlugin {
         let csrf_header_lower: String = config.get_csrf().get_header_name().to_ascii_lowercase();
         let csrf_cookie_name_valid: bool =
             is_valid_cookie_name(config.get_csrf().get_cookie_name());
+        let allowed_hosts_set: Option<HashSetXxHash3_64<String>> =
+            if config.get_guard().get_allowed_hosts().len() > HASH_LOOKUP_THRESHOLD {
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for host in config.get_guard().get_allowed_hosts() {
+                    set.insert(host.to_ascii_lowercase());
+                }
+                Some(set)
+            } else {
+                None
+            };
+        let csrf_exempt_set: Option<HashSetXxHash3_64<String>> =
+            if config.get_csrf().get_exempt_paths().len() > HASH_LOOKUP_THRESHOLD {
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for exempt in config.get_csrf().get_exempt_paths() {
+                    set.insert(exempt.clone());
+                }
+                Some(set)
+            } else {
+                None
+            };
         Self {
             config,
             compiled_headers: Arc::from(compiled_headers),
@@ -452,6 +474,8 @@ impl SecurityPlugin {
             csrf_header_lower,
             csrf_cookie_name_valid,
             remove_powered_by,
+            allowed_hosts_set,
+            csrf_exempt_set,
         }
     }
 
@@ -520,6 +544,8 @@ impl SecurityPlugin {
             csrf_hmac_key,
             csrf_header_lower,
             csrf_cookie_name_valid,
+            allowed_hosts_set,
+            csrf_exempt_set,
             ..
         } = self;
         let guard: &RequestGuardConfig = config.get_guard();
@@ -538,6 +564,23 @@ impl SecurityPlugin {
             let host_ok: bool =
                 get_request_header_back_ref(request, HOST).is_some_and(|incoming: &str| {
                     let trimmed: &str = incoming.trim();
+                    if let Some(host_set) = allowed_hosts_set {
+                        let bytes: &[u8] = trimmed.as_bytes();
+                        if !bytes.iter().any(u8::is_ascii_uppercase) {
+                            return host_set.contains(trimmed);
+                        }
+                        if bytes.len() <= STACK_HOST_LOWER_LEN {
+                            let mut lower: [u8; STACK_HOST_LOWER_LEN] = [0u8; STACK_HOST_LOWER_LEN];
+                            for (idx, &b) in bytes.iter().enumerate() {
+                                lower[idx] = b.to_ascii_lowercase();
+                            }
+                            // SAFETY: `trimmed` is valid UTF-8 and `to_ascii_lowercase` preserves UTF-8 validity.
+                            let lower_str: &str =
+                                unsafe { from_utf8_unchecked(&lower[..bytes.len()]) };
+                            return host_set.contains(lower_str);
+                        }
+                        return host_set.contains(&trimmed.to_ascii_lowercase());
+                    }
                     guard
                         .get_allowed_hosts()
                         .iter()
@@ -548,12 +591,16 @@ impl SecurityPlugin {
             }
         }
         let csrf: &CsrfConfig = config.get_csrf();
-        if let Some(pre) = csrf_hmac_key
-            && !is_csrf_safe_method(request.get_method())
-            && !csrf
+        let is_csrf_exempt: bool = match csrf_exempt_set {
+            Some(set) => set.contains(path),
+            None => csrf
                 .get_exempt_paths()
                 .iter()
-                .any(|exempt: &String| exempt == path)
+                .any(|exempt: &String| exempt == path),
+        };
+        if let Some(pre) = csrf_hmac_key
+            && !is_csrf_safe_method(request.get_method())
+            && !is_csrf_exempt
         {
             let Some(header_token) = get_request_header_back_ref(request, csrf_header_lower) else {
                 return Err(SecurityViolation::CsrfInvalid);

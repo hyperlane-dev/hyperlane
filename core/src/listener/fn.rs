@@ -569,6 +569,8 @@ pub(crate) fn h2_server_builder(request_config: &RequestConfig) -> Builder {
     builder
         .initial_window_size(H2_INITIAL_STREAM_WINDOW_SIZE)
         .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_SIZE)
+        .max_frame_size(H2_MAX_FRAME_SIZE)
+        .max_send_buffer_size(H2_MAX_SEND_BUFFER_SIZE)
         .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
         .max_header_list_size(max_header_list_size)
         .max_concurrent_reset_streams(H2_MAX_CONCURRENT_RESET_STREAMS)

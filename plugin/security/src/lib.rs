@@ -31,17 +31,17 @@ use std::{
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
-    str::from_utf8,
+    str::{from_utf8, from_utf8_unchecked},
     sync::{Arc, OnceLock},
 };
 
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_SECURITY_POLICY, COOKIE, CROSS_ORIGIN_EMBEDDER_POLICY,
-        CROSS_ORIGIN_OPENER_POLICY, CROSS_ORIGIN_RESOURCE_POLICY, Context, HOST, HttpStatus,
-        Method, PERMISSIONS_POLICY, REFERRER_POLICY, Request, Response, ResponseError,
-        ResponseHeaders, STRICT_TRANSPORT_SECURITY, ServerHook, Status, Stream,
-        X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_POWERED_BY,
+        CROSS_ORIGIN_OPENER_POLICY, CROSS_ORIGIN_RESOURCE_POLICY, Context, HOST, HashSetXxHash3_64,
+        HashSetXxHash3_64Factory, HttpStatus, Method, PERMISSIONS_POLICY, REFERRER_POLICY, Request,
+        Response, ResponseError, ResponseHeaders, STRICT_TRANSPORT_SECURITY, ServerHook, Status,
+        Stream, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, X_POWERED_BY,
     },
     lombok_macros::*,
 };

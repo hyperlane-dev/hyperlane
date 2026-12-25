@@ -221,16 +221,20 @@ pub(crate) const CONTENT_LENGTH_MISMATCH: &str =
     "request body length does not match its content-length";
 
 /// Cgroup v2 CPU bandwidth limit file path inside Linux containers.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const CGROUP_V2_CPU_MAX_PATH: &str = "/sys/fs/cgroup/cpu.max";
 
 /// Cgroup v1 CPU quota file path inside legacy Linux containers.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const CGROUP_V1_CPU_QUOTA_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us";
 
 /// Cgroup v1 CPU period file path inside legacy Linux containers.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const CGROUP_V1_CPU_PERIOD_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us";
 
 /// Two-digit ASCII decimal lookup table (`00`..`99`) for fast branch-minimal length formatting.
 pub(crate) const PROTOCOL_DIGITS_200: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 /// Unlimited quota marker inside Linux cgroup v2 `cpu.max`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const CGROUP_MAX_TOKEN: &str = "max";

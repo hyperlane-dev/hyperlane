@@ -46,10 +46,7 @@ use {
     hyperlane::{
         tokio::sync::{
             Notify,
-            broadcast::{
-                Receiver,
-                error::{RecvError, SendError, TryRecvError},
-            },
+            broadcast::error::{RecvError, SendError, TryRecvError},
             futures::Notified,
         },
         *,

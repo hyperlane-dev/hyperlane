@@ -150,6 +150,10 @@ fn encode_into_with_quality(data: &[u8], quality: u32, out: &mut Vec<u8>) -> boo
 ///
 /// - `bool` - `true` when compression succeeded; `false` on error.
 pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    if data.is_empty() {
+        out.extend_from_slice(BROTLI_EMPTY_STREAM);
+        return true;
+    }
     encode_into_with_quality(data, BROTLI_DEFAULT_QUALITY, out)
 }
 
@@ -168,6 +172,9 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 ///
 /// - `Cow<'_, [u8]>` - The compressed bytes, or an empty owned `Vec<u8>` on failure.
 pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+    if data.is_empty() {
+        return Cow::Borrowed(BROTLI_EMPTY_STREAM);
+    }
     let initial_capacity: usize = data.len().min(buffer_size).max(64);
     let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
     let _: bool = encode_into(data, &mut out);

@@ -30,10 +30,10 @@ fn receiver_count_tracks_every_subscriber_of_the_generated_key() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _first: Receiver<Vec<u8>> = web_socket
+    let _first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
-    let _second: Receiver<Vec<u8>> = web_socket
+    let _second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let count: usize = web_socket.receiver_count(broadcast_type);
@@ -48,7 +48,7 @@ fn both_point_to_point_orders_reach_the_same_channel() {
     let reverse: BroadcastType<String> =
         BroadcastType::PointToPoint(String::from("bob"), String::from("alice"));
     let key: String = BroadcastType::get_key(forward.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let forward_count: usize = web_socket.receiver_count(forward);
@@ -64,14 +64,14 @@ fn receiver_count_before_connected_reports_one_more_than_the_live_count() {
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
     let before_any: usize = web_socket.receiver_count_before_connected(broadcast_type.clone());
-    let _first: Receiver<Vec<u8>> = web_socket
+    let _first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let after_one: usize = web_socket.receiver_count_before_connected(broadcast_type.clone());
-    let _second: Receiver<Vec<u8>> = web_socket
+    let _second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
-    let _third: Receiver<Vec<u8>> = web_socket
+    let _third: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let after_three: usize = web_socket.receiver_count_before_connected(broadcast_type.clone());
@@ -89,11 +89,11 @@ fn receiver_count_after_closed_never_drops_below_zero() {
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
     let with_no_subscriber: usize = web_socket.receiver_count_after_closed(broadcast_type.clone());
-    let _first: Receiver<Vec<u8>> = web_socket
+    let _first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let with_one_subscriber: usize = web_socket.receiver_count_after_closed(broadcast_type.clone());
-    let _second: Receiver<Vec<u8>> = web_socket
+    let _second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let with_two_subscribers: usize = web_socket.receiver_count_after_closed(broadcast_type);
@@ -121,10 +121,10 @@ async fn try_send_delivers_the_payload_to_every_subscriber() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let mut first: Receiver<Vec<u8>> = web_socket
+    let mut first: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
-    let mut second: Receiver<Vec<u8>> = web_socket
+    let mut second: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let result: Result<Option<usize>, SendError<Vec<u8>>> =
@@ -142,7 +142,7 @@ async fn try_send_accepts_every_byte_vector_payload_shape() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let mut receiver: Receiver<Vec<u8>> = web_socket
+    let mut receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let from_str: Result<Option<usize>, SendError<Vec<u8>>> =
@@ -167,7 +167,7 @@ fn try_send_fails_and_hands_the_payload_back_when_no_subscriber_is_left() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let receiver: Receiver<Vec<u8>> = web_socket
+    let receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     drop(receiver);
@@ -185,7 +185,7 @@ fn send_returns_the_number_of_receivers() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let count: Option<usize> = web_socket.send(broadcast_type, "hello");
@@ -208,7 +208,7 @@ fn send_panics_when_the_channel_has_no_subscriber() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let receiver: Receiver<Vec<u8>> = web_socket
+    let receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     drop(receiver);
@@ -221,7 +221,7 @@ fn unsubscribing_a_key_removes_the_whole_channel() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let removed: Option<Broadcast<Vec<u8>>> = web_socket.get_broadcast_map().unsubscribe(&key);
@@ -242,7 +242,7 @@ fn a_cloned_web_socket_keeps_counting_the_subscribers_of_the_original() {
     let web_socket: WebSocket = WebSocket::new();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let clone: WebSocket = web_socket.clone();
@@ -256,7 +256,7 @@ fn a_cloned_web_socket_does_not_share_later_map_insertions() {
     let clone: WebSocket = web_socket.clone();
     let broadcast_type: BroadcastType<String> = BroadcastType::PointToGroup(String::from("room"));
     let key: String = BroadcastType::get_key(broadcast_type.clone());
-    let _receiver: Receiver<Vec<u8>> = clone
+    let _receiver: BroadcastReceiver<Vec<u8>> = clone
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let clone_count: usize = clone.receiver_count(broadcast_type.clone());
@@ -272,7 +272,7 @@ fn debug_renders_the_inner_broadcast_map_without_panicking() {
     assert!(!empty.is_empty());
     let key: String =
         BroadcastType::<String>::get_key(BroadcastType::PointToGroup(String::from("room")));
-    let _receiver: Receiver<Vec<u8>> = web_socket
+    let _receiver: BroadcastReceiver<Vec<u8>> = web_socket
         .get_broadcast_map()
         .subscribe_or_insert(&key, DEFAULT_BROADCAST_SENDER_CAPACITY);
     let populated: String = format!("{:?}", web_socket);
@@ -350,7 +350,8 @@ async fn sparse_websocket_run_interoperates_with_preexisting_legacy_broadcast_ch
     let ws: Arc<WebSocket> = Arc::new(WebSocket::new());
     let room: BroadcastType<String> = BroadcastType::PointToGroup(String::from("hybrid"));
     let key: String = BroadcastType::get_key(room.clone());
-    let mut external_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 16);
+    let mut external_rx: BroadcastReceiver<Vec<u8>> =
+        ws.get_broadcast_map().subscribe_or_insert(&key, 16);
     let (server_io, mut client_io): (DuplexStream, DuplexStream) = duplex(4096);
     let ws_task: Arc<WebSocket> = Arc::clone(&ws);
     let task: JoinHandle<()> = spawn(async move {
@@ -613,7 +614,7 @@ fn test_websocket_broadcast_map_accessors_and_send_merge() {
     let key: String = BroadcastType::get_key(room.clone());
     assert_eq!(ws.try_send(room.clone(), "nobody").unwrap(), None);
     let _sparse_sub: SparseWsSubscription = ws.sparse_hub.subscribe(&key, 4);
-    let dead_rx: Receiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
+    let dead_rx: BroadcastReceiver<Vec<u8>> = ws.get_broadcast_map().subscribe_or_insert(&key, 4);
     drop(dead_rx);
     assert_eq!(ws.try_send(room.clone(), "sparse-only").unwrap(), Some(1));
     assert_eq!(
@@ -680,7 +681,7 @@ async fn test_send_sparse_and_legacy_ws_frame_edge_cases() {
     let mut lstream: Stream =
         Stream::from_transport(TestWsTransport(ls_io), RequestConfig::low_security(), false);
     let bm: BroadcastMap<Vec<u8>> = BroadcastMap::default();
-    let mut lrx: Receiver<Vec<u8>> = bm.subscribe_or_insert("leg", 2);
+    let mut lrx: BroadcastReceiver<Vec<u8>> = bm.subscribe_or_insert("leg", 2);
     let big_raw: Vec<u8> = vec![b'y'; WS_COALESCE_MAX_BYTES];
     assert!(send_legacy_ws_frames(&mut lstream, &mut lrx, big_raw).await);
     let mut lread: usize = 0;
@@ -694,7 +695,7 @@ async fn test_send_sparse_and_legacy_ws_frame_edge_cases() {
     assert!(!send_legacy_ws_frames(&mut lstream, &mut lrx, b"first".to_vec()).await);
     let _: usize = lc_io.read(&mut drain_buf).await.unwrap();
     drop(lc_io);
-    let mut lrx2: Receiver<Vec<u8>> = bm.subscribe_or_insert("leg2", 2);
+    let mut lrx2: BroadcastReceiver<Vec<u8>> = bm.subscribe_or_insert("leg2", 2);
     assert!(!send_legacy_ws_frames(&mut lstream, &mut lrx2, b"x".to_vec()).await);
 }
 
@@ -909,7 +910,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-rej".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, _c_io): (DuplexStream, DuplexStream) = duplex(256);
         let mut stream: Stream =
             Stream::from_transport(TestWsTransport(s_io), RequestConfig::low_security(), false);
@@ -924,7 +926,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String =
             BroadcastType::get_key(BroadcastType::PointToGroup("leg-flow".to_owned()));
-        let ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 8);
+        let ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 8);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -961,7 +964,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String =
             BroadcastType::get_key(BroadcastType::PointToGroup("leg-rrej".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -988,7 +992,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String =
             BroadcastType::get_key(BroadcastType::PointToGroup("leg-srej".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -1014,7 +1019,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-err".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let key_t: String = key.clone();
@@ -1043,7 +1049,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-lag".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 1);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 1);
         let (s_io, mut c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {
@@ -1088,7 +1095,8 @@ async fn test_websocket_run_sparse_and_legacy_lifecycle_branches() {
     {
         let ws_leg: Arc<WebSocket> = Arc::new(WebSocket::new());
         let key: String = BroadcastType::get_key(BroadcastType::PointToGroup("leg-sf".to_owned()));
-        let _ext: Receiver<Vec<u8>> = ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
+        let _ext: BroadcastReceiver<Vec<u8>> =
+            ws_leg.get_broadcast_map().subscribe_or_insert(&key, 4);
         let (s_io, c_io): (DuplexStream, DuplexStream) = duplex(4096);
         let ws_t: Arc<WebSocket> = Arc::clone(&ws_leg);
         let task: JoinHandle<()> = spawn(async move {

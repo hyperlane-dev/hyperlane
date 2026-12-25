@@ -1573,9 +1573,16 @@ async fn h3_direct_transport_and_guard_full_coverage() {
     let g_mismatch: H3StreamGuard = H3StreamGuard::take(ss_m, peers, cfg_alt, false);
     g_mismatch.finish().await;
     let (ss_r, _cr_r): (SendStream, RecvStream) = open_pair(&cl_conn, &srv_conn).await;
-    let mut g_reuse: H3StreamGuard = H3StreamGuard::take(ss_r, peers, cfg_alt, false);
+    let peers_alt: StreamPeers = StreamPeers {
+        local: peers.local,
+        remote: SocketAddr::new(peers.remote.ip(), peers.remote.port().wrapping_add(1)),
+    };
+    let mut g_reuse: H3StreamGuard = H3StreamGuard::take(ss_r, peers_alt, cfg_alt, false);
     let _: &mut Stream = g_reuse.stream_mut();
     g_reuse.finish().await;
+    let (ss_r2, _cr_r2): (SendStream, RecvStream) = open_pair(&cl_conn, &srv_conn).await;
+    let g_reuse_same: H3StreamGuard = H3StreamGuard::take(ss_r2, peers_alt, cfg_alt, false);
+    g_reuse_same.finish().await;
     cl_ep.close(VarInt::from_u32(0), b"done");
     srv_ep.close(VarInt::from_u32(0), b"done");
     let (z_srv_ep, z_srv_conn, z_cl_ep, z_cl_conn): (Endpoint, Connection, Endpoint, Connection) =
