@@ -2009,3 +2009,63 @@ async fn test_stream_parsed_keep_alive_write_buffer_flushes_and_direct_buffered(
     let round_mut: &mut Stream = <&mut Stream>::from(addr_mut);
     assert_eq!(usize::from(&*round_mut), addr_mut);
 }
+
+#[tokio::test]
+async fn test_stream_vectored_send_and_write_buffer_shrink() {
+    let mut big_resp: Response = Response::default();
+    big_resp.set_body(vec![b'z'; 4096]);
+    let mut vec_stream: Stream = Stream::from_transport(
+        VectoredMockTransport::new(32, true, false, false),
+        RequestConfig::default(),
+        false,
+    );
+    vec_stream.try_send_response(&mut big_resp).await.unwrap();
+    let mut zero_stream: Stream = Stream::from_transport(
+        VectoredMockTransport::new(64, false, true, false),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(zero_stream.try_send_response(&mut big_resp).await.is_err());
+    let mut err_stream: Stream = Stream::from_transport(
+        VectoredMockTransport::new(64, false, false, true),
+        RequestConfig::default(),
+        false,
+    );
+    assert!(err_stream.try_send_response(&mut big_resp).await.is_err());
+    let mut gzip_big: Response = Response::default();
+    gzip_big
+        .set_header(CONTENT_ENCODING, GZIP)
+        .set_body(vec![b'q'; 4096]);
+    let mut fallback_vec: Stream = Stream::from_transport(
+        VectoredMockTransport::new(usize::MAX, false, false, false),
+        RequestConfig::default(),
+        false,
+    );
+    fallback_vec.try_send_response(&mut gzip_big).await.unwrap();
+    let (mut client_big, server_big): (DuplexStream, DuplexStream) = duplex(128 * 1024);
+    let mut shrink_stream: Stream = Stream::from_transport(
+        TestTransport::new(server_big),
+        RequestConfig::default(),
+        false,
+    );
+    let mut huge_resp: Response = Response::default();
+    huge_resp.set_body(vec![b'a'; 80_000]);
+    let reader: JoinHandle<usize> = spawn(async move {
+        let mut total: usize = 0;
+        let mut buf: [u8; 4096] = [0; 4096];
+        loop {
+            let n: usize = client_big.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        total
+    });
+    shrink_stream
+        .try_send_response(&mut huge_resp)
+        .await
+        .unwrap();
+    drop(shrink_stream);
+    assert!(reader.await.unwrap() > 80_000);
+}

@@ -135,10 +135,10 @@ impl Compress {
                     brotli = Some(quality);
                 }
                 4 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP) => {
-                    gzip = Some(quality);
+                    gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
                 }
                 6 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP) => {
-                    gzip = Some(quality);
+                    gzip = Some(gzip.map_or(quality, |prev: u16| prev.max(quality)));
                 }
                 7 if coding.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) => {
                     deflate = Some(quality);

@@ -13,8 +13,8 @@ pub(crate) const TLS_MAX_OUTGOING_BUFFER: usize = 256 * 1024;
 /// Maximum plaintext bytes encrypted into a single TLS record.
 pub(crate) const TLS_MAX_PLAINTEXT_CHUNK: usize = 16 * 1024;
 
-/// Size of the uninitialized stack buffer used for zero-pool single-record TLS reads.
-pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 8 * 1024;
+/// Size of the uninitialized stack buffer used for zero-pool single-record TLS reads (fits full 16 KiB TLS 1.3 record).
+pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 16 * 1024 + 512;
 
 /// Failure reported if the TCP socket accepts no bytes during TLS transmission.
 pub(crate) const TLS_TRANSMIT_WRITE_ZERO: &str = "tcp write zero during tls transmit";

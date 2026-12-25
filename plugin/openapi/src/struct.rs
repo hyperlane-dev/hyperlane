@@ -110,6 +110,10 @@ pub struct OpenApiPlugin {
     pub(crate) config: OpenApiConfig,
     /// Strong ETag computed over the pre-serialized JSON document.
     pub(crate) spec_etag: String,
+    /// Pre-serialized OpenAPI JSON payload bytes.
+    pub(crate) spec_json: Vec<u8>,
+    /// Pre-rendered interactive HTML documentation bytes.
+    pub(crate) docs_html: Vec<u8>,
     /// Prebuilt `200 OK` HTTP wire response for `/openapi.json`.
     pub(crate) spec_wire: Vec<u8>,
     /// Prebuilt `304 Not Modified` HTTP wire response for `/openapi.json`.

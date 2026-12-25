@@ -1,6 +1,8 @@
 use super::*;
 
-/// Normalizes single-line Hyperlane attributes in `source` while reusing `scratch` across lines.
+/// Single-pass Hyperlane attribute formatter returning `Some((formatted, hits))` only when `source` changes.
+///
+/// Allocates zero output bytes when `source` has no CRLF line endings and no attributes need normalization.
 ///
 /// # Arguments
 ///
@@ -9,11 +11,11 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `(String, usize)` - Tuple of `(formatted_source, normalized_attribute_count)`.
-pub(crate) fn format_hyperlane_attributes_with_scratch(
+/// - `Option<(String, usize)>` - `Some((formatted_source, normalized_attribute_count))` if modified, or `None` if already formatted.
+pub(crate) fn try_format_hyperlane_attributes_with_scratch(
     source: &str,
     scratch: &mut String,
-) -> (String, usize) {
+) -> Option<(String, usize)> {
     let has_crlf: bool = source.contains(FMT_CRLF);
     let mut hits: usize = 0;
     if !has_crlf {
@@ -40,7 +42,7 @@ pub(crate) fn format_hyperlane_attributes_with_scratch(
             }
             offset += raw_line.len();
         }
-        return (out.unwrap_or_else(|| source.to_owned()), hits);
+        return out.map(|formatted: String| (formatted, hits));
     }
     let mut out: String = String::with_capacity(source.len());
     let ends_with_newline: bool = source.ends_with('\n');
@@ -60,7 +62,25 @@ pub(crate) fn format_hyperlane_attributes_with_scratch(
     if ends_with_newline {
         out.push('\n');
     }
-    (out, hits)
+    Some((out, hits))
+}
+
+/// Normalizes single-line Hyperlane attributes in `source` while reusing `scratch` across lines.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Rust source code.
+/// - `&mut String` - Reusable scratch buffer for normalizing candidate attribute lines.
+///
+/// # Returns
+///
+/// - `(String, usize)` - Tuple of `(formatted_source, normalized_attribute_count)`.
+pub(crate) fn format_hyperlane_attributes_with_scratch(
+    source: &str,
+    scratch: &mut String,
+) -> (String, usize) {
+    try_format_hyperlane_attributes_with_scratch(source, scratch)
+        .unwrap_or_else(|| (source.to_owned(), 0))
 }
 
 /// Checks whether `source` requires any Hyperlane attribute or CRLF normalization without allocating output.

@@ -842,6 +842,30 @@ impl CompiledBreaker {
             half_open_in_flight: counters.half_open_in_flight.load(Ordering::Acquire),
         }
     }
+
+    /// Sends this breaker's `503 Service Unavailable` rejection using prebuilt wire bytes on HTTP/1.1 or framed response on HTTP/2/HTTP/3.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&mut Context` - Active request context.
+    pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
+        let Self {
+            rule,
+            prebuilt_reject_wire,
+            ..
+        } = self;
+        if ctx.get_request().get_version().is_http1_1() {
+            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            return;
+        }
+        ctx.get_mut_response()
+            .set_status_code(HttpStatus::ServiceUnavailable.code())
+            .set_header(RETRY_AFTER, rule.get_retry_after_secs().to_string())
+            .set_header(CONTENT_TYPE, rule.get_reject_content_type())
+            .set_body(rule.get_reject_body().clone());
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
 }
 
 /// Inherent compilation, request gating, response recording, and inspection for [`CircuitBreakerEngine`].
@@ -920,7 +944,7 @@ impl CircuitBreakerEngine {
         }
     }
 
-    /// Returns the prebuilt `503` wire response for `slot_idx`, if in bounds.
+    /// Returns the compiled breaker at `slot_idx`, if in bounds.
     ///
     /// # Arguments
     ///
@@ -928,13 +952,35 @@ impl CircuitBreakerEngine {
     ///
     /// # Returns
     ///
-    /// - `Option<&[u8]>` - Prebuilt rejection wire bytes.
+    /// - `Option<&CompiledBreaker>` - Matching compiled breaker reference.
     #[inline(always)]
-    pub(crate) fn reject_wire_for_slot(&self, slot_idx: usize) -> Option<&[u8]> {
+    pub(crate) fn breaker_for_slot(&self, slot_idx: usize) -> Option<&CompiledBreaker> {
         let Self { breakers, .. } = self;
-        breakers
-            .get(slot_idx)
-            .map(|b: &CompiledBreaker| b.prebuilt_reject_wire.as_slice())
+        breakers.get(slot_idx)
+    }
+
+    /// Evaluates breaker admission returning either an admitted permit or the rejected [`CompiledBreaker`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Option<BreakerPermit>, &CompiledBreaker>` - Admitted permit or rejected breaker reference.
+    #[inline(always)]
+    pub(crate) fn before_request_breaker(
+        &self,
+        path: &str,
+    ) -> Result<Option<BreakerPermit>, &CompiledBreaker> {
+        let Self { breakers, .. } = self;
+        let Some(slot_idx) = self.match_slot(path) else {
+            return Ok(None);
+        };
+        match CompiledBreaker::try_admit(breakers, slot_idx) {
+            Some(permit) => Ok(Some(permit)),
+            None => Err(&breakers[slot_idx]),
+        }
     }
 
     /// Records the final HTTP `status_code` directly for a closed-circuit request matching `path`.
@@ -965,14 +1011,8 @@ impl CircuitBreakerEngine {
     /// - `Result<Option<BreakerPermit>, &Vec<u8>>` - Admitted permit or prebuilt rejection bytes.
     #[inline]
     pub fn before_request(&self, path: &str) -> Result<Option<BreakerPermit>, &Vec<u8>> {
-        let Self { breakers, .. } = self;
-        let Some(slot_idx) = self.match_slot(path) else {
-            return Ok(None);
-        };
-        match CompiledBreaker::try_admit(breakers, slot_idx) {
-            Some(permit) => Ok(Some(permit)),
-            None => Err(&breakers[slot_idx].prebuilt_reject_wire),
-        }
+        self.before_request_breaker(path)
+            .map_err(|b: &CompiledBreaker| &b.prebuilt_reject_wire)
     }
 
     /// Records the final HTTP `status_code` for a previously admitted [`BreakerPermit`].
@@ -1119,13 +1159,13 @@ impl ServerHook for CircuitBreakerRequestHook {
         };
         let engine: &CircuitBreakerEngine = plugin.get_engine();
         if let Some(slot_idx) = take_rejected_slot(ctx)
-            && let Some(wire) = engine.reject_wire_for_slot(slot_idx)
+            && let Some(breaker) = engine.breaker_for_slot(slot_idx)
         {
-            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            breaker.send_reject(stream, ctx).await;
             return Status::Reject;
         }
         let path: &str = ctx.get_request().get_path();
-        match engine.before_request(path) {
+        match engine.before_request_breaker(path) {
             Ok(Some(BreakerPermit::Closed { .. })) | Ok(None) => Status::Continue,
             Ok(Some(permit)) => {
                 ctx.get_mut_attributes().insert(
@@ -1134,8 +1174,8 @@ impl ServerHook for CircuitBreakerRequestHook {
                 );
                 Status::Continue
             }
-            Err(prebuilt_wire) => {
-                let _: Result<(), ResponseError> = stream.try_send(prebuilt_wire).await;
+            Err(breaker) => {
+                breaker.send_reject(stream, ctx).await;
                 Status::Reject
             }
         }

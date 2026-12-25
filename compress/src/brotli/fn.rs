@@ -77,17 +77,18 @@ pub(crate) fn noop_metablock_cb(
 ) {
 }
 
-/// Appends a Brotli-compressed representation of `data` directly into `out`.
+/// Appends a Brotli-compressed representation of `data` at explicit `quality` (`0..=11`) directly into `out`.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Uncompressed input bytes.
+/// - `u32` - Brotli quality level (`0..=11`).
 /// - `&mut Vec<u8>` - Destination byte buffer.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when compression succeeded; `false` on error.
-pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+fn encode_into_with_quality(data: &[u8], quality: u32, out: &mut Vec<u8>) -> bool {
     let lgwin: u32 = data
         .len()
         .saturating_add(BROTLI_WINDOW_GAP)
@@ -105,10 +106,7 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         let pool_ptr: RawPtr<BrotliBufferPool> = RawPtr::from_mut(pool.as_mut());
         let mut state: BrotliEncoderStateStruct<BrotliPoolPtr> =
             BrotliEncoderStateStruct::new(BrotliPoolPtr { pool: pool_ptr });
-        state.set_parameter(
-            BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
-            BROTLI_DEFAULT_QUALITY,
-        );
+        state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, quality);
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, lgwin);
         state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, size_hint);
         let mut available_in: usize = data.len();
@@ -135,6 +133,20 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         BrotliEncoderDestroyInstance(&mut state);
         ok
     })
+}
+
+/// Appends a Brotli-compressed representation of `data` directly into `out`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Uncompressed input bytes.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` when compression succeeded; `false` on error.
+pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
+    encode_into_with_quality(data, BROTLI_DEFAULT_QUALITY, out)
 }
 
 /// Compresses the given data using the Brotli compression algorithm.
@@ -172,7 +184,7 @@ pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The decompressed bytes, or an empty owned `Vec<u8>` on failure.
-pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn decode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Owned(Vec::new());
     }
@@ -223,23 +235,10 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
             }
             match result {
                 BrotliResult::ResultSuccess => {
-                    if out.is_empty() {
-                        out = scratch[..output_offset].to_vec();
-                    } else {
-                        out.extend_from_slice(&scratch[..output_offset]);
-                    }
+                    out.extend_from_slice(&scratch[..output_offset]);
                     return true;
                 }
                 BrotliResult::NeedsMoreOutput => {
-                    if out.is_empty() {
-                        let initial_capacity: usize = data
-                            .len()
-                            .saturating_mul(4)
-                            .max(output_offset.saturating_mul(2))
-                            .min(buffer_size.max(output_offset.saturating_mul(2)))
-                            .min(MAX_DECOMPRESSED_BYTES);
-                        out.reserve(initial_capacity);
-                    }
                     out.extend_from_slice(&scratch[..output_offset]);
                 }
                 BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {

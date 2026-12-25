@@ -324,6 +324,28 @@ impl Response {
         self.try_get_header_back(key).unwrap()
     }
 
+    /// Checks whether any response header matches `key` ignoring ASCII letter case.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - The header key to check, requiring `AsRef<str>`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` if a case-insensitively matching header exists.
+    #[inline(always)]
+    pub(crate) fn has_header_ignore_ascii_case<K>(&self, key: K) -> bool
+    where
+        K: AsRef<str>,
+    {
+        let needle: &str = key.as_ref();
+        self.get_headers().contains_key(needle)
+            || self
+                .get_headers()
+                .keys()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(needle))
+    }
+
     /// Checks if a header exists in the response.
     ///
     /// # Arguments
@@ -1005,6 +1027,52 @@ impl Response {
             writer.write_bytes_unchecked(body_slice);
         }
         let _: usize = writer.finish();
+    }
+
+    /// Appends only the HTTP head into `out` when the body can be transmitted directly via vectored I/O.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination head buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the head was written and `self.get_body()` should follow uncompressed.
+    #[inline(always)]
+    pub(crate) fn try_build_head_for_vectored(&mut self, out: &mut Vec<u8>) -> bool {
+        let status_code: usize = self.get_status_code();
+        let is_bodyless: bool = (100..=199).contains(&status_code)
+            || status_code == HttpStatus::NoContent.code()
+            || status_code == HttpStatus::ResetContent.code()
+            || status_code == HttpStatus::NotModified.code();
+        if is_bodyless {
+            return false;
+        }
+        if self.get_headers().is_empty()
+            && status_code == HttpStatus::Ok.code()
+            && self.get_reason_phrase().as_str() == OK
+            && *self.get_version() == HttpVersion::Http1_1
+        {
+            let mut digits: [u8; B_20] = [0; B_20];
+            let digits_bytes: &[u8] = render_length(self.get_body().len(), &mut digits).as_bytes();
+            let head_size: usize = FAST_HTTP11_200_CL_PREFIX.len()
+                + digits_bytes.len()
+                + FAST_DEFAULT_HEADERS_SUFFIX.len();
+            let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, head_size);
+            // SAFETY: `writer` reserved exact `head_size` bytes matching the three writes below.
+            unsafe {
+                writer.write_bytes_unchecked(FAST_HTTP11_200_CL_PREFIX);
+                writer.write_bytes_unchecked(digits_bytes);
+                writer.write_bytes_unchecked(FAST_DEFAULT_HEADERS_SUFFIX);
+            }
+            let _: usize = writer.finish();
+            return true;
+        }
+        if self.has_header_ignore_ascii_case(CONTENT_ENCODING) {
+            return false;
+        }
+        self.build_head_into(out);
+        true
     }
 
     /// Appends the full HTTP response wire bytes directly into `out`.

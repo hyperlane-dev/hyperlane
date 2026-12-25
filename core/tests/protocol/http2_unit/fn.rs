@@ -1343,8 +1343,8 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
         Ok(srv_conn_g),
         sh_rx_g,
     ));
-    let mut gated_futs: Vec<ResponseFuture> = Vec::with_capacity(75);
-    for _ in 0..75 {
+    let mut gated_futs: Vec<ResponseFuture> = Vec::with_capacity(85);
+    for _ in 0..85 {
         let mut ready_req: SendRequest<Bytes> = send_req_g.clone().ready().await.unwrap();
         let req: http::Request<()> = http::Request::builder()
             .uri("https://localhost/gated")
@@ -1356,12 +1356,12 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
     }
     drop(send_req_g);
     for _ in 0..200 {
-        if GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 75 {
+        if GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst) >= 85 {
             break;
         }
         sleep(Duration::from_millis(2)).await;
     }
-    assert_eq!(GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 75);
+    assert_eq!(GATE_ARRIVED.load(sync::atomic::Ordering::SeqCst), 85);
     sleep(Duration::from_millis(10)).await;
     GATE_NOTIFY.notify_waiters();
     for rf in gated_futs {
@@ -1386,10 +1386,10 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
         Ok(srv_conn_eof),
         sh_rx_eof,
     ));
-    let mut eof_futs: Vec<ResponseFuture> = Vec::with_capacity(10);
-    for i in 0..10 {
+    let mut eof_futs: Vec<ResponseFuture> = Vec::with_capacity(18);
+    for i in 0..18 {
         let mut ready_req: SendRequest<Bytes> = send_req_eof.clone().ready().await.unwrap();
-        let uri: &str = if i < 8 {
+        let uri: &str = if i < 16 {
             "https://localhost/slow"
         } else {
             "https://localhost/gated"
@@ -1420,10 +1420,10 @@ async fn serve_h2_connection_batch_overflow_shutdown_and_error_full_coverage() {
     let (sh_tx, sh_rx): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
     let srv_task: JoinHandle<()> =
         spawn(serve_h2_connection(env.clone(), peers, Ok(srv_conn), sh_rx));
-    let mut resp_futs: Vec<ResponseFuture> = Vec::with_capacity(70);
-    for i in 0..70 {
+    let mut resp_futs: Vec<ResponseFuture> = Vec::with_capacity(90);
+    for i in 0..90 {
         let mut ready_req: SendRequest<Bytes> = send_req.clone().ready().await.unwrap();
-        let uri: &str = if i < 10 {
+        let uri: &str = if i < 20 {
             "https://localhost/slow"
         } else {
             "https://localhost/fast"

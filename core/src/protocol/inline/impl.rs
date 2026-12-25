@@ -275,9 +275,12 @@ impl RouteTrie {
                 let mut matched_single: bool = false;
                 for (existing_key, existing_val) in params.iter_mut() {
                     if existing_key.as_str() == param_name {
-                        existing_val.clear();
-                        existing_val.push_str(part);
+                        if existing_val.as_str() != part {
+                            existing_val.clear();
+                            existing_val.push_str(part);
+                        }
                         matched_single = true;
+                        break;
                     }
                 }
                 if matched_single {
@@ -287,22 +290,18 @@ impl RouteTrie {
                 let mut all_present: bool = true;
                 for slot in &captured[..captured_len] {
                     // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
-                    let (param_name, _): (&str, &str) = unsafe { slot.assume_init() };
-                    if !params.contains_key(param_name) {
+                    let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
+                    if let Some(existing) = params.get_mut(param_name) {
+                        if existing.as_str() != part {
+                            existing.clear();
+                            existing.push_str(part);
+                        }
+                    } else {
                         all_present = false;
                         break;
                     }
                 }
                 if all_present {
-                    for slot in &captured[..captured_len] {
-                        // SAFETY: Every slot in `0..captured_len` was initialized via `MaybeUninit::write`.
-                        let (param_name, part): (&str, &str) = unsafe { slot.assume_init() };
-                        let _: Option<()> =
-                            params.get_mut(param_name).map(|existing: &mut String| {
-                                existing.clear();
-                                existing.push_str(part);
-                            });
-                    }
                     return Some(hook);
                 }
             }
@@ -662,6 +661,7 @@ impl CompiledPipeline {
             HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut min_static_len: usize = usize::MAX;
         let mut max_static_len: usize = 0;
+        let mut static_len_mask: u64 = 0;
         for (path, handler) in matcher.get_static_route().iter() {
             let len: usize = path.len();
             if len < min_static_len {
@@ -669,6 +669,9 @@ impl CompiledPipeline {
             }
             if len > max_static_len {
                 max_static_len = len;
+            }
+            if len < 64 {
+                static_len_mask |= 1u64 << len;
             }
             let compiled: CompiledHook = lookup_inline_hook(handler);
             if static_count <= SMALL_STATIC_ROUTE_LIMIT {
@@ -730,6 +733,7 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
+            static_len_mask,
             dynamic_tries,
             has_dynamic,
             regex_tries,
@@ -761,6 +765,7 @@ impl CompiledPipeline {
             static_routes,
             min_static_len,
             max_static_len,
+            static_len_mask,
             dynamic_tries,
             has_dynamic,
             regex_tries,
@@ -769,7 +774,10 @@ impl CompiledPipeline {
             ..
         } = self;
         let path_len: usize = path.len();
-        if path_len >= *min_static_len && path_len <= *max_static_len {
+        if path_len >= *min_static_len
+            && path_len <= *max_static_len
+            && (path_len >= 64 || ((*static_len_mask >> path_len) & 1) != 0)
+        {
             if !small_static_routes.is_empty() {
                 let path_bytes: &[u8] = path.as_bytes();
                 for (route_path, hook) in small_static_routes.iter() {

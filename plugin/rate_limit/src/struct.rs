@@ -172,6 +172,8 @@ pub struct RateLimitPlugin {
     pub(crate) expected_limit: u64,
     /// Partition key extractor.
     pub(crate) key_extractor: Arc<dyn KeyExtractor>,
+    /// Optional O(1) lookup set for exempt paths when `policy.exempt_paths.len() > EXEMPT_PATH_SET_THRESHOLD`.
+    pub(crate) exempt_path_set: Option<HashSet<String>>,
 }
 
 /// Opt-in [`ServerHook`] enforcing configured rate limits and attaching RFC `RateLimit-*` headers.

@@ -164,7 +164,7 @@ pub(crate) struct InMemoryBrokerInner {
     /// Lock-free O(1) topic lookup table indexed by `topic_id` for `ack`/`nack`.
     pub(crate) fast_topics: Box<[OnceLock<Arc<TopicBroker>>; MQ_FAST_TOPIC_SLOTS]>,
     /// Overflow topic lookup vector for brokers exceeding [`MQ_FAST_TOPIC_SLOTS`] topics.
-    pub(crate) overflow_topics: RwLock<Vec<Arc<TopicBroker>>>,
+    pub(crate) overflow_topics: RwLock<Vec<Option<Arc<TopicBroker>>>>,
 }
 
 /// Production-ready sharded high-concurrency in-memory [`MessageBroker`] implementation.

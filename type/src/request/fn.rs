@@ -190,7 +190,7 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
     true
 }
 
-/// Finds the first index of `needle` inside `bytes` using 8-byte SWAR word scanning.
+/// Finds the first index of `needle` inside `bytes` using 16-byte unrolled SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -202,32 +202,39 @@ pub(crate) fn is_valid_http_host(value: &str) -> bool {
 /// - `Option<usize>` - Byte offset of the first match, or `None`.
 #[inline(always)]
 pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
-    let len: usize = bytes.len();
-    let mut idx: usize = 0;
     let repeat: u64 = u64::from_ne_bytes([needle; 8]);
-    while idx + 8 <= len {
-        let chunk: [u8; 8] = [
-            bytes[idx],
-            bytes[idx + 1],
-            bytes[idx + 2],
-            bytes[idx + 3],
-            bytes[idx + 4],
-            bytes[idx + 5],
-            bytes[idx + 6],
-            bytes[idx + 7],
-        ];
-        let word: u64 = u64::from_le_bytes(chunk) ^ repeat;
+    let mut idx: usize = 0;
+    let (chunks16, rem16): (&[[u8; 16]], &[u8]) = bytes.as_chunks::<16>();
+    for block in chunks16 {
+        let lo_word: u64 = u64::from_le_bytes([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]) ^ repeat;
+        let lo_mask: u64 = lo_word.wrapping_sub(SWAR_LO_ONES) & !lo_word & SWAR_HI_BITS;
+        if lo_mask != 0 {
+            return Some(idx + ((lo_mask.trailing_zeros() as usize) >> 3));
+        }
+        let hi_word: u64 = u64::from_le_bytes([
+            block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+        ]) ^ repeat;
+        let hi_mask: u64 = hi_word.wrapping_sub(SWAR_LO_ONES) & !hi_word & SWAR_HI_BITS;
+        if hi_mask != 0 {
+            return Some(idx + 8 + ((hi_mask.trailing_zeros() as usize) >> 3));
+        }
+        idx += 16;
+    }
+    let (chunks8, tail): (&[[u8; 8]], &[u8]) = rem16.as_chunks::<8>();
+    for &block in chunks8 {
+        let word: u64 = u64::from_le_bytes(block) ^ repeat;
         let mask: u64 = word.wrapping_sub(SWAR_LO_ONES) & !word & SWAR_HI_BITS;
         if mask != 0 {
             return Some(idx + ((mask.trailing_zeros() as usize) >> 3));
         }
         idx += 8;
     }
-    while idx < len {
-        if bytes[idx] == needle {
-            return Some(idx);
+    for (offset, &byte) in tail.iter().enumerate() {
+        if byte == needle {
+            return Some(idx + offset);
         }
-        idx += 1;
     }
     None
 }
@@ -246,41 +253,27 @@ pub(crate) fn find_byte_swar(bytes: &[u8], needle: u8) -> Option<usize> {
 /// - `Option<bool>` - `Some(true)` if valid pure ASCII, `Some(false)` if valid with non-ASCII bytes, or `None` if forbidden control bytes exist.
 #[inline(always)]
 pub(crate) fn validate_header_value_swar(bytes: &[u8]) -> Option<bool> {
-    let len: usize = bytes.len();
-    let mut idx: usize = 0;
     let mut non_ascii: u8 = 0;
-    while idx + 8 <= len {
-        let chunk: [u8; 8] = [
-            bytes[idx],
-            bytes[idx + 1],
-            bytes[idx + 2],
-            bytes[idx + 3],
-            bytes[idx + 4],
-            bytes[idx + 5],
-            bytes[idx + 6],
-            bytes[idx + 7],
-        ];
-        let word: u64 = u64::from_le_bytes(chunk);
+    let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    for &block in chunks {
+        let word: u64 = u64::from_le_bytes(block);
         let invalid_or_non_printable: u64 =
             (word | word.wrapping_sub(SWAR_SPACES) | word.wrapping_add(SWAR_LO_ONES))
                 & SWAR_HI_BITS;
         if invalid_or_non_printable != 0 {
-            for &byte in &chunk {
+            for byte in block {
                 if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
                     return None;
                 }
                 non_ascii |= byte & 0x80;
             }
         }
-        idx += 8;
     }
-    while idx < len {
-        let byte: u8 = bytes[idx];
+    for &byte in tail {
         if !HTTP_HEADER_VALUE_VALID_TABLE[byte as usize] {
             return None;
         }
         non_ascii |= byte & 0x80;
-        idx += 1;
     }
     Some(non_ascii == 0)
 }

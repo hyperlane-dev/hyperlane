@@ -148,16 +148,22 @@ pub(super) fn recycle_h3_slot(slot: Box<H3ReusableSlot>) {
     return_h3_buffer(huffman_val);
 }
 
-/// Stores a finished HTTP/3 request slot in the connection-local cache or returns it to worker pools.
+/// Stores a finished HTTP/3 request slot in the connection-local stack cache or returns it to worker pools.
 ///
 /// # Arguments
 ///
-/// - `&mut Option<Box<H3ReusableSlot>>` - Single-slot connection-local cache.
+/// - `&mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS]` - Connection-local stack slot cache.
+/// - `&mut usize` - Active count of cached slots.
 /// - `Box<H3ReusableSlot>` - Clean boxed slot returned by a completed request.
 #[inline(always)]
-fn store_or_recycle_h3_slot(cached: &mut Option<Box<H3ReusableSlot>>, slot: Box<H3ReusableSlot>) {
-    if cached.is_none() {
-        *cached = Some(slot);
+fn store_or_recycle_h3_slot(
+    cached: &mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+    slot: Box<H3ReusableSlot>,
+) {
+    if *cached_len < H3_CONN_CACHED_SLOTS {
+        cached[*cached_len] = Some(slot);
+        *cached_len += 1;
     } else {
         recycle_h3_slot(slot);
     }
@@ -167,14 +173,24 @@ fn store_or_recycle_h3_slot(cached: &mut Option<Box<H3ReusableSlot>>, slot: Box<
 ///
 /// # Arguments
 ///
-/// - `&mut Option<Box<H3ReusableSlot>>` - Single-slot connection-local cache.
+/// - `&mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS]` - Connection-local stack slot cache.
+/// - `&mut usize` - Active count of cached slots.
 ///
 /// # Returns
 ///
 /// - `Box<H3ReusableSlot>` - Pointer-sized reusable slot ready for one HTTP/3 request.
 #[inline(always)]
-fn take_h3_slot(cached: &mut Option<Box<H3ReusableSlot>>) -> Box<H3ReusableSlot> {
-    cached.take().unwrap_or_else(|| {
+fn take_h3_slot(
+    cached: &mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS],
+    cached_len: &mut usize,
+) -> Box<H3ReusableSlot> {
+    let slot: Option<Box<H3ReusableSlot>> = if *cached_len > 0 {
+        *cached_len -= 1;
+        cached[*cached_len].take()
+    } else {
+        None
+    };
+    slot.unwrap_or_else(|| {
         Box::new(H3ReusableSlot {
             ctx: take_pooled_context(),
             target: take_target_buffer(),
@@ -225,14 +241,31 @@ pub(crate) async fn serve_h3_connection(
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
     let slot3: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 4] = [slot0, slot1, slot2, slot3];
-    let mut active_mask: u8 = 0;
+    let slot4: Pin<&mut Option<_>> = pin!(None);
+    let slot5: Pin<&mut Option<_>> = pin!(None);
+    let slot6: Pin<&mut Option<_>> = pin!(None);
+    let slot7: Pin<&mut Option<_>> = pin!(None);
+    let slot8: Pin<&mut Option<_>> = pin!(None);
+    let slot9: Pin<&mut Option<_>> = pin!(None);
+    let slot10: Pin<&mut Option<_>> = pin!(None);
+    let slot11: Pin<&mut Option<_>> = pin!(None);
+    let slot12: Pin<&mut Option<_>> = pin!(None);
+    let slot13: Pin<&mut Option<_>> = pin!(None);
+    let slot14: Pin<&mut Option<_>> = pin!(None);
+    let slot15: Pin<&mut Option<_>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<_>>; 16] = [
+        slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
+        slot12, slot13, slot14, slot15,
+    ];
+    let mut active_mask: u16 = 0;
     let mut extra_reqs: Option<FuturesUnordered<_>> = None;
-    let mut cached_slot: Option<Box<H3ReusableSlot>> = None;
+    let mut cached_slots: [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS] =
+        [const { None }; H3_CONN_CACHED_SLOTS];
+    let mut cached_len: usize = 0;
     let mut accept_bi: Pin<&mut _> = pin!(connection.accept_bi());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
         loop {
-            let mut pending_mask: u8 = active_mask;
+            let mut pending_mask: u16 = active_mask;
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
@@ -246,8 +279,8 @@ pub(crate) async fn serve_h3_connection(
                     });
                 if let Some(returned) = completed {
                     slot.set(None);
-                    active_mask &= !(1u8 << idx);
-                    store_or_recycle_h3_slot(&mut cached_slot, returned);
+                    active_mask &= !(1u16 << idx);
+                    store_or_recycle_h3_slot(&mut cached_slots, &mut cached_len, returned);
                 }
             }
             let mut completed_reqs: usize = 0;
@@ -255,7 +288,7 @@ pub(crate) async fn serve_h3_connection(
                 while !queue.is_empty() && completed_reqs < 64 {
                     match queue.poll_next_unpin(cx) {
                         Poll::Ready(Some(returned)) => {
-                            store_or_recycle_h3_slot(&mut cached_slot, returned);
+                            store_or_recycle_h3_slot(&mut cached_slots, &mut cached_len, returned);
                             completed_reqs += 1;
                         }
                         Poll::Ready(None) | Poll::Pending => break,
@@ -267,8 +300,9 @@ pub(crate) async fn serve_h3_connection(
                 match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
                         accept_bi.set(connection.accept_bi());
-                        let req_slot: Box<H3ReusableSlot> = take_h3_slot(&mut cached_slot);
-                        if active_mask != 0x0F {
+                        let req_slot: Box<H3ReusableSlot> =
+                            take_h3_slot(&mut cached_slots, &mut cached_len);
+                        if active_mask != u16::MAX {
                             let idx: usize = (!active_mask).trailing_zeros() as usize;
                             let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
                             slot.set(Some(h3_request_task_with_slot(
@@ -288,9 +322,13 @@ pub(crate) async fn serve_h3_connection(
                                 });
                             if let Some(returned) = completed {
                                 slot.set(None);
-                                store_or_recycle_h3_slot(&mut cached_slot, returned);
+                                store_or_recycle_h3_slot(
+                                    &mut cached_slots,
+                                    &mut cached_len,
+                                    returned,
+                                );
                             } else {
-                                active_mask |= 1u8 << idx;
+                                active_mask |= 1u16 << idx;
                             }
                         } else {
                             extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
@@ -321,7 +359,10 @@ pub(crate) async fn serve_h3_connection(
         }
     })
     .await;
-    if let Some(slot) = cached_slot {
+    for slot in cached_slots[..cached_len]
+        .iter_mut()
+        .filter_map(Option::take)
+    {
         recycle_h3_slot(slot);
     }
     let _: Option<SendStream> = control_stream.take();
@@ -1145,8 +1186,10 @@ pub(crate) async fn h3_request_task(
     send_stream: SendStream,
     recv_stream: RecvStream,
 ) {
-    let mut cache: Option<Box<H3ReusableSlot>> = None;
-    let slot: Box<H3ReusableSlot> = take_h3_slot(&mut cache);
+    let mut cache: [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS] =
+        [const { None }; H3_CONN_CACHED_SLOTS];
+    let mut cache_len: usize = 0;
+    let slot: Box<H3ReusableSlot> = take_h3_slot(&mut cache, &mut cache_len);
     let returned: Box<H3ReusableSlot> =
         h3_request_task_with_slot(shared, peers, connection, send_stream, recv_stream, slot).await;
     recycle_h3_slot(returned);

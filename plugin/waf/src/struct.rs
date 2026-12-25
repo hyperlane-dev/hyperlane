@@ -1,0 +1,180 @@
+use super::*;
+
+/// Single signature rule compiled into the Aho-Corasick DFA.
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct WafRule {
+    /// Stable rule identifier reported in [`WafMatch`].
+    pub(crate) id: String,
+    /// Case-insensitive substring pattern matched by the DFA.
+    pub(crate) pattern: String,
+    /// Threat category associated with this rule.
+    #[get(type(copy))]
+    pub(crate) category: WafCategory,
+}
+
+/// Diagnostic details of the first WAF signature that matched a request.
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct WafMatch {
+    /// Matched rule identifier.
+    pub(crate) rule_id: String,
+    /// Threat category of the matched rule.
+    #[get(type(copy))]
+    pub(crate) category: WafCategory,
+    /// Request component where the signature matched.
+    #[get(type(copy))]
+    pub(crate) location: WafLocation,
+}
+
+/// Evaluation result returned by [`WafEngine::evaluate`].
+#[derive(Clone, Debug, Eq, Getter, PartialEq)]
+pub struct WafDecision {
+    /// Final enforcement decision (`Allow`, `Exempt`, `Monitor`, or `Block`).
+    #[get(type(copy))]
+    pub(crate) action: WafAction,
+    /// Matched rule metadata when a signature triggered.
+    pub(crate) matched: Option<WafMatch>,
+}
+
+/// Point-in-time snapshot of [`WafEngine`] lock-free telemetry counters.
+#[derive(Clone, Copy, Debug, Default, Eq, Getter, PartialEq)]
+pub struct WafMetricsSnapshot {
+    /// Total requests inspected by the engine (excluding exempt paths).
+    #[get(type(copy))]
+    pub(crate) inspected_total: u64,
+    /// Total requests rejected in [`WafMode::Block`].
+    #[get(type(copy))]
+    pub(crate) blocked_total: u64,
+    /// Total requests flagged in [`WafMode::Monitor`].
+    #[get(type(copy))]
+    pub(crate) monitored_total: u64,
+    /// Total requests bypassed via exempt paths or prefixes.
+    #[get(type(copy))]
+    pub(crate) exempt_total: u64,
+}
+
+/// User-facing configuration for [`WafEngine`] and [`WafPlugin`].
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct WafConfig {
+    /// Active enforcement mode (`Block` by default).
+    #[get(type(copy))]
+    pub(crate) mode: WafMode,
+    /// Enables built-in SQL injection rules.
+    #[get(type(copy))]
+    pub(crate) enable_sqli: bool,
+    /// Enables built-in XSS rules.
+    #[get(type(copy))]
+    pub(crate) enable_xss: bool,
+    /// Enables built-in path traversal / LFI rules.
+    #[get(type(copy))]
+    pub(crate) enable_path_traversal: bool,
+    /// Enables built-in command injection rules.
+    #[get(type(copy))]
+    pub(crate) enable_cmd_injection: bool,
+    /// Enables built-in SSRF / XXE / JNDI rules.
+    #[get(type(copy))]
+    pub(crate) enable_ssrf_xxe: bool,
+    /// Enables built-in scanner `User-Agent` rules.
+    #[get(type(copy))]
+    pub(crate) enable_scanner_ua: bool,
+    /// Enables inspection of request paths.
+    #[get(type(copy))]
+    pub(crate) inspect_path: bool,
+    /// Enables inspection of query keys and values.
+    #[get(type(copy))]
+    pub(crate) inspect_query: bool,
+    /// Enables inspection of request headers.
+    #[get(type(copy))]
+    pub(crate) inspect_headers: bool,
+    /// Enables inspection of request bodies up to `max_body_inspect_bytes`.
+    #[get(type(copy))]
+    pub(crate) inspect_body: bool,
+    /// Maximum prefix of request body bytes scanned (`0` scans the entire body).
+    #[get(type(copy))]
+    pub(crate) max_body_inspect_bytes: usize,
+    /// Exact request paths exempt from WAF inspection.
+    pub(crate) exempt_paths: Vec<String>,
+    /// Segment-bounded path prefixes exempt from WAF inspection.
+    pub(crate) exempt_prefixes: Vec<String>,
+    /// Additional custom rules compiled into the primary payload DFA.
+    pub(crate) custom_rules: Vec<WafRule>,
+    /// HTTP status code emitted on blocked requests (default `403 Forbidden`).
+    #[get(type(copy))]
+    pub(crate) reject_status: HttpStatus,
+    /// `Content-Type` header emitted on blocked requests.
+    pub(crate) reject_content_type: String,
+    /// Response body bytes emitted on blocked requests.
+    pub(crate) reject_body: Vec<u8>,
+}
+
+/// Compact metadata stored per compiled signature inside [`AhoCorasickDfa`].
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledRuleMeta {
+    /// Stable rule identifier.
+    pub(crate) id: String,
+    /// Threat category.
+    pub(crate) category: WafCategory,
+}
+
+/// Alphabet-compressed flat-table Aho-Corasick DFA for zero-allocation `O(n)` multi-pattern matching.
+#[derive(Clone, Debug)]
+pub(crate) struct AhoCorasickDfa {
+    /// Case-folded byte-to-equivalence-class lookup table (`0` represents all unused bytes).
+    pub(crate) class_map: [u8; 256],
+    /// Number of equivalence classes per state row (stride of `transitions`).
+    pub(crate) stride: usize,
+    /// Flat row-major transition table (`transitions[state * stride + class] -> next_state`).
+    pub(crate) transitions: Box<[u32]>,
+    /// Matched rule index per state (`NO_MATCH` if non-accepting).
+    pub(crate) outputs: Box<[u32]>,
+    /// Compiled rule metadata indexed by `outputs[state]`.
+    pub(crate) rules: Box<[CompiledRuleMeta]>,
+}
+
+/// Cache-line-aligned lock-free atomic telemetry counters for [`WafEngine`].
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub(crate) struct WafMetrics {
+    /// Total inspected requests.
+    pub(crate) inspected_total: AtomicU64,
+    /// Total blocked requests.
+    pub(crate) blocked_total: AtomicU64,
+    /// Total monitored matches.
+    pub(crate) monitored_total: AtomicU64,
+    /// Total exempt requests.
+    pub(crate) exempt_total: AtomicU64,
+}
+
+/// Precompiled zero-allocation Web Application Firewall engine.
+#[derive(Debug)]
+pub struct WafEngine {
+    /// Retained configuration snapshot.
+    pub(crate) config: WafConfig,
+    /// Primary Aho-Corasick DFA for path, query, header, and body payloads.
+    pub(crate) payload_dfa: AhoCorasickDfa,
+    /// Dedicated Aho-Corasick DFA for automated scanner `User-Agent` signatures.
+    pub(crate) ua_dfa: AhoCorasickDfa,
+    /// Optional O(1) hash set of exact exempt paths when count exceeds [`EXEMPT_HASH_THRESHOLD`].
+    pub(crate) exempt_path_set: Option<HashSetXxHash3_64<String>>,
+    /// Small linear list of exact exempt paths when hash set is not used.
+    pub(crate) exempt_paths_small: Vec<String>,
+    /// Normalized segment-bounded exempt path prefixes.
+    pub(crate) exempt_prefixes: Vec<String>,
+    /// Fast boolean skipping all exemption checks when no exemptions are configured.
+    pub(crate) has_exemptions: bool,
+    /// Prebuilt HTTP/1.1 rejection wire bytes for zero-allocation blocking.
+    pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Lock-free atomic telemetry counters.
+    pub(crate) metrics: WafMetrics,
+}
+
+/// Opt-in process-wide WAF plugin wrapper holding a shared [`WafEngine`].
+#[derive(Clone, Debug)]
+pub struct WafPlugin {
+    /// Shared compiled WAF engine.
+    pub(crate) engine: Arc<WafEngine>,
+}
+
+/// Opt-in [`ServerHook`] automatically registered at request middleware priority `-103`.
+#[derive(Clone, Copy, Debug, Default)]
+#[hyperlane::request_middleware(-103)]
+pub struct WafHook;

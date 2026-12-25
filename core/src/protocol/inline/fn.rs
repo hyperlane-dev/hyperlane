@@ -98,10 +98,10 @@ where
     if InlineStorage::<INLINE_FUTURE_WORDS>::fits_in_bytes::<F>(slot_len) {
         let dst: RawPtr<F> = RawPtr::from_ptr(slot.cast::<F>());
         // SAFETY: `slot` is `usize`-aligned with at least `slot_len >= size_of::<F>()` bytes.
-        unsafe {
+        let guard: InlineDropGuard<F> = unsafe {
             dst.write(future);
-        }
-        let guard: InlineDropGuard<F> = InlineDropGuard::new(dst);
+            InlineDropGuard::new(dst)
+        };
         // SAFETY: `slot` points to a valid, pinned `F` inside caller inline storage.
         match unsafe { InlineStorage::<INLINE_FUTURE_WORDS>::poll_in_place::<F>(slot, cx) } {
             Poll::Ready(status) => {

@@ -628,7 +628,9 @@ impl InMemoryBroker {
         }
         let overflow_idx: usize = topic_id - MQ_FAST_TOPIC_SLOTS;
         inner.overflow_topics.read().ok().and_then(
-            |vec: RwLockReadGuard<'_, Vec<Arc<TopicBroker>>>| vec.get(overflow_idx).cloned(),
+            |vec: RwLockReadGuard<'_, Vec<Option<Arc<TopicBroker>>>>| {
+                vec.get(overflow_idx).and_then(Clone::clone)
+            },
         )
     }
 
@@ -680,10 +682,9 @@ impl InMemoryBroker {
                 } else if let Ok(mut overflow) = inner.overflow_topics.write() {
                     let overflow_idx: usize = slot - MQ_FAST_TOPIC_SLOTS;
                     if overflow.len() <= overflow_idx {
-                        overflow.resize(overflow_idx + 1, Arc::clone(&broker));
-                    } else {
-                        overflow[overflow_idx] = Arc::clone(&broker);
+                        overflow.resize(overflow_idx + 1, None);
                     }
+                    overflow[overflow_idx] = Some(Arc::clone(&broker));
                 }
                 broker
             }));
@@ -723,6 +724,21 @@ impl InMemoryBroker {
         }
     }
 
+    /// Appends `message` to `state.dlq`, evicting the oldest dead-lettered entry once `max_dlq_len` is reached.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut TopicBrokerState` - Locked per-topic broker state.
+    /// - `MqMessage` - Dead-lettered message.
+    /// - `usize` - Maximum buffered DLQ capacity.
+    #[inline]
+    fn push_dlq_bounded(state: &mut TopicBrokerState, message: MqMessage, max_dlq_len: usize) {
+        if state.dlq.len() >= max_dlq_len {
+            let _: Option<MqMessage> = state.dlq.pop_front();
+        }
+        state.dlq.push_back(message);
+    }
+
     /// Requeues or dead-letters one expired in-flight delivery entry.
     ///
     /// # Arguments
@@ -730,12 +746,14 @@ impl InMemoryBroker {
     /// - `&mut TopicBrokerState` - Locked per-topic broker state.
     /// - `&str` - Owning topic name.
     /// - `InFlightEntry` - Expired in-flight lease entry.
+    /// - `usize` - Maximum buffered DLQ capacity.
     /// - `&mut Option<u64>` - Lazily cached current Unix epoch milliseconds.
     #[inline]
     fn reclaim_one_entry(
         state: &mut TopicBrokerState,
         topic: &str,
         entry: InFlightEntry,
+        max_dlq_len: usize,
         epoch_cache: &mut Option<u64>,
     ) {
         let group_state: &mut GroupState = &mut state.groups[entry.group_idx];
@@ -749,7 +767,7 @@ impl InMemoryBroker {
         let max_attempts: u32 = entry.message.max_retries().max(1);
         let owned_msg: MqMessage = entry.message.into_owned_message(topic, entry.attempts);
         if entry.attempts >= max_attempts {
-            state.dlq.push_back(owned_msg);
+            Self::push_dlq_bounded(state, owned_msg, max_dlq_len);
         } else {
             group_state
                 .queue
@@ -764,12 +782,18 @@ impl InMemoryBroker {
     /// - `&mut TopicBrokerState` - Locked per-topic broker state.
     /// - `&str` - Owning topic name.
     /// - `u64` - Current monotonic timestamp in milliseconds.
+    /// - `usize` - Maximum buffered DLQ capacity.
     #[inline]
-    fn reclaim_expired_topic_leases(state: &mut TopicBrokerState, topic: &str, now_mono_ms: u64) {
+    fn reclaim_expired_topic_leases(
+        state: &mut TopicBrokerState,
+        topic: &str,
+        now_mono_ms: u64,
+        max_dlq_len: usize,
+    ) {
         let mut epoch_cache: Option<u64> = None;
         if let Some((fast_rid, fast_deadline, entry)) = state.fast_in_flight.take() {
             if fast_deadline <= now_mono_ms {
-                Self::reclaim_one_entry(state, topic, entry, &mut epoch_cache);
+                Self::reclaim_one_entry(state, topic, entry, max_dlq_len, &mut epoch_cache);
             } else {
                 state.fast_in_flight = Some((fast_rid, fast_deadline, entry));
             }
@@ -786,7 +810,7 @@ impl InMemoryBroker {
             let Some(entry) = state.in_flight.remove(&receipt_id) else {
                 continue;
             };
-            Self::reclaim_one_entry(state, topic, entry, &mut epoch_cache);
+            Self::reclaim_one_entry(state, topic, entry, max_dlq_len, &mut epoch_cache);
         }
     }
 
@@ -965,7 +989,13 @@ impl InMemoryBroker {
         let mut mono_cache: Option<u64> = None;
         if state.has_pending_deadlines() {
             let now_mono: u64 = *mono_cache.get_or_insert_with(|| self.monotonic_now_ms());
-            Self::reclaim_expired_topic_leases(&mut state, &topic_broker.topic, now_mono);
+            let max_dlq_len: usize = inner.config.get_max_queue_len();
+            Self::reclaim_expired_topic_leases(
+                &mut state,
+                &topic_broker.topic,
+                now_mono,
+                max_dlq_len,
+            );
         }
         let Some(group_idx) = Self::lookup_group_slot(&state, group) else {
             return Ok(None);
@@ -1171,7 +1201,8 @@ impl InMemoryBroker {
                 .queue
                 .push_back(QueuedMessage::Owned(owned_msg));
         } else {
-            state.dlq.push_back(owned_msg);
+            let max_dlq_len: usize = self.get_config().get_max_queue_len();
+            Self::push_dlq_bounded(&mut state, owned_msg, max_dlq_len);
         }
         Ok(())
     }
@@ -1206,7 +1237,13 @@ impl InMemoryBroker {
         };
         if state.has_pending_deadlines() {
             let now_mono: u64 = self.monotonic_now_ms();
-            Self::reclaim_expired_topic_leases(&mut state, &topic_broker.topic, now_mono);
+            let max_dlq_len: usize = inner.config.get_max_queue_len();
+            Self::reclaim_expired_topic_leases(
+                &mut state,
+                &topic_broker.topic,
+                now_mono,
+                max_dlq_len,
+            );
         }
         let (queued, in_flight, acked_total): (usize, usize, u64) =
             match Self::lookup_group_slot(&state, group) {

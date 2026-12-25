@@ -56,7 +56,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter, Write},
     future::{self, Future},
     hash::Hash,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, IoSlice},
     mem::{self, MaybeUninit},
     net::SocketAddr,
     num::ParseIntError,

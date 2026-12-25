@@ -161,6 +161,9 @@ pub(crate) const HMAC_SIG_B64_LEN: usize = 43;
 /// Threshold above which exempt path lookups use a hash set instead of linear scan.
 pub(crate) const EXEMPT_SET_THRESHOLD: usize = 4;
 
+/// Threshold above which API-key lookups use a SHA-256 indexed hash map instead of linear scan.
+pub(crate) const API_KEY_INDEX_THRESHOLD: usize = 8;
+
 /// Invalid-character sentinel stored in 256-byte base64 decoding tables.
 pub(crate) const B64_INVALID: u8 = 0xFF;
 

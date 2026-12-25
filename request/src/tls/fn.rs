@@ -75,18 +75,18 @@ pub(crate) fn resolve_tls_client_config(
         }));
     };
     let key: (u64, bool) = (custom.fingerprint, enable_h2);
-    let cache_lock: &Mutex<CustomTlsConfigMap> =
-        CUSTOM_TLS_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_lock: &RwLock<CustomTlsConfigMap> =
+        CUSTOM_TLS_CONFIG_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     {
-        let cache: MutexGuard<'_, CustomTlsConfigMap> =
-            cache_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache: RwLockReadGuard<'_, CustomTlsConfigMap> =
+            cache_lock.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = cache.get(&key) {
             return Arc::clone(existing);
         }
     }
     let built: Arc<ClientConfig> = build_client_config(custom.store.clone(), enable_h2);
-    let mut cache: MutexGuard<'_, CustomTlsConfigMap> =
-        cache_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache: RwLockWriteGuard<'_, CustomTlsConfigMap> =
+        cache_lock.write().unwrap_or_else(PoisonError::into_inner);
     if cache.len() >= CUSTOM_TLS_CONFIG_CACHE_CAP {
         cache.clear();
     }

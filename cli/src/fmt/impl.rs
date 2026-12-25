@@ -98,9 +98,9 @@ impl HyperlaneFormatter {
                 if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
                     changed.push(file_path.display().to_string());
                 }
-            } else if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
-                let (formatted, _): (String, usize) =
-                    format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch);
+            } else if let Some((formatted, _)) =
+                try_format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch)
+            {
                 changed.push(file_path.display().to_string());
                 fs::write(&file_path, formatted)?;
             }

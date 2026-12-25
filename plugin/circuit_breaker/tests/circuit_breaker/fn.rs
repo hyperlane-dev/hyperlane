@@ -261,6 +261,20 @@ async fn test_circuit_breaker_end_to_end_hyperlane_server() -> Result<(), String
             .await,
         Status::Reject
     );
+    let mut direct_h2_open_ctx: Context = Context::default();
+    direct_h2_open_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/svc".to_owned());
+    let req_h2_open: CircuitBreakerRequestHook =
+        CircuitBreakerRequestHook::new(&mut direct_stream, &mut direct_h2_open_ctx).await;
+    assert_eq!(
+        req_h2_open
+            .handle(&mut direct_stream, &mut direct_h2_open_ctx)
+            .await,
+        Status::Reject
+    );
+    assert_eq!(direct_h2_open_ctx.get_response().get_status_code(), 503);
     sleep(Duration::from_millis(80)).await;
     let mut direct_probe_ctx: Context = Context::default();
     direct_probe_ctx

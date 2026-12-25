@@ -814,6 +814,50 @@ async fn test_auth_jwt_codec_authenticators_and_plugin_hook_matrix() {
         AuthHook::handle_with(&async_ok_plugin, &mut stream, &mut ao_ctx).await,
         Status::Continue
     );
+    let mut h2_401_ctx: Context = Context::default();
+    h2_401_ctx.get_mut_request().set_version(HttpVersion::Http2);
+    assert_eq!(
+        AuthHook::handle_with(&async_err_plugin, &mut stream, &mut h2_401_ctx).await,
+        Status::Reject
+    );
+    assert_eq!(h2_401_ctx.get_response().get_status_code(), 401);
+    let mut h2_403_ctx: Context = Context::default();
+    h2_403_ctx.get_mut_request().set_version(HttpVersion::Http2);
+    assert_eq!(
+        AuthHook::handle_with(&sync_forb_plugin, &mut stream, &mut h2_403_ctx).await,
+        Status::Reject
+    );
+    assert_eq!(h2_403_ctx.get_response().get_status_code(), 403);
+    let mut indexed_api_auth: ApiKeyAuthenticator = ApiKeyAuthenticator::default();
+    for idx in 0..10usize {
+        indexed_api_auth = indexed_api_auth.with_key(
+            format!("indexed-key-{idx}"),
+            format!("svc-{idx}"),
+            ["reader"],
+        );
+    }
+    let mut idx_hit_ctx: Context = Context::default();
+    idx_hit_ctx.get_mut_request().get_mut_headers().insert(
+        X_API_KEY.to_owned(),
+        VecDeque::from(["indexed-key-7".to_owned()]),
+    );
+    assert_eq!(
+        indexed_api_auth
+            .authenticate(&idx_hit_ctx)
+            .await
+            .unwrap()
+            .get_subject(),
+        "svc-7"
+    );
+    let mut idx_miss_ctx: Context = Context::default();
+    idx_miss_ctx.get_mut_request().get_mut_headers().insert(
+        X_API_KEY.to_owned(),
+        VecDeque::from(["unknown-key".to_owned()]),
+    );
+    assert_eq!(
+        indexed_api_auth.authenticate(&idx_miss_ctx).await,
+        Err(AuthError::InvalidCredentials)
+    );
     drop(stream);
     drop(client);
     drop(listener);

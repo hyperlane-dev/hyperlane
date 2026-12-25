@@ -35,7 +35,7 @@ use std::{
     fmt::{self, Debug, Formatter},
     future::poll_fn,
     hash::{Hash, Hasher},
-    io::{self, Cursor, ErrorKind},
+    io::{self, Cursor, ErrorKind, IoSlice},
     mem,
     net::{IpAddr, SocketAddr},
     num::ParseIntError,

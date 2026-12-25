@@ -13,8 +13,8 @@ use std::{
 };
 
 use hyperlane::{
-    ArcAnySendSync, RequestConfig, Server, ServerConfig, ServerControlHook, ServerError,
-    ServerProtocol,
+    ArcAnySendSync, HttpVersion, RequestConfig, Server, ServerConfig, ServerControlHook,
+    ServerError, ServerProtocol,
     tokio::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},

@@ -65,6 +65,8 @@ pub(crate) struct CompiledPipeline {
     pub(super) min_static_len: usize,
     /// Maximum byte length among registered static route paths (`0` when empty).
     pub(super) max_static_len: usize,
+    /// Bitmask of registered static route lengths strictly below 64 bytes for O(1) miss rejection.
+    pub(super) static_len_mask: u64,
     /// Dynamic parameter route tries indexed directly by segment count.
     pub(super) dynamic_tries: CompiledRouteTries,
     /// Whether any dynamic routes are registered.
