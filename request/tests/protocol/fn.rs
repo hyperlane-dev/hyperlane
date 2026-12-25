@@ -3710,3 +3710,123 @@ async fn test_oversize_fixed_and_close_responses_sync_and_async() {
     assert_eq!(s_close.get_body().len(), payload.len());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_round9_parse_url_fast_and_h2_static_request_headers() {
+    let upper_http: FastUrlParts<'_> = parse_url_fast("HTTP://x.example.com:8/a").unwrap();
+    assert!(!upper_http.is_https);
+    assert_eq!(upper_http.port, 8);
+    let upper_https: FastUrlParts<'_> = parse_url_fast("HTTPS://a.x.example.com:88/b").unwrap();
+    assert!(upper_https.is_https);
+    assert_eq!(upper_https.port, 88);
+    assert!(parse_url_fast("ftp://example.com/").is_none());
+    assert!(parse_url_fast("http://xn--bcher-kva.example/").is_none());
+    assert!(parse_url_fast("http://sub.xn--bcher-kva.example/").is_none());
+    assert_eq!(parse_status_code(b"2a0"), 0);
+    assert_eq!(parse_status_code(b"20a"), 0);
+    assert_eq!(parse_status_code(b"a00"), 0);
+    let mut wire_short_port: Vec<u8> = Vec::new();
+    let mut req_port: HttpRequest = HttpRequest::post("http://127.0.0.1:8/p");
+    req_port.set_body(Body {
+        bytes: b"123456789012".to_vec(),
+    });
+    build_wire_request_parts_into(
+        &req_port,
+        &FastUrlParts {
+            is_https: false,
+            host: "127.0.0.1",
+            port: 8,
+            path: "/p",
+            query: "",
+        },
+        "POST",
+        false,
+        "HTTP/1.1",
+        &mut wire_short_port,
+    );
+    assert!(
+        wire_short_port
+            .starts_with(b"POST /p HTTP/1.1\r\nhost: 127.0.0.1:8\r\ncontent-length: 12\r\n")
+    );
+    let mut req_custom: HttpRequest = HttpRequest::post("http://127.0.0.1:88/p");
+    req_custom
+        .set_header("x-len4", "1")
+        .set_header("x-len6", "2")
+        .set_header("x-len-ten1", "3")
+        .set_header("x-len-fourteen", "4")
+        .set_body(Body {
+            bytes: b"1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890".to_vec(),
+        });
+    let mut wire_custom: Vec<u8> = Vec::new();
+    build_wire_request_parts_into(
+        &req_custom,
+        &FastUrlParts {
+            is_https: false,
+            host: "127.0.0.1",
+            port: 88,
+            path: "/p",
+            query: "",
+        },
+        "POST",
+        false,
+        "HTTP/1.1",
+        &mut wire_custom,
+    );
+    let wire_text: &str = from_utf8(&wire_custom).unwrap();
+    assert!(wire_text.contains("host: 127.0.0.1:88\r\n"));
+    assert!(wire_text.contains("content-length: 100\r\n"));
+    let _h2_guard: SemaphorePermit<'_> = H2_POOL_TEST_SEM.acquire().await.unwrap();
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server: JoinHandle<()> = spawn(async move {
+        let Ok((socket, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut conn) = h2::server::handshake(socket).await else {
+            return;
+        };
+        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+            let resp: Response<()> = Response::builder().status(200).body(()).unwrap();
+            let _: bool = respond.send_response(resp, true).is_ok();
+        }
+    });
+    let mut h2_req: HttpRequest = HttpRequest::get(format!("http://{addr}/h2"));
+    let mut cfg: RequestConfig = RequestConfig::default();
+    cfg.set_http_version(HttpVersion::Http2);
+    cfg.set_timeout(5000);
+    h2_req
+        .set_config(cfg)
+        .set_header("host", "ignored")
+        .set_header("upgrade", "h2c")
+        .set_header("connection", "keep-alive")
+        .set_header("keep-alive", "timeout=5")
+        .set_header("transfer-encoding", "chunked")
+        .set_header("accept", "*/*")
+        .set_header("cookie", "a=1")
+        .set_header("origin", "https://example.test")
+        .set_header("user-agent", "test-ua")
+        .set_header("content-type", "application/json")
+        .set_header("authorization", "Bearer tok")
+        .set_header("cache-control", "no-cache")
+        .set_header("accept-encoding", "gzip")
+        .set_header("x-44", "1")
+        .set_header("x-77777", "1")
+        .set_header("x-10101010", "1")
+        .set_header("x-171717171717171", "1")
+        .set_header("x-6666", "1")
+        .set_header("x-1212121212", "1")
+        .set_header("x-13131313131", "1")
+        .set_header("x-1515151515151", "1")
+        .set_header("x-custom", "ok");
+    let h2_resp: HttpResponse = h2_req.send_async().await.unwrap();
+    assert_eq!(h2_resp.get_status_code(), 200);
+    remove_h2_sender(PoolLookup {
+        is_https: false,
+        host: "127.0.0.1",
+        port: addr.port(),
+        proxy: None,
+        root_fp: 0,
+        sync_timeout_ms: 0,
+    });
+    server.abort();
+}

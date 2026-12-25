@@ -69,6 +69,82 @@ pub(crate) const QPACK_SERVER_NAME: &[u8] = SERVER.as_bytes();
 /// QPACK match key for the response date field.
 pub(crate) const QPACK_DATE_NAME: &[u8] = DATE.as_bytes();
 
+/// QPACK match key for the `cache-control` field.
+pub(crate) const QPACK_CACHE_CONTROL_NAME: &[u8] = CACHE_CONTROL.as_bytes();
+
+/// QPACK match key for the `vary` field.
+pub(crate) const QPACK_VARY_NAME: &[u8] = VARY.as_bytes();
+
+/// QPACK match key for the `x-content-type-options` field.
+pub(crate) const QPACK_X_CONTENT_TYPE_OPTIONS_NAME: &[u8] =
+    STATIC_HDR_X_CONTENT_TYPE_OPTIONS.as_bytes();
+
+/// QPACK match key for the `content-encoding` field.
+pub(crate) const QPACK_CONTENT_ENCODING_NAME: &[u8] = CONTENT_ENCODING.as_bytes();
+
+/// QPACK match key for the `etag` field.
+pub(crate) const QPACK_ETAG_NAME: &[u8] = ETAG.as_bytes();
+
+/// QPACK match key for the `accept-ranges` field.
+pub(crate) const QPACK_ACCEPT_RANGES_NAME: &[u8] = ACCEPT_RANGES.as_bytes();
+
+/// QPACK match key for the `access-control-allow-origin` field.
+pub(crate) const QPACK_ACAO_NAME: &[u8] = ACCESS_CONTROL_ALLOW_ORIGIN.as_bytes();
+
+/// QPACK match key for the `x-frame-options` field.
+pub(crate) const QPACK_X_FRAME_OPTIONS_NAME: &[u8] = STATIC_HDR_X_FRAME_OPTIONS.as_bytes();
+
+/// QPACK match key for `text/css` media type.
+pub(crate) const QPACK_CT_CSS: &[u8] = b"text/css";
+
+/// QPACK match key for `application/javascript` media type.
+pub(crate) const QPACK_CT_JS: &[u8] = b"application/javascript";
+
+/// QPACK match key for `image/png` media type.
+pub(crate) const QPACK_CT_PNG: &[u8] = b"image/png";
+
+/// QPACK match key for `image/jpeg` media type.
+pub(crate) const QPACK_CT_JPEG: &[u8] = b"image/jpeg";
+
+/// QPACK match key for `cache-control: max-age=0` static value.
+pub(crate) const QPACK_CC_MAX_AGE_0: &[u8] = b"max-age=0";
+
+/// QPACK match key for `cache-control: no-cache` static value.
+pub(crate) const QPACK_CC_NO_CACHE: &[u8] = b"no-cache";
+
+/// QPACK match key for `cache-control: no-store` static value.
+pub(crate) const QPACK_CC_NO_STORE: &[u8] = b"no-store";
+
+/// QPACK match key for `cache-control: public, max-age=31536000` static value.
+pub(crate) const QPACK_CC_PUBLIC_YEAR: &[u8] = b"public, max-age=31536000";
+
+/// QPACK match key for `vary: accept-encoding` static value.
+pub(crate) const QPACK_VARY_AE: &[u8] = b"accept-encoding";
+
+/// QPACK match key for `vary: origin` static value.
+pub(crate) const QPACK_VARY_ORIGIN: &[u8] = b"origin";
+
+/// QPACK match key for `x-content-type-options: nosniff` static value.
+pub(crate) const QPACK_NOSNIFF: &[u8] = b"nosniff";
+
+/// QPACK match key for `content-encoding: br` static value.
+pub(crate) const QPACK_CE_BR: &[u8] = b"br";
+
+/// QPACK match key for `content-encoding: gzip` static value.
+pub(crate) const QPACK_CE_GZIP: &[u8] = b"gzip";
+
+/// QPACK match key for `accept-ranges: bytes` static value.
+pub(crate) const QPACK_AR_BYTES: &[u8] = b"bytes";
+
+/// QPACK match key for `access-control-allow-origin: *` static value.
+pub(crate) const QPACK_WILDCARD: &[u8] = b"*";
+
+/// QPACK match key for `x-frame-options: deny` static value.
+pub(crate) const QPACK_XFO_DENY: &[u8] = b"deny";
+
+/// QPACK match key for `x-frame-options: sameorigin` static value.
+pub(crate) const QPACK_XFO_SAMEORIGIN: &[u8] = b"sameorigin";
+
 /// RFC 9204 Appendix A static table entries `(name, value)`.
 pub(crate) const QPACK_STATIC_TABLE: [(&str, &str); 99] = [
     (":authority", ""),

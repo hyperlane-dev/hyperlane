@@ -1,16 +1,31 @@
 use super::*;
 
-/// Returns the current Unix epoch timestamp in milliseconds.
+/// Returns the current Unix epoch timestamp in milliseconds via a monotonic clock anchor.
 ///
 /// # Returns
 ///
 /// - `u64` - Milliseconds since Unix epoch.
-#[inline]
+#[inline(always)]
 pub(crate) fn idempotency_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_millis() as u64)
-        .unwrap_or(0)
+    let anchor: &IdempotencyClockAnchor = IDEMPOTENCY_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_ms: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| {
+                dur.as_secs()
+                    .wrapping_mul(IDEMP_MILLIS_PER_SEC)
+                    .wrapping_add(u64::from(dur.subsec_millis()))
+            })
+            .unwrap_or(0);
+        IdempotencyClockAnchor {
+            instant: Instant::now(),
+            unix_ms,
+        }
+    });
+    let elapsed: Duration = anchor.instant.elapsed();
+    anchor
+        .unix_ms
+        .wrapping_add(elapsed.as_secs().wrapping_mul(IDEMP_MILLIS_PER_SEC))
+        .wrapping_add(u64::from(elapsed.subsec_millis()))
 }
 
 /// Computes the 64-way shard index for `key` using fast inline 8-byte word mixing.
@@ -230,15 +245,21 @@ pub(crate) fn build_storage_key_stack<'a>(
 #[inline(always)]
 pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; DEC_STACK_BUF_LEN]) -> &[u8] {
     let mut pos: usize = DEC_STACK_BUF_LEN;
-    if value == 0 {
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = IDEMP_DIGITS_200[pair];
+        buf[pos + 1] = IDEMP_DIGITS_200[pair + 1];
+    }
+    if value < 10 {
         pos -= 1;
-        buf[pos] = ASCII_ZERO;
+        buf[pos] = ASCII_ZERO + (value as u8);
     } else {
-        while value > 0 {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO + (value % 10) as u8;
-            value /= 10;
-        }
+        let pair: usize = value * 2;
+        pos -= 2;
+        buf[pos] = IDEMP_DIGITS_200[pair];
+        buf[pos + 1] = IDEMP_DIGITS_200[pair + 1];
     }
     &buf[pos..]
 }

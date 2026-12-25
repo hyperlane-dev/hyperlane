@@ -96,3 +96,34 @@ pub(crate) const PUNYCODE_PREFIX: &str = "xn--";
 
 /// Percent byte introducing percent-encoded sequences in URL paths.
 pub(crate) const PERCENT_U8: u8 = b'%';
+
+/// Fast lowercase HTTP URL scheme prefix.
+pub(crate) const FAST_HTTP_PREFIX: &str = "http://";
+
+/// Fast lowercase HTTPS URL scheme prefix.
+pub(crate) const FAST_HTTPS_PREFIX: &str = "https://";
+
+/// Two-digit ASCII decimal lookup table for zero-division fast integer formatting.
+pub(crate) const REQ_DIGITS_200: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+/// Lowercase `accept-encoding` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_ACCEPT_ENCODING: &str = "accept-encoding";
+
+/// Lowercase `cache-control` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_CACHE_CONTROL: &str = "cache-control";
+
+/// Lowercase `origin` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_ORIGIN: &str = "origin";
+
+/// Lowercase `upgrade` hop-by-hop header name stripped on HTTP/2 requests.
+pub(crate) const REQ_HDR_UPGRADE: &str = "upgrade";

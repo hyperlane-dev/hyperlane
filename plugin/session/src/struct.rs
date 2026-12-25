@@ -77,6 +77,14 @@ pub(crate) struct SessionFxHasher {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SessionFxBuildHasher;
 
+/// Monotonic wall-clock anchor avoiding repeated `SystemTime::now()` syscalls per session operation.
+pub(crate) struct SessionClockAnchor {
+    /// Monotonic baseline instant captured at startup.
+    pub(crate) instant: Instant,
+    /// Unix epoch timestamp in seconds captured at `instant`.
+    pub(crate) unix_secs: u64,
+}
+
 /// Cache-line-aligned session shard preventing false sharing between concurrent readers and writers.
 #[repr(align(128))]
 pub(crate) struct SessionShard {

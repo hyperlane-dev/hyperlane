@@ -710,19 +710,21 @@ pub(crate) fn response_header_value<'a>(
 /// # Returns
 ///
 /// - `usize`: The status code, or `0` when the slice is not three digits.
+#[inline(always)]
 pub(crate) fn parse_status_code(status_bytes: &[u8]) -> usize {
     if status_bytes.len() != 3 {
         return 0;
     }
-    let mut result: usize = 0;
-    for &byte in status_bytes {
-        if byte.is_ascii_digit() {
-            result = result * 10 + (byte - ASCII_ZERO) as usize;
-        } else {
-            return 0;
-        }
+    let d0: u8 = status_bytes[0].wrapping_sub(ASCII_ZERO);
+    let d1: u8 = status_bytes[1].wrapping_sub(ASCII_ZERO);
+    let d2: u8 = status_bytes[2].wrapping_sub(ASCII_ZERO);
+    if d0 > 9 {
+        return 0;
     }
-    result
+    if d1 > 9 || d2 > 9 {
+        return 0;
+    }
+    usize::from(d0) * 100 + usize::from(d1) * 10 + usize::from(d2)
 }
 
 /// Calculate the next buffer capacity for growing the response buffer.

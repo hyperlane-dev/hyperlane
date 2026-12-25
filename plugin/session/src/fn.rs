@@ -10,17 +10,26 @@ pub(crate) fn empty_session_values() -> &'static Arc<HashMap<String, String>> {
     EMPTY_SESSION_VALUES.get_or_init(|| Arc::new(HashMap::new()))
 }
 
-/// Returns the current Unix epoch timestamp in seconds.
+/// Returns the current Unix epoch timestamp in seconds via a monotonic clock anchor.
 ///
 /// # Returns
 ///
 /// - `u64` - Seconds since Unix epoch.
-#[inline]
+#[inline(always)]
 pub(crate) fn session_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur: Duration| dur.as_secs())
-        .unwrap_or(0)
+    let anchor: &SessionClockAnchor = SESSION_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_secs: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur: Duration| dur.as_secs())
+            .unwrap_or(0);
+        SessionClockAnchor {
+            instant: Instant::now(),
+            unix_secs,
+        }
+    });
+    anchor
+        .unix_secs
+        .wrapping_add(anchor.instant.elapsed().as_secs())
 }
 
 /// Computes a fast 64-bit FxHash over `bytes` processing 8-byte chunks at a time.
@@ -122,13 +131,14 @@ pub(crate) fn write_hex_u64(word: u64, dst: &mut [u8]) {
     dst[15] = p7[1];
 }
 
-/// Generates an unpredictable 128-bit lowercase hexadecimal session identifier onto a 32-byte stack buffer.
+/// Seeds a per-thread xoroshiro128++ generator once from process entropy and an atomic thread ID.
 ///
 /// # Returns
 ///
-/// - `[u8; 32]` - 32 ASCII lowercase hexadecimal bytes.
-#[inline]
-pub(crate) fn generate_session_id_bytes() -> [u8; 32] {
+/// - `(u64, u64)` - Non-zero 128-bit initial PRNG state.
+#[cold]
+#[inline(never)]
+fn seed_local_session_rng() -> (u64, u64) {
     let seed: u64 = *SESSION_SEED.get_or_init(|| {
         let nanos: u128 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -138,9 +148,50 @@ pub(crate) fn generate_session_id_bytes() -> [u8; 32] {
         let probe: u64 = (&nanos as *const u128) as usize as u64;
         mix64((nanos as u64) ^ pid.rotate_left(23) ^ probe)
     });
-    let seq: u64 = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    let hi: u64 = mix64(seed.wrapping_add(seq.wrapping_mul(SPLITMIX_GAMMA)));
-    let lo: u64 = mix64(hi.wrapping_add(SPLITMIX_GAMMA) ^ seq.rotate_left(31));
+    let tid: u64 = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let s0: u64 = mix64(seed.wrapping_add(tid.wrapping_mul(SPLITMIX_GAMMA))) | 1;
+    let s1: u64 = mix64(s0.wrapping_add(SPLITMIX_GAMMA) ^ tid.rotate_left(31));
+    (s0, s1)
+}
+
+/// Advances a xoroshiro128++ state by one step and returns the next pseudorandom 64-bit word.
+///
+/// # Arguments
+///
+/// - `&mut u64` - First 64-bit state word.
+/// - `&mut u64` - Second 64-bit state word.
+///
+/// # Returns
+///
+/// - `u64` - Next 64-bit pseudorandom word.
+#[inline(always)]
+fn next_session_rng_word(s0: &mut u64, s1: &mut u64) -> u64 {
+    let res: u64 = s0.wrapping_add(*s1).rotate_left(17).wrapping_add(*s0);
+    let t: u64 = *s1 ^ *s0;
+    *s0 = s0.rotate_left(49) ^ t ^ (t << 21);
+    *s1 = t.rotate_left(28);
+    res
+}
+
+/// Generates an unpredictable 128-bit lowercase hexadecimal session identifier onto a 32-byte stack buffer.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 32 ASCII lowercase hexadecimal bytes.
+#[inline]
+pub(crate) fn generate_session_id_bytes() -> [u8; 32] {
+    let (hi, lo): (u64, u64) = LOCAL_SESSION_RNG.with(|cell: &Cell<(u64, u64)>| {
+        let (mut s0, mut s1): (u64, u64) = cell.get();
+        if (s0 | s1) == 0 {
+            let seeded: (u64, u64) = seed_local_session_rng();
+            s0 = seeded.0;
+            s1 = seeded.1;
+        }
+        let hi_word: u64 = next_session_rng_word(&mut s0, &mut s1);
+        let lo_word: u64 = next_session_rng_word(&mut s0, &mut s1);
+        cell.set((s0, s1));
+        (hi_word, lo_word)
+    });
     let mut buf: [u8; 32] = [0u8; 32];
     write_hex_u64(hi, &mut buf[0..16]);
     write_hex_u64(lo, &mut buf[16..32]);

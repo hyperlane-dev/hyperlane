@@ -358,7 +358,9 @@ fn try_parse_fast_grpc_wire(
         *headers = mem::take(recycled_headers);
         headers.clear();
     }
-    headers.reserve(3);
+    if headers.capacity() < 3 {
+        headers.reserve(3);
+    }
     headers.append(
         HeaderName::from_static(CONTENT_TYPE),
         HeaderValue::from_static(STATIC_CT_GRPC),
@@ -586,7 +588,9 @@ pub(crate) fn build_h2_direct_head(
             *headers = mem::take(recycled_headers);
             headers.clear();
         }
-        headers.reserve(2);
+        if headers.capacity() < 2 {
+            headers.reserve(2);
+        }
         let emit_cl: Option<usize> = if is_bodyless {
             if status_code == HttpStatus::ResetContent.code() {
                 Some(0)
@@ -656,7 +660,10 @@ pub(crate) fn build_h2_direct_head(
         *headers = mem::take(recycled_headers);
         headers.clear();
     }
-    headers.reserve(resp_headers.len() + 2);
+    let needed: usize = resp_headers.len() + 2;
+    if headers.capacity() < needed {
+        headers.reserve(needed);
+    }
     let mut has_content_type: bool = false;
     let mut is_event_stream: bool = false;
     for (name, values) in resp_headers {
@@ -797,7 +804,9 @@ pub(crate) fn parse_protocol_response_head(
         *headers = mem::take(recycled_headers);
         headers.clear();
     }
-    headers.reserve(4);
+    if headers.capacity() < 4 {
+        headers.reserve(4);
+    }
     let suppress_body: bool = is_bodyless_status(status_code, is_head);
     let hide_length: bool = hides_entity_length(status_code);
     let mut announced_len: Option<usize> = None;

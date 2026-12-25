@@ -625,34 +625,45 @@ impl CompiledCors {
         };
         let response: &mut Response = ctx.get_mut_response();
         if response.get_headers().is_empty() {
+            let mut batch: [(&str, &str); 7] = [("", ""); 7];
+            let mut batch_len: usize = 0;
             if is_wildcard || is_valid_cors_header_value(allow_origin_str) {
-                response.set_header(ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_str);
+                batch_len += 1;
             }
             if *allow_credentials {
-                response.set_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_CREDENTIALS, HEADER_VALUE_TRUE);
+                batch_len += 1;
             }
             if !methods_header.is_empty() {
-                response.set_header(ACCESS_CONTROL_ALLOW_METHODS, methods_header.as_str());
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_METHODS, methods_header.as_str());
+                batch_len += 1;
             }
             if let Some(fixed_headers) = headers_header {
-                response.set_header(ACCESS_CONTROL_ALLOW_HEADERS, fixed_headers.as_str());
-            } else if let Some(requested) = req_headers
-                && is_valid_cors_header_value(&requested)
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_HEADERS, fixed_headers.as_str());
+                batch_len += 1;
+            } else if let Some(ref requested) = req_headers
+                && is_valid_cors_header_value(requested)
             {
-                response.set_header(ACCESS_CONTROL_ALLOW_HEADERS, requested.as_str());
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_HEADERS, requested.as_str());
+                batch_len += 1;
             }
             if let Some(max_age) = max_age_header {
-                response.set_header(ACCESS_CONTROL_MAX_AGE, max_age.as_str());
+                batch[batch_len] = (ACCESS_CONTROL_MAX_AGE, max_age.as_str());
+                batch_len += 1;
             }
             if wants_private_net {
-                response.set_header(ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK, HEADER_VALUE_TRUE);
+                batch[batch_len] = (ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK, HEADER_VALUE_TRUE);
+                batch_len += 1;
             }
             let preflight_vary: &str = if *vary_origin {
                 VARY_PREFLIGHT_WITH_ORIGIN
             } else {
                 VARY_PREFLIGHT_WITHOUT_ORIGIN
             };
-            response.set_header(VARY, preflight_vary);
+            batch[batch_len] = (VARY, preflight_vary);
+            batch_len += 1;
+            response.set_headers_batch(&batch[..batch_len]);
             response
                 .set_status_code(HttpStatus::NoContent.code())
                 .set_body(&[] as &[u8]);

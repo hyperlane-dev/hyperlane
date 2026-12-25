@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-rbac"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Ultra-fast compiled transitive-DAG 256-bit bitset RBAC and ABAC policy authorization middleware for Hyperlane with O(1) exact and segment-bounded prefix route matching, deny-overrides-allow evaluation, zero-allocation CSV role extraction, zero-future synchronous hot path, prebuilt HTTP/1.1 401/403 wire responses, and 32-stripe cache-line-isolated telemetry."""
+keywords = ["http", "rbac", "abac", "authorization", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

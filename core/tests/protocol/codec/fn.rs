@@ -2209,3 +2209,35 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
     let _: Option<String> = reset_protocol_slot_context(&mut slot_ctx, &mut local_pool);
     assert_eq!(slot_ctx.get_request().get_headers().capacity(), 0);
 }
+
+#[test]
+fn qpack_response_static_table_shortcuts_full_coverage() {
+    let head_cases: &[&[u8]] = &[
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/css\r\ncache-control: max-age=0\r\nvary: accept-encoding\r\nx-content-type-options: nosniff\r\ncontent-encoding: br\r\netag: \"v1\"\r\naccept-ranges: bytes\r\naccess-control-allow-origin: *\r\nx-frame-options: deny\r\nserver: hyperlane\r\ndate: Mon\r\nlocation: /a\r\nset-cookie: a=1\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/javascript\r\ncache-control: no-cache\r\nvary: origin\r\nx-content-type-options: custom\r\ncontent-encoding: gzip\r\naccept-ranges: none\r\naccess-control-allow-origin: https://a.test\r\nx-frame-options: sameorigin\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncache-control: no-store\r\nvary: user-agent\r\ncontent-encoding: zstd\r\nx-frame-options: custom\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: image/jpeg\r\ncache-control: public, max-age=31536000\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncache-control: private\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 12\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-four: 1\r\nx-six6: 1\r\nx-eight8: 1\r\nx-ten10101: 1\r\nx-twelve1212: 1\r\nx-thirteen131: 1\r\nx-fourteen1414: 1\r\nx-fifteen151515: 1\r\nx-sixteen1616161: 1\r\nx-twentytwo22222222222: 1\r\nx-twentyseven27272727272727: 1\r\n\r\n",
+    ];
+    for head in head_cases {
+        let mut out: Vec<u8> = Vec::new();
+        let meta: H3EncodedResponseMeta = encode_h3_response_head(head, false, &mut out).unwrap();
+        assert!(!out.is_empty());
+        assert!(!meta.suppress_body);
+    }
+    let mut resp_with_hdr: Response = Response::default();
+    resp_with_hdr
+        .set_status_code(HttpStatus::Ok.code())
+        .set_header("x-test", "1")
+        .set_body(b"ok".as_slice());
+    let mut big_recycled: HeaderMap = HeaderMap::with_capacity(8);
+    let parsed_h2: ParsedProtocolHead =
+        build_h2_direct_head(&resp_with_hdr, false, false, &mut big_recycled)
+            .unwrap()
+            .unwrap();
+    assert_eq!(parsed_h2.announced_len, Some(2));
+}
