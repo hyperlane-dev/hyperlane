@@ -21,6 +21,7 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#type::*};
 pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
+    array::from_fn,
     cmp::Reverse,
     fmt::{self, Debug, Formatter},
     sync::{

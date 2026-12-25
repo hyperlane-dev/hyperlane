@@ -230,6 +230,68 @@ impl CoalescedPayload {
     }
 }
 
+/// Default construction for [`DedupMetrics`].
+impl Default for DedupMetrics {
+    /// Allocates 32 zero-initialized cache-line-aligned telemetry stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Zero-initialized sharded telemetry state.
+    fn default() -> Self {
+        Self {
+            active_flights: AtomicUsize::new(0),
+            stripes: Box::new(from_fn(|_: usize| DedupMetricStripe::default())),
+        }
+    }
+}
+
+/// Inherent helpers for [`DedupMetrics`].
+impl DedupMetrics {
+    /// Returns the calling thread's dedicated telemetry counter stripe.
+    ///
+    /// # Returns
+    ///
+    /// - `&DedupMetricStripe` - Cache-line-isolated stripe.
+    #[inline(always)]
+    pub(crate) fn stripe(&self) -> &DedupMetricStripe {
+        let Self { stripes, .. } = self;
+        &stripes[current_dedup_stripe()]
+    }
+
+    /// Aggregates all 32 per-thread stripes into a consistent [`DedupMetricsSnapshot`].
+    ///
+    /// # Returns
+    ///
+    /// - `DedupMetricsSnapshot` - Aggregated point-in-time metrics snapshot.
+    #[inline]
+    pub(crate) fn snapshot(&self) -> DedupMetricsSnapshot {
+        let Self {
+            active_flights,
+            stripes,
+        } = self;
+        let mut leaders_total: u64 = 0;
+        let mut coalesced_total: u64 = 0;
+        let mut bypassed_total: u64 = 0;
+        let mut timed_out_total: u64 = 0;
+        let mut aborted_total: u64 = 0;
+        for stripe in stripes.iter() {
+            leaders_total += stripe.leaders_total.load(Ordering::Relaxed);
+            coalesced_total += stripe.coalesced_total.load(Ordering::Relaxed);
+            bypassed_total += stripe.bypassed_total.load(Ordering::Relaxed);
+            timed_out_total += stripe.timed_out_total.load(Ordering::Relaxed);
+            aborted_total += stripe.aborted_total.load(Ordering::Relaxed);
+        }
+        DedupMetricsSnapshot {
+            leaders_total,
+            coalesced_total,
+            bypassed_total,
+            timed_out_total,
+            aborted_total,
+            active_flights: active_flights.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Inherent completion helpers for [`DedupLeaderGuard`].
 impl DedupLeaderGuard {
     /// Removes this leader flight from its shard table and marks the guard finished.
@@ -287,7 +349,11 @@ impl DedupLeaderGuard {
     pub(crate) fn publish_detached(self, outcome: DedupOutcome) {
         let Self { engine, flight, .. } = &self;
         if matches!(outcome, DedupOutcome::Aborted) {
-            engine.metrics.aborted_total.fetch_add(1, Ordering::Relaxed);
+            engine
+                .metrics
+                .stripe()
+                .aborted_total
+                .fetch_add(1, Ordering::Relaxed);
         }
         let _: Result<(), DedupOutcome> = flight.outcome.set(outcome);
         flight.notify.notify_waiters();
@@ -337,7 +403,11 @@ impl Drop for DedupLeaderGuard {
                 .active_flights
                 .fetch_sub(1, Ordering::Relaxed);
         }
-        engine.metrics.aborted_total.fetch_add(1, Ordering::Relaxed);
+        engine
+            .metrics
+            .stripe()
+            .aborted_total
+            .fetch_add(1, Ordering::Relaxed);
         let _: Result<(), DedupOutcome> = flight.outcome.set(DedupOutcome::Aborted);
         flight.notify.notify_waiters();
     }
@@ -428,15 +498,7 @@ impl DedupEngine {
     #[inline]
     pub fn metrics(&self) -> DedupMetricsSnapshot {
         let Self { inner } = self;
-        let metrics: &DedupMetrics = &inner.metrics;
-        DedupMetricsSnapshot {
-            leaders_total: metrics.leaders_total.load(Ordering::Relaxed),
-            coalesced_total: metrics.coalesced_total.load(Ordering::Relaxed),
-            bypassed_total: metrics.bypassed_total.load(Ordering::Relaxed),
-            timed_out_total: metrics.timed_out_total.load(Ordering::Relaxed),
-            aborted_total: metrics.aborted_total.load(Ordering::Relaxed),
-            active_flights: metrics.active_flights.load(Ordering::Relaxed),
-        }
+        inner.metrics.snapshot()
     }
 
     /// Checks whether `path` is excluded by configured exact paths or segment-bounded prefixes.
@@ -594,7 +656,11 @@ impl DedupEngine {
     pub async fn handle_request(&self, stream: &mut Stream, ctx: &mut Context) -> Status {
         let Self { inner } = self;
         let Some(key) = self.derive_key(ctx.get_request()) else {
-            inner.metrics.bypassed_total.fetch_add(1, Ordering::Relaxed);
+            inner
+                .metrics
+                .stripe()
+                .bypassed_total
+                .fetch_add(1, Ordering::Relaxed);
             mark_bypassed(ctx);
             return Status::Continue;
         };
@@ -609,7 +675,11 @@ impl DedupEngine {
                 let current: usize = inner.metrics.active_flights.load(Ordering::Relaxed);
                 if current >= max_flights {
                     drop(map);
-                    inner.metrics.bypassed_total.fetch_add(1, Ordering::Relaxed);
+                    inner
+                        .metrics
+                        .stripe()
+                        .bypassed_total
+                        .fetch_add(1, Ordering::Relaxed);
                     mark_bypassed(ctx);
                     return Status::Continue;
                 }
@@ -619,7 +689,11 @@ impl DedupEngine {
                 });
                 let _: Option<Arc<DedupFlight>> = map.insert(key.clone(), Arc::clone(&created));
                 inner.metrics.active_flights.fetch_add(1, Ordering::Relaxed);
-                inner.metrics.leaders_total.fetch_add(1, Ordering::Relaxed);
+                inner
+                    .metrics
+                    .stripe()
+                    .leaders_total
+                    .fetch_add(1, Ordering::Relaxed);
                 put_leader_guard(
                     ctx,
                     DedupLeaderGuard {
@@ -651,19 +725,25 @@ impl DedupEngine {
             Some(DedupOutcome::Completed(payload)) => {
                 inner
                     .metrics
+                    .stripe()
                     .coalesced_total
                     .fetch_add(1, Ordering::Relaxed);
                 self.send_coalesced_response(stream, ctx, &payload).await;
                 Status::Reject
             }
             Some(DedupOutcome::Aborted) => {
-                inner.metrics.bypassed_total.fetch_add(1, Ordering::Relaxed);
+                inner
+                    .metrics
+                    .stripe()
+                    .bypassed_total
+                    .fetch_add(1, Ordering::Relaxed);
                 mark_bypassed(ctx);
                 Status::Continue
             }
             None => {
                 inner
                     .metrics
+                    .stripe()
                     .timed_out_total
                     .fetch_add(1, Ordering::Relaxed);
                 mark_bypassed(ctx);

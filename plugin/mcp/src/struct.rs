@@ -169,7 +169,7 @@ pub(crate) struct McpPromptsListResult<'a> {
 }
 
 /// Cache-line padded session shard preventing false sharing across concurrent sessions.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct McpSessionShard {
     /// Read-write guarded per-shard map of active 128-bit session tokens to creation timestamps.
     pub(crate) map: RwLock<HashMapXxHash3_64<u128, Instant>>,

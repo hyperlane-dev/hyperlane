@@ -80,7 +80,7 @@ pub(crate) struct RateLimitShard {
 }
 
 /// Lock-free atomic state for one partition key inside [`ShardedRateLimiter`], cache-line padded.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct BucketEntry {
     /// GCRA theoretical arrival time (ns) or fixed-window packed `(window_id, count)` / window index.
     pub(crate) primary: AtomicU64,

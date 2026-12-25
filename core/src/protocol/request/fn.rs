@@ -431,11 +431,24 @@ pub(crate) fn stage_new_protocol_header(
     key: &str,
     value: &str,
 ) {
-    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = local_pool
-        .pop()
-        .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-    pooled_key.clear();
-    pooled_key.push_str(key);
+    let key_bytes: &[u8] = key.as_bytes();
+    let mut matched_key: bool = false;
+    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) = if let Some(pos) =
+        local_pool
+            .iter()
+            .rposition(|entry: &(String, VecDeque<String>)| entry.0.as_bytes() == key_bytes)
+    {
+        matched_key = true;
+        local_pool.swap_remove(pos)
+    } else {
+        local_pool
+            .pop()
+            .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
+    };
+    if !matched_key {
+        pooled_key.clear();
+        pooled_key.push_str(key);
+    }
     write_single_protocol_value(&mut pooled_values, value);
     if *new_len < new_stack.len() {
         new_stack[*new_len] = Some((pooled_key, pooled_values));
@@ -888,6 +901,9 @@ pub(crate) fn fill_request_querys_from_pool(
     querys: &mut RequestQuerys,
     pool: &mut Vec<(String, VecDeque<String>)>,
 ) {
+    if querys.capacity() == 0 {
+        querys.reserve(4);
+    }
     let mut seen_mask: u64 = if querys.is_empty() { 0 } else { u64::MAX };
     let mut param_count: usize = 0;
     for pair in query.split(AND) {

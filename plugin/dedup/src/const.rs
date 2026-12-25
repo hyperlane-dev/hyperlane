@@ -22,6 +22,9 @@ pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
 /// Number of cache-line-aligned singleflight shards (power of two).
 pub(crate) const DEDUP_SHARD_COUNT: usize = 64;
 
+/// Number of cache-line-aligned telemetry stripes eliminating cross-core counter false sharing.
+pub(crate) const DEDUP_METRIC_STRIPES: usize = 32;
+
 /// Bitmask mapping a 64-bit hash to one of `DEDUP_SHARD_COUNT` shards.
 pub(crate) const DEDUP_SHARD_MASK: usize = DEDUP_SHARD_COUNT - 1;
 

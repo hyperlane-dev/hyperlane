@@ -439,7 +439,7 @@ impl CompiledBreaker {
                 opened_at_ms: AtomicU64::new(0),
                 half_open_in_flight: AtomicU32::new(0),
                 half_open_successes: AtomicU32::new(0),
-                rejected_count: AtomicU64::new(0),
+                rejected_stripes: Box::new(from_fn(|_: usize| BreakerRejectStripe::default())),
                 tripped_count: AtomicU64::new(0),
             },
             buckets,
@@ -692,8 +692,8 @@ impl CompiledBreaker {
                 if live_state == STATE_CLOSED {
                     return Some(BreakerPermit::Closed { slot_idx });
                 }
-                breaker
-                    .counters
+                breaker.counters.rejected_stripes
+                    [current_thread_stripe() & (WINDOW_MAX_STRIPES - 1)]
                     .rejected_count
                     .fetch_add(1, Ordering::Relaxed);
                 None
@@ -723,8 +723,8 @@ impl CompiledBreaker {
             let now_ms: u64 = breaker.now_ms();
             let opened: u64 = breaker.counters.opened_at_ms.load(Ordering::Acquire);
             if now_ms.saturating_sub(opened) < breaker.rule.get_open_duration_ms() {
-                breaker
-                    .counters
+                breaker.counters.rejected_stripes
+                    [current_thread_stripe() & (WINDOW_MAX_STRIPES - 1)]
                     .rejected_count
                     .fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -833,11 +833,15 @@ impl CompiledBreaker {
         let current_slot: u64 = self.current_slot_fast();
         let (window_total, window_failures): (u64, u64) =
             self.read_window_totals_for_slot(current_slot);
+        let mut rejected_count: u64 = 0;
+        for stripe in counters.rejected_stripes.iter() {
+            rejected_count += stripe.rejected_count.load(Ordering::Relaxed);
+        }
         BreakerSnapshot {
             state: decode_state(state.load(Ordering::Acquire)),
             window_total,
             window_failures,
-            rejected_count: counters.rejected_count.load(Ordering::Acquire),
+            rejected_count,
             tripped_count: counters.tripped_count.load(Ordering::Acquire),
             half_open_in_flight: counters.half_open_in_flight.load(Ordering::Acquire),
         }

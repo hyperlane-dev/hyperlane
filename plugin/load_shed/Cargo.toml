@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-load-shed"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Ultra-fast CoDel (Controlled Delay) and priority-aware deterministic RED adaptive load shedding middleware for Hyperlane with lock-free sojourn-time control, priority-class progressive shedding, RAII drop-safe tickets, prebuilt HTTP/1.1 503 wire responses, and 32-stripe cache-line-isolated telemetry."""
+keywords = ["http", "load-shedding", "codel", "red", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

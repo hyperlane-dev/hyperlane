@@ -125,7 +125,7 @@ pub(crate) struct AstCacheShardState {
 }
 
 /// Cache-line-padded shard storing bounded parsed GraphQL AST templates.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct AstCacheShard {
     /// Read-write lock guarding this shard's parsed query cache.
     pub(crate) state: RwLock<AstCacheShardState>,

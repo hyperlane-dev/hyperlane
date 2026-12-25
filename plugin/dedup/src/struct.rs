@@ -76,22 +76,30 @@ pub struct DedupMetricsSnapshot {
     pub(crate) active_flights: usize,
 }
 
-/// Cache-line-aligned lock-free atomic telemetry counters for [`DedupEngine`].
+/// Single cache-line-aligned per-thread telemetry stripe for [`DedupMetrics`].
 #[repr(align(128))]
 #[derive(Debug, Default)]
-pub(crate) struct DedupMetrics {
-    /// Total leader executions started.
+pub(crate) struct DedupMetricStripe {
+    /// Total leader executions started on this stripe.
     pub(crate) leaders_total: AtomicU64,
-    /// Total follower requests coalesced.
+    /// Total follower requests coalesced on this stripe.
     pub(crate) coalesced_total: AtomicU64,
-    /// Total bypassed requests.
+    /// Total bypassed requests recorded on this stripe.
     pub(crate) bypassed_total: AtomicU64,
-    /// Total timed-out followers.
+    /// Total timed-out followers recorded on this stripe.
     pub(crate) timed_out_total: AtomicU64,
-    /// Total aborted leader flights.
+    /// Total aborted leader flights recorded on this stripe.
     pub(crate) aborted_total: AtomicU64,
-    /// Current active leader flights across all shards.
+}
+
+/// 32-way sharded cache-line-aligned lock-free atomic telemetry counters for [`DedupEngine`].
+#[repr(align(128))]
+#[derive(Debug)]
+pub(crate) struct DedupMetrics {
+    /// Current active leader flights across all shards (isolated on its own 128B cache line).
     pub(crate) active_flights: AtomicUsize,
+    /// Per-thread monotonic counter stripes summed lazily during [`DedupEngine::metrics`].
+    pub(crate) stripes: Box<[DedupMetricStripe; DEDUP_METRIC_STRIPES]>,
 }
 
 /// Single-flight coordination cell shared between one leader and all concurrent followers.

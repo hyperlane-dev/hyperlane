@@ -8,7 +8,7 @@ pub(crate) struct FnvHasher {
 }
 
 /// Cache-line-aligned topic registry shard preventing cross-thread false sharing.
-#[repr(align(64))]
+#[repr(align(128))]
 pub(crate) struct TopicShard {
     /// Per-shard read-write lock guarding topic brokers.
     pub(crate) map: RwLock<FnvHashMap<String, Arc<TopicBroker>>>,
