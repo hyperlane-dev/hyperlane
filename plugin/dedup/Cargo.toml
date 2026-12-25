@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-dedup"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """A 64-way cache-line-sharded singleflight HTTP request coalescing plugin for the Hyperlane framework that collapses concurrent identical in-flight GET and HEAD requests into one leader execution with lock-free OnceLock response broadcast, bounded active flights, timeout and panic recovery, prebuilt HTTP/1.1 wire sharing, and atomic telemetry."""
+keywords = ["http", "singleflight", "coalescing", "dedup", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

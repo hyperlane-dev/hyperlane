@@ -430,12 +430,17 @@ impl H3StreamGuard {
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
             .is_some_and(|transport: &mut H3DirectTransport| {
-                transport.state.finished && !transport.state.failed
+                if transport.state.finished && !transport.state.failed {
+                    transport.state.release();
+                    true
+                } else {
+                    false
+                }
             });
         if !already_finished {
             let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
+            Self::release_transport(stream);
         }
-        Self::release_transport(stream);
         stream.set_closed(false);
     }
 

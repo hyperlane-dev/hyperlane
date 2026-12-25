@@ -32,6 +32,7 @@ pub(crate) struct TlsTransport<T = TcpStream> {
 }
 
 /// Shared immutable server state owned once per listener and cloned via a single `Arc`.
+#[repr(align(64))]
 pub(crate) struct ConnectionShared {
     /// The server whose pipeline serves each request.
     pub(crate) server: Server,

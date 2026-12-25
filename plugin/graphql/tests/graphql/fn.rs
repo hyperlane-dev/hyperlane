@@ -286,7 +286,15 @@ fn test_graphql_execution_projection_http_and_ast_cache_edges() {
         let _: Arc<CachedOperation> = plugin.ast_cache.get_or_parse(&q, 4, 4).unwrap();
     }
     let race_cache: Arc<GraphqlAstCache> = Arc::new(GraphqlAstCache::new());
-    for round in 0..16usize {
+    let dup_query: &str = "{ dup: scalar }";
+    let dup_shard: usize = graphql_query_shard_index(dup_query);
+    let first_ast: Arc<CachedOperation> = race_cache.get_or_parse(dup_query, 8, 128).unwrap();
+    let dup_parsed: Arc<CachedOperation> =
+        Arc::new(parse_cached_graphql_document(dup_query, 8, 128).unwrap());
+    let winner_ast: Arc<CachedOperation> =
+        race_cache.insert_cached_operation(dup_shard, dup_query, dup_parsed);
+    assert!(Arc::ptr_eq(&first_ast, &winner_ast));
+    for round in 0..4usize {
         let mut big_query: String = String::from("{ ");
         for f in 0..60usize {
             big_query.push_str(&format!("a{round}_{f}: scalar "));

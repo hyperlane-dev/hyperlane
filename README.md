@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 41 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 42 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 41 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 41 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 42 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["41 Opt-In Plugins\nAuth · Cache · CORS · Gateway · GraphQL · gRPC · OpenAPI · Rate Limit · WAF ..."]
+    App --> Plugins["42 Opt-In Plugins\nAuth · Cache · CORS · Dedup · Gateway · GraphQL · gRPC · OpenAPI · Rate Limit · WAF ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -155,7 +155,7 @@ All 49 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (41)
+### Opt-In Plugin Ecosystem (42)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -170,6 +170,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-compression`](./plugin/compression/README.md)         | `plugin/compression/`     | Full-duplex bounded request decompression (`br`/`gzip`/`deflate`) and `Accept-Encoding` response negotiation        |
 | [`hyperlane-plugin-concurrency`](./plugin/concurrency/README.md)         | `plugin/concurrency/`     | Lock-free atomic global & per-prefix in-flight concurrency limiter, RAII `Context` permits, load shedding `503`     |
 | [`hyperlane-plugin-cors`](./plugin/cors/README.md)                       | `plugin/cors/`            | Precompiled zero-alloc CORS headers, origin policies, preflight `OPTIONS`, `Vary` merging                           |
+| [`hyperlane-plugin-dedup`](./plugin/dedup/README.md)                     | `plugin/dedup/`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt H1.1 wire & RAII guard |
 | [`hyperlane-plugin-env`](./plugin/env/README.md)                         | `plugin/env/`             | Zero-dep `.env` parser, layered typed config loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig`         |
 | [`hyperlane-plugin-etag`](./plugin/etag/README.md)                       | `plugin/etag/`            | Automatic strong/weak `XxHash3_64` ETag, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) concurrency        |
 | [`hyperlane-plugin-gateway`](./plugin/gateway/README.md)                 | `plugin/gateway/`         | Reverse proxy & API gateway over pooled `http-request` with balancing, circuit breaker, GCRA limiter                |

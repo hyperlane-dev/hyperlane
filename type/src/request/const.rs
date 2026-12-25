@@ -1,10 +1,10 @@
 use super::*;
 
-/// Wire bytes for the GET request method.
-pub(crate) const WIRE_METHOD_GET: &[u8] = GET.as_bytes();
+/// Wire bytes for the GET request method followed by its space delimiter.
+pub(crate) const WIRE_METHOD_GET_SP: &[u8; 4] = b"GET ";
 
-/// Wire bytes for the POST request method.
-pub(crate) const WIRE_METHOD_POST: &[u8] = POST.as_bytes();
+/// Wire bytes for the POST request method followed by its space delimiter.
+pub(crate) const WIRE_METHOD_POST_SP: &[u8; 5] = b"POST ";
 
 /// Wire bytes for the PUT request method.
 pub(crate) const WIRE_METHOD_PUT: &[u8] = PUT.as_bytes();
@@ -188,10 +188,13 @@ pub(crate) const HTTP_HOST_REG_NAME_TABLE: [bool; 256] = {
 };
 
 /// Broadcast `0x01` byte pattern used for 8-byte SWAR zero-byte detection.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// Broadcast `0x80` byte pattern used for 8-byte SWAR high-bit masks.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// Broadcast `0x20` byte pattern used for 8-byte SWAR printable-ASCII lower-bound checks.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;

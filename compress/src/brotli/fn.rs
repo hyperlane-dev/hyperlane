@@ -89,6 +89,10 @@ pub(crate) fn noop_metablock_cb(
 ///
 /// - `bool` - `true` when compression succeeded; `false` on error.
 fn encode_into_with_quality(data: &[u8], quality: u32, out: &mut Vec<u8>) -> bool {
+    let reserve_hint: usize = (data.len() >> 1).max(64);
+    if out.capacity() - out.len() < reserve_hint {
+        out.reserve(reserve_hint);
+    }
     let lgwin: u32 = data
         .len()
         .saturating_add(BROTLI_WINDOW_GAP)

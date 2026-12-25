@@ -210,6 +210,44 @@ impl GraphqlAstCache {
         Self { shards }
     }
 
+    /// Inserts a parsed operation into `shard_idx`, returning any entry already cached under `query`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Target shard index.
+    /// - `&str` - Raw GraphQL query document text.
+    /// - `Arc<CachedOperation>` - Newly parsed operation template.
+    ///
+    /// # Returns
+    ///
+    /// - `Arc<CachedOperation>` - Existing cached entry if another caller won the race, else `parsed`.
+    #[inline]
+    pub(crate) fn insert_cached_operation(
+        &self,
+        shard_idx: usize,
+        query: &str,
+        parsed: Arc<CachedOperation>,
+    ) -> Arc<CachedOperation> {
+        let Self { shards } = self;
+        let shard: &AstCacheShard = &shards[shard_idx];
+        if let Ok(mut guard) = shard.state.write() {
+            let state: &mut RwLockWriteGuard<'_, AstCacheShardState> = &mut guard;
+            let AstCacheShardState { map, order } = &mut **state;
+            if let Some(existing) = map.get(query) {
+                return Arc::clone(existing);
+            }
+            if map.len() >= GRAPHQL_AST_SHARD_MAX_ENTRIES {
+                for evict_key in order.drain(..1) {
+                    let _: Option<Arc<CachedOperation>> = map.remove(&evict_key);
+                }
+            }
+            let key: String = query.to_owned();
+            order.push_back(key.clone());
+            let _: Option<Arc<CachedOperation>> = map.insert(key, Arc::clone(&parsed));
+        }
+        parsed
+    }
+
     /// Looks up a cached parsed operation template or parses and inserts it on miss.
     ///
     /// # Arguments
@@ -239,22 +277,7 @@ impl GraphqlAstCache {
         }
         let parsed: Arc<CachedOperation> =
             Arc::new(parse_cached_graphql_document(query, max_depth, max_fields)?);
-        if let Ok(mut guard) = shard.state.write() {
-            let state: &mut RwLockWriteGuard<'_, AstCacheShardState> = &mut guard;
-            let AstCacheShardState { map, order } = &mut **state;
-            if let Some(existing) = map.get(query) {
-                return Ok(Arc::clone(existing));
-            }
-            if map.len() >= GRAPHQL_AST_SHARD_MAX_ENTRIES {
-                for evict_key in order.drain(..1) {
-                    let _: Option<Arc<CachedOperation>> = map.remove(&evict_key);
-                }
-            }
-            let key: String = query.to_owned();
-            order.push_back(key.clone());
-            let _: Option<Arc<CachedOperation>> = map.insert(key, Arc::clone(&parsed));
-        }
-        Ok(parsed)
+        Ok(self.insert_cached_operation(shard_idx, query, parsed))
     }
 }
 

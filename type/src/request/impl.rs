@@ -584,40 +584,40 @@ impl Request {
                 HttpStatus::BadRequest,
             ));
         }
-        let (method, path_start): (Method, usize) =
-            if len >= 4 && &bytes[..3] == WIRE_METHOD_GET && bytes[3] == SPACE_U8 {
-                (Method::Get, 4)
-            } else if len >= 5 && &bytes[..4] == WIRE_METHOD_POST && bytes[4] == SPACE_U8 {
-                (Method::Post, 5)
-            } else {
-                let Some(first_sp) = bytes.iter().position(|byte: &u8| *byte == SPACE_U8) else {
-                    return Err(RequestError::HttpRequestPartsInsufficient(
-                        HttpStatus::BadRequest,
-                    ));
-                };
-                let method_bytes: &[u8] = &bytes[..first_sp];
-                let parsed_method: Method = match method_bytes {
-                    WIRE_METHOD_PUT => Method::Put,
-                    WIRE_METHOD_DELETE => Method::Delete,
-                    WIRE_METHOD_HEAD => Method::Head,
-                    WIRE_METHOD_OPTIONS => Method::Options,
-                    WIRE_METHOD_PATCH => Method::Patch,
-                    WIRE_METHOD_CONNECT => Method::Connect,
-                    WIRE_METHOD_TRACE => Method::Trace,
-                    _ => {
-                        if !method_bytes
-                            .iter()
-                            .all(|byte: &u8| HTTP_HEADER_TOKEN_TABLE[*byte as usize])
-                        {
-                            return Err(RequestError::HttpRequestPartsInsufficient(
-                                HttpStatus::BadRequest,
-                            ));
-                        }
-                        Method::Unknown(raw[..first_sp].to_owned())
-                    }
-                };
-                (parsed_method, first_sp + 1)
+        let (method, path_start): (Method, usize) = if len >= 4 && bytes[..4] == *WIRE_METHOD_GET_SP
+        {
+            (Method::Get, 4)
+        } else if len >= 5 && bytes[..5] == *WIRE_METHOD_POST_SP {
+            (Method::Post, 5)
+        } else {
+            let Some(first_sp) = bytes.iter().position(|byte: &u8| *byte == SPACE_U8) else {
+                return Err(RequestError::HttpRequestPartsInsufficient(
+                    HttpStatus::BadRequest,
+                ));
             };
+            let method_bytes: &[u8] = &bytes[..first_sp];
+            let parsed_method: Method = match method_bytes {
+                WIRE_METHOD_PUT => Method::Put,
+                WIRE_METHOD_DELETE => Method::Delete,
+                WIRE_METHOD_HEAD => Method::Head,
+                WIRE_METHOD_OPTIONS => Method::Options,
+                WIRE_METHOD_PATCH => Method::Patch,
+                WIRE_METHOD_CONNECT => Method::Connect,
+                WIRE_METHOD_TRACE => Method::Trace,
+                _ => {
+                    if !method_bytes
+                        .iter()
+                        .all(|byte: &u8| HTTP_HEADER_TOKEN_TABLE[*byte as usize])
+                    {
+                        return Err(RequestError::HttpRequestPartsInsufficient(
+                            HttpStatus::BadRequest,
+                        ));
+                    }
+                    Method::Unknown(raw[..first_sp].to_owned())
+                }
+            };
+            (parsed_method, first_sp + 1)
+        };
         let rest: &[u8] = &bytes[path_start..];
         let mut rel_second_sp: usize = rest.len();
         let mut query_index: Option<usize> = None;
@@ -1150,26 +1150,8 @@ impl Request {
             }
             header_count += 1;
             Self::check_http_header_count(header_count, max_header_count)?;
-            let mut colon_pos: usize = raw_line.len();
-            let mut has_upper: bool = false;
-            for (scan_idx, &byte) in raw_line.iter().enumerate() {
-                let lowered: u8 = HTTP_HEADER_TOKEN_LOWER_TABLE[byte as usize];
-                if lowered == 0 {
-                    if byte == COLON_U8 {
-                        colon_pos = scan_idx;
-                        break;
-                    }
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                if scan_idx < STACK_HEADER_KEY_LIMIT {
-                    lower_buf[scan_idx].write(lowered);
-                } else if lowered != byte {
-                    has_upper = true;
-                }
-            }
-            if colon_pos == 0 || colon_pos == raw_line.len() {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
+            let (colon_pos, has_upper): (usize, bool) =
+                r#fn::scan_header_name_lower(raw_line, &mut lower_buf)?;
             if colon_pos > max_header_key_size {
                 return Err(RequestError::HeaderKeyTooLong(
                     HttpStatus::RequestHeaderFieldsTooLarge,

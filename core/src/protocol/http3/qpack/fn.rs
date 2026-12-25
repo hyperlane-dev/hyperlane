@@ -1115,21 +1115,28 @@ pub(crate) fn try_encode_fast_h3_200_wire(
     }
     let digits: &[u8] = &rest[..digits_len];
     let body_start: usize = prefix_len + digits_len + FAST_PROTOCOL_DEFAULT_SUFFIX.len();
-    let block_len: usize = if digits == b"0" { 5 } else { 6 + digits_len };
-    out.reserve(2 + block_len);
-    out.push(H3_FRAME_HEADERS as u8);
-    out.push(block_len as u8);
-    out.push(0x00);
-    out.push(0x00);
-    out.push(0xC0 | 25);
-    if digits == b"0" {
-        out.push(0xC0 | 4);
-    } else {
-        out.push(0x50 | 4);
-        out.push(digits_len as u8);
-        out.extend_from_slice(digits);
+    let is_zero: bool = digits == b"0";
+    let block_len: usize = if is_zero { 5 } else { 6 + digits_len };
+    let total: usize = 2 + block_len;
+    let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total);
+    // SAFETY: `writer` reserved exact `total == 2 + block_len` bytes matching all writes below.
+    unsafe {
+        writer.write_bytes_unchecked(&[
+            H3_FRAME_HEADERS as u8,
+            block_len as u8,
+            0x00,
+            0x00,
+            0xC0 | 25,
+        ]);
+        if is_zero {
+            writer.write_bytes_unchecked(&[0xC4, 0xF4]);
+        } else {
+            writer.write_bytes_unchecked(&[0x50 | 4, digits_len as u8]);
+            writer.write_bytes_unchecked(digits);
+            writer.write_byte_unchecked(0xC0 | 52);
+        }
     }
-    out.push(0xC0 | 52);
+    let _: usize = writer.finish();
     Some((
         H3EncodedResponseMeta {
             announced_len: if is_head { None } else { Some(length) },
@@ -1231,20 +1238,26 @@ pub(crate) fn encode_h3_response_direct(
         let mut digits_buf: [u8; B_20] = [0; B_20];
         let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
         let block_len: usize = if body_len == 0 { 5 } else { 6 + digits.len() };
-        out.reserve(2 + block_len);
-        out.push(H3_FRAME_HEADERS as u8);
-        out.push(block_len as u8);
-        out.push(0x00);
-        out.push(0x00);
-        out.push(0xC0 | 25);
-        if body_len == 0 {
-            out.push(0xC0 | 4);
-        } else {
-            out.push(0x50 | 4);
-            out.push(digits.len() as u8);
-            out.extend_from_slice(digits);
+        let total: usize = 2 + block_len;
+        let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total);
+        // SAFETY: `writer` reserved exact `total == 2 + block_len` bytes matching all writes below.
+        unsafe {
+            writer.write_bytes_unchecked(&[
+                H3_FRAME_HEADERS as u8,
+                block_len as u8,
+                0x00,
+                0x00,
+                0xC0 | 25,
+            ]);
+            if body_len == 0 {
+                writer.write_bytes_unchecked(&[0xC4, 0xF4]);
+            } else {
+                writer.write_bytes_unchecked(&[0x50 | 4, digits.len() as u8]);
+                writer.write_bytes_unchecked(digits);
+                writer.write_byte_unchecked(0xC0 | 52);
+            }
         }
-        out.push(0xC0 | 52);
+        let _: usize = writer.finish();
         return Some(Ok(H3EncodedResponseMeta {
             announced_len: if suppress_body { None } else { Some(body_len) },
             suppress_body,

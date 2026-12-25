@@ -102,38 +102,34 @@ fn try_parse_response_op(meta: &Meta) -> Option<ResponseOp> {
         }
         Meta::List(meta_list) => {
             let ident: &Ident = meta_list.path.get_ident()?;
-            let name: String = ident.to_string();
-            match name.as_str() {
-                INJECTABLE_MACRO_NAME_RESPONSE_STATUS_CODE => {
-                    parse2::<Expr>(meta_list.tokens.clone())
-                        .ok()
-                        .map(ResponseOp::StatusCode)
-                }
-                INJECTABLE_MACRO_NAME_RESPONSE_REASON_PHRASE => {
-                    parse2::<Expr>(meta_list.tokens.clone())
-                        .ok()
-                        .map(ResponseOp::ReasonPhrase)
-                }
-                INJECTABLE_MACRO_NAME_RESPONSE_VERSION => parse2::<Expr>(meta_list.tokens.clone())
+            if ident == INJECTABLE_MACRO_NAME_RESPONSE_STATUS_CODE {
+                parse2::<Expr>(meta_list.tokens.clone())
                     .ok()
-                    .map(ResponseOp::Version),
-                INJECTABLE_MACRO_NAME_RESPONSE_BODY => {
-                    parse2::<ResponseBodyData>(meta_list.tokens.clone())
-                        .ok()
-                        .map(|data: ResponseBodyData| ResponseOp::Body(data.body))
-                }
-                INJECTABLE_MACRO_NAME_RESPONSE_HEADER => {
-                    let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
-                    match header_data.operation {
-                        HeaderOperation::Set => {
-                            Some(ResponseOp::HeaderSet(header_data.key, header_data.value))
-                        }
-                        HeaderOperation::Add => {
-                            Some(ResponseOp::HeaderAdd(header_data.key, header_data.value))
-                        }
+                    .map(ResponseOp::StatusCode)
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_REASON_PHRASE {
+                parse2::<Expr>(meta_list.tokens.clone())
+                    .ok()
+                    .map(ResponseOp::ReasonPhrase)
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_VERSION {
+                parse2::<Expr>(meta_list.tokens.clone())
+                    .ok()
+                    .map(ResponseOp::Version)
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_BODY {
+                parse2::<ResponseBodyData>(meta_list.tokens.clone())
+                    .ok()
+                    .map(|data: ResponseBodyData| ResponseOp::Body(data.body))
+            } else if ident == INJECTABLE_MACRO_NAME_RESPONSE_HEADER {
+                let header_data: ResponseHeaderData = parse2(meta_list.tokens.clone()).ok()?;
+                match header_data.operation {
+                    HeaderOperation::Set => {
+                        Some(ResponseOp::HeaderSet(header_data.key, header_data.value))
+                    }
+                    HeaderOperation::Add => {
+                        Some(ResponseOp::HeaderAdd(header_data.key, header_data.value))
                     }
                 }
-                _ => None,
+            } else {
+                None
             }
         }
         _ => None,
