@@ -484,14 +484,18 @@ impl OpenApiPlugin {
             .set_header(CACHE_CONTROL, config.get_cache_control())
             .set_body(docs_html.clone());
         let docs_wire: Vec<u8> = docs_resp.build();
+        let spec_head_wire: Vec<u8> = spec_wire[..spec_wire.len() - spec_json.len()].to_vec();
+        let docs_head_wire: Vec<u8> = docs_wire[..docs_wire.len() - docs_html.len()].to_vec();
         Self {
             config,
             spec_etag,
             spec_json,
             docs_html,
             spec_wire,
+            spec_head_wire,
             spec_not_modified_wire,
             docs_wire,
+            docs_head_wire,
         }
     }
 
@@ -565,17 +569,19 @@ impl OpenApiPlugin {
             spec_json,
             docs_html,
             spec_wire,
+            spec_head_wire,
             spec_not_modified_wire,
             docs_wire,
+            docs_head_wire,
         } = self;
         let is_head: bool = ctx.get_request().get_method().is_head();
-        if ctx.get_request().get_version().is_http1_1()
-            && (!is_head || wire_kind == OPENAPI_WIRE_SPEC_304)
-        {
-            let wire: &[u8] = match wire_kind {
-                OPENAPI_WIRE_SPEC_304 => spec_not_modified_wire,
-                OPENAPI_WIRE_DOCS_200 => docs_wire,
-                _ => spec_wire,
+        if ctx.get_request().get_version().is_http1_1() {
+            let wire: &[u8] = match (wire_kind, is_head) {
+                (OPENAPI_WIRE_SPEC_304, _) => spec_not_modified_wire,
+                (OPENAPI_WIRE_DOCS_200, true) => docs_head_wire,
+                (OPENAPI_WIRE_DOCS_200, false) => docs_wire,
+                (_, true) => spec_head_wire,
+                (_, false) => spec_wire,
             };
             let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;

@@ -360,7 +360,8 @@ impl Histogram {
     ) {
         out.push_str(header);
         let mut cumulative: u64 = 0;
-        let mut num_buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+        let mut num_buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
         let mut num_start: usize = INT_STACK_BUF_LEN;
         let mut formatted_val: u64 = 0;
         for (bucket_idx, bucket_prefix) in bucket_prefixes.iter().enumerate() {
@@ -373,7 +374,13 @@ impl Histogram {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
                     formatted_val = cumulative;
                 }
-                out.push_str(unsafe { from_utf8_unchecked(&num_buf[num_start..]) });
+                let formatted: &[u8] = unsafe {
+                    from_raw_parts(
+                        num_buf.as_ptr().add(num_start).cast::<u8>(),
+                        INT_STACK_BUF_LEN - num_start,
+                    )
+                };
+                out.push_str(unsafe { from_utf8_unchecked(formatted) });
             }
         }
         let total: u64 = cumulative.wrapping_add(self.load_bucket_total(bucket_prefixes.len()));
@@ -389,7 +396,13 @@ impl Histogram {
             if total != formatted_val {
                 num_start = format_u64_nl_into(total, &mut num_buf);
             }
-            let text: &str = unsafe { from_utf8_unchecked(&num_buf[num_start..]) };
+            let formatted: &[u8] = unsafe {
+                from_raw_parts(
+                    num_buf.as_ptr().add(num_start).cast::<u8>(),
+                    INT_STACK_BUF_LEN - num_start,
+                )
+            };
+            let text: &str = unsafe { from_utf8_unchecked(formatted) };
             out.push_str(text);
             out.push_str(sum_prefix);
             push_f64_nl(self.sum(), out);
@@ -873,6 +886,28 @@ impl MetricsRegistry {
         let capacity: usize =
             inner.builtin_est_bytes + inner.custom_est_bytes.load(Ordering::Relaxed);
         let mut out: String = String::with_capacity(capacity);
+        self.render_prometheus_into(&mut out);
+        out
+    }
+
+    /// Returns the estimated byte length of the rendered Prometheus exposition body.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Estimated output length in bytes.
+    #[inline(always)]
+    pub(crate) fn estimated_prometheus_bytes(&self) -> usize {
+        let Self { inner } = self;
+        inner.builtin_est_bytes + inner.custom_est_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Appends all built-in and custom metrics into `out` in Prometheus text exposition format 0.0.4.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut String` - Destination Prometheus exposition buffer.
+    pub(crate) fn render_prometheus_into(&self, out: &mut String) {
+        let Self { inner } = self;
         let mut status_totals: [u64; 6] = [0; 6];
         let mut in_flight_total: i64 = 0;
         let mut resp_bytes_total: u64 = 0;
@@ -911,14 +946,15 @@ impl MetricsRegistry {
         let off: &[usize; PROM_BUILTIN_SEGMENT_COUNT + 1] = &inner.prom_offsets;
         for (idx, count) in status_totals.iter().enumerate() {
             out.push_str(&tpl[off[idx]..off[idx + 1]]);
-            push_u64_nl(*count, &mut out);
+            push_u64_nl(*count, out);
         }
         out.push_str(&tpl[off[6]..off[7]]);
-        push_i64_nl(in_flight_total, &mut out);
+        push_i64_nl(in_flight_total, out);
         out.push_str(&tpl[off[7]..off[8]]);
-        push_u64_nl(resp_bytes_total, &mut out);
+        push_u64_nl(resp_bytes_total, out);
         let mut cumulative: u64 = 0;
-        let mut num_buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+        let mut num_buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
         let mut num_start: usize = INT_STACK_BUF_LEN;
         let mut formatted_val: u64 = 0;
         for (idx, bucket_count) in bucket_totals.iter().enumerate() {
@@ -931,7 +967,13 @@ impl MetricsRegistry {
                     num_start = format_u64_nl_into(cumulative, &mut num_buf);
                     formatted_val = cumulative;
                 }
-                out.push_str(unsafe { from_utf8_unchecked(&num_buf[num_start..]) });
+                let formatted: &[u8] = unsafe {
+                    from_raw_parts(
+                        num_buf.as_ptr().add(num_start).cast::<u8>(),
+                        INT_STACK_BUF_LEN - num_start,
+                    )
+                };
+                out.push_str(unsafe { from_utf8_unchecked(formatted) });
             }
         }
         out.push_str(&tpl[off[20]..off[21]]);
@@ -939,17 +981,23 @@ impl MetricsRegistry {
             let total_str: &str = PROM_DEC_0_99_NL[dur_count_total as usize];
             out.push_str(total_str);
             out.push_str(&tpl[off[21]..off[22]]);
-            push_f64_nl(dur_sum_secs, &mut out);
+            push_f64_nl(dur_sum_secs, out);
             out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(total_str);
         } else {
             if dur_count_total != formatted_val {
                 num_start = format_u64_nl_into(dur_count_total, &mut num_buf);
             }
-            let text: &str = unsafe { from_utf8_unchecked(&num_buf[num_start..]) };
+            let formatted: &[u8] = unsafe {
+                from_raw_parts(
+                    num_buf.as_ptr().add(num_start).cast::<u8>(),
+                    INT_STACK_BUF_LEN - num_start,
+                )
+            };
+            let text: &str = unsafe { from_utf8_unchecked(formatted) };
             out.push_str(text);
             out.push_str(&tpl[off[21]..off[22]]);
-            push_f64_nl(dur_sum_secs, &mut out);
+            push_f64_nl(dur_sum_secs, out);
             out.push_str(&tpl[off[22]..off[23]]);
             out.push_str(text);
         }
@@ -958,7 +1006,7 @@ impl MetricsRegistry {
         {
             for entry in counters.values() {
                 out.push_str(&entry.prom_prefix);
-                push_u64_nl(entry.metric.get(), &mut out);
+                push_u64_nl(entry.metric.get(), out);
             }
         }
         if inner.custom_gauge_count.load(Ordering::Acquire) != 0
@@ -966,7 +1014,7 @@ impl MetricsRegistry {
         {
             for entry in gauges.values() {
                 out.push_str(&entry.prom_prefix);
-                push_i64_nl(entry.metric.get(), &mut out);
+                push_i64_nl(entry.metric.get(), out);
             }
         }
         if inner.custom_histogram_count.load(Ordering::Acquire) != 0
@@ -979,11 +1027,10 @@ impl MetricsRegistry {
                     &entry.prom_inf_prefix,
                     &entry.prom_sum_prefix,
                     &entry.prom_count_prefix,
-                    &mut out,
+                    out,
                 );
             }
         }
-        out
     }
 }
 
@@ -1105,22 +1152,44 @@ impl ServerHook for MetricsRequestHook {
         };
         let config: &MetricsConfig = plugin.get_config();
         if ctx.get_request().get_path() == config.get_endpoint() {
+            let is_http11: bool = ctx.get_request().get_version().is_http1_1();
             if !is_scrape_authorized(ctx, config.get_bearer_token_ref()) {
+                if is_http11 {
+                    let _: Result<(), ResponseError> =
+                        stream.try_send(get_metrics_401_wire()).await;
+                    return Status::Reject;
+                }
                 ctx.get_mut_response()
                     .set_status_code(HttpStatus::Unauthorized.code())
                     .set_body(&[] as &[u8]);
-            } else {
-                let body: Vec<u8> = if ctx.get_request().get_method().is_head() {
-                    Vec::new()
-                } else {
-                    plugin.get_registry().render_prometheus().into_bytes()
-                };
-                ctx.get_mut_response()
-                    .set_status_code(HttpStatus::Ok.code())
-                    .set_header(CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)
-                    .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
-                    .set_body(body);
+                let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+                return Status::Reject;
             }
+            let is_head: bool = ctx.get_request().get_method().is_head();
+            if is_http11 {
+                if is_head {
+                    let _: Result<(), ResponseError> =
+                        stream.try_send(get_metrics_200_head_wire()).await;
+                    return Status::Reject;
+                }
+                let registry: &MetricsRegistry = plugin.get_registry();
+                let mut wire: String = take_metrics_wire_buf(registry.estimated_prometheus_bytes());
+                registry.render_prometheus_into(&mut wire);
+                let start: usize = finalize_metrics_http11_wire(&mut wire);
+                let _: Result<(), ResponseError> = stream.try_send(&wire.as_bytes()[start..]).await;
+                return_metrics_wire_buf(wire);
+                return Status::Reject;
+            }
+            let body: Vec<u8> = if is_head {
+                Vec::new()
+            } else {
+                plugin.get_registry().render_prometheus().into_bytes()
+            };
+            ctx.get_mut_response()
+                .set_status_code(HttpStatus::Ok.code())
+                .set_header(CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)
+                .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
+                .set_body(body);
             let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
             return Status::Reject;
         }

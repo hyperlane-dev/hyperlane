@@ -116,10 +116,14 @@ pub struct OpenApiPlugin {
     pub(crate) docs_html: Vec<u8>,
     /// Prebuilt `200 OK` HTTP wire response for `/openapi.json`.
     pub(crate) spec_wire: Vec<u8>,
+    /// Prebuilt `200 OK` header-only HTTP wire response for `HEAD /openapi.json`.
+    pub(crate) spec_head_wire: Vec<u8>,
     /// Prebuilt `304 Not Modified` HTTP wire response for `/openapi.json`.
     pub(crate) spec_not_modified_wire: Vec<u8>,
     /// Prebuilt `200 OK` HTTP wire response for `/docs`.
     pub(crate) docs_wire: Vec<u8>,
+    /// Prebuilt `200 OK` header-only HTTP wire response for `HEAD /docs`.
+    pub(crate) docs_head_wire: Vec<u8>,
 }
 
 /// Opt-in request middleware serving `/openapi.json` and `/docs` with zero per-request allocations.

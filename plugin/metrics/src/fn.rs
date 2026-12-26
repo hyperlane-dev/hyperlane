@@ -18,48 +18,154 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         .map(String::as_str)
 }
 
-/// Formats an unsigned 64-bit integer followed by `'\n'` into the tail of `buf` using 4-digit chunks.
+/// Formats an unsigned 64-bit integer followed by `'\n'` into the tail of `buf` using 4-digit chunks without zero-initialization.
 ///
 /// # Arguments
 ///
 /// - `u64` - Unsigned integer to format.
-/// - `&mut [u8; INT_STACK_BUF_LEN]` - Destination stack byte buffer.
+/// - `&mut [MaybeUninit<u8>; INT_STACK_BUF_LEN]` - Uninitialized destination stack byte buffer.
 ///
 /// # Returns
 ///
-/// - `usize` - Start offset in `buf` of the formatted ASCII slice ending at `INT_STACK_BUF_LEN`.
+/// - `usize` - Start offset in `buf` of the initialized ASCII slice ending at `INT_STACK_BUF_LEN`.
 #[inline(always)]
-pub(crate) fn format_u64_nl_into(mut value: u64, buf: &mut [u8; INT_STACK_BUF_LEN]) -> usize {
+pub(crate) fn format_u64_nl_into(
+    mut value: u64,
+    buf: &mut [MaybeUninit<u8>; INT_STACK_BUF_LEN],
+) -> usize {
     let mut pos: usize = INT_STACK_BUF_LEN - 1;
-    buf[pos] = b'\n';
+    buf[pos].write(b'\n');
     while value >= 10_000 {
         let chunk: usize = (value % 10_000) as usize;
         value /= 10_000;
         let lo_pair: usize = (chunk % 100) * 2;
         let hi_pair: usize = (chunk / 100) * 2;
         pos -= 4;
-        buf[pos] = PROM_DEC_DIGITS_LUT[hi_pair];
-        buf[pos + 1] = PROM_DEC_DIGITS_LUT[hi_pair + 1];
-        buf[pos + 2] = PROM_DEC_DIGITS_LUT[lo_pair];
-        buf[pos + 3] = PROM_DEC_DIGITS_LUT[lo_pair + 1];
+        buf[pos].write(PROM_DEC_DIGITS_LUT[hi_pair]);
+        buf[pos + 1].write(PROM_DEC_DIGITS_LUT[hi_pair + 1]);
+        buf[pos + 2].write(PROM_DEC_DIGITS_LUT[lo_pair]);
+        buf[pos + 3].write(PROM_DEC_DIGITS_LUT[lo_pair + 1]);
     }
     if value >= 100 {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
         pos -= 2;
-        buf[pos] = PROM_DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = PROM_DEC_DIGITS_LUT[pair + 1];
+        buf[pos].write(PROM_DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(PROM_DEC_DIGITS_LUT[pair + 1]);
     }
     if value < 10 {
         pos -= 1;
-        buf[pos] = ASCII_ZERO + (value as u8);
+        buf[pos].write(ASCII_ZERO + (value as u8));
     } else {
         let pair: usize = (value as usize) * 2;
         pos -= 2;
-        buf[pos] = PROM_DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = PROM_DEC_DIGITS_LUT[pair + 1];
+        buf[pos].write(PROM_DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(PROM_DEC_DIGITS_LUT[pair + 1]);
     }
     pos
+}
+
+/// Returns the frozen HTTP/1.1 `401 Unauthorized` wire bytes for `/metrics`.
+///
+/// # Returns
+///
+/// - `&'static [u8]` - Prebuilt HTTP/1.1 `401` wire response.
+#[inline(always)]
+pub(crate) fn get_metrics_401_wire() -> &'static [u8] {
+    METRICS_WIRE_401.get_or_init(|| {
+        let mut resp: Response = Response::default();
+        resp.set_status_code(HttpStatus::Unauthorized.code())
+            .set_body(&[] as &[u8]);
+        resp.build().into_boxed_slice()
+    })
+}
+
+/// Returns the frozen HTTP/1.1 `200 OK` header-only wire bytes for `HEAD /metrics`.
+///
+/// # Returns
+///
+/// - `&'static [u8]` - Prebuilt HTTP/1.1 `HEAD` wire response.
+#[inline(always)]
+pub(crate) fn get_metrics_200_head_wire() -> &'static [u8] {
+    METRICS_WIRE_200_HEAD.get_or_init(|| {
+        let mut resp: Response = Response::default();
+        resp.set_status_code(HttpStatus::Ok.code())
+            .set_header(CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)
+            .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
+            .set_body(&[] as &[u8]);
+        resp.build().into_boxed_slice()
+    })
+}
+
+/// Acquires a pooled Prometheus wire buffer positioned at [`METRICS_WIRE_HEADER_RESERVE`].
+///
+/// # Arguments
+///
+/// - `usize` - Estimated Prometheus body length in bytes.
+///
+/// # Returns
+///
+/// - `String` - Reusable wire buffer ready for direct Prometheus body writing.
+#[inline]
+pub(crate) fn take_metrics_wire_buf(est_body: usize) -> String {
+    let mut buf: String = METRICS_WIRE_BUF_POOL
+        .with(|pool: &RefCell<Vec<String>>| pool.borrow_mut().pop().unwrap_or_default());
+    let needed: usize = METRICS_WIRE_HEADER_RESERVE.saturating_add(est_body);
+    buf.clear();
+    if buf.capacity() < needed {
+        buf.reserve(needed);
+    }
+    buf.push_str(&METRICS_WIRE_RESERVE_PAD[..METRICS_WIRE_HEADER_RESERVE]);
+    buf
+}
+
+/// Returns a used Prometheus wire buffer to the per-thread pool when within bounds.
+///
+/// # Arguments
+///
+/// - `String` - Wire buffer to recycle.
+#[inline]
+pub(crate) fn return_metrics_wire_buf(mut buf: String) {
+    if buf.capacity() > METRICS_WIRE_POOL_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    METRICS_WIRE_BUF_POOL.with(|pool: &RefCell<Vec<String>>| {
+        let mut guard: RefMut<'_, Vec<String>> = pool.borrow_mut();
+        if guard.len() < METRICS_WIRE_POOL_MAX_BUFS {
+            guard.push(buf);
+        }
+    });
+}
+
+/// Back-fills the HTTP/1.1 `200 OK` Prometheus header in place before the body starting at [`METRICS_WIRE_HEADER_RESERVE`].
+///
+/// # Arguments
+///
+/// - `&mut str` - Pooled wire buffer whose Prometheus body begins at [`METRICS_WIRE_HEADER_RESERVE`].
+///
+/// # Returns
+///
+/// - `usize` - Start byte offset of the complete HTTP/1.1 wire response.
+#[inline]
+pub(crate) fn finalize_metrics_http11_wire(buf: &mut str) -> usize {
+    let payload_len: usize = buf.len() - METRICS_WIRE_HEADER_RESERVE;
+    let mut digits: [MaybeUninit<u8>; INT_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
+    let digit_start: usize = format_u64_nl_into(payload_len as u64, &mut digits);
+    let digit_len: usize = (INT_STACK_BUF_LEN - 1) - digit_start;
+    let len_bytes: &[u8] =
+        unsafe { from_raw_parts(digits.as_ptr().add(digit_start).cast::<u8>(), digit_len) };
+    let pfx: &[u8] = WIRE_HTTP11_200_PROM_PREFIX;
+    let header_len: usize = pfx.len() + len_bytes.len() + WIRE_HEADER_END.len();
+    let start: usize = METRICS_WIRE_HEADER_RESERVE - header_len;
+    let raw: &mut [u8] = unsafe { buf.as_bytes_mut() };
+    raw[start..start + pfx.len()].copy_from_slice(pfx);
+    let len_start: usize = start + pfx.len();
+    raw[len_start..len_start + len_bytes.len()].copy_from_slice(len_bytes);
+    let end_start: usize = len_start + len_bytes.len();
+    raw[end_start..METRICS_WIRE_HEADER_RESERVE].copy_from_slice(WIRE_HEADER_END);
+    start
 }
 
 /// Marks `shard_idx` active in `mask` using a read-only fast path to avoid cross-core cache bouncing.
@@ -88,9 +194,11 @@ pub(crate) fn push_u64_nl(value: u64, out: &mut String) {
         out.push_str(PROM_DEC_0_99_NL[value as usize]);
         return;
     }
-    let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+    let mut buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] = [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
     let pos: usize = format_u64_nl_into(value, &mut buf);
-    out.push_str(unsafe { from_utf8_unchecked(&buf[pos..]) });
+    let formatted: &[u8] =
+        unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), INT_STACK_BUF_LEN - pos) };
+    out.push_str(unsafe { from_utf8_unchecked(formatted) });
 }
 
 /// Appends a signed 64-bit integer followed by `'\n'` to `out` without `fmt::Arguments` overhead.

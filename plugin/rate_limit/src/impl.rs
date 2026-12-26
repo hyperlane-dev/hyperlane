@@ -1132,28 +1132,29 @@ impl RateLimitPlugin {
         }
     }
 
-    /// Evaluates one request synchronously using `fast_store` or custom `store` and prepares any `429` response in place.
+    /// Evaluates one request against the configured store without touching `ctx.get_response()`.
     ///
     /// # Arguments
     ///
     /// - `&Stream` - Transport stream.
-    /// - `&mut Context` - Request and response context.
+    /// - `&Context` - Request context.
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when admitted; `false` when throttled (`429` response already populated in `ctx`).
+    /// - `RateLimitDecision` - Quota decision for this request.
     #[inline]
-    pub(crate) fn evaluate_request_sync(&self, stream: &Stream, ctx: &mut Context) -> bool {
+    pub(crate) fn check_request_decision(
+        &self,
+        stream: &Stream,
+        ctx: &Context,
+    ) -> RateLimitDecision {
         let Self {
-            policy,
             store,
             fast_store,
-            preformatted_limit,
-            expected_limit,
             key_extractor,
             ..
         } = self;
-        let decision: RateLimitDecision = if let Some(limiter) = fast_store {
+        if let Some(limiter) = fast_store {
             let mut ip_buf: [u8; IP_STACK_BUF_LEN] = [0u8; IP_STACK_BUF_LEN];
             let peer_key: &str = if let Ok(addr) = stream.get_peer_addr() {
                 format_ip_stack(addr.ip(), &mut ip_buf)
@@ -1164,15 +1165,82 @@ impl RateLimitPlugin {
         } else {
             let key: String = key_extractor.extract(stream, ctx);
             store.check(&key)
-        };
-        apply_rate_limit_response(
+        }
+    }
+
+    /// Evaluates one request synchronously using `fast_store` or custom `store` and prepares response headers or HTTP/1.1 stack wire state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Stream` - Transport stream.
+    /// - `&mut Context` - Request and response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RateLimitDecision>` - `None` when admitted; `Some(decision)` when throttled.
+    #[inline]
+    pub(crate) fn evaluate_request_sync(
+        &self,
+        stream: &Stream,
+        ctx: &mut Context,
+    ) -> Option<RateLimitDecision> {
+        let Self {
             policy,
+            preformatted_limit,
+            expected_limit,
+            ..
+        } = self;
+        let decision: RateLimitDecision = self.check_request_decision(stream, ctx);
+        if decision.get_allowed() {
+            apply_rate_limit_response(
+                policy,
+                *expected_limit,
+                preformatted_limit.as_str(),
+                &decision,
+                ctx.get_mut_response(),
+            );
+            return None;
+        }
+        if !ctx.get_request().get_version().is_http1_1() {
+            apply_rate_limit_response(
+                policy,
+                *expected_limit,
+                preformatted_limit.as_str(),
+                &decision,
+                ctx.get_mut_response(),
+            );
+        }
+        Some(decision)
+    }
+
+    /// Sends a `429 Too Many Requests` HTTP/1.1 wire response directly from a stack buffer without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active connection stream.
+    /// - `&RateLimitDecision` - Throttled quota decision.
+    #[inline]
+    pub(crate) async fn send_http11_429_stack(
+        &self,
+        stream: &mut Stream,
+        decision: &RateLimitDecision,
+    ) {
+        let Self {
+            policy,
+            preformatted_limit,
+            expected_limit,
+            ..
+        } = self;
+        let mut wire_buf: [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); WIRE_429_STACK_BUF_LEN];
+        let wire: &[u8] = format_rate_limit_429_wire(
+            policy.get_include_headers(),
             *expected_limit,
             preformatted_limit.as_str(),
-            &decision,
-            ctx.get_mut_response(),
+            decision,
+            &mut wire_buf,
         );
-        decision.get_allowed()
+        let _: Result<(), ResponseError> = stream.try_send(wire).await;
     }
 }
 
@@ -1192,7 +1260,7 @@ impl ServerHook for RateLimitHook {
         Self
     }
 
-    /// Synchronously enforces rate limiting on all paths, stashing prepared `429` responses to avoid double work in `handle`.
+    /// Synchronously enforces rate limiting on all paths, stashing throttled decisions to avoid double work in `handle`.
     ///
     /// # Arguments
     ///
@@ -1210,10 +1278,14 @@ impl ServerHook for RateLimitHook {
         if plugin.is_path_exempt(ctx) {
             return Some(Status::Continue);
         }
-        if plugin.evaluate_request_sync(stream, ctx) {
+        let Some(decision) = plugin.evaluate_request_sync(stream, ctx) else {
             return Some(Status::Continue);
+        };
+        if ctx.get_request().get_version().is_http1_1() {
+            stash_rate_limit_decision(ctx, decision);
+        } else {
+            stash_rate_limit_rejected(ctx);
         }
-        stash_rate_limit_rejected(ctx);
         None
     }
 
@@ -1229,20 +1301,28 @@ impl ServerHook for RateLimitHook {
     ///
     /// - `Status` - `Status::Continue` when unconfigured, exempt, or admitted; `Status::Reject` when throttled.
     async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
-        if take_rate_limit_rejected(ctx) {
-            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
-            return Status::Reject;
-        }
         let Some(plugin) = RateLimitPlugin::get() else {
             return Status::Continue;
         };
+        if let Some(staged) = take_rate_limit_staged(ctx) {
+            if let Some(decision) = staged {
+                plugin.send_http11_429_stack(stream, &decision).await;
+            } else {
+                let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            }
+            return Status::Reject;
+        }
         if plugin.is_path_exempt(ctx) {
             return Status::Continue;
         }
-        if plugin.evaluate_request_sync(stream, ctx) {
+        let Some(decision) = plugin.evaluate_request_sync(stream, ctx) else {
             return Status::Continue;
+        };
+        if ctx.get_request().get_version().is_http1_1() {
+            plugin.send_http11_429_stack(stream, &decision).await;
+        } else {
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         }
-        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Reject
     }
 }

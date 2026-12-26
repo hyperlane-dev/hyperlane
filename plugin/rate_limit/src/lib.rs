@@ -28,6 +28,7 @@ use std::{
     hash::{BuildHasherDefault, Hasher},
     mem::MaybeUninit,
     net::{IpAddr, SocketAddr},
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
     sync::{

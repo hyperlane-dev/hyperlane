@@ -10,7 +10,7 @@ use std::{
 };
 
 use hyperlane::{
-    Method, RequestConfig,
+    HttpVersion, Method, RequestConfig,
     tokio::{
         self,
         io::AsyncReadExt,

@@ -419,10 +419,11 @@ impl CompiledBreaker {
             });
         }
         let buckets: Box<[WindowBucket]> = buckets_vec.into_boxed_slice();
+        let retry_after_header: String = rule.get_retry_after_secs().to_string();
         let mut reject_resp: Response = Response::default();
         reject_resp
             .set_status_code(HttpStatus::ServiceUnavailable.code())
-            .set_header(RETRY_AFTER, rule.get_retry_after_secs().to_string())
+            .set_header(RETRY_AFTER, &retry_after_header)
             .set_header(CONTENT_TYPE, rule.get_reject_content_type())
             .set_body(rule.get_reject_body().clone());
         let prebuilt_reject_wire: Vec<u8> = reject_resp.build();
@@ -445,6 +446,7 @@ impl CompiledBreaker {
             buckets,
             prefix,
             rule,
+            retry_after_header,
             prebuilt_reject_wire,
         }
     }
@@ -856,6 +858,7 @@ impl CompiledBreaker {
     pub(crate) async fn send_reject(&self, stream: &mut Stream, ctx: &mut Context) {
         let Self {
             rule,
+            retry_after_header,
             prebuilt_reject_wire,
             ..
         } = self;
@@ -865,7 +868,7 @@ impl CompiledBreaker {
         }
         ctx.get_mut_response()
             .set_status_code(HttpStatus::ServiceUnavailable.code())
-            .set_header(RETRY_AFTER, rule.get_retry_after_secs().to_string())
+            .set_header(RETRY_AFTER, retry_after_header)
             .set_header(CONTENT_TYPE, rule.get_reject_content_type())
             .set_body(rule.get_reject_body().clone());
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;

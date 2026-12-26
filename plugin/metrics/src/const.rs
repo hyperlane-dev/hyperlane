@@ -98,3 +98,22 @@ pub(crate) const PROM_BUILTIN_SEGMENT_COUNT: usize = 23;
 
 /// ASCII digit zero byte (`0`).
 pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// HTTP/1.1 `200 OK` Prometheus scrape header prefix up to the `content-length` value.
+pub(crate) const WIRE_HTTP11_200_PROM_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4; charset=utf-8\r\ncache-control: no-store\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// HTTP/1.1 header block terminator (`\r\n\r\n`).
+pub(crate) const WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// Leading ASCII spaces reserved in pooled scrape buffers for back-filling HTTP/1.1 headers.
+pub(crate) const METRICS_WIRE_HEADER_RESERVE: usize =
+    WIRE_HTTP11_200_PROM_PREFIX.len() + 20 + WIRE_HEADER_END.len();
+
+/// Maximum number of reusable HTTP/1.1 Prometheus wire buffers cached per worker thread.
+pub(crate) const METRICS_WIRE_POOL_MAX_BUFS: usize = 4;
+
+/// Maximum buffer capacity retained in the per-thread Prometheus wire pool (`64 KiB`).
+pub(crate) const METRICS_WIRE_POOL_MAX_CAP: usize = 64 * 1024;
+
+/// Leading ASCII space padding string written at the front of pooled scrape buffers.
+pub(crate) const METRICS_WIRE_RESERVE_PAD: &str = "                                                                                                                                                                     ";

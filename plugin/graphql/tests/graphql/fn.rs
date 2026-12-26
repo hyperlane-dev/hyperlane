@@ -277,6 +277,11 @@ fn test_graphql_execution_projection_http_and_ast_cache_edges() {
     assert_eq!(s_get_ok, HttpStatus::Ok);
     let (s_get_disallowed, _): (HttpStatus, Vec<u8>) = tiny_plugin.handle_http_request(&get_ok);
     assert_eq!(s_get_disallowed, HttpStatus::MethodNotAllowed);
+    let mut tiny_wire: Vec<u8> = Vec::new();
+    assert_eq!(
+        tiny_plugin.handle_http_request_into(&get_ok, &mut tiny_wire),
+        HttpStatus::MethodNotAllowed
+    );
     let mut put_req: Request = Request::default();
     put_req.set_method(Method::Put).set_path("/gql".to_owned());
     let (s_put, _): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&put_req);
@@ -376,4 +381,131 @@ async fn test_graphql_global_singleton_and_hook() {
         gql_hook.handle(&mut stream, &mut gql_ctx).await,
         Status::Reject
     );
+    let mut gql_h2_ctx: Context = Context::default();
+    gql_h2_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_method(Method::Post)
+        .set_path("/graphql".to_owned())
+        .set_body(br#"{"query":"{ ping }"}"#.to_vec());
+    let gql_h2_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_h2_ctx).await;
+    assert_eq!(
+        gql_h2_hook.handle(&mut stream, &mut gql_h2_ctx).await,
+        Status::Reject
+    );
+    let mut gql_head_ctx: Context = Context::default();
+    gql_head_ctx
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_path("/graphql".to_owned());
+    let gql_head_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_head_ctx).await;
+    assert_eq!(
+        gql_head_hook.handle(&mut stream, &mut gql_head_ctx).await,
+        Status::Reject
+    );
+    let mut gql_bad_ctx: Context = Context::default();
+    gql_bad_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/graphql".to_owned())
+        .set_body(b"not-json".to_vec());
+    let gql_bad_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_bad_ctx).await;
+    assert_eq!(
+        gql_bad_hook.handle(&mut stream, &mut gql_bad_ctx).await,
+        Status::Reject
+    );
+    let mut gql_vars_ctx: Context = Context::default();
+    gql_vars_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/graphql".to_owned())
+        .set_body(br#"{"query":"{ ping }","variables":{"a":1}}"#.to_vec());
+    let gql_vars_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_vars_ctx).await;
+    assert_eq!(
+        gql_vars_hook.handle(&mut stream, &mut gql_vars_ctx).await,
+        Status::Reject
+    );
+    let mut gql_get_miss: Context = Context::default();
+    gql_get_miss
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/graphql".to_owned());
+    let gql_get_miss_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_get_miss).await;
+    assert_eq!(
+        gql_get_miss_hook
+            .handle(&mut stream, &mut gql_get_miss)
+            .await,
+        Status::Reject
+    );
+    let mut gql_get_ok: Context = Context::default();
+    gql_get_ok
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/graphql".to_owned());
+    let mut qv: VecDeque<String> = VecDeque::with_capacity(1);
+    qv.push_back("{ ping }".to_owned());
+    let _: Option<VecDeque<String>> = gql_get_ok
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("query".to_owned(), qv);
+    let gql_get_ok_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_get_ok).await;
+    assert_eq!(
+        gql_get_ok_hook.handle(&mut stream, &mut gql_get_ok).await,
+        Status::Reject
+    );
+    let mut gql_put: Context = Context::default();
+    gql_put
+        .get_mut_request()
+        .set_method(Method::Put)
+        .set_path("/graphql".to_owned());
+    let gql_put_hook: GraphqlHook = GraphqlHook::new(&mut stream, &mut gql_put).await;
+    assert_eq!(
+        gql_put_hook.handle(&mut stream, &mut gql_put).await,
+        Status::Reject
+    );
+    let mut trivia_pos: usize = 0;
+    skip_trivia(
+        b"                  , \t\r\n# a comment spanning well past sixteen bytes in length\n                  { a }",
+        &mut trivia_pos,
+    );
+    assert_eq!(b"                  , \t\r\n# a comment spanning well past sixteen bytes in length\n                  { a }"[trivia_pos], b'{');
+    let mut short_comment: usize = 0;
+    skip_trivia(b"# short\n{ a }", &mut short_comment);
+    assert_eq!(short_comment, 8usize);
+    let mut long_eof_comment: usize = 0;
+    skip_trivia(
+        b"# long comment without newline spanning over sixteen bytes",
+        &mut long_eof_comment,
+    );
+    assert_eq!(long_eof_comment, 58usize);
+    let mut ws_only_long: usize = 0;
+    skip_trivia(b"                                    ", &mut ws_only_long);
+    assert_eq!(ws_only_long, 36usize);
+    assert_eq!(
+        find_quote_or_backslash(b"0123456789abcdef0123456789abcdef\"tail"),
+        32usize
+    );
+    assert_eq!(
+        find_quote_or_backslash(b"0123456789abcdef0123456789abcdef\\n"),
+        32usize
+    );
+    assert_eq!(
+        find_quote_or_backslash(b"0123456789abcdef0123456789abcdef"),
+        32usize
+    );
+    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    assert_eq!(format_u64_uninit(0, &mut digits), b"0");
+    assert_eq!(format_u64_uninit(9, &mut digits), b"9");
+    assert_eq!(format_u64_uninit(42, &mut digits), b"42");
+    assert_eq!(format_u64_uninit(12345, &mut digits), b"12345");
+    return_graphql_wire_buf(Vec::with_capacity(GRAPHQL_WIRE_POOL_MAX_CAP + 1));
+    let mut pooled: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..(GRAPHQL_WIRE_POOL_MAX_BUFS + 2) {
+        pooled.push(take_graphql_wire_buf());
+    }
+    for b in pooled {
+        return_graphql_wire_buf(b);
+    }
+    let reused: Vec<u8> = take_graphql_wire_buf();
+    return_graphql_wire_buf(reused);
 }

@@ -52,19 +52,67 @@ fn test_metrics_lock_free_concurrency_and_prometheus_exposition() {
 
 #[test]
 fn test_metrics_formatting_auth_atomic_f64_and_started_at_helpers() {
-    let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+    let mut buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] = [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
     let p0: usize = format_u64_nl_into(0, &mut buf);
-    assert_eq!(from_utf8(&buf[p0..]).unwrap(), "0\n");
+    assert_eq!(
+        from_utf8(unsafe {
+            from_raw_parts(buf.as_ptr().add(p0).cast::<u8>(), INT_STACK_BUF_LEN - p0)
+        })
+        .unwrap(),
+        "0\n"
+    );
     let p42: usize = format_u64_nl_into(42, &mut buf);
-    assert_eq!(from_utf8(&buf[p42..]).unwrap(), "42\n");
+    assert_eq!(
+        from_utf8(unsafe {
+            from_raw_parts(buf.as_ptr().add(p42).cast::<u8>(), INT_STACK_BUF_LEN - p42)
+        })
+        .unwrap(),
+        "42\n"
+    );
     let p105: usize = format_u64_nl_into(105, &mut buf);
-    assert_eq!(from_utf8(&buf[p105..]).unwrap(), "105\n");
+    assert_eq!(
+        from_utf8(unsafe {
+            from_raw_parts(
+                buf.as_ptr().add(p105).cast::<u8>(),
+                INT_STACK_BUF_LEN - p105,
+            )
+        })
+        .unwrap(),
+        "105\n"
+    );
     let p1234: usize = format_u64_nl_into(1234, &mut buf);
-    assert_eq!(from_utf8(&buf[p1234..]).unwrap(), "1234\n");
+    assert_eq!(
+        from_utf8(unsafe {
+            from_raw_parts(
+                buf.as_ptr().add(p1234).cast::<u8>(),
+                INT_STACK_BUF_LEN - p1234,
+            )
+        })
+        .unwrap(),
+        "1234\n"
+    );
     let p10005: usize = format_u64_nl_into(10_005, &mut buf);
-    assert_eq!(from_utf8(&buf[p10005..]).unwrap(), "10005\n");
+    assert_eq!(
+        from_utf8(unsafe {
+            from_raw_parts(
+                buf.as_ptr().add(p10005).cast::<u8>(),
+                INT_STACK_BUF_LEN - p10005,
+            )
+        })
+        .unwrap(),
+        "10005\n"
+    );
     let pbig: usize = format_u64_nl_into(123_456_789, &mut buf);
-    assert_eq!(from_utf8(&buf[pbig..]).unwrap(), "123456789\n");
+    assert_eq!(
+        from_utf8(unsafe {
+            from_raw_parts(
+                buf.as_ptr().add(pbig).cast::<u8>(),
+                INT_STACK_BUF_LEN - pbig,
+            )
+        })
+        .unwrap(),
+        "123456789\n"
+    );
     let mut out: String = String::new();
     push_u64_nl(0, &mut out);
     push_u64_nl(99, &mut out);
@@ -427,4 +475,60 @@ async fn test_metrics_plugin_and_hooks_lifecycle() {
     let head_text: &str = from_utf8(&head_buf).unwrap();
     assert!(head_text.contains("200"));
     assert!(!head_text.contains("app_http_requests_total"));
+    let (mut stream_h2, _client_h2): (Stream, TcpStream) = make_loopback_stream().await;
+    let mut h2_unauth: Context = Context::default();
+    h2_unauth
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/metrics".to_owned());
+    let hook_h2_unauth: MetricsRequestHook =
+        MetricsRequestHook::new(&mut stream_h2, &mut h2_unauth).await;
+    assert_eq!(
+        hook_h2_unauth.handle(&mut stream_h2, &mut h2_unauth).await,
+        Status::Reject
+    );
+    let mut h2_get: Context = Context::default();
+    h2_get
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_method(Method::Get)
+        .set_path("/metrics".to_owned())
+        .get_mut_headers()
+        .insert(
+            AUTHORIZATION.to_owned(),
+            VecDeque::from(["Bearer secret-token".to_owned()]),
+        );
+    let hook_h2_get: MetricsRequestHook =
+        MetricsRequestHook::new(&mut stream_h2, &mut h2_get).await;
+    assert_eq!(
+        hook_h2_get.handle(&mut stream_h2, &mut h2_get).await,
+        Status::Reject
+    );
+    let mut h2_head: Context = Context::default();
+    h2_head
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_method(Method::Head)
+        .set_path("/metrics".to_owned())
+        .get_mut_headers()
+        .insert(
+            AUTHORIZATION.to_owned(),
+            VecDeque::from(["Bearer secret-token".to_owned()]),
+        );
+    let hook_h2_head: MetricsRequestHook =
+        MetricsRequestHook::new(&mut stream_h2, &mut h2_head).await;
+    assert_eq!(
+        hook_h2_head.handle(&mut stream_h2, &mut h2_head).await,
+        Status::Reject
+    );
+    return_metrics_wire_buf(String::with_capacity(METRICS_WIRE_POOL_MAX_CAP + 1));
+    let mut m_pooled: Vec<String> = Vec::new();
+    for _ in 0..(METRICS_WIRE_POOL_MAX_BUFS + 2) {
+        m_pooled.push(take_metrics_wire_buf(64));
+    }
+    for b in m_pooled {
+        return_metrics_wire_buf(b);
+    }
+    let m_reused: String = take_metrics_wire_buf(64);
+    return_metrics_wire_buf(m_reused);
 }

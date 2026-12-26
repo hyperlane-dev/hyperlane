@@ -151,9 +151,15 @@ pub(crate) fn matches_spec_etag(request: &Request, spec_etag: &str) -> bool {
 /// - `u8` - Wire selector (`0 = spec_200`, `1 = spec_304`, `2 = docs_200`).
 #[inline(always)]
 pub(crate) fn stash_openapi_wire_kind(ctx: &mut Context, kind: u8) {
+    let slot: &'static OnceLock<ArcAnySendSync> = match kind {
+        OPENAPI_WIRE_SPEC_304 => &OPENAPI_WIRE_KIND_SPEC_304,
+        OPENAPI_WIRE_DOCS_200 => &OPENAPI_WIRE_KIND_DOCS_200,
+        _ => &OPENAPI_WIRE_KIND_SPEC_200,
+    };
+    let marker: ArcAnySendSync = Arc::clone(slot.get_or_init(|| Arc::new(kind)));
     let _: Option<ArcAnySendSync> = ctx
         .get_mut_attributes()
-        .insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), Arc::new(kind));
+        .insert(ATTR_OPENAPI_WIRE_MAP_KEY.to_owned(), marker);
 }
 
 /// Consumes any OpenAPI wire selector stashed by `OpenapiHook::try_handle_sync`.
