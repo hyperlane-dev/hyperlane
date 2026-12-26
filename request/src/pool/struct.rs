@@ -57,6 +57,22 @@ pub(crate) struct PooledConn<T> {
     pub(crate) idle_since: Instant,
 }
 
+/// Pooled synchronous HTTP/1.1 connection paired with its persistent initialized read buffer.
+pub(crate) struct SyncH1Conn {
+    /// Reusable synchronous TCP/TLS/proxy transport.
+    pub(crate) stream: SyncClientTransport,
+    /// Persistent read buffer kept initialized across keep-alive requests.
+    pub(crate) read_buf: Vec<u8>,
+}
+
+/// Pooled asynchronous HTTP/1.1 connection paired with its persistent spare-capacity read buffer.
+pub(crate) struct AsyncH1Conn {
+    /// Reusable asynchronous TCP/TLS/proxy transport.
+    pub(crate) stream: AsyncClientTransport,
+    /// Persistent cleared read buffer retaining capacity across keep-alive requests.
+    pub(crate) read_buf: Vec<u8>,
+}
+
 /// One lock stripe inside [`StripedH1Pool`] storing idle connections with O(1) entry counting.
 pub(crate) struct H1PoolStripe<T> {
     /// Origin buckets held inside this stripe.

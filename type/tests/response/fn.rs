@@ -1078,4 +1078,76 @@ fn response_pool_key_reuse_and_identical_value_fast_path() {
     assert_eq!(cookie_resp.try_get_cookie("sid").as_deref(), Some("abc123"));
     assert_eq!(cookie_resp.try_get_cookie("bad_ctl"), None);
     assert_eq!(cookie_resp.try_get_cookie("missing"), None);
+
+    let mut overflow_resp: Response = Response::default();
+    overflow_resp.set_body(b"payload");
+    for idx in 0..36usize {
+        overflow_resp.set_header(format!("x-hdr-{idx:02}"), format!("val-{idx}"));
+    }
+    overflow_resp
+        .get_mut_headers()
+        .insert("bad name".to_owned(), VecDeque::from(["ok".to_owned()]));
+    overflow_resp
+        .get_mut_headers()
+        .insert("x-empty-vals".to_owned(), VecDeque::new());
+    overflow_resp.get_mut_headers().insert(
+        "x-bad-val".to_owned(),
+        VecDeque::from(["a\r\nb".to_owned()]),
+    );
+    let mut overflow_buf: Vec<u8> = Vec::new();
+    overflow_resp.build_into(&mut overflow_buf);
+    assert!(overflow_buf.ends_with(b"\r\n\r\npayload"));
+    let mut overflow_head: Vec<u8> = Vec::new();
+    overflow_resp.build_head_into(&mut overflow_head);
+    assert!(overflow_head.ends_with(b"\r\n\r\n"));
+    let mut sse_overflow: Response = Response::default();
+    sse_overflow.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    sse_overflow.set_header(CONNECTION, KEEP_ALIVE);
+    sse_overflow.set_header(CONTENT_ENCODING, "gzip");
+    for idx in 0..34usize {
+        sse_overflow.set_header(format!("x-sse-{idx:02}"), "v");
+    }
+    sse_overflow
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), VecDeque::from(["9".to_owned()]));
+    let mut sse_buf: Vec<u8> = Vec::new();
+    sse_overflow.build_into(&mut sse_buf);
+    assert!(String::from_utf8_lossy(&sse_buf).contains("content-length:9\r\n"));
+    let mut head_custom_ver: Response = Response::default();
+    head_custom_ver.set_version(HttpVersion::Unknown("bad ver".to_owned()));
+    head_custom_ver.set_status_code(HttpStatus::Created.code());
+    head_custom_ver.set_reason_phrase("Created");
+    head_custom_ver.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    head_custom_ver.set_header(CONNECTION, KEEP_ALIVE);
+    head_custom_ver.set_header(CONTENT_ENCODING, "identity");
+    let mut head_ver_buf: Vec<u8> = Vec::new();
+    head_custom_ver.build_head_into(&mut head_ver_buf);
+    assert!(head_ver_buf.starts_with(b"HTTP/1.1 201 Created\r\n"));
+    let mut head_h2: Response = Response::default();
+    head_h2.set_version(HttpVersion::Http2);
+    head_h2.set_header("x-k", "v");
+    let mut head_h2_buf: Vec<u8> = Vec::new();
+    head_h2.build_head_into(&mut head_h2_buf);
+    assert!(head_h2_buf.starts_with(b"HTTP/2 200 OK\r\n"));
+    let mut head_h3: Response = Response::default();
+    head_h3.set_version(HttpVersion::Http3);
+    head_h3.set_header("x-k", "v");
+    let mut head_h3_buf: Vec<u8> = Vec::new();
+    head_h3.build_head_into(&mut head_h3_buf);
+    assert!(head_h3_buf.starts_with(b"HTTP/3 200 OK\r\n"));
+    let mut head_reset: Response = Response::default();
+    head_reset.set_status_code(HttpStatus::ResetContent.code());
+    head_reset.set_reason_phrase("Reset Content");
+    let mut head_reset_buf: Vec<u8> = Vec::new();
+    head_reset.build_head_into(&mut head_reset_buf);
+    assert!(String::from_utf8_lossy(&head_reset_buf).contains("content-length:0\r\n"));
+    let mut head_valid_into: Response = Response::default();
+    head_valid_into.set_version(HttpVersion::Unknown("HTTP/1.2".to_owned()));
+    head_valid_into.set_header("x-ten-char", "1");
+    head_valid_into.set_header("x-twelve-chr", "1");
+    head_valid_into.set_header(CONTENT_TYPE, "text/css");
+    head_valid_into.set_header("x-sixteen-chars1", "1");
+    let mut head_valid_buf: Vec<u8> = Vec::new();
+    head_valid_into.build_head_into(&mut head_valid_buf);
+    assert!(head_valid_buf.starts_with(b"HTTP/1.2 200 OK\r\n"));
 }

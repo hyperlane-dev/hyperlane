@@ -636,18 +636,13 @@ impl HttpRequest {
             let (method_token, is_head): (Cow<'static, str>, bool) =
                 active.validated_http_method()?;
             let version: &str = active.validated_http_version()?;
-            let mut wire_buf: Vec<u8> = take_client_buffer(256);
-            if let Err(err) = try_build_wire_request_parts_into(
+            let wire_buf: WireRequestBuf = try_build_wire_request_parts(
                 active,
                 &target,
                 method_token.as_ref(),
                 is_head,
                 version,
-                &mut wire_buf,
-            ) {
-                return_client_buffer(wire_buf);
-                return Err(err);
-            }
+            )?;
             let max_retries: usize = if is_idempotent_method(&active.get_method()) {
                 active.get_config().get_max_retries()
             } else {
@@ -682,7 +677,7 @@ impl HttpRequest {
                     }
                 }
             };
-            return_client_buffer(wire_buf);
+            wire_buf.recycle();
             let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
             let (Some(url_bytes), true) = (redirect_url, active.get_config().get_redirect()) else {
                 if !is_head && active.get_config().get_decode() {
@@ -742,19 +737,30 @@ impl HttpRequest {
         let idempotent: bool = is_idempotent_method(&self.get_method());
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (SyncClientTransport, bool) = if !disable_keep_alive
-                && !attempted_pooled
-                && let Some(cached) =
-                    take_sync_h1_conn(is_https, host, port, proxy, root_fp, sync_timeout_ms)
-            {
-                (cached, true)
-            } else {
-                (self.open_sync_stream(host, port, is_https)?, false)
+            let (mut stream, mut read_buf, from_pool): (SyncClientTransport, Vec<u8>, bool) =
+                if !disable_keep_alive
+                    && !attempted_pooled
+                    && let Some(cached) =
+                        take_sync_h1_conn(is_https, host, port, proxy, root_fp, sync_timeout_ms)
+                {
+                    (cached.stream, cached.read_buf, true)
+                } else {
+                    (
+                        self.open_sync_stream(host, port, is_https)?,
+                        Vec::new(),
+                        false,
+                    )
+                };
+            let write_res: Result<(), RequestError> = match stream.write_all(request_bytes) {
+                Ok(()) => {
+                    if matches!(stream, SyncClientTransport::Tcp(_)) {
+                        Ok(())
+                    } else {
+                        stream.flush().map_err(Self::map_sync_io_error)
+                    }
+                }
+                Err(error) => Err(Self::map_sync_io_error(error)),
             };
-            let write_res: Result<(), RequestError> = stream
-                .write_all(request_bytes)
-                .and_then(|_: ()| stream.flush())
-                .map_err(Self::map_sync_io_error);
             if let Err(error) = write_res {
                 if from_pool && !matches!(error, RequestError::ReadTimeout(_)) {
                     attempted_pooled = true;
@@ -762,7 +768,12 @@ impl HttpRequest {
                 }
                 return Err(error);
             }
-            match self.read_response_once_sync(&mut stream, is_head, disable_keep_alive) {
+            match self.read_response_once_sync(
+                &mut stream,
+                &mut read_buf,
+                is_head,
+                disable_keep_alive,
+            ) {
                 Ok((response, redirect_url, reusable)) => {
                     if reusable {
                         put_sync_h1_conn(
@@ -772,7 +783,7 @@ impl HttpRequest {
                             proxy,
                             root_fp,
                             sync_timeout_ms,
-                            stream,
+                            SyncH1Conn { stream, read_buf },
                         );
                     }
                     return Ok((response, redirect_url));
@@ -825,23 +836,18 @@ impl HttpRequest {
             };
             let (method_token, is_head): (Cow<'static, str>, bool) =
                 active.validated_http_method()?;
-            let mut request_bytes: Option<Vec<u8>> = if is_h2 {
+            let mut request_bytes: Option<WireRequestBuf> = if is_h2 {
                 validate_request_headers(active.get_headers())?;
                 None
             } else {
                 let version: &str = active.validated_http_version()?;
-                let mut wire_buf: Vec<u8> = take_client_buffer(256);
-                if let Err(err) = try_build_wire_request_parts_into(
+                let wire_buf: WireRequestBuf = try_build_wire_request_parts(
                     active,
                     &target,
                     method_token.as_ref(),
                     is_head,
                     version,
-                    &mut wire_buf,
-                ) {
-                    return_client_buffer(wire_buf);
-                    return Err(err);
-                }
+                )?;
                 Some(wire_buf)
             };
             let timeout_ms: u64 = active.get_config().get_timeout();
@@ -881,7 +887,7 @@ impl HttpRequest {
                         send_h2_exchange_async(active, h2_target).await
                     }
                 } else {
-                    let wire: &[u8] = request_bytes.as_deref().unwrap_or_default();
+                    let wire: &[u8] = request_bytes.as_ref().map_or(&[], WireRequestBuf::as_slice);
                     if timeout_ms > 0 {
                         tokio::time::timeout(
                             Duration::from_millis(timeout_ms),
@@ -930,7 +936,7 @@ impl HttpRequest {
                 }
             };
             if let Some(wire_buf) = request_bytes.take() {
-                return_client_buffer(wire_buf);
+                wire_buf.recycle();
             }
             let (mut response, redirect_url): (HttpResponse, Option<Vec<u8>>) = exchange_result?;
             let (Some(url_bytes), true) = (redirect_url, active.get_config().get_redirect()) else {
@@ -990,17 +996,19 @@ impl HttpRequest {
         let idempotent: bool = is_idempotent_method(&self.get_method());
         let mut attempted_pooled: bool = false;
         loop {
-            let (mut stream, from_pool): (AsyncClientTransport, bool) = if !disable_keep_alive
-                && !attempted_pooled
-                && let Some(cached) = take_async_h1_conn(is_https, host, port, proxy, root_fp)
-            {
-                (cached, true)
-            } else {
-                (
-                    Box::pin(self.open_async_stream(host, port, is_https)).await?,
-                    false,
-                )
-            };
+            let (mut stream, mut read_buf, from_pool): (AsyncClientTransport, Vec<u8>, bool) =
+                if !disable_keep_alive
+                    && !attempted_pooled
+                    && let Some(cached) = take_async_h1_conn(is_https, host, port, proxy, root_fp)
+                {
+                    (cached.stream, cached.read_buf, true)
+                } else {
+                    (
+                        Box::pin(self.open_async_stream(host, port, is_https)).await?,
+                        Vec::new(),
+                        false,
+                    )
+                };
             let write_res: Result<(), RequestError> = match stream.write_all(request_bytes).await {
                 Ok(()) => {
                     if matches!(stream, AsyncClientTransport::Tcp(_)) {
@@ -1019,12 +1027,19 @@ impl HttpRequest {
                 return Err(error);
             }
             match self
-                .read_response_once_async(&mut stream, is_head, disable_keep_alive)
+                .read_response_once_async(&mut stream, &mut read_buf, is_head, disable_keep_alive)
                 .await
             {
                 Ok((response, redirect_url, reusable)) => {
                     if reusable {
-                        put_async_h1_conn(is_https, host, port, proxy, root_fp, stream);
+                        put_async_h1_conn(
+                            is_https,
+                            host,
+                            port,
+                            proxy,
+                            root_fp,
+                            AsyncH1Conn { stream, read_buf },
+                        );
                     }
                     return Ok((response, redirect_url));
                 }
@@ -1189,12 +1204,13 @@ impl HttpRequest {
         }
     }
 
-    /// Reads one HTTP/1 response synchronously with direct-into-buffer reads, incremental chunked
-    /// decoding, single-pass head parsing, and overall deadline enforcement.
+    /// Reads one HTTP/1 response synchronously with persistent connection-owned read buffers,
+    /// incremental chunked decoding, single-pass head parsing, and overall deadline enforcement.
     ///
     /// # Arguments
     ///
     /// - `&mut SyncClientTransport` - The connected stream to read the response from.
+    /// - `&mut Vec<u8>` - Persistent initialized read buffer owned by the connection.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
@@ -1204,11 +1220,16 @@ impl HttpRequest {
     fn read_response_once_sync(
         &self,
         stream: &mut SyncClientTransport,
+        read_buf: &mut Vec<u8>,
         is_head: bool,
         disable_keep_alive: bool,
     ) -> ReadOnceResult {
-        let buffer_size: usize = self.effective_buffer_size();
-        let read_chunk: usize = buffer_size.min(SYNC_READ_SCRATCH_CAP);
+        let configured_buf: usize = self.get_config().get_buffer_size();
+        let read_chunk: usize = if configured_buf == 0 {
+            SYNC_READ_SCRATCH_CAP
+        } else {
+            configured_buf.min(SYNC_READ_SCRATCH_CAP)
+        };
         let timeout_ms: u64 = self.get_config().get_timeout();
         let deadline: Option<Instant> = if timeout_ms > 0 {
             Some(Instant::now() + Duration::from_millis(timeout_ms))
@@ -1216,46 +1237,33 @@ impl HttpRequest {
             None
         };
         let mut timeout_adjusted: bool = false;
-        let mut scratch: Vec<u8> = SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-            let mut guard: RefMut<'_, Vec<u8>> = cell.borrow_mut();
-            if guard.len() >= read_chunk {
-                mem::take(&mut *guard)
-            } else {
-                vec![0u8; read_chunk.max(SYNC_READ_SCRATCH_CAP)]
-            }
-        });
-        let first_read: Result<usize, RequestError> = stream
-            .read(&mut scratch[..read_chunk])
-            .map_err(Self::map_sync_io_error);
-        let first_n: usize = match first_read {
+        if read_buf.len() < read_chunk {
+            read_buf.resize(read_chunk.max(SYNC_READ_SCRATCH_CAP), 0);
+        }
+        let first_n: usize = match stream
+            .read(&mut read_buf[..read_chunk])
+            .map_err(Self::map_sync_io_error)
+        {
             Ok(n) => n,
-            Err(error) => {
-                SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-                    *cell.borrow_mut() = scratch;
-                });
-                return Err((error, 0));
-            }
+            Err(error) => return Err((error, 0)),
         };
         if first_n == 0 {
-            SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-                *cell.borrow_mut() = scratch;
-            });
             return Err((
                 RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
                 0,
             ));
         }
-        let mut pre_parsed_head: Option<ParsedFinalHead> = None;
+        let mut head: Option<ParsedFinalHead> = None;
         let mut pre_chunked: Option<ChunkedDecoder> = None;
-        if let Some(pos) = find_double_crlf(&scratch[..first_n], 0) {
+        if let Some(pos) = find_double_crlf(&read_buf[..first_n], 0) {
             let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
             if let Ok(Some(parsed_head)) =
-                parse_final_response_head(&scratch[..head_end], head_end, is_head)
+                parse_final_response_head(&read_buf[..head_end], head_end, is_head)
             {
                 if let ResponseFraming::Fixed(len) = parsed_head.framing
                     && first_n >= head_end + len
                 {
-                    let body_slice: &[u8] = &scratch[head_end..first_n];
+                    let body_slice: &[u8] = &read_buf[head_end..first_n];
                     let has_trailing: bool = body_slice.len() != len;
                     let body: Vec<u8> = if len == 0 {
                         Vec::new()
@@ -1264,9 +1272,6 @@ impl HttpRequest {
                     };
                     let reusable: bool =
                         !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
-                    SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-                        *cell.borrow_mut() = scratch;
-                    });
                     let response: HttpResponse = HttpResponse {
                         version: parsed_head.version,
                         status_code: parsed_head.status_code,
@@ -1277,7 +1282,7 @@ impl HttpRequest {
                     return Ok((response, parsed_head.redirect_url, reusable));
                 }
                 if parsed_head.framing == ResponseFraming::Chunked {
-                    let body_slice: &[u8] = &scratch[head_end..first_n];
+                    let body_slice: &[u8] = &read_buf[head_end..first_n];
                     let mut fast_chunked: ChunkedDecoder = ChunkedDecoder::new();
                     match fast_chunked.advance(body_slice) {
                         Ok(true) => {
@@ -1286,9 +1291,6 @@ impl HttpRequest {
                             let reusable: bool = !disable_keep_alive
                                 && !has_trailing
                                 && parsed_head.allows_keep_alive;
-                            SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-                                *cell.borrow_mut() = scratch;
-                            });
                             let response: HttpResponse = HttpResponse {
                                 version: parsed_head.version,
                                 status_code: parsed_head.status_code,
@@ -1304,20 +1306,22 @@ impl HttpRequest {
                         Err(_) => {}
                     }
                 }
-                pre_parsed_head = Some(parsed_head);
+                head = Some(parsed_head);
             }
         }
-        let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
-        response_bytes.extend_from_slice(&scratch[..first_n]);
-        let mut head: Option<ParsedFinalHead> = pre_parsed_head;
+        let mut filled: usize = first_n;
         let chunked_prefed: bool = pre_chunked.is_some();
         let mut chunked: ChunkedDecoder = pre_chunked.unwrap_or_else(ChunkedDecoder::new);
         let mut interim_count: usize = 0;
         let mut total_read: usize = first_n;
         let mut read_error: Option<RequestError> = None;
         if head.is_none() {
-            match find_parsed_final_head(&mut response_bytes, 0, is_head, &mut interim_count) {
-                Ok(found) => head = found,
+            read_buf.truncate(filled);
+            match find_parsed_final_head(read_buf, 0, is_head, &mut interim_count) {
+                Ok(found) => {
+                    head = found;
+                    filled = read_buf.len();
+                }
                 Err(error) => read_error = Some(error),
             }
         }
@@ -1326,7 +1330,7 @@ impl HttpRequest {
             && !chunked_prefed
             && let Some(ref parsed) = head
         {
-            let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+            let body_slice: &[u8] = &read_buf[parsed.head_end..filled];
             match parsed.framing {
                 ResponseFraming::Fixed(length) => {
                     if body_slice.len() >= length {
@@ -1349,7 +1353,16 @@ impl HttpRequest {
                 stream.set_read_timeout(Some(remaining));
                 timeout_adjusted = true;
             }
-            let n: usize = match stream.read(&mut scratch[..read_chunk]) {
+            let needed: usize = filled.saturating_add(read_chunk);
+            if read_buf.len() < needed {
+                let target_len: usize = read_buf
+                    .len()
+                    .saturating_mul(2)
+                    .max(needed)
+                    .min(needed.max(SYNC_READ_SCRATCH_CAP));
+                read_buf.resize(target_len, 0);
+            }
+            let n: usize = match stream.read(&mut read_buf[filled..filled + read_chunk]) {
                 Ok(n) => n,
                 Err(error) => {
                     read_error = Some(Self::map_sync_io_error(error));
@@ -1360,21 +1373,20 @@ impl HttpRequest {
                 break;
             }
             total_read += n;
-            let old_len: usize = response_bytes.len();
-            let new_cap: usize =
-                calculate_buffer_capacity(&response_bytes, n, response_bytes.capacity());
-            if new_cap > 0 {
-                response_bytes.reserve(new_cap.saturating_sub(response_bytes.len()));
-            }
-            response_bytes.extend_from_slice(&scratch[..n]);
+            let old_len: usize = filled;
+            filled += n;
             if head.is_none() {
+                read_buf.truncate(filled);
                 match find_parsed_final_head(
-                    &mut response_bytes,
+                    read_buf,
                     old_len.saturating_sub(3),
                     is_head,
                     &mut interim_count,
                 ) {
-                    Ok(found) => head = found,
+                    Ok(found) => {
+                        head = found;
+                        filled = read_buf.len();
+                    }
                     Err(error) => {
                         read_error = Some(error);
                         break;
@@ -1382,7 +1394,7 @@ impl HttpRequest {
                 }
             }
             if let Some(ref parsed) = head {
-                let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+                let body_slice: &[u8] = &read_buf[parsed.head_end..filled];
                 match parsed.framing {
                     ResponseFraming::Fixed(length) => {
                         if body_slice.len() >= length {
@@ -1407,30 +1419,24 @@ impl HttpRequest {
                 }
             }
         }
-        SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-            *cell.borrow_mut() = scratch;
-        });
         if timeout_adjusted {
             stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
         }
         if let Some(error) = read_error {
-            return_client_buffer(response_bytes);
             return Err((error, total_read));
         }
         let Some(parsed_head) = head else {
-            return_client_buffer(response_bytes);
             return Err((
                 RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
                 total_read,
             ));
         };
         let head_end: usize = parsed_head.head_end;
-        let oversize_buf: bool = response_bytes.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP;
+        let oversize_buf: bool = read_buf.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP;
         let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
             ResponseFraming::Fixed(len) => {
-                let avail: usize = response_bytes.len() - head_end;
+                let avail: usize = filled - head_end;
                 if avail < len {
-                    return_client_buffer(response_bytes);
                     return Err((
                         RequestError::InvalidContentLength(HttpStatus::BadRequest),
                         total_read,
@@ -1438,18 +1444,15 @@ impl HttpRequest {
                 }
                 let trailing: bool = avail != len;
                 if oversize_buf {
-                    response_bytes.copy_within(head_end..head_end + len, 0);
-                    response_bytes.truncate(len);
-                    (response_bytes, trailing)
+                    read_buf.copy_within(head_end..head_end + len, 0);
+                    read_buf.truncate(len);
+                    (mem::take(read_buf), trailing)
                 } else {
-                    let copied: Vec<u8> = response_bytes[head_end..head_end + len].to_vec();
-                    return_client_buffer(response_bytes);
-                    (copied, trailing)
+                    (read_buf[head_end..head_end + len].to_vec(), trailing)
                 }
             }
             ResponseFraming::Chunked => {
-                let trailing: bool = chunked.has_trailing(response_bytes.len() - head_end);
-                return_client_buffer(response_bytes);
+                let trailing: bool = chunked.has_trailing(filled - head_end);
                 match chunked.into_decoded() {
                     Ok(decoded) => (decoded, trailing),
                     Err(err) => return Err((err, total_read)),
@@ -1457,14 +1460,12 @@ impl HttpRequest {
             }
             ResponseFraming::Close => {
                 if oversize_buf {
-                    let body_len: usize = response_bytes.len() - head_end;
-                    response_bytes.copy_within(head_end.., 0);
-                    response_bytes.truncate(body_len);
-                    (response_bytes, true)
+                    let body_len: usize = filled - head_end;
+                    read_buf.copy_within(head_end..filled, 0);
+                    read_buf.truncate(body_len);
+                    (mem::take(read_buf), true)
                 } else {
-                    let copied: Vec<u8> = response_bytes[head_end..].to_vec();
-                    return_client_buffer(response_bytes);
-                    (copied, true)
+                    (read_buf[head_end..filled].to_vec(), true)
                 }
             }
         };
@@ -1556,11 +1557,13 @@ impl HttpRequest {
         }
     }
 
-    /// Reads one HTTP/1 response asynchronously with single-pass head parsing and incremental chunked decoding.
+    /// Reads one HTTP/1 response asynchronously using a persistent connection-owned read buffer,
+    /// single-pass head parsing, and incremental chunked decoding.
     ///
     /// # Arguments
     ///
     /// - `&mut AsyncClientTransport` - The connected stream to read the response from.
+    /// - `&mut Vec<u8>` - Persistent spare-capacity read buffer owned by the connection.
     /// - `bool` - Whether this response answers a HEAD request.
     /// - `bool` - Whether the caller disabled keep-alive.
     ///
@@ -1570,120 +1573,89 @@ impl HttpRequest {
     async fn read_response_once_async(
         &self,
         stream: &mut AsyncClientTransport,
+        read_buf: &mut Vec<u8>,
         is_head: bool,
         disable_keep_alive: bool,
     ) -> ReadOnceResult {
         let buffer_size: usize = self.effective_buffer_size();
-        let fast_outcome: FastReadOutcome = poll_fn(|cx: &mut Context<'_>| {
-            let mut stack: [MaybeUninit<u8>; ASYNC_READ_STACK_CAP] =
-                [const { MaybeUninit::uninit() }; ASYNC_READ_STACK_CAP];
-            let mut read_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack);
-            match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(error)) => {
-                    Poll::Ready(Err(Err(RequestError::Request(error.to_string()))))
-                }
-                Poll::Ready(Ok(())) => {
-                    let filled: &[u8] = read_buf.filled();
-                    let first_n: usize = filled.len();
-                    if first_n == 0 {
-                        return Poll::Ready(Ok(None));
-                    }
-                    let mut pre_parsed_head: Option<ParsedFinalHead> = None;
-                    let mut pre_chunked: Option<ChunkedDecoder> = None;
-                    if let Some(pos) = find_double_crlf(filled, 0) {
-                        let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
-                        if let Ok(Some(parsed_head)) =
-                            parse_final_response_head(&filled[..head_end], head_end, is_head)
-                        {
-                            if let ResponseFraming::Fixed(len) = parsed_head.framing
-                                && first_n >= head_end + len
-                            {
-                                let body_slice: &[u8] = &filled[head_end..first_n];
-                                let has_trailing: bool = body_slice.len() != len;
-                                let body: Vec<u8> = if len == 0 {
-                                    Vec::new()
-                                } else {
-                                    body_slice[..len].to_vec()
-                                };
-                                let reusable: bool = !disable_keep_alive
-                                    && !has_trailing
-                                    && parsed_head.allows_keep_alive;
-                                let response: HttpResponse = HttpResponse {
-                                    version: parsed_head.version,
-                                    status_code: parsed_head.status_code,
-                                    reason_phrase: parsed_head.reason_phrase,
-                                    headers: parsed_head.headers,
-                                    body,
-                                };
-                                return Poll::Ready(Ok(Some((
-                                    response,
-                                    parsed_head.redirect_url,
-                                    reusable,
-                                ))));
-                            }
-                            if parsed_head.framing == ResponseFraming::Chunked {
-                                let body_slice: &[u8] = &filled[head_end..first_n];
-                                let mut fast_chunked: ChunkedDecoder = ChunkedDecoder::new();
-                                match fast_chunked.advance(body_slice) {
-                                    Ok(true) => {
-                                        let has_trailing: bool =
-                                            fast_chunked.has_trailing(body_slice.len());
-                                        let body: Vec<u8> = fast_chunked.take_decoded();
-                                        let reusable: bool = !disable_keep_alive
-                                            && !has_trailing
-                                            && parsed_head.allows_keep_alive;
-                                        let response: HttpResponse = HttpResponse {
-                                            version: parsed_head.version,
-                                            status_code: parsed_head.status_code,
-                                            reason_phrase: parsed_head.reason_phrase,
-                                            headers: parsed_head.headers,
-                                            body,
-                                        };
-                                        return Poll::Ready(Ok(Some((
-                                            response,
-                                            parsed_head.redirect_url,
-                                            reusable,
-                                        ))));
-                                    }
-                                    Ok(false) => {
-                                        pre_chunked = Some(fast_chunked);
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            pre_parsed_head = Some(parsed_head);
-                        }
-                    }
-                    let mut spill: Vec<u8> = take_client_buffer(buffer_size.max(8192).max(first_n));
-                    spill.extend_from_slice(filled);
-                    Poll::Ready(Err(Ok((spill, pre_parsed_head, pre_chunked))))
-                }
-            }
-        })
-        .await;
-        let (mut response_bytes, mut head, pre_chunked): (
-            Vec<u8>,
-            Option<ParsedFinalHead>,
-            Option<ChunkedDecoder>,
-        ) = match fast_outcome {
-            Ok(Some(done)) => return Ok(done),
-            Ok(None) => {
-                return Err((
-                    RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
-                    0,
-                ));
-            }
-            Err(Err(err)) => return Err((err, 0)),
-            Err(Ok((spill, parsed_head, pre_chunked))) => (spill, parsed_head, pre_chunked),
+        read_buf.clear();
+        let initial_cap: usize = buffer_size.max(SYNC_READ_SCRATCH_CAP);
+        if read_buf.capacity() < initial_cap {
+            read_buf.reserve(initial_cap);
+        }
+        let first_n: usize = match stream.read_buf(read_buf).await {
+            Ok(n) => n,
+            Err(error) => return Err((RequestError::Request(error.to_string()), 0)),
         };
+        if first_n == 0 {
+            return Err((
+                RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
+                0,
+            ));
+        }
+        let mut head: Option<ParsedFinalHead> = None;
+        let mut pre_chunked: Option<ChunkedDecoder> = None;
+        if let Some(pos) = find_double_crlf(&read_buf[..first_n], 0) {
+            let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
+            if let Ok(Some(parsed_head)) =
+                parse_final_response_head(&read_buf[..head_end], head_end, is_head)
+            {
+                if let ResponseFraming::Fixed(len) = parsed_head.framing
+                    && first_n >= head_end + len
+                {
+                    let body_slice: &[u8] = &read_buf[head_end..first_n];
+                    let has_trailing: bool = body_slice.len() != len;
+                    let body: Vec<u8> = if len == 0 {
+                        Vec::new()
+                    } else {
+                        body_slice[..len].to_vec()
+                    };
+                    let reusable: bool =
+                        !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
+                    let response: HttpResponse = HttpResponse {
+                        version: parsed_head.version,
+                        status_code: parsed_head.status_code,
+                        reason_phrase: parsed_head.reason_phrase,
+                        headers: parsed_head.headers,
+                        body,
+                    };
+                    return Ok((response, parsed_head.redirect_url, reusable));
+                }
+                if parsed_head.framing == ResponseFraming::Chunked {
+                    let body_slice: &[u8] = &read_buf[head_end..first_n];
+                    let mut fast_chunked: ChunkedDecoder = ChunkedDecoder::new();
+                    match fast_chunked.advance(body_slice) {
+                        Ok(true) => {
+                            let has_trailing: bool = fast_chunked.has_trailing(body_slice.len());
+                            let body: Vec<u8> = fast_chunked.take_decoded();
+                            let reusable: bool = !disable_keep_alive
+                                && !has_trailing
+                                && parsed_head.allows_keep_alive;
+                            let response: HttpResponse = HttpResponse {
+                                version: parsed_head.version,
+                                status_code: parsed_head.status_code,
+                                reason_phrase: parsed_head.reason_phrase,
+                                headers: parsed_head.headers,
+                                body,
+                            };
+                            return Ok((response, parsed_head.redirect_url, reusable));
+                        }
+                        Ok(false) => {
+                            pre_chunked = Some(fast_chunked);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                head = Some(parsed_head);
+            }
+        }
         let chunked_prefed: bool = pre_chunked.is_some();
         let mut chunked: ChunkedDecoder = pre_chunked.unwrap_or_else(ChunkedDecoder::new);
         let mut interim_count: usize = 0;
-        let mut total_read: usize = response_bytes.len();
+        let mut total_read: usize = read_buf.len();
         let mut read_error: Option<RequestError> = None;
         if head.is_none() {
-            match find_parsed_final_head(&mut response_bytes, 0, is_head, &mut interim_count) {
+            match find_parsed_final_head(read_buf, 0, is_head, &mut interim_count) {
                 Ok(found) => head = found,
                 Err(error) => read_error = Some(error),
             }
@@ -1693,7 +1665,7 @@ impl HttpRequest {
             && !chunked_prefed
             && let Some(ref parsed) = head
         {
-            let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+            let body_slice: &[u8] = &read_buf[parsed.head_end..];
             match parsed.framing {
                 ResponseFraming::Fixed(length) => {
                     if body_slice.len() >= length {
@@ -1708,16 +1680,13 @@ impl HttpRequest {
             }
         }
         while read_error.is_none() && !already_done {
-            if response_bytes.capacity() - response_bytes.len() < buffer_size.min(4096) {
-                let new_cap: usize = calculate_buffer_capacity(
-                    &response_bytes,
-                    buffer_size,
-                    response_bytes.capacity(),
-                );
-                response_bytes.reserve(new_cap.saturating_sub(response_bytes.len()));
+            if read_buf.capacity() - read_buf.len() < buffer_size.min(4096) {
+                let new_cap: usize =
+                    calculate_buffer_capacity(read_buf, buffer_size, read_buf.capacity());
+                read_buf.reserve(new_cap.saturating_sub(read_buf.len()));
             }
-            let old_len: usize = response_bytes.len();
-            let n: usize = match stream.read_buf(&mut response_bytes).await {
+            let old_len: usize = read_buf.len();
+            let n: usize = match stream.read_buf(read_buf).await {
                 Ok(n) => n,
                 Err(error) => {
                     read_error = Some(RequestError::Request(error.to_string()));
@@ -1730,7 +1699,7 @@ impl HttpRequest {
             total_read += n;
             if head.is_none() {
                 match find_parsed_final_head(
-                    &mut response_bytes,
+                    read_buf,
                     old_len.saturating_sub(3),
                     is_head,
                     &mut interim_count,
@@ -1743,7 +1712,7 @@ impl HttpRequest {
                 }
             }
             if let Some(ref parsed) = head {
-                let body_slice: &[u8] = &response_bytes[parsed.head_end..];
+                let body_slice: &[u8] = &read_buf[parsed.head_end..];
                 match parsed.framing {
                     ResponseFraming::Fixed(length) => {
                         if body_slice.len() >= length {
@@ -1769,23 +1738,20 @@ impl HttpRequest {
             }
         }
         if let Some(error) = read_error {
-            return_client_buffer(response_bytes);
             return Err((error, total_read));
         }
         let Some(parsed_head) = head else {
-            return_client_buffer(response_bytes);
             return Err((
                 RequestError::HttpRequestPartsInsufficient(HttpStatus::BadRequest),
                 total_read,
             ));
         };
         let head_end: usize = parsed_head.head_end;
-        let oversize_buf: bool = response_bytes.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP;
+        let oversize_buf: bool = read_buf.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP;
         let (body, has_trailing): (Vec<u8>, bool) = match parsed_head.framing {
             ResponseFraming::Fixed(len) => {
-                let avail: usize = response_bytes.len() - head_end;
+                let avail: usize = read_buf.len() - head_end;
                 if avail < len {
-                    return_client_buffer(response_bytes);
                     return Err((
                         RequestError::InvalidContentLength(HttpStatus::BadRequest),
                         total_read,
@@ -1793,18 +1759,15 @@ impl HttpRequest {
                 }
                 let trailing: bool = avail != len;
                 if oversize_buf {
-                    response_bytes.copy_within(head_end..head_end + len, 0);
-                    response_bytes.truncate(len);
-                    (response_bytes, trailing)
+                    read_buf.copy_within(head_end..head_end + len, 0);
+                    read_buf.truncate(len);
+                    (mem::take(read_buf), trailing)
                 } else {
-                    let copied: Vec<u8> = response_bytes[head_end..head_end + len].to_vec();
-                    return_client_buffer(response_bytes);
-                    (copied, trailing)
+                    (read_buf[head_end..head_end + len].to_vec(), trailing)
                 }
             }
             ResponseFraming::Chunked => {
-                let trailing: bool = chunked.has_trailing(response_bytes.len() - head_end);
-                return_client_buffer(response_bytes);
+                let trailing: bool = chunked.has_trailing(read_buf.len() - head_end);
                 match chunked.into_decoded() {
                     Ok(decoded) => (decoded, trailing),
                     Err(err) => return Err((err, total_read)),
@@ -1812,14 +1775,12 @@ impl HttpRequest {
             }
             ResponseFraming::Close => {
                 if oversize_buf {
-                    let body_len: usize = response_bytes.len() - head_end;
-                    response_bytes.copy_within(head_end.., 0);
-                    response_bytes.truncate(body_len);
-                    (response_bytes, true)
+                    let body_len: usize = read_buf.len() - head_end;
+                    read_buf.copy_within(head_end.., 0);
+                    read_buf.truncate(body_len);
+                    (mem::take(read_buf), true)
                 } else {
-                    let copied: Vec<u8> = response_bytes[head_end..].to_vec();
-                    return_client_buffer(response_bytes);
-                    (copied, true)
+                    (read_buf[head_end..].to_vec(), true)
                 }
             }
         };

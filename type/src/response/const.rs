@@ -51,3 +51,6 @@ pub(crate) const FAST_DEFAULT_CONTENT_TYPE_LINE: &[u8] =
 
 /// Pre-encoded default keep-alive header line.
 pub(crate) const FAST_CONNECTION_KEEP_ALIVE_LINE: &[u8] = b"connection:keep-alive\r\n";
+
+/// Maximum validated `(name, value)` header pairs cached on the stack during response serialization.
+pub(crate) const RESPONSE_INLINE_HEADER_CAP: usize = 32;

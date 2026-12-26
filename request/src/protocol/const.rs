@@ -49,6 +49,9 @@ pub(crate) const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 /// Stack buffer capacity for zero-allocation HTTP/2 URI serialization.
 pub(crate) const H2_URI_STACK_CAP: usize = 256;
 
+/// Stack buffer capacity for zero-allocation HTTP/1.1 wire request serialization.
+pub(crate) const WIRE_REQUEST_STACK_CAP: usize = 512;
+
 /// Default HTTP/1.1 tail headers emitted when a request has no custom headers and keep-alive is enabled.
 pub(crate) const DEFAULT_WIRE_TAIL_KEEP_ALIVE: &[u8] =
     b"\r\naccept: */*\r\nuser-agent: hyperlane\r\nconnection: keep-alive\r\n\r\n";

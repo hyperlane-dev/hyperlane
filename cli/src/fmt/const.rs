@@ -26,7 +26,10 @@ pub(crate) const FMT_EXT_RS: &str = "rs";
 pub(crate) const FMT_PARALLEL_MIN_DIRS: usize = 4;
 
 /// Maximum worker threads spawned for parallel workspace attribute formatting.
-pub(crate) const FMT_MAX_WORKERS: usize = 8;
+pub(crate) const FMT_MAX_WORKERS: usize = 16;
+
+/// ASCII high-bit mask used to detect non-ASCII UTF-8 bytes in a single SIMD pass.
+pub(crate) const FMT_ASCII_HIGH_BIT: u8 = 0x80;
 
 /// Directories skipped during recursive Rust source traversal.
 pub(crate) const FMT_SKIP_DIRS: &[&str] = &[

@@ -20,6 +20,185 @@ fn may_start_hyperlane_attr(bytes: &[u8], start: usize) -> bool {
     (HYPERLANE_ATTR_PAIR_MASK[b0] & b1_bit) != 0
 }
 
+/// Scans the scalar tail of `bytes` starting at `start_idx` for `#` or `\r` while tracking non-ASCII bytes.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw source file bytes.
+/// - `usize` - Starting byte offset.
+/// - `bool` - Whether any non-ASCII byte was already observed before `start_idx`.
+///
+/// # Returns
+///
+/// - `(Option<usize>, bool)` - `(first_hash_or_cr_offset, saw_non_ascii_before_hit)`.
+#[inline(always)]
+fn scan_hash_cr_and_ascii_tail(
+    bytes: &[u8],
+    start_idx: usize,
+    mut non_ascii: bool,
+) -> (Option<usize>, bool) {
+    let len: usize = bytes.len();
+    let mut idx: usize = start_idx;
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if byte == FMT_BYTE_HASH || byte == FMT_BYTE_CR {
+            return (Some(idx), non_ascii);
+        }
+        if byte >= FMT_ASCII_HIGH_BIT {
+            non_ascii = true;
+        }
+        idx += 1;
+    }
+    (None, non_ascii)
+}
+
+/// Scans `bytes` in a single NEON SIMD pass for the first `#` or `\r` byte while tracking whether any non-ASCII byte was observed.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw source file bytes.
+///
+/// # Returns
+///
+/// - `(Option<usize>, bool)` - `(first_hash_or_cr_offset, saw_non_ascii_before_hit)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn scan_hash_cr_and_ascii(bytes: &[u8]) -> (Option<usize>, bool) {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    let mut non_ascii: bool = false;
+    let ptr: *const u8 = bytes.as_ptr();
+    // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+    unsafe {
+        let vhash: uint8x16_t = vdupq_n_u8(FMT_BYTE_HASH);
+        let vcr: uint8x16_t = vdupq_n_u8(FMT_BYTE_CR);
+        let mut acc_or: uint8x16_t = vdupq_n_u8(0);
+        while idx + 32 <= len {
+            let c0: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let c1: uint8x16_t = vld1q_u8(ptr.add(idx + 16));
+            let h0: uint8x16_t = vorrq_u8(vceqq_u8(c0, vhash), vceqq_u8(c0, vcr));
+            let h1: uint8x16_t = vorrq_u8(vceqq_u8(c1, vhash), vceqq_u8(c1, vcr));
+            if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
+                break;
+            }
+            acc_or = vorrq_u8(acc_or, vorrq_u8(c0, c1));
+            idx += 32;
+        }
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vhash), vceqq_u8(chunk, vcr));
+            if vmaxvq_u8(hit) != 0 {
+                if vmaxvq_u8(acc_or) >= FMT_ASCII_HIGH_BIT {
+                    non_ascii = true;
+                }
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                    0,
+                );
+                let rel: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                let hit_pos: usize = idx + rel;
+                if !non_ascii {
+                    let mut tail_i: usize = idx;
+                    while tail_i < hit_pos {
+                        if bytes[tail_i] >= FMT_ASCII_HIGH_BIT {
+                            non_ascii = true;
+                            break;
+                        }
+                        tail_i += 1;
+                    }
+                }
+                return (Some(hit_pos), non_ascii);
+            }
+            acc_or = vorrq_u8(acc_or, chunk);
+            idx += 16;
+        }
+        if vmaxvq_u8(acc_or) >= FMT_ASCII_HIGH_BIT {
+            non_ascii = true;
+        }
+    }
+    scan_hash_cr_and_ascii_tail(bytes, idx, non_ascii)
+}
+
+/// Scans `bytes` in a single SSE2 SIMD pass for the first `#` or `\r` byte while tracking whether any non-ASCII byte was observed.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw source file bytes.
+///
+/// # Returns
+///
+/// - `(Option<usize>, bool)` - `(first_hash_or_cr_offset, saw_non_ascii_before_hit)`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn scan_hash_cr_and_ascii(bytes: &[u8]) -> (Option<usize>, bool) {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    let mut non_ascii: bool = false;
+    let ptr: *const u8 = bytes.as_ptr();
+    // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+    unsafe {
+        let vhash: __m128i = _mm_set1_epi8(FMT_BYTE_HASH as i8);
+        let vcr: __m128i = _mm_set1_epi8(FMT_BYTE_CR as i8);
+        let mut acc_or: __m128i = _mm_set1_epi8(0);
+        while idx + 32 <= len {
+            let c0: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let c1: __m128i = _mm_loadu_si128(ptr.add(idx + 16).cast::<__m128i>());
+            let h0: __m128i = _mm_or_si128(_mm_cmpeq_epi8(c0, vhash), _mm_cmpeq_epi8(c0, vcr));
+            let h1: __m128i = _mm_or_si128(_mm_cmpeq_epi8(c1, vhash), _mm_cmpeq_epi8(c1, vcr));
+            if _mm_movemask_epi8(_mm_or_si128(h0, h1)) != 0 {
+                break;
+            }
+            acc_or = _mm_or_si128(acc_or, _mm_or_si128(c0, c1));
+            idx += 32;
+        }
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let hit: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vhash), _mm_cmpeq_epi8(chunk, vcr));
+            let mask: i32 = _mm_movemask_epi8(hit);
+            if mask != 0 {
+                if _mm_movemask_epi8(acc_or) != 0 {
+                    non_ascii = true;
+                }
+                let rel: usize = mask.trailing_zeros() as usize;
+                let hit_pos: usize = idx + rel;
+                if !non_ascii {
+                    let mut tail_i: usize = idx;
+                    while tail_i < hit_pos {
+                        if bytes[tail_i] >= FMT_ASCII_HIGH_BIT {
+                            non_ascii = true;
+                            break;
+                        }
+                        tail_i += 1;
+                    }
+                }
+                return (Some(hit_pos), non_ascii);
+            }
+            acc_or = _mm_or_si128(acc_or, chunk);
+            idx += 16;
+        }
+        if _mm_movemask_epi8(acc_or) != 0 {
+            non_ascii = true;
+        }
+    }
+    scan_hash_cr_and_ascii_tail(bytes, idx, non_ascii)
+}
+
+/// Scans `bytes` in a scalar fallback pass for the first `#` or `\r` byte while tracking whether any non-ASCII byte was observed.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw source file bytes.
+///
+/// # Returns
+///
+/// - `(Option<usize>, bool)` - `(first_hash_or_cr_offset, saw_non_ascii_before_hit)`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline(always)]
+pub(crate) fn scan_hash_cr_and_ascii(bytes: &[u8]) -> (Option<usize>, bool) {
+    scan_hash_cr_and_ascii_tail(bytes, 0, false)
+}
+
 /// Finds the next `#` or `\r` byte offset inside `bytes` using 16-byte SIMD (NEON/SSE2) with a scalar tail.
 ///
 /// # Arguments

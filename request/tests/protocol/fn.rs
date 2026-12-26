@@ -571,7 +571,10 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         async_port,
         None,
         root_fp,
-        async_stream,
+        AsyncH1Conn {
+            stream: async_stream,
+            read_buf: Vec::new(),
+        },
     );
     assert!(ASYNC_H1_POOL.get().unwrap().contains_port(async_port));
     assert!(take_async_h1_conn(false, "drain-async.invalid", async_port, None, root_fp).is_some());
@@ -588,7 +591,10 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         .insert_for_test(
             expired_key_async,
             PooledAsyncConn {
-                stream: expired_async,
+                stream: AsyncH1Conn {
+                    stream: expired_async,
+                    read_buf: Vec::new(),
+                },
                 idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
             },
         );
@@ -609,7 +615,10 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         None,
         root_fp,
         500,
-        sync_stream,
+        SyncH1Conn {
+            stream: sync_stream,
+            read_buf: Vec::new(),
+        },
     );
     assert!(SYNC_H1_POOL.get().unwrap().contains_port(sync_port));
     assert!(
@@ -625,7 +634,10 @@ async fn test_h1_pool_removes_drained_and_expired_keys() {
         .insert_for_test(
             expired_key_sync,
             PooledSyncConn {
-                stream: expired_sync,
+                stream: SyncH1Conn {
+                    stream: expired_sync,
+                    read_buf: Vec::new(),
+                },
                 idle_since: Instant::now() - Duration::from_secs(POOL_IDLE_TTL_SECS + 5),
             },
         );
@@ -938,6 +950,11 @@ async fn test_tls_client_transports_read_write_flush_shutdown_and_timeout() {
     .unwrap();
     assert_eq!(&sync_reply, b"pong");
     server.await.unwrap();
+    let plain_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_addr: SocketAddr = plain_listener.local_addr().unwrap();
+    let plain_client: TcpStream = TcpStream::connect(plain_addr).unwrap();
+    let mut sync_tcp: SyncClientTransport = SyncClientTransport::Tcp(plain_client);
+    sync_tcp.flush().unwrap();
 }
 
 #[test]
@@ -3969,4 +3986,70 @@ async fn test_interim_plus_complete_chunked_and_h2_content_length_multi_frame() 
     let mut bad_hdr_async: HttpRequest = HttpRequest::get("http://127.0.0.1:9/test");
     bad_hdr_async.set_header("bad header", "v");
     assert!(bad_hdr_async.send_async().await.is_err());
+    let big_body: String = "x".repeat(600);
+    let big_req: HttpRequest = RequestBuilder::new()
+        .post("http://127.0.0.1:8080/big")
+        .header("x-big", "y".repeat(600))
+        .body(big_body)
+        .build();
+    let big_target: FastUrlParts<'_> = parse_url_fast(big_req.get_url()).unwrap();
+    let mut big_wire: Vec<u8> = Vec::new();
+    build_wire_request_parts_into(
+        &big_req,
+        &big_target,
+        "POST",
+        false,
+        "HTTP/1.1",
+        &mut big_wire,
+    );
+    assert!(big_wire.len() > 1000);
+    let mut bad_wire: Vec<u8> = Vec::new();
+    build_wire_request_parts_into(
+        &bad_hdr_async,
+        &big_target,
+        "GET",
+        false,
+        "HTTP/1.1",
+        &mut bad_wire,
+    );
+    assert!(bad_wire.is_empty());
+    let oversize_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oversize_addr: SocketAddr = oversize_listener.local_addr().unwrap();
+    let oversize_port: u16 = oversize_addr.port();
+    let oversize_async: AsyncClientTransport = AsyncClientTransport::Tcp(
+        http_type::tokio::net::TcpStream::connect(oversize_addr)
+            .await
+            .unwrap(),
+    );
+    put_async_h1_conn(
+        false,
+        "oversize.invalid",
+        oversize_port,
+        None,
+        0,
+        AsyncH1Conn {
+            stream: oversize_async,
+            read_buf: Vec::with_capacity(CLIENT_MAX_POOLED_BUFFER_CAP + 64),
+        },
+    );
+    let taken_async: AsyncH1Conn =
+        take_async_h1_conn(false, "oversize.invalid", oversize_port, None, 0).unwrap();
+    assert_eq!(taken_async.read_buf.capacity(), 0);
+    let oversize_sync: SyncClientTransport =
+        SyncClientTransport::Tcp(TcpStream::connect(oversize_addr).unwrap());
+    put_sync_h1_conn(
+        false,
+        "oversize.invalid",
+        oversize_port,
+        None,
+        0,
+        0,
+        SyncH1Conn {
+            stream: oversize_sync,
+            read_buf: Vec::with_capacity(CLIENT_MAX_POOLED_BUFFER_CAP + 64),
+        },
+    );
+    let taken_sync: SyncH1Conn =
+        take_sync_h1_conn(false, "oversize.invalid", oversize_port, None, 0, 0).unwrap();
+    assert_eq!(taken_sync.read_buf.capacity(), 0);
 }

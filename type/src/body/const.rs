@@ -19,6 +19,9 @@ pub(crate) const MULTIPART_PARAMETER_QUOTE: &str = "\"";
 /// The maximum number of parts accepted from a single `multipart/form-data` body.
 pub(crate) const MULTIPART_MAX_PARTS: usize = 1024;
 
+/// Stack buffer capacity for formatting a multipart `--<boundary>` delimiter without heap allocation.
+pub(crate) const MULTIPART_STACK_DELIMITER_CAP: usize = 128;
+
 /// The bare line feed used by lenient parsers that accept `\n` line breaks.
 pub(crate) const MULTIPART_LINE_FEED: &[u8] = b"\n";
 

@@ -623,10 +623,7 @@ unsafe fn write_uninit_byte(base: *mut u8, offset: &mut usize, byte: u8) {
     *offset += 1;
 }
 
-/// Validates outgoing headers and serializes an HTTP/1 request directly into `out` in a fused pass.
-///
-/// Eliminates the redundant separate header-validation traversal over `request.get_headers()`
-/// before serializing wire bytes into `out`.
+/// Validates outgoing headers and serializes an HTTP/1 request into a stack or pooled heap buffer.
 ///
 /// # Arguments
 ///
@@ -635,19 +632,17 @@ unsafe fn write_uninit_byte(base: *mut u8, offset: &mut usize, byte: u8) {
 /// - `&str` - Validated HTTP method token.
 /// - `bool` - Whether the method is `HEAD`.
 /// - `&str` - Validated HTTP version token.
-/// - `&mut Vec<u8>` - Destination wire buffer (cleared before writing).
 ///
 /// # Returns
 ///
-/// - `Result<(), RequestError>` - `Ok(())` when headers are valid and serialized, or an error.
-pub(crate) fn try_build_wire_request_parts_into(
+/// - `Result<WireRequestBuf, RequestError>` - Serialized wire request buffer, or a validation error.
+pub(crate) fn try_build_wire_request_parts(
     request: &HttpRequest,
     target: &FastUrlParts<'_>,
     method_token: &str,
     is_head: bool,
     version: &str,
-    out: &mut Vec<u8>,
-) -> Result<(), RequestError> {
+) -> Result<WireRequestBuf, RequestError> {
     let host_value: &str = target.host;
     let path: &str = target.path;
     let query: &str = target.query;
@@ -699,13 +694,20 @@ pub(crate) fn try_build_wire_request_parts_into(
             + cl_digits.len()
             + tail.len()
             + body_slice.len();
-        out.clear();
-        if out.capacity() < total_len {
-            out.reserve(total_len);
-        }
-        let base: *mut u8 = out.as_mut_ptr();
+        let mut stack_buf: [MaybeUninit<u8>; WIRE_REQUEST_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; WIRE_REQUEST_STACK_CAP];
+        let mut heap_buf: Vec<u8> = if total_len <= WIRE_REQUEST_STACK_CAP {
+            Vec::new()
+        } else {
+            take_client_buffer(total_len)
+        };
+        let base: *mut u8 = if total_len <= WIRE_REQUEST_STACK_CAP {
+            stack_buf.as_mut_ptr().cast::<u8>()
+        } else {
+            heap_buf.as_mut_ptr()
+        };
         let mut off: usize = 0;
-        // SAFETY: `out.capacity() >= total_len`, which equals the exact sum of every write below.
+        // SAFETY: Selected buffer has capacity `>= total_len`, matching the exact sum of every write below.
         unsafe {
             write_uninit_bytes(base, &mut off, method_token.as_bytes());
             write_uninit_byte(base, &mut off, SPACE_U8);
@@ -736,9 +738,23 @@ pub(crate) fn try_build_wire_request_parts_into(
             write_uninit_bytes(base, &mut off, cl_digits);
             write_uninit_bytes(base, &mut off, tail);
             write_uninit_bytes(base, &mut off, body_slice);
-            out.set_len(off);
+            if total_len > WIRE_REQUEST_STACK_CAP {
+                heap_buf.set_len(off);
+            }
         }
-        return Ok(());
+        return if total_len <= WIRE_REQUEST_STACK_CAP {
+            Ok(WireRequestBuf {
+                stack: stack_buf,
+                stack_len: off,
+                heap: None,
+            })
+        } else {
+            Ok(WireRequestBuf {
+                stack: stack_buf,
+                stack_len: 0,
+                heap: Some(heap_buf),
+            })
+        };
     }
     let mut has_host: bool = false;
     let mut has_content_length: bool = false;
@@ -808,13 +824,20 @@ pub(crate) fn try_build_wire_request_parts_into(
         total_len +=
             CONNECTION.len() + HEADER_VALUE_SEPARATOR.len() + conn_val.len() + HTTP_BR_BYTES.len();
     }
-    out.clear();
-    if out.capacity() < total_len {
-        out.reserve(total_len);
-    }
-    let base: *mut u8 = out.as_mut_ptr();
+    let mut stack_buf: [MaybeUninit<u8>; WIRE_REQUEST_STACK_CAP] =
+        [const { MaybeUninit::uninit() }; WIRE_REQUEST_STACK_CAP];
+    let mut heap_buf: Vec<u8> = if total_len <= WIRE_REQUEST_STACK_CAP {
+        Vec::new()
+    } else {
+        take_client_buffer(total_len)
+    };
+    let base: *mut u8 = if total_len <= WIRE_REQUEST_STACK_CAP {
+        stack_buf.as_mut_ptr().cast::<u8>()
+    } else {
+        heap_buf.as_mut_ptr()
+    };
     let mut off: usize = 0;
-    // SAFETY: `out.capacity() >= total_len`, which equals the exact sum of every write below.
+    // SAFETY: Selected buffer has capacity `>= total_len`, matching the exact sum of every write below.
     unsafe {
         write_uninit_bytes(base, &mut off, method_token.as_bytes());
         write_uninit_byte(base, &mut off, SPACE_U8);
@@ -874,9 +897,23 @@ pub(crate) fn try_build_wire_request_parts_into(
         }
         write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
         write_uninit_bytes(base, &mut off, body_slice);
-        out.set_len(off);
+        if total_len > WIRE_REQUEST_STACK_CAP {
+            heap_buf.set_len(off);
+        }
     }
-    Ok(())
+    if total_len <= WIRE_REQUEST_STACK_CAP {
+        Ok(WireRequestBuf {
+            stack: stack_buf,
+            stack_len: off,
+            heap: None,
+        })
+    } else {
+        Ok(WireRequestBuf {
+            stack: stack_buf,
+            stack_len: 0,
+            heap: Some(heap_buf),
+        })
+    }
 }
 
 /// Serializes an HTTP/1 request directly into `out` from borrowed URL slices without extra allocations.
@@ -898,8 +935,12 @@ pub(crate) fn build_wire_request_parts_into(
     version: &str,
     out: &mut Vec<u8>,
 ) {
-    let _: Result<(), RequestError> =
-        try_build_wire_request_parts_into(request, target, method_token, is_head, version, out);
+    out.clear();
+    if let Ok(wire) = try_build_wire_request_parts(request, target, method_token, is_head, version)
+    {
+        out.extend_from_slice(wire.as_slice());
+        wire.recycle();
+    }
 }
 
 /// Reports whether the outgoing request opts out of HTTP keep-alive connection pooling.
