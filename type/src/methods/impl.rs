@@ -62,21 +62,23 @@ impl FromStr for Method {
     /// A `Result` containing the `Method` variant if successful, or `Self::Err` on failure.
     #[inline(always)]
     fn from_str(methods_str: &str) -> Result<Self, Self::Err> {
-        match methods_str {
-            GET => Ok(Self::Get),
-            POST => Ok(Self::Post),
-            PUT => Ok(Self::Put),
-            DELETE => Ok(Self::Delete),
-            PATCH => Ok(Self::Patch),
-            HEAD => Ok(Self::Head),
-            OPTIONS => Ok(Self::Options),
-            CONNECT => Ok(Self::Connect),
-            TRACE => Ok(Self::Trace),
+        let bytes: &[u8] = methods_str.as_bytes();
+        match bytes.len() {
+            3 if bytes == GET.as_bytes() => Ok(Self::Get),
+            3 if bytes == PUT.as_bytes() => Ok(Self::Put),
+            4 if bytes == POST.as_bytes() => Ok(Self::Post),
+            4 if bytes == HEAD.as_bytes() => Ok(Self::Head),
+            5 if bytes == PATCH.as_bytes() => Ok(Self::Patch),
+            5 if bytes == TRACE.as_bytes() => Ok(Self::Trace),
+            6 if bytes == DELETE.as_bytes() => Ok(Self::Delete),
+            7 if bytes == OPTIONS.as_bytes() => Ok(Self::Options),
+            7 if bytes == CONNECT.as_bytes() => Ok(Self::Connect),
             _ => Ok(Self::Unknown(methods_str.to_string())),
         }
     }
 }
 
+/// Inherent implementation of [`Method`].
 impl Method {
     /// Checks if the current method is `GET`.
     ///

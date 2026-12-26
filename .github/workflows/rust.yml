@@ -519,6 +519,7 @@ jobs:
             "hyperlane-plugin-mq"
             "hyperlane-plugin-multipart"
             "hyperlane-plugin-negotiate"
+            "hyperlane-plugin-oauth2"
             "hyperlane-plugin-openapi"
             "hyperlane-plugin-problem-details"
             "hyperlane-plugin-proxy-protocol"

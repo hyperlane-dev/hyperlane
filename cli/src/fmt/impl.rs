@@ -139,7 +139,7 @@ impl HyperlaneFormatter {
     /// - `io::Result<Vec<String>>` - List of modified or non-compliant file paths in input order.
     fn process_attr_file_batch(files: &[PathBuf], check: bool) -> io::Result<Vec<String>> {
         let mut changed: Vec<String> = Vec::new();
-        let mut read_buf: String = String::new();
+        let mut read_buf: String = String::with_capacity(8192);
         let mut scratch: String = String::new();
         for file_path in files {
             read_buf.clear();

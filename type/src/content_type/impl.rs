@@ -204,18 +204,13 @@ impl FromStr for ContentType {
     /// - `Result<Self, Self::Err>` - Parse result
     #[inline(always)]
     fn from_str(data: &str) -> Result<Self, Self::Err> {
-        let variant: Self = if data.eq_ignore_ascii_case(APPLICATION_JSON) {
-            Self::ApplicationJson
-        } else if data.eq_ignore_ascii_case(APPLICATION_XML) {
-            Self::ApplicationXml
-        } else if data.eq_ignore_ascii_case(TEXT_PLAIN) {
-            Self::TextPlain
-        } else if data.eq_ignore_ascii_case(TEXT_HTML) {
-            Self::TextHtml
-        } else if data.eq_ignore_ascii_case(FORM_URLENCODED) {
-            Self::FormUrlEncoded
-        } else {
-            Self::Unknown
+        let variant: Self = match data.len() {
+            9 if data.eq_ignore_ascii_case(TEXT_HTML) => Self::TextHtml,
+            10 if data.eq_ignore_ascii_case(TEXT_PLAIN) => Self::TextPlain,
+            15 if data.eq_ignore_ascii_case(APPLICATION_XML) => Self::ApplicationXml,
+            16 if data.eq_ignore_ascii_case(APPLICATION_JSON) => Self::ApplicationJson,
+            33 if data.eq_ignore_ascii_case(FORM_URLENCODED) => Self::FormUrlEncoded,
+            _ => Self::Unknown,
         };
         Ok(variant)
     }

@@ -1,5 +1,25 @@
 use super::*;
 
+/// Fast single-load 2-byte prefix filter rejecting non-Hyperlane Rust attributes (`#[derive`, `#[inline`, `#[cfg`, `#[test`, `#[must_use`, `#[repr`, etc.) before line scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full source bytes.
+/// - `usize` - Offset immediately after `#[`.
+///
+/// # Returns
+///
+/// - `bool` - `true` only when the 2-byte prefix can start a Hyperlane attribute, whitespace, or `::` path.
+#[inline(always)]
+fn may_start_hyperlane_attr(bytes: &[u8], start: usize) -> bool {
+    if start + 1 >= bytes.len() {
+        return false;
+    }
+    let b0: usize = usize::from(bytes[start] & 63);
+    let b1_bit: u32 = 1u32 << (bytes[start + 1] & 31);
+    (HYPERLANE_ATTR_PAIR_MASK[b0] & b1_bit) != 0
+}
+
 /// Finds the next `#` or `\r` byte offset inside `bytes` using 16-byte SIMD (NEON/SSE2) with a scalar tail.
 ///
 /// # Arguments
@@ -89,7 +109,7 @@ fn leading_attr_line_start(bytes: &[u8], pos: usize) -> Option<usize> {
     Some(0)
 }
 
-/// Finds the next `\n` byte offset starting at `start` (or `bytes.len()` when absent).
+/// Finds the next `\n` byte offset starting at `start` using 16-byte SIMD (NEON/SSE2) (or `bytes.len()` when absent).
 ///
 /// # Arguments
 ///
@@ -103,6 +123,42 @@ fn leading_attr_line_start(bytes: &[u8], pos: usize) -> Option<usize> {
 fn find_line_end(bytes: &[u8], start: usize) -> usize {
     let mut idx: usize = start;
     let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vlf: uint8x16_t = vdupq_n_u8(b'\n');
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vlf);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vlf: __m128i = _mm_set1_epi8(b'\n' as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vlf));
+                if mask != 0 {
+                    return idx + (mask.trailing_zeros() as usize);
+                }
+                idx += 16;
+            }
+        }
+    }
     while idx < len {
         if bytes[idx] == b'\n' {
             return idx;
@@ -156,6 +212,10 @@ pub(crate) fn try_format_hyperlane_attributes_with_scratch(
         }
         if hit_pos + 1 >= len || bytes[hit_pos + 1] != b'[' {
             pos = hit_pos + 1;
+            continue;
+        }
+        if !may_start_hyperlane_attr(bytes, hit_pos + 2) {
+            pos = hit_pos + 2;
             continue;
         }
         let Some(line_start) = leading_attr_line_start(bytes, hit_pos) else {
@@ -241,6 +301,10 @@ pub(crate) fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut Str
         }
         if hit_pos + 1 >= len || bytes[hit_pos + 1] != b'[' {
             pos = hit_pos + 1;
+            continue;
+        }
+        if !may_start_hyperlane_attr(bytes, hit_pos + 2) {
+            pos = hit_pos + 2;
             continue;
         }
         let Some(line_start) = leading_attr_line_start(bytes, hit_pos) else {

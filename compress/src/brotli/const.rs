@@ -20,7 +20,7 @@ pub(crate) const BROTLI_POOL_MAX_WASTE_RATIO: usize = 4;
 pub(crate) const BROTLI_POOL_SMALL_ELEM_THRESHOLD: usize = 256;
 
 /// Stack scratch buffer size used when streaming encoded Brotli output.
-pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 4096;
+pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 32_768;
 
 /// Stack scratch buffer size used when streaming decoded Brotli output.
-pub(crate) const BROTLI_DECODE_SCRATCH_LEN: usize = 8192;
+pub(crate) const BROTLI_DECODE_SCRATCH_LEN: usize = 32_768;

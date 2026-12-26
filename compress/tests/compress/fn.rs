@@ -12,6 +12,8 @@ fn from_str_maps_known_encoding_names() {
     assert_eq!(brotli, Compress::Br);
     assert_eq!(unknown, Compress::Unknown);
     assert_eq!(empty, Compress::Unknown);
+    assert_eq!("xx".parse::<Compress>().unwrap(), Compress::Unknown);
+    assert_eq!("foobar".parse::<Compress>().unwrap(), Compress::Unknown);
 }
 
 #[test]

@@ -25,16 +25,12 @@ impl FromStr for Compress {
     ///   or `Ok(Compress::Unknown)` for unknown strings. Never returns `Err`.
     #[inline(always)]
     fn from_str(data: &str) -> Result<Self, Self::Err> {
-        if data.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP)
-            || data.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP)
-        {
-            Ok(Self::Gzip)
-        } else if data.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) {
-            Ok(Self::Deflate)
-        } else if data.eq_ignore_ascii_case(CONTENT_ENCODING_BROTLI) {
-            Ok(Self::Br)
-        } else {
-            Ok(Self::Unknown)
+        match data.len() {
+            2 if data.eq_ignore_ascii_case(CONTENT_ENCODING_BROTLI) => Ok(Self::Br),
+            4 if data.eq_ignore_ascii_case(CONTENT_ENCODING_GZIP) => Ok(Self::Gzip),
+            6 if data.eq_ignore_ascii_case(CONTENT_ENCODING_X_GZIP) => Ok(Self::Gzip),
+            7 if data.eq_ignore_ascii_case(CONTENT_ENCODING_DEFLATE) => Ok(Self::Deflate),
+            _ => Ok(Self::Unknown),
         }
     }
 }

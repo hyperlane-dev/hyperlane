@@ -150,29 +150,35 @@ pub(crate) fn parse_chunked_body(body_bytes: &[u8]) -> Result<Vec<u8>, RequestEr
 ///
 /// - `Result<usize, RequestError>` - The bounded size, or an error for invalid syntax or overflow.
 pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
-    if !is_valid_header_value(line) {
-        return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-    }
-    let extension_start: Option<usize> = line
-        .iter()
-        .position(|byte: &u8| *byte == CHUNK_EXTENSION_SEPARATOR);
-    let size_bytes: &[u8] = match extension_start {
-        Some(end) => line[..end].trim_ascii_end(),
-        None => line,
-    };
-    if size_bytes.is_empty() {
+    if line.is_empty() {
         return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
     }
     let mut size: usize = 0;
-    for &byte in size_bytes {
-        let raw_nibble: u8 = PARSER_HEX_LUT[usize::from(byte)];
-        if raw_nibble == PARSER_HEX_INVALID {
-            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+    let mut idx: usize = 0;
+    let len: usize = line.len();
+    while idx < len {
+        let nibble: u8 = PARSER_HEX_LUT[usize::from(line[idx])];
+        if nibble == PARSER_HEX_INVALID {
+            break;
         }
         size = size
             .checked_mul(16)
-            .and_then(|v: usize| v.checked_add(usize::from(raw_nibble)))
+            .and_then(|v: usize| v.checked_add(usize::from(nibble)))
             .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
+        idx += 1;
+    }
+    if idx == 0 {
+        return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+    }
+    if idx < len {
+        let tail: &[u8] = &line[idx..];
+        if !is_valid_header_value(tail) {
+            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+        }
+        let after_ows: &[u8] = tail.trim_ascii_start();
+        if after_ows.first() != Some(&CHUNK_EXTENSION_SEPARATOR) {
+            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+        }
     }
     if size > MAX_RESPONSE_CHUNK_SIZE {
         return Err(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest));
@@ -772,16 +778,20 @@ pub(crate) fn parse_status_code(status_bytes: &[u8]) -> usize {
     if status_bytes.len() != 3 {
         return 0;
     }
-    let d0: u8 = status_bytes[0].wrapping_sub(ASCII_ZERO);
-    let d1: u8 = status_bytes[1].wrapping_sub(ASCII_ZERO);
-    let d2: u8 = status_bytes[2].wrapping_sub(ASCII_ZERO);
-    if d0 > 9 {
+    let word: u32 = u32::from_le_bytes([
+        status_bytes[0],
+        status_bytes[1],
+        status_bytes[2],
+        ASCII_ZERO,
+    ]);
+    let non_digit: u32 =
+        (word.wrapping_sub(0x3030_3030) | 0x3939_3939u32.wrapping_sub(word)) & 0x8080_8080;
+    if non_digit != 0 {
         return 0;
     }
-    if d1 > 9 || d2 > 9 {
-        return 0;
-    }
-    usize::from(d0) * 100 + usize::from(d1) * 10 + usize::from(d2)
+    usize::from(status_bytes[0] - ASCII_ZERO) * 100
+        + usize::from(status_bytes[1] - ASCII_ZERO) * 10
+        + usize::from(status_bytes[2] - ASCII_ZERO)
 }
 
 /// Calculate the next buffer capacity for growing the response buffer.
@@ -1080,38 +1090,63 @@ pub(crate) fn parse_final_response_head(
     is_head: bool,
 ) -> Result<Option<ParsedFinalHead>, RequestError> {
     let status_start: usize = HTTP_STATUS_CODE_OFFSET;
-    let status_code: usize = headers_bytes
-        .get(status_start..status_start + 3)
-        .map_or(0, parse_status_code);
-    if headers_bytes
-        .get(..HTTP_STATUS_PREFIX.len())
-        .is_none_or(|prefix: &[u8]| !prefix.eq_ignore_ascii_case(HTTP_STATUS_PREFIX))
-        || headers_bytes.get(status_start - 1) != Some(&SPACE_U8)
-        || !(100..=599).contains(&status_code)
-        || !matches!(headers_bytes.get(status_start + 3), Some(b' ' | b'\r'))
-    {
-        return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
-    }
-    let status_line_end: usize = find_crlf(headers_bytes, 0).unwrap_or(headers_bytes.len());
-    let is_interim: bool =
-        status_code < HttpStatus::Ok.code() && status_code != HttpStatus::SwitchingProtocols.code();
-    let is_bodyless: bool = status_code == HttpStatus::SwitchingProtocols.code()
-        || status_code == HttpStatus::NoContent.code()
-        || status_code == HttpStatus::ResetContent.code()
-        || status_code == HttpStatus::NotModified.code();
-    let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
-    let version_bytes: &[u8] = &headers_bytes[..status_start - 1];
-    let is_http_1_0: bool = version_bytes == HTTP_VERSION_1_0.as_bytes();
-    let version: HttpVersion = if version_bytes == HTTP_VERSION_1_1.as_bytes() {
-        HttpVersion::Http1_1
-    } else if is_http_1_0 {
-        HttpVersion::Http1_0
+    let fast_ok: bool = headers_bytes.starts_with(FAST_HTTP11_200_OK_CRLF);
+    let (status_code, status_line_end, is_http_1_0, version, mut pos): (
+        usize,
+        usize,
+        bool,
+        HttpVersion,
+        usize,
+    ) = if fast_ok {
+        (
+            200,
+            FAST_HTTP11_200_OK_CRLF.len() - HTTP_BR_BYTES.len(),
+            false,
+            HttpVersion::Http1_1,
+            FAST_HTTP11_200_OK_CRLF.len(),
+        )
     } else {
-        from_utf8(version_bytes)
-            .ok()
-            .and_then(|v: &str| v.parse::<HttpVersion>().ok())
-            .unwrap_or_default()
+        let code: usize = headers_bytes
+            .get(status_start..status_start + 3)
+            .map_or(0, parse_status_code);
+        if headers_bytes
+            .get(..HTTP_STATUS_PREFIX.len())
+            .is_none_or(|prefix: &[u8]| !prefix.eq_ignore_ascii_case(HTTP_STATUS_PREFIX))
+            || headers_bytes.get(status_start - 1) != Some(&SPACE_U8)
+            || !(100..=599).contains(&code)
+            || !matches!(headers_bytes.get(status_start + 3), Some(b' ' | b'\r'))
+        {
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        }
+        let line_end: usize = find_crlf(headers_bytes, 0).unwrap_or(headers_bytes.len());
+        let version_bytes: &[u8] = &headers_bytes[..status_start - 1];
+        let http_1_0: bool = version_bytes == HTTP_VERSION_1_0.as_bytes();
+        let parsed_version: HttpVersion = if version_bytes == HTTP_VERSION_1_1.as_bytes() {
+            HttpVersion::Http1_1
+        } else if http_1_0 {
+            HttpVersion::Http1_0
+        } else {
+            from_utf8(version_bytes)
+                .ok()
+                .and_then(|v: &str| v.parse::<HttpVersion>().ok())
+                .unwrap_or_default()
+        };
+        let next_pos: usize = if line_end < headers_bytes.len() {
+            line_end + HTTP_BR_BYTES.len()
+        } else {
+            headers_bytes.len()
+        };
+        (code, line_end, http_1_0, parsed_version, next_pos)
     };
+    let is_interim: bool = !fast_ok
+        && status_code < HttpStatus::Ok.code()
+        && status_code != HttpStatus::SwitchingProtocols.code();
+    let is_bodyless: bool = !fast_ok
+        && (status_code == HttpStatus::SwitchingProtocols.code()
+            || status_code == HttpStatus::NoContent.code()
+            || status_code == HttpStatus::ResetContent.code()
+            || status_code == HttpStatus::NotModified.code());
+    let is_redirect_status: bool = !fast_ok && [301, 302, 303, 307, 308].contains(&status_code);
     let cl_name: &[u8] = &CONTENT_LENGTH_PATTERN[..CONTENT_LENGTH_PATTERN.len() - 1];
     let te_name: &[u8] = &TRANSFER_ENCODING_PATTERN[..TRANSFER_ENCODING_PATTERN.len() - 1];
     let loc_name: &[u8] = LOCATION.as_bytes();
@@ -1121,11 +1156,6 @@ pub(crate) fn parse_final_response_head(
     let mut loc_raw: Option<&[u8]> = None;
     let mut saw_close: bool = false;
     let mut saw_keep_alive: bool = false;
-    let mut pos: usize = if status_line_end < headers_bytes.len() {
-        status_line_end + HTTP_BR_BYTES.len()
-    } else {
-        headers_bytes.len()
-    };
     let mut headers: HashMapXxHash3_64<String, String> = if !is_interim
         && pos < headers_bytes.len()
         && !headers_bytes[pos..].starts_with(HTTP_BR_BYTES)
@@ -1275,31 +1305,35 @@ pub(crate) fn parse_final_response_head(
     } else {
         framing
     };
-    let reason_start: usize = (status_start + 3).min(status_line_end);
-    let reason_bytes: &[u8] = headers_bytes[reason_start..status_line_end].trim_ascii();
-    let reason_phrase: String = if reason_bytes.is_empty() {
-        HttpStatus::Unknown.to_string()
-    } else if reason_bytes == REASON_OK_BYTES {
+    let reason_phrase: String = if fast_ok {
         REASON_OK_STR.to_owned()
     } else {
-        let needs_ws_collapse: bool = reason_bytes.contains(&TAB_U8)
-            || reason_bytes
-                .windows(2)
-                .any(|pair: &[u8]| pair[0] == SPACE_U8 && pair[1] == SPACE_U8);
-        if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
-            reason_str.to_owned()
+        let reason_start: usize = (status_start + 3).min(status_line_end);
+        let reason_bytes: &[u8] = headers_bytes[reason_start..status_line_end].trim_ascii();
+        if reason_bytes.is_empty() {
+            HttpStatus::Unknown.to_string()
+        } else if reason_bytes == REASON_OK_BYTES {
+            REASON_OK_STR.to_owned()
         } else {
-            let mut result: String = String::with_capacity(reason_bytes.len());
-            for word in reason_bytes.split(|b: &u8| *b == SPACE_U8 || *b == TAB_U8) {
-                if word.is_empty() {
-                    continue;
+            let needs_ws_collapse: bool = reason_bytes.contains(&TAB_U8)
+                || reason_bytes
+                    .windows(2)
+                    .any(|pair: &[u8]| pair[0] == SPACE_U8 && pair[1] == SPACE_U8);
+            if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
+                reason_str.to_owned()
+            } else {
+                let mut result: String = String::with_capacity(reason_bytes.len());
+                for word in reason_bytes.split(|b: &u8| *b == SPACE_U8 || *b == TAB_U8) {
+                    if word.is_empty() {
+                        continue;
+                    }
+                    if !result.is_empty() {
+                        result.push(' ');
+                    }
+                    result.push_str(&String::from_utf8_lossy(word));
                 }
-                if !result.is_empty() {
-                    result.push(' ');
-                }
-                result.push_str(&String::from_utf8_lossy(word));
+                result
             }
-            result
         }
     };
     let allows_keep_alive: bool =

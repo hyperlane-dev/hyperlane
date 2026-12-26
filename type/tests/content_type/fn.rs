@@ -26,6 +26,28 @@ fn test_content_type_from_str() {
         "unknown/type".parse::<ContentType>().unwrap(),
         ContentType::Unknown
     );
+    assert_eq!(
+        "123456789".parse::<ContentType>().unwrap(),
+        ContentType::Unknown
+    );
+    assert_eq!(
+        "1234567890".parse::<ContentType>().unwrap(),
+        ContentType::Unknown
+    );
+    assert_eq!(
+        "123456789012345".parse::<ContentType>().unwrap(),
+        ContentType::Unknown
+    );
+    assert_eq!(
+        "1234567890123456".parse::<ContentType>().unwrap(),
+        ContentType::Unknown
+    );
+    assert_eq!(
+        "123456789012345678901234567890123"
+            .parse::<ContentType>()
+            .unwrap(),
+        ContentType::Unknown
+    );
     assert_eq!("".parse::<ContentType>().unwrap(), ContentType::Unknown);
 }
 

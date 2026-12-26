@@ -1,0 +1,20 @@
+[package]
+name = "hyperlane-plugin-oauth2"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 6749/6750/7662/7636 OAuth 2.0 & OIDC Resource Server middleware plugin for Hyperlane with 16-byte NEON/SSE2 Bearer token extraction, 128-bit pre-compiled scope bitmask authorization, 32-shard cache-line-aligned TTL introspection cache, RFC 7636 PKCE S256/plain verification, prebuilt RFC 6750 401/403 responses, zero-future synchronous fast paths, Enforce/Monitor modes, and 32-stripe atomic telemetry."""
+keywords = ["http", "oauth2", "oidc", "middleware", "hyperlane"]
+categories = ["authentication", "network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+lombok-macros = { workspace = true }

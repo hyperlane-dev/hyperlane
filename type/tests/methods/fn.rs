@@ -30,6 +30,14 @@ fn test_method_from_str() {
         Method::Unknown("CUSTOM".to_string())
     );
     assert_eq!(
+        "XXXXX".parse::<Method>().unwrap(),
+        Method::Unknown("XXXXX".to_string())
+    );
+    assert_eq!(
+        "XXXXXXX".parse::<Method>().unwrap(),
+        Method::Unknown("XXXXXXX".to_string())
+    );
+    assert_eq!(
         "".parse::<Method>().unwrap(),
         Method::Unknown("".to_string())
     );

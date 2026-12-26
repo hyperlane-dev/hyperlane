@@ -170,6 +170,7 @@ fn test_http_status_from_str() {
     );
     assert_eq!("400".parse::<HttpStatus>().unwrap(), HttpStatus::BadRequest);
     assert_eq!("666".parse::<HttpStatus>().unwrap(), HttpStatus::Unknown);
+    assert_eq!("abc".parse::<HttpStatus>().unwrap(), HttpStatus::Unknown);
     assert_eq!("".parse::<HttpStatus>().unwrap(), HttpStatus::Unknown);
 }
 
