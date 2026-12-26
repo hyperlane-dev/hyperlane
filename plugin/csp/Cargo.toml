@@ -1,0 +1,24 @@
+[package]
+name = "hyperlane-plugin-csp"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path Content-Security-Policy (CSP Level 3) middleware plugin for Hyperlane with precompiled directive templates, per-request 128-bit ChaCha20 CSPRNG stack-allocated 24-byte Base64URL nonces, strict-dynamic support, single-pass nonce template splicing, Reporting-Endpoints emission, bounded CSP violation report collector, segment-bounded path-prefix policy overrides, Content-Type filtering, Enforce/ReportOnly/Monitor modes, zero-future synchronous fast paths, and 32-stripe atomic telemetry."""
+keywords = ["http", "csp", "security", "nonce", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+serde_json = { workspace = true }
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

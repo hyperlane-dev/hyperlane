@@ -180,6 +180,8 @@ fn hpack_dynamic_table_and_request_codec_full_coverage() {
         vec![0x41],
         vec![0x41, 0x81, 0x00],
         vec![0x41, 0x05, b'a'],
+        vec![0x7F],
+        vec![0x0F],
     ];
     for bad in comp_err_blocks {
         let mut t: HpackDynamicTable = HpackDynamicTable::new(4096);

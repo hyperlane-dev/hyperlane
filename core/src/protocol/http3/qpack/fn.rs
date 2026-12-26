@@ -793,6 +793,11 @@ pub(crate) fn decode_qpack_request_cached(
                         let idx: usize = if idx_low < 63 {
                             pos += 1;
                             usize::from(idx_low)
+                        } else if let Some(&next) = payload.get(pos + 1)
+                            && next < 0x80
+                        {
+                            pos += 2;
+                            63 + usize::from(next)
                         } else {
                             let (idx_u64, consumed): (u64, usize) =
                                 decode_prefix_int(&payload[pos..], 6)?;
@@ -813,6 +818,11 @@ pub(crate) fn decode_qpack_request_cached(
                     let idx: usize = if idx_low < 15 {
                         pos += 1;
                         usize::from(idx_low)
+                    } else if let Some(&next) = payload.get(pos + 1)
+                        && next < 0x80
+                    {
+                        pos += 2;
+                        15 + usize::from(next)
                     } else {
                         let (idx_u64, name_consumed): (u64, usize) =
                             decode_prefix_int(&payload[pos..], 4)?;
