@@ -905,4 +905,18 @@ fn remaining_negotiation_branches_100_percent_coverage() {
     set_req_header(&mut ctx_fb_lang_only, ACCEPT_LANGUAGE, "ja");
     assert!(eng_fb.evaluate_context(&mut ctx_fb_lang_only).is_ok());
     eng_fb.apply_response_headers(&mut ctx_fb_lang_only);
+    let mut resp_vary: Response = Response::default();
+    resp_vary.set_header(VARY, "Accept-Language, Accept-Encoding, Accept-Charset");
+    merge_response_vary(
+        &mut resp_vary,
+        VARY_BIT_ACCEPT
+            | VARY_BIT_ACCEPT_LANGUAGE
+            | VARY_BIT_ACCEPT_ENCODING
+            | VARY_BIT_ACCEPT_CHARSET,
+        "Accept, Accept-Language, Accept-Encoding, Accept-Charset",
+    );
+    assert_eq!(
+        resp_vary.try_get_header_back(VARY).as_deref(),
+        Some("Accept-Language, Accept-Encoding, Accept-Charset, Accept")
+    );
 }

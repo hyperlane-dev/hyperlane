@@ -78,7 +78,59 @@ pub(crate) fn extract_origin_host(origin: &str) -> &str {
     }
 }
 
-/// Appends `token` to a response's `Vary` header if not already present (ASCII case-insensitive).
+/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of first match, or `None`.
+#[inline(always)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    for (offset, &byte) in bytes[idx..].iter().enumerate() {
+        if byte == needle {
+            return Some(idx + offset);
+        }
+    }
+    None
+}
+
+/// Appends `token` to a response's `Vary` header if not already present (ASCII case-insensitive) using SIMD comma scanning.
 ///
 /// # Arguments
 ///
@@ -89,9 +141,23 @@ pub(crate) fn merge_vary_header(response: &mut Response, token: &str) {
     if let Some(values) = response.get_mut_headers().get_mut(VARY)
         && let Some(last) = values.back_mut()
     {
-        let already: bool = last
-            .split(',')
-            .any(|part: &str| part.trim_ascii().eq_ignore_ascii_case(token));
+        let token_bytes: &[u8] = token.as_bytes();
+        let mut rest: &[u8] = last.as_bytes();
+        let mut already: bool = false;
+        loop {
+            let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b',') {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            if part.trim_ascii().eq_ignore_ascii_case(token_bytes) {
+                already = true;
+                break;
+            }
+            if next_rest.is_empty() {
+                break;
+            }
+            rest = next_rest;
+        }
         if !already {
             last.reserve(COMMA_SPACE.len() + token.len());
             last.push_str(COMMA_SPACE);

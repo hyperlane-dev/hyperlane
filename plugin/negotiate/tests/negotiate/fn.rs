@@ -813,4 +813,7 @@ async fn test_negotiate_direct_hook_edge_cases() {
         upper_etag_ctx.get_response().get_status_code(),
         HttpStatus::NotModified.code()
     );
+    assert!(is_valid_strong_etag(b"\"0123456789abcdef0123\""));
+    assert!(!is_valid_strong_etag(b"\"0123456789abcde\x1f0123\""));
+    assert!(!is_valid_strong_etag(b"\"0123456789abcdef\"bad\""));
 }

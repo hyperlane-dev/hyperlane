@@ -275,7 +275,7 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     sha256_compress_scalar(state, block);
 }
 
-/// Converts eight big-endian SHA-256 state words into a 32-byte digest array.
+/// Converts eight big-endian SHA-256 state words into a 32-byte digest array without zero-init.
 ///
 /// # Arguments
 ///
@@ -286,16 +286,137 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// - `[u8; 32]` - 256-bit SHA-256 digest.
 #[inline(always)]
 pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
-    let mut out: [u8; 32] = [0u8; 32];
-    out[0..4].copy_from_slice(&state[0].to_be_bytes());
-    out[4..8].copy_from_slice(&state[1].to_be_bytes());
-    out[8..12].copy_from_slice(&state[2].to_be_bytes());
-    out[12..16].copy_from_slice(&state[3].to_be_bytes());
-    out[16..20].copy_from_slice(&state[4].to_be_bytes());
-    out[20..24].copy_from_slice(&state[5].to_be_bytes());
-    out[24..28].copy_from_slice(&state[6].to_be_bytes());
-    out[28..32].copy_from_slice(&state[7].to_be_bytes());
-    out
+    let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+    let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    unsafe {
+        ptr.cast::<[u8; 4]>().write(state[0].to_be_bytes());
+        ptr.add(4).cast::<[u8; 4]>().write(state[1].to_be_bytes());
+        ptr.add(8).cast::<[u8; 4]>().write(state[2].to_be_bytes());
+        ptr.add(12).cast::<[u8; 4]>().write(state[3].to_be_bytes());
+        ptr.add(16).cast::<[u8; 4]>().write(state[4].to_be_bytes());
+        ptr.add(20).cast::<[u8; 4]>().write(state[5].to_be_bytes());
+        ptr.add(24).cast::<[u8; 4]>().write(state[6].to_be_bytes());
+        ptr.add(28).cast::<[u8; 4]>().write(state[7].to_be_bytes());
+        out.assume_init()
+    }
+}
+
+/// Finds the first occurrence of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first match, or `None`.
+#[inline(always)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    for (offset, &byte) in bytes[idx..].iter().enumerate() {
+        if byte == needle {
+            return Some(idx + offset);
+        }
+    }
+    None
+}
+
+/// Decodes one 16-byte ASCII hex chunk into 16 nibble values (`0..=15`) and a validity mask on ARM64 NEON.
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - 16 ASCII hex candidate bytes.
+///
+/// # Returns
+///
+/// - `(uint8x16_t, uint8x16_t)` - `(nibbles, per_lane_valid_mask)`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) unsafe fn decode_hex_chunk_neon(v: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
+    unsafe {
+        let v_zero: uint8x16_t = vdupq_n_u8(b'0');
+        let v_nine: uint8x16_t = vdupq_n_u8(b'9');
+        let v_a: uint8x16_t = vdupq_n_u8(b'a');
+        let v_f: uint8x16_t = vdupq_n_u8(b'f');
+        let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(v, v_zero), vcleq_u8(v, v_nine));
+        let lower: uint8x16_t = vorrq_u8(v, vdupq_n_u8(0x20));
+        let is_alpha: uint8x16_t = vandq_u8(vcgeq_u8(lower, v_a), vcleq_u8(lower, v_f));
+        let valid: uint8x16_t = vorrq_u8(is_digit, is_alpha);
+        let nib: uint8x16_t = vbslq_u8(
+            is_digit,
+            vsubq_u8(v, v_zero),
+            vsubq_u8(lower, vdupq_n_u8(b'a' - 10)),
+        );
+        (nib, valid)
+    }
+}
+
+/// Decodes one 16-byte ASCII hex chunk into 8 packed byte lanes (in `u16` low bytes) and validity mask on x86_64 SSE2.
+///
+/// # Arguments
+///
+/// - `__m128i` - 16 ASCII hex candidate bytes.
+///
+/// # Returns
+///
+/// - `(__m128i, __m128i)` - `(packed_8_bytes_in_u16_lanes, per_lane_valid_mask)`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn decode_hex_chunk_sse2(v: __m128i) -> (__m128i, __m128i) {
+    unsafe {
+        let is_digit: __m128i = _mm_and_si128(
+            _mm_cmpgt_epi8(v, _mm_set1_epi8((b'0' - 1) as i8)),
+            _mm_cmplt_epi8(v, _mm_set1_epi8((b'9' + 1) as i8)),
+        );
+        let lower: __m128i = _mm_or_si128(v, _mm_set1_epi8(0x20));
+        let is_alpha: __m128i = _mm_and_si128(
+            _mm_cmpgt_epi8(lower, _mm_set1_epi8((b'a' - 1) as i8)),
+            _mm_cmplt_epi8(lower, _mm_set1_epi8((b'f' + 1) as i8)),
+        );
+        let valid: __m128i = _mm_or_si128(is_digit, is_alpha);
+        let digit_val: __m128i = _mm_sub_epi8(v, _mm_set1_epi8(b'0' as i8));
+        let alpha_val: __m128i = _mm_sub_epi8(lower, _mm_set1_epi8((b'a' - 10) as i8));
+        let nib: __m128i = _mm_or_si128(
+            _mm_and_si128(is_digit, digit_val),
+            _mm_andnot_si128(is_digit, alpha_val),
+        );
+        let hi: __m128i = _mm_and_si128(nib, _mm_set1_epi16(0x00FF));
+        let lo: __m128i = _mm_srli_epi16(nib, 8);
+        let packed16: __m128i = _mm_or_si128(_mm_slli_epi16(hi, 4), lo);
+        (packed16, valid)
+    }
 }
 
 /// Compresses the single padded outer HMAC-SHA256 block directly from 8 native-endian inner state words.
@@ -423,19 +544,13 @@ pub(crate) fn sha256_finish_from(state: [u32; 8], prefix_bytes: u64, data: &[u8]
 /// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
 #[inline(always)]
 pub(crate) fn hmac_finish_outer_words(opad_state: [u32; 8], inner_words: &[u32; 8]) -> [u8; 32] {
-    #[cfg(target_arch = "aarch64")]
-    #[cfg(target_feature = "sha2")]
-    #[cfg(target_endian = "little")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
     {
         let mut state: [u32; 8] = opad_state;
         sha256_compress_outer_words_aarch64(&mut state, inner_words);
         sha256_state_to_bytes(&state)
     }
-    #[cfg(not(all(
-        target_arch = "aarch64",
-        target_feature = "sha2",
-        target_endian = "little"
-    )))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
     {
         let inner_digest: [u8; 32] = sha256_state_to_bytes(inner_words);
         hmac_finish_outer(opad_state, &inner_digest)

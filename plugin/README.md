@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**64 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**66 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (64)
+## Official Plugins (66)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -42,6 +42,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-audit`](./audit/README.md)                             | `plugin/audit`               | `-118` / `92`           | Tamper-evident SHA-256 hash-chained security audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                                                      |
 | [`hyperlane-plugin-metrics`](./metrics/README.md)                         | `plugin/metrics`             | `-115` / `95`           | Lock-free atomic counters, gauges, latency histograms, Prometheus OpenMetrics `/metrics` scrape endpoint                                                                    |
 | [`hyperlane-plugin-timeout`](./timeout/README.md)                         | `plugin/timeout`             | `-112` / `82`           | Global + per-prefix request deadline budgets, `X-Request-Timeout` clamping, `TimeoutPlugin::timeout_future`, automatic `504` conversion                                     |
+| [`hyperlane-plugin-robots`](./robots/README.md)                           | `plugin/robots`              | `-111` / `-63`          | Zero-alloc RFC 9309 `/robots.txt` frozen wire engine (`ETag`/`304`), host overrides, AI crawler presets, compiled `X-Robots-Tag` rules & SIMD crawler enforcement           |
 | [`hyperlane-plugin-health`](./health/README.md)                           | `plugin/health`              | `-110` / —              | `/healthz`, `/livez`, `/readyz` probes with concurrent async `HealthCheck`, timeouts, snapshot cache, drain flag                                                            |
 | [`hyperlane-plugin-maintenance`](./maintenance/README.md)                 | `plugin/maintenance`         | `-109` / —              | Lock-free atomic live `Active`/`ReadOnly`/`Maintenance` mode toggle, path & constant-time bypass tokens, prebuilt `503`                                                     |
 | [`hyperlane-plugin-concurrency`](./concurrency/README.md)                 | `plugin/concurrency`         | `-108` / `85`           | Lock-free atomic global + prefix concurrency limiter, AIMD adaptive load shedding, optional `Semaphore` wait queue, RAII `Context` permit, prebuilt `503`                   |
@@ -67,6 +68,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-feature-flags`](./feature_flags/README.md)             | `plugin/feature_flags`       | `-87` / `-67`           | Zero-alloc deterministic `XxHash3_64` progressive rollouts, weighted variants, allow/blocklists, targeting rules, hot-reload snapshots & prebuilt gates                     |
 | [`hyperlane-plugin-quota`](./quota/README.md)                             | `plugin/quota`               | `-86` / `80`            | 64-shard lock-free atomic dual-window multi-tier sliding quota, weighted route costs, soft-warn/overage, response byte metering, prebuilt `429` + `Retry-After`             |
 | [`hyperlane-plugin-session`](./session/README.md)                         | `plugin/session`             | `-85` / `-70`           | 64-shard bounded `InMemorySessionStore` + pluggable `SessionStore`, HMAC-SHA256 signed cookies, dirty-tracked reads, `regenerate_id()`                                      |
+| [`hyperlane-plugin-i18n`](./i18n/README.md)                               | `plugin/i18n`                | `-84` / `-59`           | Zero-alloc RFC 4647/BCP 47 locale negotiation, SIMD `Accept-Language`/`Cookie` scan, fixed-point `u16` q-values, RTL detection, `I18nCatalog` & frozen `Vary`               |
 | [`hyperlane-plugin-api-version`](./api_version/README.md)                 | `plugin/api_version`         | `-83` / `-61`           | Zero-alloc RFC 8594 `Deprecation`/`Sunset`/`Link`/`Vary` & multi-strategy API versioning (path/header/`Accept` SIMD/query), `XxHash3_64` policies, frozen `410`/`400`/`406` |
 | [`hyperlane-plugin-cache`](./cache/README.md)                             | `plugin/cache`               | `-80` / `-65`           | 64-shard bounded cache, single-flight stampede coalescing, pluggable `CacheStore`, HTTP `Cache-Control`/`Age`/`X-Cache`                                                     |
 | [`hyperlane-plugin-dedup`](./dedup/README.md)                             | `plugin/dedup`               | `-79` / `-64`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt HTTP/1.1 wire sharing, RAII panic cleanup, `X-Dedup-Status`                    |

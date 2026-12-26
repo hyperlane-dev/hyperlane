@@ -75,6 +75,10 @@ pub const DEFAULT_REJECT_BODY: &str =
 /// Default `Content-Type` header returned with HTTP `406 Not Acceptable`.
 pub const DEFAULT_REJECT_CONTENT_TYPE: &str = "application/problem+json; charset=utf-8";
 
+/// Preformatted external context attribute map key matching [`NEGOTIATION_ATTR_KEY`].
+pub(crate) const NEGOTIATION_ATTR_MAP_KEY: &str =
+    "External(\"hyperlane_content_negotiation_result\")";
+
 /// Internal `Context` attribute key passing frozen HTTP/1.1 `406` wire bytes from `try_handle_sync` to `new`.
 pub(crate) const PENDING_406_ATTR_KEY: &str = "hyperlane_content_negotiation_pending_406";
 

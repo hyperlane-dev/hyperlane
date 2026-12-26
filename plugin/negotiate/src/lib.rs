@@ -22,15 +22,24 @@ pub(crate) use {r#const::*, r#fn::*, r#static::*};
 #[cfg(target_feature = "neon")]
 #[cfg(target_endian = "little")]
 use std::arch::aarch64::{
-    uint32x2_t, uint32x4_t, uint64x2_t, vaddq_u64, vdup_n_u32, veorq_u64, vextq_u64, vld1q_u8,
-    vld1q_u64, vmlal_u32, vmovn_u64, vmull_u32, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
-    vreinterpretq_u64_u32, vshlq_n_u64, vshrn_n_u64, vshrq_n_u64, vst1q_u64,
+    uint8x16_t, uint32x2_t, uint32x4_t, uint64x2_t, vaddq_u64, vceqq_u8, vcleq_u8, vdup_n_u32,
+    vdupq_n_u8, veorq_u64, vextq_u64, vget_lane_u64, vld1q_u8, vld1q_u64, vmaxvq_u8, vmlal_u32,
+    vmovn_u64, vmull_u32, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
+    vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32, vshlq_n_u64, vshrn_n_u16,
+    vshrn_n_u64, vshrq_n_u64, vst1q_u64,
+};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
+    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
 };
 use std::{
     collections::VecDeque,
     fmt::{self, Debug, Formatter},
     hash::Hasher,
-    str::{from_utf8, from_utf8_unchecked},
+    mem::MaybeUninit,
+    slice::from_raw_parts,
+    str::from_utf8_unchecked,
     sync::OnceLock,
 };
 

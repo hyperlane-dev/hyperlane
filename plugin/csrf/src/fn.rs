@@ -316,13 +316,14 @@ pub(crate) fn hmac_sha256_with_key(pre: &HmacSha256Key, data: &[u8]) -> [u8; 32]
 /// - `[u8; 64]` - Lowercase ASCII hexadecimal bytes.
 #[inline(always)]
 pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
-    let mut out: [u8; 64] = [0u8; 64];
-    for i in 0..32usize {
-        let pair: [u8; 2] = HEX_ENCODE_PAIRS[bytes[i] as usize];
-        out[i * 2] = pair[0];
-        out[i * 2 + 1] = pair[1];
+    let mut out: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
+    let dst: *mut [u8; 2] = out.as_mut_ptr().cast::<[u8; 2]>();
+    unsafe {
+        for (idx, &byte) in bytes.iter().enumerate() {
+            dst.add(idx).write(HEX_ENCODE_PAIRS[byte as usize]);
+        }
+        out.assume_init()
     }
-    out
 }
 
 /// Decodes one ASCII hexadecimal digit into its 4-bit nibble value.
@@ -488,10 +489,7 @@ pub(crate) fn find_cookie_value<'a>(
                 break;
             }
             let pair_start: usize = pos;
-            let mut pair_end: usize = pos;
-            while pair_end < len && bytes[pair_end] != BYTE_SEMICOLON {
-                pair_end += 1;
-            }
+            let pair_end: usize = pos + find_semicolon_simd(&bytes[pos..]);
             if pair_end - pair_start > target_len
                 && &bytes[pair_start..pair_start + target_len] == target
             {
@@ -532,6 +530,55 @@ pub(crate) fn find_cookie_value<'a>(
     None
 }
 
+/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Cookie header byte slice.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first `;`, or `bytes.len()` when absent.
+#[inline(always)]
+pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
+            if mask != 0 {
+                return idx + (mask.trailing_zeros() as usize);
+            }
+            idx += 16;
+        }
+    }
+    while idx < len && bytes[idx] != BYTE_SEMICOLON {
+        idx += 1;
+    }
+    idx
+}
+
 /// Borrows the last value of request header `lower_name` (or falls back to stack lowercasing).
 ///
 /// # Arguments
@@ -553,12 +600,14 @@ pub(crate) fn get_request_header_back_ref<'a>(
     if lower_name.len() <= STACK_HEADER_NAME_LEN
         && lower_name.bytes().any(|b: u8| b.is_ascii_uppercase())
     {
-        let mut stack_buf: [u8; STACK_HEADER_NAME_LEN] = [0u8; STACK_HEADER_NAME_LEN];
-        for (dst, &src) in stack_buf.iter_mut().zip(lower_name.as_bytes().iter()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        // SAFETY: `lower_name` is valid UTF-8 and `to_ascii_lowercase` preserves UTF-8 validity.
-        let lower: &str = unsafe { from_utf8_unchecked(&stack_buf[..lower_name.len()]) };
+        let mut stack_buf: MaybeUninit<[u8; STACK_HEADER_NAME_LEN]> = MaybeUninit::uninit();
+        let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+        let lower: &str = unsafe {
+            for (idx, &src) in lower_name.as_bytes().iter().enumerate() {
+                dst.add(idx).write(src.to_ascii_lowercase());
+            }
+            from_utf8_unchecked(from_raw_parts(dst.cast_const(), lower_name.len()))
+        };
         return request
             .get_headers()
             .get(lower)
@@ -638,12 +687,14 @@ pub(crate) fn is_trusted_origin(trusted_origins: &HashSetXxHash3_64<String>, ori
         return false;
     }
     if bytes.len() <= STACK_LOWER_CAP {
-        let mut lower: [u8; STACK_LOWER_CAP] = [0u8; STACK_LOWER_CAP];
-        for (idx, &b) in bytes.iter().enumerate() {
-            lower[idx] = b.to_ascii_lowercase();
-        }
-        // SAFETY: `origin` is valid UTF-8 and `to_ascii_lowercase` preserves UTF-8 validity.
-        let lower_str: &str = unsafe { from_utf8_unchecked(&lower[..bytes.len()]) };
+        let mut lower: MaybeUninit<[u8; STACK_LOWER_CAP]> = MaybeUninit::uninit();
+        let dst: *mut u8 = lower.as_mut_ptr().cast::<u8>();
+        let lower_str: &str = unsafe {
+            for (idx, &b) in bytes.iter().enumerate() {
+                dst.add(idx).write(b.to_ascii_lowercase());
+            }
+            from_utf8_unchecked(from_raw_parts(dst.cast_const(), bytes.len()))
+        };
         return trusted_origins.contains(lower_str);
     }
     trusted_origins.contains(&origin.to_ascii_lowercase())

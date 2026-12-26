@@ -745,4 +745,25 @@ fn test_cors_single_header_and_origin_trim_fast_paths() {
             .get_response()
             .has_header(ACCESS_CONTROL_ALLOW_ORIGIN)
     );
+    let mut resp_long_vary: Response = Response::default();
+    resp_long_vary.set_header(VARY, "Accept-Encoding, X-Custom-Header-Long");
+    merge_vary_header(&mut resp_long_vary, "Origin");
+    assert_eq!(
+        resp_long_vary.try_get_header_back(VARY).as_deref(),
+        Some("Accept-Encoding, X-Custom-Header-Long, Origin")
+    );
+    let mut resp_long_no_comma: Response = Response::default();
+    resp_long_no_comma.set_header(VARY, "Accept-Encoding-Custom-Long-Header");
+    merge_vary_header(&mut resp_long_no_comma, "Origin");
+    assert_eq!(
+        resp_long_no_comma.try_get_header_back(VARY).as_deref(),
+        Some("Accept-Encoding-Custom-Long-Header, Origin")
+    );
+    let mut resp_short_comma: Response = Response::default();
+    resp_short_comma.set_header(VARY, "Accept, Host");
+    merge_vary_header(&mut resp_short_comma, "Origin");
+    assert_eq!(
+        resp_short_comma.try_get_header_back(VARY).as_deref(),
+        Some("Accept, Host, Origin")
+    );
 }

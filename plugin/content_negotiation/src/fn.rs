@@ -781,7 +781,7 @@ pub(crate) fn lookup_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option
     best
 }
 
-/// Merges `vary_mask` header names into an existing `Response`'s `Vary` header without duplicates.
+/// Merges `vary_mask` header names into an existing `Response`'s `Vary` header in place using single-pass SIMD comma scanning.
 ///
 /// # Arguments
 ///
@@ -789,14 +789,43 @@ pub(crate) fn lookup_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option
 /// - `u8` - Bitmask of negotiated headers (`VARY_BIT_*`).
 /// - `&str` - Pre-formatted `Vary` header value used when no prior `Vary` exists.
 pub(crate) fn merge_response_vary(response: &mut Response, vary_mask: u8, prebuilt: &str) {
-    let Some(existing) = response.try_get_header_back(VARY) else {
+    let Some(existing) = response
+        .get_mut_headers()
+        .get_mut(VARY)
+        .and_then(|vals: &mut VecDeque<String>| vals.back_mut())
+    else {
         response.set_header(VARY, prebuilt);
         return;
     };
-    if existing.trim() == WILDCARD_TOKEN {
+    let mut present_mask: u8 = 0;
+    let mut rest: &[u8] = existing.as_bytes();
+    loop {
+        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, b',') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let tok: &[u8] = trim_ows(part);
+        if tok == WILDCARD_TOKEN.as_bytes() {
+            return;
+        }
+        if tok.eq_ignore_ascii_case(VARY_NAME_ACCEPT.as_bytes()) {
+            present_mask |= VARY_BIT_ACCEPT;
+        } else if tok.eq_ignore_ascii_case(VARY_NAME_ACCEPT_LANGUAGE.as_bytes()) {
+            present_mask |= VARY_BIT_ACCEPT_LANGUAGE;
+        } else if tok.eq_ignore_ascii_case(VARY_NAME_ACCEPT_ENCODING.as_bytes()) {
+            present_mask |= VARY_BIT_ACCEPT_ENCODING;
+        } else if tok.eq_ignore_ascii_case(VARY_NAME_ACCEPT_CHARSET.as_bytes()) {
+            present_mask |= VARY_BIT_ACCEPT_CHARSET;
+        }
+        if next_rest.is_empty() {
+            break;
+        }
+        rest = next_rest;
+    }
+    let missing_mask: u8 = vary_mask & !present_mask;
+    if missing_mask == 0 {
         return;
     }
-    let mut merged: String = existing;
     let pairs: [(u8, &str); 4] = [
         (VARY_BIT_ACCEPT, VARY_NAME_ACCEPT),
         (VARY_BIT_ACCEPT_LANGUAGE, VARY_NAME_ACCEPT_LANGUAGE),
@@ -804,20 +833,13 @@ pub(crate) fn merge_response_vary(response: &mut Response, vary_mask: u8, prebui
         (VARY_BIT_ACCEPT_CHARSET, VARY_NAME_ACCEPT_CHARSET),
     ];
     for (bit, name) in pairs {
-        if (vary_mask & bit) == 0 {
-            continue;
-        }
-        let already_present: bool = merged
-            .split(',')
-            .any(|tok: &str| tok.trim().eq_ignore_ascii_case(name));
-        if !already_present {
-            if !merged.is_empty() {
-                merged.push_str(VARY_SEP);
+        if (missing_mask & bit) != 0 {
+            if !existing.is_empty() {
+                existing.push_str(VARY_SEP);
             }
-            merged.push_str(name);
+            existing.push_str(name);
         }
     }
-    response.set_header(VARY, merged);
 }
 
 /// Returns the current worker thread's cache-line-isolated telemetry stripe index.

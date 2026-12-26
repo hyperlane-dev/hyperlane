@@ -19,8 +19,31 @@ a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
 c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
 e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
 
-/// Weak ETag prefix (`W/`).
-pub(crate) const WEAK_PREFIX: &str = "W/";
+/// Weak ETag prefix bytes (`b"W/"`).
+pub(crate) const WEAK_PREFIX_BYTES: &[u8] = b"W/";
+
+/// ASCII comma delimiter separating entity tags in `If-Match` / `If-None-Match` lists.
+pub(crate) const BYTE_COMMA: u8 = b',';
+
+/// ASCII double-quote byte delimiting opaque entity-tag values.
+pub(crate) const BYTE_QUOTE: u8 = b'"';
+
+/// ASCII space byte trimmed as HTTP optional whitespace.
+pub(crate) const BYTE_SPACE: u8 = b' ';
+
+/// ASCII horizontal tab byte trimmed as HTTP optional whitespace.
+pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// ASCII asterisk wildcard byte (`*`).
+pub(crate) const BYTE_ASTERISK: u8 = b'*';
+
+/// SWAR constant with the lowest bit set in every byte lane.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR constant with the highest bit set in every byte lane.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// Root slash constant.
 pub(crate) const ROOT_SLASH: &str = "/";

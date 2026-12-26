@@ -1,64 +1,141 @@
 use super::*;
 
-/// Builds a 256-entry Boyer-Moore-Horspool bad-character skip table for `needle`.
+/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Non-empty boundary delimiter slice (`needle.len() <= 255`).
+/// - `&[u8]` - Byte slice to scan.
+/// - `u8` - Delimiter byte to locate.
 ///
 /// # Returns
 ///
-/// - `[u8; BMH_TABLE_LEN]` - Per-byte jump distances for fast boundary scanning.
-#[inline]
-pub(crate) fn build_bmh_skip_table(needle: &[u8]) -> [u8; BMH_TABLE_LEN] {
-    let nlen: usize = needle.len().min(usize::from(u8::MAX));
-    let mut table: [u8; BMH_TABLE_LEN] = [nlen as u8; BMH_TABLE_LEN];
-    let last: usize = nlen.saturating_sub(1);
+/// - `Option<usize>` - Byte offset of first match, or `None`.
+#[inline(always)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
     let mut idx: usize = 0;
-    while idx < last {
-        table[usize::from(needle[idx])] = (last - idx) as u8;
-        idx += 1;
+    let len: usize = bytes.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
     }
-    table
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    for (offset, &byte) in bytes[idx..].iter().enumerate() {
+        if byte == needle {
+            return Some(idx + offset);
+        }
+    }
+    None
 }
 
-/// Locates the first occurrence of `needle` inside `haystack` using a prebuilt Boyer-Moore-Horspool table.
+/// Locates the first occurrence of `needle` inside `haystack` using 16-byte two-byte SIMD filtering.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Byte slice to search.
-/// - `&[u8]` - Boundary delimiter pattern.
-/// - `&[u8; BMH_TABLE_LEN]` - Prebuilt bad-character skip table from [`build_bmh_skip_table`].
+/// - `&[u8]` - Boundary delimiter pattern (`needle.len() >= 2`).
 ///
 /// # Returns
 ///
 /// - `Option<usize>` - Start offset of first match.
 #[inline]
-pub(crate) fn find_bytes_bmh(
-    haystack: &[u8],
-    needle: &[u8],
-    skip: &[u8; BMH_TABLE_LEN],
-) -> Option<usize> {
+pub(crate) fn find_boundary_simd(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen: usize = needle.len();
     if nlen == 0 || nlen > haystack.len() {
         return None;
     }
     let last: usize = nlen - 1;
-    let last_byte: u8 = needle[last];
     let first_byte: u8 = needle[0];
+    let last_byte: u8 = needle[last];
     let limit: usize = haystack.len() - nlen;
     let mut i: usize = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let vfirst: uint8x16_t = vdupq_n_u8(first_byte);
+        let vlast: uint8x16_t = vdupq_n_u8(last_byte);
+        while i + 16 <= limit + 1 {
+            let c_first: uint8x16_t = vld1q_u8(ptr.add(i));
+            let c_last: uint8x16_t = vld1q_u8(ptr.add(i + last));
+            let both: uint8x16_t = vandq_u8(vceqq_u8(c_first, vfirst), vceqq_u8(c_last, vlast));
+            if vmaxvq_u8(both) != 0 {
+                let mut nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(both), 4)),
+                    0,
+                );
+                while nibbles != 0 {
+                    let off: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                    let cand: usize = i + off;
+                    if haystack[cand..cand + nlen] == *needle {
+                        return Some(cand);
+                    }
+                    nibbles &= !(0xFu64 << (off * 4));
+                }
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let vfirst: __m128i = _mm_set1_epi8(first_byte as i8);
+        let vlast: __m128i = _mm_set1_epi8(last_byte as i8);
+        while i + 16 <= limit + 1 {
+            let c_first: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+            let c_last: __m128i = _mm_loadu_si128(ptr.add(i + last).cast::<__m128i>());
+            let both: __m128i = _mm_and_si128(
+                _mm_cmpeq_epi8(c_first, vfirst),
+                _mm_cmpeq_epi8(c_last, vlast),
+            );
+            let mut mask: u32 = _mm_movemask_epi8(both) as u32;
+            while mask != 0 {
+                let off: usize = mask.trailing_zeros() as usize;
+                let cand: usize = i + off;
+                if haystack[cand..cand + nlen] == *needle {
+                    return Some(cand);
+                }
+                mask &= mask - 1;
+            }
+            i += 16;
+        }
+    }
     while i <= limit {
-        let tail: u8 = haystack[i + last];
-        if tail == last_byte && haystack[i] == first_byte && haystack[i..i + nlen] == *needle {
+        if haystack[i + last] == last_byte
+            && haystack[i] == first_byte
+            && haystack[i..i + nlen] == *needle
+        {
             return Some(i);
         }
-        i += usize::from(skip[usize::from(tail)]);
+        i += 1;
     }
     None
 }
 
-/// Locates the first `\r\n\r\n` header terminator inside `haystack` with 4-byte fast skipping.
+/// Locates the first `\r\n\r\n` header terminator inside `haystack` using 16-byte SIMD `'\n'` scanning.
 ///
 /// # Arguments
 ///
@@ -73,25 +150,20 @@ pub(crate) fn find_crlf_crlf(haystack: &[u8]) -> Option<usize> {
     if len < CRLF_CRLF.len() {
         return None;
     }
-    let limit: usize = len - CRLF_CRLF.len();
-    let mut i: usize = 0;
-    while i <= limit {
-        let tail: u8 = haystack[i + 3];
-        if tail == BYTE_LF {
-            if haystack[i] == BYTE_CR && haystack[i + 1] == BYTE_LF && haystack[i + 2] == BYTE_CR {
-                return Some(i);
-            }
-            i += 2;
-        } else if tail == BYTE_CR {
-            i += 1;
-        } else {
-            i += 4;
+    let mut pos: usize = 3;
+    while pos < len {
+        let rel: usize = find_byte_simd(&haystack[pos..], BYTE_LF)?;
+        let lf: usize = pos + rel;
+        if haystack[lf - 3] == BYTE_CR && haystack[lf - 2] == BYTE_LF && haystack[lf - 1] == BYTE_CR
+        {
+            return Some(lf - 3);
         }
+        pos = lf + 1;
     }
     None
 }
 
-/// Extracts borrowed `name` and optional `filename` parameters from a `Content-Disposition` header value.
+/// Extracts borrowed `name` and optional `filename` parameters from a `Content-Disposition` header value using SIMD `;` scanning.
 ///
 /// # Arguments
 ///
@@ -102,13 +174,22 @@ pub(crate) fn find_crlf_crlf(haystack: &[u8]) -> Option<usize> {
 /// - `(&'a str, Option<&'a str>)` - Borrowed `(field_name, optional_filename)`.
 #[inline]
 pub(crate) fn parse_content_disposition<'a>(value: &'a str) -> (&'a str, Option<&'a str>) {
+    let bytes: &[u8] = value.as_bytes();
+    let Some(first_semi) = find_byte_simd(bytes, b';') else {
+        return ("", None);
+    };
     let mut name: &'a str = "";
     let mut filename: Option<&'a str> = None;
-    for part in value.split(';').skip(1) {
-        let p: &'a str = part.trim();
-        if let Some((k, v)) = p.split_once('=') {
-            let key: &'a str = k.trim();
-            let v_trim: &'a str = v.trim();
+    let mut rest: &'a [u8] = &bytes[first_semi + 1..];
+    loop {
+        let (part_bytes, next_rest): (&'a [u8], &'a [u8]) = match find_byte_simd(rest, b';') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let p: &'a str = unsafe { from_utf8_unchecked(part_bytes) }.trim();
+        if let Some(eq_pos) = find_byte_simd(p.as_bytes(), b'=') {
+            let key: &'a str = p[..eq_pos].trim();
+            let v_trim: &'a str = p[eq_pos + 1..].trim();
             let raw_val: &'a str = v_trim
                 .strip_prefix('"')
                 .and_then(|s: &'a str| s.strip_suffix('"'))
@@ -119,6 +200,10 @@ pub(crate) fn parse_content_disposition<'a>(value: &'a str) -> (&'a str, Option<
                 filename = Some(raw_val);
             }
         }
+        if next_rest.is_empty() {
+            break;
+        }
+        rest = next_rest;
     }
     (name, filename)
 }

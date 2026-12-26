@@ -117,9 +117,6 @@ pub(crate) const REJECT_CODE_TOO_LARGE: u8 = 2;
 /// Compact rejection code mapping to `415 Unsupported Media Type`.
 pub(crate) const REJECT_CODE_DISALLOWED_MIME: u8 = 3;
 
-/// Size of the 256-entry Boyer-Moore-Horspool bad-character skip table.
-pub(crate) const BMH_TABLE_LEN: usize = 256;
-
 /// ASCII carriage return byte (`\r`).
 pub(crate) const BYTE_CR: u8 = b'\r';
 

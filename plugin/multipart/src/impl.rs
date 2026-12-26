@@ -382,14 +382,16 @@ impl MultipartPlugin {
         let boundary: &str = MultipartPlugin::extract_boundary(content_type)
             .ok_or(MultipartError::MissingBoundary)?;
         let boundary_bytes: &[u8] = boundary.as_bytes();
-        let mut delim_stack: [u8; 72] = [0u8; 72];
-        delim_stack[0] = BYTE_DASH;
-        delim_stack[1] = BYTE_DASH;
-        delim_stack[2..2 + boundary_bytes.len()].copy_from_slice(boundary_bytes);
-        let delim: &[u8] = &delim_stack[..2 + boundary_bytes.len()];
-        let skip_table: [u8; BMH_TABLE_LEN] = build_bmh_skip_table(delim);
+        let delim_len: usize = 2 + boundary_bytes.len();
+        let mut delim_stack: [MaybeUninit<u8>; 72] = [MaybeUninit::uninit(); 72];
+        delim_stack[0].write(BYTE_DASH);
+        delim_stack[1].write(BYTE_DASH);
+        for (idx, &byte) in boundary_bytes.iter().enumerate() {
+            delim_stack[2 + idx].write(byte);
+        }
+        let delim: &[u8] = unsafe { from_raw_parts(delim_stack.as_ptr().cast::<u8>(), delim_len) };
         let first_pos: usize =
-            find_bytes_bmh(body, delim, &skip_table).ok_or(MultipartError::MalformedBody)?;
+            find_boundary_simd(body, delim).ok_or(MultipartError::MalformedBody)?;
         let mut cursor: usize = first_pos + delim.len();
         let mut parsed: ParsedMultipart = ParsedMultipart::default();
         let mut part_count: usize = 0;
@@ -409,8 +411,8 @@ impl MultipartPlugin {
                 return Err(MultipartError::TooManyParts);
             }
             let remaining: &[u8] = &body[cursor..];
-            let next_rel: usize = find_bytes_bmh(remaining, delim, &skip_table)
-                .ok_or(MultipartError::MalformedBody)?;
+            let next_rel: usize =
+                find_boundary_simd(remaining, delim).ok_or(MultipartError::MalformedBody)?;
             let mut part_slice: &[u8] = &remaining[..next_rel];
             if part_slice.ends_with(CRLF_BYTES) {
                 part_slice = &part_slice[..part_slice.len() - 2];

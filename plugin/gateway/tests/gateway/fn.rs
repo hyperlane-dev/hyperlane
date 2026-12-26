@@ -322,8 +322,8 @@ fn test_gateway_builders_fast_mod_stack_ip_and_token_bucket() {
     assert_eq!(mod_three.rem(11), 2usize);
     let mod_max: FastModU64 = FastModU64::new(usize::MAX);
     assert_eq!(mod_max.rem(12345), 12345usize);
-    let mut stack_v4: StackIpFmt = StackIpFmt::from_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
-    assert_eq!(stack_v4.as_str(), "127.0.0.1");
+    let mut stack_v4: StackIpFmt = StackIpFmt::from_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 12, 1)));
+    assert_eq!(stack_v4.as_str(), "127.0.12.1");
     let stack_v6: StackIpFmt = StackIpFmt::from_ip(IpAddr::V6(Ipv6Addr::LOCALHOST));
     assert_eq!(stack_v6.as_str(), "::1");
     let overflow_text: String = "a".repeat(GATEWAY_PEER_IP_STACK_CAP + 8);
@@ -864,4 +864,43 @@ fn test_gateway_plugin_init_runtime_subprocess() {
     let runtime: GatewayRuntime = GatewayRuntime::new(GatewayConfig::default());
     let plugin: &GatewayPlugin = GatewayPlugin::init_runtime(runtime);
     assert!(plugin.get_runtime().get_config().get_routes().is_empty());
+}
+
+#[test]
+fn test_gateway_connection_fast_path_and_header_length_collisions() {
+    let mut tokens: HashSet<String> = HashSet::new();
+    collect_custom_connection_tokens("", &mut tokens);
+    collect_custom_connection_tokens("keep-alive", &mut tokens);
+    collect_custom_connection_tokens("close", &mut tokens);
+    assert!(tokens.is_empty());
+    collect_custom_connection_tokens("keep-alive, , close, X-Custom-Hop", &mut tokens);
+    assert!(tokens.contains("x-custom-hop"));
+    let mut cfg: GatewayConfig = GatewayConfig::default();
+    cfg.set_routes(vec![GatewayRoute::new(
+        "/api",
+        vec![UpstreamTarget::new("http://127.0.0.1:9")],
+    )]);
+    let runtime: GatewayRuntime = GatewayRuntime::new(cfg);
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/api/test".to_owned());
+    for (k, v) in [
+        ("x-custom-len-15", "v1"),
+        ("x-custom-len--16", "v2"),
+        ("x-custom-len---17", "v3"),
+    ] {
+        let mut dq: VecDeque<String> = VecDeque::with_capacity(1);
+        dq.push_back(v.to_owned());
+        let _: Option<VecDeque<String>> = ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(k.to_owned(), dq);
+    }
+    let compiled: &CompiledRoute = runtime.match_route_for_ctx(&ctx).expect("matched route");
+    assert!(
+        runtime
+            .prepare_upstream_request(compiled, &mut ctx, None)
+            .is_some()
+    );
 }

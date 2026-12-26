@@ -464,3 +464,66 @@ async fn test_etag_global_singleton_and_hooks() {
         Some(expected.as_str())
     );
 }
+
+#[test]
+fn test_etag_simd_matching_edge_cases() {
+    assert_eq!(find_byte_simd(b"0123456789abcdef,tail", b','), Some(16));
+    assert_eq!(
+        find_byte_simd(b"0123456789abcdef0123456789abcdef", b','),
+        None
+    );
+    assert_eq!(find_byte_simd(b"abc,def", b','), Some(3));
+    assert_eq!(trim_ows(b""), b"");
+    assert_eq!(trim_ows(b" \t "), b"");
+    assert_eq!(trim_ows(b" \t\"tag\"\t "), b"\"tag\"");
+    assert_eq!(parse_entity_tag_opaque(b""), None);
+    assert_eq!(parse_entity_tag_opaque(b"W\"abc\""), None);
+    assert_eq!(parse_entity_tag_opaque(b"noquote"), None);
+    assert_eq!(parse_entity_tag_opaque(b"\"unclosed"), None);
+    assert_eq!(parse_entity_tag_opaque(b"\"bad\x01tag\""), None);
+    assert_eq!(parse_entity_tag_opaque(b"\"0123456789abcdef\x7f\""), None);
+    assert_eq!(
+        parse_entity_tag_opaque(b"\"short\"1234567890abcdef"),
+        Some((&b"\"short\""[..], &b"1234567890abcdef"[..]))
+    );
+    assert_eq!(
+        parse_entity_tag_opaque(b"\"0123456789abcdef0123456789abcdef\"rest"),
+        Some((&b"\"0123456789abcdef0123456789abcdef\""[..], &b"rest"[..]))
+    );
+    assert_eq!(
+        parse_entity_tag_opaque(b"\"0123456789abcdef\x1f0123456789abcdef\""),
+        None
+    );
+    assert_eq!(
+        parse_entity_tag_opaque(b"W/\"0123456789abcdef\",next"),
+        Some((&b"\"0123456789abcdef\""[..], &b",next"[..]))
+    );
+    let mut req: Request = Request::default();
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, "*");
+    assert!(!matches_if_none_match_fast(&req, "invalid-etag"));
+    assert!(matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, "  \"abc\"  ");
+    assert!(matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, " , \t, W/\"abc\"\t , \"def\",");
+    assert!(matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, " , , ");
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, "");
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+    let mut multi_inm: VecDeque<String> = VecDeque::new();
+    multi_inm.push_back("\"xyz\"".to_owned());
+    multi_inm.push_back("\"abc\"".to_owned());
+    let _: Option<VecDeque<String>> = req
+        .get_mut_headers()
+        .insert(IF_NONE_MATCH.to_owned(), multi_inm);
+    assert!(matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, "\"abc\" bogus");
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+    put_req_header(&mut req, IF_NONE_MATCH, "bad-token");
+    assert!(!matches_if_none_match_fast(&req, "\"abc\""));
+    assert!(EtagPlugin::matches_if_match_strong(
+        "\"0123456789abcdef\", \"fedcba9876543210\", \"deadbeefcafebabe\"",
+        Some("\"deadbeefcafebabe\"")
+    ));
+}

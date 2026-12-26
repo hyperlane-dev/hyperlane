@@ -119,26 +119,35 @@ impl EtagPlugin {
     ///
     /// - `bool` - `true` when the `If-Match` precondition succeeds.
     pub fn matches_if_match_strong(header_value: &str, current_etag: Option<&str>) -> bool {
-        let trimmed: &str = header_value.trim();
-        if trimmed == "*" {
+        let trimmed: &[u8] = trim_ows(header_value.as_bytes());
+        if trimmed == [BYTE_ASTERISK] {
             return current_etag.is_some();
         }
         let Some(current) = current_etag else {
             return false;
         };
-        if current.starts_with(WEAK_PREFIX) {
+        let current_bytes: &[u8] = current.as_bytes();
+        if current_bytes.starts_with(WEAK_PREFIX_BYTES) {
             return false;
         }
-        if trimmed == current {
+        if trimmed == current_bytes {
             return true;
         }
-        for token in trimmed.split(',') {
-            let cand: &str = token.trim();
-            if !cand.starts_with(WEAK_PREFIX) && cand == current {
+        let mut rest: &[u8] = trimmed;
+        loop {
+            let (token, next): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, &[]),
+            };
+            let cand: &[u8] = trim_ows(token);
+            if cand == current_bytes {
                 return true;
             }
+            if next.is_empty() {
+                return false;
+            }
+            rest = next;
         }
-        false
     }
 
     /// Compiles a standalone [`EtagPlugin`] with an optional [`EtagValidator`].
@@ -322,7 +331,7 @@ impl EtagPlugin {
                 .and_then(|vals: &VecDeque<String>| vals.back().map(String::as_str))
         };
         let matched: bool = if let Some(tag) = existing_tag {
-            has_req_headers && request.matches_if_none_match(tag)
+            has_req_headers && matches_if_none_match_fast(request, tag)
         } else {
             let body: &[u8] = response.get_body();
             if body.len() < config.get_min_body_bytes() {
@@ -330,7 +339,7 @@ impl EtagPlugin {
             }
             if body.is_empty() {
                 let tag: &str = empty_etag.as_str();
-                let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
+                let is_match: bool = has_req_headers && matches_if_none_match_fast(request, tag);
                 ctx.get_mut_response().set_header(ETAG, tag);
                 is_match
             } else {
@@ -339,14 +348,16 @@ impl EtagPlugin {
                     EtagStrength::Strong => {
                         let buf: [u8; 18] = format_strong_etag_stack(digest);
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
-                        let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
+                        let is_match: bool =
+                            has_req_headers && matches_if_none_match_fast(request, tag);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }
                     EtagStrength::Weak => {
                         let buf: [u8; 20] = format_weak_etag_stack(digest);
                         let tag: &str = unsafe { from_utf8_unchecked(&buf) };
-                        let is_match: bool = has_req_headers && request.matches_if_none_match(tag);
+                        let is_match: bool =
+                            has_req_headers && matches_if_none_match_fast(request, tag);
                         ctx.get_mut_response().set_header(ETAG, tag);
                         is_match
                     }

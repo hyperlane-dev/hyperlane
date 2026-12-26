@@ -546,3 +546,17 @@ async fn quota_hooks_wire_429_monitor_and_response_byte_metering() {
         Status::Continue
     );
 }
+
+#[test]
+fn quota_shard_word_and_u64_stack_formatting_edges() {
+    assert!(quota_shard_idx("12345678") < QUOTA_SHARD_COUNT);
+    assert!(quota_shard_idx("1234567890abcdef") < QUOTA_SHARD_COUNT);
+    assert!(quota_shard_idx("short") < QUOTA_SHARD_COUNT);
+    assert!(quota_shard_idx("1234567890") < QUOTA_SHARD_COUNT);
+    let mut buf: [u8; 20] = [0u8; 20];
+    assert_eq!(format_u64_stack(0, &mut buf), "0");
+    assert_eq!(format_u64_stack(9, &mut buf), "9");
+    assert_eq!(format_u64_stack(42, &mut buf), "42");
+    assert_eq!(format_u64_stack(100, &mut buf), "100");
+    assert_eq!(format_u64_stack(123_456_789, &mut buf), "123456789");
+}

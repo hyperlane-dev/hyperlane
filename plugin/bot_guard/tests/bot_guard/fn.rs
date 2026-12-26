@@ -786,3 +786,84 @@ fn test_global_plugin_lifecycle_and_server_hook() {
         assert_eq!(snap.get_rate_limited(), 1);
     });
 }
+
+#[test]
+fn test_bot_guard_simd_dfa_and_case_insensitive_edges() {
+    let engine: BotGuardEngine =
+        BotGuardEngine::compile(BotGuardConfig::default()).expect("compile");
+    let long_clean: &[u8] =
+        b"0123456789012345678901234567890123456789CustomClient/1.0 (Platform; Detail)";
+    assert_eq!(
+        engine.classify_user_agent(long_clean),
+        BotCategory::Standard
+    );
+    let long_bot: &[u8] =
+        b"0123456789012345678901234567890123456789 Mozilla/5.0 (compatible; Googlebot/2.1)";
+    assert_eq!(
+        engine.classify_user_agent(long_bot),
+        BotCategory::VerifiedCrawler
+    );
+    let long_mal: &[u8] = b"0123456789012345678901234567890123456789 sqlmap/1.8";
+    assert_eq!(
+        engine.classify_user_agent(long_mal),
+        BotCategory::MaliciousBot
+    );
+    let custom_hi: UaDfa = compile_ua_dfa(&[("\u{00c9}bot".to_owned(), DFA_CLASS_HEADLESS)]);
+    assert_eq!(
+        custom_hi.classify("\u{00c9}bot".as_bytes()),
+        BotCategory::HeadlessAutomation
+    );
+    assert!(contains_ascii_case_insensitive(
+        b"01234567890123456789Mozilla/5.0 CHROME/130.0",
+        b"chrome/"
+    ));
+    assert!(!contains_ascii_case_insensitive(
+        b"01234567890123456789cccccccccccccccccccc",
+        b"chrome/"
+    ));
+    assert!(contains_ascii_case_insensitive(
+        b"short firefox/120",
+        b"firefox/"
+    ));
+    assert!(!contains_ascii_case_insensitive(b"abc", b"firefox/"));
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(
+            engine
+                .inner
+                .ua_dfa
+                .classify_x86_or_scalar(long_clean, false),
+            BotCategory::Standard
+        );
+        assert_eq!(
+            engine.inner.ua_dfa.classify_x86_or_scalar(b"abc", false),
+            BotCategory::Standard
+        );
+        assert_eq!(
+            engine.inner.ua_dfa.classify_x86_or_scalar(long_bot, false),
+            BotCategory::VerifiedCrawler
+        );
+        assert_eq!(
+            engine.inner.ua_dfa.classify_x86_or_scalar(long_mal, false),
+            BotCategory::MaliciousBot
+        );
+        if has_x86_ssse3() {
+            assert_eq!(
+                engine.inner.ua_dfa.classify_x86_or_scalar(long_clean, true),
+                BotCategory::Standard
+            );
+            assert_eq!(
+                engine.inner.ua_dfa.classify_x86_or_scalar(b"abc", true),
+                BotCategory::Standard
+            );
+            assert_eq!(
+                engine.inner.ua_dfa.classify_x86_or_scalar(long_bot, true),
+                BotCategory::VerifiedCrawler
+            );
+            assert_eq!(
+                engine.inner.ua_dfa.classify_x86_or_scalar(long_mal, true),
+                BotCategory::MaliciousBot
+            );
+        }
+    }
+}

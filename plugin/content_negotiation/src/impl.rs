@@ -731,7 +731,11 @@ impl ContentNegotiationEngine {
     ///
     /// - `&mut Context` - Active request/response context.
     pub fn apply_response_headers(&self, ctx: &mut Context) {
-        let Some(result) = ctx.try_get_attribute::<NegotiationResult, _>(NEGOTIATION_ATTR_KEY)
+        let attr: Option<ArcAnySendSync> =
+            ctx.get_attributes().get(NEGOTIATION_ATTR_MAP_KEY).cloned();
+        let Some(result) = attr
+            .as_ref()
+            .and_then(|a: &ArcAnySendSync| a.downcast_ref::<NegotiationResult>())
         else {
             return;
         };
@@ -744,14 +748,14 @@ impl ContentNegotiationEngine {
         }
         if result.get_set_content_type()
             && let Some(media) = result.try_get_media_type()
-            && response.try_get_header_back(CONTENT_TYPE).is_none()
+            && response.get_headers().get(CONTENT_TYPE).is_none()
         {
             response.set_header(CONTENT_TYPE, media);
             modified = true;
         }
         if result.get_set_content_language()
             && let Some(lang) = result.try_get_language()
-            && response.try_get_header_back(CONTENT_LANGUAGE).is_none()
+            && response.get_headers().get(CONTENT_LANGUAGE).is_none()
         {
             response.set_header(CONTENT_LANGUAGE, lang);
             modified = true;

@@ -128,7 +128,61 @@ pub(crate) fn inspect_response_for_compress(response: &Response) -> u8 {
     }
 }
 
-/// Scans a semicolon-free `Accept-Encoding` token list and updates `best` in place, returning `true` on immediate `br`/`*` match.
+/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of first match, or `None`.
+#[inline(always)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "neon")]
+    #[cfg(target_endian = "little")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    for (offset, &byte) in bytes[idx..].iter().enumerate() {
+        if byte == needle {
+            return Some(idx + offset);
+        }
+    }
+    None
+}
+
+/// Scans a semicolon-free `Accept-Encoding` token list and updates `best` in place using SIMD `,` scanning.
 ///
 /// # Arguments
 ///
@@ -140,8 +194,13 @@ pub(crate) fn inspect_response_for_compress(response: &Response) -> u8 {
 /// - `bool` - `true` when highest-priority `Compress::Br` was matched and scanning can stop immediately.
 #[inline(always)]
 pub(crate) fn scan_accept_encoding_tokens(value: &str, best: &mut Option<Compress>) -> bool {
-    for token in value.split(COMMA) {
-        let trimmed: &str = token.trim();
+    let mut rest: &[u8] = value.as_bytes();
+    loop {
+        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let trimmed: &str = trim_http_ows(unsafe { from_utf8_unchecked(part) });
         match trimmed.len() {
             1 if trimmed.as_bytes()[0] == BYTE_STAR => {
                 *best = Some(Compress::Br);
@@ -162,6 +221,10 @@ pub(crate) fn scan_accept_encoding_tokens(value: &str, best: &mut Option<Compres
             }
             _ => {}
         }
+        if next_rest.is_empty() {
+            break;
+        }
+        rest = next_rest;
     }
     false
 }
@@ -184,7 +247,7 @@ pub(crate) fn parse_accept_encoding_fast(value: &str) -> Option<Compress> {
         7 if trimmed.eq_ignore_ascii_case(CODING_DEFLATE) => return Some(Compress::Deflate),
         _ => {}
     }
-    if trimmed.as_bytes().contains(&BYTE_SEMICOLON) {
+    if find_byte_simd(trimmed.as_bytes(), BYTE_SEMICOLON).is_some() {
         return Compress::from_accept_encoding(trimmed);
     }
     let mut best: Option<Compress> = None;
@@ -213,7 +276,7 @@ pub(crate) fn parse_accept_encoding_values(values: &VecDeque<String>) -> Option<
     }
     if !values
         .iter()
-        .any(|val: &String| val.as_bytes().contains(&BYTE_SEMICOLON))
+        .any(|val: &String| find_byte_simd(val.as_bytes(), BYTE_SEMICOLON).is_some())
     {
         let mut best: Option<Compress> = None;
         for val in values {
@@ -223,7 +286,8 @@ pub(crate) fn parse_accept_encoding_values(values: &VecDeque<String>) -> Option<
         }
         return best;
     }
-    let mut stack_buf: [u8; STACK_ACCEPT_ENCODING_CAP] = [0u8; STACK_ACCEPT_ENCODING_CAP];
+    let mut stack_buf: [MaybeUninit<u8>; STACK_ACCEPT_ENCODING_CAP] =
+        [MaybeUninit::uninit(); STACK_ACCEPT_ENCODING_CAP];
     let mut pos: usize = 0;
     let mut fits: bool = true;
     for (idx, value) in values.iter().enumerate() {
@@ -233,16 +297,18 @@ pub(crate) fn parse_accept_encoding_values(values: &VecDeque<String>) -> Option<
             break;
         }
         if idx > 0 {
-            stack_buf[pos] = BYTE_COMMA;
+            stack_buf[pos].write(BYTE_COMMA);
             pos += 1;
         }
-        stack_buf[pos..pos + value.len()].copy_from_slice(value.as_bytes());
-        pos += value.len();
+        for &byte in value.as_bytes() {
+            stack_buf[pos].write(byte);
+            pos += 1;
+        }
     }
     if fits {
-        return from_utf8(&stack_buf[..pos])
-            .ok()
-            .and_then(Compress::from_accept_encoding);
+        let joined: &str =
+            unsafe { from_utf8_unchecked(from_raw_parts(stack_buf.as_ptr().cast::<u8>(), pos)) };
+        return Compress::from_accept_encoding(joined);
     }
     let total_len: usize = values
         .iter()
@@ -259,7 +325,7 @@ pub(crate) fn parse_accept_encoding_values(values: &VecDeque<String>) -> Option<
     Compress::from_accept_encoding(&joined)
 }
 
-/// Reports whether `bytes` is a syntactically valid strong RFC 9110 entity-tag (`"<etagc*>"`).
+/// Reports whether `bytes` is a syntactically valid strong RFC 9110 entity-tag (`"<etagc*>"`) using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -269,12 +335,59 @@ pub(crate) fn parse_accept_encoding_values(values: &VecDeque<String>) -> Option<
 ///
 /// - `bool` - `true` iff `bytes` matches `parse_entity_tag` as a complete strong entity-tag.
 #[inline(always)]
-fn is_valid_strong_etag(bytes: &[u8]) -> bool {
+pub(crate) fn is_valid_strong_etag(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
     if len < 2 || bytes[0] != BYTE_QUOTE || bytes[len - 1] != BYTE_QUOTE {
         return false;
     }
-    for &byte in &bytes[1..len - 1] {
+    let inner: &[u8] = &bytes[1..len - 1];
+    let inner_len: usize = inner.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_feature = "neon")]
+    #[cfg(target_endian = "little")]
+    unsafe {
+        let ptr: *const u8 = inner.as_ptr();
+        let v_quote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
+        let v_ctl: uint8x16_t = vdupq_n_u8(BYTE_CTL_LIMIT);
+        let v_del: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+        while idx + 16 <= inner_len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let bad: uint8x16_t = vorrq_u8(
+                vceqq_u8(chunk, v_quote),
+                vorrq_u8(vcleq_u8(chunk, v_ctl), vceqq_u8(chunk, v_del)),
+            );
+            if vmaxvq_u8(bad) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = inner.as_ptr();
+        let v_quote: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
+        let v_ctl: __m128i = _mm_set1_epi8(BYTE_CTL_LIMIT as i8);
+        let v_del: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+        let v_neg1: __m128i = _mm_set1_epi8(-1);
+        while idx + 16 <= inner_len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let nonneg: __m128i = _mm_cmpgt_epi8(chunk, v_neg1);
+            let le_ctl: __m128i = _mm_and_si128(
+                nonneg,
+                _mm_or_si128(_mm_cmplt_epi8(chunk, v_ctl), _mm_cmpeq_epi8(chunk, v_ctl)),
+            );
+            let bad: __m128i = _mm_or_si128(
+                _mm_cmpeq_epi8(chunk, v_quote),
+                _mm_or_si128(le_ctl, _mm_cmpeq_epi8(chunk, v_del)),
+            );
+            if _mm_movemask_epi8(bad) != 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    for &byte in &inner[idx..] {
         if byte == BYTE_QUOTE || byte <= BYTE_CTL_LIMIT || byte == BYTE_DEL {
             return false;
         }
@@ -331,7 +444,7 @@ pub(crate) fn matches_if_none_match_known_strong(
         if bytes.len() >= 2
             && bytes[0] == BYTE_QUOTE
             && bytes[bytes.len() - 1] == BYTE_QUOTE
-            && !bytes.contains(&BYTE_COMMA)
+            && find_byte_simd(bytes, BYTE_COMMA).is_none()
         {
             return false;
         }

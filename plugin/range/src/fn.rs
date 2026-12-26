@@ -239,6 +239,246 @@ pub(crate) fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
     Some(value)
 }
 
+/// Formats `value` as ASCII decimal digits into `buf` at `pos` using a 2-digit lookup table and `MaybeUninit`.
+///
+/// # Arguments
+///
+/// - `usize` - Unsigned integer to format.
+/// - `&mut [MaybeUninit<u8>]` - Destination uninitialized slice with at least `pos + 20` capacity.
+/// - `usize` - Starting byte offset inside `buf`.
+///
+/// # Returns
+///
+/// - `usize` - Updated write offset after the appended digits.
+#[inline(always)]
+pub(crate) fn write_usize_uninit(
+    mut value: usize,
+    buf: &mut [MaybeUninit<u8>],
+    pos: usize,
+) -> usize {
+    if value < 10 {
+        buf[pos].write(BYTE_ZERO + value as u8);
+        return pos + 1;
+    }
+    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let mut idx: usize = 20;
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    if value >= 10 {
+        let pair: usize = value * 2;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    } else {
+        idx -= 1;
+        digits[idx].write(BYTE_ZERO + value as u8);
+    }
+    let len: usize = 20 - idx;
+    let mut off: usize = 0;
+    while off < len {
+        let byte: u8 = unsafe { digits[idx + off].assume_init() };
+        buf[pos + off].write(byte);
+        off += 1;
+    }
+    pos + len
+}
+
+/// Formats `value` into a `MaybeUninit` stack buffer as a borrowed ASCII `&str`.
+///
+/// # Arguments
+///
+/// - `usize` - Unsigned integer to format.
+/// - `&mut [MaybeUninit<u8>; 20]` - Caller-owned uninitialized stack buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed decimal string slice.
+#[inline(always)]
+pub(crate) fn format_usize_stack(value: usize, buf: &mut [MaybeUninit<u8>; 20]) -> &str {
+    let len: usize = write_usize_uninit(value, buf, 0);
+    unsafe { from_utf8_unchecked(from_raw_parts(buf.as_ptr().cast::<u8>(), len)) }
+}
+
+/// Formats `bytes <start>-<end>/<total>` into a `MaybeUninit` stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Inclusive start byte offset.
+/// - `usize` - Inclusive end byte offset.
+/// - `usize` - Total representation length in bytes.
+/// - `&mut [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP]` - Caller-owned uninitialized stack buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed formatted `Content-Range` value.
+#[inline(always)]
+pub(crate) fn format_content_range_stack(
+    start: usize,
+    end: usize,
+    total: usize,
+    buf: &mut [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP],
+) -> &str {
+    let prefix: &[u8] = CONTENT_RANGE_BYTES_PREFIX.as_bytes();
+    let mut pos: usize = 0;
+    while pos < prefix.len() {
+        buf[pos].write(prefix[pos]);
+        pos += 1;
+    }
+    pos = write_usize_uninit(start, buf, pos);
+    buf[pos].write(BYTE_DASH);
+    pos = write_usize_uninit(end, buf, pos + 1);
+    buf[pos].write(BYTE_SLASH);
+    pos = write_usize_uninit(total, buf, pos + 1);
+    unsafe { from_utf8_unchecked(from_raw_parts(buf.as_ptr().cast::<u8>(), pos)) }
+}
+
+/// Formats `bytes */<total>` into a `MaybeUninit` stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Total representation length in bytes.
+/// - `&mut [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP]` - Caller-owned uninitialized stack buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed formatted unsatisfiable `Content-Range` value.
+#[inline(always)]
+pub(crate) fn format_unsatisfiable_range_stack(
+    total: usize,
+    buf: &mut [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP],
+) -> &str {
+    let prefix: &[u8] = CONTENT_RANGE_UNSAT_PREFIX.as_bytes();
+    let mut pos: usize = 0;
+    while pos < prefix.len() {
+        buf[pos].write(prefix[pos]);
+        pos += 1;
+    }
+    pos = write_usize_uninit(total, buf, pos);
+    unsafe { from_utf8_unchecked(from_raw_parts(buf.as_ptr().cast::<u8>(), pos)) }
+}
+
+/// Parses an RFC 9110 §14.1.2 `Range: bytes=...` header value avoiding `Vec` allocation for single ranges.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw `Range` header value bytes.
+/// - `usize` - Complete representation body length in bytes.
+/// - `usize` - Maximum permitted number of range specs (Range-DoS guard).
+/// - `usize` - Maximum permitted raw header length in bytes.
+///
+/// # Returns
+///
+/// - `ParsedRangeFast` - `Single`, `Multi`, `Unsatisfiable`, or `Ignore`.
+pub(crate) fn parse_range_header_fast(
+    raw: &[u8],
+    total_len: usize,
+    max_ranges: usize,
+    max_header_bytes: usize,
+) -> ParsedRangeFast {
+    if raw.len() > max_header_bytes {
+        return ParsedRangeFast::Ignore;
+    }
+    let trimmed: &[u8] = trim_ows(raw);
+    if trimmed.len() <= BYTES_EQUALS_PREFIX.len()
+        || !trimmed[..BYTES_EQUALS_PREFIX.len()].eq_ignore_ascii_case(BYTES_EQUALS_PREFIX)
+    {
+        return ParsedRangeFast::Ignore;
+    }
+    let spec_list: &[u8] = &trimmed[BYTES_EQUALS_PREFIX.len()..];
+    if !validate_range_spec_bytes_simd(spec_list) {
+        return ParsedRangeFast::Ignore;
+    }
+    let mut first_range: Option<ByteRange> = None;
+    let mut multi: Option<Vec<ByteRange>> = None;
+    let mut rest: &[u8] = spec_list;
+    let mut spec_count: usize = 0;
+    loop {
+        let (part, next_rest, has_more): (&[u8], &[u8], bool) = match find_byte_simd(rest, b',') {
+            Some(comma) => (&rest[..comma], &rest[comma + 1..], true),
+            None => (rest, &[], false),
+        };
+        let item: &[u8] = trim_ows(part);
+        if item.is_empty() {
+            return ParsedRangeFast::Ignore;
+        }
+        spec_count += 1;
+        if spec_count > max_ranges {
+            return ParsedRangeFast::Ignore;
+        }
+        let Some(dash) = find_byte_simd(item, b'-') else {
+            return ParsedRangeFast::Ignore;
+        };
+        let left: &[u8] = &item[..dash];
+        let right: &[u8] = &item[dash + 1..];
+        let resolved: Option<ByteRange> = if left.is_empty() {
+            let Some(suffix_len) = parse_ascii_usize(right) else {
+                return ParsedRangeFast::Ignore;
+            };
+            if suffix_len > 0 && total_len > 0 {
+                Some(ByteRange {
+                    start: total_len.saturating_sub(suffix_len),
+                    end: total_len - 1,
+                })
+            } else {
+                None
+            }
+        } else if right.is_empty() {
+            let Some(start) = parse_ascii_usize(left) else {
+                return ParsedRangeFast::Ignore;
+            };
+            if start < total_len {
+                Some(ByteRange {
+                    start,
+                    end: total_len - 1,
+                })
+            } else {
+                None
+            }
+        } else {
+            let (Some(start), Some(end)) = (parse_ascii_usize(left), parse_ascii_usize(right))
+            else {
+                return ParsedRangeFast::Ignore;
+            };
+            if start > end {
+                return ParsedRangeFast::Ignore;
+            }
+            if start < total_len {
+                Some(ByteRange {
+                    start,
+                    end: end.min(total_len - 1),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(range) = resolved {
+            if let Some(vec) = multi.as_mut() {
+                vec.push(range);
+            } else if let Some(first) = first_range {
+                multi = Some(vec![first, range]);
+            } else {
+                first_range = Some(range);
+            }
+        }
+        if !has_more {
+            break;
+        }
+        rest = next_rest;
+    }
+    if let Some(vec) = multi {
+        ParsedRangeFast::Multi(vec)
+    } else if let Some(single) = first_range {
+        ParsedRangeFast::Single(single)
+    } else {
+        ParsedRangeFast::Unsatisfiable
+    }
+}
+
 /// Parses an RFC 9110 §14.1.2 `Range: bytes=...` header value against `total_len`.
 ///
 /// # Arguments
@@ -257,83 +497,11 @@ pub(crate) fn parse_range_header(
     max_ranges: usize,
     max_header_bytes: usize,
 ) -> ParsedRangeHeader {
-    if raw.len() > max_header_bytes {
-        return ParsedRangeHeader::Ignore;
-    }
-    let trimmed: &[u8] = trim_ows(raw);
-    if trimmed.len() <= BYTES_EQUALS_PREFIX.len()
-        || !trimmed[..BYTES_EQUALS_PREFIX.len()].eq_ignore_ascii_case(BYTES_EQUALS_PREFIX)
-    {
-        return ParsedRangeHeader::Ignore;
-    }
-    let spec_list: &[u8] = &trimmed[BYTES_EQUALS_PREFIX.len()..];
-    if !validate_range_spec_bytes_simd(spec_list) {
-        return ParsedRangeHeader::Ignore;
-    }
-    let mut ranges: Vec<ByteRange> = Vec::new();
-    let mut rest: &[u8] = spec_list;
-    let mut spec_count: usize = 0;
-    loop {
-        let (part, next_rest, has_more): (&[u8], &[u8], bool) = match find_byte_simd(rest, b',') {
-            Some(comma) => (&rest[..comma], &rest[comma + 1..], true),
-            None => (rest, &[], false),
-        };
-        let item: &[u8] = trim_ows(part);
-        if item.is_empty() {
-            return ParsedRangeHeader::Ignore;
-        }
-        spec_count += 1;
-        if spec_count > max_ranges {
-            return ParsedRangeHeader::Ignore;
-        }
-        let Some(dash) = find_byte_simd(item, b'-') else {
-            return ParsedRangeHeader::Ignore;
-        };
-        let left: &[u8] = &item[..dash];
-        let right: &[u8] = &item[dash + 1..];
-        if left.is_empty() {
-            let Some(suffix_len) = parse_ascii_usize(right) else {
-                return ParsedRangeHeader::Ignore;
-            };
-            if suffix_len > 0 && total_len > 0 {
-                let start: usize = total_len.saturating_sub(suffix_len);
-                let end: usize = total_len - 1;
-                ranges.push(ByteRange { start, end });
-            }
-        } else if right.is_empty() {
-            let Some(start) = parse_ascii_usize(left) else {
-                return ParsedRangeHeader::Ignore;
-            };
-            if start < total_len {
-                ranges.push(ByteRange {
-                    start,
-                    end: total_len - 1,
-                });
-            }
-        } else {
-            let (Some(start), Some(end)) = (parse_ascii_usize(left), parse_ascii_usize(right))
-            else {
-                return ParsedRangeHeader::Ignore;
-            };
-            if start > end {
-                return ParsedRangeHeader::Ignore;
-            }
-            if start < total_len {
-                ranges.push(ByteRange {
-                    start,
-                    end: end.min(total_len - 1),
-                });
-            }
-        }
-        if !has_more {
-            break;
-        }
-        rest = next_rest;
-    }
-    if ranges.is_empty() {
-        ParsedRangeHeader::Unsatisfiable
-    } else {
-        ParsedRangeHeader::Satisfiable(ranges)
+    match parse_range_header_fast(raw, total_len, max_ranges, max_header_bytes) {
+        ParsedRangeFast::Ignore => ParsedRangeHeader::Ignore,
+        ParsedRangeFast::Unsatisfiable => ParsedRangeHeader::Unsatisfiable,
+        ParsedRangeFast::Single(range) => ParsedRangeHeader::Satisfiable(vec![range]),
+        ParsedRangeFast::Multi(ranges) => ParsedRangeHeader::Satisfiable(ranges),
     }
 }
 
@@ -489,16 +657,24 @@ pub(crate) fn build_multipart_byteranges(
         + WIRE_CRLF.len();
     let mut out: Vec<u8> =
         Vec::with_capacity(payload_bytes + ranges.len() * per_part_overhead + closing_len);
-    let mut hdr_scratch: String = String::with_capacity(per_part_overhead);
+    let mut num_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let total_str: &[u8] = format_usize_stack(total_len, &mut num_buf).as_bytes();
+    let mut start_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let mut end_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     for range in ranges {
-        hdr_scratch.clear();
-        let _: fmt::Result = write!(
-            &mut hdr_scratch,
-            "{MULTIPART_DASH_PREFIX}{boundary}{WIRE_CRLF}{MULTIPART_CONTENT_TYPE_HEADER}{part_content_type}{WIRE_CRLF}{MULTIPART_CONTENT_RANGE_HEADER}{}-{}/{total_len}{WIRE_DOUBLE_CRLF}",
-            range.get_start(),
-            range.get_end(),
-        );
-        out.extend_from_slice(hdr_scratch.as_bytes());
+        out.extend_from_slice(MULTIPART_DASH_PREFIX.as_bytes());
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(WIRE_CRLF.as_bytes());
+        out.extend_from_slice(MULTIPART_CONTENT_TYPE_HEADER.as_bytes());
+        out.extend_from_slice(part_content_type.as_bytes());
+        out.extend_from_slice(WIRE_CRLF.as_bytes());
+        out.extend_from_slice(MULTIPART_CONTENT_RANGE_HEADER.as_bytes());
+        out.extend_from_slice(format_usize_stack(range.get_start(), &mut start_buf).as_bytes());
+        out.push(BYTE_DASH);
+        out.extend_from_slice(format_usize_stack(range.get_end(), &mut end_buf).as_bytes());
+        out.push(BYTE_SLASH);
+        out.extend_from_slice(total_str);
+        out.extend_from_slice(WIRE_DOUBLE_CRLF.as_bytes());
         out.extend_from_slice(&body[range.get_start()..=range.get_end()]);
         out.extend_from_slice(WIRE_CRLF.as_bytes());
     }
@@ -548,9 +724,9 @@ pub(crate) fn build_416_wire_response(
     let mut out: Vec<u8> =
         Vec::with_capacity(prefix.len() + 24 + WIRE_DOUBLE_CRLF.len() + body_len);
     out.extend_from_slice(prefix);
-    let mut num_buf: String = String::with_capacity(20);
-    let _: fmt::Result = write!(&mut num_buf, "{total_len}");
-    out.extend_from_slice(num_buf.as_bytes());
+    let mut num_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let total_str: &str = format_usize_stack(total_len, &mut num_buf);
+    out.extend_from_slice(total_str.as_bytes());
     out.extend_from_slice(WIRE_DOUBLE_CRLF.as_bytes());
     if let Some(body_bytes) = body {
         out.extend_from_slice(body_bytes);

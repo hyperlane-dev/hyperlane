@@ -186,12 +186,22 @@ fn test_cache_pure_helpers_and_context_slots() {
     assert_eq!(response_header_back(&resp, VARY), None);
     resp.set_header(VARY, "*");
     assert_eq!(response_header_back(&resp, VARY), Some("*"));
-    let mut buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
+    let mut buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
     assert_eq!(format_u64_stack(0, &mut buf), "0");
     assert_eq!(format_u64_stack(7, &mut buf), "7");
     assert_eq!(format_u64_stack(42, &mut buf), "42");
     assert_eq!(format_u64_stack(12345, &mut buf), "12345");
     assert_eq!(format_u64_stack(9876543210, &mut buf), "9876543210");
+    let mut single_q_ctx: Context = Context::default();
+    single_q_ctx.get_mut_request().set_path("/items".to_owned());
+    let mut multi_vals: VecDeque<String> = VecDeque::new();
+    multi_vals.push_back("1".to_owned());
+    multi_vals.push_back("2".to_owned());
+    let _: Option<VecDeque<String>> = single_q_ctx
+        .get_mut_request()
+        .get_mut_querys()
+        .insert("id".to_owned(), multi_vals);
+    assert_eq!(build_http_cache_key_cow(&single_q_ctx), "/items?id=1&id=2");
     assert!(cache_shard_index("") < CACHE_SHARD_COUNT);
     assert!(cache_shard_index("abc") < CACHE_SHARD_COUNT);
     assert!(cache_shard_index("12345678") < CACHE_SHARD_COUNT);

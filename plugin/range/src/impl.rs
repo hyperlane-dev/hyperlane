@@ -459,28 +459,30 @@ impl RangeEngine {
         {
             ctx.get_mut_response().set_header(ACCEPT_RANGES, BYTES_UNIT);
         }
-        let Some(range_val) = find_request_header_ci(ctx.get_request(), RANGE) else {
-            stripe.skipped.fetch_add(1, Ordering::Relaxed);
-            return Ok(Status::Continue);
+        let parsed_range: ParsedRangeFast = {
+            let Some(range_val) = find_request_header_ci(ctx.get_request(), RANGE) else {
+                stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(Status::Continue);
+            };
+            if let Some(if_range_val) = find_request_header_ci(ctx.get_request(), IF_RANGE)
+                && !evaluate_if_range(if_range_val, ctx.get_response())
+            {
+                stripe.bypassed_if_range.fetch_add(1, Ordering::Relaxed);
+                return Ok(Status::Continue);
+            }
+            parse_range_header_fast(
+                range_val.as_bytes(),
+                total_len,
+                inner.max_ranges,
+                inner.max_header_bytes,
+            )
         };
-        let range_owned: String = range_val.to_owned();
-        if let Some(if_range_val) = find_request_header_ci(ctx.get_request(), IF_RANGE)
-            && !evaluate_if_range(if_range_val, ctx.get_response())
-        {
-            stripe.bypassed_if_range.fetch_add(1, Ordering::Relaxed);
-            return Ok(Status::Continue);
-        }
-        match parse_range_header(
-            range_owned.as_bytes(),
-            total_len,
-            inner.max_ranges,
-            inner.max_header_bytes,
-        ) {
-            ParsedRangeHeader::Ignore => {
+        match parsed_range {
+            ParsedRangeFast::Ignore => {
                 stripe.skipped.fetch_add(1, Ordering::Relaxed);
                 Ok(Status::Continue)
             }
-            ParsedRangeHeader::Unsatisfiable => {
+            ParsedRangeFast::Unsatisfiable => {
                 stripe.rejected_416.fetch_add(1, Ordering::Relaxed);
                 if !is_enabled {
                     return Ok(Status::Continue);
@@ -499,6 +501,9 @@ impl RangeEngine {
                     };
                     return Err(wire);
                 }
+                let mut cr_buf: [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP] =
+                    [MaybeUninit::uninit(); CONTENT_RANGE_STACK_CAP];
+                let cr_val: &str = format_unsatisfiable_range_stack(total_len, &mut cr_buf);
                 let resp: &mut Response = ctx.get_mut_response();
                 remove_response_header_ci(resp, CONTENT_RANGE);
                 remove_response_header_ci(resp, CONTENT_LENGTH);
@@ -506,10 +511,7 @@ impl RangeEngine {
                 resp.set_status_code(HttpStatus::RangeNotSatisfiable.code())
                     .set_reason_phrase(HttpStatus::phrase(HttpStatus::RangeNotSatisfiable.code()))
                     .set_header(CONTENT_TYPE, &inner.reject_content_type)
-                    .set_header(
-                        CONTENT_RANGE,
-                        format!("{CONTENT_RANGE_UNSAT_PREFIX}{total_len}"),
-                    );
+                    .set_header(CONTENT_RANGE, cr_val);
                 if is_head {
                     resp.set_body(Vec::new());
                 } else {
@@ -517,33 +519,34 @@ impl RangeEngine {
                 }
                 Ok(Status::Continue)
             }
-            ParsedRangeHeader::Satisfiable(ranges) => {
-                if ranges.len() == 1 {
-                    stripe.served_206_single.fetch_add(1, Ordering::Relaxed);
-                    if !is_enabled {
-                        return Ok(Status::Continue);
-                    }
-                    let range: ByteRange = ranges[0];
-                    let slice_len: usize = range.len();
-                    let resp: &mut Response = ctx.get_mut_response();
-                    let sliced: Vec<u8> =
-                        resp.get_body()[range.get_start()..=range.get_end()].to_vec();
-                    remove_response_header_ci(resp, CONTENT_RANGE);
-                    remove_response_header_ci(resp, CONTENT_LENGTH);
-                    resp.set_status_code(HttpStatus::PartialContent.code())
-                        .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
-                        .set_header(
-                            CONTENT_RANGE,
-                            format!(
-                                "{CONTENT_RANGE_BYTES_PREFIX}{}-{}/{total_len}",
-                                range.get_start(),
-                                range.get_end()
-                            ),
-                        )
-                        .set_header(CONTENT_LENGTH, slice_len.to_string())
-                        .set_body(sliced);
+            ParsedRangeFast::Single(range) => {
+                stripe.served_206_single.fetch_add(1, Ordering::Relaxed);
+                if !is_enabled {
                     return Ok(Status::Continue);
                 }
+                let start: usize = range.get_start();
+                let end: usize = range.get_end();
+                let slice_len: usize = range.len();
+                let mut cr_buf: [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP] =
+                    [MaybeUninit::uninit(); CONTENT_RANGE_STACK_CAP];
+                let cr_val: &str = format_content_range_stack(start, end, total_len, &mut cr_buf);
+                let mut cl_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+                let cl_val: &str = format_usize_stack(slice_len, &mut cl_buf);
+                let resp: &mut Response = ctx.get_mut_response();
+                let body: &mut Vec<u8> = resp.get_mut_body();
+                if start > 0 {
+                    body.copy_within(start..=end, 0);
+                }
+                body.truncate(slice_len);
+                remove_response_header_ci(resp, CONTENT_RANGE);
+                remove_response_header_ci(resp, CONTENT_LENGTH);
+                resp.set_status_code(HttpStatus::PartialContent.code())
+                    .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
+                    .set_header(CONTENT_RANGE, cr_val)
+                    .set_header(CONTENT_LENGTH, cl_val);
+                Ok(Status::Continue)
+            }
+            ParsedRangeFast::Multi(ranges) => {
                 stripe.served_206_multi.fetch_add(1, Ordering::Relaxed);
                 if !is_enabled {
                     return Ok(Status::Continue);
@@ -558,6 +561,8 @@ impl RangeEngine {
                     &inner.boundary,
                 );
                 let multipart_len: usize = multipart_body.len();
+                let mut cl_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+                let cl_val: &str = format_usize_stack(multipart_len, &mut cl_buf);
                 let resp: &mut Response = ctx.get_mut_response();
                 remove_response_header_ci(resp, CONTENT_RANGE);
                 remove_response_header_ci(resp, CONTENT_LENGTH);
@@ -565,7 +570,7 @@ impl RangeEngine {
                 resp.set_status_code(HttpStatus::PartialContent.code())
                     .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
                     .set_header(CONTENT_TYPE, &inner.multipart_content_type)
-                    .set_header(CONTENT_LENGTH, multipart_len.to_string())
+                    .set_header(CONTENT_LENGTH, cl_val)
                     .set_body(multipart_body);
                 Ok(Status::Continue)
             }
