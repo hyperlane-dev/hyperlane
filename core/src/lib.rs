@@ -83,8 +83,8 @@ use {
     inventory::collect,
     lombok_macros::*,
     quinn::{
-        self, Chunk, Connection, Endpoint, EndpointConfig, Incoming, ReadError, RecvStream,
-        SendStream, TokioRuntime, TransportConfig, VarInt, WriteError,
+        self, AckFrequencyConfig, Chunk, Connection, Endpoint, EndpointConfig, Incoming, ReadError,
+        RecvStream, SendStream, TokioRuntime, TransportConfig, VarInt, WriteError,
         crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicServerConfig},
     },
     raw_ptr_cast::{

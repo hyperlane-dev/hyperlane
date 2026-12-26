@@ -12,6 +12,45 @@ impl H2BodyBuf {
         Self::Empty
     }
 
+    /// Copies a response body slice into an inline, slab-backed, or pooled HTTP/2 DATA buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - The response body slice to copy.
+    /// - `&mut BytesMut` - Per-stream reusable slab for zero-alloc medium payloads.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - An inline, slab-backed, or pooled buffer.
+    #[inline(always)]
+    pub(super) fn from_slice_with_slab(bytes: &[u8], wire_slab: &mut BytesMut) -> Self {
+        let len: usize = bytes.len();
+        if len == 0 {
+            return Self::Empty;
+        }
+        if len <= H2_INLINE_BODY_CAP {
+            let mut data: [MaybeUninit<u8>; H2_INLINE_BODY_CAP] =
+                [const { MaybeUninit::uninit() }; H2_INLINE_BODY_CAP];
+            // SAFETY: `len <= H2_INLINE_BODY_CAP` and `MaybeUninit<u8>` has identical layout to `u8`.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), data.as_mut_ptr().cast::<u8>(), len);
+            }
+            return Self::Inline {
+                data,
+                len: len as u8,
+                pos: 0,
+            };
+        }
+        if len <= H2_SLAB_MAX_WRITE {
+            if wire_slab.capacity() < len {
+                wire_slab.reserve(H2_WIRE_SLAB_CAPACITY);
+            }
+            wire_slab.extend_from_slice(bytes);
+            return Self::Slab(wire_slab.split().freeze());
+        }
+        Self::from_pooled_slice(bytes)
+    }
+
     /// Copies a response body slice into an inline or pooled HTTP/2 DATA buffer.
     ///
     /// # Arguments
@@ -21,6 +60,7 @@ impl H2BodyBuf {
     /// # Returns
     ///
     /// - `Self` - An inline buffer for small payloads or a pooled buffer for larger ones.
+    #[cfg(test)]
     #[inline(always)]
     pub(super) fn from_slice(bytes: &[u8]) -> Self {
         let len: usize = bytes.len();
@@ -28,10 +68,33 @@ impl H2BodyBuf {
             return Self::Empty;
         }
         if len <= H2_INLINE_BODY_CAP {
-            let mut data: StackBuf<u8, H2_INLINE_BODY_CAP> = StackBuf::new();
-            let _: bool = data.try_extend_from_slice(bytes);
-            return Self::Inline { data, pos: 0 };
+            let mut data: [MaybeUninit<u8>; H2_INLINE_BODY_CAP] =
+                [const { MaybeUninit::uninit() }; H2_INLINE_BODY_CAP];
+            // SAFETY: `len <= H2_INLINE_BODY_CAP` and `MaybeUninit<u8>` has identical layout to `u8`.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), data.as_mut_ptr().cast::<u8>(), len);
+            }
+            return Self::Inline {
+                data,
+                len: len as u8,
+                pos: 0,
+            };
         }
+        Self::from_pooled_slice(bytes)
+    }
+
+    /// Copies a large response body slice into a worker-local pooled vector.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - The response body slice to copy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - A pooled heap buffer returned to [`H2_BODY_POOL`] on drop.
+    #[inline]
+    fn from_pooled_slice(bytes: &[u8]) -> Self {
+        let len: usize = bytes.len();
         let mut buf: Vec<u8> = H2_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
             pool.borrow_mut()
                 .pop()
@@ -54,7 +117,8 @@ impl Buf for H2BodyBuf {
     fn remaining(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Inline { data, pos } => data.len() - usize::from(*pos),
+            Self::Inline { len, pos, .. } => usize::from(*len) - usize::from(*pos),
+            Self::Slab(bytes) => bytes.len(),
             Self::Pooled { buf, pos } => buf.len() - *pos,
         }
     }
@@ -68,7 +132,13 @@ impl Buf for H2BodyBuf {
     fn chunk(&self) -> &[u8] {
         match self {
             Self::Empty => &[],
-            Self::Inline { data, pos } => &data.as_slice()[usize::from(*pos)..],
+            Self::Inline { data, len, pos } => {
+                // SAFETY: Indices `0..usize::from(*len)` were initialized in `from_slice*`, and `*pos <= *len`.
+                let init: &[u8] =
+                    unsafe { RawCast::uninit_slice_assume_init(data, usize::from(*len)) };
+                &init[usize::from(*pos)..]
+            }
+            Self::Slab(bytes) => bytes.as_ref(),
             Self::Pooled { buf, pos } => &buf[*pos..],
         }
     }
@@ -82,9 +152,13 @@ impl Buf for H2BodyBuf {
     fn advance(&mut self, cnt: usize) {
         match self {
             Self::Empty => {}
-            Self::Inline { data, pos } => {
-                let step: usize = cnt.min(data.len() - usize::from(*pos));
+            Self::Inline { len, pos, .. } => {
+                let step: usize = cnt.min(usize::from(*len) - usize::from(*pos));
                 *pos += step as u8;
+            }
+            Self::Slab(bytes) => {
+                let step: usize = cnt.min(bytes.len());
+                bytes.advance(step);
             }
             Self::Pooled { buf, pos } => {
                 let step: usize = cnt.min(buf.len() - *pos);
@@ -312,7 +386,8 @@ impl H2DirectState {
                 };
                 let take: usize = capacity.min(bytes.len());
                 let is_final: bool = announced_len == Some(body_len + take);
-                let chunk: H2BodyBuf = H2BodyBuf::from_slice(&bytes[..take]);
+                let chunk: H2BodyBuf =
+                    H2BodyBuf::from_slice_with_slab(&bytes[..take], self.get_mut_wire_slab());
                 Poll::Ready(self.send_h2_chunk_and_advance(chunk, take, is_final))
             }
             Poll::Pending => Poll::Pending,
@@ -442,7 +517,8 @@ impl H2DirectState {
         if parsed.announced_len == Some(body_bytes.len())
             && body_bytes.len() <= H2_DIRECT_SEND_BODY_LIMIT
         {
-            let chunk: H2BodyBuf = H2BodyBuf::from_slice(body_bytes);
+            let chunk: H2BodyBuf =
+                H2BodyBuf::from_slice_with_slab(body_bytes, self.get_mut_wire_slab());
             return self.send_h2_chunk_on_stream(&mut send_stream, chunk, body_bytes.len(), true);
         }
         self.set_send_stream(Some(send_stream));
@@ -617,6 +693,7 @@ impl H2StreamGuard {
                     failed: false,
                     direct_inflight: false,
                     recycled_headers: retained,
+                    wire_slab: BytesMut::new(),
                 },
             ),
             request_config,
@@ -1022,17 +1099,10 @@ impl AsyncWrite for H2DirectTransport {
         if state.failed {
             return Poll::Ready(Err(io::Error::other(MISSING_SEND_CAPACITY)));
         }
-        if state.pending_body_offset < state.pending_body.len() {
-            match state.poll_drain_pending_body(context) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        if bytes.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
         if !state.head_sent {
+            if bytes.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
             if state.pending_head.is_empty() {
                 let is_head: bool = state.is_head;
                 if let Some((parsed, body_start)) =
@@ -1094,6 +1164,16 @@ impl AsyncWrite for H2DirectTransport {
                     .extend_from_slice(&pending_head[trailing_start..]);
             }
             return Poll::Ready(Ok(accepted));
+        }
+        if state.pending_body_offset < state.pending_body.len() {
+            match state.poll_drain_pending_body(context) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
         }
         if state.suppress_body {
             return Poll::Ready(Ok(bytes.len()));

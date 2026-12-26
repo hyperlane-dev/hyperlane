@@ -645,25 +645,76 @@ pub(crate) fn decode_qpack_request_cached(
         while pos < payload.len() {
             let first: u8 = payload[pos];
             let is_static_indexed: bool = (first & 0x80) != 0;
+            if !is_static_indexed && (first & 0xF0) == 0x50 {
+                let low_nibble: u8 = first & 0x0F;
+                if low_nibble <= 1 {
+                    if seen_regular_header {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    }
+                    pos += 1;
+                    let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
+                        decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
+                    pos += val_consumed;
+                    let val_bytes: &[u8] = if used_scratch {
+                        val_scratch.as_slice()
+                    } else {
+                        raw_val
+                    };
+                    let val_str: &str = validate_h3_header_value(val_bytes)?;
+                    if low_nibble == 0 {
+                        if has_authority {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        has_authority = true;
+                        let bytes: &[u8] = val_str.as_bytes();
+                        if !authority_buf.try_extend_from_slice(bytes) {
+                            authority_owned = Some(val_str.to_owned());
+                        }
+                    } else {
+                        if has_path || val_str.is_empty() {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        has_path = true;
+                        if target.as_str() != val_str {
+                            target.clear();
+                            target.push_str(val_str);
+                        }
+                    }
+                    continue;
+                }
+            }
             let (name_slice, val_slice): (&str, &str) = if is_static_indexed {
                 if (first & 0x40) == 0 {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
-                let (idx_u64, consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 6)?;
-                pos += consumed;
-                *usize::try_from(idx_u64)
-                    .ok()
-                    .and_then(|idx: usize| QPACK_STATIC_TABLE.get(idx))
+                let idx_low: u8 = first & 0x3F;
+                let idx: usize = if idx_low < 63 {
+                    pos += 1;
+                    usize::from(idx_low)
+                } else {
+                    let (idx_u64, consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 6)?;
+                    pos += consumed;
+                    idx_u64.min(QPACK_STATIC_TABLE.len() as u64) as usize
+                };
+                *QPACK_STATIC_TABLE
+                    .get(idx)
                     .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?
             } else if (first & 0x40) != 0 {
                 if (first & 0x10) == 0 {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
-                let (idx_u64, name_consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 4)?;
-                pos += name_consumed;
-                let (static_name, _): (&str, &str) = *usize::try_from(idx_u64)
-                    .ok()
-                    .and_then(|idx: usize| QPACK_STATIC_TABLE.get(idx))
+                let idx_low: u8 = first & 0x0F;
+                let idx: usize = if idx_low < 15 {
+                    pos += 1;
+                    usize::from(idx_low)
+                } else {
+                    let (idx_u64, name_consumed): (u64, usize) =
+                        decode_prefix_int(&payload[pos..], 4)?;
+                    pos += name_consumed;
+                    idx_u64.min(QPACK_STATIC_TABLE.len() as u64) as usize
+                };
+                let (static_name, _): (&str, &str) = *QPACK_STATIC_TABLE
+                    .get(idx)
                     .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
                 let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
                     decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;

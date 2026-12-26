@@ -655,13 +655,49 @@ fn tls_transport_read_write_shutdown_full_coverage() {
         Poll::Ready(Ok(0))
     ));
     assert!(matches!(
+        Pin::new(&mut tr).poll_write_vectored(&mut cx, &[IoSlice::new(&[]), IoSlice::new(&[])]),
+        Poll::Ready(Ok(0))
+    ));
+    assert!(matches!(
         Pin::new(&mut tr).poll_write_vectored(&mut cx, &[IoSlice::new(&[]), IoSlice::new(b"one")]),
         Poll::Ready(Ok(3))
+    ));
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write_vectored(&mut cx, &[IoSlice::new(b"two"), IoSlice::new(&[])]),
+        Poll::Ready(Ok(3))
+    ));
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write_vectored(&mut cx, &[IoSlice::new(b"ab"), IoSlice::new(b"cd")]),
+        Poll::Ready(Ok(4))
+    ));
+    let med_slice: Vec<u8> = vec![b'm'; TLS_STACK_WRITE_PLAINTEXT_CAP];
+    assert!(matches!(
+        Pin::new(&mut tr)
+            .poll_write_vectored(&mut cx, &[IoSlice::new(&med_slice), IoSlice::new(b"tail")]),
+        Poll::Ready(Ok(n)) if n == TLS_STACK_WRITE_PLAINTEXT_CAP + 4
+    ));
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write_vectored(
+            &mut cx,
+            &[IoSlice::new(&[]), IoSlice::new(b"solo"), IoSlice::new(&[])]
+        ),
+        Poll::Ready(Ok(4))
     ));
     let huge_slice: Vec<u8> = vec![b'z'; TLS_MAX_PLAINTEXT_CHUNK + 16];
     assert!(matches!(
         Pin::new(&mut tr)
             .poll_write_vectored(&mut cx, &[IoSlice::new(&huge_slice), IoSlice::new(b"tail")]),
+        Poll::Ready(Ok(TLS_MAX_PLAINTEXT_CHUNK))
+    ));
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write_vectored(
+            &mut cx,
+            &[
+                IoSlice::new(&huge_slice),
+                IoSlice::new(b"a"),
+                IoSlice::new(b"b"),
+            ]
+        ),
         Poll::Ready(Ok(TLS_MAX_PLAINTEXT_CHUNK))
     ));
     assert!(matches!(

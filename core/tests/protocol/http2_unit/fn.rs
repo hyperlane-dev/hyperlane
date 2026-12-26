@@ -105,6 +105,25 @@ fn h2_body_buf_full_coverage() {
         pos: 0,
     };
     drop(huge);
+    let mut slab: BytesMut = BytesMut::new();
+    let slab_empty: H2BodyBuf = H2BodyBuf::from_slice_with_slab(&[], &mut slab);
+    assert_eq!(slab_empty.remaining(), 0);
+    let slab_small: H2BodyBuf = H2BodyBuf::from_slice_with_slab(b"tiny", &mut slab);
+    assert_eq!(slab_small.chunk(), b"tiny");
+    let medium_slice: Vec<u8> = vec![b'm'; H2_INLINE_BODY_CAP + 32];
+    let mut slab_med: H2BodyBuf = H2BodyBuf::from_slice_with_slab(&medium_slice, &mut slab);
+    assert_eq!(slab_med.remaining(), medium_slice.len());
+    assert_eq!(slab_med.chunk().len(), medium_slice.len());
+    slab_med.advance(10);
+    assert_eq!(slab_med.remaining(), medium_slice.len() - 10);
+    slab_med.advance(medium_slice.len() + 10);
+    assert_eq!(slab_med.remaining(), 0);
+    let slab_med_2: H2BodyBuf = H2BodyBuf::from_slice_with_slab(&medium_slice, &mut slab);
+    assert_eq!(slab_med_2.remaining(), medium_slice.len());
+    let oversized_slice: Vec<u8> = vec![b'o'; H2_SLAB_MAX_WRITE + 64];
+    let slab_big: H2BodyBuf = H2BodyBuf::from_slice_with_slab(&oversized_slice, &mut slab);
+    assert_eq!(slab_big.remaining(), oversized_slice.len());
+    drop(slab_big);
     H2_BODY_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().clear());
 }
 
@@ -139,6 +158,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
         failed: false,
         direct_inflight: false,
         recycled_headers: HeaderMap::with_capacity(H2_RECYCLED_HEADER_CAP + 16),
+        wire_slab: BytesMut::new(),
     };
     state1.release();
     assert_eq!(state1.pending_head.capacity(), 0);
@@ -172,6 +192,12 @@ async fn h2_direct_transport_and_guard_full_coverage() {
         Pin::new(&mut tr).poll_write(&mut cx, &[]),
         Poll::Ready(Ok(0))
     ));
+    tr.state.set_head_sent(true);
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write(&mut cx, &[]),
+        Poll::Ready(Ok(0))
+    ));
+    tr.state.set_head_sent(false);
     assert!(matches!(
         Pin::new(&mut tr).poll_shutdown(&mut cx),
         Poll::Ready(Err(_))
@@ -217,6 +243,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let mut resp_te: Response = Response::default();
@@ -310,6 +337,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let mut bad_status_resp: Response = Response::default();
@@ -342,6 +370,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let mut resp_head_ok: Response = Response::default();
@@ -384,6 +413,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     tr6.state.pending_head = b"HTTP/1.1 200 OK\r\n".to_vec();
@@ -432,6 +462,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let over_head: Vec<u8> = [vec![b'a'; RESPONSE_HEAD_MAX + 8], b"\r\n\r\n".to_vec()].concat();
@@ -463,6 +494,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let too_long_no_end: Vec<u8> = vec![b'a'; RESPONSE_HEAD_MAX + 8];
@@ -494,6 +526,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -528,6 +561,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -561,6 +595,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -595,6 +630,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -629,6 +665,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -672,6 +709,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let fast_wire_err: Vec<u8> = [
@@ -710,6 +748,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -740,6 +779,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     drop(tr_unfin);
@@ -767,6 +807,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -801,6 +842,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -835,6 +877,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -888,6 +931,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -999,6 +1043,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -1029,6 +1074,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -1077,6 +1123,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     assert!(matches!(
@@ -1120,6 +1167,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let _: Poll<io::Result<usize>> =
@@ -1141,6 +1189,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let _: Poll<io::Result<usize>> =
@@ -1162,6 +1211,7 @@ async fn h2_direct_transport_and_guard_full_coverage() {
             failed: false,
             direct_inflight: false,
             recycled_headers: HeaderMap::new(),
+            wire_slab: BytesMut::new(),
         },
     );
     let _: Poll<io::Result<usize>> = Pin::new(&mut tr_e3).poll_write(
