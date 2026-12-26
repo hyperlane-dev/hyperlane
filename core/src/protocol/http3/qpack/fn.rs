@@ -842,14 +842,13 @@ pub(crate) fn decode_qpack_request_cached(
                     HttpStatus::RequestHeaderFieldsTooLarge,
                 ));
             }
-            match name_slice {
-                CONNECTION | PROXY_CONNECTION | KEEP_ALIVE | UPGRADE | TRANSFER_ENCODING => {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            match name_slice.len() {
+                2 if name_slice == TE => {
+                    if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    }
                 }
-                TE if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) => {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                HOST => {
+                4 if name_slice == HOST => {
                     if has_host {
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
@@ -859,21 +858,22 @@ pub(crate) fn decode_qpack_request_cached(
                         host_owned = Some(val_slice.to_owned());
                     }
                 }
-                EXPECT => {
+                6 if name_slice == EXPECT => {
                     if value_has_continue_expectation(val_slice) {
                         expect_continue = true;
                     }
                 }
-                CONTENT_LENGTH => {
+                7 if name_slice == UPGRADE => {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                10 if name_slice == CONNECTION || name_slice == KEEP_ALIVE => {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                14 if name_slice == CONTENT_LENGTH => {
                     if declared_content_length.is_some() {
                         return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
                     }
-                    if val_slice.is_empty() || !val_slice.bytes().all(|b: u8| b.is_ascii_digit()) {
-                        return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
-                    }
-                    let parsed_len: usize = val_slice
-                        .parse::<usize>()
-                        .map_err(|_| RequestError::InvalidContentLength(HttpStatus::BadRequest))?;
+                    let parsed_len: usize = parse_ascii_length(val_slice)?;
                     if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
                         && parsed_len > max_body_size
                     {
@@ -882,6 +882,12 @@ pub(crate) fn decode_qpack_request_cached(
                         ));
                     }
                     declared_content_length = Some(parsed_len);
+                }
+                16 if name_slice == PROXY_CONNECTION => {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                17 if name_slice == TRANSFER_ENCODING => {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
                 _ => {}
             }

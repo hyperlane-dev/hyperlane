@@ -13,6 +13,9 @@ pub(crate) const TLS_MAX_OUTGOING_BUFFER: usize = 256 * 1024;
 /// Maximum plaintext bytes encrypted into a single TLS record.
 pub(crate) const TLS_MAX_PLAINTEXT_CHUNK: usize = 16 * 1024;
 
+/// Maximum plaintext bytes coalesced across consecutive 16 KiB TLS 1.3 records in one write syscall.
+pub(crate) const TLS_MULTI_RECORD_BATCH_MAX: usize = 4 * TLS_MAX_PLAINTEXT_CHUNK;
+
 /// Size of the uninitialized stack buffer used for zero-pool TLS reads (stays under one 16 KiB OS page to avoid stack probes).
 pub(crate) const TLS_STACK_READ_BUF_SIZE: usize = 8 * 1024;
 
@@ -25,14 +28,14 @@ pub(crate) const TLS_SMALL_STACK_WRITE_BUF_SIZE: usize = 256;
 /// Maximum plaintext length encrypted through the small stack fast path in [`TlsTransport`].
 pub(crate) const TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP: usize = 192;
 
-/// Size of the stack buffer used to encrypt small TLS writes without borrowing the buffer pool.
-pub(crate) const TLS_STACK_WRITE_BUF_SIZE: usize = 576;
+/// Size of the stack buffer used to encrypt medium TLS writes without borrowing the buffer pool.
+pub(crate) const TLS_STACK_WRITE_BUF_SIZE: usize = 4160;
 
 /// Failure reported if the outgoing TLS ciphertext buffer exceeds its safety bound.
 pub(crate) const TLS_OUTGOING_BUFFER_EXCEEDED: &str = "tls outgoing buffer exceeds limit";
 
 /// Maximum plaintext length encrypted through the stack fast path in [`TlsTransport`].
-pub(crate) const TLS_STACK_WRITE_PLAINTEXT_CAP: usize = 512;
+pub(crate) const TLS_STACK_WRITE_PLAINTEXT_CAP: usize = 4096;
 
 /// Failure reported if the TLS peer closes TCP without sending a `close_notify` alert.
 pub(crate) const TLS_PEER_CLOSED_WITHOUT_CLOSE_NOTIFY: &str =

@@ -1749,6 +1749,24 @@ fn tls13_direct_engine_full_coverage() {
     ));
     let mut big_out2: Vec<u8> = tr.tcp.take_written();
     let _: Vec<u8> = drive_client_records(&mut cl, &mut big_out2);
+    let pair_a: Vec<u8> = vec![b'p'; TLS_STACK_WRITE_PLAINTEXT_CAP];
+    let pair_b: Vec<u8> = vec![b'q'; 128];
+    let big_pair_slices: [IoSlice<'_>; 2] = [IoSlice::new(&pair_a), IoSlice::new(&pair_b)];
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write_vectored(&mut cx, &big_pair_slices),
+        Poll::Ready(Ok(n)) if n == pair_a.len() + pair_b.len()
+    ));
+    let mut pair_out: Vec<u8> = tr.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl, &mut pair_out);
+    assert!(pair_out.is_empty());
+    let multi_rec_payload: Vec<u8> = vec![b'z'; TLS_MAX_PLAINTEXT_CHUNK * 2 + 128];
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write(&mut cx, &multi_rec_payload),
+        Poll::Ready(Ok(n)) if n == multi_rec_payload.len()
+    ));
+    let mut multi_out: Vec<u8> = tr.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl, &mut multi_out);
+    assert!(multi_out.is_empty());
     let (mut tr_werr, _cl_werr): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
     tr_werr.tcp.push_write_step(WriteStep::Zero);
