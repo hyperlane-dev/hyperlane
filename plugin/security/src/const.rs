@@ -123,20 +123,47 @@ pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {
     table
 };
 
-/// SWAR per-byte low-bit mask (`0x01` replicated across 8 bytes).
-pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+/// ASCII `'A'` byte boundary for SIMD host lowercasing.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BYTE_UPPER_A: u8 = b'A';
 
-/// SWAR per-byte high-bit mask (`0x80` replicated across 8 bytes).
-pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+/// ASCII `'Z'` byte boundary for SIMD host lowercasing.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BYTE_UPPER_Z: u8 = b'Z';
 
-/// SWAR replicated `'.'` byte (`0x2E`) across 8 lanes.
-pub(crate) const SWAR_DOT_MASK: u64 = 0x2E2E_2E2E_2E2E_2E2E;
+/// ASCII byte immediately before `'A'` (`64`) for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_BEFORE_UPPER_A: i8 = (b'A' - 1) as i8;
 
-/// SWAR replicated `'%'` byte (`0x25`) across 8 lanes.
-pub(crate) const SWAR_PCT_MASK: u64 = 0x2525_2525_2525_2525;
+/// ASCII byte immediately after `'Z'` (`91`) for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_AFTER_UPPER_Z: i8 = (b'Z' + 1) as i8;
 
-/// SWAR replicated `'\\'` byte (`0x5C`) across 8 lanes.
-pub(crate) const SWAR_BSLASH_MASK: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+/// ASCII case-folding bit (`0x20`) converting `'A'..='Z'` to `'a'..='z'`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const ASCII_CASE_BIT: u8 = 0x20;
+
+/// HTTP/1.1 `400 Bad Request` frozen wire status line.
+pub(crate) const WIRE_STATUS_400: &[u8] = b"HTTP/1.1 400 Bad Request\r\n";
+
+/// HTTP/1.1 `403 Forbidden` frozen wire status line.
+pub(crate) const WIRE_STATUS_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\n";
+
+/// HTTP/1.1 `413 Payload Too Large` frozen wire status line.
+pub(crate) const WIRE_STATUS_413: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\n";
+
+/// HTTP/1.1 `414 URI Too Long` frozen wire status line.
+pub(crate) const WIRE_STATUS_414: &[u8] = b"HTTP/1.1 414 URI Too Long\r\n";
+
+/// HTTP header separator (`: `).
+pub(crate) const WIRE_COLON_SPACE: &[u8] = b": ";
+
+/// HTTP/1.1 CRLF line ending (`\r\n`).
+pub(crate) const WIRE_CRLF: &[u8] = b"\r\n";
+
+/// Default HTTP/1.1 empty-body violation framing suffix matching `Response::build()`.
+pub(crate) const WIRE_EMPTY_BODY_TAIL: &[u8] =
+    b"connection: keep-alive\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: 0\r\n\r\n";
 
 /// ASCII backslash byte.
 pub(crate) const BYTE_BACKSLASH: u8 = b'\\';

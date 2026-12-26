@@ -866,5 +866,11 @@ fn test_plugin_lifecycle_and_hooks() {
         assert_eq!(snap.get_req_transformed(), 2);
         assert_eq!(snap.get_resp_transformed(), 2);
         assert_eq!(engine.metrics().get_headers_set(), 4);
+        let long_path: String = format!("/api/{}", "x".repeat(300));
+        let mut long_ctx: Context = make_ctx(Method::Get, &long_path, 200);
+        let long_req_out: HeaderTransformOutcome = engine.apply_request(&mut long_ctx);
+        let long_resp_out: HeaderTransformOutcome = engine.apply_response(&mut long_ctx);
+        assert!(long_req_out.get_transformed());
+        assert!(long_resp_out.get_transformed());
     });
 }

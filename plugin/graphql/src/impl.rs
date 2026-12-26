@@ -644,11 +644,15 @@ impl GraphqlPlugin {
                 if let Some(fast_batch) = try_extract_fast_graphql_batch(body) {
                     let empty_vars: Arc<Map<String, Value>> = empty_graphql_vars();
                     wire.push(b'[');
-                    for (idx, q) in fast_batch.iter().enumerate() {
+                    for (idx, (q, vars_opt)) in fast_batch.into_iter().enumerate() {
                         if idx > 0 {
                             wire.push(b',');
                         }
-                        self.execute_and_write_json(q, Arc::clone(&empty_vars), true, wire);
+                        let shared_vars: Arc<Map<String, Value>> = match vars_opt {
+                            Some(map) => Arc::new(map),
+                            None => Arc::clone(&empty_vars),
+                        };
+                        self.execute_and_write_json(q, shared_vars, true, wire);
                     }
                     wire.push(b']');
                     return HttpStatus::Ok;
@@ -682,8 +686,12 @@ impl GraphqlPlugin {
                 wire.push(b']');
                 return HttpStatus::Ok;
             }
-            if let Some(fast_query) = try_extract_fast_graphql_post(body) {
-                self.execute_and_write_json(fast_query, empty_graphql_vars(), true, wire);
+            if let Some((fast_query, vars_opt)) = try_extract_fast_graphql_post(body) {
+                let shared_vars: Arc<Map<String, Value>> = match vars_opt {
+                    Some(map) => Arc::new(map),
+                    None => empty_graphql_vars(),
+                };
+                self.execute_and_write_json(fast_query, shared_vars, true, wire);
                 return HttpStatus::Ok;
             }
             let gql_req: GraphqlRequest = match from_slice(body) {

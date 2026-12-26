@@ -15,7 +15,7 @@ pub struct CachedValue {
     pub(crate) stored_at_ms: u64,
 }
 
-/// Prebuilt HTTP/1.1 wire fragments for zero-allocation cache-hit transmission.
+/// Prebuilt HTTP/1.1 wire fragments for zero-allocation cache-hit and `304 Not Modified` transmission.
 pub(crate) struct CachedHttp11Wire {
     /// Complete HTTP/1.1 `GET` response bytes without diagnostic `X-Cache`/`Age` headers.
     pub(crate) without_diag: Vec<u8>,
@@ -27,6 +27,12 @@ pub(crate) struct CachedHttp11Wire {
     pub(crate) without_diag_head: Vec<u8>,
     /// HTTP/1.1 `HEAD` response bytes up to and including `x-cache: HIT\r\nage: `.
     pub(crate) with_diag_head_prefix: Vec<u8>,
+    /// Cached `ETag` header value for conditional `If-None-Match` evaluation, if present.
+    pub(crate) etag: Option<Box<str>>,
+    /// Complete HTTP/1.1 `304 Not Modified` wire bytes without diagnostic headers (empty when `etag` is `None`).
+    pub(crate) wire_304_without_diag: Box<[u8]>,
+    /// HTTP/1.1 `304 Not Modified` wire prefix ending with `x-cache: HIT\r\nage: ` (empty when `etag` is `None`).
+    pub(crate) wire_304_with_diag_prefix: Box<[u8]>,
 }
 
 /// Internal cache record pairing a [`CachedValue`] with expiration, footprint, and lazy wire cache.

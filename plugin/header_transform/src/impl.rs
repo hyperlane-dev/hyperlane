@@ -984,13 +984,41 @@ impl HeaderTransformEngine {
             return outcome;
         }
         let active: bool = inner.mode == HeaderTransformMode::Active;
-        let path_owned: String = ctx.get_request().get_path().clone();
+        let mut path_stack: [MaybeUninit<u8>; PATH_STACK_CAP] =
+            [MaybeUninit::uninit(); PATH_STACK_CAP];
+        let mut path_stack_len: usize = 0;
+        let mut path_heap: Option<String> = None;
+        {
+            let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
+            if path_bytes.len() <= PATH_STACK_CAP {
+                unsafe {
+                    copy_nonoverlapping(
+                        path_bytes.as_ptr(),
+                        path_stack.as_mut_ptr().cast::<u8>(),
+                        path_bytes.len(),
+                    );
+                }
+                path_stack_len = path_bytes.len();
+            } else {
+                path_heap = Some(ctx.get_request().get_path().clone());
+            }
+        }
+        let path_str: &str = if let Some(ref owned) = path_heap {
+            owned.as_str()
+        } else {
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    path_stack.as_ptr().cast::<u8>(),
+                    path_stack_len,
+                ))
+            }
+        };
         let headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
         let mut total_set: u64 = 0;
         let mut total_removed: u64 = 0;
         let mut total_redacted: u64 = 0;
         for rule in inner.req_rules.iter() {
-            if !rule.scope.matches(path_owned.as_str(), method_bit, None) {
+            if !rule.scope.matches(path_str, method_bit, None) {
                 continue;
             }
             let (s, rem, red): (u64, u64, u64) =
@@ -1051,16 +1079,41 @@ impl HeaderTransformEngine {
         }
         let status_code: usize = ctx.get_response().get_status_code();
         let active: bool = inner.mode == HeaderTransformMode::Active;
-        let path_owned: String = ctx.get_request().get_path().clone();
+        let mut path_stack: [MaybeUninit<u8>; PATH_STACK_CAP] =
+            [MaybeUninit::uninit(); PATH_STACK_CAP];
+        let mut path_stack_len: usize = 0;
+        let mut path_heap: Option<String> = None;
+        {
+            let path_bytes: &[u8] = ctx.get_request().get_path().as_bytes();
+            if path_bytes.len() <= PATH_STACK_CAP {
+                unsafe {
+                    copy_nonoverlapping(
+                        path_bytes.as_ptr(),
+                        path_stack.as_mut_ptr().cast::<u8>(),
+                        path_bytes.len(),
+                    );
+                }
+                path_stack_len = path_bytes.len();
+            } else {
+                path_heap = Some(ctx.get_request().get_path().clone());
+            }
+        }
+        let path_str: &str = if let Some(ref owned) = path_heap {
+            owned.as_str()
+        } else {
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    path_stack.as_ptr().cast::<u8>(),
+                    path_stack_len,
+                ))
+            }
+        };
         let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
         let mut total_set: u64 = 0;
         let mut total_removed: u64 = 0;
         let mut total_redacted: u64 = 0;
         for rule in inner.resp_rules.iter() {
-            if !rule
-                .scope
-                .matches(path_owned.as_str(), method_bit, Some(status_code))
-            {
+            if !rule.scope.matches(path_str, method_bit, Some(status_code)) {
                 continue;
             }
             let (s, rem, red): (u64, u64, u64) =

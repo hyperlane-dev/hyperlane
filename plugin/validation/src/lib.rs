@@ -40,6 +40,7 @@ use std::{
     collections::VecDeque,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8,
     sync::{

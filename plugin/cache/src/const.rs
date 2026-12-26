@@ -84,3 +84,75 @@ pub(crate) const CC_S_MAXAGE_PREFIX: &str = "s-maxage=";
 
 /// ASCII digit zero byte (`0`).
 pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII comma byte (`','`) used by 16-byte SIMD `If-None-Match` scanning.
+pub(crate) const BYTE_COMMA: u8 = b',';
+
+/// ASCII space byte (`0x20`).
+pub(crate) const BYTE_SPACE: u8 = b' ';
+
+/// ASCII horizontal tab byte (`0x09`).
+pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// ASCII DEL byte (`0x7F`).
+pub(crate) const BYTE_DEL: u8 = 0x7F;
+
+/// HTTP/1.1 status line prefix (`HTTP/1.1 `).
+pub(crate) const CACHE_WIRE_HTTP11_PREFIX: &[u8] = b"HTTP/1.1 ";
+
+/// HTTP header separator (`: `).
+pub(crate) const CACHE_WIRE_COLON_SPACE: &[u8] = b": ";
+
+/// Default keep-alive connection header line.
+pub(crate) const CACHE_WIRE_CONNECTION_LINE: &[u8] = b"connection: keep-alive\r\n";
+
+/// Default content-type header line matching `Response::build()`.
+pub(crate) const CACHE_WIRE_DEFAULT_CT_LINE: &[u8] = b"content-type: text/html; charset=utf-8\r\n";
+
+/// HTTP/1.1 `content-length: ` prefix.
+pub(crate) const CACHE_WIRE_CL_PREFIX: &[u8] = b"content-length: ";
+
+/// Preformatted `content-length: 0\r\n` header line for empty/HEAD bodies.
+pub(crate) const CACHE_WIRE_CL_ZERO_LINE: &[u8] = b"content-length: 0\r\n";
+
+/// Preformatted HTTP/1.1 `304 Not Modified` prefix with keep-alive and `etag: ` header.
+pub(crate) const CACHE_WIRE_304_ETAG_PREFIX: &[u8] =
+    b"HTTP/1.1 304 Not Modified\r\nconnection: keep-alive\r\netag: ";
+
+/// Server-Sent Events media type prefix requiring fallback framing.
+pub(crate) const CACHE_TEXT_EVENT_STREAM: &str = "text/event-stream";
+
+/// Weak ETag prefix (`W/`).
+pub(crate) const WEAK_ETAG_PREFIX: &str = "W/";
+
+/// Wildcard `If-None-Match` token (`*`).
+pub(crate) const IF_NONE_MATCH_WILDCARD: &str = "*";
+
+/// RFC 9110 `tchar` 256-entry lookup table for O(1) header name validation.
+pub(crate) const CACHE_TCHAR_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let ch: u8 = b as u8;
+        table[b] = ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        b += 1;
+    }
+    table
+};

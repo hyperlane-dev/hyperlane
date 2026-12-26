@@ -283,7 +283,7 @@ impl SecurityPlugin {
         hmac_sha256_with_key(&pre, data)
     }
 
-    /// Compares two byte slices in constant time with respect to their contents using 8-byte word XORs.
+    /// Compares two byte slices in constant time using 16-byte NEON/SSE2 SIMD XOR accumulation.
     ///
     /// # Arguments
     ///
@@ -295,20 +295,45 @@ impl SecurityPlugin {
     /// - `bool` - `true` iff both slices have identical length and contents.
     #[inline]
     pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
+        let len: usize = a.len();
+        if len != b.len() {
             return false;
         }
-        let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
-        let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
-        let mut diff64: u64 = 0;
-        for i in 0..a_chunks.len() {
-            diff64 |= u64::from_ne_bytes(a_chunks[i]) ^ u64::from_ne_bytes(b_chunks[i]);
+        let mut idx: usize = 0;
+        let mut diff: u8 = 0;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let ap: *const u8 = a.as_ptr();
+            let bp: *const u8 = b.as_ptr();
+            let mut acc: uint8x16_t = vdupq_n_u8(0);
+            while idx + 16 <= len {
+                let va: uint8x16_t = vld1q_u8(ap.add(idx));
+                let vb: uint8x16_t = vld1q_u8(bp.add(idx));
+                acc = vorrq_u8(acc, veorq_u8(va, vb));
+                idx += 16;
+            }
+            diff |= vmaxvq_u8(acc);
         }
-        let mut diff8: u8 = 0;
-        for i in 0..a_rem.len() {
-            diff8 |= a_rem[i] ^ b_rem[i];
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let ap: *const u8 = a.as_ptr();
+            let bp: *const u8 = b.as_ptr();
+            let mut acc: __m128i = _mm_setzero_si128();
+            while idx + 16 <= len {
+                let va: __m128i = _mm_loadu_si128(ap.add(idx).cast::<__m128i>());
+                let vb: __m128i = _mm_loadu_si128(bp.add(idx).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                idx += 16;
+            }
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) != 0xFFFF {
+                diff |= 1;
+            }
         }
-        diff64 == 0 && diff8 == 0
+        while idx < len {
+            diff |= a[idx] ^ b[idx];
+            idx += 1;
+        }
+        diff == 0
     }
 
     /// Issues a stateless HMAC-SHA256 signed CSRF token `"<nonce>.<hex_mac>"`.
@@ -354,7 +379,7 @@ impl SecurityPlugin {
         Self::constant_time_eq(provided_sig.as_bytes(), &expected_sig)
     }
 
-    /// Detects raw or percent-encoded path traversal (`..`, `%2e%2e`), backslashes, or NUL bytes via 8-byte SWAR scanning.
+    /// Detects raw or percent-encoded path traversal (`..`, `%2e%2e`), backslashes, or NUL bytes via 16-byte NEON/SSE2 SIMD scanning.
     ///
     /// # Arguments
     ///
@@ -367,38 +392,92 @@ impl SecurityPlugin {
     pub fn has_path_traversal(path: &str) -> bool {
         let bytes: &[u8] = path.as_bytes();
         let len: usize = bytes.len();
-        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-        let mut start: usize = chunks.len() * 8;
-        for (ci, chunk) in chunks.iter().enumerate() {
-            let w: u64 = u64::from_ne_bytes(*chunk);
-            let d: u64 = w ^ SWAR_DOT_MASK;
-            let p: u64 = w ^ SWAR_PCT_MASK;
-            let b: u64 = w ^ SWAR_BSLASH_MASK;
-            let hit: u64 = ((w.wrapping_sub(SWAR_LO_ONES) & !w)
-                | (d.wrapping_sub(SWAR_LO_ONES) & !d)
-                | (p.wrapping_sub(SWAR_LO_ONES) & !p)
-                | (b.wrapping_sub(SWAR_LO_ONES) & !b))
-                & SWAR_HI_BITS;
-            if hit != 0 {
-                start = ci * 8;
-                break;
+        let mut idx: usize = 0;
+        let simd_hit: bool = if len >= 16 {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                let ptr: *const u8 = bytes.as_ptr();
+                let vzero: uint8x16_t = vdupq_n_u8(0);
+                let vdot: uint8x16_t = vdupq_n_u8(BYTE_DOT);
+                let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+                let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+                let mut acc: uint8x16_t = vzero;
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, vzero), vceqq_u8(chunk, vbs)),
+                        vorrq_u8(vceqq_u8(chunk, vdot), vceqq_u8(chunk, vpct)),
+                    );
+                    acc = vorrq_u8(acc, hit);
+                    idx += 16;
+                }
+                if idx < len {
+                    let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                    let hit: uint8x16_t = vorrq_u8(
+                        vorrq_u8(vceqq_u8(tail, vzero), vceqq_u8(tail, vbs)),
+                        vorrq_u8(vceqq_u8(tail, vdot), vceqq_u8(tail, vpct)),
+                    );
+                    acc = vorrq_u8(acc, hit);
+                    idx = len;
+                }
+                vmaxvq_u8(acc) != 0
             }
-        }
-        if start == chunks.len() * 8 {
-            let mut has_interesting: bool = false;
-            for &b in rem {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                let ptr: *const u8 = bytes.as_ptr();
+                let vzero: __m128i = _mm_setzero_si128();
+                let vdot: __m128i = _mm_set1_epi8(BYTE_DOT as i8);
+                let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+                let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+                let mut acc: __m128i = vzero;
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vzero), _mm_cmpeq_epi8(chunk, vbs)),
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vdot), _mm_cmpeq_epi8(chunk, vpct)),
+                    );
+                    acc = _mm_or_si128(acc, hit);
+                    idx += 16;
+                }
+                if idx < len {
+                    let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                    let hit: __m128i = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi8(tail, vzero), _mm_cmpeq_epi8(tail, vbs)),
+                        _mm_or_si128(_mm_cmpeq_epi8(tail, vdot), _mm_cmpeq_epi8(tail, vpct)),
+                    );
+                    acc = _mm_or_si128(acc, hit);
+                    idx = len;
+                }
+                _mm_movemask_epi8(acc) != 0
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                false
+            }
+        } else {
+            false
+        };
+        let start_pos: usize = if simd_hit {
+            0
+        } else {
+            let mut tail_hit: usize = len;
+            while idx < len {
+                let b: u8 = bytes[idx];
                 if b == 0 || b == BYTE_BACKSLASH {
                     return true;
                 }
                 if b == BYTE_DOT || b == BYTE_PERCENT {
-                    has_interesting = true;
+                    tail_hit = idx;
+                    break;
                 }
+                idx += 1;
             }
-            if !has_interesting {
+            if tail_hit == len {
                 return false;
             }
-        }
-        let mut i: usize = start;
+            tail_hit
+        };
+        let mut i: usize = start_pos;
         while i < len {
             let b: u8 = bytes[i];
             if b == BYTE_BACKSLASH || b == 0 {
@@ -466,6 +545,14 @@ impl SecurityPlugin {
             } else {
                 None
             };
+        let wire_reject_400: Arc<[u8]> =
+            build_frozen_reject_wire(WIRE_STATUS_400, &compiled_headers);
+        let wire_reject_403: Arc<[u8]> =
+            build_frozen_reject_wire(WIRE_STATUS_403, &compiled_headers);
+        let wire_reject_413: Arc<[u8]> =
+            build_frozen_reject_wire(WIRE_STATUS_413, &compiled_headers);
+        let wire_reject_414: Arc<[u8]> =
+            build_frozen_reject_wire(WIRE_STATUS_414, &compiled_headers);
         Self {
             config,
             compiled_headers: Arc::from(compiled_headers),
@@ -476,6 +563,10 @@ impl SecurityPlugin {
             remove_powered_by,
             allowed_hosts_set,
             csrf_exempt_set,
+            wire_reject_400,
+            wire_reject_403,
+            wire_reject_413,
+            wire_reject_414,
         }
     }
 
@@ -566,17 +657,18 @@ impl SecurityPlugin {
                     let trimmed: &str = incoming.trim();
                     if let Some(host_set) = allowed_hosts_set {
                         let bytes: &[u8] = trimmed.as_bytes();
-                        if !bytes.iter().any(u8::is_ascii_uppercase) {
+                        if !has_ascii_uppercase_simd(bytes) {
                             return host_set.contains(trimmed);
                         }
                         if bytes.len() <= STACK_HOST_LOWER_LEN {
-                            let mut lower: [u8; STACK_HOST_LOWER_LEN] = [0u8; STACK_HOST_LOWER_LEN];
-                            for (idx, &b) in bytes.iter().enumerate() {
-                                lower[idx] = b.to_ascii_lowercase();
-                            }
-                            // SAFETY: `trimmed` is valid UTF-8 and `to_ascii_lowercase` preserves UTF-8 validity.
-                            let lower_str: &str =
-                                unsafe { from_utf8_unchecked(&lower[..bytes.len()]) };
+                            let mut lower: MaybeUninit<[u8; STACK_HOST_LOWER_LEN]> =
+                                MaybeUninit::uninit();
+                            let dst: *mut u8 = lower.as_mut_ptr().cast::<u8>();
+                            // SAFETY: `trimmed` is valid UTF-8 and ASCII lowercasing preserves UTF-8 validity.
+                            let lower_str: &str = unsafe {
+                                lowercase_ascii_into_ptr(bytes, dst);
+                                from_utf8_unchecked(from_raw_parts(dst.cast_const(), bytes.len()))
+                            };
                             return host_set.contains(lower_str);
                         }
                         return host_set.contains(&trimmed.to_ascii_lowercase());
@@ -659,6 +751,106 @@ impl SecurityPlugin {
         }
     }
 
+    /// Returns a cloned handle to the pre-baked frozen HTTP/1.1 violation wire buffer for `status_code`, if standard.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - HTTP violation status code.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Arc<[u8]>>` - Frozen HTTP/1.1 wire bytes for `400`/`403`/`413`/`414`.
+    #[inline(always)]
+    pub(crate) fn frozen_reject_wire(&self, status_code: usize) -> Option<Arc<[u8]>> {
+        let Self {
+            wire_reject_400,
+            wire_reject_403,
+            wire_reject_413,
+            wire_reject_414,
+            ..
+        } = self;
+        match status_code {
+            400 => Some(Arc::clone(wire_reject_400)),
+            403 => Some(Arc::clone(wire_reject_403)),
+            413 => Some(Arc::clone(wire_reject_413)),
+            414 => Some(Arc::clone(wire_reject_414)),
+            _ => None,
+        }
+    }
+
+    /// Evaluates request security synchronously against this plugin instance for hook dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when permitted; `None` when a rejection was staged.
+    #[inline(always)]
+    pub(crate) fn handle_request_sync_with(&self, ctx: &mut Context) -> Option<Status> {
+        if let Err(violation) = self.inspect_request(ctx) {
+            let status_code: usize = violation.status_code();
+            if ctx.get_request().get_version().is_http1_1()
+                && ctx.get_response().get_headers().is_empty()
+                && let Some(wire) = self.frozen_reject_wire(status_code)
+            {
+                store_security_reject_pending(ctx, Some(wire));
+                return None;
+            }
+            let response: &mut Response = ctx.get_mut_response();
+            self.apply_headers(response);
+            response.set_status_code(status_code).set_body(Vec::new());
+            store_security_reject_pending(ctx, None);
+            return None;
+        }
+        self.apply_headers(ctx.get_mut_response());
+        Some(Status::Continue)
+    }
+
+    /// Completes asynchronous request security enforcement against this plugin instance.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` when permitted; `Status::Reject` after sending an error response.
+    pub(crate) async fn handle_request_async_with(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> Status {
+        if let Some(wire_opt) = take_security_reject_pending(ctx) {
+            if let Some(wire) = wire_opt {
+                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                return Status::Reject;
+            }
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            return Status::Reject;
+        }
+        if let Err(violation) = self.inspect_request(ctx) {
+            let status_code: usize = violation.status_code();
+            if ctx.get_request().get_version().is_http1_1()
+                && ctx.get_response().get_headers().is_empty()
+                && let Some(wire) = self.frozen_reject_wire(status_code)
+            {
+                let _: Result<(), ResponseError> = stream.try_send(&wire).await;
+                return Status::Reject;
+            }
+            self.apply_headers(ctx.get_mut_response());
+            ctx.get_mut_response()
+                .set_status_code(status_code)
+                .set_body(Vec::new());
+            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+            return Status::Reject;
+        }
+        self.apply_headers(ctx.get_mut_response());
+        Status::Continue
+    }
+
     /// Ensures security headers are present on `response` in O(1) when already seeded by [`SecurityRequestHook`].
     ///
     /// # Arguments
@@ -729,17 +921,7 @@ impl ServerHook for SecurityRequestHook {
         let Some(plugin) = SecurityPlugin::get() else {
             return Some(Status::Continue);
         };
-        if let Err(violation) = plugin.inspect_request(ctx) {
-            let response: &mut Response = ctx.get_mut_response();
-            plugin.apply_headers(response);
-            response
-                .set_status_code(violation.status_code())
-                .set_body(Vec::new());
-            store_security_reject_pending(ctx);
-            return None;
-        }
-        plugin.apply_headers(ctx.get_mut_response());
-        Some(Status::Continue)
+        plugin.handle_request_sync_with(ctx)
     }
 
     /// Enforces request security guards, CSRF validation, and custom rules, and seeds response security headers.
@@ -757,19 +939,7 @@ impl ServerHook for SecurityRequestHook {
         let Some(plugin) = SecurityPlugin::get() else {
             return Status::Continue;
         };
-        if take_security_reject_pending(ctx) {
-            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
-            return Status::Reject;
-        }
-        plugin.apply_headers(ctx.get_mut_response());
-        if let Err(violation) = plugin.inspect_request(ctx) {
-            ctx.get_mut_response()
-                .set_status_code(violation.status_code())
-                .set_body(Vec::new());
-            let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
-            return Status::Reject;
-        }
-        Status::Continue
+        plugin.handle_request_async_with(stream, ctx).await
     }
 }
 

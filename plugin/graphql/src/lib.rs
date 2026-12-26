@@ -12,6 +12,7 @@ mod r#impl;
 mod r#static;
 mod r#struct;
 mod r#trait;
+mod r#type;
 
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
@@ -19,7 +20,7 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 
-pub(crate) use {r#fn::*, r#static::*};
+pub(crate) use {r#fn::*, r#static::*, r#type::*};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{

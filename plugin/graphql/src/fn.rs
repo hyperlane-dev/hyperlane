@@ -545,7 +545,164 @@ pub(crate) fn parse_fast_json_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
     Some(text)
 }
 
-/// Extracts a zero-copy GraphQL `query` string from one simple JSON POST object starting at `*pos`.
+/// Parses a flat JSON scalar value (`string`, `number`, `true`, `false`, `null`) without `serde_json`.
+///
+/// Returns `None` for nested objects/arrays, escaped strings, or malformed literals so the caller
+/// falls back cleanly to `serde_json::from_slice`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON envelope bytes.
+/// - `&mut usize` - Cursor positioned at the start of the JSON value.
+///
+/// # Returns
+///
+/// - `Option<Value>` - Parsed scalar JSON value on fast-path match.
+#[inline]
+pub(crate) fn parse_fast_json_scalar(bytes: &[u8], pos: &mut usize) -> Option<Value> {
+    let len: usize = bytes.len();
+    if *pos >= len {
+        return None;
+    }
+    let ch: u8 = bytes[*pos];
+    if ch == b'"' {
+        let s: &str = parse_fast_json_str(bytes, pos)?;
+        return Some(Value::String(s.to_owned()));
+    }
+    if ch == b't' {
+        if bytes.get(*pos..*pos + JSON_LITERAL_TRUE.len()) == Some(JSON_LITERAL_TRUE) {
+            *pos += JSON_LITERAL_TRUE.len();
+            return Some(Value::Bool(true));
+        }
+        return None;
+    }
+    if ch == b'f' {
+        if bytes.get(*pos..*pos + JSON_LITERAL_FALSE.len()) == Some(JSON_LITERAL_FALSE) {
+            *pos += JSON_LITERAL_FALSE.len();
+            return Some(Value::Bool(false));
+        }
+        return None;
+    }
+    if ch == b'n' {
+        if bytes.get(*pos..*pos + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
+            *pos += JSON_LITERAL_NULL.len();
+            return Some(Value::Null);
+        }
+        return None;
+    }
+    if ch == b'-' || ch.is_ascii_digit() {
+        let start: usize = *pos;
+        let mut cur: usize = start;
+        let neg: bool = ch == b'-';
+        if neg {
+            cur += 1;
+            if cur >= len || !bytes[cur].is_ascii_digit() {
+                return None;
+            }
+        }
+        let int_start: usize = cur;
+        let mut acc: u64 = 0;
+        let mut overflow: bool = false;
+        while cur < len && bytes[cur].is_ascii_digit() {
+            let d: u64 = u64::from(bytes[cur] - BYTE_ZERO);
+            match acc.checked_mul(10).and_then(|v: u64| v.checked_add(d)) {
+                Some(next) => acc = next,
+                None => overflow = true,
+            }
+            cur += 1;
+        }
+        if cur - int_start > 1 && bytes[int_start] == BYTE_ZERO {
+            return None;
+        }
+        let is_float: bool =
+            cur < len && (bytes[cur] == b'.' || bytes[cur] == b'e' || bytes[cur] == b'E');
+        if !is_float && !overflow {
+            *pos = cur;
+            if neg {
+                let signed: i64 = if acc == (i64::MAX as u64) + 1 {
+                    i64::MIN
+                } else if acc <= i64::MAX as u64 {
+                    -(acc as i64)
+                } else {
+                    return None;
+                };
+                return Some(Value::Number(Number::from(signed)));
+            }
+            return Some(Value::Number(Number::from(acc)));
+        }
+        while cur < len {
+            let b: u8 = bytes[cur];
+            if b.is_ascii_digit() || b == b'.' || b == b'e' || b == b'E' || b == b'+' || b == b'-' {
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+        let raw: &str = from_utf8(&bytes[start..cur]).ok()?;
+        let parsed: f64 = raw.parse::<f64>().ok()?;
+        let num: Number = Number::from_f64(parsed)?;
+        *pos = cur;
+        return Some(Value::Number(num));
+    }
+    None
+}
+
+/// Parses a flat scalar `"variables"` JSON object (`null`, `{}`, or `{"k": scalar, ...}`) without `serde_json`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON envelope bytes.
+/// - `&mut usize` - Cursor positioned at the start of the `"variables"` value.
+///
+/// # Returns
+///
+/// - `Option<Option<Map<String, Value>>>` - `Some(None)` when empty/null, `Some(Some(map))` for flat scalars, or `None` to fall back.
+#[inline]
+pub(crate) fn parse_fast_json_flat_vars(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<Option<Map<String, Value>>> {
+    let len: usize = bytes.len();
+    let mut cur: usize = *pos;
+    if bytes.get(cur..cur + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
+        *pos = cur + JSON_LITERAL_NULL.len();
+        return Some(None);
+    }
+    if cur >= len || bytes[cur] != b'{' {
+        return None;
+    }
+    cur = skip_json_ws(bytes, cur + 1);
+    if cur < len && bytes[cur] == b'}' {
+        *pos = cur + 1;
+        return Some(None);
+    }
+    let mut vars: Map<String, Value> = Map::new();
+    loop {
+        let key: &str = parse_fast_json_str(bytes, &mut cur)?;
+        cur = skip_json_ws(bytes, cur);
+        if cur >= len || bytes[cur] != b':' {
+            return None;
+        }
+        cur = skip_json_ws(bytes, cur + 1);
+        let val: Value = parse_fast_json_scalar(bytes, &mut cur)?;
+        let _: Option<Value> = vars.insert(key.to_owned(), val);
+        cur = skip_json_ws(bytes, cur);
+        if cur >= len {
+            return None;
+        }
+        if bytes[cur] == b',' {
+            cur = skip_json_ws(bytes, cur + 1);
+            continue;
+        }
+        if bytes[cur] == b'}' {
+            *pos = cur + 1;
+            return Some(Some(vars));
+        }
+        return None;
+    }
+}
+
+/// Extracts a zero-copy GraphQL `query` string and optional flat scalar `variables` map from one JSON POST object starting at `*pos`.
 ///
 /// Advances `*pos` past the closing `}` and trailing RFC 8259 whitespace when matched.
 ///
@@ -556,12 +713,12 @@ pub(crate) fn parse_fast_json_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
 ///
 /// # Returns
 ///
-/// - `Option<&'a str>` - Zero-copy borrowed GraphQL query string when eligible for the fast path.
+/// - `Option<FastGraphQlPostItem<'a>>` - Borrowed query and optional flat variables map on fast-path match.
 #[inline]
 pub(crate) fn try_extract_fast_graphql_post_at<'a>(
     body: &'a [u8],
     pos: &mut usize,
-) -> Option<&'a str> {
+) -> Option<FastGraphQlPostItem<'a>> {
     let len: usize = body.len();
     let mut cur: usize = skip_json_ws(body, *pos);
     if cur >= len || body[cur] != b'{' {
@@ -569,6 +726,8 @@ pub(crate) fn try_extract_fast_graphql_post_at<'a>(
     }
     cur = skip_json_ws(body, cur + 1);
     let mut query: Option<&'a str> = None;
+    let mut vars: Option<Map<String, Value>> = None;
+    let mut saw_vars: bool = false;
     loop {
         let key: &'a str = parse_fast_json_str(body, &mut cur)?;
         cur = skip_json_ws(body, cur);
@@ -591,17 +750,11 @@ pub(crate) fn try_extract_fast_graphql_post_at<'a>(
                 }
             }
             JSON_KEY_VARIABLES => {
-                if body.get(cur..cur + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
-                    cur += JSON_LITERAL_NULL.len();
-                } else if cur < len && body[cur] == b'{' {
-                    cur = skip_json_ws(body, cur + 1);
-                    if cur >= len || body[cur] != b'}' {
-                        return None;
-                    }
-                    cur += 1;
-                } else {
+                if saw_vars {
                     return None;
                 }
+                saw_vars = true;
+                vars = parse_fast_json_flat_vars(body, &mut cur)?;
             }
             _ => return None,
         }
@@ -615,18 +768,18 @@ pub(crate) fn try_extract_fast_graphql_post_at<'a>(
         }
         if body[cur] == b'}' {
             *pos = skip_json_ws(body, cur + 1);
-            return query;
+            return query.map(|q: &'a str| (q, vars));
         }
         return None;
     }
 }
 
-/// Extracts a zero-copy GraphQL `query` string from simple JSON POST envelopes without `serde_json`.
+/// Extracts a zero-copy GraphQL `query` string and optional flat scalar `variables` map from simple JSON POST envelopes without `serde_json`.
 ///
 /// Handles `{"query":"..."}` with optional `"operationName": null|"..."` and optional
-/// `"variables": null|{}` in any key order when no backslash escapes or non-empty variables appear.
-/// Returns `None` for any complex, escaped, or malformed payload so the caller falls back cleanly
-/// to `serde_json::from_slice::<GraphqlRequest>`.
+/// `"variables": null|{}|{"k": scalar, ...}` in any key order when no backslash escapes appear.
+/// Returns `None` for nested variables, escaped strings, or malformed payloads so the caller falls
+/// back cleanly to `serde_json::from_slice::<GraphqlRequest>`.
 ///
 /// # Arguments
 ///
@@ -634,15 +787,19 @@ pub(crate) fn try_extract_fast_graphql_post_at<'a>(
 ///
 /// # Returns
 ///
-/// - `Option<&str>` - Zero-copy borrowed GraphQL query string when eligible for the fast path.
+/// - `Option<FastGraphQlPostItem<'_>>` - Borrowed query string and optional flat variables map.
 #[inline]
-pub(crate) fn try_extract_fast_graphql_post(body: &[u8]) -> Option<&str> {
+pub(crate) fn try_extract_fast_graphql_post(body: &[u8]) -> Option<FastGraphQlPostItem<'_>> {
     let mut pos: usize = 0;
-    let query: &str = try_extract_fast_graphql_post_at(body, &mut pos)?;
-    if pos == body.len() { Some(query) } else { None }
+    let extracted: FastGraphQlPostItem<'_> = try_extract_fast_graphql_post_at(body, &mut pos)?;
+    if pos == body.len() {
+        Some(extracted)
+    } else {
+        None
+    }
 }
 
-/// Extracts zero-copy GraphQL `query` strings from a simple non-empty JSON POST batch array.
+/// Extracts zero-copy GraphQL `query` strings and optional flat scalar `variables` maps from a simple non-empty JSON POST batch array.
 ///
 /// # Arguments
 ///
@@ -650,9 +807,11 @@ pub(crate) fn try_extract_fast_graphql_post(body: &[u8]) -> Option<&str> {
 ///
 /// # Returns
 ///
-/// - `Option<Vec<&'a str>>` - Borrowed query slices when every batch item qualifies for the fast path.
+/// - `Option<Vec<FastGraphQlPostItem<'a>>>` - Borrowed queries and flat variable maps when every batch item qualifies.
 #[inline]
-pub(crate) fn try_extract_fast_graphql_batch<'a>(body: &'a [u8]) -> Option<Vec<&'a str>> {
+pub(crate) fn try_extract_fast_graphql_batch<'a>(
+    body: &'a [u8],
+) -> Option<Vec<FastGraphQlPostItem<'a>>> {
     let len: usize = body.len();
     let mut pos: usize = skip_json_ws(body, 0);
     if pos >= len || body[pos] != b'[' {
@@ -662,10 +821,10 @@ pub(crate) fn try_extract_fast_graphql_batch<'a>(body: &'a [u8]) -> Option<Vec<&
     if pos >= len || body[pos] == b']' {
         return None;
     }
-    let mut queries: Vec<&'a str> = Vec::with_capacity(4);
+    let mut items: Vec<FastGraphQlPostItem<'a>> = Vec::with_capacity(4);
     loop {
-        let query: &'a str = try_extract_fast_graphql_post_at(body, &mut pos)?;
-        queries.push(query);
+        let item: FastGraphQlPostItem<'a> = try_extract_fast_graphql_post_at(body, &mut pos)?;
+        items.push(item);
         if pos >= len {
             return None;
         }
@@ -676,11 +835,86 @@ pub(crate) fn try_extract_fast_graphql_batch<'a>(body: &'a [u8]) -> Option<Vec<&
         if body[pos] == b']' {
             pos = skip_json_ws(body, pos + 1);
             if pos == len {
-                return Some(queries);
+                return Some(items);
             }
             return None;
         }
         return None;
+    }
+}
+
+/// Appends a JSON-quoted string directly into `out` using 16-byte NEON/SSE2 clean-span scanning.
+///
+/// # Arguments
+///
+/// - `&str` - UTF-8 string value to serialize.
+/// - `&mut Vec<u8>` - Destination JSON output buffer.
+#[inline]
+pub(crate) fn write_json_str_simd(text: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    let bytes: &[u8] = text.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    while pos < len {
+        let rel: usize = find_json_str_special(&bytes[pos..]);
+        if rel > 0 {
+            out.extend_from_slice(&bytes[pos..pos + rel]);
+            pos += rel;
+        }
+        if pos >= len {
+            break;
+        }
+        let b: u8 = bytes[pos];
+        match b {
+            b'"' => out.extend_from_slice(JSON_ESC_QUOTE),
+            b'\\' => out.extend_from_slice(JSON_ESC_BACKSLASH),
+            0x08 => out.extend_from_slice(JSON_ESC_BS),
+            0x0C => out.extend_from_slice(JSON_ESC_FF),
+            b'\n' => out.extend_from_slice(JSON_ESC_LF),
+            b'\r' => out.extend_from_slice(JSON_ESC_CR),
+            b'\t' => out.extend_from_slice(JSON_ESC_TAB),
+            _ => {
+                out.extend_from_slice(JSON_ESC_UNICODE_PREFIX);
+                out.push(HEX_DIGITS[(b >> 4) as usize]);
+                out.push(HEX_DIGITS[(b & 0x0F) as usize]);
+            }
+        }
+        pos += 1;
+    }
+    out.push(b'"');
+}
+
+/// Writes a scalar leaf JSON [`Value`] directly into `out` without `serde_json::to_writer` overhead.
+///
+/// # Arguments
+///
+/// - `&Value` - JSON value to serialize.
+/// - `&mut Vec<u8>` - Destination JSON output buffer.
+#[inline]
+pub(crate) fn write_json_value_fast(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Null => out.extend_from_slice(JSON_LITERAL_NULL),
+        Value::Bool(true) => out.extend_from_slice(JSON_LITERAL_TRUE),
+        Value::Bool(false) => out.extend_from_slice(JSON_LITERAL_FALSE),
+        Value::Number(num) => {
+            if let Some(u) = num.as_u64() {
+                let mut buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+                let slice: &[u8] = format_u64_uninit(u, &mut buf);
+                out.extend_from_slice(slice);
+            } else if let Some(i) = num.as_i64() {
+                out.push(b'-');
+                let mag: u64 = i.unsigned_abs();
+                let mut buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+                let slice: &[u8] = format_u64_uninit(mag, &mut buf);
+                out.extend_from_slice(slice);
+            } else {
+                let _: Result<(), Error> = to_writer(&mut *out, num);
+            }
+        }
+        Value::String(s) => write_json_str_simd(s, out),
+        other => {
+            let _: Result<(), Error> = to_writer(&mut *out, other);
+        }
     }
 }
 
@@ -729,7 +963,7 @@ pub(crate) fn write_projected_json(
     out: &mut Vec<u8>,
 ) {
     if sub_fields.is_empty() {
-        let _: Result<(), Error> = to_writer(&mut *out, &value);
+        write_json_value_fast(&value, out);
         return;
     }
     match value {

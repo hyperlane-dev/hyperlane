@@ -285,11 +285,45 @@ fn test_security_path_traversal_cookies_and_header_lookup() {
     let long_upper: String = format!("X-{}", "A".repeat(STACK_HEADER_NAME_LEN + 5));
     assert_eq!(get_request_header_back_ref(&req, &long_upper), None);
     let mut ctx: Context = Context::default();
-    assert!(!take_security_reject_pending(&mut ctx));
+    assert!(take_security_reject_pending(&mut ctx).is_none());
     ctx.set_attribute("other", 1u32);
-    assert!(!take_security_reject_pending(&mut ctx));
-    store_security_reject_pending(&mut ctx);
-    assert!(take_security_reject_pending(&mut ctx));
+    assert!(take_security_reject_pending(&mut ctx).is_none());
+    store_security_reject_pending(&mut ctx, None);
+    assert!(take_security_reject_pending(&mut ctx).is_some());
+    assert!(take_security_reject_pending(&mut ctx).is_none());
+    store_security_reject_pending(
+        &mut ctx,
+        Some(Arc::from(b"HTTP/1.1 400\r\n\r\n".as_slice())),
+    );
+    assert!(take_security_reject_pending(&mut ctx).unwrap().is_some());
+    let shared_ref: Arc<dyn Any + Send + Sync> = Arc::clone(
+        ctx.get_attributes()
+            .get(ATTR_SECURITY_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(take_security_reject_pending(&mut ctx).is_none());
+    store_security_reject_pending(&mut ctx, None);
+    drop(shared_ref);
+    ctx.get_mut_attributes()
+        .insert(ATTR_SECURITY_REJECT_MAP_KEY.to_owned(), Arc::new(99usize));
+    assert!(take_security_reject_pending(&mut ctx).is_none());
+    store_security_reject_pending(&mut ctx, None);
+    assert!(take_security_reject_pending(&mut ctx).is_some());
+    assert!(SecurityPlugin::has_path_traversal(
+        "/0123456789abcdef\\evil"
+    ));
+    assert!(SecurityPlugin::has_path_traversal(
+        "/0123456789abcdef\0evil"
+    ));
+    assert!(!SecurityPlugin::has_path_traversal(
+        "/0123456789abcdefclean"
+    ));
+    assert!(has_ascii_uppercase_simd(b"0123456789abcdefUPPER"));
+    let mut lower_buf: [u8; 24] = [0u8; 24];
+    unsafe {
+        lowercase_ascii_into_ptr(b"0123456789ABCDEFGHijklmN", lower_buf.as_mut_ptr());
+    }
+    assert_eq!(&lower_buf, b"0123456789abcdefghijklmn");
 }
 
 #[test]
@@ -606,6 +640,89 @@ async fn test_security_hooks_uninitialized_and_initialized() {
     assert_eq!(
         direct_bad_hook
             .handle(&mut stream, &mut direct_bad_ctx)
+            .await,
+        Status::Reject
+    );
+    let mut h2_bad_ctx: Context = Context::default();
+    h2_bad_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/../secret".to_owned());
+    assert_eq!(
+        SecurityRequestHook::try_handle_sync(&mut stream, &mut h2_bad_ctx),
+        None
+    );
+    let h2_bad_hook: SecurityRequestHook =
+        SecurityRequestHook::new(&mut stream, &mut h2_bad_ctx).await;
+    assert_eq!(
+        h2_bad_hook.handle(&mut stream, &mut h2_bad_ctx).await,
+        Status::Reject
+    );
+    let mut hdr_bad_ctx: Context = Context::default();
+    hdr_bad_ctx
+        .get_mut_request()
+        .set_path("/../secret".to_owned());
+    hdr_bad_ctx.get_mut_response().set_header("x-pre", "1");
+    assert_eq!(
+        SecurityRequestHook::try_handle_sync(&mut stream, &mut hdr_bad_ctx),
+        None
+    );
+    let mut direct_h2_bad: Context = Context::default();
+    direct_h2_bad
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/../secret".to_owned());
+    let direct_h2_hook: SecurityRequestHook =
+        SecurityRequestHook::new(&mut stream, &mut direct_h2_bad).await;
+    assert_eq!(
+        direct_h2_hook.handle(&mut stream, &mut direct_h2_bad).await,
+        Status::Reject
+    );
+    let mut direct_hdr_bad: Context = Context::default();
+    direct_hdr_bad
+        .get_mut_request()
+        .set_path("/../secret".to_owned());
+    direct_hdr_bad.get_mut_response().set_header("x-pre", "1");
+    let direct_hdr_hook: SecurityRequestHook =
+        SecurityRequestHook::new(&mut stream, &mut direct_hdr_bad).await;
+    assert_eq!(
+        direct_hdr_hook
+            .handle(&mut stream, &mut direct_hdr_bad)
+            .await,
+        Status::Reject
+    );
+    let sec_ref: &SecurityPlugin = SecurityPlugin::get().unwrap();
+    assert!(sec_ref.frozen_reject_wire(400).is_some());
+    assert!(sec_ref.frozen_reject_wire(403).is_some());
+    assert!(sec_ref.frozen_reject_wire(413).is_some());
+    assert!(sec_ref.frozen_reject_wire(414).is_some());
+    assert!(sec_ref.frozen_reject_wire(418).is_none());
+    struct TeapotRule;
+    impl SecurityRule for TeapotRule {
+        fn inspect(&self, _: &Context) -> Result<(), SecurityViolation> {
+            Err(SecurityViolation::Custom {
+                status_code: 418,
+                message: "teapot".to_owned(),
+            })
+        }
+    }
+    let custom_sec: SecurityPlugin =
+        SecurityPlugin::new(SecurityConfig::default(), vec![Arc::new(TeapotRule)]);
+    let mut custom_sync_ctx: Context = Context::default();
+    assert_eq!(
+        custom_sec.handle_request_sync_with(&mut custom_sync_ctx),
+        None
+    );
+    assert_eq!(
+        custom_sec
+            .handle_request_async_with(&mut stream, &mut custom_sync_ctx)
+            .await,
+        Status::Reject
+    );
+    let mut custom_async_ctx: Context = Context::default();
+    assert_eq!(
+        custom_sec
+            .handle_request_async_with(&mut stream, &mut custom_async_ctx)
             .await,
         Status::Reject
     );

@@ -1755,6 +1755,13 @@ impl ValidationPluginInner {
         failure: &ValidationFailure,
     ) {
         let Self { config, .. } = self;
+        if ctx.get_request().get_version().is_http1_1()
+            && !ctx.get_request().get_method().is_head()
+            && ctx.get_response().get_headers().is_empty()
+        {
+            send_problem_h11_wire(stream, config.get_problem_type_uri(), failure).await;
+            return;
+        }
         let payload: Vec<u8> = build_problem_json(config.get_problem_type_uri(), failure);
         ctx.get_mut_response()
             .set_status_code(failure.get_status_code())
@@ -1848,7 +1855,7 @@ impl ValidationPlugin {
         let Self { inner } = self;
         let stripe: &ValidationMetricStripe = inner.metrics.stripe();
         let path: &str = request.get_path().as_str();
-        if inner.bypass_paths.contains(path) {
+        if !inner.bypass_paths.is_empty() && inner.bypass_paths.contains(path) {
             stripe.bypassed.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }

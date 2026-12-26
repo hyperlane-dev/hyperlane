@@ -1196,3 +1196,126 @@ async fn test_cache_wave6_head_wire_query_sort_and_long_miss() {
         Status::Continue
     );
 }
+
+#[tokio::test]
+async fn test_cache_wave7_direct_wire_and_if_none_match_304() {
+    assert_eq!(find_comma_simd(b""), None);
+    assert_eq!(find_comma_simd(b"a,b"), Some(1));
+    assert_eq!(find_comma_simd(b"abc"), None);
+    assert_eq!(find_comma_simd(b"0123456789abcdef,tail"), Some(16));
+    assert_eq!(find_comma_simd(b"0123456789,abcdef012345"), Some(10));
+    assert_eq!(find_comma_simd(b"0123456789abcdef0123456789abcdef"), None);
+    assert!(etag_matches_if_none_match("*", "\"abc\""));
+    assert!(etag_matches_if_none_match("\"abc\"", "\"abc\""));
+    assert!(etag_matches_if_none_match("W/\"abc\"", "\"abc\""));
+    assert!(etag_matches_if_none_match(
+        "\"x\", W/\"abc\", \"y\"",
+        "W/\"abc\""
+    ));
+    assert!(!etag_matches_if_none_match("\"x\", \"y\"", "\"abc\""));
+    assert!(!is_valid_cache_header_name(""));
+    assert!(!is_valid_cache_header_name("bad name"));
+    assert!(is_valid_cache_header_name("x-ok"));
+    assert!(is_valid_cache_header_value("ok\tval"));
+    assert!(!is_valid_cache_header_value("bad\r\nval"));
+    assert!(!is_valid_cache_header_value("bad\x7fval"));
+    assert!(
+        build_cached_http11_wire(&CachedValue::new(
+            200,
+            vec![("bad name".to_owned(), "v".to_owned())],
+            Vec::new(),
+        ))
+        .is_none()
+    );
+    assert!(
+        build_cached_http11_wire(&CachedValue::new(
+            200,
+            vec![("x-ok".to_owned(), "bad\nval".to_owned())],
+            Vec::new(),
+        ))
+        .is_none()
+    );
+    assert!(
+        build_cached_http11_wire(&CachedValue::new(
+            200,
+            vec![(
+                "content-type".to_owned(),
+                "text/event-stream; charset=utf-8".to_owned()
+            )],
+            Vec::new(),
+        ))
+        .is_none()
+    );
+    let custom_wire: Box<CachedHttp11Wire> = build_cached_http11_wire(&CachedValue::new(
+        200,
+        vec![
+            ("connection".to_owned(), "close".to_owned()),
+            ("content-length".to_owned(), "999".to_owned()),
+            ("x-extra".to_owned(), "v".to_owned()),
+            ("etag".to_owned(), "\"e1\"".to_owned()),
+        ],
+        Vec::new(),
+    ))
+    .unwrap();
+    assert_eq!(custom_wire.etag.as_deref(), Some("\"e1\""));
+    assert!(
+        custom_wire
+            .wire_304_without_diag
+            .starts_with(b"HTTP/1.1 304")
+    );
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let mut client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let plugin_diag: CachePlugin = CachePlugin::new_local(CacheConfig::default());
+    plugin_diag.get_local_store().unwrap().put_sync(
+        "/etag".to_owned(),
+        CachedValue::new(
+            200,
+            vec![("etag".to_owned(), "\"e1\"".to_owned())],
+            b"payload".to_vec(),
+        ),
+        60_000,
+    );
+    let mut ctx_304_diag: Context = Context::default();
+    ctx_304_diag
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path("/etag".to_owned());
+    ctx_304_diag.get_mut_request().get_mut_headers().insert(
+        "if-none-match".to_owned(),
+        VecDeque::from(["\"e1\"".to_owned()]),
+    );
+    assert_eq!(
+        CacheRequestHook::handle_with(&plugin_diag, &mut stream, &mut ctx_304_diag).await,
+        Status::Reject
+    );
+    let mut buf: [u8; 512] = [0u8; 512];
+    let n1: usize = client.read(&mut buf).await.unwrap();
+    let wire1: &str = from_utf8(&buf[..n1]).unwrap();
+    assert!(wire1.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+    assert!(wire1.contains("x-cache: HIT\r\n"));
+    let mut cfg_no_diag: CacheConfig = CacheConfig::default();
+    cfg_no_diag.set_emit_diagnostic_headers(false);
+    let plugin_no_diag: CachePlugin = CachePlugin::new_local(cfg_no_diag);
+    plugin_no_diag.get_local_store().unwrap().put_sync(
+        "/etag".to_owned(),
+        CachedValue::new(
+            200,
+            vec![("etag".to_owned(), "\"e1\"".to_owned())],
+            b"payload".to_vec(),
+        ),
+        60_000,
+    );
+    assert_eq!(
+        CacheRequestHook::handle_with(&plugin_no_diag, &mut stream, &mut ctx_304_diag).await,
+        Status::Reject
+    );
+    let n2: usize = client.read(&mut buf).await.unwrap();
+    let wire2: &str = from_utf8(&buf[..n2]).unwrap();
+    assert!(wire2.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+    assert!(!wire2.contains("x-cache:"));
+}

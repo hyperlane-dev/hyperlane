@@ -530,26 +530,27 @@ pub(crate) fn find_cookie_value<'a>(
     None
 }
 
-/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 scanning.
+/// Finds the first occurrence of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Cookie header byte slice.
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - Target byte.
 ///
 /// # Returns
 ///
-/// - `usize` - Offset of the first `;`, or `bytes.len()` when absent.
+/// - `usize` - Offset of the first matching byte, or `bytes.len()` when absent.
 #[inline(always)]
-pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> usize {
     let len: usize = bytes.len();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let ptr: *const u8 = bytes.as_ptr();
-        let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
+        let vneedle: uint8x16_t = vdupq_n_u8(needle);
         while idx + 16 <= len {
             let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-            let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
+            let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
             if vmaxvq_u8(eq) != 0 {
                 let nibbles: u64 = vget_lane_u64(
                     vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
@@ -563,20 +564,131 @@ pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let ptr: *const u8 = bytes.as_ptr();
-        let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
+        let vneedle: __m128i = _mm_set1_epi8(needle as i8);
         while idx + 16 <= len {
             let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
             if mask != 0 {
                 return idx + (mask.trailing_zeros() as usize);
             }
             idx += 16;
         }
     }
-    while idx < len && bytes[idx] != BYTE_SEMICOLON {
+    while idx < len && bytes[idx] != needle {
         idx += 1;
     }
     idx
+}
+
+/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Cookie header byte slice.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first `;`, or `bytes.len()` when absent.
+#[inline(always)]
+pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
+    find_byte_simd(bytes, BYTE_SEMICOLON)
+}
+
+/// Reports whether `bytes` contains any ASCII uppercase byte (`A..=Z`) using 16-byte NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate ASCII/UTF-8 byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one byte is in `b'A'..=b'Z'`.
+#[inline(always)]
+pub(crate) fn has_ascii_uppercase_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va: uint8x16_t = vdupq_n_u8(BYTE_ASCII_UPPER_A);
+        let vz: uint8x16_t = vdupq_n_u8(BYTE_ASCII_UPPER_Z);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+            if vmaxvq_u8(is_upper) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+            if _mm_movemask_epi8(is_upper) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        if bytes[idx].is_ascii_uppercase() {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Lowercases ASCII bytes from `bytes` into `dst` using 16-byte NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source UTF-8 byte slice.
+/// - `*mut u8` - Destination buffer with capacity at least `bytes.len()`.
+#[inline(always)]
+pub(crate) unsafe fn lowercase_ascii_into_ptr(bytes: &[u8], dst: *mut u8) {
+    let len: usize = bytes.len();
+    let src: *const u8 = bytes.as_ptr();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let va: uint8x16_t = vdupq_n_u8(BYTE_ASCII_UPPER_A);
+        let vz: uint8x16_t = vdupq_n_u8(BYTE_ASCII_UPPER_Z);
+        let vbit: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(src.add(idx));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+            let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit));
+            vst1q_u8(dst.add(idx), lowered);
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+        let vbit: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+            let lowered: __m128i = _mm_or_si128(chunk, _mm_and_si128(is_upper, vbit));
+            _mm_storeu_si128(dst.add(idx).cast::<__m128i>(), lowered);
+            idx += 16;
+        }
+    }
+    while idx < len {
+        unsafe {
+            *dst.add(idx) = (*src.add(idx)).to_ascii_lowercase();
+        }
+        idx += 1;
+    }
 }
 
 /// Borrows the last value of request header `lower_name` (or falls back to stack lowercasing).
@@ -683,16 +795,14 @@ pub(crate) fn is_trusted_origin(trusted_origins: &HashSetXxHash3_64<String>, ori
         return true;
     }
     let bytes: &[u8] = origin.as_bytes();
-    if !bytes.iter().any(u8::is_ascii_uppercase) {
+    if !has_ascii_uppercase_simd(bytes) {
         return false;
     }
     if bytes.len() <= STACK_LOWER_CAP {
         let mut lower: MaybeUninit<[u8; STACK_LOWER_CAP]> = MaybeUninit::uninit();
         let dst: *mut u8 = lower.as_mut_ptr().cast::<u8>();
         let lower_str: &str = unsafe {
-            for (idx, &b) in bytes.iter().enumerate() {
-                dst.add(idx).write(b.to_ascii_lowercase());
-            }
+            lowercase_ascii_into_ptr(bytes, dst);
             from_utf8_unchecked(from_raw_parts(dst.cast_const(), bytes.len()))
         };
         return trusted_origins.contains(lower_str);
@@ -747,10 +857,7 @@ pub(crate) fn extract_form_csrf_token<'a>(body: &'a [u8], field_name: &str) -> O
     let len: usize = body.len();
     let mut pos: usize = 0;
     while pos < len {
-        let mut end: usize = pos;
-        while end < len && body[end] != BYTE_AMPERSAND {
-            end += 1;
-        }
+        let end: usize = pos + find_byte_simd(&body[pos..], BYTE_AMPERSAND);
         if end - pos > target_len
             && &body[pos..pos + target_len] == target
             && body[pos + target_len] == BYTE_EQUALS
@@ -890,6 +997,9 @@ pub(crate) fn take_csrf_reject_pending(ctx: &mut Context) -> bool {
 /// - `&mut Context` - Incoming request context.
 #[inline(always)]
 pub(crate) fn mark_csrf_cookie_valid(ctx: &mut Context) {
+    if ctx.get_attributes().contains_key(ATTR_CSRF_COOKIE_VALID) {
+        return;
+    }
     let marker: ArcAnySendSync =
         Arc::clone(CSRF_COOKIE_VALID_MARKER.get_or_init(|| Arc::new(CsrfCookieValidMarker)));
     let _: Option<ArcAnySendSync> = ctx
