@@ -1,5 +1,332 @@
 use super::*;
 
+/// Inherent implementation of [`Tls13Direct`].
+impl Tls13Direct {
+    /// Encrypts one TLS 1.3 record from up to two plaintext slices directly into uninitialized memory.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Inner TLS 1.3 record content type (`ApplicationData`, `Alert`, or `Handshake`).
+    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices (`len0 + len1 <= TLS_MAX_PLAINTEXT_CHUNK`).
+    /// - `&'a mut [MaybeUninit<u8>]` - Destination buffer with capacity `>= len0 + len1 + TLS13_RECORD_OVERHEAD`.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<&'a [u8]>` - Initialized slice containing the complete encrypted TLS 1.3 record.
+    #[inline(always)]
+    pub(super) fn encrypt_record_uninit<'a>(
+        &mut self,
+        content_type: u8,
+        chunks: (&[u8], &[u8]),
+        out: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a [u8]> {
+        let Self { tx, .. } = self;
+        if tx.seq == u64::MAX {
+            return Err(io::Error::other(TLS_SEQ_EXHAUSTED));
+        }
+        let len0: usize = chunks.0.len();
+        let len1: usize = chunks.1.len();
+        let plain_len: usize = len0 + len1;
+        let inner_len: usize = plain_len + 1;
+        let ct_len: usize = inner_len + TLS13_TAG_LEN;
+        let total_len: usize = TLS_RECORD_HEADER_LEN + ct_len;
+        let header: [u8; TLS_RECORD_HEADER_LEN] = [
+            TLS_CONTENT_APPLICATION_DATA,
+            TLS_LEGACY_VERSION_MAJOR,
+            TLS_LEGACY_VERSION_MINOR,
+            (ct_len >> 8) as u8,
+            (ct_len & 0xff) as u8,
+        ];
+        let base: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        // SAFETY: Caller guarantees `out.len() >= total_len`, `MaybeUninit<u8>` matches `u8` layout,
+        // and all regions (`0..5`, `5..5+len0`, `5+len0..5+plain_len`, `5+plain_len`) are non-overlapping.
+        let in_out: &mut [u8] = unsafe {
+            ptr::copy_nonoverlapping(header.as_ptr(), base, TLS_RECORD_HEADER_LEN);
+            if len0 > 0 {
+                ptr::copy_nonoverlapping(chunks.0.as_ptr(), base.add(TLS_RECORD_HEADER_LEN), len0);
+            }
+            if len1 > 0 {
+                ptr::copy_nonoverlapping(
+                    chunks.1.as_ptr(),
+                    base.add(TLS_RECORD_HEADER_LEN + len0),
+                    len1,
+                );
+            }
+            base.add(TLS_RECORD_HEADER_LEN + plain_len)
+                .write(content_type);
+            RawCast::uninit_slice_assume_init_mut(&mut out[TLS_RECORD_HEADER_LEN..], inner_len)
+        };
+        let nonce: Nonce = make_tls13_nonce(&tx.iv, tx.seq);
+        let tag: Tag = tx
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(header), in_out)
+            .map_err(map_tls_aead_error)?;
+        tx.seq += 1;
+        // SAFETY: `TLS_RECORD_HEADER_LEN + inner_len + TLS13_TAG_LEN == total_len <= out.len()`,
+        // and `0..total_len` is now completely initialized.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                tag.as_ref().as_ptr(),
+                base.add(TLS_RECORD_HEADER_LEN + inner_len),
+                TLS13_TAG_LEN,
+            );
+            Ok(RawCast::uninit_slice_assume_init(out, total_len))
+        }
+    }
+
+    /// Appends one encrypted TLS 1.3 record into `out_buf` at `*out_len`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Inner TLS 1.3 record content type.
+    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices.
+    /// - `&mut Vec<u8>` - Destination ciphertext buffer.
+    /// - `&mut usize` - Current valid byte count in `out_buf`, advanced on success.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - `Ok(())` once appended, or an encryption error.
+    #[inline(always)]
+    pub(super) fn append_encrypted_record(
+        &mut self,
+        content_type: u8,
+        chunks: (&[u8], &[u8]),
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+    ) -> io::Result<()> {
+        let total_len: usize = chunks.0.len() + chunks.1.len() + TLS13_RECORD_OVERHEAD;
+        if out_buf.is_empty() {
+            *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(total_len));
+        }
+        let next_len: usize = out_len.saturating_add(total_len);
+        if next_len > TLS_MAX_OUTGOING_BUFFER {
+            return Err(io::Error::other(TLS_OUTGOING_BUFFER_EXCEEDED));
+        }
+        if out_buf.len() < next_len {
+            out_buf.resize(next_len, 0);
+        }
+        // SAFETY: `out_buf[*out_len..next_len]` has valid initialized bytes reinterpreted as
+        // `MaybeUninit<u8>` of identical layout and alignment.
+        let dst: &mut [MaybeUninit<u8>] = unsafe {
+            slice::from_raw_parts_mut(
+                out_buf.as_mut_ptr().add(*out_len).cast::<MaybeUninit<u8>>(),
+                total_len,
+            )
+        };
+        let _: &[u8] = self.encrypt_record_uninit(content_type, chunks, dst)?;
+        *out_len = next_len;
+        Ok(())
+    }
+
+    /// Emits a TLS 1.3 `KeyUpdate(update_not_requested)` record into `out_buf` and rotates the TX cipher.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Destination ciphertext buffer.
+    /// - `&mut usize` - Current valid byte count in `out_buf`.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - `Ok(())` once the update record is queued and TX keys are rotated.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn queue_tx_key_update(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+    ) -> io::Result<()> {
+        self.append_encrypted_record(
+            TLS_CONTENT_HANDSHAKE,
+            (&TLS_KEY_UPDATE_NOT_REQUESTED, &[]),
+            out_buf,
+            out_len,
+        )?;
+        let Self { kernel, tx, .. } = self;
+        let (next_seq, next_secret): (u64, ConnectionTrafficSecrets) =
+            kernel.update_tx_secret().map_err(io::Error::other)?;
+        *tx = build_tls13_cipher(next_seq, next_secret)?;
+        Ok(())
+    }
+
+    /// Processes a decrypted TLS 1.3 post-handshake `KeyUpdate` message, rotating RX (and optionally TX) keys.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Decrypted handshake message bytes.
+    /// - `&mut Vec<u8>` - Outgoing ciphertext buffer for any `KeyUpdate` reply.
+    /// - `&mut usize` - Current valid byte count in `out_buf`.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<u8>` - Step code (`2` continue, or `3` flush outgoing `KeyUpdate` reply).
+    #[cold]
+    #[inline(never)]
+    fn handle_peer_handshake(
+        &mut self,
+        content: &[u8],
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+    ) -> io::Result<u8> {
+        if content.len() != 5
+            || content[0] != TLS_HANDSHAKE_KEY_UPDATE
+            || content[1] != 0
+            || content[2] != 0
+            || content[3] != 1
+            || content[4] > 1
+        {
+            return Err(io::Error::other(TLS_INVALID_RECORD));
+        }
+        let update_requested: bool = content[4] == 1;
+        {
+            let Self { kernel, rx, .. } = self;
+            let (next_seq, next_secret): (u64, ConnectionTrafficSecrets) =
+                kernel.update_rx_secret().map_err(io::Error::other)?;
+            *rx = build_tls13_cipher(next_seq, next_secret)?;
+        }
+        if update_requested {
+            self.queue_tx_key_update(out_buf, out_len)?;
+            return Ok(3);
+        }
+        Ok(2)
+    }
+
+    /// Decrypts one or more complete TLS 1.3 records in place directly inside `incoming`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut [u8]` - Mutable incoming ciphertext slice decrypted directly in place.
+    /// - `&mut Vec<u8>` - Overflow plaintext buffer when caller `buffer` fills.
+    /// - `&mut Vec<u8>` - Outgoing ciphertext buffer for `KeyUpdate` replies.
+    /// - `&mut usize` - Current valid byte count in `out_buf`.
+    /// - `&mut bool` - Flag set when peer sends `close_notify`.
+    /// - `&mut ReadBuf<'_>` - Caller destination buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, io::Result<u8>)` - Ciphertext bytes consumed and step code (`0` idle, `1` read, `2` continue, `3` flush, `4` EOF).
+    #[inline(always)]
+    pub(super) fn decrypt_in_place(
+        &mut self,
+        incoming: &mut [u8],
+        plain_buf: &mut Vec<u8>,
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+        peer_closed: &mut bool,
+        buffer: &mut ReadBuf<'_>,
+    ) -> (usize, io::Result<u8>) {
+        let mut consumed: usize = 0;
+        let mut got_app_data: bool = false;
+        let total_in: usize = incoming.len();
+        while total_in - consumed >= TLS_RECORD_HEADER_LEN {
+            let outer_type: u8 = incoming[consumed];
+            let rec_len: usize =
+                u16::from_be_bytes([incoming[consumed + 3], incoming[consumed + 4]]) as usize;
+            if outer_type == TLS_CONTENT_CHANGE_CIPHER_SPEC {
+                if total_in - consumed < TLS_RECORD_HEADER_LEN + rec_len {
+                    break;
+                }
+                if rec_len != 1 || incoming[consumed + TLS_RECORD_HEADER_LEN] != 1 {
+                    return (consumed, Err(io::Error::other(TLS_INVALID_RECORD)));
+                }
+                consumed += TLS_RECORD_HEADER_LEN + 1;
+                continue;
+            }
+            if outer_type != TLS_CONTENT_APPLICATION_DATA
+                || !(TLS13_TAG_LEN + 1..=TLS13_MAX_CIPHERTEXT_LEN).contains(&rec_len)
+            {
+                return (consumed, Err(io::Error::other(TLS_INVALID_RECORD)));
+            }
+            let frame_len: usize = TLS_RECORD_HEADER_LEN + rec_len;
+            if total_in - consumed < frame_len {
+                break;
+            }
+            let aad: [u8; TLS_RECORD_HEADER_LEN] = [
+                incoming[consumed],
+                incoming[consumed + 1],
+                incoming[consumed + 2],
+                incoming[consumed + 3],
+                incoming[consumed + 4],
+            ];
+            let payload_start: usize = consumed + TLS_RECORD_HEADER_LEN;
+            let payload_end: usize = consumed + frame_len;
+            let plain_len: usize = {
+                let Self { rx, .. } = self;
+                if rx.seq == u64::MAX {
+                    return (consumed, Err(io::Error::other(TLS_SEQ_EXHAUSTED)));
+                }
+                let nonce: Nonce = make_tls13_nonce(&rx.iv, rx.seq);
+                let plain: &mut [u8] = match rx
+                    .key
+                    .open_in_place(
+                        nonce,
+                        Aad::from(aad),
+                        &mut incoming[payload_start..payload_end],
+                    )
+                    .map_err(map_tls_aead_error)
+                {
+                    Ok(plain) => plain,
+                    Err(err) => return (consumed, Err(err)),
+                };
+                rx.seq += 1;
+                plain.len()
+            };
+            consumed = payload_end;
+            let mut end_idx: usize = payload_start + plain_len;
+            while end_idx > payload_start && incoming[end_idx - 1] == 0 {
+                end_idx -= 1;
+            }
+            if end_idx == payload_start {
+                return (consumed, Err(io::Error::other(TLS_INVALID_RECORD)));
+            }
+            let inner_type: u8 = incoming[end_idx - 1];
+            let content: &[u8] = &incoming[payload_start..end_idx - 1];
+            match inner_type {
+                TLS_CONTENT_APPLICATION_DATA => {
+                    if !content.is_empty() {
+                        got_app_data = true;
+                        if plain_buf.is_empty() && buffer.remaining() > 0 {
+                            let direct: usize = content.len().min(buffer.remaining());
+                            buffer.put_slice(&content[..direct]);
+                            if direct < content.len() {
+                                *plain_buf = take_tls_buffer_empty();
+                                plain_buf.extend_from_slice(&content[direct..]);
+                            }
+                        } else {
+                            if plain_buf.capacity() == 0 {
+                                *plain_buf = take_tls_buffer_empty();
+                            }
+                            plain_buf.extend_from_slice(content);
+                        }
+                    }
+                }
+                TLS_CONTENT_ALERT => {
+                    if content.len() == 2 && content[1] == TLS_ALERT_CLOSE_NOTIFY {
+                        *peer_closed = true;
+                        if got_app_data {
+                            return (consumed, Ok(1));
+                        }
+                        return (consumed, Ok(4));
+                    }
+                    return (consumed, Err(io::Error::other(TLS_PEER_ALERT)));
+                }
+                TLS_CONTENT_HANDSHAKE => {
+                    match self.handle_peer_handshake(content, out_buf, out_len) {
+                        Ok(3) => return (consumed, Ok(3)),
+                        Ok(_) => {}
+                        Err(error) => return (consumed, Err(error)),
+                    }
+                }
+                _ => return (consumed, Err(io::Error::other(TLS_INVALID_RECORD))),
+            }
+        }
+        if got_app_data {
+            (consumed, Ok(1))
+        } else {
+            (consumed, Ok(0))
+        }
+    }
+}
+
 /// Inherent implementation of [`TlsTransport`].
 impl<T> TlsTransport<T>
 where
@@ -12,8 +339,11 @@ where
     /// - `Option<&[u8]>` - The negotiated ALPN protocol bytes.
     #[inline(always)]
     pub(crate) fn alpn_protocol(&self) -> Option<&[u8]> {
-        let Self { conn, .. } = self;
-        conn.alpn_protocol()
+        let Self { session, .. } = self;
+        match session {
+            TlsSession::Direct(direct) => direct.alpn.as_deref(),
+            TlsSession::Unbuffered(conn) => conn.alpn_protocol(),
+        }
     }
 
     /// Returns the retained capacities of `[in_buf, out_buf, plain_buf]` for idle-memory tests.
@@ -193,10 +523,82 @@ where
         }
     }
 
-    /// Outlined slow path for TLS writes exceeding [`TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP`] or `close_notify`.
+    /// Outlined slow path for direct TLS 1.3 writes exceeding [`TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP`],
+    /// `close_notify`, or automatic TX key refresh.
     ///
-    /// Keeping the larger 576-byte stack buffer and pool fallback out of [`Self::poll_encrypt_and_write_inner`]
-    /// shrinks the hot `<= 192 B` TLS write stack frame to 256 bytes for better L1 cache residency.
+    /// # Arguments
+    ///
+    /// - `&mut T` - Underlying async stream.
+    /// - `&mut task::Context<'_>` - Current task context.
+    /// - `&mut Tls13Direct` - Active zero-alloc TLS 1.3 direct engine.
+    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices.
+    /// - `bool` - Whether to emit `close_notify` instead of application data.
+    /// - `(&mut Vec<u8>, &mut usize, &mut usize, &mut bool)` - Outgoing buffer state and write-closed flag.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<Poll<usize>>` - Accepted plaintext byte count, or I/O error.
+    #[inline(never)]
+    fn encrypt_and_write_direct_large_or_close(
+        tcp: &mut T,
+        context: &mut task::Context<'_>,
+        direct: &mut Tls13Direct,
+        chunks: (&[u8], &[u8]),
+        close_notify: bool,
+        out_state: (&mut Vec<u8>, &mut usize, &mut usize, &mut bool),
+    ) -> io::Result<Poll<usize>> {
+        let (out_buf, out_pos, out_len, write_closed): (
+            &mut Vec<u8>,
+            &mut usize,
+            &mut usize,
+            &mut bool,
+        ) = out_state;
+        let plain_len: usize = chunks.0.len() + chunks.1.len();
+        if !close_notify
+            && plain_len <= TLS_STACK_WRITE_PLAINTEXT_CAP
+            && direct.tx.seq < direct.tx_limit
+        {
+            let mut stack_out: [MaybeUninit<u8>; TLS_STACK_WRITE_BUF_SIZE] =
+                [const { MaybeUninit::uninit() }; TLS_STACK_WRITE_BUF_SIZE];
+            let encrypted: &[u8] = direct.encrypt_record_uninit(
+                TLS_CONTENT_APPLICATION_DATA,
+                chunks,
+                &mut stack_out,
+            )?;
+            return Self::write_encrypted_stack_slice(
+                tcp, context, out_buf, out_pos, out_len, encrypted, plain_len,
+            );
+        }
+        if !close_notify && direct.tx.seq >= direct.tx_limit {
+            direct.queue_tx_key_update(out_buf, out_len)?;
+        }
+        let (content_type, payload): (u8, (&[u8], &[u8])) = if close_notify {
+            (TLS_CONTENT_ALERT, (&TLS_CLOSE_NOTIFY_PAYLOAD, &[]))
+        } else {
+            (TLS_CONTENT_APPLICATION_DATA, chunks)
+        };
+        direct.append_encrypted_record(content_type, payload, out_buf, out_len)?;
+        *write_closed = close_notify;
+        match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
+            Poll::Ready(Ok(0)) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                TLS_TRANSMIT_WRITE_ZERO,
+            )),
+            Poll::Ready(Ok(written)) => {
+                *out_pos += written;
+                if *out_pos >= *out_len {
+                    *out_pos = 0;
+                    *out_len = 0;
+                    return_tls_buffer(mem::take(out_buf));
+                }
+                Ok(Poll::Ready(plain_len))
+            }
+            Poll::Pending => Ok(Poll::Ready(plain_len)),
+            Poll::Ready(Err(error)) => Err(error),
+        }
+    }
+
+    /// Outlined slow path for unbuffered rustls writes exceeding [`TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP`] or `close_notify`.
     ///
     /// # Arguments
     ///
@@ -270,12 +672,12 @@ where
         }
     }
 
-    /// Inner error-propagating implementation of [`Self::poll_encrypt_and_write`].
+    /// Inner error-propagating implementation of [`Self::poll_encrypt_and_write_pair`].
     ///
     /// # Arguments
     ///
     /// - `&mut task::Context<'_>` - The current task context.
-    /// - `&[u8]` - Plaintext bytes (up to `TLS_MAX_PLAINTEXT_CHUNK`).
+    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices (`len0 + len1 <= TLS_MAX_PLAINTEXT_CHUNK`).
     /// - `bool` - Whether to emit close notification instead of application data.
     ///
     /// # Returns
@@ -285,7 +687,7 @@ where
     fn poll_encrypt_and_write_inner(
         &mut self,
         context: &mut task::Context<'_>,
-        plaintext: &[u8],
+        chunks: (&[u8], &[u8]),
         close_notify: bool,
     ) -> io::Result<Poll<usize>> {
         let Self { write_closed, .. } = self;
@@ -300,20 +702,92 @@ where
             Poll::Ready(Err(error)) => return Err(error),
             Poll::Pending => return Ok(Poll::Pending),
         }
-        if plaintext.is_empty() && !close_notify {
+        let total_plain: usize = chunks.0.len() + chunks.1.len();
+        if total_plain == 0 && !close_notify {
             return Ok(Poll::Ready(0));
         }
+        let Self {
+            tcp,
+            session,
+            out_buf,
+            out_pos,
+            out_len,
+            write_closed,
+            ..
+        } = self;
+        match session {
+            TlsSession::Direct(direct) => {
+                let cap0: usize = chunks.0.len().min(TLS_MAX_PLAINTEXT_CHUNK);
+                let cap1: usize = chunks.1.len().min(TLS_MAX_PLAINTEXT_CHUNK - cap0);
+                let pair: (&[u8], &[u8]) = (&chunks.0[..cap0], &chunks.1[..cap1]);
+                let plain_len: usize = cap0 + cap1;
+                if !close_notify
+                    && plain_len <= TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP
+                    && direct.tx.seq < direct.tx_limit
+                {
+                    let mut stack_out: [MaybeUninit<u8>; TLS_SMALL_STACK_WRITE_BUF_SIZE] =
+                        [const { MaybeUninit::uninit() }; TLS_SMALL_STACK_WRITE_BUF_SIZE];
+                    let encrypted: &[u8] = direct.encrypt_record_uninit(
+                        TLS_CONTENT_APPLICATION_DATA,
+                        pair,
+                        &mut stack_out,
+                    )?;
+                    return Self::write_encrypted_stack_slice(
+                        tcp, context, out_buf, out_pos, out_len, encrypted, plain_len,
+                    );
+                }
+                Self::encrypt_and_write_direct_large_or_close(
+                    tcp,
+                    context,
+                    direct,
+                    pair,
+                    close_notify,
+                    (out_buf, out_pos, out_len, write_closed),
+                )
+            }
+            TlsSession::Unbuffered(conn) => Self::poll_encrypt_and_write_unbuffered(
+                tcp,
+                context,
+                conn,
+                chunks.0,
+                close_notify,
+                (out_buf, out_pos, out_len, write_closed),
+            ),
+        }
+    }
+
+    /// Outlined fallback write path for [`TlsSession::Unbuffered`] keeping the TLS 1.3 direct hot loop compact in L1 I-cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut T` - Underlying async stream.
+    /// - `&mut task::Context<'_>` - Current task context.
+    /// - `&mut UnbufferedServerConnection` - Fallback unbuffered rustls server connection.
+    /// - `&[u8]` - Plaintext bytes to encrypt.
+    /// - `bool` - Whether to emit close notification instead of application data.
+    /// - `(&mut Vec<u8>, &mut usize, &mut usize, &mut bool)` - Outgoing buffer state and write-closed flag.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<Poll<usize>>` - Accepted plaintext byte count or `Poll::Pending`.
+    #[cold]
+    #[inline(never)]
+    fn poll_encrypt_and_write_unbuffered(
+        tcp: &mut T,
+        context: &mut task::Context<'_>,
+        conn: &mut UnbufferedServerConnection,
+        plaintext: &[u8],
+        close_notify: bool,
+        out_state: (&mut Vec<u8>, &mut usize, &mut usize, &mut bool),
+    ) -> io::Result<Poll<usize>> {
+        let (out_buf, out_pos, out_len, write_closed): (
+            &mut Vec<u8>,
+            &mut usize,
+            &mut usize,
+            &mut bool,
+        ) = out_state;
         let chunk: &[u8] = &plaintext[..plaintext.len().min(TLS_MAX_PLAINTEXT_CHUNK)];
         loop {
-            let Self {
-                tcp,
-                conn,
-                out_buf,
-                out_pos,
-                out_len,
-                write_closed,
-                ..
-            } = self;
             let UnbufferedStatus { state, .. } = conn.process_tls_records(&mut []);
             let state: ConnectionState<'_, '_, ServerConnectionData> =
                 state.map_err(io::Error::other)?;
@@ -378,8 +852,7 @@ where
         }
     }
 
-    /// Encrypts one plaintext slice into a pooled `out_buf` and immediately writes it to `tcp`,
-    /// recycling `out_buf` back to the worker pool as soon as all encrypted bytes are accepted.
+    /// Encrypts one plaintext slice and immediately writes it to `tcp`, recycling `out_buf` once sent.
     ///
     /// # Arguments
     ///
@@ -397,7 +870,28 @@ where
         plaintext: &[u8],
         close_notify: bool,
     ) -> Poll<io::Result<usize>> {
-        match self.poll_encrypt_and_write_inner(context, plaintext, close_notify) {
+        self.poll_encrypt_and_write_pair(context, (plaintext, &[]), close_notify)
+    }
+
+    /// Encrypts up to two plaintext slices into one TLS record and immediately writes it to `tcp`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The current task context.
+    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices.
+    /// - `bool` - Whether to emit close notification instead of application data.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - Number of plaintext bytes accepted.
+    #[inline(always)]
+    fn poll_encrypt_and_write_pair(
+        &mut self,
+        context: &mut task::Context<'_>,
+        chunks: (&[u8], &[u8]),
+        close_notify: bool,
+    ) -> Poll<io::Result<usize>> {
+        match self.poll_encrypt_and_write_inner(context, chunks, close_notify) {
             Ok(Poll::Ready(written)) => Poll::Ready(Ok(written)),
             Ok(Poll::Pending) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error)),
@@ -451,6 +945,47 @@ where
         self.poll_encrypt_and_write(context, coalesced, false)
     }
 
+    /// Processes one slice of incoming ciphertext through the active [`TlsSession`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut TlsSession` - Active TLS record session.
+    /// - `&mut [u8]` - Incoming ciphertext slice to decrypt in place.
+    /// - `&mut Vec<u8>` - Overflow plaintext buffer when caller buffer fills.
+    /// - `&mut Vec<u8>` - Outgoing ciphertext buffer for protocol responses.
+    /// - `&mut usize` - Current valid byte count in `out_buf`.
+    /// - `&mut bool` - Flag set when peer sends `close_notify`.
+    /// - `&mut ReadBuf<'_>` - Caller destination buffer.
+    ///
+    /// # Returns
+    ///
+    /// - `(usize, io::Result<u8>)` - Bytes to discard and step code (`0` idle, `1` read, `2` continue, `3` flush, `4` EOF).
+    #[inline(always)]
+    pub(super) fn step_incoming_session(
+        session: &mut TlsSession,
+        incoming: &mut [u8],
+        plain_buf: &mut Vec<u8>,
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+        peer_closed: &mut bool,
+        buffer: &mut ReadBuf<'_>,
+    ) -> (usize, io::Result<u8>) {
+        match session {
+            TlsSession::Direct(direct) => {
+                direct.decrypt_in_place(incoming, plain_buf, out_buf, out_len, peer_closed, buffer)
+            }
+            TlsSession::Unbuffered(conn) => Self::step_incoming_tls_slice(
+                conn,
+                incoming,
+                plain_buf,
+                out_buf,
+                out_len,
+                peer_closed,
+                buffer,
+            ),
+        }
+    }
+
     /// Processes one slice of incoming ciphertext through rustls and advances read/control state.
     ///
     /// # Arguments
@@ -466,7 +1001,8 @@ where
     /// # Returns
     ///
     /// - `(usize, io::Result<u8>)` - Bytes to discard and step code (`0` idle, `1` read, `2` continue, `3` flush, `4` EOF).
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub(super) fn step_incoming_tls_slice(
         conn: &mut UnbufferedServerConnection,
         incoming: &mut [u8],
@@ -560,7 +1096,7 @@ where
 
 /// Implements [`fmt::Debug`] for [`TlsTransport`].
 impl<T> fmt::Debug for TlsTransport<T> {
-    /// Formats the unbuffered TLS transport for diagnostics.
+    /// Formats the TLS transport for diagnostics.
     ///
     /// # Arguments
     ///
@@ -697,7 +1233,7 @@ where
             if should_process {
                 let (discard, action): (usize, io::Result<u8>) = {
                     let Self {
-                        conn,
+                        session,
                         in_buf,
                         in_pos,
                         in_len,
@@ -707,8 +1243,8 @@ where
                         peer_closed,
                         ..
                     } = this;
-                    Self::step_incoming_tls_slice(
-                        conn,
+                    Self::step_incoming_session(
+                        session,
                         &mut in_buf[*in_pos..*in_len],
                         plain_buf,
                         out_buf,
@@ -780,7 +1316,7 @@ where
                         let mut flush_out_needed: bool = false;
                         while stack_pos < filled_len {
                             let Self {
-                                conn,
+                                session,
                                 plain_buf,
                                 out_buf,
                                 out_len,
@@ -788,8 +1324,8 @@ where
                                 ..
                             } = this;
                             let (discard, step): (usize, io::Result<u8>) =
-                                Self::step_incoming_tls_slice(
-                                    conn,
+                                Self::step_incoming_session(
+                                    session,
                                     &mut filled[stack_pos..],
                                     plain_buf,
                                     out_buf,
@@ -889,7 +1425,7 @@ impl<T> AsyncWrite for TlsTransport<T>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    /// Encrypts `bytes` in place into the pooled record buffer and writes directly to TCP.
+    /// Encrypts `bytes` in place into the stack or pooled record buffer and writes directly to TCP.
     ///
     /// # Arguments
     ///
@@ -937,6 +1473,11 @@ where
             }
             if second.is_empty() || first.len() >= TLS_MAX_PLAINTEXT_CHUNK {
                 return this.poll_encrypt_and_write(context, first, false);
+            }
+            let Self { session, .. } = &*this;
+            let is_direct: bool = matches!(session, TlsSession::Direct(_));
+            if is_direct {
+                return this.poll_encrypt_and_write_pair(context, (first, second), false);
             }
             let total: usize = first.len().saturating_add(second.len());
             if total <= TLS_STACK_WRITE_PLAINTEXT_CAP {

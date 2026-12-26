@@ -1,0 +1,788 @@
+use super::*;
+
+#[derive(Debug)]
+struct MockTransport {
+    peer: Option<SocketAddr>,
+}
+
+impl AsyncRead for MockTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut task::Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for MockTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Transport for MockTransport {
+    fn peer_addr(&self) -> Result<SocketAddr, io::Error> {
+        self.peer.ok_or_else(|| io::Error::other("no peer"))
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, io::Error> {
+        Err(io::Error::other("no local"))
+    }
+}
+
+fn make_mock_stream(peer: Option<SocketAddr>) -> Stream {
+    Stream::from_transport(MockTransport { peer }, RequestConfig::default(), false)
+}
+
+fn make_runtime() -> Runtime {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+async fn make_connected_stream_pair() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    let client_task: JoinHandle<io::Result<TcpStream>> = spawn(TcpStream::connect(addr));
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.expect("accept");
+    let client_tcp: TcpStream = client_task.await.expect("join").expect("connect");
+    let stream: Stream = Stream::from_transport(server_tcp, RequestConfig::default(), false);
+    (stream, client_tcp)
+}
+
+fn build_context(
+    method: Method,
+    path: &str,
+    version: HttpVersion,
+    headers: &[(&str, &str)],
+) -> Context {
+    let mut ctx: Context = Context::default();
+    let req: &mut Request = ctx.get_mut_request();
+    req.set_method(method);
+    req.set_path(path.to_owned());
+    req.set_version(version);
+    for (k, v) in headers {
+        set_request_header(req, k, v);
+    }
+    ctx
+}
+
+fn normal_browser_headers() -> [(&'static str, &'static str); 5] {
+    [
+        (
+            "user-agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36",
+        ),
+        ("accept", "text/html,application/xhtml+xml"),
+        ("accept-language", "en-US,en;q=0.9"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-ch-ua", "\"Chromium\";v=\"125\""),
+    ]
+}
+
+#[test]
+fn test_error_display_and_category_labels() {
+    let errors: [BotGuardError; 5] = [
+        BotGuardError::InvalidPath("no-slash".to_owned()),
+        BotGuardError::InvalidHeaderName("bad name".to_owned()),
+        BotGuardError::InvalidHeaderValue("bad\r\nval".to_owned()),
+        BotGuardError::InvalidThreshold,
+        BotGuardError::AlreadyInitialized,
+    ];
+    for err in errors {
+        let rendered: String = err.to_string();
+        assert!(!rendered.is_empty());
+        let _: &dyn Error = &err;
+    }
+    assert_eq!(BotCategory::Standard.as_label(), "standard");
+    assert_eq!(BotCategory::VerifiedCrawler.as_label(), "verified-crawler");
+    assert_eq!(
+        BotCategory::HeadlessAutomation.as_label(),
+        "headless-automation"
+    );
+    assert_eq!(BotCategory::MaliciousBot.as_label(), "malicious-bot");
+}
+
+#[test]
+fn test_config_validation_and_helpers() {
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_risk_threshold(0);
+    assert_eq!(
+        BotGuardEngine::compile(cfg).err(),
+        Some(BotGuardError::InvalidThreshold)
+    );
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_risk_threshold(101);
+    assert_eq!(
+        BotGuardEngine::compile(cfg).err(),
+        Some(BotGuardError::InvalidThreshold)
+    );
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_rate_window_ms(0);
+    assert_eq!(
+        BotGuardEngine::compile(cfg).err(),
+        Some(BotGuardError::InvalidThreshold)
+    );
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_max_tracked_clients(0);
+    assert_eq!(
+        BotGuardEngine::compile(cfg).err(),
+        Some(BotGuardError::InvalidThreshold)
+    );
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_rate_max_requests(0);
+    cfg.set_rate_window_ms(0);
+    cfg.set_max_tracked_clients(0);
+    assert!(BotGuardEngine::compile(cfg).is_ok());
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_category_header(String::new());
+    assert!(matches!(
+        BotGuardEngine::compile(cfg),
+        Err(BotGuardError::InvalidHeaderName(_))
+    ));
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_score_header("X Bad Header".to_owned());
+    assert!(matches!(
+        BotGuardEngine::compile(cfg),
+        Err(BotGuardError::InvalidHeaderName(_))
+    ));
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_anomalies_header("X-Valid!#$%&'*+-.^_`|~".to_owned());
+    cfg.set_reject_content_type(String::new());
+    assert!(matches!(
+        BotGuardEngine::compile(cfg),
+        Err(BotGuardError::InvalidHeaderValue(_))
+    ));
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_reject_content_type("text/plain\r\nX-Inject: 1".to_owned());
+    assert!(matches!(
+        BotGuardEngine::compile(cfg),
+        Err(BotGuardError::InvalidHeaderValue(_))
+    ));
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_reject_content_type("text/plain;\tcharset=utf-8".to_owned());
+    assert!(BotGuardEngine::compile(cfg).is_ok());
+    for bad_path in ["", "relative", "/bad\x01path", "/del\x7fpath"] {
+        let mut cfg_e: BotGuardConfig = BotGuardConfig::default();
+        cfg_e.set_exempt_paths(vec![bad_path.to_owned()]);
+        assert!(matches!(
+            BotGuardEngine::compile(cfg_e),
+            Err(BotGuardError::InvalidPath(_))
+        ));
+        let mut cfg_ep: BotGuardConfig = BotGuardConfig::default();
+        cfg_ep.set_exempt_prefixes(vec![bad_path.to_owned()]);
+        assert!(matches!(
+            BotGuardEngine::compile(cfg_ep),
+            Err(BotGuardError::InvalidPath(_))
+        ));
+        let mut cfg_ip: BotGuardConfig = BotGuardConfig::default();
+        cfg_ip.set_include_prefixes(vec![bad_path.to_owned()]);
+        assert!(matches!(
+            BotGuardEngine::compile(cfg_ip),
+            Err(BotGuardError::InvalidPath(_))
+        ));
+    }
+    assert_eq!(normalize_route_path("/").expect("root"), "/");
+    assert_eq!(normalize_route_path("/api/v1/").expect("trim"), "/api/v1");
+    assert!(matches_segment_prefix("/anything", "/"));
+    assert!(matches_segment_prefix("/api", "/api"));
+    assert!(matches_segment_prefix("/api/users", "/api"));
+    assert!(!matches_segment_prefix("/api2", "/api"));
+    assert!(!matches_segment_prefix("/other", "/api"));
+    let mut score_buf: [u8; 8] = [0; 8];
+    assert_eq!(format_score_stack(0, &mut score_buf), "0");
+    assert_eq!(format_score_stack(7, &mut score_buf), "7");
+    assert_eq!(format_score_stack(100, &mut score_buf), "100");
+    let mut mask_buf: [u8; 6] = [0; 6];
+    assert_eq!(format_anomalies_stack(0, &mut mask_buf), "0x0000");
+    assert_eq!(format_anomalies_stack(0x12ab, &mut mask_buf), "0x12ab");
+    assert!(!contains_ascii_case_insensitive(b"ab", b"abcd"));
+    assert!(!contains_ascii_case_insensitive(b"axxx", b"abcd"));
+    assert!(contains_ascii_case_insensitive(b"ZZaBcDyy", b"abcd"));
+}
+
+#[test]
+fn test_ua_dfa_compilation_priorities_and_classification() {
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_enable_builtin_crawlers(false);
+    cfg.set_enable_builtin_headless(false);
+    cfg.set_enable_builtin_malicious(false);
+    cfg.set_custom_allow_crawlers(vec![
+        String::new(),
+        "PartnerBot".to_owned(),
+        "overlap".to_owned(),
+        "superoverlap".to_owned(),
+    ]);
+    cfg.set_custom_headless_bots(vec![
+        String::new(),
+        "CustomHeadless".to_owned(),
+        "overlap".to_owned(),
+    ]);
+    cfg.set_custom_deny_bots(vec![
+        String::new(),
+        "BadScraper".to_owned(),
+        "xbad".to_owned(),
+    ]);
+    let engine: BotGuardEngine = BotGuardEngine::compile(cfg).expect("compile");
+    assert_eq!(
+        engine.classify_user_agent(b"Mozilla/5.0 PARTNERBOT/1.0"),
+        BotCategory::VerifiedCrawler
+    );
+    assert_eq!(
+        engine.classify_user_agent(b"my customheadless agent"),
+        BotCategory::HeadlessAutomation
+    );
+    assert_eq!(
+        engine.classify_user_agent(b"superoverlap"),
+        BotCategory::HeadlessAutomation
+    );
+    assert_eq!(
+        engine.classify_user_agent(b"PartnerBot + BadScraper"),
+        BotCategory::MaliciousBot
+    );
+    assert_eq!(
+        engine.classify_user_agent(b"ordinary-client/1.0"),
+        BotCategory::Standard
+    );
+    let reverse_dfa: UaDfa = compile_ua_dfa(&[
+        ("dup".to_owned(), DFA_CLASS_MALICIOUS),
+        ("dup".to_owned(), DFA_CLASS_VERIFIED),
+        ("ab".to_owned(), DFA_CLASS_VERIFIED),
+        ("xab".to_owned(), DFA_CLASS_HEADLESS),
+    ]);
+    assert_eq!(reverse_dfa.classify(b"dup"), BotCategory::MaliciousBot);
+    assert_eq!(
+        reverse_dfa.classify(b"xab"),
+        BotCategory::HeadlessAutomation
+    );
+    assert_eq!(reverse_dfa.classify(b"ab"), BotCategory::VerifiedCrawler);
+    assert_eq!(reverse_dfa.classify(b"none"), BotCategory::Standard);
+    let default_engine: BotGuardEngine =
+        BotGuardEngine::compile(BotGuardConfig::default()).expect("default");
+    assert_eq!(
+        default_engine.classify_user_agent(b"Googlebot/2.1"),
+        BotCategory::VerifiedCrawler
+    );
+    assert_eq!(
+        default_engine.classify_user_agent(b"HeadlessChrome/124.0"),
+        BotCategory::HeadlessAutomation
+    );
+    assert_eq!(
+        default_engine.classify_user_agent(b"sqlmap/1.8"),
+        BotCategory::MaliciousBot
+    );
+}
+
+#[test]
+fn test_header_anomalies_and_risk_scoring() {
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_max_ua_len(20);
+    cfg.set_rate_max_requests(0);
+    cfg.set_risk_threshold(50);
+    let engine: BotGuardEngine = BotGuardEngine::compile(cfg).expect("compile");
+    let mut stream: Stream = make_mock_stream(None);
+    let mut ctx_no_ua: Context = build_context(Method::Get, "/items", HttpVersion::Http1_1, &[]);
+    let a_no_ua: BotAssessment = engine.evaluate(&mut stream, &mut ctx_no_ua);
+    let mut expected_no_ua: u16 = ANOMALY_MISSING_UA | ANOMALY_MISSING_ACCEPT;
+    expected_no_ua |= ANOMALY_MISSING_ACCEPT_LANGUAGE;
+    assert_eq!(a_no_ua.get_anomaly_mask(), expected_no_ua);
+    assert_eq!(a_no_ua.get_risk_score(), 75);
+    assert_eq!(a_no_ua.get_decision(), BotGuardDecision::Blocked);
+    let mut ctx_ws_ua: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_1,
+        &[
+            ("user-agent", "   "),
+            ("accept", "*/*"),
+            ("accept-language", "en"),
+        ],
+    );
+    let a_ws_ua: BotAssessment = engine.evaluate(&mut stream, &mut ctx_ws_ua);
+    assert_eq!(a_ws_ua.get_anomaly_mask(), ANOMALY_MISSING_UA);
+    assert_eq!(a_ws_ua.get_risk_score(), 45);
+    assert_eq!(a_ws_ua.get_decision(), BotGuardDecision::Allowed);
+    let mut ctx_big_ua: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_1,
+        &[
+            ("user-agent", "Mozilla/5.0 Edg/125.0.0.0 ExtraLong"),
+            ("accept", "*/*"),
+            ("accept-language", "en"),
+        ],
+    );
+    let a_big_ua: BotAssessment = engine.evaluate(&mut stream, &mut ctx_big_ua);
+    let mut expected_big_ua: u16 = ANOMALY_OVERSIZED_UA | ANOMALY_MISSING_SEC_FETCH;
+    expected_big_ua |= ANOMALY_MISSING_SEC_CH_UA;
+    assert_eq!(a_big_ua.get_anomaly_mask(), expected_big_ua);
+    assert_eq!(a_big_ua.get_risk_score(), 80);
+    let mut cfg_long: BotGuardConfig = BotGuardConfig::default();
+    cfg_long.set_rate_max_requests(0);
+    let engine_long: BotGuardEngine = BotGuardEngine::compile(cfg_long).expect("compile");
+    let mut ctx_ff_10: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_0,
+        &[
+            ("user-agent", "Mozilla/5.0 (X11; Linux) Firefox/126.0"),
+            ("accept", "text/html"),
+            ("accept-language", "en-US"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+    );
+    let a_ff_10: BotAssessment = engine_long.evaluate(&mut stream, &mut ctx_ff_10);
+    assert_eq!(a_ff_10.get_anomaly_mask(), ANOMALY_HTTP10_MODERN_BROWSER);
+    assert_eq!(a_ff_10.get_risk_score(), 30);
+    let mut ctx_safari: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_1,
+        &[
+            ("user-agent", "Mozilla/5.0 (Macintosh) Safari/605.1"),
+            ("accept", "text/html"),
+            ("accept-language", "en-US"),
+        ],
+    );
+    let a_safari: BotAssessment = engine_long.evaluate(&mut stream, &mut ctx_safari);
+    assert_eq!(a_safari.get_anomaly_mask(), ANOMALY_NONE);
+    assert_eq!(a_safari.get_risk_score(), 0);
+    let mut ctx_chrome_ok: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_1,
+        &normal_browser_headers(),
+    );
+    let a_chrome_ok: BotAssessment = engine_long.evaluate(&mut stream, &mut ctx_chrome_ok);
+    assert_eq!(a_chrome_ok.get_anomaly_mask(), ANOMALY_NONE);
+    assert_eq!(a_chrome_ok.get_risk_score(), 0);
+    assert_eq!(a_chrome_ok.get_decision(), BotGuardDecision::Allowed);
+    let mut ctx_crawler: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_1,
+        &[("user-agent", "Googlebot/2.1")],
+    );
+    let a_crawler: BotAssessment = engine_long.evaluate(&mut stream, &mut ctx_crawler);
+    assert_eq!(a_crawler.get_category(), BotCategory::VerifiedCrawler);
+    assert_eq!(a_crawler.get_risk_score(), 0);
+    assert_eq!(a_crawler.get_decision(), BotGuardDecision::Allowed);
+    let mut cfg_untrusted: BotGuardConfig = BotGuardConfig::default();
+    cfg_untrusted.set_trust_verified_crawlers(false);
+    cfg_untrusted.set_rate_max_requests(0);
+    let engine_untrusted: BotGuardEngine =
+        BotGuardEngine::compile(cfg_untrusted).expect("untrusted");
+    let mut ctx_crawler2: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_1,
+        &[("user-agent", "Googlebot/2.1")],
+    );
+    let a_crawler2: BotAssessment = engine_untrusted.evaluate(&mut stream, &mut ctx_crawler2);
+    assert_eq!(a_crawler2.get_category(), BotCategory::VerifiedCrawler);
+    assert_eq!(a_crawler2.get_risk_score(), 30);
+    let mut ctx_headless: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_1,
+        &[
+            ("user-agent", "Mozilla/5.0 HeadlessChrome/125.0"),
+            ("accept", "*/*"),
+            ("accept-language", "en"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-ch-ua", "\"Headless\""),
+        ],
+    );
+    let a_headless: BotAssessment = engine_long.evaluate(&mut stream, &mut ctx_headless);
+    assert_eq!(a_headless.get_category(), BotCategory::HeadlessAutomation);
+    assert_eq!(a_headless.get_risk_score(), 60);
+    assert_eq!(a_headless.get_decision(), BotGuardDecision::Blocked);
+    let mut ctx_cap: Context = build_context(
+        Method::Get,
+        "/items",
+        HttpVersion::Http1_0,
+        &[(
+            "user-agent",
+            "Mozilla/5.0 HeadlessChrome/125.0 Chrome/125.0",
+        )],
+    );
+    let a_cap: BotAssessment = engine_long.evaluate(&mut stream, &mut ctx_cap);
+    assert_eq!(a_cap.get_risk_score(), 100);
+}
+
+#[test]
+fn test_rate_shard_eviction_poison_and_client_key_extraction() {
+    let shard: BotRateShard = BotRateShard {
+        entries: Mutex::new(Vec::new()),
+    };
+    assert!(!shard.record_hit(10, 100, 50, 2, 2));
+    assert!(!shard.record_hit(10, 110, 50, 2, 2));
+    assert!(shard.record_hit(10, 120, 50, 2, 2));
+    assert!(!shard.record_hit(10, 200, 50, 2, 2));
+    assert!(!shard.record_hit(20, 210, 50, 2, 2));
+    assert!(!shard.record_hit(30, 220, 50, 2, 2));
+    assert!(!shard.record_hit(40, 300, 50, 2, 2));
+    let _: Result<(), _> = catch_unwind(AssertUnwindSafe(|| {
+        let _guard: MutexGuard<'_, Vec<BotRateEntry>> = shard.entries.lock().expect("lock");
+        panic!("poison shard");
+    }));
+    assert!(!shard.record_hit(50, 310, 50, 2, 2));
+    let v4_peer: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 1234);
+    let v6_peer: SocketAddr = SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        4321,
+    );
+    let mut req: Request = Request::default();
+    let k_v4: u64 = compute_client_key_hash(Some(v4_peer), req.get_headers(), false);
+    let k_v6: u64 = compute_client_key_hash(Some(v6_peer), req.get_headers(), false);
+    let k_none: u64 = compute_client_key_hash(None, req.get_headers(), false);
+    assert_ne!(k_v4, k_v6);
+    assert_eq!(k_none, 1);
+    set_request_header(&mut req, "x-forwarded-for", "203.0.113.5, 10.0.0.1");
+    let k_xff_multi: u64 = compute_client_key_hash(Some(v4_peer), req.get_headers(), true);
+    set_request_header(&mut req, "x-forwarded-for", "203.0.113.5");
+    let k_xff_single: u64 = compute_client_key_hash(Some(v4_peer), req.get_headers(), true);
+    assert_eq!(k_xff_multi, k_xff_single);
+    set_request_header(&mut req, "x-forwarded-for", " , 10.0.0.1");
+    set_request_header(&mut req, "x-real-ip", "203.0.113.9");
+    let k_real: u64 = compute_client_key_hash(Some(v4_peer), req.get_headers(), true);
+    assert_ne!(k_real, k_v4);
+    set_request_header(&mut req, "x-real-ip", "   ");
+    let k_fallback: u64 = compute_client_key_hash(Some(v4_peer), req.get_headers(), true);
+    assert_eq!(k_fallback, k_v4);
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    cfg.set_rate_max_requests(1);
+    cfg.set_rate_window_ms(60_000);
+    cfg.set_trust_proxy_headers(true);
+    let engine: BotGuardEngine = BotGuardEngine::compile(cfg).expect("compile");
+    let mut stream: Stream = make_mock_stream(Some(v4_peer));
+    let mut ctx1: Context = build_context(
+        Method::Get,
+        "/rate",
+        HttpVersion::Http1_1,
+        &normal_browser_headers(),
+    );
+    let a1: BotAssessment = engine.evaluate(&mut stream, &mut ctx1);
+    assert_eq!(a1.get_decision(), BotGuardDecision::Allowed);
+    let mut ctx2: Context = build_context(
+        Method::Get,
+        "/rate",
+        HttpVersion::Http1_1,
+        &normal_browser_headers(),
+    );
+    let a2: BotAssessment = engine.evaluate(&mut stream, &mut ctx2);
+    assert_eq!(a2.get_decision(), BotGuardDecision::RateLimited);
+    assert_ne!(a2.get_anomaly_mask() & ANOMALY_RATE_EXCEEDED, 0);
+    assert_eq!(a2.get_risk_score(), 100);
+    let mut ctx_bot: Context = build_context(
+        Method::Get,
+        "/rate",
+        HttpVersion::Http1_1,
+        &[("user-agent", "Googlebot/2.1")],
+    );
+    let a_bot: BotAssessment = engine.evaluate(&mut stream, &mut ctx_bot);
+    assert_eq!(a_bot.get_decision(), BotGuardDecision::Allowed);
+}
+
+#[test]
+fn test_scoping_modes_tagging_and_metrics() {
+    let methods: [Method; 10] = [
+        Method::Get,
+        Method::Post,
+        Method::Put,
+        Method::Delete,
+        Method::Patch,
+        Method::Head,
+        Method::Options,
+        Method::Connect,
+        Method::Trace,
+        Method::Unknown("PURGE".to_owned()),
+    ];
+    for m in methods {
+        assert_ne!(method_to_mask(&m), 0);
+    }
+    let mut cfg_small: BotGuardConfig = BotGuardConfig::default();
+    cfg_small.set_allowed_methods(METHOD_MASK_GET);
+    cfg_small.set_include_prefixes(vec!["/api".to_owned()]);
+    cfg_small.set_exempt_paths(vec!["/api/health".to_owned()]);
+    cfg_small.set_exempt_prefixes(vec!["/api/public".to_owned()]);
+    cfg_small.set_rate_max_requests(0);
+    let eng_small: BotGuardEngine = BotGuardEngine::compile(cfg_small).expect("small");
+    let mut stream: Stream = make_mock_stream(None);
+    for (method, path) in [
+        (Method::Post, "/api/data"),
+        (Method::Get, "/other"),
+        (Method::Get, "/api/health"),
+        (Method::Get, "/api/public/doc"),
+    ] {
+        let mut ctx: Context = build_context(method, path, HttpVersion::Http1_1, &[]);
+        let a: BotAssessment = eng_small.evaluate(&mut stream, &mut ctx);
+        assert_eq!(a.get_decision(), BotGuardDecision::Exempted);
+    }
+    let mut ctx_checked: Context =
+        build_context(Method::Get, "/api/private", HttpVersion::Http1_1, &[]);
+    let a_checked: BotAssessment = eng_small.evaluate(&mut stream, &mut ctx_checked);
+    assert_eq!(a_checked.get_decision(), BotGuardDecision::Blocked);
+    let mut cfg_large: BotGuardConfig = BotGuardConfig::default();
+    cfg_large.set_rate_max_requests(0);
+    cfg_large.set_exempt_paths(vec![
+        "/e1".to_owned(),
+        "/e2".to_owned(),
+        "/e3".to_owned(),
+        "/e4".to_owned(),
+        "/e5".to_owned(),
+        "/e6".to_owned(),
+        "/e7".to_owned(),
+        "/e8".to_owned(),
+        "/e9".to_owned(),
+    ]);
+    let eng_large: BotGuardEngine = BotGuardEngine::compile(cfg_large).expect("large");
+    let mut ctx_hit: Context = build_context(Method::Get, "/e9", HttpVersion::Http1_1, &[]);
+    assert_eq!(
+        eng_large.evaluate(&mut stream, &mut ctx_hit).get_decision(),
+        BotGuardDecision::Exempted
+    );
+    let mut ctx_miss: Context =
+        build_context(Method::Get, "/not-exempt", HttpVersion::Http1_1, &[]);
+    assert_eq!(
+        eng_large
+            .evaluate(&mut stream, &mut ctx_miss)
+            .get_decision(),
+        BotGuardDecision::Blocked
+    );
+    for (tag_req, tag_resp) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut cfg_tag: BotGuardConfig = BotGuardConfig::default();
+        cfg_tag.set_mode(BotGuardMode::TagHeader);
+        cfg_tag.set_tag_request_headers(tag_req);
+        cfg_tag.set_tag_response_headers(tag_resp);
+        cfg_tag.set_rate_max_requests(0);
+        let eng_tag: BotGuardEngine = BotGuardEngine::compile(cfg_tag).expect("tag");
+        let mut ctx_t: Context = build_context(
+            Method::Get,
+            "/tag",
+            HttpVersion::Http1_1,
+            &[("user-agent", "sqlmap/1.8")],
+        );
+        let a_t: BotAssessment = eng_tag.evaluate(&mut stream, &mut ctx_t);
+        assert_eq!(a_t.get_decision(), BotGuardDecision::Tagged);
+        assert_eq!(
+            first_header_value(ctx_t.get_request().get_headers(), "x-bot-category").is_some(),
+            tag_req
+        );
+        assert_eq!(
+            ctx_t
+                .get_response()
+                .try_get_header_back("X-Bot-Category")
+                .is_some(),
+            tag_resp
+        );
+    }
+    let mut cfg_mon: BotGuardConfig = BotGuardConfig::default();
+    cfg_mon.set_mode(BotGuardMode::Monitor);
+    cfg_mon.set_rate_max_requests(0);
+    let eng_mon: BotGuardEngine = BotGuardEngine::compile(cfg_mon).expect("monitor");
+    let mut ctx_ok: Context = build_context(
+        Method::Get,
+        "/mon",
+        HttpVersion::Http1_1,
+        &normal_browser_headers(),
+    );
+    assert_eq!(
+        eng_mon.evaluate(&mut stream, &mut ctx_ok).get_decision(),
+        BotGuardDecision::Allowed
+    );
+    let mut ctx_bad: Context = build_context(
+        Method::Get,
+        "/mon",
+        HttpVersion::Http1_1,
+        &[("user-agent", "nikto/2.5")],
+    );
+    assert_eq!(
+        eng_mon.evaluate(&mut stream, &mut ctx_bad).get_decision(),
+        BotGuardDecision::Monitored
+    );
+    let eng_clone: BotGuardEngine = eng_mon.clone();
+    let worker: thread::JoinHandle<()> = thread::spawn(move || {
+        let mut s: Stream = make_mock_stream(None);
+        let mut c: Context = build_context(
+            Method::Get,
+            "/mon",
+            HttpVersion::Http1_1,
+            &normal_browser_headers(),
+        );
+        let _: BotAssessment = eng_clone.evaluate(&mut s, &mut c);
+    });
+    worker.join().expect("worker");
+    let snap: BotGuardMetricsSnapshot = eng_mon.metrics();
+    assert_eq!(snap.get_evaluated(), 3);
+    assert_eq!(snap.get_allowed(), 2);
+    assert_eq!(snap.get_monitored(), 1);
+    assert_eq!(snap.get_malicious_bots(), 1);
+}
+
+#[test]
+fn test_reject_wire_responses_h1_head_and_h2() {
+    let rt: Runtime = make_runtime();
+    rt.block_on(async {
+        let engine: BotGuardEngine =
+            BotGuardEngine::compile(BotGuardConfig::default()).expect("compile");
+        for (method, decision, expected_status, expect_body) in [
+            (
+                Method::Get,
+                BotGuardDecision::Blocked,
+                "403 Forbidden",
+                true,
+            ),
+            (
+                Method::Head,
+                BotGuardDecision::Blocked,
+                "403 Forbidden",
+                false,
+            ),
+            (
+                Method::Get,
+                BotGuardDecision::RateLimited,
+                "429 Too Many Requests",
+                true,
+            ),
+            (
+                Method::Head,
+                BotGuardDecision::RateLimited,
+                "429 Too Many Requests",
+                false,
+            ),
+        ] {
+            let (mut stream, mut client): (Stream, TcpStream) = make_connected_stream_pair().await;
+            let mut ctx: Context = build_context(method, "/api", HttpVersion::Http1_1, &[]);
+            engine
+                .send_reject_response(&mut stream, &mut ctx, decision)
+                .await;
+            drop(stream);
+            let mut raw: Vec<u8> = Vec::new();
+            let _: usize = client.read_to_end(&mut raw).await.expect("read");
+            let text: String = String::from_utf8(raw).expect("utf8");
+            assert!(text.contains(expected_status));
+            if expect_body {
+                assert!(text.ends_with("Forbidden") || text.ends_with("Too Many Requests"));
+            } else {
+                assert!(text.ends_with("\r\n\r\n"));
+            }
+        }
+        for (decision, expected_code) in [
+            (BotGuardDecision::Blocked, 403usize),
+            (BotGuardDecision::RateLimited, 429usize),
+        ] {
+            let (mut stream, mut client): (Stream, TcpStream) = make_connected_stream_pair().await;
+            let mut ctx: Context = build_context(Method::Get, "/h2", HttpVersion::Http2, &[]);
+            engine
+                .send_reject_response(&mut stream, &mut ctx, decision)
+                .await;
+            drop(stream);
+            let mut raw: Vec<u8> = Vec::new();
+            let _: usize = client.read_to_end(&mut raw).await.expect("read");
+            assert_eq!(ctx.get_response().get_status_code(), expected_code);
+            assert!(!raw.is_empty());
+        }
+    });
+}
+
+#[test]
+fn test_global_plugin_lifecycle_and_server_hook() {
+    let rt: Runtime = make_runtime();
+    rt.block_on(async {
+        assert!(BotGuardPlugin::engine().is_none());
+        assert!(BotGuardPlugin::metrics().is_none());
+        let mut s0: Stream = make_mock_stream(None);
+        let mut c0: Context = build_context(Method::Get, "/", HttpVersion::Http1_1, &[]);
+        assert_eq!(BotGuardPlugin::get_assessment(&c0), None);
+        assert_eq!(
+            BotGuardHook::try_handle_sync(&mut s0, &mut c0),
+            Some(Status::Continue)
+        );
+        let hook0: BotGuardHook = BotGuardHook::new(&mut s0, &mut c0).await;
+        assert_eq!(hook0.handle(&mut s0, &mut c0).await, Status::Continue);
+        let mut cfg: BotGuardConfig = BotGuardConfig::default();
+        cfg.set_rate_max_requests(2);
+        let engine: BotGuardEngine = BotGuardPlugin::init(cfg).expect("init");
+        assert!(BotGuardPlugin::engine().is_some());
+        assert_eq!(
+            BotGuardPlugin::init(BotGuardConfig::default()).err(),
+            Some(BotGuardError::AlreadyInitialized)
+        );
+        let peer: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 8080);
+        let mut s_ok: Stream = make_mock_stream(Some(peer));
+        let mut c_ok: Context = build_context(
+            Method::Get,
+            "/ok",
+            HttpVersion::Http1_1,
+            &normal_browser_headers(),
+        );
+        assert_eq!(
+            BotGuardHook::try_handle_sync(&mut s_ok, &mut c_ok),
+            Some(Status::Continue)
+        );
+        let a_ok: BotAssessment = BotGuardPlugin::get_assessment(&c_ok).expect("assessment");
+        assert_eq!(a_ok.get_decision(), BotGuardDecision::Allowed);
+        let mut c_direct_ok: Context = build_context(
+            Method::Get,
+            "/direct-ok",
+            HttpVersion::Http1_1,
+            &normal_browser_headers(),
+        );
+        let hook_ok: BotGuardHook = BotGuardHook::new(&mut s_ok, &mut c_direct_ok).await;
+        assert_eq!(
+            hook_ok.handle(&mut s_ok, &mut c_direct_ok).await,
+            Status::Continue
+        );
+        let (mut s_blk, mut cl_blk): (Stream, TcpStream) = make_connected_stream_pair().await;
+        let mut c_blk: Context = build_context(
+            Method::Get,
+            "/blocked",
+            HttpVersion::Http1_1,
+            &[("user-agent", "sqlmap/1.8")],
+        );
+        assert_eq!(BotGuardHook::try_handle_sync(&mut s_blk, &mut c_blk), None);
+        let hook_blk: BotGuardHook = BotGuardHook::new(&mut s_blk, &mut c_blk).await;
+        assert_eq!(
+            hook_blk.handle(&mut s_blk, &mut c_blk).await,
+            Status::Reject
+        );
+        drop(s_blk);
+        let mut wire_blk: Vec<u8> = Vec::new();
+        let _: usize = cl_blk.read_to_end(&mut wire_blk).await.expect("read");
+        assert!(
+            String::from_utf8(wire_blk)
+                .expect("utf8")
+                .contains("403 Forbidden")
+        );
+        let mut c_rate: Context = build_context(
+            Method::Get,
+            "/rate-direct",
+            HttpVersion::Http1_1,
+            &normal_browser_headers(),
+        );
+        let hook_rate: BotGuardHook = BotGuardHook::new(&mut s_ok, &mut c_rate).await;
+        assert_eq!(
+            hook_rate.handle(&mut s_ok, &mut c_rate).await,
+            Status::Reject
+        );
+        let snap: BotGuardMetricsSnapshot = BotGuardPlugin::metrics().expect("metrics");
+        assert_eq!(snap.get_evaluated(), engine.metrics().get_evaluated());
+        assert_eq!(snap.get_blocked(), 1);
+        assert_eq!(snap.get_rate_limited(), 1);
+    });
+}

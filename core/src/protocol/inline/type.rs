@@ -7,6 +7,12 @@ pub(crate) type InlinePollFn = unsafe fn(*mut u8, &mut task::Context<'_>) -> Pol
 pub(crate) type InlineStartFn =
     fn(usize, usize, *mut u8, usize, &mut task::Context<'_>) -> InlineStartOutcome;
 
+/// Synchronous zero-future fast-path entrypoint registered alongside [`InlineStartFn`].
+pub(crate) type InlineSyncFn = fn(&mut Stream, &mut Context) -> Option<Status>;
+
+/// Registry entry pairing an inline hook starter with its synchronous zero-future fast path.
+pub(crate) type InlineHookEntry = (InlineStartFn, InlineSyncFn);
+
 /// Flat vector of static `(path, hook)` pairs scanned linearly when static route count is small.
 pub(crate) type SmallStaticRoutes = Vec<(String, CompiledHook)>;
 

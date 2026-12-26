@@ -749,13 +749,19 @@ fn start_h2_direct_slot<'a>(
     );
     let stream_ptr: RawPtr<Stream> = RawPtr::from_mut(stream);
     let ctx_ptr: RawPtr<Context> = RawPtr::from_mut(ctx);
-    fast_slot.set(Some(
-        shared
-            .pipeline
-            .run_protocol_request_raw(stream_ptr, ctx_ptr, target),
-    ));
     let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
         catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
+            let resume: Option<(InlinePipelinePhase, usize)> = shared
+                .pipeline
+                .try_run_protocol_request_sync(stream, ctx, target);
+            let Some((phase, index)) = resume else {
+                return Poll::Ready(false);
+            };
+            fast_slot.set(Some(
+                shared
+                    .pipeline
+                    .run_protocol_request_from(stream_ptr, ctx_ptr, phase, index),
+            ));
             fast_slot.as_mut().as_pin_mut().map_or(
                 Poll::Ready(false),
                 |fut: Pin<&mut InlineRequestFuture<'a>>| Future::poll(fut, cx),

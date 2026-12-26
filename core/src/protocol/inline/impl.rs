@@ -407,7 +407,7 @@ impl InlineRequestFuture<'_> {
             ..
         } = self;
         match hook {
-            CompiledHook::Inline(start) => {
+            CompiledHook::Inline { start, .. } => {
                 let stream_addr: usize = stream.addr();
                 let ctx_addr: usize = ctx.addr();
                 let slot: *mut u8 = storage.as_mut_bytes_ptr();
@@ -961,38 +961,24 @@ impl CompiledPipeline {
         true
     }
 
-    /// Executes a multiplexed protocol request pipeline directly from stationary raw pointers.
+    /// Resets per-request response, attribute, and target state on `(stream, ctx)` for multiplexed protocols.
     ///
     /// # Arguments
     ///
-    /// - `&'a self` - The compiled request pipeline.
-    /// - `RawPtr<Stream>` - Stationary pointer to the bound protocol stream.
-    /// - `RawPtr<Context>` - Stationary pointer to the active request context.
+    /// - `&mut Stream` - The active protocol stream.
+    /// - `&mut Context` - The active request context.
     /// - `String` - The complete original request target.
-    ///
-    /// # Returns
-    ///
-    /// - `InlineRequestFuture<'a>` - Single-slot pinned pipeline future.
     #[inline(always)]
-    pub(crate) fn run_protocol_request_raw<'a>(
-        &'a self,
-        stream: RawPtr<Stream>,
-        ctx: RawPtr<Context>,
-        target: String,
-    ) -> InlineRequestFuture<'a> {
-        // SAFETY: Caller guarantees `stream` and `ctx` remain uniquely owned and stationary
-        // for the entire lifetime of the returned `InlineRequestFuture`.
-        let (stream_ref, ctx_ref): (&mut Stream, &mut Context) =
-            unsafe { (stream.as_mut(), ctx.as_mut()) };
-        ctx_ref.set_original_head(Some(ctx_ref.get_request().get_method().is_head()));
-        let req_version: &HttpVersion = ctx_ref.get_request().get_version();
-        let version_differs: bool = ctx_ref.get_response().get_version() != req_version;
+    fn prepare_protocol_request(&self, stream: &mut Stream, ctx: &mut Context, target: String) {
+        ctx.set_original_head(Some(ctx.get_request().get_method().is_head()));
+        let req_version: &HttpVersion = ctx.get_request().get_version();
+        let version_differs: bool = ctx.get_response().get_version() != req_version;
         let next_version: Option<HttpVersion> = if version_differs {
             Some(req_version.clone())
         } else {
             None
         };
-        let resp: &mut Response = ctx_ref.get_mut_response();
+        let resp: &mut Response = ctx.get_mut_response();
         resp.set_status_code(HttpStatus::Ok.code());
         let stored_reason: &mut String = resp.get_mut_reason_phrase();
         if stored_reason.as_str() != OK {
@@ -1010,22 +996,104 @@ impl CompiledPipeline {
             request_middleware, ..
         } = self;
         if !request_middleware.is_empty() {
-            ctx_ref.clear_route_params();
+            ctx.clear_route_params();
         }
-        ctx_ref.reset_request_attributes();
-        ctx_ref.set_request_target(target);
-        stream_ref.set_closed(false);
-        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
-            InlinePipelinePhase::Route
-        } else {
-            InlinePipelinePhase::RequestMiddleware
-        };
+        ctx.reset_request_attributes();
+        ctx.set_request_target(target);
+        stream.set_closed(false);
+    }
+
+    /// Executes a multiplexed protocol request pipeline synchronously via `ServerHook::try_handle_sync`,
+    /// bypassing [`InlineRequestFuture`] construction completely when every phase finishes synchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - The bound protocol stream.
+    /// - `&mut Context` - The active request context.
+    /// - `String` - The complete original request target.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(InlinePipelinePhase, usize)>` - `None` if the pipeline completed synchronously,
+    ///   or `Some((phase, index))` identifying the first hook requiring async execution.
+    #[inline(always)]
+    pub(crate) fn try_run_protocol_request_sync(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        target: String,
+    ) -> Option<(InlinePipelinePhase, usize)> {
+        self.prepare_protocol_request(stream, ctx, target);
+        let Self {
+            request_middleware,
+            response_middleware,
+            ..
+        } = self;
+        for (idx, hook) in request_middleware.iter().enumerate() {
+            match hook {
+                CompiledHook::Inline { try_sync, .. } => match try_sync(stream, ctx) {
+                    Some(status) if status.is_reject() => return None,
+                    Some(_) => {}
+                    None => return Some((InlinePipelinePhase::RequestMiddleware, idx)),
+                },
+                CompiledHook::Dynamic(_) => {
+                    return Some((InlinePipelinePhase::RequestMiddleware, idx));
+                }
+            }
+        }
+        let path: &str = ctx.request.get_path().as_str();
+        if let Some(hook) = self.resolve_route(&mut ctx.route_params, path) {
+            match hook {
+                CompiledHook::Inline { try_sync, .. } => match try_sync(stream, ctx) {
+                    Some(status) if status.is_reject() => return None,
+                    Some(_) => {}
+                    None => return Some((InlinePipelinePhase::Route, 0)),
+                },
+                CompiledHook::Dynamic(_) => return Some((InlinePipelinePhase::Route, 0)),
+            }
+        }
+        for (idx, hook) in response_middleware.iter().enumerate() {
+            match hook {
+                CompiledHook::Inline { try_sync, .. } => match try_sync(stream, ctx) {
+                    Some(status) if status.is_reject() => return None,
+                    Some(_) => {}
+                    None => return Some((InlinePipelinePhase::ResponseMiddleware, idx)),
+                },
+                CompiledHook::Dynamic(_) => {
+                    return Some((InlinePipelinePhase::ResponseMiddleware, idx));
+                }
+            }
+        }
+        None
+    }
+
+    /// Resumes an already-prepared multiplexed protocol request pipeline from `(phase, index)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - The compiled request pipeline.
+    /// - `RawPtr<Stream>` - Stationary pointer to the bound protocol stream.
+    /// - `RawPtr<Context>` - Stationary pointer to the active request context.
+    /// - `InlinePipelinePhase` - Pipeline phase where async execution must resume.
+    /// - `usize` - Middleware hook index within `phase`.
+    ///
+    /// # Returns
+    ///
+    /// - `InlineRequestFuture<'a>` - Single-slot pinned pipeline future.
+    #[inline(always)]
+    pub(crate) fn run_protocol_request_from<'a>(
+        &'a self,
+        stream: RawPtr<Stream>,
+        ctx: RawPtr<Context>,
+        phase: InlinePipelinePhase,
+        index: usize,
+    ) -> InlineRequestFuture<'a> {
         InlineRequestFuture {
             pipeline: self,
             stream,
             ctx,
-            phase: initial_phase,
-            index: 0,
+            phase,
+            index,
             keep_alive: false,
             check_keep_alive: false,
             state: InlinePollState::Uninit,

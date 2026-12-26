@@ -233,7 +233,7 @@ impl H3DirectState {
         encode_varint(body.len() as u64, wire);
         let head_len: usize = wire.len();
         let total_len: usize = head_len + body.len();
-        if total_len <= H3_WIRE_SLAB_CAPACITY {
+        if total_len <= H3_SINGLE_CHUNK_COALESCE_MAX {
             let chunk: Bytes = {
                 let Self {
                     pending_wire,
@@ -672,6 +672,23 @@ impl H3StreamGuard {
             stream.clear_cached_addrs();
         }
         stream.set_closed(false);
+    }
+
+    /// Swaps the active `wire_slab` inside a bound HTTP/3 `Stream` with `slab`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/3 stream wrapper.
+    /// - `&mut BytesMut` - Connection-shared rolling wire slab.
+    #[inline(always)]
+    pub(crate) fn swap_wire_slab(stream: &mut Stream, slab: &mut BytesMut) {
+        let _: Option<()> = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+            .map(|transport: &mut H3DirectTransport| {
+                mem::swap(transport.state.get_mut_wire_slab(), slab);
+            });
     }
 
     /// Binds an in-place optional HTTP/3 `Stream` slot to a new QUIC send stream without moving `Stream`.

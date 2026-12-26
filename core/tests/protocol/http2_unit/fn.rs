@@ -2785,3 +2785,151 @@ async fn h2_direct_slot_async_panic_slow_finish_and_post_overflow() {
     assert!(srv_task.await.is_ok());
     assert!(!out.is_empty());
 }
+
+struct SyncContinueHook;
+
+impl ServerHook for SyncContinueHook {
+    fn try_handle_sync(_: &mut Stream, _: &mut Context) -> Option<Status> {
+        Some(Status::Continue)
+    }
+
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, _: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+
+struct SyncRejectHook;
+
+impl ServerHook for SyncRejectHook {
+    fn try_handle_sync(_: &mut Stream, _: &mut Context) -> Option<Status> {
+        Some(Status::Reject)
+    }
+
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, _: &mut Context) -> Status {
+        Status::Reject
+    }
+}
+
+struct AsyncOnlyHook;
+
+impl ServerHook for AsyncOnlyHook {
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _: &mut Stream, _: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+
+#[tokio::test]
+async fn try_run_protocol_request_sync_full_coverage() {
+    let conn_cell: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    let mut slot: Option<Stream> = None;
+    let stream: &mut Stream = H2StreamGuard::bind_slot(
+        &mut slot,
+        &conn_cell,
+        1,
+        dummy_peers(),
+        RequestConfig::default(),
+        false,
+    );
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request().set_path("/ok".to_owned());
+    let mut s_all_sync: Server = Server::default();
+    s_all_sync
+        .request_middleware::<SyncContinueHook>()
+        .route::<SyncContinueHook>("/ok")
+        .response_middleware::<SyncContinueHook>();
+    let p_all_sync: CompiledPipeline = CompiledPipeline::from_server(&s_all_sync);
+    assert!(
+        p_all_sync
+            .try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned())
+            .is_none()
+    );
+    ctx.get_mut_request().set_path("/miss".to_owned());
+    assert!(
+        p_all_sync
+            .try_run_protocol_request_sync(stream, &mut ctx, "/miss".to_owned())
+            .is_none()
+    );
+    let mut s_req_rej: Server = Server::default();
+    s_req_rej.request_middleware::<SyncRejectHook>();
+    let p_req_rej: CompiledPipeline = CompiledPipeline::from_server(&s_req_rej);
+    assert!(
+        p_req_rej
+            .try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned())
+            .is_none()
+    );
+    let mut s_req_async: Server = Server::default();
+    s_req_async.request_middleware::<AsyncOnlyHook>();
+    let p_req_async: CompiledPipeline = CompiledPipeline::from_server(&s_req_async);
+    assert!(matches!(
+        p_req_async.try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned()),
+        Some((InlinePipelinePhase::RequestMiddleware, 0))
+    ));
+    let mut s_req_dyn: Server = Server::default();
+    let dyn_h: ServerHookHandler = Hook::default_handler();
+    s_req_dyn.get_mut_request_middleware().push(dyn_h.clone());
+    let p_req_dyn: CompiledPipeline = CompiledPipeline::from_server(&s_req_dyn);
+    assert!(matches!(
+        p_req_dyn.try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned()),
+        Some((InlinePipelinePhase::RequestMiddleware, 0))
+    ));
+    ctx.get_mut_request().set_path("/ok".to_owned());
+    let mut s_route_rej: Server = Server::default();
+    s_route_rej.route::<SyncRejectHook>("/ok");
+    let p_route_rej: CompiledPipeline = CompiledPipeline::from_server(&s_route_rej);
+    assert!(
+        p_route_rej
+            .try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned())
+            .is_none()
+    );
+    let mut s_route_async: Server = Server::default();
+    s_route_async.route::<AsyncOnlyHook>("/ok");
+    let p_route_async: CompiledPipeline = CompiledPipeline::from_server(&s_route_async);
+    assert!(matches!(
+        p_route_async.try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned()),
+        Some((InlinePipelinePhase::Route, 0))
+    ));
+    let mut s_route_dyn: Server = Server::default();
+    s_route_dyn
+        .get_mut_route_matcher()
+        .add("/ok", dyn_h.clone())
+        .unwrap();
+    let p_route_dyn: CompiledPipeline = CompiledPipeline::from_server(&s_route_dyn);
+    assert!(matches!(
+        p_route_dyn.try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned()),
+        Some((InlinePipelinePhase::Route, 0))
+    ));
+    let mut s_resp_rej: Server = Server::default();
+    s_resp_rej.response_middleware::<SyncRejectHook>();
+    let p_resp_rej: CompiledPipeline = CompiledPipeline::from_server(&s_resp_rej);
+    assert!(
+        p_resp_rej
+            .try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned())
+            .is_none()
+    );
+    let mut s_resp_async: Server = Server::default();
+    s_resp_async.response_middleware::<AsyncOnlyHook>();
+    let p_resp_async: CompiledPipeline = CompiledPipeline::from_server(&s_resp_async);
+    assert!(matches!(
+        p_resp_async.try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned()),
+        Some((InlinePipelinePhase::ResponseMiddleware, 0))
+    ));
+    let mut s_resp_dyn: Server = Server::default();
+    s_resp_dyn.get_mut_response_middleware().push(dyn_h);
+    let p_resp_dyn: CompiledPipeline = CompiledPipeline::from_server(&s_resp_dyn);
+    assert!(matches!(
+        p_resp_dyn.try_run_protocol_request_sync(stream, &mut ctx, "/ok".to_owned()),
+        Some((InlinePipelinePhase::ResponseMiddleware, 0))
+    ));
+}

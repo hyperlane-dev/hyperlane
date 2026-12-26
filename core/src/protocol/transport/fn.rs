@@ -57,6 +57,98 @@ pub(crate) fn return_tls_buffer(buf: Vec<u8>) {
         .ok();
 }
 
+/// Maps a `ring` AEAD [`Unspecified`] failure into an [`io::Error`].
+///
+/// # Arguments
+///
+/// - `Unspecified` - Opaque `ring` AEAD error.
+///
+/// # Returns
+///
+/// - `io::Error` - TLS 1.3 AEAD I/O error.
+#[cold]
+#[inline(never)]
+pub(super) fn map_tls_aead_error(_: Unspecified) -> io::Error {
+    io::Error::other(TLS_DECRYPT_FAILED)
+}
+
+/// Builds a one-direction [`Tls13Cipher`] from raw algorithm, key bytes, IV bytes, and sequence number.
+///
+/// # Arguments
+///
+/// - `&'static Algorithm` - The `ring` AEAD algorithm (`AES_128_GCM` or `AES_256_GCM`).
+/// - `&[u8]` - Raw AEAD key bytes.
+/// - `&[u8]` - Raw 12-byte static IV slice.
+/// - `u64` - Initial 64-bit TLS record sequence number.
+///
+/// # Returns
+///
+/// - `io::Result<Tls13Cipher>` - Ready cipher state, or an error if key/IV sizing is invalid.
+#[inline(always)]
+pub(super) fn build_tls13_cipher_raw(
+    alg: &'static Algorithm,
+    key_bytes: &[u8],
+    iv_bytes: &[u8],
+    seq: u64,
+) -> io::Result<Tls13Cipher> {
+    let unbound: UnboundKey =
+        UnboundKey::new(alg, key_bytes).map_err(|_| io::Error::other(TLS_UNSUPPORTED_SECRET))?;
+    let iv: [u8; 12] = iv_bytes
+        .try_into()
+        .map_err(|_| io::Error::other(TLS_UNSUPPORTED_SECRET))?;
+    Ok(Tls13Cipher {
+        key: LessSafeKey::new(unbound),
+        iv,
+        seq,
+    })
+}
+
+/// Converts extracted rustls TLS 1.3 AES-GCM traffic secrets into a zero-alloc [`Tls13Cipher`].
+///
+/// # Arguments
+///
+/// - `u64` - Initial TLS record sequence number.
+/// - `ConnectionTrafficSecrets` - Extracted rustls traffic key and IV.
+///
+/// # Returns
+///
+/// - `io::Result<Tls13Cipher>` - Ready AEAD cipher state, or an unsupported-suite error.
+#[inline(always)]
+pub(super) fn build_tls13_cipher(
+    seq: u64,
+    secret: ConnectionTrafficSecrets,
+) -> io::Result<Tls13Cipher> {
+    match &secret {
+        ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+            build_tls13_cipher_raw(&AES_128_GCM, key.as_ref(), iv.as_ref(), seq)
+        }
+        ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+            build_tls13_cipher_raw(&AES_256_GCM, key.as_ref(), iv.as_ref(), seq)
+        }
+        _ => Err(io::Error::other(TLS_UNSUPPORTED_SECRET)),
+    }
+}
+
+/// Computes the 96-bit TLS 1.3 per-record AEAD nonce (`iv XOR seq_be`) per RFC 8446 §5.3.
+///
+/// # Arguments
+///
+/// - `&[u8; 12]` - Static 96-bit traffic IV.
+/// - `u64` - 64-bit TLS record sequence number.
+///
+/// # Returns
+///
+/// - `Nonce` - Unique `ring` AEAD nonce for this record.
+#[inline(always)]
+pub(super) fn make_tls13_nonce(iv: &[u8; 12], seq: u64) -> Nonce {
+    let mut bytes: [u8; 12] = *iv;
+    let tail: u64 = u64::from_be_bytes([
+        bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+    ]) ^ seq;
+    bytes[4..12].copy_from_slice(&tail.to_be_bytes());
+    Nonce::assume_unique_for_key(bytes)
+}
+
 /// Encodes a pending rustls handshake or control record into `out_buf`, growing up to `max_out`.
 ///
 /// # Arguments
@@ -123,7 +215,7 @@ pub(super) fn grow_incoming_tls_buf(in_buf: &mut Vec<u8>) -> io::Result<()> {
 ///
 /// # Returns
 ///
-/// - `io::Result<bool>` - `Ok(true)` once all available records have been copied.
+/// - `io::Result<bool>` - `Ok(false)` to continue flushing any pending post-handshake tickets.
 #[inline(always)]
 fn drain_handshake_read_traffic(
     mut rt: ReadTraffic<'_, '_, ServerConnectionData>,
@@ -133,10 +225,11 @@ fn drain_handshake_read_traffic(
         let app: AppDataRecord<'_> = rec.map_err(io::Error::other)?;
         plain_buf.extend_from_slice(app.payload);
     }
-    Ok(true)
+    Ok(false)
 }
 
-/// Runs the TLS server handshake over `tcp` using [`UnbufferedServerConnection`] and pooled buffers.
+/// Runs the TLS server handshake over `tcp` using [`UnbufferedServerConnection`] and upgrades
+/// TLS 1.3 AES-GCM sessions to the zero-allocation in-place [`Tls13Direct`] record engine.
 ///
 /// # Arguments
 ///
@@ -145,7 +238,7 @@ fn drain_handshake_read_traffic(
 ///
 /// # Returns
 ///
-/// - `Result<TlsTransport<T>, io::Error>` - The negotiated zero-allocation-write TLS transport.
+/// - `Result<TlsTransport<T>, io::Error>` - The negotiated zero-allocation TLS transport.
 pub(crate) async fn accept_unbuffered_tls<T>(
     config: Arc<rustls::ServerConfig>,
     mut tcp: T,
@@ -153,6 +246,7 @@ pub(crate) async fn accept_unbuffered_tls<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
+    let extract_secrets: bool = config.enable_secret_extraction;
     let mut conn: UnbufferedServerConnection =
         UnbufferedServerConnection::new(config).map_err(io::Error::other)?;
     let mut in_buf: Vec<u8> = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
@@ -160,8 +254,14 @@ where
     let mut out_buf: Vec<u8> = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
     let mut out_len: usize = 0;
     let mut plain_buf: Vec<u8> = Vec::new();
+    let mut peer_closed: bool = false;
     let result: Result<(), io::Error> = loop {
-        let UnbufferedStatus { discard, state } = conn.process_tls_records(&mut in_buf[..in_len]);
+        let input_slice: &mut [u8] = if conn.is_handshaking() || !extract_secrets {
+            &mut in_buf[..in_len]
+        } else {
+            &mut []
+        };
+        let UnbufferedStatus { discard, state } = conn.process_tls_records(input_slice);
         let outcome: Result<bool, io::Error> = match state {
             Ok(ConnectionState::EncodeTlsData(enc)) => {
                 encode_tls_data_into(enc, &mut out_buf, &mut out_len, TLS_MAX_INCOMING_BUFFER * 2)
@@ -205,10 +305,17 @@ where
                 while red.next_record().is_some() {}
                 Ok(false)
             }
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                TLS_HANDSHAKE_CLOSED,
-            )),
+            Ok(_) => {
+                if !plain_buf.is_empty() {
+                    peer_closed = true;
+                    Ok(true)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        TLS_HANDSHAKE_CLOSED,
+                    ))
+                }
+            }
             Err(error) => {
                 let UnbufferedStatus {
                     state: alert_state, ..
@@ -239,12 +346,39 @@ where
     if in_len == 0 {
         return_tls_buffer(mem::take(&mut in_buf));
     }
-    if out_len == 0 {
-        return_tls_buffer(mem::take(&mut out_buf));
-    }
+    return_tls_buffer(mem::take(&mut out_buf));
+    let alpn: Option<Vec<u8>> = conn.alpn_protocol().map(<[u8]>::to_vec);
+    let suite_supported: bool = matches!(
+        conn.negotiated_cipher_suite()
+            .map(|suite: SupportedCipherSuite| suite.suite()),
+        Some(CipherSuite::TLS13_AES_128_GCM_SHA256 | CipherSuite::TLS13_AES_256_GCM_SHA384)
+    );
+    let can_direct: bool = extract_secrets
+        && conn.protocol_version() == Some(ProtocolVersion::TLSv1_3)
+        && suite_supported;
+    let session: TlsSession = if can_direct {
+        let (secrets, kernel): (ExtractedSecrets, KernelConnection<ServerConnectionData>) = conn
+            .dangerous_into_kernel_connection()
+            .map_err(io::Error::other)?;
+        let tx: Tls13Cipher = build_tls13_cipher(secrets.tx.0, secrets.tx.1)?;
+        let rx: Tls13Cipher = build_tls13_cipher(secrets.rx.0, secrets.rx.1)?;
+        TlsSession::Direct(Box::new(Tls13Direct {
+            kernel,
+            tx,
+            rx,
+            tx_limit: TLS13_AES_GCM_TX_LIMIT,
+            alpn,
+        }))
+    } else {
+        TlsSession::Unbuffered(Box::new(conn))
+    };
+    let needs_process: bool = match &session {
+        TlsSession::Direct(_) => in_len > 0,
+        TlsSession::Unbuffered(_) => true,
+    };
     Ok(TlsTransport {
         tcp,
-        conn,
+        session,
         in_buf,
         in_pos: 0,
         in_len,
@@ -253,8 +387,8 @@ where
         out_buf,
         out_pos: 0,
         out_len,
-        peer_closed: false,
+        peer_closed,
         write_closed: false,
-        needs_process: true,
+        needs_process,
     })
 }

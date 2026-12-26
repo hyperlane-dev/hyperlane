@@ -16,6 +16,7 @@ exclude.workspace = true
 http-type = { workspace = true }
 
 http = { workspace = true }
+ring = { workspace = true }
 bytes = { workspace = true }
 quinn = { workspace = true }
 regex = { workspace = true }
