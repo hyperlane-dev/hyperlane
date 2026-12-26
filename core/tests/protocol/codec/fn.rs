@@ -1572,3 +1572,157 @@ fn qpack_response_static_table_shortcuts_full_coverage() {
         assert!(!meta.suppress_body);
     }
 }
+
+#[test]
+fn qpack_static_root_path_and_cached_authority_fast_paths() {
+    let cfg: RequestConfig = RequestConfig::default();
+    let mut req: Request = Request::default();
+    let mut target: String = "/old".to_owned();
+    let mut pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut hn: Vec<u8> = Vec::new();
+    let mut hv: Vec<u8> = Vec::new();
+    let mut cached_auth: String = String::new();
+    let mut blk_auth_then_root: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0x50, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+        0xC1, 0xDD,
+    ];
+    blk_auth_then_root.extend_from_slice(&[
+        0x24, b'h', b'o', b's', b't', 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+    ]);
+    assert!(
+        decode_qpack_request_cached(
+            &blk_auth_then_root,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    assert_eq!(target, "/");
+    assert_eq!(cached_auth, "localhost");
+    assert!(
+        decode_qpack_request_cached(
+            &blk_auth_then_root,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    let mut blk_host_only_cached: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    blk_host_only_cached.extend_from_slice(&[
+        0x24, b'h', b'o', b's', b't', 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+    ]);
+    assert!(
+        decode_qpack_request_cached(
+            &blk_host_only_cached,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    let mut blk_lit_auth_cached: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    blk_lit_auth_cached.extend_from_slice(&[
+        0x27, 0x03, b':', b'a', b'u', b't', b'h', b'o', b'r', b'i', b't', b'y', 0x09, b'l', b'o',
+        b'c', b'a', b'l', b'h', b'o', b's', b't',
+    ]);
+    assert!(
+        decode_qpack_request_cached(
+            &blk_lit_auth_cached,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    let mut blk_lit_auth_other: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    blk_lit_auth_other.extend_from_slice(&[
+        0x27, 0x03, b':', b'a', b'u', b't', b'h', b'o', b'r', b'i', b't', b'y', 0x0A, b'o', b't',
+        b'h', b'e', b'r', b'.', b't', b'e', b's', b't',
+    ]);
+    assert!(
+        decode_qpack_request_cached(
+            &blk_lit_auth_other,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    let blk_missing_auth_and_host: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    assert!(
+        decode_qpack_request_cached(
+            &blk_missing_auth_and_host,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_err()
+    );
+    let blk_dup_root_path: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0x50, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+        0xC1, 0xC1,
+    ];
+    assert!(
+        decode_qpack_request_cached(
+            &blk_dup_root_path,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_err()
+    );
+    let blk_root_after_regular: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0x50, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+        0xDD, 0xC1,
+    ];
+    assert!(
+        decode_qpack_request_cached(
+            &blk_root_after_regular,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_err()
+    );
+    let mut blk_host_mismatch: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x0B, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.',
+        b'o', b'r', b'g',
+    ];
+    blk_host_mismatch.extend_from_slice(&[
+        0x24, b'h', b'o', b's', b't', 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't',
+    ]);
+    assert!(
+        decode_qpack_request_cached(
+            &blk_host_mismatch,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_err()
+    );
+    let mut blk_long_host: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x24, b'h', b'o', b's', b't', 0x7F, 0x03,
+    ];
+    blk_long_host.extend_from_slice(&[b'a'; 130]);
+    assert!(
+        decode_qpack_request_cached(
+            &blk_long_host,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+}

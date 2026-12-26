@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-decompression"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation bypass request body decompression and zip-bomb defense engine for Hyperlane supporting gzip, deflate, Brotli, Zstandard, and chained multi-encoding with streaming byte and expansion-ratio caps, SIMD header validation, frozen HTTP/1.1 wire responses with H2/H3/HEAD fallback, Enforce/Monitor modes, route/method scoping, and 32-stripe atomic telemetry."""
+keywords = ["http", "decompression", "gzip", "zip-bomb", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+brotli = { workspace = true }
+flate2 = { workspace = true }
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }

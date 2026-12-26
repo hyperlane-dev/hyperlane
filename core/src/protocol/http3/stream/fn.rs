@@ -1122,7 +1122,7 @@ pub(super) async fn read_h3_request_headers_fast(
     .map(|(meta, _): (H3DecodedRequestMeta, bool)| meta))
 }
 
-/// Performs one non-blocking stack-buffered poll attempting to decode an HTTP/3 `HEADERS` frame
+/// Performs one non-blocking zero-copy chunk poll attempting to decode an HTTP/3 `HEADERS` frame
 /// (plus an optional single inline `DATA` frame when FIN arrives in the same read).
 ///
 /// # Arguments
@@ -1156,40 +1156,40 @@ fn poll_read_h3_head_fast_step(
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     let max_body_size: usize = config.get_max_body_size();
-    let mut stack_buf: [MaybeUninit<u8>; H3_READ_CHUNK_SIZE] =
-        [const { MaybeUninit::uninit() }; H3_READ_CHUNK_SIZE];
-    let mut filled: usize = 0;
+    let mut chunks: [Bytes; 2] = [Bytes::new(), Bytes::new()];
+    let mut chunk_count: usize = 0;
     let mut fin_seen: bool = false;
-    while filled < H3_READ_CHUNK_SIZE {
-        let mut slice_buf: ReadBuf<'_> = ReadBuf::uninit(&mut stack_buf[filled..]);
-        match Pin::new(&mut *recv).poll_read(cx, &mut slice_buf) {
-            Poll::Ready(Ok(())) => {
-                let delta: usize = slice_buf.filled().len();
-                if delta == 0 {
-                    fin_seen = true;
-                    break;
-                }
-                filled += delta;
+    while chunk_count < chunks.len() {
+        match pin!(recv.read_chunks(&mut chunks[chunk_count..]))
+            .as_mut()
+            .poll(cx)
+        {
+            Poll::Ready(Ok(Some(count))) => {
+                chunk_count += count;
+            }
+            Poll::Ready(Ok(None)) => {
+                fin_seen = true;
+                break;
             }
             Poll::Ready(Err(error)) => {
                 return Poll::Ready(Err(RequestError::Request(error.to_string())));
             }
             Poll::Pending => {
-                if filled == 0 {
+                if chunk_count == 0 {
                     return Poll::Pending;
                 }
                 break;
             }
         }
     }
-    if filled == 0 {
+    if chunk_count == 0 {
         return Poll::Ready(Ok(Some(None)));
     }
-    // SAFETY: `0..filled` bytes in `stack_buf` were initialized by `AsyncRead::poll_read`.
-    let bytes: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&stack_buf, filled) };
-    if let Some((frame_type, type_len)) = decode_varint(bytes)
+    let first_bytes: &[u8] = chunks[0].as_ref();
+    if chunk_count == 1
+        && let Some((frame_type, type_len)) = decode_varint(first_bytes)
         && frame_type == H3_FRAME_HEADERS
-        && let Some((payload_len_u64, len_bytes)) = decode_varint(&bytes[type_len..])
+        && let Some((payload_len_u64, len_bytes)) = decode_varint(&first_bytes[type_len..])
     {
         let payload_len: usize = usize::try_from(payload_len_u64).unwrap_or(usize::MAX);
         if payload_len > H3_MAX_HEADERS_FRAME_LEN {
@@ -1199,9 +1199,9 @@ fn poll_read_h3_head_fast_step(
         }
         let header_start: usize = type_len + len_bytes;
         let frame_end: usize = header_start + payload_len;
-        if frame_end <= filled {
+        if frame_end <= first_bytes.len() {
             let meta: H3DecodedRequestMeta = match decode_qpack_request_cached(
-                &bytes[header_start..frame_end],
+                &first_bytes[header_start..frame_end],
                 config,
                 (request, target, local_pool),
                 (huffman_name, huffman_val),
@@ -1212,10 +1212,10 @@ fn poll_read_h3_head_fast_step(
             };
             let body: &mut Vec<u8> = request.get_mut_body();
             body.clear();
-            if frame_end == filled {
+            let tail: &[u8] = &first_bytes[frame_end..];
+            if tail.is_empty() {
                 return Poll::Ready(Ok(Some(Some((meta, fin_seen)))));
             }
-            let tail: &[u8] = &bytes[frame_end..filled];
             if fin_seen
                 && !meta.expect_continue
                 && let Some((tail_type, tail_type_len)) = decode_varint(tail)
@@ -1250,7 +1250,9 @@ fn poll_read_h3_head_fast_step(
         }
     }
     let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-    buf.extend_from_slice(bytes);
+    for chunk in &chunks[..chunk_count] {
+        buf.extend_from_slice(chunk.as_ref());
+    }
     *read_pos = 0;
     Poll::Ready(Ok(None))
 }

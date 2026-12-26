@@ -498,6 +498,7 @@ jobs:
             "hyperlane-plugin-content-negotiation"
             "hyperlane-plugin-cors"
             "hyperlane-plugin-csrf"
+            "hyperlane-plugin-decompression"
             "hyperlane-plugin-dedup"
             "hyperlane-plugin-early-hints"
             "hyperlane-plugin-env"
