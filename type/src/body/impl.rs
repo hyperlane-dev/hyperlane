@@ -487,26 +487,36 @@ impl MultipartFormData {
             let len: usize = raw_bytes.len();
             let mut pos: usize = 0;
             while pos < len {
-                let pair_end: usize = match find_byte_swar(&raw_bytes[pos..], AND_U8) {
-                    Some(rel) => pos + rel,
-                    None => len,
-                };
-                if pair_end > pos {
-                    let pair_bytes: &[u8] = &raw_bytes[pos..pair_end];
-                    let (raw_key, raw_val): (&str, &str) =
-                        match find_byte_swar(pair_bytes, EQUAL_U8) {
-                            Some(eq_rel) => (
-                                &raw_str[pos..pos + eq_rel],
-                                &raw_str[pos + eq_rel + 1..pair_end],
-                            ),
-                            None => (&raw_str[pos..pair_end], EMPTY_STR),
+                match find_amp_or_eq(&raw_bytes[pos..]) {
+                    Some((rel, delim)) if delim == EQUAL_U8 => {
+                        let eq_pos: usize = pos + rel;
+                        let val_start: usize = eq_pos + 1;
+                        let pair_end: usize = match find_byte_swar(&raw_bytes[val_start..], AND_U8)
+                        {
+                            Some(amp_rel) => val_start + amp_rel,
+                            None => len,
                         };
-                    let key: String = Self::decode_form_component(raw_key);
-                    if !key.is_empty() {
-                        form.insert(key, Self::decode_form_component(raw_val));
+                        if eq_pos > pos {
+                            let key: String = Self::decode_form_component(&raw_str[pos..eq_pos]);
+                            form.insert(
+                                key,
+                                Self::decode_form_component(&raw_str[val_start..pair_end]),
+                            );
+                        }
+                        pos = if pair_end < len { pair_end + 1 } else { len };
+                    }
+                    other => {
+                        let pair_end: usize = match other {
+                            Some((rel, _)) => pos + rel,
+                            None => len,
+                        };
+                        if pair_end > pos {
+                            let key: String = Self::decode_form_component(&raw_str[pos..pair_end]);
+                            form.insert(key, String::new());
+                        }
+                        pos = if pair_end < len { pair_end + 1 } else { len };
                     }
                 }
-                pos = if pair_end < len { pair_end + 1 } else { len };
             }
             return form;
         }

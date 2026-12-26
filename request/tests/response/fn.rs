@@ -261,4 +261,16 @@ fn test_response_from_bytes_parsing_edge_cases_and_helpers() {
     gzip_resp.set_body(compressed);
     gzip_resp.decode_in_place(4096);
     assert_eq!(gzip_resp.bytes(), b"compressed-body");
+
+    let mut edge_wire: Vec<u8> = Vec::new();
+    edge_wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nServer:\r\nDate: caf\xc3\xa9\r\nVary: \xff\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nset-cookie: c=3\r\n\r\n");
+    let edge_resp: HttpResponse = HttpResponse::from_bytes(&edge_wire);
+    assert_eq!(edge_resp.get_header("date"), Some("café"));
+    assert!(edge_resp.get_header("vary").is_none());
+    assert!(edge_resp.get_header("server").is_none());
+    assert_eq!(edge_resp.set_cookies(), vec!["a=1", "b=2", "c=3"]);
+
+    let lower_first_cookie: HttpResponse =
+        HttpResponse::from_bytes(b"HTTP/1.1 200 OK\r\nset-cookie: first=1\r\n\r\n");
+    assert_eq!(lower_first_cookie.set_cookies(), vec!["first=1"]);
 }

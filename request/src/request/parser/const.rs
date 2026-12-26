@@ -148,6 +148,60 @@ pub(crate) const REASON_OK_STR: &str = "OK";
 /// Fast-path HTTP/1.1 `200 OK` status line with CRLF terminator.
 pub(crate) const FAST_HTTP11_200_OK_CRLF: &[u8] = b"HTTP/1.1 200 OK\r\n";
 
+/// Canonical `Content-Type:` response header prefix bytes.
+pub(crate) const RESP_HDR_CONTENT_TYPE: &[u8] = b"Content-Type:";
+
+/// Canonical `Content-Length:` response header prefix bytes.
+pub(crate) const RESP_HDR_CONTENT_LENGTH: &[u8] = b"Content-Length:";
+
+/// Canonical `Connection:` response header prefix bytes.
+pub(crate) const RESP_HDR_CONNECTION: &[u8] = b"Connection:";
+
+/// Canonical `Cache-Control:` response header prefix bytes.
+pub(crate) const RESP_HDR_CACHE_CONTROL: &[u8] = b"Cache-Control:";
+
+/// Canonical `Content-Encoding:` response header prefix bytes.
+pub(crate) const RESP_HDR_CONTENT_ENCODING: &[u8] = b"Content-Encoding:";
+
+/// Canonical `Date:` response header prefix bytes.
+pub(crate) const RESP_HDR_DATE: &[u8] = b"Date:";
+
+/// Canonical `Server:` response header prefix bytes.
+pub(crate) const RESP_HDR_SERVER: &[u8] = b"Server:";
+
+/// Canonical `Set-Cookie:` response header prefix bytes.
+pub(crate) const RESP_HDR_SET_COOKIE: &[u8] = b"Set-Cookie:";
+
+/// Canonical `Transfer-Encoding:` response header prefix bytes.
+pub(crate) const RESP_HDR_TRANSFER_ENCODING: &[u8] = b"Transfer-Encoding:";
+
+/// Canonical `Location:` response header prefix bytes.
+pub(crate) const RESP_HDR_LOCATION: &[u8] = b"Location:";
+
+/// Canonical `Vary:` response header prefix bytes.
+pub(crate) const RESP_HDR_VARY: &[u8] = b"Vary:";
+
+/// Canonical `ETag:` response header prefix bytes.
+pub(crate) const RESP_HDR_ETAG: &[u8] = b"ETag:";
+
+/// Lowercase `content-encoding` response header name.
+pub(crate) const RESP_KEY_CONTENT_ENCODING: &str = "content-encoding";
+
+/// Lowercase `date` response header name.
+pub(crate) const RESP_KEY_DATE: &str = "date";
+
+/// Lowercase `server` response header name.
+pub(crate) const RESP_KEY_SERVER: &str = "server";
+
+/// Lowercase `transfer-encoding` response header name.
+pub(crate) const RESP_KEY_TRANSFER_ENCODING: &str = "transfer-encoding";
+
+/// Lowercase `vary` response header name.
+pub(crate) const RESP_KEY_VARY: &str = "vary";
+
+/// Lowercase `etag` response header name.
+pub(crate) const RESP_KEY_ETAG: &str = "etag";
+
 /// The separator before a chunk extension.
 pub(crate) const CHUNK_EXTENSION_SEPARATOR: u8 = b';';
 

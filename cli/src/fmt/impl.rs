@@ -86,7 +86,6 @@ impl HyperlaneFormatter {
     ) -> io::Result<(usize, Vec<String>)> {
         let mut files: Vec<PathBuf> = Vec::new();
         collect_rs_files(root, &mut files)?;
-        files.sort();
         let scanned: usize = files.len();
         let workers: usize = if scanned >= FMT_PARALLEL_MIN_FILES {
             available_parallelism()
@@ -96,7 +95,7 @@ impl HyperlaneFormatter {
         } else {
             1
         };
-        let changed: Vec<String> = if workers <= 1 {
+        let mut changed: Vec<String> = if workers <= 1 {
             Self::process_attr_file_batch(&files, check)?
         } else {
             let chunk_size: usize = scanned.div_ceil(workers);
@@ -118,6 +117,7 @@ impl HyperlaneFormatter {
             }
             merged
         };
+        changed.sort();
         if check && !changed.is_empty() {
             return Err(io::Error::other(format!(
                 "{ERR_HYPERLANE_ATTR_CHECK_FAILED}: {}",
@@ -139,17 +139,24 @@ impl HyperlaneFormatter {
     /// - `io::Result<Vec<String>>` - List of modified or non-compliant file paths in input order.
     fn process_attr_file_batch(files: &[PathBuf], check: bool) -> io::Result<Vec<String>> {
         let mut changed: Vec<String> = Vec::new();
-        let mut read_buf: String = String::with_capacity(8192);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
         let mut scratch: String = String::new();
         for file_path in files {
-            read_buf.clear();
-            let _: usize = File::open(file_path)?.read_to_string(&mut read_buf)?;
+            raw_buf.clear();
+            let _: usize = File::open(file_path)?.read_to_end(&mut raw_buf)?;
+            let source: &str = if raw_buf.is_ascii() {
+                // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+                unsafe { from_utf8_unchecked(&raw_buf) }
+            } else {
+                from_utf8(&raw_buf)
+                    .map_err(|err: Utf8Error| io::Error::new(ErrorKind::InvalidData, err))?
+            };
             if check {
-                if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
+                if source_needs_hyperlane_attr_format(source, &mut scratch) {
                     changed.push(file_path.display().to_string());
                 }
             } else if let Some((formatted, _)) =
-                try_format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch)
+                try_format_hyperlane_attributes_with_scratch(source, &mut scratch)
             {
                 changed.push(file_path.display().to_string());
                 fs::write(file_path, formatted)?;

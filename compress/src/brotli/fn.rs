@@ -167,11 +167,14 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The compressed bytes, or an empty owned `Vec<u8>` on failure.
-pub(crate) fn encode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Borrowed(BROTLI_EMPTY_STREAM);
     }
-    let mut out: Vec<u8> = Vec::new();
+    let initial_capacity: usize = (data.len() >> 1)
+        .saturating_add(64)
+        .min(buffer_size.max(BROTLI_ENCODE_SCRATCH_LEN));
+    let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
     let _: bool = encode_into(data, &mut out);
     Cow::Owned(out)
 }
@@ -190,11 +193,16 @@ pub(crate) fn encode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The decompressed bytes, or an empty owned `Vec<u8>` on failure.
-pub(crate) fn decode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Owned(Vec::new());
     }
-    let mut out: Vec<u8> = Vec::new();
+    let initial_capacity: usize = data
+        .len()
+        .saturating_mul(4)
+        .min(buffer_size.max(BROTLI_HINT_DIRECT_CAP))
+        .min(MAX_DECOMPRESSED_BYTES);
+    let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
     let ok: bool = BROTLI_WORKSPACE.with(|cell: &RefCell<BrotliWorkspace>| {
         let mut ws: RefMut<'_, BrotliWorkspace> = cell.borrow_mut();
         let BrotliWorkspace {

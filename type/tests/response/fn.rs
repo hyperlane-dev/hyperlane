@@ -994,4 +994,54 @@ fn response_pool_key_reuse_and_identical_value_fast_path() {
             .as_deref(),
         Some("ok")
     );
+    let mut te_cl: Response = Response::default();
+    te_cl.set_header(TRANSFER_ENCODING, CHUNKED);
+    let mut cl_vals: VecDeque<String> = VecDeque::new();
+    cl_vals.push_back("5".to_owned());
+    te_cl
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), cl_vals);
+    te_cl.set_body(b"hello");
+    let te_wire: Vec<u8> = te_cl.build();
+    assert!(String::from_utf8_lossy(&te_wire).contains("transfer-encoding:chunked"));
+    assert!(!te_cl.has_header(CONTENT_LENGTH));
+
+    let mut head_h2: Response = Response::default();
+    head_h2.set_version(HttpVersion::Http2);
+    head_h2.set_header(CONTENT_TYPE, TEXT_PLAIN);
+    let h2_head: Vec<u8> = head_h2.build_head();
+    assert!(h2_head.starts_with(b"HTTP/2 200 OK\r\n"));
+
+    let mut head_h3: Response = Response::default();
+    head_h3.set_version(HttpVersion::Http3);
+    head_h3.set_header(CONTENT_TYPE, TEXT_PLAIN);
+    let h3_head: Vec<u8> = head_h3.build_head();
+    assert!(h3_head.starts_with(b"HTTP/3 200 OK\r\n"));
+
+    let mut head_bad_ver: Response = Response::default();
+    head_bad_ver.set_version(HttpVersion::Unknown("HTTP/1.1\r\nBad".to_owned()));
+    head_bad_ver.set_status_code(HttpStatus::NotFound.code());
+    head_bad_ver
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    let mut bad_val: VecDeque<String> = VecDeque::new();
+    bad_val.push_back("bad\r\nval".to_owned());
+    head_bad_ver
+        .get_mut_headers()
+        .insert("bad name".to_owned(), bad_val.clone());
+    head_bad_ver
+        .get_mut_headers()
+        .insert("x-bad-val".to_owned(), bad_val);
+    head_bad_ver.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    head_bad_ver.set_header(CONTENT_ENCODING, GZIP);
+    let bad_ver_head: Vec<u8> = head_bad_ver.build_head();
+    assert!(bad_ver_head.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+
+    let mut head_valid_unknown: Response = Response::default();
+    head_valid_unknown.set_version(HttpVersion::Unknown("HTTP/1.2".to_owned()));
+    head_valid_unknown.set_header("x-ten-char", "1");
+    head_valid_unknown.set_header("x-twelve-chr", "1");
+    head_valid_unknown.set_header("x-sixteen-chars1", "1");
+    let valid_unknown_head: Vec<u8> = head_valid_unknown.build_head();
+    assert!(valid_unknown_head.starts_with(b"HTTP/1.2 200 OK\r\n"));
 }

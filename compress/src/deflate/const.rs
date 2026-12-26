@@ -15,3 +15,6 @@ pub(crate) const DEFLATE_DEFAULT_LEVEL: u32 = 4;
 
 /// Maximum per-step output buffer growth increment while decompressing raw deflate streams.
 pub(crate) const DEFLATE_MAX_GROW_STEP: usize = 1024 * 1024;
+
+/// Maximum speculative initial capacity when decoding raw deflate payloads.
+pub(crate) const DEFLATE_HINT_DIRECT_CAP: usize = 256 * 1024;

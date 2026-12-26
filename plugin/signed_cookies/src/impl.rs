@@ -1,0 +1,1434 @@
+use super::*;
+
+/// Implements [`Display`] for [`SignedCookiesError`].
+impl Display for SignedCookiesError {
+    /// Formats a human-readable description of this signed-cookies error.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyKeyRing => formatter.write_str(ERR_EMPTY_KEY_RING),
+            Self::DuplicateKeyId(kid) => write!(formatter, "{ERR_DUPLICATE_KEY_ID}{kid}"),
+            Self::InvalidKeyId(kid) => write!(formatter, "{ERR_INVALID_KEY_ID}{kid}"),
+            Self::WeakSecretKey(kid) => write!(formatter, "{ERR_WEAK_SECRET_KEY}{kid}"),
+            Self::ActiveKeyNotFound(kid) => write!(formatter, "{ERR_ACTIVE_KEY_NOT_FOUND}{kid}"),
+            Self::InvalidPath(path) => write!(formatter, "{ERR_INVALID_PATH}{path}"),
+            Self::InvalidCookieName(name) => write!(formatter, "{ERR_INVALID_COOKIE_NAME}{name}"),
+            Self::InvalidCookieValue => formatter.write_str(ERR_INVALID_COOKIE_VALUE),
+            Self::PrefixInvariantViolation(name) => {
+                write!(formatter, "{ERR_PREFIX_INVARIANT}{name}")
+            }
+            Self::AlreadyInitialized => formatter.write_str(ERR_ALREADY_INITIALIZED),
+        }
+    }
+}
+
+/// Implements [`Error`] for [`SignedCookiesError`].
+impl Error for SignedCookiesError {}
+
+/// Helper methods for [`CookieVerifyStatus`].
+impl CookieVerifyStatus {
+    /// Returns the stable machine-readable snake-case status label.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Machine-readable status string.
+    #[inline(always)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Valid => STATUS_VALID,
+            Self::ValidNeedsRotation => STATUS_VALID_NEEDS_ROTATION,
+            Self::Tampered => STATUS_TAMPERED,
+            Self::Expired => STATUS_EXPIRED,
+            Self::UnknownKey => STATUS_UNKNOWN_KEY,
+            Self::Malformed => STATUS_MALFORMED,
+        }
+    }
+}
+
+/// Streaming pure-Rust FIPS 180-4 SHA-256 state methods.
+impl Sha256State {
+    /// Creates a fresh SHA-256 state initialized with FIPS 180-4 IV words.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized SHA-256 state.
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    /// Creates a SHA-256 state starting from a precomputed midstate after `absorbed_bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// - `[u32; 8]` - Precomputed SHA-256 state words.
+    /// - `u64` - Total bytes already absorbed into `midstate`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Streaming SHA-256 state seeded at `midstate`.
+    #[inline(always)]
+    pub(crate) fn from_midstate(midstate: [u32; 8], absorbed_bytes: u64) -> Self {
+        Self {
+            state: midstate,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: absorbed_bytes,
+        }
+    }
+
+    /// Absorbs `data` into the SHA-256 compression state.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Input byte slice.
+    #[inline]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        let Self {
+            state,
+            buf,
+            buf_len,
+            total_bytes,
+        } = self;
+        *total_bytes = total_bytes.wrapping_add(data.len() as u64);
+        let mut offset: usize = 0;
+        if *buf_len > 0 {
+            let need: usize = 64 - *buf_len;
+            if data.len() < need {
+                buf[*buf_len..*buf_len + data.len()].copy_from_slice(data);
+                *buf_len += data.len();
+                return;
+            }
+            buf[*buf_len..64].copy_from_slice(&data[..need]);
+            sha256_compress(state, buf);
+            *buf_len = 0;
+            offset = need;
+        }
+        while offset + 64 <= data.len() {
+            let mut block: [u8; 64] = [0u8; 64];
+            block.copy_from_slice(&data[offset..offset + 64]);
+            sha256_compress(state, &block);
+            offset += 64;
+        }
+        if offset < data.len() {
+            let rem: usize = data.len() - offset;
+            buf[..rem].copy_from_slice(&data[offset..]);
+            *buf_len = rem;
+        }
+    }
+
+    /// Appends FIPS 180-4 padding and bit length, returning the 32-byte digest.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - Final 256-bit SHA-256 digest.
+    #[inline]
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
+        let Self {
+            state,
+            buf,
+            buf_len,
+            total_bytes,
+        } = &mut self;
+        let bit_len: u64 = total_bytes.wrapping_mul(8);
+        buf[*buf_len] = 0x80;
+        *buf_len += 1;
+        if *buf_len > 56 {
+            buf[*buf_len..64].fill(0);
+            sha256_compress(state, buf);
+            buf.fill(0);
+        } else {
+            buf[*buf_len..56].fill(0);
+        }
+        buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress(state, buf);
+        sha256_state_to_bytes(state)
+    }
+}
+
+/// Precomputed HMAC-SHA256 signing methods for [`CompiledSigningKey`].
+impl CompiledSigningKey {
+    /// Computes the HMAC-SHA256 tag over the canonical signed cookie input (`v1.<kid>.<ts>.<name>=<value>`).
+    ///
+    /// Binding the cookie name inside the MAC prevents cross-cookie substitution attacks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - ASCII decimal issuance timestamp (`ts`).
+    /// - `&str` - Cookie name.
+    /// - `&str` - Plain cookie value.
+    ///
+    /// # Returns
+    ///
+    /// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+    #[inline]
+    pub(crate) fn compute_cookie_mac(&self, ts_str: &str, name: &str, value: &str) -> [u8; 32] {
+        let Self {
+            kid,
+            ipad_state,
+            opad_state,
+            ..
+        } = self;
+        let mut inner: Sha256State = Sha256State::from_midstate(*ipad_state, 64);
+        inner.update(ENVELOPE_V1_DOT.as_bytes());
+        inner.update(kid.as_bytes());
+        inner.update(b".");
+        inner.update(ts_str.as_bytes());
+        inner.update(b".");
+        inner.update(name.as_bytes());
+        inner.update(b"=");
+        inner.update(value.as_bytes());
+        let inner_digest: [u8; 32] = inner.finalize();
+        hmac_outer_finalize(*opad_state, &inner_digest)
+    }
+}
+
+/// Constructors and fluent builders for [`SigningKeyConfig`].
+impl SigningKeyConfig {
+    /// Creates a signing key configuration from `kid` and raw `secret` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Key identifier (`[A-Za-z0-9_-]`, `1..=32` bytes).
+    /// - `S` - Secret key material (at least [`MIN_SECRET_KEY_BYTES`] bytes).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Signing key configuration with no per-key max-age override.
+    pub fn from_secret<K, S>(kid: K, secret: S) -> Self
+    where
+        K: Into<String>,
+        S: Into<Vec<u8>>,
+    {
+        Self {
+            kid: kid.into(),
+            secret: secret.into(),
+            max_age_secs: None,
+        }
+    }
+
+    /// Sets an optional per-key maximum signature age in seconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Maximum accepted age in seconds for cookies signed by this key.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated key configuration.
+    pub fn with_max_age_secs(mut self, secs: u64) -> Self {
+        self.set_max_age_secs(Some(secs));
+        self
+    }
+}
+
+/// Default configuration for [`SignedCookiesConfig`].
+impl Default for SignedCookiesConfig {
+    /// Creates an empty [`SignedCookiesConfig`] with secure RFC 6265bis defaults.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration (keys must be added before building an engine).
+    fn default() -> Self {
+        Self {
+            mode: SignedCookiesMode::Enforce,
+            tamper_policy: TamperPolicy::StripTampered,
+            scope: CookieScope::All,
+            prefix_enforcement: PrefixEnforcement::Validate,
+            active_kid: String::new(),
+            keys: Vec::new(),
+            max_age_secs: None,
+            clock_skew_secs: DEFAULT_CLOCK_SKEW_SECS,
+            unwrap_verified_cookies: true,
+            auto_rotate_on_response: true,
+            forward_headers: false,
+            rotation_cookie_attributes: DEFAULT_ROTATION_COOKIE_ATTRS.to_owned(),
+            exclude_paths: Vec::new(),
+            exclude_prefixes: Vec::new(),
+        }
+    }
+}
+
+/// Fluent builder helpers for [`SignedCookiesConfig`].
+impl SignedCookiesConfig {
+    /// Creates a [`SignedCookiesConfig`] initialized with a single active signing key.
+    ///
+    /// # Arguments
+    ///
+    /// - `K` - Active signing key identifier (`kid`).
+    /// - `S` - Active HMAC-SHA256 secret key bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Configuration ready for optional verification keys and policy customization.
+    pub fn with_active_key<K, S>(kid: K, secret: S) -> Self
+    where
+        K: Into<String>,
+        S: Into<Vec<u8>>,
+    {
+        let active_kid: String = kid.into();
+        let key: SigningKeyConfig = SigningKeyConfig::from_secret(active_kid.clone(), secret);
+        let mut cfg: Self = Self::default();
+        cfg.set_active_kid(active_kid);
+        cfg.set_keys(vec![key]);
+        cfg
+    }
+
+    /// Adds a retired or secondary verification key to support zero-downtime key rotation.
+    ///
+    /// # Arguments
+    ///
+    /// - `SigningKeyConfig` - Additional verification key entry.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_verification_key(mut self, key: SigningKeyConfig) -> Self {
+        self.get_mut_keys().push(key);
+        self
+    }
+
+    /// Sets the operating mode (`Enforce` or `Monitor`).
+    ///
+    /// # Arguments
+    ///
+    /// - `SignedCookiesMode` - Desired operating mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_mode(mut self, mode: SignedCookiesMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+
+    /// Sets the handling policy applied when governed cookies fail verification.
+    ///
+    /// # Arguments
+    ///
+    /// - `TamperPolicy` - Desired tamper handling policy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_tamper_policy(mut self, policy: TamperPolicy) -> Self {
+        self.set_tamper_policy(policy);
+        self
+    }
+
+    /// Sets the cookie selection scope (`All`, `AllowList`, `DenyList`, or `Prefixes`).
+    ///
+    /// # Arguments
+    ///
+    /// - `CookieScope` - Cookie governance scope.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_scope(mut self, scope: CookieScope) -> Self {
+        self.set_scope(scope);
+        self
+    }
+
+    /// Sets the RFC 6265bis `__Host-` / `__Secure-` prefix invariant enforcement policy.
+    ///
+    /// # Arguments
+    ///
+    /// - `PrefixEnforcement` - Desired prefix enforcement policy.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_prefix_enforcement(mut self, enforcement: PrefixEnforcement) -> Self {
+        self.set_prefix_enforcement(enforcement);
+        self
+    }
+
+    /// Sets the optional global maximum signature age in seconds.
+    ///
+    /// # Arguments
+    ///
+    /// - `Option<u64>` - Maximum age in seconds, or `None` to disable expiration checks.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_age_secs(mut self, max_age_secs: Option<u64>) -> Self {
+        self.set_max_age_secs(max_age_secs);
+        self
+    }
+
+    /// Sets the clock-skew leeway in seconds applied during timestamp verification.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Clock-skew tolerance in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_clock_skew_secs(mut self, secs: u64) -> Self {
+        self.set_clock_skew_secs(secs);
+        self
+    }
+
+    /// Controls whether verified governed cookies are unwrapped into plain values in the forwarded `Cookie` header.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to replace signed envelopes with plain verified values for downstream handlers.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_unwrap_verified_cookies(mut self, unwrap: bool) -> Self {
+        self.set_unwrap_verified_cookies(unwrap);
+        self
+    }
+
+    /// Controls whether cookies verified under a retired key are transparently re-signed on the response.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to enable transparent response key rotation.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_auto_rotate_on_response(mut self, rotate: bool) -> Self {
+        self.set_auto_rotate_on_response(rotate);
+        self
+    }
+
+    /// Controls whether `X-Signed-Cookies-Verified` and `X-Signed-Cookies-Rotated` headers are forwarded.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - `true` to forward diagnostic verification headers.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_forward_headers(mut self, forward: bool) -> Self {
+        self.set_forward_headers(forward);
+        self
+    }
+
+    /// Sets the default `Set-Cookie` attributes applied when re-signing a rotated cookie on the response.
+    ///
+    /// # Arguments
+    ///
+    /// - `A` - Semicolon-separated attribute string (e.g. `"Path=/; Secure; HttpOnly; SameSite=Lax"`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_rotation_cookie_attributes<A>(mut self, attrs: A) -> Self
+    where
+        A: Into<String>,
+    {
+        self.set_rotation_cookie_attributes(attrs.into());
+        self
+    }
+
+    /// Adds an exact request path bypassed without cookie verification or signing.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Exact route path beginning with `/`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exclude_path<P>(mut self, path: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_exclude_paths().push(path.into());
+        self
+    }
+
+    /// Adds a segment-bounded request path prefix bypassed without cookie verification or signing.
+    ///
+    /// # Arguments
+    ///
+    /// - `P` - Path prefix beginning with `/`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exclude_prefix<P>(mut self, prefix: P) -> Self
+    where
+        P: Into<String>,
+    {
+        self.get_mut_exclude_prefixes().push(prefix.into());
+        self
+    }
+}
+
+/// Helper accessors on [`SignedCookiesReport`].
+impl SignedCookiesReport {
+    /// Looks up a verified plain cookie value by exact `name`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cookie name to look up.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&str>` - Verified plain cookie value, or `None` if absent or rejected.
+    #[inline]
+    pub fn verified_value(&self, name: &str) -> Option<&str> {
+        self.get_verified()
+            .iter()
+            .find(|item: &&VerifiedCookie| item.get_name().as_str() == name)
+            .map(|item: &VerifiedCookie| item.get_value().as_str())
+    }
+}
+
+/// Core signing, verification, key-rotation, and middleware execution methods for [`SignedCookiesEngine`].
+impl SignedCookiesEngine {
+    /// Compiles and validates a [`SignedCookiesConfig`] into an immutable [`SignedCookiesEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// - `SignedCookiesConfig` - Declarative signed-cookies configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, SignedCookiesError>` - Compiled engine or configuration validation error.
+    pub fn new(config: SignedCookiesConfig) -> Result<Self, SignedCookiesError> {
+        let SignedCookiesConfig {
+            mode,
+            tamper_policy,
+            scope,
+            prefix_enforcement,
+            active_kid,
+            keys,
+            max_age_secs,
+            clock_skew_secs,
+            unwrap_verified_cookies,
+            auto_rotate_on_response,
+            forward_headers,
+            rotation_cookie_attributes,
+            exclude_paths: raw_exclude_paths,
+            exclude_prefixes: raw_exclude_prefixes,
+        } = config;
+        if keys.is_empty() {
+            return Err(SignedCookiesError::EmptyKeyRing);
+        }
+        let mut compiled_keys: Vec<CompiledSigningKey> = Vec::with_capacity(keys.len());
+        let mut seen_kids: HashMapXxHash3_64<String, usize> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        for key_cfg in keys {
+            let SigningKeyConfig {
+                kid,
+                secret,
+                max_age_secs: key_max_age_secs,
+            } = key_cfg;
+            if !is_valid_kid(kid.as_str()) {
+                return Err(SignedCookiesError::InvalidKeyId(kid));
+            }
+            if secret.len() < MIN_SECRET_KEY_BYTES {
+                return Err(SignedCookiesError::WeakSecretKey(kid));
+            }
+            if seen_kids.contains_key(kid.as_str()) {
+                return Err(SignedCookiesError::DuplicateKeyId(kid));
+            }
+            let idx: usize = compiled_keys.len();
+            seen_kids.insert(kid.clone(), idx);
+            compiled_keys.push(compile_signing_key(kid, &secret, key_max_age_secs));
+        }
+        let Some(&active_index) = seen_kids.get(active_kid.as_str()) else {
+            return Err(SignedCookiesError::ActiveKeyNotFound(active_kid));
+        };
+        let mut exclude_paths: Vec<String> = Vec::with_capacity(raw_exclude_paths.len());
+        for raw_path in raw_exclude_paths {
+            if !raw_path.starts_with('/') {
+                return Err(SignedCookiesError::InvalidPath(raw_path));
+            }
+            exclude_paths.push(raw_path);
+        }
+        let mut exclude_prefixes: Vec<String> = Vec::with_capacity(raw_exclude_prefixes.len());
+        for raw_prefix in raw_exclude_prefixes {
+            exclude_prefixes.push(normalize_route_prefix(&raw_prefix)?);
+        }
+        let key_index_map: Option<HashMapXxHash3_64<String, usize>> =
+            if compiled_keys.len() > KEY_MAP_THRESHOLD {
+                Some(seen_kids)
+            } else {
+                None
+            };
+        let telemetry: Box<[SignedCookiesTelemetryStripe; TELEMETRY_STRIPES]> =
+            Box::new(from_fn(|_: usize| SignedCookiesTelemetryStripe::default()));
+        let inner: SignedCookiesEngineInner = SignedCookiesEngineInner {
+            mode,
+            tamper_policy,
+            scope,
+            prefix_enforcement,
+            active_index,
+            keys: compiled_keys.into_boxed_slice(),
+            key_index_map,
+            max_age_secs,
+            clock_skew_secs,
+            unwrap_verified_cookies,
+            auto_rotate_on_response,
+            forward_headers,
+            rotation_cookie_attributes,
+            exclude_paths: exclude_paths.into_boxed_slice(),
+            exclude_prefixes: exclude_prefixes.into_boxed_slice(),
+            telemetry,
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Borrows the shared compiled engine inner state.
+    ///
+    /// # Returns
+    ///
+    /// - `&SignedCookiesEngineInner` - Immutable compiled state.
+    #[inline(always)]
+    fn inner_ref(&self) -> &SignedCookiesEngineInner {
+        let Self { inner } = self;
+        inner.as_ref()
+    }
+
+    /// Reports whether `path` is excluded from signed-cookie verification and signing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming HTTP request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `path` matches an exact excluded path or segment-bounded prefix.
+    #[inline]
+    pub fn is_path_excluded(&self, path: &str) -> bool {
+        let inner: &SignedCookiesEngineInner = self.inner_ref();
+        if inner
+            .exclude_paths
+            .iter()
+            .any(|exempt: &String| exempt.as_str() == path)
+        {
+            return true;
+        }
+        inner
+            .exclude_prefixes
+            .iter()
+            .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+    }
+
+    /// Reports whether `cookie_name` is governed by the configured [`CookieScope`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cookie name to test.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when `cookie_name` must be signed and verified.
+    #[inline]
+    pub fn is_cookie_governed(&self, cookie_name: &str) -> bool {
+        match &self.inner_ref().scope {
+            CookieScope::All => true,
+            CookieScope::AllowList(allowed) => allowed
+                .iter()
+                .any(|item: &String| item.as_str() == cookie_name),
+            CookieScope::DenyList(denied) => !denied
+                .iter()
+                .any(|item: &String| item.as_str() == cookie_name),
+            CookieScope::Prefixes(prefixes) => prefixes
+                .iter()
+                .any(|prefix: &String| cookie_name.starts_with(prefix.as_str())),
+        }
+    }
+
+    /// Looks up a compiled key and its key-ring index by `kid`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Key identifier extracted from a signed envelope.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<(usize, &CompiledSigningKey)>` - Key index and compiled midstate key, or `None`.
+    #[inline(always)]
+    fn find_key(&self, kid: &str) -> Option<(usize, &CompiledSigningKey)> {
+        let inner: &SignedCookiesEngineInner = self.inner_ref();
+        if let Some(ref map) = inner.key_index_map {
+            let idx: usize = *map.get(kid)?;
+            return Some((idx, &inner.keys[idx]));
+        }
+        for (idx, key) in inner.keys.iter().enumerate() {
+            if key.kid.as_str() == kid {
+                return Some((idx, key));
+            }
+        }
+        None
+    }
+
+    /// Signs a cookie `(name, value)` with the active key at the current Unix timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Valid RFC 6265 cookie name.
+    /// - `&str` - Valid RFC 6265 cookie value.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, SignedCookiesError>` - Signed envelope `v1.<kid>.<ts>.<value>.<sig>`.
+    #[inline]
+    pub fn sign_cookie_value(&self, name: &str, value: &str) -> Result<String, SignedCookiesError> {
+        self.sign_cookie_value_at(name, value, current_unix_secs())
+    }
+
+    /// Signs a cookie `(name, value)` with the active key at an explicit Unix timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Valid RFC 6265 cookie name.
+    /// - `&str` - Valid RFC 6265 cookie value.
+    /// - `u64` - Issuance Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, SignedCookiesError>` - Signed envelope `v1.<kid>.<ts>.<value>.<sig>`.
+    pub fn sign_cookie_value_at(
+        &self,
+        name: &str,
+        value: &str,
+        now_unix: u64,
+    ) -> Result<String, SignedCookiesError> {
+        if !is_valid_cookie_name(name) {
+            return Err(SignedCookiesError::InvalidCookieName(name.to_owned()));
+        }
+        if !is_valid_cookie_value(value) {
+            return Err(SignedCookiesError::InvalidCookieValue);
+        }
+        Ok(self.sign_verified_cookie_unchecked(name, value, now_unix))
+    }
+
+    /// Formats a signed cookie envelope for an already-validated `(name, value)` pair at `now_unix`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Valid RFC 6265 cookie name.
+    /// - `&str` - Valid RFC 6265 cookie value.
+    /// - `u64` - Issuance Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - Signed envelope `v1.<kid>.<ts>.<value>.<sig>`.
+    fn sign_verified_cookie_unchecked(&self, name: &str, value: &str, now_unix: u64) -> String {
+        let inner: &SignedCookiesEngineInner = self.inner_ref();
+        let active_key: &CompiledSigningKey = &inner.keys[inner.active_index];
+        let mut ts_buf: [u8; 20] = [0u8; 20];
+        let ts_str: &str = format_u64_stack(now_unix, &mut ts_buf);
+        let mac: [u8; 32] = active_key.compute_cookie_mac(ts_str, name, value);
+        let mut sig_buf: [MaybeUninit<u8>; HMAC_B64URL_LEN] =
+            [const { MaybeUninit::uninit() }; HMAC_B64URL_LEN];
+        let sig_str: &str = base64url_encode_32_into(&mac, &mut sig_buf);
+        let total_len: usize = ENVELOPE_V1_DOT.len()
+            + active_key.kid.len()
+            + 1
+            + ts_str.len()
+            + 1
+            + value.len()
+            + 1
+            + HMAC_B64URL_LEN;
+        let mut out: String = String::with_capacity(total_len);
+        out.push_str(ENVELOPE_V1_DOT);
+        out.push_str(active_key.kid.as_str());
+        out.push('.');
+        out.push_str(ts_str);
+        out.push('.');
+        out.push_str(value);
+        out.push('.');
+        out.push_str(sig_str);
+        out
+    }
+
+    /// Verifies a signed cookie `(name, signed_value)` at the current Unix timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cookie name.
+    /// - `&str` - Signed cookie envelope `v1.<kid>.<ts>.<value>.<sig>`.
+    ///
+    /// # Returns
+    ///
+    /// - `CookieVerifyResult` - Verified cookie payload and metadata, or failure status.
+    #[inline]
+    pub fn verify_cookie_value(&self, name: &str, signed_value: &str) -> CookieVerifyResult {
+        self.verify_cookie_value_at(name, signed_value, current_unix_secs())
+    }
+
+    /// Verifies a signed cookie `(name, signed_value)` at an explicit Unix timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Cookie name.
+    /// - `&str` - Signed cookie envelope `v1.<kid>.<ts>.<value>.<sig>`.
+    /// - `u64` - Reference Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `CookieVerifyResult` - Verified cookie payload and metadata, or failure status.
+    pub fn verify_cookie_value_at(
+        &self,
+        name: &str,
+        signed_value: &str,
+        now_unix: u64,
+    ) -> CookieVerifyResult {
+        let Some((kid, ts_str, issued_at, plain_value, sig_b64url)) =
+            parse_signed_envelope(signed_value)
+        else {
+            return Err(CookieVerifyStatus::Malformed);
+        };
+        let Some((key_idx, key)) = self.find_key(kid) else {
+            return Err(CookieVerifyStatus::UnknownKey);
+        };
+        let expected_mac: [u8; 32] = key.compute_cookie_mac(ts_str, name, plain_value);
+        let mut expected_buf: [MaybeUninit<u8>; HMAC_B64URL_LEN] =
+            [const { MaybeUninit::uninit() }; HMAC_B64URL_LEN];
+        let expected_b64: &str = base64url_encode_32_into(&expected_mac, &mut expected_buf);
+        if !constant_time_eq(expected_b64.as_bytes(), sig_b64url.as_bytes()) {
+            return Err(CookieVerifyStatus::Tampered);
+        }
+        let inner: &SignedCookiesEngineInner = self.inner_ref();
+        let effective_max_age: Option<u64> = key.max_age_secs.or(inner.max_age_secs);
+        if let Some(max_age) = effective_max_age {
+            let max_issued: u64 = now_unix.saturating_add(inner.clock_skew_secs);
+            let expires_at: u64 = issued_at
+                .saturating_add(max_age)
+                .saturating_add(inner.clock_skew_secs);
+            if issued_at > max_issued || now_unix > expires_at {
+                return Err(CookieVerifyStatus::Expired);
+            }
+        }
+        let rotation_needed: bool = key_idx != inner.active_index;
+        Ok(VerifiedCookie {
+            name: name.to_owned(),
+            value: plain_value.to_owned(),
+            kid: kid.to_owned(),
+            issued_at,
+            rotation_needed,
+        })
+    }
+
+    /// Signs a raw `Set-Cookie` header value with the active key, enforcing RFC 6265bis prefix invariants.
+    ///
+    /// Already-signed cookies matching the active key are passed through without double-signing.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Set-Cookie` header value (`name=value; Path=/; ...`).
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, SignedCookiesError>` - Signed `Set-Cookie` header value or validation error.
+    pub fn sign_set_cookie_header(
+        &self,
+        raw_set_cookie: &str,
+    ) -> Result<String, SignedCookiesError> {
+        self.sign_set_cookie_header_at(raw_set_cookie, current_unix_secs())
+    }
+
+    /// Signs a raw `Set-Cookie` header value at an explicit Unix timestamp.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Set-Cookie` header value (`name=value; Path=/; ...`).
+    /// - `u64` - Issuance Unix epoch timestamp in seconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<String, SignedCookiesError>` - Signed `Set-Cookie` header value or validation error.
+    pub fn sign_set_cookie_header_at(
+        &self,
+        raw_set_cookie: &str,
+        now_unix: u64,
+    ) -> Result<String, SignedCookiesError> {
+        let raw_bytes: &[u8] = raw_set_cookie.as_bytes();
+        let (pair_slice, attrs_tail): (&str, &str) = match find_semicolon(raw_bytes) {
+            Some(semi_pos) => (&raw_set_cookie[..semi_pos], &raw_set_cookie[semi_pos..]),
+            None => (raw_set_cookie, ""),
+        };
+        let Some((raw_name, raw_value)) = pair_slice.split_once('=') else {
+            return Err(SignedCookiesError::InvalidCookieValue);
+        };
+        let name: &str = raw_name.trim();
+        let value: &str = raw_value.trim();
+        if !is_valid_cookie_name(name) {
+            return Err(SignedCookiesError::InvalidCookieName(name.to_owned()));
+        }
+        let inner: &SignedCookiesEngineInner = self.inner_ref();
+        let final_attrs: String =
+            enforce_prefix_invariants(name, attrs_tail, inner.prefix_enforcement)?;
+        if value.is_empty() {
+            let mut cleared: String = String::with_capacity(name.len() + 1 + final_attrs.len());
+            cleared.push_str(name);
+            cleared.push('=');
+            cleared.push_str(final_attrs.as_str());
+            return Ok(cleared);
+        }
+        let signed_value: String = if let Ok(verified) =
+            self.verify_cookie_value_at(name, value, now_unix)
+            && !verified.get_rotation_needed()
+        {
+            value.to_owned()
+        } else {
+            self.sign_cookie_value_at(name, value, now_unix)?
+        };
+        let mut out: String =
+            String::with_capacity(name.len() + 1 + signed_value.len() + final_attrs.len());
+        out.push_str(name);
+        out.push('=');
+        out.push_str(signed_value.as_str());
+        out.push_str(final_attrs.as_str());
+        Ok(out)
+    }
+
+    /// Evaluates incoming request `Cookie` headers, updates headers/attributes, and returns whether to continue.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when request processing should continue; `false` when `Reject400` in `Enforce` mode triggered.
+    pub fn verify_request(&self, ctx: &mut Context) -> bool {
+        let inner: &SignedCookiesEngineInner = self.inner_ref();
+        let stripe: &SignedCookiesTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+        let path: &str = ctx.get_request().get_path().as_str();
+        if self.is_path_excluded(path) {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let raw_cookies: Vec<String> = match ctx.get_request().get_headers().get(COOKIE) {
+            Some(values) if !values.is_empty() => values.iter().cloned().collect(),
+            _ => {
+                stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        };
+        let now_unix: u64 = current_unix_secs();
+        let mut verified: Vec<VerifiedCookie> = Vec::new();
+        let mut rejected: Vec<RejectedCookie> = Vec::new();
+        let mut kept_pairs: Vec<(String, String)> = Vec::new();
+        let mut has_rotation_needed: bool = false;
+        let mut parsed_count: usize = 0;
+        let mut header_mutated: bool = false;
+        let mut verified_inc: u64 = 0;
+        let mut tampered_inc: u64 = 0;
+        let mut expired_inc: u64 = 0;
+        for header_val in &raw_cookies {
+            let scan_limit: usize =
+                header_val.floor_char_boundary(header_val.len().min(MAX_COOKIE_HEADER_BYTES));
+            let bounded: &str = &header_val[..scan_limit];
+            let bounded_bytes: &[u8] = bounded.as_bytes();
+            let mut pos: usize = 0;
+            while pos < scan_limit && parsed_count < MAX_COOKIES_PER_REQUEST {
+                let (eq_opt, pair_end): (Option<usize>, usize) =
+                    match find_semi_or_eq(&bounded_bytes[pos..]) {
+                        Some((rel, b'=')) => {
+                            let eq_pos: usize = pos + rel;
+                            let end: usize = match find_semicolon(&bounded_bytes[eq_pos + 1..]) {
+                                Some(semi_rel) => eq_pos + 1 + semi_rel,
+                                None => scan_limit,
+                            };
+                            (Some(eq_pos), end)
+                        }
+                        Some((rel, _)) => (None, pos + rel),
+                        None => (None, scan_limit),
+                    };
+                let next_pos: usize = if pair_end < scan_limit {
+                    pair_end + 1
+                } else {
+                    scan_limit
+                };
+                if let Some(eq_pos) = eq_opt {
+                    let name: &str = bounded[pos..eq_pos].trim();
+                    let raw_val: &str = bounded[eq_pos + 1..pair_end].trim();
+                    if is_valid_cookie_name(name) {
+                        parsed_count += 1;
+                        if !self.is_cookie_governed(name) {
+                            kept_pairs.push((name.to_owned(), raw_val.to_owned()));
+                        } else {
+                            match self.verify_cookie_value_at(name, raw_val, now_unix) {
+                                Ok(item) => {
+                                    verified_inc += 1;
+                                    if item.get_rotation_needed() {
+                                        has_rotation_needed = true;
+                                    }
+                                    if inner.unwrap_verified_cookies
+                                        && inner.mode == SignedCookiesMode::Enforce
+                                    {
+                                        kept_pairs.push((
+                                            item.get_name().clone(),
+                                            item.get_value().clone(),
+                                        ));
+                                        header_mutated = true;
+                                    } else {
+                                        kept_pairs.push((name.to_owned(), raw_val.to_owned()));
+                                    }
+                                    verified.push(item);
+                                }
+                                Err(status) => {
+                                    if status == CookieVerifyStatus::Expired {
+                                        expired_inc += 1;
+                                    } else {
+                                        tampered_inc += 1;
+                                    }
+                                    rejected.push(RejectedCookie {
+                                        name: name.to_owned(),
+                                        status,
+                                    });
+                                    if inner.mode == SignedCookiesMode::Enforce
+                                        && inner.tamper_policy == TamperPolicy::StripTampered
+                                    {
+                                        header_mutated = true;
+                                    } else {
+                                        kept_pairs.push((name.to_owned(), raw_val.to_owned()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = next_pos;
+            }
+        }
+        if verified_inc > 0 {
+            stripe.verified.fetch_add(verified_inc, Ordering::Relaxed);
+        }
+        if tampered_inc > 0 {
+            stripe.tampered.fetch_add(tampered_inc, Ordering::Relaxed);
+        }
+        if expired_inc > 0 {
+            stripe.expired.fetch_add(expired_inc, Ordering::Relaxed);
+        }
+        let should_reject: bool = !rejected.is_empty()
+            && inner.mode == SignedCookiesMode::Enforce
+            && inner.tamper_policy == TamperPolicy::Reject400;
+        if header_mutated && !should_reject {
+            let headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
+            if kept_pairs.is_empty() {
+                headers.remove(COOKIE);
+            } else {
+                let mut rebuilt: String = String::new();
+                for (idx, (k, v)) in kept_pairs.iter().enumerate() {
+                    if idx > 0 {
+                        rebuilt.push_str(COOKIE_PAIR_SEP);
+                    }
+                    rebuilt.push_str(k.as_str());
+                    rebuilt.push('=');
+                    rebuilt.push_str(v.as_str());
+                }
+                let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+                values.push_back(rebuilt);
+                headers.insert(COOKIE.to_owned(), values);
+            }
+        }
+        if inner.forward_headers && !verified.is_empty() {
+            let mut verified_names: String = String::new();
+            let mut rotated_names: String = String::new();
+            for item in &verified {
+                if !verified_names.is_empty() {
+                    verified_names.push(',');
+                }
+                verified_names.push_str(item.get_name().as_str());
+                if item.get_rotation_needed() {
+                    if !rotated_names.is_empty() {
+                        rotated_names.push(',');
+                    }
+                    rotated_names.push_str(item.get_name().as_str());
+                }
+            }
+            let headers: &mut RequestHeaders = ctx.get_mut_request().get_mut_headers();
+            let mut v_deque: VecDeque<String> = VecDeque::with_capacity(1);
+            v_deque.push_back(verified_names);
+            headers.insert(HEADER_SIGNED_COOKIES_VERIFIED.to_owned(), v_deque);
+            if !rotated_names.is_empty() {
+                let mut r_deque: VecDeque<String> = VecDeque::with_capacity(1);
+                r_deque.push_back(rotated_names);
+                headers.insert(HEADER_SIGNED_COOKIES_ROTATED.to_owned(), r_deque);
+            }
+        }
+        let report: SignedCookiesReport = SignedCookiesReport {
+            verified,
+            rejected,
+            has_rotation_needed,
+        };
+        ctx.set_attribute(ATTR_SIGNED_COOKIES_REPORT, report);
+        !should_reject
+    }
+
+    /// Signs outgoing governed `Set-Cookie` headers and transparently rotates retired-key cookies onto the active key.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Total number of outgoing cookies signed or rotated.
+    pub fn sign_response(&self, ctx: &mut Context) -> usize {
+        let inner: &SignedCookiesEngineInner = self.inner_ref();
+        let path: &str = ctx.get_request().get_path().as_str();
+        if self.is_path_excluded(path) {
+            return 0;
+        }
+        let rotation_report: Option<SignedCookiesReport> =
+            if inner.auto_rotate_on_response && inner.mode == SignedCookiesMode::Enforce {
+                ctx.try_get_attribute::<SignedCookiesReport, _>(ATTR_SIGNED_COOKIES_REPORT)
+                    .filter(|r: &SignedCookiesReport| r.get_has_rotation_needed())
+            } else {
+                None
+            };
+        let existing_set_cookies: Vec<String> = {
+            let mut collected: Vec<String> = Vec::new();
+            for (name, values) in ctx.get_response().get_headers() {
+                if name.eq_ignore_ascii_case(SET_COOKIE) {
+                    collected.extend(values.iter().cloned());
+                }
+            }
+            collected
+        };
+        if existing_set_cookies.is_empty() && rotation_report.is_none() {
+            return 0;
+        }
+        let now_unix: u64 = current_unix_secs();
+        let stripe: &SignedCookiesTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+        let mut emitted_names: Vec<String> = Vec::with_capacity(existing_set_cookies.len());
+        let mut updated_headers: Vec<String> = Vec::with_capacity(existing_set_cookies.len() + 2);
+        let mut signed_count: usize = 0;
+        let mut rotated_count: usize = 0;
+        for raw_sc in &existing_set_cookies {
+            let pair_part: &str = match find_semicolon(raw_sc.as_bytes()) {
+                Some(idx) => &raw_sc[..idx],
+                None => raw_sc.as_str(),
+            };
+            let cookie_name_opt: Option<&str> = pair_part
+                .split_once('=')
+                .map(|(n, _): (&str, &str)| n.trim());
+            if let Some(cookie_name) = cookie_name_opt {
+                emitted_names.push(cookie_name.to_owned());
+                if inner.mode == SignedCookiesMode::Enforce
+                    && self.is_cookie_governed(cookie_name)
+                    && let Ok(signed) = self.sign_set_cookie_header_at(raw_sc, now_unix)
+                {
+                    updated_headers.push(signed);
+                    signed_count += 1;
+                    continue;
+                }
+            }
+            updated_headers.push(raw_sc.clone());
+        }
+        if let Some(report) = rotation_report {
+            for item in report.get_verified() {
+                if !item.get_rotation_needed() {
+                    continue;
+                }
+                let name: &str = item.get_name().as_str();
+                if emitted_names
+                    .iter()
+                    .any(|emitted: &String| emitted.as_str() == name)
+                {
+                    continue;
+                }
+                let signed_val: String =
+                    self.sign_verified_cookie_unchecked(name, item.get_value().as_str(), now_unix);
+                let attrs_prefix: String = if inner.rotation_cookie_attributes.is_empty() {
+                    String::new()
+                } else {
+                    format!("{COOKIE_PAIR_SEP}{}", inner.rotation_cookie_attributes)
+                };
+                let final_attrs: String = harden_prefix_attrs(name, attrs_prefix.as_str());
+                let mut sc_line: String =
+                    String::with_capacity(name.len() + 1 + signed_val.len() + final_attrs.len());
+                sc_line.push_str(name);
+                sc_line.push('=');
+                sc_line.push_str(signed_val.as_str());
+                sc_line.push_str(final_attrs.as_str());
+                updated_headers.push(sc_line);
+                rotated_count += 1;
+            }
+        }
+        if signed_count > 0 || rotated_count > 0 {
+            ctx.get_mut_response()
+                .get_mut_headers()
+                .retain(|k: &String, _: &mut VecDeque<String>| !k.eq_ignore_ascii_case(SET_COOKIE));
+            for line in updated_headers {
+                ctx.get_mut_response().add_header(SET_COOKIE, line);
+            }
+            if signed_count > 0 {
+                stripe
+                    .signed
+                    .fetch_add(signed_count as u64, Ordering::Relaxed);
+            }
+            if rotated_count > 0 {
+                stripe
+                    .rotated
+                    .fetch_add(rotated_count as u64, Ordering::Relaxed);
+            }
+        }
+        signed_count + rotated_count
+    }
+
+    /// Emits the frozen `400 Bad Request` JSON wire response onto `stream` and mirrors it in `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client transport stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), ResponseError>` - Transport write result.
+    pub(crate) async fn send_rejection(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+    ) -> Result<(), ResponseError> {
+        ctx.get_mut_response()
+            .set_status_code(HttpStatus::BadRequest.code())
+            .set_header(CONTENT_TYPE, JSON_CONTENT_TYPE)
+            .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
+            .set_body(BODY_400_JSON);
+        stream.try_send(FROZEN_400_WIRE).await
+    }
+
+    /// Aggregates all 32 atomic telemetry stripes into a point-in-time [`SignedCookiesMetricsSnapshot`].
+    ///
+    /// # Returns
+    ///
+    /// - `SignedCookiesMetricsSnapshot` - Aggregated counters across all worker stripes.
+    pub fn metrics(&self) -> SignedCookiesMetricsSnapshot {
+        let mut snap: SignedCookiesMetricsSnapshot = SignedCookiesMetricsSnapshot::default();
+        for stripe in self.inner_ref().telemetry.iter() {
+            snap.verified += stripe.verified.load(Ordering::Relaxed);
+            snap.signed += stripe.signed.load(Ordering::Relaxed);
+            snap.rotated += stripe.rotated.load(Ordering::Relaxed);
+            snap.tampered += stripe.tampered.load(Ordering::Relaxed);
+            snap.expired += stripe.expired.load(Ordering::Relaxed);
+            snap.skipped += stripe.skipped.load(Ordering::Relaxed);
+        }
+        snap
+    }
+
+    /// Resets all 32 atomic telemetry stripes back to zero.
+    pub fn reset_metrics(&self) {
+        for stripe in self.inner_ref().telemetry.iter() {
+            stripe.verified.store(0, Ordering::Relaxed);
+            stripe.signed.store(0, Ordering::Relaxed);
+            stripe.rotated.store(0, Ordering::Relaxed);
+            stripe.tampered.store(0, Ordering::Relaxed);
+            stripe.expired.store(0, Ordering::Relaxed);
+            stripe.skipped.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Process-wide lifecycle controller for [`SignedCookiesPlugin`].
+impl SignedCookiesPlugin {
+    /// Initializes the global [`SignedCookiesEngine`] installed into [`SignedCookiesRequestHook`] and [`SignedCookiesResponseHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `SignedCookiesConfig` - Declarative signed-cookies configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<SignedCookiesEngine, SignedCookiesError>` - Installed engine handle or error.
+    pub fn init(config: SignedCookiesConfig) -> Result<SignedCookiesEngine, SignedCookiesError> {
+        let engine: SignedCookiesEngine = SignedCookiesEngine::new(config)?;
+        Self::init_with_engine(engine.clone())?;
+        Ok(engine)
+    }
+
+    /// Installs a pre-built [`SignedCookiesEngine`] into the global plugin hook state.
+    ///
+    /// # Arguments
+    ///
+    /// - `SignedCookiesEngine` - Compiled signed-cookies engine.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), SignedCookiesError>` - `Ok(())` on first initialization, or `AlreadyInitialized`.
+    pub fn init_with_engine(engine: SignedCookiesEngine) -> Result<(), SignedCookiesError> {
+        GLOBAL_SIGNED_COOKIES_ENGINE
+            .set(engine)
+            .map_err(|_| SignedCookiesError::AlreadyInitialized)
+    }
+
+    /// Reports whether the global [`SignedCookiesEngine`] has been initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` after [`SignedCookiesPlugin::init`] succeeds.
+    #[inline(always)]
+    pub fn is_initialized() -> bool {
+        GLOBAL_SIGNED_COOKIES_ENGINE.get().is_some()
+    }
+
+    /// Returns a cloned handle to the globally installed [`SignedCookiesEngine`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<SignedCookiesEngine>` - Cloned engine handle, or `None`.
+    #[inline(always)]
+    pub fn engine() -> Option<SignedCookiesEngine> {
+        GLOBAL_SIGNED_COOKIES_ENGINE.get().cloned()
+    }
+
+    /// Returns the aggregated telemetry snapshot of the globally installed engine, if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<SignedCookiesMetricsSnapshot>` - Telemetry snapshot, or `None`.
+    pub fn metrics() -> Option<SignedCookiesMetricsSnapshot> {
+        GLOBAL_SIGNED_COOKIES_ENGINE
+            .get()
+            .map(SignedCookiesEngine::metrics)
+    }
+
+    /// Extracts the [`SignedCookiesReport`] attached to `ctx`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<SignedCookiesReport>` - Cloned verification report, or `None`.
+    pub fn get_report(ctx: &Context) -> Option<SignedCookiesReport> {
+        ctx.try_get_attribute(ATTR_SIGNED_COOKIES_REPORT)
+    }
+}
+
+/// Implements [`ServerHook`] for [`SignedCookiesRequestHook`] with a zero-future synchronous fast path.
+impl ServerHook for SignedCookiesRequestHook {
+    /// Verifies signed cookies synchronously without allocating a future whenever the request continues.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when allowed, or `None` to defer `400` wire emission to `handle`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(engine) = GLOBAL_SIGNED_COOKIES_ENGINE.get() else {
+            return Some(Status::Continue);
+        };
+        if engine.verify_request(ctx) {
+            Some(Status::Continue)
+        } else {
+            None
+        }
+    }
+
+    /// Constructs [`SignedCookiesRequestHook`] for async rejection wire delivery.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Emits the frozen `400 Bad Request` response when `try_handle_sync` deferred a rejected request.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` after sending `400`, or `Status::Continue` if uninitialized.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(engine) = GLOBAL_SIGNED_COOKIES_ENGINE.get() else {
+            return Status::Continue;
+        };
+        let _: Result<(), ResponseError> = engine.send_rejection(stream, ctx).await;
+        Status::Reject
+    }
+}
+
+/// Implements [`ServerHook`] for [`SignedCookiesResponseHook`] with a zero-future synchronous fast path.
+impl ServerHook for SignedCookiesResponseHook {
+    /// Signs outgoing governed `Set-Cookie` headers and emits transparently rotated cookies synchronously.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)` with zero future allocation.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if let Some(engine) = GLOBAL_SIGNED_COOKIES_ENGINE.get() {
+            let _: usize = engine.sign_response(ctx);
+        }
+        Some(Status::Continue)
+    }
+
+    /// Constructs [`SignedCookiesResponseHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Fallback async handler mirroring [`Self::try_handle_sync`].
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        if let Some(engine) = GLOBAL_SIGNED_COOKIES_ENGINE.get() {
+            let _: usize = engine.sign_response(ctx);
+        }
+        Status::Continue
+    }
+}

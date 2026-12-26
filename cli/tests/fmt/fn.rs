@@ -264,6 +264,8 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
         let file_path: PathBuf = parallel_dir.join(format!("mod_{idx:02}.rs"));
         let content: String = if idx == 9 {
             "#[methods( get , post )]\npub fn hit() {}\n".to_owned()
+        } else if idx == 10 {
+            "pub fn utf8_ok() { let label: &str = \"café\"; let _: &str = label; }\n".to_owned()
         } else {
             format!("pub fn clean_{idx}() {{ let v: usize = {idx}; let _: usize = v; }}\n")
         };
@@ -280,5 +282,11 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
         HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&parallel_dir, true).unwrap();
     assert_eq!(re_scanned, 18);
     assert!(re_changed.is_empty());
+    let invalid_utf8_path: PathBuf = parallel_dir.join("invalid_utf8.rs");
+    fs::write(&invalid_utf8_path, [0xffu8, 0xfeu8]).unwrap();
+    assert!(
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&invalid_utf8_path, true)
+            .is_err()
+    );
     drop(fs::remove_dir_all(&parallel_dir));
 }

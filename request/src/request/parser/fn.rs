@@ -947,6 +947,53 @@ pub(crate) fn parse_response_headers(
     Ok(Some((framing, redirect)))
 }
 
+/// Matches common canonical Title-Case HTTP response header prefixes in `O(1)` without scanning or lowercasing.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw HTTP response header line without CRLF.
+///
+/// # Returns
+///
+/// - `Option<(&'static str, usize)>` - Canonical lowercase header name and colon offset when matched.
+#[inline(always)]
+pub(crate) fn match_fast_resp_header(line: &[u8]) -> Option<(&'static str, usize)> {
+    match *line.first()? {
+        b'C' => {
+            if line.starts_with(RESP_HDR_CONTENT_TYPE) {
+                Some((CONTENT_TYPE, 12))
+            } else if line.starts_with(RESP_HDR_CONTENT_LENGTH) {
+                Some((CONTENT_LENGTH, 14))
+            } else if line.starts_with(RESP_HDR_CONNECTION) {
+                Some((CONNECTION, 10))
+            } else if line.starts_with(RESP_HDR_CACHE_CONTROL) {
+                Some((REQ_HDR_CACHE_CONTROL, 13))
+            } else if line.starts_with(RESP_HDR_CONTENT_ENCODING) {
+                Some((RESP_KEY_CONTENT_ENCODING, 16))
+            } else {
+                None
+            }
+        }
+        b'S' => {
+            if line.starts_with(RESP_HDR_SERVER) {
+                Some((RESP_KEY_SERVER, 6))
+            } else if line.starts_with(RESP_HDR_SET_COOKIE) {
+                Some((SET_COOKIE, 10))
+            } else {
+                None
+            }
+        }
+        b'D' if line.starts_with(RESP_HDR_DATE) => Some((RESP_KEY_DATE, 4)),
+        b'T' if line.starts_with(RESP_HDR_TRANSFER_ENCODING) => {
+            Some((RESP_KEY_TRANSFER_ENCODING, 17))
+        }
+        b'L' if line.starts_with(RESP_HDR_LOCATION) => Some((LOCATION, 8)),
+        b'V' if line.starts_with(RESP_HDR_VARY) => Some((RESP_KEY_VARY, 4)),
+        b'E' if line.starts_with(RESP_HDR_ETAG) => Some((RESP_KEY_ETAG, 4)),
+        _ => None,
+    }
+}
+
 /// Scans an HTTP/1 response header line for `:`, validating RFC 9110 tchar bytes and lowercasing into `lower_buf`.
 ///
 /// Uses a 16-byte SIMD (NEON/SSE2) fast path for `[A-Za-z0-9_-]` prefixes directly into uninitialized
@@ -1172,8 +1219,15 @@ pub(crate) fn parse_final_response_head(
         if line.is_empty() {
             break;
         }
-        let (separator, has_upper): (usize, bool) =
-            scan_resp_header_name_lower(line, &mut lower_buf)?;
+        let (separator, has_upper, fast_key): (usize, bool, Option<&'static str>) =
+            match match_fast_resp_header(line) {
+                Some((key, colon_pos)) => (colon_pos, false, Some(key)),
+                None => {
+                    let (colon_pos, upper): (usize, bool) =
+                        scan_resp_header_name_lower(line, &mut lower_buf)?;
+                    (colon_pos, upper, None)
+                }
+            };
         let name: &[u8] = &line[..separator];
         let raw_value: &[u8] = &line[separator + 1..];
         let Some(is_ascii_val) = validate_header_value_ascii(raw_value) else {
@@ -1181,9 +1235,19 @@ pub(crate) fn parse_final_response_head(
         };
         let trimmed_value: &[u8] = raw_value.trim_ascii();
         if separator <= STACK_RESP_HEADER_KEY_LIMIT {
-            // SAFETY: `scan_resp_header_name_lower` initialized every byte in `0..separator`.
-            let lower_name: &[u8] =
-                unsafe { slice::from_raw_parts(lower_buf.as_ptr().cast::<u8>(), separator) };
+            let lower_key: &str = match fast_key {
+                Some(key) => key,
+                None => {
+                    // SAFETY: `scan_resp_header_name_lower` initialized `0..separator` with lowercase ASCII bytes.
+                    unsafe {
+                        from_utf8_unchecked(slice::from_raw_parts(
+                            lower_buf.as_ptr().cast::<u8>(),
+                            separator,
+                        ))
+                    }
+                }
+            };
+            let lower_name: &[u8] = lower_key.as_bytes();
             match separator {
                 14 if !is_head && lower_name == cl_name => {
                     if cl_raw.is_some() {
@@ -1229,8 +1293,6 @@ pub(crate) fn parse_final_response_head(
                     from_utf8(trimmed_value).ok()
                 };
                 if let Some(val_str) = val_opt {
-                    // SAFETY: Every byte in `lower_name` came from `HEADER_NAME_LOWER_TABLE` (ASCII < 0x80).
-                    let lower_key: &str = unsafe { from_utf8_unchecked(lower_name) };
                     if separator == SET_COOKIE.len()
                         && lower_key == SET_COOKIE
                         && let Some(existing) = headers.get_mut(SET_COOKIE)

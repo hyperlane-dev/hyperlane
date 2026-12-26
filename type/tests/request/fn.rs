@@ -1282,4 +1282,16 @@ fn lowercase_fast_headers_and_pool_key_reuse() {
         req.try_get_header_front(USER_AGENT).as_deref(),
         Some("agent/1")
     );
+    assert!(req.has_header("content-Type"));
+    assert_eq!(req.try_get_content_type().as_deref(), Some("text/plain"));
+    assert!(!req.is_multipart_form_data());
+    let mut upper_ct: VecDeque<String> = VecDeque::new();
+    upper_ct.push_back("TEXT/HTML; charset=utf-8".to_owned());
+    req.get_mut_headers()
+        .insert(CONTENT_TYPE.to_owned(), upper_ct);
+    assert_eq!(req.try_get_content_type().as_deref(), Some("text/html"));
+    let mut mp_ct: VecDeque<String> = VecDeque::new();
+    mp_ct.push_back("multipart/form-data".to_owned());
+    req.get_mut_headers().insert(CONTENT_TYPE.to_owned(), mp_ct);
+    assert!(req.is_multipart_form_data());
 }

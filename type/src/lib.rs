@@ -45,7 +45,11 @@ pub use {
 
 pub use {http_compress::*, http_constant::*, serde_json, tokio};
 
-pub(crate) use {chunked::fill_chunked_body, request::find_byte_swar, response::DIGITS_200};
+pub(crate) use {
+    chunked::fill_chunked_body,
+    request::{find_amp_or_eq, find_byte_swar},
+    response::DIGITS_200,
+};
 
 use std::{
     any::Any,

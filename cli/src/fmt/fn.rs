@@ -377,23 +377,26 @@ pub(crate) fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Resul
     for entry_res in fs::read_dir(path)? {
         let entry: DirEntry = entry_res?;
         let file_type: FileType = entry.file_type()?;
-        let child: PathBuf = entry.path();
         let is_dir: bool = if file_type.is_symlink() {
-            child.is_dir()
+            entry.path().is_dir()
         } else {
             file_type.is_dir()
         };
         if is_dir {
-            if entry
-                .file_name()
+            let name: OsString = entry.file_name();
+            if name
                 .to_str()
-                .is_some_and(|name: &str| FMT_SKIP_DIRS.contains(&name))
+                .is_some_and(|dir_name: &str| FMT_SKIP_DIRS.contains(&dir_name))
             {
                 continue;
             }
-            collect_rs_files(&child, out)?;
-        } else if child.extension().and_then(OsStr::to_str) == Some(FMT_EXT_RS) {
-            out.push(child);
+            collect_rs_files(&entry.path(), out)?;
+        } else if entry
+            .file_name()
+            .as_encoded_bytes()
+            .ends_with(FMT_EXT_RS_SUFFIX)
+        {
+            out.push(entry.path());
         }
     }
     Ok(())

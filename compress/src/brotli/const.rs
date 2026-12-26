@@ -24,3 +24,6 @@ pub(crate) const BROTLI_ENCODE_SCRATCH_LEN: usize = 32_768;
 
 /// Stack scratch buffer size used when streaming decoded Brotli output.
 pub(crate) const BROTLI_DECODE_SCRATCH_LEN: usize = 32_768;
+
+/// Maximum speculative initial capacity when decoding Brotli payloads.
+pub(crate) const BROTLI_HINT_DIRECT_CAP: usize = 256 * 1024;

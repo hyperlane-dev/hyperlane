@@ -16,6 +16,9 @@ pub(crate) const FMT_ARG_DOUBLE_DASH: &str = "--";
 /// Dry-run verification flag forwarded to rustfmt.
 pub(crate) const FMT_ARG_CHECK: &str = "--check";
 
+/// Rust source file suffix bytes used to filter directory entries before `PathBuf` allocation.
+pub(crate) const FMT_EXT_RS_SUFFIX: &[u8] = b".rs";
+
 /// Rust source file extension scanned for Hyperlane attribute formatting.
 pub(crate) const FMT_EXT_RS: &str = "rs";
 

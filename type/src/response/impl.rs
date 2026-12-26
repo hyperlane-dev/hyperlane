@@ -1354,24 +1354,22 @@ impl Response {
             || status_code == HttpStatus::NoContent.code()
             || status_code == HttpStatus::ResetContent.code()
             || status_code == HttpStatus::NotModified.code();
-        if INCLUDE_BODY && !POPULATE_HEADERS && !is_bodyless {
-            let out_base: usize = out.len();
-            let est_reserve: usize =
-                self.get_headers().len() * B_64 + B_128 + self.get_body().len();
-            if out.capacity() - out_base < est_reserve {
-                out.reserve(est_reserve);
-            }
-            self.write_status_line_into(out, status_code, is_default_ok);
+        if INCLUDE_BODY && !is_bodyless {
             let mut has_connection: bool = false;
             let mut has_content_type: bool = false;
             let mut is_event_stream: bool = false;
             let mut has_transfer_encoding: bool = false;
             let mut compress_type: Option<Compress> = None;
             let mut saw_content_length: bool = false;
+            let mut has_non_canonical_cl: bool = false;
+            let mut headers_wire_len: usize = 0;
             for (name, values) in self.get_headers() {
                 let name_len: usize = name.len();
                 if name_len == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
                     saw_content_length = true;
+                    if name != CONTENT_LENGTH {
+                        has_non_canonical_cl = true;
+                    }
                     continue;
                 }
                 if values.is_empty() {
@@ -1411,7 +1409,7 @@ impl Response {
                 }
                 for header_value in values.iter() {
                     if Self::is_valid_header_value(header_value) {
-                        Self::push_header(out, name, header_value);
+                        headers_wire_len += name_len + 1 + header_value.len() + HTTP_BR.len();
                     }
                 }
             }
@@ -1422,7 +1420,8 @@ impl Response {
                     {
                         for header_value in values.iter() {
                             if Self::is_valid_header_value(header_value) {
-                                Self::push_header(out, name, header_value);
+                                headers_wire_len +=
+                                    name.len() + 1 + header_value.len() + HTTP_BR.len();
                             }
                         }
                     }
@@ -1436,41 +1435,97 @@ impl Response {
                 let _: bool = encoding.encode_into(self.get_body(), &mut buf);
                 compressed_body = Some(buf);
             }
+            let body_len: usize = compressed_body
+                .as_ref()
+                .map_or_else(|| self.get_body().len(), Vec::len);
             let body: &[u8] = compressed_body
                 .as_deref()
                 .unwrap_or_else(|| self.get_body().as_slice());
-            let mut extra_len: usize = HTTP_BR.len() + body.len();
-            if !has_connection {
-                extra_len += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
-            }
-            if !has_content_type {
-                extra_len += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
-            }
             let emit_cl: bool = !has_transfer_encoding && !is_event_stream;
             let mut cl_digits: [u8; B_20] = [0; B_20];
-            let rendered_cl: &[u8] = if emit_cl && !body.is_empty() {
-                render_length(body.len(), &mut cl_digits).as_bytes()
+            let rendered_cl_str: &str = if emit_cl {
+                if body_len == 0 {
+                    ZERO_STR
+                } else {
+                    render_length(body_len, &mut cl_digits)
+                }
             } else {
-                &[]
+                EMPTY_STR
             };
+            let rendered_cl: &[u8] = rendered_cl_str.as_bytes();
+            let fast_status_line: Option<&[u8]> = if is_default_ok {
+                match self.get_version() {
+                    HttpVersion::Http1_1 => Some(FAST_HTTP11_200_LINE),
+                    HttpVersion::Http2 => Some(FAST_HTTP2_200_LINE),
+                    HttpVersion::Http3 => Some(FAST_HTTP3_200_LINE),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let mut status_code_digits: [u8; B_20] = [0; B_20];
+            let (status_ver, status_code_bytes, status_phrase, status_line_len): (
+                &[u8],
+                &[u8],
+                &[u8],
+                usize,
+            ) = if let Some(line) = fast_status_line {
+                (&[], &[], &[], line.len())
+            } else {
+                let raw_version: &str = self.get_version().as_str();
+                let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
+                    || Self::is_valid_http_version(raw_version)
+                {
+                    raw_version
+                } else {
+                    HTTP_VERSION_1_1
+                };
+                let code_bytes: &[u8] =
+                    render_length(status_code, &mut status_code_digits).as_bytes();
+                let phrase_bytes: &[u8] = self.get_reason_phrase().as_bytes();
+                (
+                    version_str.as_bytes(),
+                    code_bytes,
+                    phrase_bytes,
+                    version_str.len()
+                        + 1
+                        + code_bytes.len()
+                        + 1
+                        + phrase_bytes.len()
+                        + HTTP_BR.len(),
+                )
+            };
+            let mut total_size: usize =
+                status_line_len + headers_wire_len + HTTP_BR.len() + body_len;
             if emit_cl {
-                extra_len += if body.is_empty() {
+                total_size += if body_len == 0 {
                     FAST_CONTENT_LENGTH_ZERO_LINE.len()
                 } else {
                     FAST_CONTENT_LENGTH_PREFIX.len() + rendered_cl.len() + HTTP_BR.len()
                 };
             }
-            let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, extra_len);
-            // SAFETY: `writer` reserved exact `extra_len` bytes matching the sum of all writes.
+            if !has_connection {
+                total_size += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+            }
+            if !has_content_type {
+                total_size += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+            }
+            let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total_size);
+            // SAFETY: `writer` reserved exact `total_size` bytes matching the sum of every write below.
             unsafe {
-                if !has_connection {
-                    writer.write_bytes_unchecked(FAST_CONNECTION_KEEP_ALIVE_LINE);
-                }
-                if !has_content_type {
-                    writer.write_bytes_unchecked(FAST_DEFAULT_CONTENT_TYPE_LINE);
+                if let Some(line) = fast_status_line {
+                    writer.write_bytes_unchecked(line);
+                } else {
+                    writer.write_bytes_unchecked(status_ver);
+                    writer.write_byte_unchecked(b' ');
+                    writer.write_bytes_unchecked(status_code_bytes);
+                    writer.write_byte_unchecked(b' ');
+                    writer.write_bytes_unchecked(status_phrase);
+                    writer.write_byte_unchecked(b'\r');
+                    writer.write_byte_unchecked(b'\n');
                 }
                 if emit_cl {
-                    if body.is_empty() {
+                    if body_len == 0 {
                         writer.write_bytes_unchecked(FAST_CONTENT_LENGTH_ZERO_LINE);
                     } else {
                         writer.write_bytes_unchecked(FAST_CONTENT_LENGTH_PREFIX);
@@ -1478,6 +1533,35 @@ impl Response {
                         writer.write_byte_unchecked(b'\r');
                         writer.write_byte_unchecked(b'\n');
                     }
+                }
+                for (name, values) in self.get_headers() {
+                    let name_len: usize = name.len();
+                    let is_cl: bool = name_len == CONTENT_LENGTH.len()
+                        && name.eq_ignore_ascii_case(CONTENT_LENGTH);
+                    if is_cl && !(is_event_stream && !has_transfer_encoding) {
+                        continue;
+                    }
+                    if values.is_empty() {
+                        continue;
+                    }
+                    if !is_cl && !Self::is_valid_header_name(name) {
+                        continue;
+                    }
+                    for header_value in values.iter() {
+                        if Self::is_valid_header_value(header_value) {
+                            writer.write_bytes_unchecked(name.as_bytes());
+                            writer.write_byte_unchecked(COLON_U8);
+                            writer.write_bytes_unchecked(header_value.as_bytes());
+                            writer.write_byte_unchecked(b'\r');
+                            writer.write_byte_unchecked(b'\n');
+                        }
+                    }
+                }
+                if !has_connection {
+                    writer.write_bytes_unchecked(FAST_CONNECTION_KEEP_ALIVE_LINE);
+                }
+                if !has_content_type {
+                    writer.write_bytes_unchecked(FAST_DEFAULT_CONTENT_TYPE_LINE);
                 }
                 writer.write_byte_unchecked(b'\r');
                 writer.write_byte_unchecked(b'\n');
@@ -1487,22 +1571,82 @@ impl Response {
             if let Some(buf) = compressed_body {
                 return_compress_buffer(buf);
             }
+            if POPULATE_HEADERS {
+                if has_transfer_encoding && saw_content_length {
+                    self.get_mut_headers()
+                        .retain(|name: &String, _: &mut VecDeque<String>| {
+                            !name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                        });
+                } else if emit_cl && has_non_canonical_cl {
+                    self.get_mut_headers()
+                        .retain(|name: &String, _: &mut VecDeque<String>| {
+                            name == CONTENT_LENGTH || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                        });
+                }
+                let needs_default_insert: bool = !has_connection || (!has_content_type || emit_cl);
+                if needs_default_insert {
+                    let headers: &mut ResponseHeaders = self.get_mut_headers();
+                    let default_ct: &str = default_content_type();
+                    let mut pending: [Option<(&str, &str)>; 3] = [None, None, None];
+                    let mut pending_len: usize = 0;
+                    if !has_connection {
+                        pending[pending_len] = Some((CONNECTION, KEEP_ALIVE));
+                        pending_len += 1;
+                    }
+                    if !has_content_type {
+                        pending[pending_len] = Some((CONTENT_TYPE, default_ct));
+                        pending_len += 1;
+                    }
+                    if emit_cl {
+                        if let Some(existing) = headers.get_mut(CONTENT_LENGTH) {
+                            Self::write_single_header_value(existing, rendered_cl_str);
+                        } else {
+                            pending[pending_len] = Some((CONTENT_LENGTH, rendered_cl_str));
+                            pending_len += 1;
+                        }
+                    }
+                    if pending_len > 0 {
+                        HEADER_ENTRY_POOL.with(
+                            |pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
+                                let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> =
+                                    pool.borrow_mut();
+                                for (key, value) in pending.into_iter().take(pending_len).flatten()
+                                {
+                                    let key_bytes: &[u8] = key.as_bytes();
+                                    let mut matched_key: bool = false;
+                                    let (mut name, mut values): (String, VecDeque<String>) =
+                                        if let Some(pos) = pool.iter().rposition(
+                                            |entry: &(String, VecDeque<String>)| {
+                                                entry.0.as_bytes() == key_bytes
+                                            },
+                                        ) {
+                                            matched_key = true;
+                                            pool.swap_remove(pos)
+                                        } else {
+                                            pool.pop().unwrap_or_else(|| {
+                                                (String::new(), VecDeque::with_capacity(1))
+                                            })
+                                        };
+                                    if !matched_key {
+                                        name.clear();
+                                        name.push_str(key);
+                                    }
+                                    Self::write_single_header_value(&mut values, value);
+                                    headers.insert(name, values);
+                                }
+                            },
+                        );
+                    }
+                }
+            }
             return;
         }
         let mut has_connection: bool = false;
         let mut has_content_type: bool = false;
         let mut is_event_stream: bool = false;
-        let mut has_transfer_encoding: bool = false;
-        let mut has_non_canonical_cl: bool = false;
         let mut compress_type: Option<Compress> = None;
         let mut existing_headers_bytes: usize = 0;
         for (name, values) in self.get_headers() {
-            if name.len() == 14
-                && name != CONTENT_LENGTH
-                && name.eq_ignore_ascii_case(CONTENT_LENGTH)
-            {
-                has_non_canonical_cl = true;
-            }
             if values.is_empty() {
                 continue;
             }
@@ -1529,80 +1673,36 @@ impl Response {
                         .back()
                         .map(|value: &String| value.parse::<Compress>().unwrap_or_default());
                 }
-                17 if name.eq_ignore_ascii_case(TRANSFER_ENCODING) => {
-                    has_transfer_encoding = true;
-                }
                 _ => {}
             }
         }
-        let mut compressed_body: Option<Vec<u8>> = None;
         let mut emit_content_length: Option<usize> = None;
-        let body: &[u8] = if POPULATE_HEADERS {
+        if POPULATE_HEADERS {
             if !has_connection {
                 self.set_header_without_check(CONNECTION, KEEP_ALIVE);
             }
-            match status_code {
-                100..=199 | 204 | 205 | 304 => {
-                    self.clear_framing_headers();
-                    if status_code == HttpStatus::ResetContent.code() {
-                        self.set_header_without_check(CONTENT_LENGTH, ZERO_STR);
-                    }
-                    &[]
+            if is_bodyless {
+                self.clear_framing_headers();
+                if status_code == HttpStatus::ResetContent.code() {
+                    self.set_header_without_check(CONTENT_LENGTH, ZERO_STR);
                 }
-                _ => {
-                    if !has_content_type {
-                        self.set_header_without_check(CONTENT_TYPE, default_content_type());
-                    }
-                    if INCLUDE_BODY {
-                        if let Some(encoding) = compress_type
-                            && !encoding.is_unknown()
-                        {
-                            let mut buf: Vec<u8> = take_compress_buffer();
-                            let _: bool = encoding.encode_into(self.get_body(), &mut buf);
-                            compressed_body = Some(buf);
-                        }
-                        if has_transfer_encoding {
-                            self.get_mut_headers().retain(
-                                |name: &String, _: &mut VecDeque<String>| {
-                                    !name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                                },
-                            );
-                        } else if !is_event_stream {
-                            if has_non_canonical_cl {
-                                self.get_mut_headers().retain(
-                                    |name: &String, _: &mut VecDeque<String>| {
-                                        name == CONTENT_LENGTH
-                                            || !name.eq_ignore_ascii_case(CONTENT_LENGTH)
-                                    },
-                                );
-                            }
-                            let body_len: usize = compressed_body
-                                .as_ref()
-                                .map_or_else(|| self.get_body().len(), Vec::len);
-                            self.set_wire_content_length(body_len);
-                        }
-                        compressed_body
-                            .as_deref()
-                            .unwrap_or_else(|| self.get_body().as_slice())
-                    } else {
-                        self.clear_framing_headers();
-                        let body_len: usize = self.get_body().len();
-                        if body_len != 0
-                            && !is_event_stream
-                            && !compress_type
-                                .is_some_and(|encoding: Compress| !encoding.is_unknown())
-                        {
-                            self.set_wire_content_length(body_len);
-                        }
-                        &[]
-                    }
+            } else {
+                if !has_content_type {
+                    self.set_header_without_check(CONTENT_TYPE, default_content_type());
+                }
+                self.clear_framing_headers();
+                let body_len: usize = self.get_body().len();
+                if body_len != 0
+                    && !is_event_stream
+                    && !compress_type.is_some_and(|encoding: Compress| !encoding.is_unknown())
+                {
+                    self.set_wire_content_length(body_len);
                 }
             }
         } else if is_bodyless {
             if status_code == HttpStatus::ResetContent.code() {
                 emit_content_length = Some(0);
             }
-            &[]
         } else {
             let body_len: usize = self.get_body().len();
             if body_len != 0
@@ -1611,41 +1711,25 @@ impl Response {
             {
                 emit_content_length = Some(body_len);
             }
-            &[]
-        };
-        let extra_default_bytes: usize = if POPULATE_HEADERS {
-            let mut extra: usize = 0;
-            if !has_connection {
-                extra += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
-            }
-            if !is_bodyless && !has_content_type {
-                extra += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
-            }
-            if status_code == HttpStatus::ResetContent.code() {
-                extra += FAST_CONTENT_LENGTH_ZERO_LINE.len();
-            } else if !is_bodyless && !has_transfer_encoding && !is_event_stream {
-                extra += FAST_CONTENT_LENGTH_PREFIX.len() + B_20 + HTTP_BR.len();
-            }
-            extra
-        } else {
-            let mut extra: usize = 0;
-            if !has_connection {
-                extra += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
-            }
-            if !is_bodyless && !has_content_type {
-                extra += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
-            }
-            if emit_content_length.is_some() {
-                extra += FAST_CONTENT_LENGTH_PREFIX.len() + B_20 + HTTP_BR.len();
-            }
-            extra
-        };
+        }
+        let mut extra_default_bytes: usize = 0;
+        if !has_connection {
+            extra_default_bytes += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+        }
+        if !is_bodyless && !has_content_type {
+            extra_default_bytes += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+        }
+        if (POPULATE_HEADERS && status_code == HttpStatus::ResetContent.code())
+            || emit_content_length.is_some()
+        {
+            extra_default_bytes += FAST_CONTENT_LENGTH_PREFIX.len() + B_20 + HTTP_BR.len();
+        }
         let head_size: usize = self.get_reason_phrase().len()
             + B_16
             + HTTP_BR.len()
             + existing_headers_bytes
             + extra_default_bytes;
-        out.reserve(head_size + body.len());
+        out.reserve(head_size);
         self.write_status_line_into(out, status_code, is_default_ok);
         for (header_key, header_values) in self.get_headers().iter() {
             if !POPULATE_HEADERS
@@ -1684,10 +1768,6 @@ impl Response {
             }
         }
         out.extend_from_slice(HTTP_BR.as_bytes());
-        out.extend_from_slice(body);
-        if let Some(buf) = compressed_body {
-            return_compress_buffer(buf);
-        }
     }
 
     /// Populates the three default wire headers using one thread-local pool lookup.

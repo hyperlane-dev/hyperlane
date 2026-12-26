@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/hello/hyperlane
 
 ## Workspace Architecture
 
-All 72 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
+All 73 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
 
 ### Core, Wire & Tooling Crates (9)
 
@@ -155,7 +155,7 @@ All 72 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (63)
+### Opt-In Plugin Ecosystem (64)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -213,6 +213,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-session`](./plugin/session/README.md)                         | `plugin/session/`             | 64-shard bounded session store, HMAC-SHA256 signed cookies, dirty-tracked zero-write reads                                 |
 | [`hyperlane-plugin-shadow`](./plugin/shadow/README.md)                           | `plugin/shadow/`              | Zero-alloc traffic shadowing & dark-launch mirroring, `XxHash3_64`/`xoroshiro128++` bps sampling & lock-free bounded queue |
 | [`hyperlane-plugin-shutdown`](./plugin/shutdown/README.md)                       | `plugin/shutdown/`            | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII drain guards, LIFO callbacks                            |
+| [`hyperlane-plugin-signed-cookies`](./plugin/signed_cookies/README.md)           | `plugin/signed_cookies/`      | Zero-alloc RFC 6265bis HMAC-SHA256 signed cookies, key rotation, `__Host-`/`__Secure-` hardening, SIMD scan & telemetry    |
 | [`hyperlane-plugin-signing`](./plugin/signing/README.md)                         | `plugin/signing/`             | Pure-Rust HMAC-SHA256 request signing, precomputed midstates, `O(1)` key rotation, streaming base & 64-shard replay        |
 | [`hyperlane-plugin-sse`](./plugin/sse/README.md)                                 | `plugin/sse/`                 | WHATWG SSE framing, CRLF sanitization, 64-way sharded topic pub/sub, `Last-Event-ID` replay                                |
 | [`hyperlane-plugin-static-files`](./plugin/static_files/README.md)               | `plugin/static_files/`        | Traversal-proof static server, MIME table, hot-file cache, `.br`/`.gz` sidecars, `Range` (`206`/`416`)                     |
@@ -236,7 +237,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 63 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 64 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 
