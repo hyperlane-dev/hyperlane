@@ -158,7 +158,125 @@ pub(crate) fn shard_map_get<'a>(
     map.get(key)
 }
 
-/// Lazily builds pre-formatted HTTP/1.1 wire fragments for a [`CachedValue`] matching `Response::build()`.
+/// Finds the first occurrence of `BYTE_COMMA` inside `bytes` using 16-byte NEON/SSE2 SIMD scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first comma, or `None`.
+#[inline(always)]
+pub(crate) fn find_comma_simd(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vcomma: uint8x16_t = vdupq_n_u8(BYTE_COMMA);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vcomma);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vcomma: __m128i = _mm_set1_epi8(BYTE_COMMA as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcomma));
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        if bytes[idx] == BYTE_COMMA {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Evaluates RFC 9110 §13.1.2 `If-None-Match` weak comparison against `cached_etag` with zero heap allocation.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `If-None-Match` request header value.
+/// - `&str` - Stored `ETag` response header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the conditional request matches and should receive `304 Not Modified`.
+#[inline]
+pub(crate) fn etag_matches_if_none_match(if_none_match: &str, cached_etag: &str) -> bool {
+    let target: &str = cached_etag.trim_ascii();
+    let target_opaque: &str = target.strip_prefix(WEAK_ETAG_PREFIX).unwrap_or(target);
+    let mut rest: &[u8] = if_none_match.as_bytes();
+    loop {
+        let (part, next): (&[u8], &[u8]) = match find_comma_simd(rest) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let trimmed: &str = unsafe { from_utf8_unchecked(part.trim_ascii()) };
+        if trimmed == IF_NONE_MATCH_WILDCARD {
+            return true;
+        }
+        let candidate_opaque: &str = trimmed.strip_prefix(WEAK_ETAG_PREFIX).unwrap_or(trimmed);
+        if candidate_opaque == target_opaque {
+            return true;
+        }
+        if next.is_empty() {
+            return false;
+        }
+        rest = next;
+    }
+}
+
+/// Reports whether `name` is a valid RFC 9110 HTTP header token.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate HTTP header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when non-empty and all bytes are valid `tchar`s.
+#[inline(always)]
+pub(crate) fn is_valid_cache_header_name(name: &str) -> bool {
+    let bytes: &[u8] = name.as_bytes();
+    !bytes.is_empty() && bytes.iter().all(|&b: &u8| CACHE_TCHAR_LUT[b as usize])
+}
+
+/// Reports whether `value` contains only valid RFC 9110 HTTP header field-value bytes.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate HTTP header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when safe for direct HTTP/1.1 wire emission.
+#[inline(always)]
+pub(crate) fn is_valid_cache_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b: u8| b == BYTE_TAB || (b >= BYTE_SPACE && b != BYTE_DEL))
+}
+
+/// Lazily builds pre-formatted HTTP/1.1 `GET`, `HEAD`, and `304 Not Modified` wire fragments directly without `Response::build()`.
 ///
 /// # Arguments
 ///
@@ -172,48 +290,191 @@ pub(crate) fn build_cached_http11_wire(value: &CachedValue) -> Option<Box<Cached
     if (100..=199).contains(&status) || status == 204 || status == 205 || status == 304 {
         return None;
     }
-    for (name, _) in value.get_headers() {
+    let headers: &[(String, String)] = value.get_headers();
+    let mut has_connection: bool = false;
+    let mut has_content_type: bool = false;
+    let mut custom_hdr_bytes: usize = 0;
+    let mut etag_opt: Option<&str> = None;
+    for (name, val) in headers {
         if name.eq_ignore_ascii_case(CONTENT_ENCODING)
             || name.eq_ignore_ascii_case(TRANSFER_ENCODING)
         {
             return None;
         }
+        if name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+            continue;
+        }
+        if !is_valid_cache_header_name(name) || !is_valid_cache_header_value(val) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(CONNECTION) {
+            has_connection = true;
+        } else if name.eq_ignore_ascii_case(CONTENT_TYPE) {
+            has_content_type = true;
+            let media: &str = val.split(';').next().unwrap_or_default().trim_ascii();
+            if media.eq_ignore_ascii_case(CACHE_TEXT_EVENT_STREAM) {
+                return None;
+            }
+        } else if name.eq_ignore_ascii_case(ETAG) {
+            etag_opt = Some(val.as_str());
+        }
+        custom_hdr_bytes +=
+            name.len() + CACHE_WIRE_COLON_SPACE.len() + val.len() + CACHE_WIRE_CRLF.len();
     }
-    let mut resp: Response = Response::default();
-    resp.set_status_code(status);
-    for (name, val) in value.get_headers() {
-        resp.set_header(name, val);
+    let body: &[u8] = value.get_body();
+    let reason: &'static str = HttpStatus::phrase_ref(status);
+    let mut status_buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
+    let status_digits: &[u8] = format_u64_stack(status as u64, &mut status_buf).as_bytes();
+    let mut cl_buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
+    let cl_digits: &[u8] = format_u64_stack(body.len() as u64, &mut cl_buf).as_bytes();
+    let mut common_head_len: usize = CACHE_WIRE_HTTP11_PREFIX.len()
+        + status_digits.len()
+        + 1
+        + reason.len()
+        + CACHE_WIRE_CRLF.len()
+        + custom_hdr_bytes;
+    if !has_connection {
+        common_head_len += CACHE_WIRE_CONNECTION_LINE.len();
     }
-    resp.set_body(value.get_body().as_slice());
-    let without_diag: Vec<u8> = resp.build();
-    let hdr_end: usize = without_diag
-        .windows(CACHE_WIRE_HEADER_END.len())
-        .position(|w: &[u8]| w == CACHE_WIRE_HEADER_END)?;
-    let insert_pos: usize = hdr_end + CACHE_WIRE_CRLF.len();
+    if !has_content_type {
+        common_head_len += CACHE_WIRE_DEFAULT_CT_LINE.len();
+    }
+    let get_cl_len: usize = CACHE_WIRE_CL_PREFIX.len() + cl_digits.len() + CACHE_WIRE_CRLF.len();
+    let get_head_len: usize = common_head_len + get_cl_len;
+    let mut without_diag: Vec<u8> =
+        Vec::with_capacity(get_head_len + CACHE_WIRE_CRLF.len() + body.len());
+    unsafe {
+        let base: *mut u8 = without_diag.as_mut_ptr();
+        let mut pos: usize = 0;
+        copy_nonoverlapping(
+            CACHE_WIRE_HTTP11_PREFIX.as_ptr(),
+            base.add(pos),
+            CACHE_WIRE_HTTP11_PREFIX.len(),
+        );
+        pos += CACHE_WIRE_HTTP11_PREFIX.len();
+        copy_nonoverlapping(status_digits.as_ptr(), base.add(pos), status_digits.len());
+        pos += status_digits.len();
+        *base.add(pos) = BYTE_SPACE;
+        pos += 1;
+        copy_nonoverlapping(reason.as_ptr(), base.add(pos), reason.len());
+        pos += reason.len();
+        copy_nonoverlapping(
+            CACHE_WIRE_CRLF.as_ptr(),
+            base.add(pos),
+            CACHE_WIRE_CRLF.len(),
+        );
+        pos += CACHE_WIRE_CRLF.len();
+        for (name, val) in headers {
+            if name.eq_ignore_ascii_case(CONTENT_LENGTH) {
+                continue;
+            }
+            copy_nonoverlapping(name.as_ptr(), base.add(pos), name.len());
+            pos += name.len();
+            copy_nonoverlapping(
+                CACHE_WIRE_COLON_SPACE.as_ptr(),
+                base.add(pos),
+                CACHE_WIRE_COLON_SPACE.len(),
+            );
+            pos += CACHE_WIRE_COLON_SPACE.len();
+            copy_nonoverlapping(val.as_ptr(), base.add(pos), val.len());
+            pos += val.len();
+            copy_nonoverlapping(
+                CACHE_WIRE_CRLF.as_ptr(),
+                base.add(pos),
+                CACHE_WIRE_CRLF.len(),
+            );
+            pos += CACHE_WIRE_CRLF.len();
+        }
+        if !has_connection {
+            copy_nonoverlapping(
+                CACHE_WIRE_CONNECTION_LINE.as_ptr(),
+                base.add(pos),
+                CACHE_WIRE_CONNECTION_LINE.len(),
+            );
+            pos += CACHE_WIRE_CONNECTION_LINE.len();
+        }
+        if !has_content_type {
+            copy_nonoverlapping(
+                CACHE_WIRE_DEFAULT_CT_LINE.as_ptr(),
+                base.add(pos),
+                CACHE_WIRE_DEFAULT_CT_LINE.len(),
+            );
+            pos += CACHE_WIRE_DEFAULT_CT_LINE.len();
+        }
+        copy_nonoverlapping(
+            CACHE_WIRE_CL_PREFIX.as_ptr(),
+            base.add(pos),
+            CACHE_WIRE_CL_PREFIX.len(),
+        );
+        pos += CACHE_WIRE_CL_PREFIX.len();
+        copy_nonoverlapping(cl_digits.as_ptr(), base.add(pos), cl_digits.len());
+        pos += cl_digits.len();
+        copy_nonoverlapping(
+            CACHE_WIRE_CRLF.as_ptr(),
+            base.add(pos),
+            CACHE_WIRE_CRLF.len(),
+        );
+        pos += CACHE_WIRE_CRLF.len();
+        copy_nonoverlapping(
+            CACHE_WIRE_CRLF.as_ptr(),
+            base.add(pos),
+            CACHE_WIRE_CRLF.len(),
+        );
+        pos += CACHE_WIRE_CRLF.len();
+        if !body.is_empty() {
+            copy_nonoverlapping(body.as_ptr(), base.add(pos), body.len());
+            pos += body.len();
+        }
+        without_diag.set_len(pos);
+    }
     let mut with_diag_prefix: Vec<u8> =
-        Vec::with_capacity(insert_pos + CACHE_WIRE_DIAG_PREFIX.len());
-    with_diag_prefix.extend_from_slice(&without_diag[..insert_pos]);
+        Vec::with_capacity(get_head_len + CACHE_WIRE_DIAG_PREFIX.len());
+    with_diag_prefix.extend_from_slice(&without_diag[..get_head_len]);
     with_diag_prefix.extend_from_slice(CACHE_WIRE_DIAG_PREFIX);
-    let tail_slice: &[u8] = &without_diag[insert_pos..];
     let mut with_diag_suffix: Vec<u8> =
-        Vec::with_capacity(CACHE_WIRE_CRLF.len() + tail_slice.len());
-    with_diag_suffix.extend_from_slice(CACHE_WIRE_CRLF);
-    with_diag_suffix.extend_from_slice(tail_slice);
-    resp.set_body(&[] as &[u8]);
-    let without_diag_head: Vec<u8> = resp.build();
-    let head_insert_pos: usize = without_diag_head
-        .len()
-        .saturating_sub(CACHE_WIRE_CRLF.len());
+        Vec::with_capacity(CACHE_WIRE_HEADER_END.len() + body.len());
+    with_diag_suffix.extend_from_slice(CACHE_WIRE_HEADER_END);
+    with_diag_suffix.extend_from_slice(body);
+    let head_lines_len: usize = common_head_len + CACHE_WIRE_CL_ZERO_LINE.len();
+    let mut without_diag_head: Vec<u8> = Vec::with_capacity(head_lines_len + CACHE_WIRE_CRLF.len());
+    without_diag_head.extend_from_slice(&without_diag[..common_head_len]);
+    without_diag_head.extend_from_slice(CACHE_WIRE_CL_ZERO_LINE);
+    without_diag_head.extend_from_slice(CACHE_WIRE_CRLF);
     let mut with_diag_head_prefix: Vec<u8> =
-        Vec::with_capacity(head_insert_pos + CACHE_WIRE_DIAG_PREFIX.len());
-    with_diag_head_prefix.extend_from_slice(&without_diag_head[..head_insert_pos]);
+        Vec::with_capacity(head_lines_len + CACHE_WIRE_DIAG_PREFIX.len());
+    with_diag_head_prefix.extend_from_slice(&without_diag_head[..head_lines_len]);
     with_diag_head_prefix.extend_from_slice(CACHE_WIRE_DIAG_PREFIX);
+    let etag: Option<Box<str>>;
+    let wire_304_without_diag: Box<[u8]>;
+    let wire_304_with_diag_prefix: Box<[u8]>;
+    if let Some(et) = etag_opt {
+        let et_b: &[u8] = et.as_bytes();
+        let base_len: usize = CACHE_WIRE_304_ETAG_PREFIX.len() + et_b.len() + CACHE_WIRE_CRLF.len();
+        let mut w304: Vec<u8> = Vec::with_capacity(base_len + CACHE_WIRE_CRLF.len());
+        w304.extend_from_slice(CACHE_WIRE_304_ETAG_PREFIX);
+        w304.extend_from_slice(et_b);
+        w304.extend_from_slice(CACHE_WIRE_CRLF);
+        w304.extend_from_slice(CACHE_WIRE_CRLF);
+        let mut w304_diag: Vec<u8> = Vec::with_capacity(base_len + CACHE_WIRE_DIAG_PREFIX.len());
+        w304_diag.extend_from_slice(&w304[..base_len]);
+        w304_diag.extend_from_slice(CACHE_WIRE_DIAG_PREFIX);
+        etag = Some(et.into());
+        wire_304_without_diag = w304.into_boxed_slice();
+        wire_304_with_diag_prefix = w304_diag.into_boxed_slice();
+    } else {
+        etag = None;
+        wire_304_without_diag = Box::from([]);
+        wire_304_with_diag_prefix = Box::from([]);
+    }
     Some(Box::new(CachedHttp11Wire {
         without_diag,
         with_diag_prefix,
         with_diag_suffix,
         without_diag_head,
         with_diag_head_prefix,
+        etag,
+        wire_304_without_diag,
+        wire_304_with_diag_prefix,
     }))
 }
 

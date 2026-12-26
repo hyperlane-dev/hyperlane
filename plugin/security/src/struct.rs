@@ -87,8 +87,13 @@ pub(crate) struct HmacSha256Key {
     pub(crate) opad_state: [u32; 8],
 }
 
-/// Zero-sized context attribute marker indicating [`SecurityRequestHook::try_handle_sync`] staged a rejection response.
-pub(crate) struct SecurityRejectPending;
+/// Context attribute slot storing an optional staged violation wire payload for keep-alive reuse.
+pub(crate) struct SecurityRejectPending {
+    /// `true` when `try_handle_sync` staged a rejection for `handle`.
+    pub(crate) pending: bool,
+    /// Optional pre-baked frozen HTTP/1.1 wire bytes (`None` means `ctx.get_response()` was populated).
+    pub(crate) wire: Option<Arc<[u8]>>,
+}
 
 /// Process-wide [`SecurityPlugin`] singleton holding prebuilt headers, guards, and custom rules.
 #[derive(Clone)]
@@ -111,6 +116,14 @@ pub struct SecurityPlugin {
     pub(crate) allowed_hosts_set: Option<HashSetXxHash3_64<String>>,
     /// Precompiled `O(1)` CSRF exempt path set used when `exempt_paths.len() > HASH_LOOKUP_THRESHOLD`.
     pub(crate) csrf_exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// Pre-baked frozen HTTP/1.1 `400 Bad Request` violation wire bytes with security headers.
+    pub(crate) wire_reject_400: Arc<[u8]>,
+    /// Pre-baked frozen HTTP/1.1 `403 Forbidden` violation wire bytes with security headers.
+    pub(crate) wire_reject_403: Arc<[u8]>,
+    /// Pre-baked frozen HTTP/1.1 `413 Payload Too Large` violation wire bytes with security headers.
+    pub(crate) wire_reject_413: Arc<[u8]>,
+    /// Pre-baked frozen HTTP/1.1 `414 URI Too Long` violation wire bytes with security headers.
+    pub(crate) wire_reject_414: Arc<[u8]>,
 }
 
 /// Opt-in request middleware enforcing guards, CSRF checks, custom rules, and applying security headers.

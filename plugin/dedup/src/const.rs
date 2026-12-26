@@ -72,3 +72,74 @@ pub(crate) const QUERY_PAIR_SEP: char = '&';
 
 /// Value separator used when multiple header values appear for one vary header.
 pub(crate) const VALUE_JOIN_SEP: char = ',';
+
+/// HTTP/1.1 response status line prefix (`HTTP/1.1 `).
+pub(crate) const WIRE_HTTP11_PREFIX: &[u8] = b"HTTP/1.1 ";
+
+/// HTTP header name-value separator (`: `).
+pub(crate) const WIRE_COLON_SPACE: &[u8] = b": ";
+
+/// HTTP/1.1 line terminator (`\r\n`).
+pub(crate) const WIRE_CRLF: &[u8] = b"\r\n";
+
+/// Default HTTP/1.1 keep-alive connection header line.
+pub(crate) const WIRE_CONNECTION_KEEP_ALIVE: &[u8] = b"connection: keep-alive\r\n";
+
+/// Default HTTP/1.1 content-type header line matching `Response::build()`.
+pub(crate) const WIRE_DEFAULT_CONTENT_TYPE: &[u8] = b"content-type: text/html; charset=utf-8\r\n";
+
+/// Preformatted `x-dedup-status: COALESCED` header line.
+pub(crate) const WIRE_DEDUP_COALESCED_LINE: &[u8] = b"x-dedup-status: COALESCED\r\n";
+
+/// HTTP/1.1 `content-length: ` header prefix.
+pub(crate) const WIRE_CONTENT_LENGTH_PREFIX: &[u8] = b"content-length: ";
+
+/// Server-Sent Events media type prefix requiring `Response::build()` fallback.
+pub(crate) const TEXT_EVENT_STREAM_MEDIA: &str = "text/event-stream";
+
+/// Maximum decimal digits buffer size for `usize` wire formatting.
+pub(crate) const U64_STACK_BUF_LEN: usize = 20;
+
+/// ASCII digit zero byte (`'0'`).
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII horizontal tab byte (`0x09`).
+pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// ASCII space byte (`0x20`).
+pub(crate) const BYTE_SPACE: u8 = b' ';
+
+/// ASCII DEL byte (`0x7F`).
+pub(crate) const BYTE_DEL: u8 = 0x7F;
+
+/// Two-digit ASCII decimal lookup table for branch-light wire integer formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// RFC 9110 `tchar` 256-entry lookup table for O(1) header name validation.
+pub(crate) const TCHAR_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let ch: u8 = b as u8;
+        table[b] = ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        b += 1;
+    }
+    table
+};

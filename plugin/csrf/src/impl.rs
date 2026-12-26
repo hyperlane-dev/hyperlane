@@ -631,7 +631,7 @@ impl CsrfPlugin {
         Self::hmac_sha256(&prk, &expand_input)
     }
 
-    /// Compares two byte slices in constant time with respect to their contents.
+    /// Compares two byte slices in constant time using 16-byte NEON/SSE2 SIMD XOR accumulation.
     ///
     /// # Arguments
     ///
@@ -643,12 +643,43 @@ impl CsrfPlugin {
     /// - `bool` - `true` when both slices have identical length and contents.
     #[inline]
     pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
+        let len: usize = a.len();
+        if len != b.len() {
             return false;
         }
+        let mut idx: usize = 0;
         let mut diff: u8 = 0;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let ap: *const u8 = a.as_ptr();
+            let bp: *const u8 = b.as_ptr();
+            let mut acc: uint8x16_t = vdupq_n_u8(0);
+            while idx + 16 <= len {
+                let va: uint8x16_t = vld1q_u8(ap.add(idx));
+                let vb: uint8x16_t = vld1q_u8(bp.add(idx));
+                acc = vorrq_u8(acc, veorq_u8(va, vb));
+                idx += 16;
+            }
+            diff |= vmaxvq_u8(acc);
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let ap: *const u8 = a.as_ptr();
+            let bp: *const u8 = b.as_ptr();
+            let mut acc: __m128i = _mm_setzero_si128();
+            while idx + 16 <= len {
+                let va: __m128i = _mm_loadu_si128(ap.add(idx).cast::<__m128i>());
+                let vb: __m128i = _mm_loadu_si128(bp.add(idx).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                idx += 16;
+            }
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) != 0xFFFF {
+                diff |= 1;
+            }
+        }
+        while idx < len {
+            diff |= a[idx] ^ b[idx];
+            idx += 1;
         }
         diff == 0
     }

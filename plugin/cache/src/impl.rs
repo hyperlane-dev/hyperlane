@@ -780,8 +780,17 @@ impl CachePlugin {
                 .wire_cache
                 .get_or_init(|| build_cached_http11_wire(hit))
         {
+            let is_not_modified: bool = wire_parts
+                .etag
+                .as_deref()
+                .zip(request_header_back(ctx.get_request(), IF_NONE_MATCH))
+                .is_some_and(|(cached_etag, inm): (&str, &str)| {
+                    etag_matches_if_none_match(inm, cached_etag)
+                });
             if !emit_diag {
-                let raw_wire: &[u8] = if is_head {
+                let raw_wire: &[u8] = if is_not_modified {
+                    &wire_parts.wire_304_without_diag
+                } else if is_head {
                     &wire_parts.without_diag_head
                 } else {
                     &wire_parts.without_diag
@@ -792,12 +801,14 @@ impl CachePlugin {
             let age_secs: u64 = now_ms.saturating_sub(hit.get_stored_at_ms()) / MILLIS_PER_SECOND;
             let mut age_buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
             let age_bytes: &[u8] = format_u64_stack(age_secs, &mut age_buf).as_bytes();
-            let prefix_slice: &[u8] = if is_head {
+            let prefix_slice: &[u8] = if is_not_modified {
+                &wire_parts.wire_304_with_diag_prefix
+            } else if is_head {
                 &wire_parts.with_diag_head_prefix
             } else {
                 &wire_parts.with_diag_prefix
             };
-            let suffix_slice: &[u8] = if is_head {
+            let suffix_slice: &[u8] = if is_not_modified || is_head {
                 CACHE_WIRE_HEADER_END
             } else {
                 &wire_parts.with_diag_suffix

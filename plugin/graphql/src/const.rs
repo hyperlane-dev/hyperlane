@@ -130,6 +130,39 @@ pub(crate) const JSON_KEY_VARIABLES: &[u8] = b"variables";
 /// JSON null literal bytes for fast envelope extraction.
 pub(crate) const JSON_LITERAL_NULL: &[u8] = b"null";
 
+/// JSON boolean `true` literal bytes for fast envelope and scalar writing.
+pub(crate) const JSON_LITERAL_TRUE: &[u8] = b"true";
+
+/// JSON boolean `false` literal bytes for fast envelope and scalar writing.
+pub(crate) const JSON_LITERAL_FALSE: &[u8] = b"false";
+
+/// JSON escaped double-quote sequence (`\"`).
+pub(crate) const JSON_ESC_QUOTE: &[u8] = b"\\\"";
+
+/// JSON escaped backslash sequence (`\\`).
+pub(crate) const JSON_ESC_BACKSLASH: &[u8] = b"\\\\";
+
+/// JSON escaped backspace sequence (`\b`).
+pub(crate) const JSON_ESC_BS: &[u8] = b"\\b";
+
+/// JSON escaped form-feed sequence (`\f`).
+pub(crate) const JSON_ESC_FF: &[u8] = b"\\f";
+
+/// JSON escaped newline sequence (`\n`).
+pub(crate) const JSON_ESC_LF: &[u8] = b"\\n";
+
+/// JSON escaped carriage-return sequence (`\r`).
+pub(crate) const JSON_ESC_CR: &[u8] = b"\\r";
+
+/// JSON escaped tab sequence (`\t`).
+pub(crate) const JSON_ESC_TAB: &[u8] = b"\\t";
+
+/// JSON Unicode control-escape prefix (`\u00`).
+pub(crate) const JSON_ESC_UNICODE_PREFIX: &[u8] = b"\\u00";
+
+/// Lowercase ASCII hexadecimal digits for JSON `\u00XX` control escaping.
+pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 /// Pre-serialized prefix for GraphQL `{"data":{` direct JSON streaming responses.
 pub(crate) const GRAPHQL_DATA_OPEN: &[u8] = br#"{"data":{"#;
 

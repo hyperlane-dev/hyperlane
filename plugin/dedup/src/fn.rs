@@ -194,27 +194,261 @@ pub(crate) fn take_bypassed(ctx: &mut Context) -> bool {
         .is_some()
 }
 
-/// Serializes a captured [`CoalescedResponse`] into a reusable HTTP/1.1 wire buffer.
+/// Formats a `usize` as ASCII decimal bytes into an uninitialized stack buffer.
+///
+/// # Arguments
+///
+/// - `usize` - Non-negative integer to format.
+/// - `&mut MaybeUninit<[u8; U64_STACK_BUF_LEN]>` - Destination stack buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Formatted ASCII decimal byte slice inside `buf`.
+#[inline(always)]
+pub(crate) fn format_usize_stack(
+    mut value: usize,
+    buf: &mut MaybeUninit<[u8; U64_STACK_BUF_LEN]>,
+) -> &[u8] {
+    let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    let mut pos: usize = U64_STACK_BUF_LEN;
+    unsafe {
+        while value >= 100 {
+            let pair: usize = (value % 100) * 2;
+            value /= 100;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        if value < 10 {
+            pos -= 1;
+            base.add(pos).write(ASCII_ZERO + (value as u8));
+        } else {
+            let pair: usize = value * 2;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        from_raw_parts(base.add(pos).cast_const(), U64_STACK_BUF_LEN - pos)
+    }
+}
+
+/// Reports whether `name` is a non-empty valid RFC 9110 HTTP header token.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate HTTP header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all bytes are valid `tchar`s.
+#[inline(always)]
+pub(crate) fn is_valid_wire_header_name(name: &str) -> bool {
+    let bytes: &[u8] = name.as_bytes();
+    !bytes.is_empty() && bytes.iter().all(|&b: &u8| TCHAR_LUT[b as usize])
+}
+
+/// Reports whether `value` contains only valid RFC 9110 HTTP header field-value bytes.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate HTTP header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when safe for direct HTTP/1.1 wire emission.
+#[inline(always)]
+pub(crate) fn is_valid_wire_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b: u8| b == BYTE_TAB || (b >= BYTE_SPACE && b != BYTE_DEL))
+}
+
+/// Serializes a captured [`CoalescedResponse`] into a reusable HTTP/1.1 wire buffer via direct unchecked framing.
+///
+/// Falls back to `Response::build()`/`Response::build_head()` only for bodyless statuses,
+/// compressed/chunked/event-stream responses, or invalid header syntax.
 ///
 /// # Arguments
 ///
 /// - `&CoalescedResponse` - Captured leader response fields.
 /// - `bool` - Whether to append `X-Dedup-Status: COALESCED`.
+/// - `bool` - `true` to serialize a bodyless `HEAD` response; `false` for full `GET`.
 ///
 /// # Returns
 ///
 /// - `Vec<u8>` - Complete HTTP/1.1 wire response bytes ready for zero-serialization broadcast.
-pub(crate) fn build_coalesced_h11_wire(resp: &CoalescedResponse, emit_header: bool) -> Vec<u8> {
-    let mut wire_resp: Response = Response::default();
-    wire_resp.set_status_code(resp.get_status_code());
-    for (name, value) in resp.get_headers() {
-        wire_resp.add_header(name, value);
+pub(crate) fn build_coalesced_h11_wire(
+    resp: &CoalescedResponse,
+    emit_header: bool,
+    is_head: bool,
+) -> Vec<u8> {
+    let status: usize = resp.get_status_code();
+    let is_bodyless: bool =
+        (100..=199).contains(&status) || status == 204 || status == 205 || status == 304;
+    let headers: &[(String, String)] = resp.get_headers();
+    let mut use_fallback: bool = is_bodyless;
+    let mut has_connection: bool = false;
+    let mut has_content_type: bool = false;
+    let mut custom_hdr_bytes: usize = 0;
+    if !use_fallback {
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                || (emit_header && name.eq_ignore_ascii_case(HEADER_X_DEDUP_STATUS))
+            {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(CONTENT_ENCODING)
+                || name.eq_ignore_ascii_case(TRANSFER_ENCODING)
+                || !is_valid_wire_header_name(name)
+                || !is_valid_wire_header_value(value)
+            {
+                use_fallback = true;
+                break;
+            }
+            if name.eq_ignore_ascii_case(CONNECTION) {
+                has_connection = true;
+            } else if name.eq_ignore_ascii_case(CONTENT_TYPE) {
+                has_content_type = true;
+                let media: &str = value.split(';').next().unwrap_or_default().trim_ascii();
+                if media.eq_ignore_ascii_case(TEXT_EVENT_STREAM_MEDIA) {
+                    use_fallback = true;
+                    break;
+                }
+            }
+            custom_hdr_bytes += name.len() + WIRE_COLON_SPACE.len() + value.len() + WIRE_CRLF.len();
+        }
+    }
+    if use_fallback {
+        let mut wire_resp: Response = Response::default();
+        wire_resp.set_status_code(status);
+        for (name, value) in headers {
+            wire_resp.add_header(name, value);
+        }
+        if emit_header {
+            wire_resp.set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_COALESCED);
+        }
+        wire_resp.set_body(resp.get_body());
+        return if is_head {
+            wire_resp.build_head()
+        } else {
+            wire_resp.build()
+        };
+    }
+    let body: &[u8] = resp.get_body();
+    let reason: &'static str = HttpStatus::phrase_ref(status);
+    let mut status_buf: MaybeUninit<[u8; U64_STACK_BUF_LEN]> = MaybeUninit::uninit();
+    let status_digits: &[u8] = format_usize_stack(status, &mut status_buf);
+    let emit_cl: bool = !is_head || !body.is_empty();
+    let mut cl_buf: MaybeUninit<[u8; U64_STACK_BUF_LEN]> = MaybeUninit::uninit();
+    let cl_digits: &[u8] = if emit_cl {
+        format_usize_stack(body.len(), &mut cl_buf)
+    } else {
+        &[]
+    };
+    let mut total_len: usize = WIRE_HTTP11_PREFIX.len()
+        + status_digits.len()
+        + 1
+        + reason.len()
+        + WIRE_CRLF.len()
+        + custom_hdr_bytes
+        + WIRE_CRLF.len();
+    if !has_connection {
+        total_len += WIRE_CONNECTION_KEEP_ALIVE.len();
+    }
+    if !has_content_type {
+        total_len += WIRE_DEFAULT_CONTENT_TYPE.len();
     }
     if emit_header {
-        wire_resp.set_header(HEADER_X_DEDUP_STATUS, DEDUP_STATUS_COALESCED);
+        total_len += WIRE_DEDUP_COALESCED_LINE.len();
     }
-    wire_resp.set_body(resp.get_body());
-    wire_resp.build()
+    if emit_cl {
+        total_len += WIRE_CONTENT_LENGTH_PREFIX.len() + cl_digits.len() + WIRE_CRLF.len();
+    }
+    if !is_head {
+        total_len += body.len();
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(total_len);
+    unsafe {
+        let base: *mut u8 = out.as_mut_ptr();
+        let mut pos: usize = 0;
+        copy_nonoverlapping(
+            WIRE_HTTP11_PREFIX.as_ptr(),
+            base.add(pos),
+            WIRE_HTTP11_PREFIX.len(),
+        );
+        pos += WIRE_HTTP11_PREFIX.len();
+        copy_nonoverlapping(status_digits.as_ptr(), base.add(pos), status_digits.len());
+        pos += status_digits.len();
+        *base.add(pos) = BYTE_SPACE;
+        pos += 1;
+        copy_nonoverlapping(reason.as_ptr(), base.add(pos), reason.len());
+        pos += reason.len();
+        copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+        pos += WIRE_CRLF.len();
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case(CONTENT_LENGTH)
+                || (emit_header && name.eq_ignore_ascii_case(HEADER_X_DEDUP_STATUS))
+            {
+                continue;
+            }
+            copy_nonoverlapping(name.as_ptr(), base.add(pos), name.len());
+            pos += name.len();
+            copy_nonoverlapping(
+                WIRE_COLON_SPACE.as_ptr(),
+                base.add(pos),
+                WIRE_COLON_SPACE.len(),
+            );
+            pos += WIRE_COLON_SPACE.len();
+            copy_nonoverlapping(value.as_ptr(), base.add(pos), value.len());
+            pos += value.len();
+            copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+            pos += WIRE_CRLF.len();
+        }
+        if !has_connection {
+            copy_nonoverlapping(
+                WIRE_CONNECTION_KEEP_ALIVE.as_ptr(),
+                base.add(pos),
+                WIRE_CONNECTION_KEEP_ALIVE.len(),
+            );
+            pos += WIRE_CONNECTION_KEEP_ALIVE.len();
+        }
+        if !has_content_type {
+            copy_nonoverlapping(
+                WIRE_DEFAULT_CONTENT_TYPE.as_ptr(),
+                base.add(pos),
+                WIRE_DEFAULT_CONTENT_TYPE.len(),
+            );
+            pos += WIRE_DEFAULT_CONTENT_TYPE.len();
+        }
+        if emit_header {
+            copy_nonoverlapping(
+                WIRE_DEDUP_COALESCED_LINE.as_ptr(),
+                base.add(pos),
+                WIRE_DEDUP_COALESCED_LINE.len(),
+            );
+            pos += WIRE_DEDUP_COALESCED_LINE.len();
+        }
+        if emit_cl {
+            copy_nonoverlapping(
+                WIRE_CONTENT_LENGTH_PREFIX.as_ptr(),
+                base.add(pos),
+                WIRE_CONTENT_LENGTH_PREFIX.len(),
+            );
+            pos += WIRE_CONTENT_LENGTH_PREFIX.len();
+            copy_nonoverlapping(cl_digits.as_ptr(), base.add(pos), cl_digits.len());
+            pos += cl_digits.len();
+            copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+            pos += WIRE_CRLF.len();
+        }
+        copy_nonoverlapping(WIRE_CRLF.as_ptr(), base.add(pos), WIRE_CRLF.len());
+        pos += WIRE_CRLF.len();
+        if !is_head && !body.is_empty() {
+            copy_nonoverlapping(body.as_ptr(), base.add(pos), body.len());
+            pos += body.len();
+        }
+        out.set_len(pos);
+    }
+    out
 }
 
 /// Awaits `flight`'s single-assignment [`DedupOutcome`] without holding any mutex.

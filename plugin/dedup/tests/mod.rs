@@ -3,7 +3,9 @@ mod dedup;
 use super::*;
 
 use std::{
+    io,
     net::SocketAddr,
+    str::from_utf8,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},

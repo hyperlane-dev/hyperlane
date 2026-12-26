@@ -494,6 +494,7 @@ jobs:
             "hyperlane-plugin-canary"
             "hyperlane-plugin-chaos"
             "hyperlane-plugin-circuit-breaker"
+            "hyperlane-plugin-client-hints"
             "hyperlane-plugin-compression"
             "hyperlane-plugin-concurrency"
             "hyperlane-plugin-content-negotiation"

@@ -47,10 +47,12 @@ pub struct CoalescedResponse {
 /// Internal shared payload pairing [`CoalescedResponse`] with lazily prebuilt HTTP/1.1 wire bytes.
 #[derive(Debug)]
 pub struct CoalescedPayload {
-    /// Structured response fields for HTTP/2, HTTP/3, and `HEAD` transmission.
+    /// Structured response fields for HTTP/2, HTTP/3, and fallback transmission.
     pub(crate) response: CoalescedResponse,
-    /// Lazily serialized HTTP/1.1 wire response bytes (with optional `X-Dedup-Status: COALESCED`).
+    /// Lazily serialized HTTP/1.1 `GET` wire response bytes (with optional `X-Dedup-Status: COALESCED`).
     pub(crate) wire_h11: OnceLock<Vec<u8>>,
+    /// Lazily serialized HTTP/1.1 `HEAD` wire response bytes (with optional `X-Dedup-Status: COALESCED`).
+    pub(crate) wire_h11_head: OnceLock<Vec<u8>>,
 }
 
 /// Point-in-time snapshot of [`DedupEngine`] lock-free atomic telemetry counters.

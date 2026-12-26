@@ -2,10 +2,10 @@ mod security;
 
 use super::*;
 
-use std::{collections::VecDeque, io, net::SocketAddr};
+use std::{any::Any, collections::VecDeque, io, net::SocketAddr};
 
 use hyperlane::{
-    RequestConfig,
+    HttpVersion, RequestConfig,
     tokio::{
         self,
         net::{TcpListener, TcpStream},

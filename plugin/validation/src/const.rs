@@ -46,6 +46,24 @@ pub(crate) const TITLE_UNPROCESSABLE_ENTITY: &str = "Unprocessable Entity";
 /// Fallback RFC 9457 title for custom validation status codes.
 pub(crate) const TITLE_VALIDATION_FAILED: &str = "Validation Failed";
 
+/// Preformatted HTTP/1.1 `400 Bad Request` RFC 9457 wire prefix up to `content-length` digits.
+pub(crate) const WIRE_PROBLEM_400_PREFIX: &[u8] = b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/problem+json; charset=utf-8\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// Preformatted HTTP/1.1 `422 Unprocessable Entity` RFC 9457 wire prefix up to `content-length` digits.
+pub(crate) const WIRE_PROBLEM_422_PREFIX: &[u8] = b"HTTP/1.1 422 Unprocessable Entity\r\ncontent-type: application/problem+json; charset=utf-8\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// HTTP/1.1 status line prefix (`HTTP/1.1 `).
+pub(crate) const WIRE_HTTP11_PREFIX: &[u8] = b"HTTP/1.1 ";
+
+/// HTTP/1.1 RFC 9457 headers following the status line up to `content-length` digits.
+pub(crate) const WIRE_PROBLEM_HEADERS_MID: &[u8] = b"\r\ncontent-type: application/problem+json; charset=utf-8\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// HTTP/1.1 header terminator (`\r\n\r\n`).
+pub(crate) const WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// Maximum HTTP/1.1 header headroom reserved at the front of a single RFC 9457 wire buffer.
+pub(crate) const WIRE_PROBLEM_HEADER_RESERVE: usize = 160;
+
 /// Field name reported for top-level body failures.
 pub(crate) const FIELD_BODY: &str = "$body";
 

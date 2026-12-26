@@ -636,6 +636,63 @@ pub(crate) fn push_json_escaped_str(out: &mut Vec<u8>, text: &str) {
     out.push(b'"');
 }
 
+/// Formats a `usize` decimal integer into `buf` and returns the formatted ASCII slice.
+///
+/// # Arguments
+///
+/// - `usize` - Unsigned integer to format.
+/// - `&mut [MaybeUninit<u8>; 20]` - Destination uninitialized stack buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Formatted ASCII decimal digits.
+#[inline(always)]
+pub(crate) fn format_usize_uninit(mut val: usize, buf: &mut [MaybeUninit<u8>; 20]) -> &[u8] {
+    let mut pos: usize = 20;
+    loop {
+        pos -= 1;
+        buf[pos].write(b'0' + (val % 10) as u8);
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), 20 - pos) }
+}
+
+/// Appends RFC 9457 `application/problem+json` body bytes directly into `out`.
+///
+/// # Arguments
+///
+/// - `&str` - Configured RFC 9457 `type` URI.
+/// - `&ValidationFailure` - Validation failure details.
+/// - `&mut Vec<u8>` - Destination byte buffer.
+pub(crate) fn write_problem_json_into(
+    type_uri: &str,
+    failure: &ValidationFailure,
+    out: &mut Vec<u8>,
+) {
+    let status: usize = failure.get_status_code();
+    let title: &str = match status {
+        400 => TITLE_BAD_REQUEST,
+        422 => TITLE_UNPROCESSABLE_ENTITY,
+        _ => TITLE_VALIDATION_FAILED,
+    };
+    out.extend_from_slice(JSON_TYPE_PREFIX);
+    push_json_escaped_str(out, type_uri);
+    out.extend_from_slice(JSON_TITLE_KEY);
+    push_json_escaped_str(out, title);
+    out.extend_from_slice(JSON_STATUS_KEY);
+    let mut status_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let status_slice: &[u8] = format_usize_uninit(status, &mut status_buf);
+    out.extend_from_slice(status_slice);
+    out.extend_from_slice(JSON_DETAIL_KEY);
+    push_json_escaped_str(out, failure.get_message());
+    out.extend_from_slice(JSON_FIELD_KEY);
+    push_json_escaped_str(out, failure.get_field());
+    out.push(b'}');
+}
+
 /// Renders an RFC 9457 `application/problem+json` response payload for `failure`.
 ///
 /// # Arguments
@@ -647,42 +704,98 @@ pub(crate) fn push_json_escaped_str(out: &mut Vec<u8>, text: &str) {
 ///
 /// - `Vec<u8>` - UTF-8 JSON bytes ready for the HTTP response body.
 pub(crate) fn build_problem_json(type_uri: &str, failure: &ValidationFailure) -> Vec<u8> {
-    let status: usize = failure.get_status_code();
-    let title: &str = match status {
-        400 => TITLE_BAD_REQUEST,
-        422 => TITLE_UNPROCESSABLE_ENTITY,
-        _ => TITLE_VALIDATION_FAILED,
-    };
     let cap: usize = 96 + type_uri.len() + failure.get_field().len() + failure.get_message().len();
     let mut out: Vec<u8> = Vec::with_capacity(cap);
-    out.extend_from_slice(JSON_TYPE_PREFIX);
-    push_json_escaped_str(&mut out, type_uri);
-    out.extend_from_slice(JSON_TITLE_KEY);
-    push_json_escaped_str(&mut out, title);
-    out.extend_from_slice(JSON_STATUS_KEY);
-    let mut status_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
-    let mut s_val: usize = status;
-    let mut s_pos: usize = 20;
-    loop {
-        s_pos -= 1;
-        status_buf[s_pos].write(b'0' + (s_val % 10) as u8);
-        s_val /= 10;
-        if s_val == 0 {
-            break;
-        }
-    }
-    let status_slice: &[u8] =
-        unsafe { from_raw_parts(status_buf.as_ptr().add(s_pos).cast::<u8>(), 20 - s_pos) };
-    out.extend_from_slice(status_slice);
-    out.extend_from_slice(JSON_DETAIL_KEY);
-    push_json_escaped_str(&mut out, failure.get_message());
-    out.extend_from_slice(JSON_FIELD_KEY);
-    push_json_escaped_str(&mut out, failure.get_field());
-    out.push(b'}');
+    write_problem_json_into(type_uri, failure, &mut out);
     out
 }
 
-/// Stashes a [`ValidationFailure`] on `ctx` across `try_handle_sync -> handle`.
+/// Sends an RFC 9457 `application/problem+json` HTTP/1.1 wire response directly onto `stream` using a single buffer.
+///
+/// # Arguments
+///
+/// - `&mut Stream` - Active client stream.
+/// - `&str` - Configured RFC 9457 `type` URI.
+/// - `&ValidationFailure` - Validation failure details.
+pub(crate) async fn send_problem_h11_wire(
+    stream: &mut Stream,
+    type_uri: &str,
+    failure: &ValidationFailure,
+) {
+    let status: usize = failure.get_status_code();
+    let cap: usize = WIRE_PROBLEM_HEADER_RESERVE
+        + 96
+        + type_uri.len()
+        + failure.get_field().len()
+        + failure.get_message().len();
+    let mut wire: Vec<u8> = Vec::with_capacity(cap);
+    wire.resize(WIRE_PROBLEM_HEADER_RESERVE, 0);
+    write_problem_json_into(type_uri, failure, &mut wire);
+    let body_len: usize = wire.len() - WIRE_PROBLEM_HEADER_RESERVE;
+    let mut cl_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let cl_digits: &[u8] = format_usize_uninit(body_len, &mut cl_buf);
+    let (prefix_opt, reason): (Option<&[u8]>, &str) = match status {
+        400 => (Some(WIRE_PROBLEM_400_PREFIX), ""),
+        422 => (Some(WIRE_PROBLEM_422_PREFIX), ""),
+        _ => (None, HttpStatus::phrase_ref(status)),
+    };
+    let mut st_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let st_digits: &[u8] = if prefix_opt.is_none() {
+        format_usize_uninit(status, &mut st_buf)
+    } else {
+        &[]
+    };
+    let head_len: usize = match prefix_opt {
+        Some(prefix) => prefix.len() + cl_digits.len() + WIRE_HEADER_END.len(),
+        None => {
+            WIRE_HTTP11_PREFIX.len()
+                + st_digits.len()
+                + 1
+                + reason.len()
+                + WIRE_PROBLEM_HEADERS_MID.len()
+                + cl_digits.len()
+                + WIRE_HEADER_END.len()
+        }
+    };
+    let start: usize = WIRE_PROBLEM_HEADER_RESERVE - head_len;
+    unsafe {
+        let base: *mut u8 = wire.as_mut_ptr().add(start);
+        let mut pos: usize = 0;
+        if let Some(prefix) = prefix_opt {
+            copy_nonoverlapping(prefix.as_ptr(), base.add(pos), prefix.len());
+            pos += prefix.len();
+        } else {
+            copy_nonoverlapping(
+                WIRE_HTTP11_PREFIX.as_ptr(),
+                base.add(pos),
+                WIRE_HTTP11_PREFIX.len(),
+            );
+            pos += WIRE_HTTP11_PREFIX.len();
+            copy_nonoverlapping(st_digits.as_ptr(), base.add(pos), st_digits.len());
+            pos += st_digits.len();
+            *base.add(pos) = b' ';
+            pos += 1;
+            copy_nonoverlapping(reason.as_ptr(), base.add(pos), reason.len());
+            pos += reason.len();
+            copy_nonoverlapping(
+                WIRE_PROBLEM_HEADERS_MID.as_ptr(),
+                base.add(pos),
+                WIRE_PROBLEM_HEADERS_MID.len(),
+            );
+            pos += WIRE_PROBLEM_HEADERS_MID.len();
+        }
+        copy_nonoverlapping(cl_digits.as_ptr(), base.add(pos), cl_digits.len());
+        pos += cl_digits.len();
+        copy_nonoverlapping(
+            WIRE_HEADER_END.as_ptr(),
+            base.add(pos),
+            WIRE_HEADER_END.len(),
+        );
+    }
+    let _: Result<(), ResponseError> = stream.try_send(&wire[start..]).await;
+}
+
+/// Stashes a [`ValidationFailure`] on `ctx` across `try_handle_sync -> handle`, reusing any existing unique slot in place.
 ///
 /// # Arguments
 ///
@@ -690,12 +803,22 @@ pub(crate) fn build_problem_json(type_uri: &str, failure: &ValidationFailure) ->
 /// - `ValidationFailure` - Failure to emit in async `handle`.
 #[inline(always)]
 pub(crate) fn stash_validation_failure(ctx: &mut Context, failure: ValidationFailure) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_VALIDATION_FAILURE) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<ValidationFailure>>()
+        {
+            *existing = Some(failure);
+            return;
+        }
+        *slot = Arc::new(Some(failure));
+        return;
+    }
     let _: Option<ArcAnySendSync> = ctx
         .get_mut_attributes()
-        .insert(ATTR_VALIDATION_FAILURE.to_owned(), Arc::new(failure));
+        .insert(ATTR_VALIDATION_FAILURE.to_owned(), Arc::new(Some(failure)));
 }
 
-/// Extracts and removes a stashed [`ValidationFailure`] from `ctx`.
+/// Extracts a stashed [`ValidationFailure`] from `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -709,6 +832,12 @@ pub(crate) fn take_validation_failure(ctx: &mut Context) -> Option<ValidationFai
     if ctx.get_attributes().is_empty() {
         return None;
     }
-    let raw: ArcAnySendSync = ctx.get_mut_attributes().remove(ATTR_VALIDATION_FAILURE)?;
-    raw.downcast_ref::<ValidationFailure>().cloned()
+    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_VALIDATION_FAILURE)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<Option<ValidationFailure>>()
+    {
+        return existing.take();
+    }
+    slot.downcast_ref::<Option<ValidationFailure>>()
+        .and_then(Clone::clone)
 }

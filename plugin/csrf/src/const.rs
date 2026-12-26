@@ -198,8 +198,24 @@ pub(crate) const BYTE_ASCII_LOWER_A: u8 = b'a';
 /// ASCII `'f'` byte boundary for lowercase hex decoding.
 pub(crate) const BYTE_ASCII_LOWER_F: u8 = b'f';
 
-/// ASCII `'A'` byte boundary for uppercase hex decoding.
+/// ASCII `'A'` byte boundary for uppercase hex decoding and SIMD lowercasing.
 pub(crate) const BYTE_ASCII_UPPER_A: u8 = b'A';
+
+/// ASCII `'Z'` byte boundary for SIMD lowercasing.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BYTE_ASCII_UPPER_Z: u8 = b'Z';
+
+/// ASCII byte immediately before `'A'` (`'@'`, `64`) for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_BEFORE_UPPER_A: i8 = (b'A' - 1) as i8;
+
+/// ASCII byte immediately after `'Z'` (`'['`, `91`) for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_AFTER_UPPER_Z: i8 = (b'Z' + 1) as i8;
+
+/// ASCII case-folding bit (`0x20`) converting `'A'..='Z'` to `'a'..='z'`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const ASCII_CASE_BIT: u8 = 0x20;
 
 /// ASCII `'F'` byte boundary for uppercase hex decoding.
 pub(crate) const BYTE_ASCII_UPPER_F: u8 = b'F';

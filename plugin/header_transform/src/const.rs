@@ -61,6 +61,9 @@ pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 /// Maximum exact paths stored in a linear slice before upgrading to an `XxHash3_64` hash set.
 pub(crate) const EXACT_SET_THRESHOLD: usize = 8;
 
+/// Stack copy capacity in bytes for zero-allocation path slicing during header transformation.
+pub(crate) const PATH_STACK_CAP: usize = 256;
+
 /// Minimum valid HTTP status code accepted in exact status filters.
 pub(crate) const MIN_HTTP_STATUS: usize = 100;
 

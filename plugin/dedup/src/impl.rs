@@ -212,7 +212,7 @@ impl CoalescedPayload {
         response
     }
 
-    /// Returns lazily prebuilt HTTP/1.1 wire bytes shared across all coalesced HTTP/1.1 followers.
+    /// Returns lazily prebuilt HTTP/1.1 `GET` wire bytes shared across all coalesced HTTP/1.1 followers.
     ///
     /// # Arguments
     ///
@@ -220,12 +220,35 @@ impl CoalescedPayload {
     ///
     /// # Returns
     ///
-    /// - `&[u8]` - Complete serialized HTTP/1.1 response wire bytes.
+    /// - `&[u8]` - Complete serialized HTTP/1.1 `GET` response wire bytes.
     #[inline]
     pub(crate) fn get_h11_wire(&self, emit_header: bool) -> &[u8] {
-        let Self { response, wire_h11 } = self;
+        let Self {
+            response, wire_h11, ..
+        } = self;
         wire_h11
-            .get_or_init(|| build_coalesced_h11_wire(response, emit_header))
+            .get_or_init(|| build_coalesced_h11_wire(response, emit_header, false))
+            .as_slice()
+    }
+
+    /// Returns lazily prebuilt HTTP/1.1 `HEAD` wire bytes shared across all coalesced HTTP/1.1 `HEAD` followers.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether `X-Dedup-Status: COALESCED` is included in the wire bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Complete serialized HTTP/1.1 `HEAD` response wire bytes.
+    #[inline]
+    pub(crate) fn get_h11_wire_head(&self, emit_header: bool) -> &[u8] {
+        let Self {
+            response,
+            wire_h11_head,
+            ..
+        } = self;
+        wire_h11_head
+            .get_or_init(|| build_coalesced_h11_wire(response, emit_header, true))
             .as_slice()
     }
 }
@@ -697,11 +720,14 @@ impl DedupEngine {
         let Self { inner } = self;
         let emit_header: bool = inner.config.get_emit_status_header();
         let is_head: bool = ctx.get_request().get_method().is_head();
-        if !is_head
-            && ctx.get_request().get_version().is_http1_1()
+        if ctx.get_request().get_version().is_http1_1()
             && ctx.get_response().get_headers().is_empty()
         {
-            let wire: &[u8] = payload.get_h11_wire(emit_header);
+            let wire: &[u8] = if is_head {
+                payload.get_h11_wire_head(emit_header)
+            } else {
+                payload.get_h11_wire(emit_header)
+            };
             let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
@@ -869,6 +895,7 @@ impl DedupEngine {
                             body: resp.get_body().clone(),
                         },
                         wire_h11: OnceLock::new(),
+                        wire_h11_head: OnceLock::new(),
                     });
                     guard.publish_detached(DedupOutcome::Completed(payload));
                 }

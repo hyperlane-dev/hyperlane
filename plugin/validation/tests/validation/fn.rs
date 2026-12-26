@@ -789,4 +789,64 @@ fn simd_uuid_alphanum_and_json_escape_full_branch_coverage() {
     json_buf.clear();
     push_json_escaped_str(&mut json_buf, "0123456789abcdef\"tail\\end");
     assert_eq!(json_buf, b"\"0123456789abcdef\\\"tail\\\\end\"");
+    let mut s_ctx: Context = Context::default();
+    let fail1: ValidationFailure = make_failure(ValidationErrorKind::Query, "q", "bad", 400);
+    let fail2: ValidationFailure = make_failure(ValidationErrorKind::Body, "b", "custom", 418);
+    stash_validation_failure(&mut s_ctx, fail1.clone());
+    stash_validation_failure(&mut s_ctx, fail2.clone());
+    assert_eq!(take_validation_failure(&mut s_ctx), Some(fail2.clone()));
+    assert_eq!(take_validation_failure(&mut s_ctx), None);
+    let shared_slot: Arc<dyn Any + Send + Sync> =
+        Arc::clone(s_ctx.get_attributes().get(ATTR_VALIDATION_FAILURE).unwrap());
+    assert_eq!(take_validation_failure(&mut s_ctx), None);
+    stash_validation_failure(&mut s_ctx, fail1.clone());
+    drop(shared_slot);
+    s_ctx
+        .get_mut_attributes()
+        .insert(ATTR_VALIDATION_FAILURE.to_owned(), Arc::new(77usize));
+    assert_eq!(take_validation_failure(&mut s_ctx), None);
+    stash_validation_failure(&mut s_ctx, fail2.clone());
+    assert_eq!(take_validation_failure(&mut s_ctx), Some(fail2));
+}
+
+#[tokio::test]
+async fn test_validation_wave7_problem_wire_custom_status_and_fallbacks() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let mut client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let plugin: ValidationPlugin = ValidationPlugin::new(ValidationConfig::default());
+    let custom_fail: ValidationFailure =
+        make_failure(ValidationErrorKind::Body, "x", "teapot", 418);
+    let mut ctx_h1: Context = Context::default();
+    ctx_h1
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_version(HttpVersion::Http1_1);
+    plugin
+        .send_problem_response(&mut stream, &mut ctx_h1, &custom_fail)
+        .await;
+    let mut buf: [u8; 512] = [0u8; 512];
+    let n1: usize = client.read(&mut buf).await.unwrap();
+    assert!(from_utf8(&buf[..n1]).unwrap().starts_with("HTTP/1.1 418 "));
+    let mut ctx_h2: Context = Context::default();
+    ctx_h2
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_version(HttpVersion::Http2);
+    plugin
+        .send_problem_response(&mut stream, &mut ctx_h2, &custom_fail)
+        .await;
+    let mut ctx_hdr: Context = Context::default();
+    ctx_hdr
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_version(HttpVersion::Http1_1);
+    ctx_hdr.get_mut_response().set_header("x-pre", "1");
+    plugin
+        .send_problem_response(&mut stream, &mut ctx_hdr, &custom_fail)
+        .await;
 }

@@ -529,14 +529,34 @@ fn test_graphql_fast_post_envelope_and_single_field_writer() {
         try_extract_fast_graphql_post(
             b" \t\r\n{ \"query\" : \"{ ping }\" , \"operationName\" : null , \"variables\" : null } "
         ),
-        Some("{ ping }")
+        Some(("{ ping }", None))
     );
     assert_eq!(
         try_extract_fast_graphql_post(
             br#"{"operationName":"Op","variables":{},"query":"{ ping }"}"#
         ),
-        Some("{ ping }")
+        Some(("{ ping }", None))
     );
+    let (q_vars, vars_map): (&str, Option<Map<String, Value>>) = try_extract_fast_graphql_post(
+        br#"{"variables":{"a":1,"neg":-42,"min":-9223372036854775808,"f":1.5,"s":"ok","t":true,"fa":false,"n":null},"query":"a"}"#,
+    )
+    .unwrap();
+    assert_eq!(q_vars, "a");
+    let vars_unwrapped: Map<String, Value> = vars_map.unwrap();
+    assert_eq!(vars_unwrapped.get("a").and_then(Value::as_u64), Some(1));
+    assert_eq!(vars_unwrapped.get("neg").and_then(Value::as_i64), Some(-42));
+    assert_eq!(
+        vars_unwrapped.get("min").and_then(Value::as_i64),
+        Some(i64::MIN)
+    );
+    assert_eq!(vars_unwrapped.get("f").and_then(Value::as_f64), Some(1.5));
+    assert_eq!(vars_unwrapped.get("s").and_then(Value::as_str), Some("ok"));
+    assert_eq!(vars_unwrapped.get("t").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        vars_unwrapped.get("fa").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(vars_unwrapped.get("n"), Some(&Value::Null));
     assert!(try_extract_fast_graphql_post(b"").is_none());
     assert!(try_extract_fast_graphql_post(b"{").is_none());
     assert!(try_extract_fast_graphql_post(b"[]").is_none());
@@ -545,7 +565,14 @@ fn test_graphql_fast_post_envelope_and_single_field_writer() {
     assert!(try_extract_fast_graphql_post(b"{\"query\" \"x\"}").is_none());
     assert!(try_extract_fast_graphql_post(b"{\"query\":\"a\",\"query\":\"b\"}").is_none());
     assert!(try_extract_fast_graphql_post(b"{\"operationName\":123,\"query\":\"a\"}").is_none());
-    assert!(try_extract_fast_graphql_post(b"{\"variables\":{\"a\":1},\"query\":\"a\"}").is_none());
+    assert!(
+        try_extract_fast_graphql_post(b"{\"variables\":{\"a\":{\"nested\":1}},\"query\":\"a\"}")
+            .is_none()
+    );
+    assert!(
+        try_extract_fast_graphql_post(b"{\"variables\":{},\"variables\":{},\"query\":\"a\"}")
+            .is_none()
+    );
     assert!(try_extract_fast_graphql_post(b"{\"variables\":123,\"query\":\"a\"}").is_none());
     assert!(try_extract_fast_graphql_post(b"{\"variables\":").is_none());
     assert!(try_extract_fast_graphql_post(b"{\"variables\":{").is_none());
@@ -734,4 +761,78 @@ fn test_graphql_fast_post_envelope_and_single_field_writer() {
         .set_body(b"[{bad".to_vec());
     let (st_bb, _): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&bad_batch_req);
     assert_eq!(st_bb, HttpStatus::BadRequest);
+    let mut fallback_batch_req: Request = Request::default();
+    fallback_batch_req.set_method(Method::Post).set_body(
+        br#"[{"query":"query($o: Object) { ping }","variables":{"o":{"k":1}}},{"query":"{ scalar }"}]"#
+            .to_vec(),
+    );
+    let (st_fb2, body_fb2): (HttpStatus, Vec<u8>) =
+        rich_plugin.handle_http_request(&fallback_batch_req);
+    assert_eq!(st_fb2, HttpStatus::Ok);
+    assert_eq!(
+        body_fb2,
+        br#"[{"data":{"ping":"pong"}},{"data":{"scalar":7}}]"#
+    );
+    let mut fallback_single_req: Request = Request::default();
+    fallback_single_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ ping }\n"}"#.to_vec());
+    let (st_fs, _): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&fallback_single_req);
+    assert_eq!(st_fs, HttpStatus::Ok);
+    let mut fallback_nested_vars_req: Request = Request::default();
+    fallback_nested_vars_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"query($o: Object){ ping }","variables":{"o":{"k":1}}}"#.to_vec());
+    let (st_fnv, _): (HttpStatus, Vec<u8>) =
+        rich_plugin.handle_http_request(&fallback_nested_vars_req);
+    assert_eq!(st_fnv, HttpStatus::Ok);
+    let mut p0: usize = 0;
+    assert!(parse_fast_json_scalar(b"", &mut p0).is_none());
+    for bad_scalar in [
+        b"tru".as_slice(),
+        b"fal".as_slice(),
+        b"nul".as_slice(),
+        b"-".as_slice(),
+        b"-x".as_slice(),
+        b"01".as_slice(),
+        b"-9223372036854775809".as_slice(),
+        b"999999999999999999999999".as_slice(),
+        b"1e+2".as_slice(),
+        b"1E-2".as_slice(),
+        b"1.2.3".as_slice(),
+        b"[1]".as_slice(),
+    ] {
+        let mut p: usize = 0;
+        let res: Option<Value> = parse_fast_json_scalar(bad_scalar, &mut p);
+        if bad_scalar == b"1e+2" || bad_scalar == b"1E-2" {
+            assert!(res.is_some());
+        } else {
+            let _: bool = res.is_some();
+        }
+    }
+    let mut p_num: usize = 0;
+    assert!(parse_fast_json_scalar(b"123", &mut p_num).is_some());
+    for bad_vars in [
+        b"{\"k\"".as_slice(),
+        b"{\"k\" 1}".as_slice(),
+        b"{\"k\":1".as_slice(),
+        b"{\"k\":1 x}".as_slice(),
+    ] {
+        let mut p: usize = 0;
+        assert!(parse_fast_json_flat_vars(bad_vars, &mut p).is_none());
+    }
+    let mut json_out: Vec<u8> = Vec::new();
+    write_json_str_simd("", &mut json_out);
+    assert_eq!(json_out, b"\"\"");
+    json_out.clear();
+    write_json_str_simd("\"\\\x08\x0c\n\r\t\x01ok", &mut json_out);
+    assert_eq!(json_out, br#""\"\\\b\f\n\r\t\u0001ok""#);
+    json_out.clear();
+    write_json_value_fast(&Value::Null, &mut json_out);
+    write_json_value_fast(&Value::Bool(true), &mut json_out);
+    write_json_value_fast(&Value::Bool(false), &mut json_out);
+    write_json_value_fast(&json!(-42), &mut json_out);
+    write_json_value_fast(&json!(1.25), &mut json_out);
+    write_json_value_fast(&json!([1, 2]), &mut json_out);
+    assert_eq!(json_out, b"nulltruefalse-421.25[1,2]");
 }

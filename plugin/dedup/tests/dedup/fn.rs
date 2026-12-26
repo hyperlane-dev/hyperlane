@@ -699,3 +699,104 @@ async fn test_dedup_wave6_slot_reuse_query_sort_and_bypass_sync() {
         .insert(ATTR_DEDUP_LEADER_GUARD.to_owned(), Arc::new(123u32));
     assert!(take_leader_guard(&mut leader_ctx).is_none());
 }
+
+#[tokio::test]
+async fn test_dedup_wave7_direct_h11_wire_and_head_fallback() {
+    assert!(!is_valid_wire_header_name(""));
+    assert!(!is_valid_wire_header_name("bad header"));
+    assert!(is_valid_wire_header_name("x-ok"));
+    assert!(is_valid_wire_header_value("ok\tval"));
+    assert!(!is_valid_wire_header_value("bad\nval"));
+    assert!(!is_valid_wire_header_value("bad\x7fval"));
+    for status in [101usize, 204, 205, 304] {
+        let resp: CoalescedResponse = CoalescedResponse {
+            status_code: status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert!(!build_coalesced_h11_wire(&resp, true, false).is_empty());
+        assert!(!build_coalesced_h11_wire(&resp, false, true).is_empty());
+    }
+    let fallback_cases: [Vec<(String, String)>; 5] = [
+        vec![("content-encoding".to_owned(), "gzip".to_owned())],
+        vec![("transfer-encoding".to_owned(), "chunked".to_owned())],
+        vec![("bad name".to_owned(), "v".to_owned())],
+        vec![("x-ok".to_owned(), "bad\r\nv".to_owned())],
+        vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+    ];
+    for hdrs in fallback_cases {
+        let resp: CoalescedResponse = CoalescedResponse {
+            status_code: 200,
+            headers: hdrs,
+            body: b"hi".to_vec(),
+        };
+        assert!(!build_coalesced_h11_wire(&resp, true, false).is_empty());
+    }
+    let custom_resp: CoalescedResponse = CoalescedResponse {
+        status_code: 200,
+        headers: vec![
+            ("connection".to_owned(), "close".to_owned()),
+            ("content-length".to_owned(), "99".to_owned()),
+            ("x-dedup-status".to_owned(), "OLD".to_owned()),
+            ("x-custom".to_owned(), "val".to_owned()),
+        ],
+        body: Vec::new(),
+    };
+    let wire_get: Vec<u8> = build_coalesced_h11_wire(&custom_resp, true, false);
+    assert!(wire_get.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let wire_head_empty: Vec<u8> = build_coalesced_h11_wire(&custom_resp, false, true);
+    assert!(wire_head_empty.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let payload: CoalescedPayload = CoalescedPayload {
+        response: CoalescedResponse {
+            status_code: 200,
+            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            body: b"12345".to_vec(),
+        },
+        wire_h11: OnceLock::new(),
+        wire_h11_head: OnceLock::new(),
+    };
+    let head_wire: &[u8] = payload.get_h11_wire_head(true);
+    assert!(
+        from_utf8(head_wire)
+            .unwrap()
+            .contains("content-length: 5\r\n")
+    );
+    let engine: DedupEngine = DedupEngine::new(DedupConfig::default());
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let _client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let mut h2_head_ctx: Context = Context::default();
+    h2_head_ctx
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_version(HttpVersion::Http2);
+    let mut leader_ctx: Context = Context::default();
+    leader_ctx
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_version(HttpVersion::Http2)
+        .set_path("/h2-head".to_owned());
+    h2_head_ctx
+        .get_mut_request()
+        .set_path("/h2-head".to_owned());
+    assert_eq!(
+        engine.handle_request(&mut stream, &mut leader_ctx).await,
+        Status::Continue
+    );
+    let (follower_status, ()): (Status, ()) = tokio::join!(
+        engine.handle_request(&mut stream, &mut h2_head_ctx),
+        async {
+            tokio::task::yield_now().await;
+            leader_ctx
+                .get_mut_response()
+                .set_status_code(200)
+                .set_body(b"abc");
+            let _: Status = engine.handle_response(&mut leader_ctx);
+        }
+    );
+    assert_eq!(follower_status, Status::Reject);
+}

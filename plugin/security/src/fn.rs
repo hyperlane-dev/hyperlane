@@ -547,20 +547,168 @@ pub(crate) fn find_cookie_value<'a>(
     None
 }
 
-/// Stashes a zero-allocation marker in `ctx` indicating a rejection response was staged synchronously.
+/// Reports whether `bytes` contains any ASCII uppercase byte (`A..=Z`) using 16-byte NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate ASCII/UTF-8 byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one byte is in `b'A'..=b'Z'`.
+#[inline(always)]
+pub(crate) fn has_ascii_uppercase_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
+        let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+            if vmaxvq_u8(is_upper) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+            if _mm_movemask_epi8(is_upper) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        if bytes[idx].is_ascii_uppercase() {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Lowercases ASCII bytes from `bytes` into `dst` using 16-byte NEON/SSE2 SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source UTF-8 byte slice.
+/// - `*mut u8` - Destination buffer with capacity at least `bytes.len()`.
+#[inline(always)]
+pub(crate) unsafe fn lowercase_ascii_into_ptr(bytes: &[u8], dst: *mut u8) {
+    let len: usize = bytes.len();
+    let src: *const u8 = bytes.as_ptr();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let va: uint8x16_t = vdupq_n_u8(BYTE_UPPER_A);
+        let vz: uint8x16_t = vdupq_n_u8(BYTE_UPPER_Z);
+        let vbit: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(src.add(idx));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+            let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit));
+            vst1q_u8(dst.add(idx), lowered);
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+        let vbit: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+            let lowered: __m128i = _mm_or_si128(chunk, _mm_and_si128(is_upper, vbit));
+            _mm_storeu_si128(dst.add(idx).cast::<__m128i>(), lowered);
+            idx += 16;
+        }
+    }
+    while idx < len {
+        unsafe {
+            *dst.add(idx) = (*src.add(idx)).to_ascii_lowercase();
+        }
+        idx += 1;
+    }
+}
+
+/// Builds a frozen HTTP/1.1 violation rejection wire frame embedding all compiled security headers.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Preformatted HTTP/1.1 status line ending with `\r\n`.
+/// - `&[(&'static str, String)]` - Precompiled security headers.
+///
+/// # Returns
+///
+/// - `Arc<[u8]>` - Complete HTTP/1.1 rejection response wire bytes.
+pub(crate) fn build_frozen_reject_wire(
+    status_line: &[u8],
+    headers: &[(&'static str, String)],
+) -> Arc<[u8]> {
+    let mut cap: usize = status_line.len() + WIRE_EMPTY_BODY_TAIL.len();
+    for (name, val) in headers {
+        cap += name.len() + WIRE_COLON_SPACE.len() + val.len() + WIRE_CRLF.len();
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    out.extend_from_slice(status_line);
+    for (name, val) in headers {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(WIRE_COLON_SPACE);
+        out.extend_from_slice(val.as_bytes());
+        out.extend_from_slice(WIRE_CRLF);
+    }
+    out.extend_from_slice(WIRE_EMPTY_BODY_TAIL);
+    Arc::from(out)
+}
+
+/// Stashes a staged security rejection in `ctx`, reusing any existing unique attribute slot in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Incoming request context.
+/// - `Option<Arc<[u8]>>` - Optional pre-baked frozen HTTP/1.1 rejection wire bytes.
 #[inline(always)]
-pub(crate) fn store_security_reject_pending(ctx: &mut Context) {
-    let marker: ArcAnySendSync =
-        Arc::clone(SECURITY_REJECT_MARKER.get_or_init(|| Arc::new(SecurityRejectPending)));
-    ctx.get_mut_attributes()
-        .insert(ATTR_SECURITY_REJECT_MAP_KEY.to_owned(), marker);
+pub(crate) fn store_security_reject_pending(ctx: &mut Context, wire: Option<Arc<[u8]>>) {
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_SECURITY_REJECT_MAP_KEY)
+    {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<SecurityRejectPending>()
+        {
+            existing.pending = true;
+            existing.wire = wire;
+            return;
+        }
+        *slot = Arc::new(SecurityRejectPending {
+            pending: true,
+            wire,
+        });
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_SECURITY_REJECT_MAP_KEY.to_owned(),
+        Arc::new(SecurityRejectPending {
+            pending: true,
+            wire,
+        }),
+    );
 }
 
-/// Removes and reports whether a synchronous rejection response was staged on `ctx`.
+/// Consumes any staged synchronous rejection from `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -568,15 +716,25 @@ pub(crate) fn store_security_reject_pending(ctx: &mut Context) {
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `try_handle_sync` already inspected and staged the rejection response.
+/// - `Option<Option<Arc<[u8]>>>` - `Some(wire_opt)` when `try_handle_sync` staged a rejection.
 #[inline(always)]
-pub(crate) fn take_security_reject_pending(ctx: &mut Context) -> bool {
+pub(crate) fn take_security_reject_pending(ctx: &mut Context) -> Option<Option<Arc<[u8]>>> {
     if ctx.get_attributes().is_empty() {
-        return false;
+        return None;
     }
-    ctx.get_mut_attributes()
-        .remove(ATTR_SECURITY_REJECT_MAP_KEY)
-        .is_some()
+    let slot: &mut ArcAnySendSync = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_SECURITY_REJECT_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<SecurityRejectPending>()
+    {
+        if !existing.pending {
+            return None;
+        }
+        existing.pending = false;
+        return Some(existing.wire.take());
+    }
+    None
 }
 
 /// Borrows the last value of request header `lower_name` (or falls back to case-insensitive stack lookup).

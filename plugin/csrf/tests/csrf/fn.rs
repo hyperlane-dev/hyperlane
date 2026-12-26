@@ -825,6 +825,14 @@ async fn test_csrf_hooks_wire_h1_h2_head_monitor_and_auto_cookie() {
         ),
         Some("tok1234567890abcdef")
     );
+    assert!(has_ascii_uppercase_simd(b"shortA"));
+    assert!(has_ascii_uppercase_simd(b"0123456789abcdefZtail"));
+    assert!(!has_ascii_uppercase_simd(b"0123456789abcdeflower"));
+    assert_eq!(find_byte_simd(b"0123456789abcdef&k=v", b'&'), 16);
+    assert_eq!(find_byte_simd(b"0123456789abcdef0123", b'&'), 20);
+    mark_csrf_cookie_valid(&mut empty_attr_ctx);
+    mark_csrf_cookie_valid(&mut empty_attr_ctx);
+    assert!(has_csrf_cookie_valid(&empty_attr_ctx));
     drop(stream);
     drop(client);
 }
