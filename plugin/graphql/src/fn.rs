@@ -1,5 +1,293 @@
 use super::*;
 
+/// Advances past a contiguous run of GraphQL whitespace and comma bytes using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source query bytes.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - Index of the first non-whitespace, non-comma byte (or `src.len()`).
+#[inline(always)]
+pub(crate) fn skip_ws_comma_run(src: &[u8], start: usize) -> usize {
+    let len: usize = src.len();
+    let mut i: usize = start;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = src.as_ptr();
+        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(b' ') };
+        let v_tab: uint8x16_t = unsafe { vdupq_n_u8(b'\t') };
+        let v_lf: uint8x16_t = unsafe { vdupq_n_u8(b'\n') };
+        let v_cr: uint8x16_t = unsafe { vdupq_n_u8(b'\r') };
+        let v_ff: uint8x16_t = unsafe { vdupq_n_u8(0x0C) };
+        let v_comma: uint8x16_t = unsafe { vdupq_n_u8(b',') };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let m0: uint8x16_t = unsafe { vorrq_u8(vceqq_u8(chunk, v_sp), vceqq_u8(chunk, v_tab)) };
+            let m1: uint8x16_t = unsafe { vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr)) };
+            let m2: uint8x16_t =
+                unsafe { vorrq_u8(vceqq_u8(chunk, v_ff), vceqq_u8(chunk, v_comma)) };
+            let is_ws: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(m0, m1), m2) };
+            if unsafe { vminvq_u8(is_ws) } == 0 {
+                let not_ws: uint8x16_t = unsafe { vmvnq_u8(is_ws) };
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_ws), 4)),
+                        0,
+                    )
+                };
+                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = src.as_ptr();
+        let v_sp: __m128i = unsafe { _mm_set1_epi8(b' ' as i8) };
+        let v_tab: __m128i = unsafe { _mm_set1_epi8(b'\t' as i8) };
+        let v_lf: __m128i = unsafe { _mm_set1_epi8(b'\n' as i8) };
+        let v_cr: __m128i = unsafe { _mm_set1_epi8(b'\r' as i8) };
+        let v_ff: __m128i = unsafe { _mm_set1_epi8(0x0C) };
+        let v_comma: __m128i = unsafe { _mm_set1_epi8(b',' as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let m0: __m128i =
+                unsafe { _mm_or_si128(_mm_cmpeq_epi8(chunk, v_sp), _mm_cmpeq_epi8(chunk, v_tab)) };
+            let m1: __m128i =
+                unsafe { _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)) };
+            let m2: __m128i = unsafe {
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_ff), _mm_cmpeq_epi8(chunk, v_comma))
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m0, m1), m2)) };
+            if mask != 0xFFFF {
+                return i + ((!(mask as u16)).trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    while i < len && GRAPHQL_TRIVIA_LUT[src[i] as usize] == 1 {
+        i += 1;
+    }
+    i
+}
+
+/// Finds the byte offset of the first `'\n'` in `bytes` using 16-byte SIMD, or `bytes.len()` if absent.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining comment bytes after `#`.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first newline byte, or `bytes.len()`.
+#[inline(always)]
+pub(crate) fn find_newline_offset(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_nl: uint8x16_t = unsafe { vdupq_n_u8(b'\n') };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let eq: uint8x16_t = unsafe { vceqq_u8(chunk, v_nl) };
+            if unsafe { vmaxvq_u8(eq) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    )
+                };
+                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_nl: __m128i = unsafe { _mm_set1_epi8(b'\n' as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_nl)) };
+            if mask != 0 {
+                return i + (mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        if bytes[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Finds the byte offset of the first `'"'` or `'\\'` in `bytes` using 16-byte SIMD, or `bytes.len()` if absent.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining GraphQL string literal bytes.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first delimiter or escape byte, or `bytes.len()`.
+#[inline(always)]
+pub(crate) fn find_quote_or_backslash(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_quote: uint8x16_t = unsafe { vdupq_n_u8(b'"') };
+        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(b'\\') };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t =
+                unsafe { vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)) };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_quote: __m128i = unsafe { _mm_set1_epi8(b'"' as i8) };
+        let v_bs: __m128i = unsafe { _mm_set1_epi8(b'\\' as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs))
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return i + (mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        let ch: u8 = bytes[i];
+        if ch == b'"' || ch == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Formats an unsigned 64-bit integer into `digits` without prior zero-initialization.
+///
+/// # Arguments
+///
+/// - `u64` - Unsigned integer to format.
+/// - `&mut [MaybeUninit<u8>; 20]` - Uninitialized stack digit buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Initialized ASCII decimal digit slice inside `digits`.
+#[inline(always)]
+pub(crate) fn format_u64_uninit(mut value: u64, digits: &mut [MaybeUninit<u8>; 20]) -> &[u8] {
+    let mut idx: usize = 20;
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    if value >= 10 {
+        let pair: usize = (value as usize) * 2;
+        idx -= 2;
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    } else {
+        idx -= 1;
+        digits[idx].write(BYTE_ZERO + value as u8);
+    }
+    unsafe { from_raw_parts(digits.as_ptr().add(idx).cast::<u8>(), 20 - idx) }
+}
+
+/// Acquires a pooled GraphQL HTTP/1.1 wire buffer positioned at [`GRAPHQL_WIRE_HEADER_RESERVE`].
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Reusable wire buffer ready for direct JSON payload writing.
+#[inline]
+pub(crate) fn take_graphql_wire_buf() -> Vec<u8> {
+    let mut buf: Vec<u8> = GRAPHQL_WIRE_BUF_POOL
+        .with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().pop().unwrap_or_default());
+    let needed: usize = GRAPHQL_WIRE_HEADER_RESERVE + GRAPHQL_JSON_INITIAL_CAP;
+    buf.clear();
+    if buf.capacity() < needed {
+        buf.reserve(needed);
+    }
+    buf.resize(GRAPHQL_WIRE_HEADER_RESERVE, 0);
+    buf
+}
+
+/// Returns a used GraphQL wire buffer to the per-thread pool when within bounds.
+///
+/// # Arguments
+///
+/// - `Vec<u8>` - Wire buffer to recycle.
+#[inline]
+pub(crate) fn return_graphql_wire_buf(mut buf: Vec<u8>) {
+    if buf.capacity() > GRAPHQL_WIRE_POOL_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    GRAPHQL_WIRE_BUF_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut guard: RefMut<'_, Vec<Vec<u8>>> = pool.borrow_mut();
+        if guard.len() < GRAPHQL_WIRE_POOL_MAX_BUFS {
+            guard.push(buf);
+        }
+    });
+}
+
+/// Back-fills an HTTP/1.1 GraphQL JSON header in place before the payload written at [`GRAPHQL_WIRE_HEADER_RESERVE`].
+///
+/// # Arguments
+///
+/// - `HttpStatus` - HTTP response status (`Ok`, `BadRequest`, or `MethodNotAllowed`).
+/// - `&mut [u8]` - Wire buffer whose JSON body starts at [`GRAPHQL_WIRE_HEADER_RESERVE`].
+///
+/// # Returns
+///
+/// - `usize` - Start offset in `buf` of the complete HTTP/1.1 wire response.
+#[inline]
+pub(crate) fn finalize_graphql_http11_wire(status: HttpStatus, buf: &mut [u8]) -> usize {
+    let pfx: &[u8] = match status {
+        HttpStatus::Ok => WIRE_HTTP11_200_JSON_PREFIX,
+        HttpStatus::BadRequest => WIRE_HTTP11_400_JSON_PREFIX,
+        _ => WIRE_HTTP11_405_JSON_PREFIX,
+    };
+    let payload_len: usize = buf.len() - GRAPHQL_WIRE_HEADER_RESERVE;
+    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let len_bytes: &[u8] = format_u64_uninit(payload_len as u64, &mut digits);
+    let header_len: usize = pfx.len() + len_bytes.len() + WIRE_HEADER_END.len();
+    let start: usize = GRAPHQL_WIRE_HEADER_RESERVE - header_len;
+    buf[start..start + pfx.len()].copy_from_slice(pfx);
+    let len_start: usize = start + pfx.len();
+    buf[len_start..len_start + len_bytes.len()].copy_from_slice(len_bytes);
+    let end_start: usize = len_start + len_bytes.len();
+    buf[end_start..GRAPHQL_WIRE_HEADER_RESERVE].copy_from_slice(WIRE_HEADER_END);
+    start
+}
+
 /// Skips ASCII whitespace, commas (insignificant in GraphQL), and `# ...` comments.
 ///
 /// # Arguments
@@ -13,12 +301,10 @@ pub(crate) fn skip_trivia(src: &[u8], pos: &mut usize) {
     while i < len {
         let kind: u8 = GRAPHQL_TRIVIA_LUT[src[i] as usize];
         if kind == 1 {
-            i += 1;
+            i = skip_ws_comma_run(src, i + 1);
         } else if kind == 2 {
             i += 1;
-            while i < len && src[i] != b'\n' {
-                i += 1;
-            }
+            i += find_newline_offset(&src[i..]);
         } else {
             break;
         }
@@ -223,6 +509,11 @@ where
         let mut out: String = String::new();
         let mut seg_start: usize = *pos;
         while *pos < src.len() {
+            let rel: usize = find_quote_or_backslash(&src[*pos..]);
+            *pos += rel;
+            if *pos >= src.len() {
+                break;
+            }
             let ch: u8 = src[*pos];
             if ch == b'"' {
                 if seg_start < *pos
@@ -233,28 +524,24 @@ where
                 *pos += 1;
                 return Ok(builder.make_static(Value::String(out)));
             }
-            if ch == b'\\' {
-                if seg_start < *pos
-                    && let Ok(chunk) = from_utf8(&src[seg_start..*pos])
-                {
-                    out.push_str(chunk);
-                }
+            if seg_start < *pos
+                && let Ok(chunk) = from_utf8(&src[seg_start..*pos])
+            {
+                out.push_str(chunk);
+            }
+            *pos += 1;
+            if *pos < src.len() {
+                let esc: u8 = src[*pos];
                 *pos += 1;
-                if *pos < src.len() {
-                    let esc: u8 = src[*pos];
-                    *pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        other => out.push(other as char),
-                    }
-                    seg_start = *pos;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => out.push(other as char),
                 }
-            } else {
-                *pos += 1;
+                seg_start = *pos;
             }
         }
         return Err(ERR_UNTERMINATED_STRING.to_owned());

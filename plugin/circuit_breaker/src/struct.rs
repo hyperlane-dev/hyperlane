@@ -116,6 +116,8 @@ pub(crate) struct CompiledBreaker {
     pub(crate) prefix: String,
     /// Source rule parameters.
     pub(crate) rule: BreakerRule,
+    /// Preformatted `Retry-After` header value eliminating per-rejection integer formatting.
+    pub(crate) retry_after_header: String,
     /// Pre-serialized `503 Service Unavailable` + `Retry-After` wire bytes.
     pub(crate) prebuilt_reject_wire: Vec<u8>,
 }

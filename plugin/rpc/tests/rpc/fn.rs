@@ -125,6 +125,13 @@ fn test_rpc_encoding_visitors_pool_and_wake_hub_helpers() {
     assert!(needs_json_escape(b"a\""));
     assert!(needs_json_escape(b"a\\"));
     assert!(!needs_json_escape(b"abc"));
+    assert!(!needs_json_escape(b"0123456789abcdef0123456789abcdef"));
+    assert!(needs_json_escape(b"0123456789abcde\x010123456789abcdef"));
+    assert!(needs_json_escape(b"0123456789abcde\"0123456789abcdef"));
+    assert!(needs_json_escape(b"0123456789abcde\\0123456789abcdef"));
+    assert!(!needs_json_escape(
+        b"0123456789abcdef\xc3\xa90123456789abcdef"
+    ));
     let mut json_buf: Vec<u8> = Vec::new();
     write_json_str_fast("plain", &mut json_buf);
     write_json_str_fast("esc\"line\n", &mut json_buf);
@@ -874,6 +881,32 @@ async fn test_rpc_fast_parser_and_inline_future_branches() {
     let mut ok_idx: usize = 0;
     assert_eq!(parse_simple_json_str(b"\"ok\"", &mut ok_idx), Some("ok"));
     assert_eq!(ok_idx, 4);
+    let mut long_idx: usize = 0;
+    assert_eq!(
+        parse_simple_json_str(b"\"0123456789abcdef0123456789abcdef\"", &mut long_idx),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(long_idx, 34);
+    let mut chunk_end_idx: usize = 0;
+    assert_eq!(
+        parse_simple_json_str(b"\"0123456789abcd\"tail", &mut chunk_end_idx),
+        Some("0123456789abcd")
+    );
+    let mut bad_simd_idx: usize = 0;
+    assert_eq!(
+        parse_simple_json_str(b"\"0123456789abcde\\n\"tail", &mut bad_simd_idx),
+        None
+    );
+    bad_simd_idx = 0;
+    assert_eq!(
+        parse_simple_json_str(b"\"0123456789abcde\x01\"tail", &mut bad_simd_idx),
+        None
+    );
+    bad_simd_idx = 0;
+    assert_eq!(
+        parse_simple_json_str(b"\"0123456789abcde\x80\"tail", &mut bad_simd_idx),
+        None
+    );
     for bad_int in [
         b"" as &[u8],
         b"-",

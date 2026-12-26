@@ -37,18 +37,21 @@ pub(crate) fn ceil_nanos_to_secs(nanos: u64) -> u64 {
     nanos.div_ceil(NANOS_PER_SEC)
 }
 
-/// Formats an unsigned 64-bit integer into `buf` without heap allocation using a 2-digit LUT.
+/// Formats an unsigned 64-bit integer into `buf` without heap allocation or prior zero-initialization using a 2-digit LUT.
 ///
 /// # Arguments
 ///
 /// - `u64` - Value to format in decimal.
-/// - `&mut [u8; U64_STACK_BUF_LEN]` - Stack byte buffer.
+/// - `&mut [MaybeUninit<u8>; U64_STACK_BUF_LEN]` - Uninitialized stack byte buffer.
 ///
 /// # Returns
 ///
 /// - `&str` - Borrowed decimal string slice inside `buf`.
 #[inline]
-pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]) -> &str {
+pub(crate) fn format_u64_stack(
+    mut value: u64,
+    buf: &mut [MaybeUninit<u8>; U64_STACK_BUF_LEN],
+) -> &str {
     if value < 100 {
         return DEC_0_99[value as usize];
     }
@@ -57,19 +60,21 @@ pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
         pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+        buf[pos].write(DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     if value >= 10 {
         let pair: usize = (value as usize) * 2;
         pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+        buf[pos].write(DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         pos -= 1;
-        buf[pos] = BYTE_ZERO + value as u8;
+        buf[pos].write(BYTE_ZERO + value as u8);
     }
-    unsafe { from_utf8_unchecked(&buf[pos..]) }
+    let slice: &[u8] =
+        unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), U64_STACK_BUF_LEN - pos) };
+    unsafe { from_utf8_unchecked(slice) }
 }
 
 /// Borrows the last value of request header `name` case-insensitively without heap allocation.
@@ -298,9 +303,12 @@ pub(crate) fn apply_rate_limit_response(
     let include_headers: bool = policy.get_include_headers();
     if decision.get_allowed() {
         if include_headers {
-            let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-            let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+            let mut limit_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+                [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+            let mut rem_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+                [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+            let mut reset_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+                [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
             let limit_str: &str = if decision.get_limit() == expected_limit {
                 preformatted_limit
             } else {
@@ -316,14 +324,18 @@ pub(crate) fn apply_rate_limit_response(
         }
         return;
     }
-    let mut retry_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+    let mut retry_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
     let retry_str: &str = format_u64_stack(decision.get_retry_after_secs(), &mut retry_buf);
     response.set_status_code(HttpStatus::TooManyRequests.code());
     response.get_mut_body().clear();
     if include_headers {
-        let mut limit_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-        let mut rem_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-        let mut reset_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+        let mut limit_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let mut rem_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let mut reset_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
         let limit_str: &str = if decision.get_limit() == expected_limit {
             preformatted_limit
         } else {
@@ -342,6 +354,88 @@ pub(crate) fn apply_rate_limit_response(
     }
 }
 
+/// Appends `bytes` into an uninitialized stack wire buffer at `*pos`.
+///
+/// # Arguments
+///
+/// - `&mut [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN]` - Destination stack buffer.
+/// - `&mut usize` - Running write cursor updated in place.
+/// - `&[u8]` - Source byte slice to copy.
+#[inline(always)]
+pub(crate) fn push_wire_bytes(
+    buf: &mut [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN],
+    pos: &mut usize,
+    bytes: &[u8],
+) {
+    let start: usize = *pos;
+    let len: usize = bytes.len();
+    unsafe {
+        copy_nonoverlapping(
+            bytes.as_ptr(),
+            buf.as_mut_ptr().add(start).cast::<u8>(),
+            len,
+        );
+    }
+    *pos = start + len;
+}
+
+/// Formats a complete HTTP/1.1 `429 Too Many Requests` wire response onto `buf` without heap allocation.
+///
+/// # Arguments
+///
+/// - `bool` - Whether `RateLimit-*` headers should be emitted alongside `Retry-After`.
+/// - `u64` - Expected quota limit matching `preformatted_limit`.
+/// - `&str` - Preformatted decimal string for `expected_limit`.
+/// - `&RateLimitDecision` - Throttled quota decision.
+/// - `&'a mut [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN]` - Uninitialized stack output buffer.
+///
+/// # Returns
+///
+/// - `&'a [u8]` - Complete initialized HTTP/1.1 `429` wire slice inside `buf`.
+#[inline]
+pub(crate) fn format_rate_limit_429_wire<'a>(
+    include_headers: bool,
+    expected_limit: u64,
+    preformatted_limit: &str,
+    decision: &RateLimitDecision,
+    buf: &'a mut [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN],
+) -> &'a [u8] {
+    let mut pos: usize = 0;
+    push_wire_bytes(buf, &mut pos, WIRE_429_STATUS);
+    if include_headers {
+        let mut limit_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let mut rem_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let mut reset_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+        let limit_str: &str = if decision.get_limit() == expected_limit {
+            preformatted_limit
+        } else {
+            format_u64_stack(decision.get_limit(), &mut limit_buf)
+        };
+        let rem_str: &str = format_u64_stack(decision.get_remaining(), &mut rem_buf);
+        let reset_str: &str = format_u64_stack(decision.get_reset_after_secs(), &mut reset_buf);
+        push_wire_bytes(buf, &mut pos, WIRE_HDR_LIMIT);
+        push_wire_bytes(buf, &mut pos, limit_str.as_bytes());
+        push_wire_bytes(buf, &mut pos, WIRE_CRLF);
+        push_wire_bytes(buf, &mut pos, WIRE_HDR_REMAINING);
+        push_wire_bytes(buf, &mut pos, rem_str.as_bytes());
+        push_wire_bytes(buf, &mut pos, WIRE_CRLF);
+        push_wire_bytes(buf, &mut pos, WIRE_HDR_RESET);
+        push_wire_bytes(buf, &mut pos, reset_str.as_bytes());
+        push_wire_bytes(buf, &mut pos, WIRE_CRLF);
+    }
+    let mut retry_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
+    let retry_str: &str = format_u64_stack(decision.get_retry_after_secs(), &mut retry_buf);
+    push_wire_bytes(buf, &mut pos, WIRE_HDR_RETRY_AFTER);
+    push_wire_bytes(buf, &mut pos, retry_str.as_bytes());
+    push_wire_bytes(buf, &mut pos, WIRE_CRLF);
+    push_wire_bytes(buf, &mut pos, WIRE_429_TAIL);
+    unsafe { from_raw_parts(buf.as_ptr().cast::<u8>(), pos) }
+}
+
 /// Marks `ctx` as having a pre-populated `429` response ready for async flush in `RateLimitHook::handle`.
 ///
 /// # Arguments
@@ -356,7 +450,21 @@ pub(crate) fn stash_rate_limit_rejected(ctx: &mut Context) {
         .insert(ATTR_RATE_LIMIT_REJECTED_MAP_KEY.to_owned(), marker);
 }
 
-/// Consumes any sync-rejection marker placed by `RateLimitHook::try_handle_sync`.
+/// Stashes a rejected [`RateLimitDecision`] for zero-allocation HTTP/1.1 stack wire flushing in `RateLimitHook::handle`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `RateLimitDecision` - Throttled quota decision.
+#[inline(always)]
+pub(crate) fn stash_rate_limit_decision(ctx: &mut Context, decision: RateLimitDecision) {
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_RATE_LIMIT_REJECTED_MAP_KEY.to_owned(),
+        Arc::new(decision),
+    );
+}
+
+/// Consumes any sync-rejection marker or HTTP/1.1 decision placed by `RateLimitHook::try_handle_sync`.
 ///
 /// # Arguments
 ///
@@ -364,14 +472,17 @@ pub(crate) fn stash_rate_limit_rejected(ctx: &mut Context) {
 ///
 /// # Returns
 ///
-/// - `bool` - `true` when `ctx.get_response()` already contains the prepared `429` response.
+/// - `Option<Option<RateLimitDecision>>` - `None` when nothing was staged, `Some(Some(decision))` for HTTP/1.1 stack wire send, or `Some(None)` when `ctx.get_response()` is ready.
 #[inline(always)]
-pub(crate) fn take_rate_limit_rejected(ctx: &mut Context) -> bool {
+pub(crate) fn take_rate_limit_staged(ctx: &mut Context) -> Option<Option<RateLimitDecision>> {
     if ctx.get_attributes().is_empty() {
-        return false;
+        return None;
     }
-    ctx.get_mut_attributes()
-        .remove(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)
-        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<bool>().copied())
-        .unwrap_or(false)
+    let arc: ArcAnySendSync = ctx
+        .get_mut_attributes()
+        .remove(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)?;
+    if let Some(decision) = arc.downcast_ref::<RateLimitDecision>() {
+        return Some(Some(*decision));
+    }
+    Some(None)
 }

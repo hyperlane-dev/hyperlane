@@ -110,7 +110,7 @@ fn test_rate_limit_helpers_fast_div_bucket_overflow_and_shard_edge_cases() {
     assert_eq!(ceil_nanos_to_secs(0), 0u64);
     assert_eq!(ceil_nanos_to_secs(1), 1u64);
     assert_eq!(ceil_nanos_to_secs(1_000_000_001), 2u64);
-    let mut ubuf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
+    let mut ubuf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] = [MaybeUninit::uninit(); U64_STACK_BUF_LEN];
     assert_eq!(format_u64_stack(0, &mut ubuf), "0");
     assert_eq!(format_u64_stack(99, &mut ubuf), "99");
     assert_eq!(format_u64_stack(105, &mut ubuf), "105");
@@ -222,14 +222,32 @@ fn test_rate_limit_helpers_fast_div_bucket_overflow_and_shard_edge_cases() {
     apply_rate_limit_response(&pol_nohdr, 10, "10", &deny_match, &mut resp);
     assert_eq!(resp.get_status_code(), HttpStatus::TooManyRequests.code());
     let mut rej_ctx: Context = Context::default();
-    assert!(!take_rate_limit_rejected(&mut rej_ctx));
+    assert!(take_rate_limit_staged(&mut rej_ctx).is_none());
     rej_ctx
         .get_mut_attributes()
         .insert("other".to_owned(), Arc::new(1usize));
-    assert!(!take_rate_limit_rejected(&mut rej_ctx));
+    assert!(take_rate_limit_staged(&mut rej_ctx).is_none());
     stash_rate_limit_rejected(&mut rej_ctx);
-    assert!(take_rate_limit_rejected(&mut rej_ctx));
-    assert!(!take_rate_limit_rejected(&mut rej_ctx));
+    assert_eq!(take_rate_limit_staged(&mut rej_ctx), Some(None));
+    assert!(take_rate_limit_staged(&mut rej_ctx).is_none());
+    stash_rate_limit_decision(&mut rej_ctx, deny_match);
+    assert_eq!(take_rate_limit_staged(&mut rej_ctx), Some(Some(deny_match)));
+    let mut wire_buf: [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); WIRE_429_STACK_BUF_LEN];
+    let wire_hdr: &[u8] = format_rate_limit_429_wire(true, 10, "10", &deny_match, &mut wire_buf);
+    assert!(
+        from_utf8(wire_hdr)
+            .unwrap()
+            .contains("429 Too Many Requests")
+    );
+    let wire_diff: &[u8] = format_rate_limit_429_wire(true, 10, "10", &deny_diff, &mut wire_buf);
+    assert!(
+        from_utf8(wire_diff)
+            .unwrap()
+            .contains("ratelimit-limit: 25")
+    );
+    let wire_nohdr: &[u8] = format_rate_limit_429_wire(false, 10, "10", &deny_match, &mut wire_buf);
+    assert!(!from_utf8(wire_nohdr).unwrap().contains("ratelimit-limit:"));
     let packed_bucket: Arc<BucketEntry> = Arc::new(BucketEntry::new(0));
     let mut fw_threads: Vec<JoinHandle<()>> = Vec::with_capacity(6);
     for _ in 0..6usize {
@@ -458,13 +476,21 @@ async fn test_rate_limit_extractors_plugin_slots_and_hook_lifecycle() {
         "127.0.0.1"
     );
     assert!(plugin_gcra.evaluate_key("eval-k", &mut ctx).get_allowed());
-    assert!(plugin_gcra.evaluate_request_sync(&no_peer_stream, &mut ctx));
+    assert!(
+        plugin_gcra
+            .evaluate_request_sync(&no_peer_stream, &mut ctx)
+            .is_none()
+    );
     let slot_fw: OnceLock<RateLimitPlugin> = OnceLock::new();
     let plugin_fw: &RateLimitPlugin = RateLimitPlugin::init_in(
         &slot_fw,
         RateLimitPolicy::new(2, 60_000).with_algorithm(RateLimitAlgorithm::FixedWindow),
     );
-    assert!(plugin_fw.evaluate_request_sync(&tcp_stream, &mut ctx));
+    assert!(
+        plugin_fw
+            .evaluate_request_sync(&tcp_stream, &mut ctx)
+            .is_none()
+    );
     let custom_store: Arc<dyn RateLimitStore> = Arc::new(StaticDecisionStore {
         decision: RateLimitDecision {
             allowed: true,
@@ -483,7 +509,11 @@ async fn test_rate_limit_extractors_plugin_slots_and_hook_lifecycle() {
         Arc::clone(&custom_ext),
     );
     assert!(plugin_cg.evaluate_key("ck", &mut ctx).get_allowed());
-    assert!(plugin_cg.evaluate_request_sync(&tcp_stream, &mut ctx));
+    assert!(
+        plugin_cg
+            .evaluate_request_sync(&tcp_stream, &mut ctx)
+            .is_none()
+    );
     let slot_custom_fw: OnceLock<RateLimitPlugin> = OnceLock::new();
     let plugin_cfw: &RateLimitPlugin = RateLimitPlugin::init_custom_in(
         &slot_custom_fw,
@@ -491,7 +521,11 @@ async fn test_rate_limit_extractors_plugin_slots_and_hook_lifecycle() {
         Arc::clone(&custom_store),
         Arc::clone(&custom_ext),
     );
-    assert!(plugin_cfw.evaluate_request_sync(&tcp_stream, &mut ctx));
+    assert!(
+        plugin_cfw
+            .evaluate_request_sync(&tcp_stream, &mut ctx)
+            .is_none()
+    );
     assert!(RateLimitPlugin::get().is_none());
     let mut uninit_ctx: Context = Context::default();
     assert_eq!(
@@ -555,6 +589,36 @@ async fn test_rate_limit_extractors_plugin_slots_and_hook_lifecycle() {
     assert_eq!(
         dir_hook_rej
             .handle(&mut no_peer_stream, &mut direct_ctx)
+            .await,
+        Status::Reject
+    );
+    let mut h2_staged_ctx: Context = Context::default();
+    h2_staged_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/api".to_owned());
+    assert_eq!(
+        RateLimitHook::try_handle_sync(&mut no_peer_stream, &mut h2_staged_ctx),
+        None
+    );
+    let h2_staged_hook: RateLimitHook =
+        RateLimitHook::new(&mut no_peer_stream, &mut h2_staged_ctx).await;
+    assert_eq!(
+        h2_staged_hook
+            .handle(&mut no_peer_stream, &mut h2_staged_ctx)
+            .await,
+        Status::Reject
+    );
+    let mut h2_direct_ctx: Context = Context::default();
+    h2_direct_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_path("/api".to_owned());
+    let h2_direct_hook: RateLimitHook =
+        RateLimitHook::new(&mut no_peer_stream, &mut h2_direct_ctx).await;
+    assert_eq!(
+        h2_direct_hook
+            .handle(&mut no_peer_stream, &mut h2_direct_ctx)
             .await,
         Status::Reject
     );

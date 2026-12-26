@@ -553,6 +553,62 @@ impl GraphqlPlugin {
             )
         }
     }
+
+    /// Executes an incoming HTTP [`Request`] and appends its JSON response directly into `wire`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    /// - `&mut Vec<u8>` - Destination wire buffer positioned after header headroom.
+    ///
+    /// # Returns
+    ///
+    /// - `HttpStatus` - HTTP response status code.
+    #[inline]
+    pub(crate) fn handle_http_request_into(
+        &self,
+        request: &Request,
+        wire: &mut Vec<u8>,
+    ) -> HttpStatus {
+        let Self { config, .. } = self;
+        let method: &Method = request.get_method();
+        if method.is_post() {
+            let gql_req: GraphqlRequest = match from_slice(request.get_body()) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    wire.extend_from_slice(JSON_ERR_INVALID_JSON);
+                    return HttpStatus::BadRequest;
+                }
+            };
+            let GraphqlRequest {
+                query, variables, ..
+            } = gql_req;
+            let shared_vars: Arc<Map<String, Value>> = if variables.is_empty() {
+                empty_graphql_vars()
+            } else {
+                Arc::new(variables)
+            };
+            let resp: GraphqlResponse = self.execute_with_shared_vars(&query, shared_vars, true);
+            let _: Result<(), Error> = to_writer(wire, &resp);
+            HttpStatus::Ok
+        } else if method.is_get() && config.get_allow_get() {
+            let Some(query_val) = request
+                .get_querys()
+                .get(QUERY_PARAM_KEY)
+                .and_then(|vals: &VecDeque<String>| vals.front())
+            else {
+                wire.extend_from_slice(JSON_ERR_MISSING_QUERY);
+                return HttpStatus::BadRequest;
+            };
+            let resp: GraphqlResponse =
+                self.execute_with_shared_vars(query_val.as_str(), empty_graphql_vars(), false);
+            let _: Result<(), Error> = to_writer(wire, &resp);
+            HttpStatus::Ok
+        } else {
+            wire.extend_from_slice(JSON_ERR_METHOD_NOT_ALLOWED);
+            HttpStatus::MethodNotAllowed
+        }
+    }
 }
 
 /// Implements [`ServerHook`] for [`GraphqlHook`].
@@ -611,6 +667,15 @@ impl ServerHook for GraphqlHook {
         };
         if ctx.get_request().get_path() != plugin.endpoint() {
             return Status::Continue;
+        }
+        if ctx.get_request().get_version().is_http1_1() && !ctx.get_request().get_method().is_head()
+        {
+            let mut wire: Vec<u8> = take_graphql_wire_buf();
+            let status: HttpStatus = plugin.handle_http_request_into(ctx.get_request(), &mut wire);
+            let start: usize = finalize_graphql_http11_wire(status, &mut wire);
+            let _: Result<(), ResponseError> = stream.try_send(&wire[start..]).await;
+            return_graphql_wire_buf(wire);
+            return Status::Reject;
         }
         let (status, body): (HttpStatus, Vec<u8>) = plugin.handle_http_request(ctx.get_request());
         ctx.get_mut_response()

@@ -1106,6 +1106,29 @@ async fn test_mcp_hook_subproc_open_origins() {
 fn test_mcp_fast_parser_edge_cases() {
     assert_eq!(skip_mcp_ws(b" \t\n\rx", 0), 4usize);
     assert_eq!(parse_mcp_plain_ascii(b"\"ok\"", 0), Some(("ok", 4usize)));
+    assert_eq!(
+        parse_mcp_plain_ascii(b"\"0123456789abcdef0123456789abcdef\"", 0),
+        Some(("0123456789abcdef0123456789abcdef", 34usize))
+    );
+    assert_eq!(
+        parse_mcp_plain_ascii(b"\"0123456789abcdef\"tail", 0),
+        Some(("0123456789abcdef", 18usize))
+    );
+    assert_eq!(
+        parse_mcp_plain_ascii(b"\"0123456789abcd\"tail", 0),
+        Some(("0123456789abcd", 16usize))
+    );
+    assert!(parse_mcp_plain_ascii(b"\"0123456789abcde\\n\"tail", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"0123456789abcde\x01\"tail", 0).is_none());
+    assert!(parse_mcp_plain_ascii(b"\"0123456789abcde\x80\"tail", 0).is_none());
+    assert!(!has_json_escape_bytes(b"0123456789abcdef0123456789abcdef"));
+    assert!(has_json_escape_bytes(b"0123456789abcde\n0123456789abcdef"));
+    assert!(has_json_escape_bytes(b"0123456789abcde\"0123456789abcdef"));
+    assert!(has_json_escape_bytes(b"0123456789abcde\\0123456789abcdef"));
+    assert!(!has_json_escape_bytes(
+        b"0123456789abcdef\xc3\xa90123456789abcdef"
+    ));
+    assert!(parse_mcp_plain_ascii(b"", 0).is_none());
     assert!(parse_mcp_plain_ascii(b"abc", 0).is_none());
     assert!(parse_mcp_plain_ascii(b"\"unterminated", 0).is_none());
     assert!(parse_mcp_plain_ascii(b"\"a\x01b\"", 0).is_none());

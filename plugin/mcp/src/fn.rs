@@ -165,25 +165,27 @@ pub(crate) fn push_u64_json(mut val: u64, out: &mut Vec<u8>) {
         out.push(ASCII_ZERO + (val as u8));
         return;
     }
-    let mut digits: [u8; 20] = [0u8; 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut pos: usize = 20;
     while val >= 100 {
         let pair: usize = ((val % 100) as usize) * 2;
         val /= 100;
         pos -= 2;
-        digits[pos] = MCP_DEC_DIGITS_LUT[pair];
-        digits[pos + 1] = MCP_DEC_DIGITS_LUT[pair + 1];
+        digits[pos].write(MCP_DEC_DIGITS_LUT[pair]);
+        digits[pos + 1].write(MCP_DEC_DIGITS_LUT[pair + 1]);
     }
     if val < 10 {
         pos -= 1;
-        digits[pos] = ASCII_ZERO + (val as u8);
+        digits[pos].write(ASCII_ZERO + (val as u8));
     } else {
         let pair: usize = (val as usize) * 2;
         pos -= 2;
-        digits[pos] = MCP_DEC_DIGITS_LUT[pair];
-        digits[pos + 1] = MCP_DEC_DIGITS_LUT[pair + 1];
+        digits[pos].write(MCP_DEC_DIGITS_LUT[pair]);
+        digits[pos + 1].write(MCP_DEC_DIGITS_LUT[pair + 1]);
     }
-    out.extend_from_slice(&digits[pos..]);
+    let formatted: &[u8] =
+        unsafe { from_raw_parts(digits.as_ptr().add(pos).cast::<u8>(), 20 - pos) };
+    out.extend_from_slice(formatted);
 }
 
 /// Appends a signed 64-bit integer in ASCII decimal directly into `out`.
@@ -200,7 +202,7 @@ pub(crate) fn push_i64_json(val: i64, out: &mut Vec<u8>) {
     push_u64_json(val.unsigned_abs(), out);
 }
 
-/// Reports whether `bytes` contains any JSON-escapable byte (`< 0x20`, `"` or `\`) using 8-byte SWAR.
+/// Reports whether `bytes` contains any JSON-escapable byte (`< 0x20`, `"` or `\`) using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -211,19 +213,64 @@ pub(crate) fn push_i64_json(val: i64, out: &mut Vec<u8>) {
 /// - `bool` - `true` when `serde_json` escaping is required.
 #[inline(always)]
 pub(crate) fn has_json_escape_bytes(bytes: &[u8]) -> bool {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & !word & SWAR_HIGH_BITS;
-        let xq: u64 = word ^ SWAR_QUOTE_BROADCAST;
-        let is_quote: u64 = xq.wrapping_sub(SWAR_ONES_BROADCAST) & !xq & SWAR_HIGH_BITS;
-        let xb: u64 = word ^ SWAR_BACKSLASH_BROADCAST;
-        let is_bs: u64 = xb.wrapping_sub(SWAR_ONES_BROADCAST) & !xb & SWAR_HIGH_BITS;
-        if ((below_space | is_quote) | is_bs) != 0 {
-            return true;
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_space: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        let v_quote: uint8x16_t = unsafe { vdupq_n_u8(ASCII_QUOTE) };
+        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(ASCII_BACKSLASH) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let ctrl: uint8x16_t = unsafe { vcltq_u8(chunk, v_space) };
+            let quote: uint8x16_t = unsafe { vceqq_u8(chunk, v_quote) };
+            let bs: uint8x16_t = unsafe { vceqq_u8(chunk, v_bs) };
+            let any: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(ctrl, quote), bs) };
+            if unsafe { vmaxvq_u8(any) } != 0 {
+                return true;
+            }
+            i += 16;
         }
     }
-    rem.iter()
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_sign: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_space_xor: __m128i = unsafe { _mm_set1_epi8((0x20u8 ^ 0x80u8) as i8) };
+        let v_quote: __m128i = unsafe { _mm_set1_epi8(ASCII_QUOTE as i8) };
+        let v_bs: __m128i = unsafe { _mm_set1_epi8(ASCII_BACKSLASH as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let ctrl: __m128i =
+                unsafe { _mm_cmplt_epi8(_mm_xor_si128(chunk, v_sign), v_space_xor) };
+            let quote: __m128i = unsafe { _mm_cmpeq_epi8(chunk, v_quote) };
+            let bs: __m128i = unsafe { _mm_cmpeq_epi8(chunk, v_bs) };
+            let any: __m128i = unsafe { _mm_or_si128(_mm_or_si128(ctrl, quote), bs) };
+            if unsafe { _mm_movemask_epi8(any) } != 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, _): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word: u64 = u64::from_ne_bytes(*chunk);
+            let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & !word & SWAR_HIGH_BITS;
+            let xq: u64 = word ^ SWAR_QUOTE_BROADCAST;
+            let is_quote: u64 = xq.wrapping_sub(SWAR_ONES_BROADCAST) & !xq & SWAR_HIGH_BITS;
+            let xb: u64 = word ^ SWAR_BACKSLASH_BROADCAST;
+            let is_bs: u64 = xb.wrapping_sub(SWAR_ONES_BROADCAST) & !xb & SWAR_HIGH_BITS;
+            if ((below_space | is_quote) | is_bs) != 0 {
+                return true;
+            }
+            i += 8;
+        }
+    }
+    bytes[i..]
+        .iter()
         .any(|&b: &u8| b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH)
 }
 
@@ -495,7 +542,7 @@ pub(crate) fn skip_mcp_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Parses an unescaped plain ASCII JSON string literal starting at `pos`.
+/// Parses an unescaped plain ASCII JSON string literal starting at `pos` using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -510,9 +557,64 @@ pub(crate) fn parse_mcp_plain_ascii(bytes: &[u8], pos: usize) -> Option<(&str, u
     if *bytes.get(pos)? != ASCII_QUOTE {
         return None;
     }
+    let len: usize = bytes.len();
     let start: usize = pos + 1;
     let mut i: usize = start;
-    while i < bytes.len() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_space: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        let v_range: uint8x16_t = unsafe { vdupq_n_u8(0x60) };
+        let v_quote: uint8x16_t = unsafe { vdupq_n_u8(ASCII_QUOTE) };
+        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(ASCII_BACKSLASH) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let out_of_range: uint8x16_t = unsafe { vcgeq_u8(vsubq_u8(chunk, v_space), v_range) };
+            let quote: uint8x16_t = unsafe { vceqq_u8(chunk, v_quote) };
+            let bs: uint8x16_t = unsafe { vceqq_u8(chunk, v_bs) };
+            let stop: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(out_of_range, quote), bs) };
+            if unsafe { vmaxvq_u8(stop) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(stop), 4)),
+                        0,
+                    )
+                };
+                i += (nibbles.trailing_zeros() as usize) >> 2;
+                if bytes[i] == ASCII_QUOTE {
+                    let s: &str = unsafe { from_utf8_unchecked(&bytes[start..i]) };
+                    return Some((s, i + 1));
+                }
+                return None;
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_space: __m128i = unsafe { _mm_set1_epi8(0x20) };
+        let v_quote: __m128i = unsafe { _mm_set1_epi8(ASCII_QUOTE as i8) };
+        let v_bs: __m128i = unsafe { _mm_set1_epi8(ASCII_BACKSLASH as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let out_of_range: __m128i = unsafe { _mm_cmplt_epi8(chunk, v_space) };
+            let quote: __m128i = unsafe { _mm_cmpeq_epi8(chunk, v_quote) };
+            let bs: __m128i = unsafe { _mm_cmpeq_epi8(chunk, v_bs) };
+            let mask: i32 =
+                unsafe { _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(out_of_range, quote), bs)) };
+            if mask != 0 {
+                i += mask.trailing_zeros() as usize;
+                if bytes[i] == ASCII_QUOTE {
+                    let s: &str = unsafe { from_utf8_unchecked(&bytes[start..i]) };
+                    return Some((s, i + 1));
+                }
+                return None;
+            }
+            i += 16;
+        }
+    }
+    while i < len {
         let b: u8 = bytes[i];
         if b == ASCII_QUOTE {
             let s: &str = unsafe { from_utf8_unchecked(&bytes[start..i]) };

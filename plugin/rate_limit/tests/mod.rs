@@ -12,7 +12,7 @@ use std::{
 };
 
 use hyperlane::{
-    RequestConfig, Transport,
+    HttpVersion, RequestConfig, Transport,
     tokio::{
         self,
         io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},

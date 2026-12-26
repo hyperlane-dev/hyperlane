@@ -134,18 +134,23 @@ pub(crate) const RPC_WIRE_POOL_MAX_CAP: usize = 16 * 1024;
 pub(crate) const RPC_BATCH_ITEM_EST_CAP: usize = 64;
 
 /// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_BITS: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR broadcast ASCII space mask (`0x20` repeated) for control-byte detection.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
 
 /// SWAR broadcast ASCII double-quote mask (`0x22` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
 
 /// SWAR broadcast ASCII backslash mask (`0x5C` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_BSLASH_MASK: u64 = 0x5c5c_5c5c_5c5c_5c5c;
 
 /// Serde visitor expectation message for JSON-RPC batch arrays.

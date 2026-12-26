@@ -80,6 +80,30 @@ pub(crate) const FIXED_WIN_COUNT_MASK: u64 = 0xFFFF_FFFF;
 pub(crate) const ATTR_RATE_LIMIT_REJECTED_MAP_KEY: &str =
     "External(\"hyperlane_plugin_rate_limit_rejected\")";
 
+/// Stack buffer capacity in bytes for zero-allocation HTTP/1.1 `429 Too Many Requests` wire framing.
+pub(crate) const WIRE_429_STACK_BUF_LEN: usize = 256;
+
+/// HTTP/1.1 `429 Too Many Requests` status line prefix.
+pub(crate) const WIRE_429_STATUS: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\n";
+
+/// HTTP/1.1 `ratelimit-limit: ` header prefix.
+pub(crate) const WIRE_HDR_LIMIT: &[u8] = b"ratelimit-limit: ";
+
+/// HTTP/1.1 `ratelimit-remaining: ` header prefix.
+pub(crate) const WIRE_HDR_REMAINING: &[u8] = b"ratelimit-remaining: ";
+
+/// HTTP/1.1 `ratelimit-reset: ` header prefix.
+pub(crate) const WIRE_HDR_RESET: &[u8] = b"ratelimit-reset: ";
+
+/// HTTP/1.1 `retry-after: ` header prefix.
+pub(crate) const WIRE_HDR_RETRY_AFTER: &[u8] = b"retry-after: ";
+
+/// HTTP/1.1 CRLF line terminator.
+pub(crate) const WIRE_CRLF: &[u8] = b"\r\n";
+
+/// HTTP/1.1 `429` empty-body trailer (`content-length: 0` + `connection: keep-alive` + CRLF).
+pub(crate) const WIRE_429_TAIL: &[u8] = b"content-length: 0\r\nconnection: keep-alive\r\n\r\n";
+
 /// Preformatted `"0"`..=`"99"` decimal strings avoiding formatting on common `RateLimit-*` values.
 pub(crate) const DEC_0_99: [&str; 100] = [
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",

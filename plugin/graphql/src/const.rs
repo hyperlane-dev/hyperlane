@@ -118,6 +118,43 @@ pub(crate) const JSON_ERR_MISSING_QUERY: &[u8] =
 pub(crate) const JSON_ERR_METHOD_NOT_ALLOWED: &[u8] =
     br#"{"errors":[{"message":"only GET and POST are supported on GraphQL endpoint"}]}"#;
 
+/// HTTP/1.1 `200 OK` GraphQL JSON response prefix up to the `content-length` value.
+pub(crate) const WIRE_HTTP11_200_JSON_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// HTTP/1.1 `400 Bad Request` GraphQL JSON response prefix up to the `content-length` value.
+pub(crate) const WIRE_HTTP11_400_JSON_PREFIX: &[u8] = b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/json; charset=utf-8\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// HTTP/1.1 `405 Method Not Allowed` GraphQL JSON response prefix up to the `content-length` value.
+pub(crate) const WIRE_HTTP11_405_JSON_PREFIX: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\ncontent-type: application/json; charset=utf-8\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// HTTP/1.1 header block terminator (`\r\n\r\n`).
+pub(crate) const WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// Maximum HTTP/1.1 response header headroom reserved at the front of pooled GraphQL wire buffers.
+pub(crate) const GRAPHQL_WIRE_HEADER_RESERVE: usize =
+    WIRE_HTTP11_405_JSON_PREFIX.len() + 20 + WIRE_HEADER_END.len();
+
+/// Maximum number of reusable HTTP/1.1 wire buffers cached per worker thread.
+pub(crate) const GRAPHQL_WIRE_POOL_MAX_BUFS: usize = 8;
+
+/// Maximum buffer capacity retained in the per-thread GraphQL wire buffer pool (`16 KiB`).
+pub(crate) const GRAPHQL_WIRE_POOL_MAX_CAP: usize = 16 * 1024;
+
+/// ASCII digit zero byte (`'0'`).
+pub(crate) const BYTE_ZERO: u8 = b'0';
+
+/// Two-digit ASCII decimal lookup pairs for `00..=99`.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 /// Lookup table classifying GraphQL trivia bytes (`0` = token, `1` = ASCII whitespace or comma, `2` = `#` comment).
 pub(crate) const GRAPHQL_TRIVIA_LUT: [u8; 256] = {
     let mut lut: [u8; 256] = [0u8; 256];
