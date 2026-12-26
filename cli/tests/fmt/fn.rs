@@ -103,10 +103,11 @@ fn test_format_hyperlane_attributes_edge_cases() {
     assert_eq!(hits_crlf, 1);
     assert_eq!(formatted_crlf, "#[methods(get, post)]\nfn ok() {}");
     let mixed: &str = concat!(
-        "#[unclosed\n",
-        "#[no_paren]\n",
-        "#[missing_open)]\n",
-        "#[unknown_attr( a , b )]\n",
+        "#[route_unclosed\n",
+        "#[route_no_paren]\n",
+        "#[route_missing_open)]\n",
+        "#[route_unknown( a , b )]\n",
+        "#[route(a)]\n",
         "#[methods(   )]\n",
         "#[route( \"/a,\\\"b\\\\c\\\"\" , (x, [y, {z}]) , , \"tail\" , )]\n",
         "fn keep() {}\n"
@@ -191,6 +192,23 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
     assert!(!source_needs_hyperlane_attr_format(eof_hash, &mut scratch));
     assert!(try_format_hyperlane_attributes_with_scratch(eof_hash, &mut scratch).is_none());
 
+    let eof_attr_prefix: &str = "let x: i32 = 1; #[a";
+    assert!(!source_needs_hyperlane_attr_format(
+        eof_attr_prefix,
+        &mut scratch
+    ));
+    assert!(try_format_hyperlane_attributes_with_scratch(eof_attr_prefix, &mut scratch).is_none());
+
+    let non_hyperlane_attrs: &str =
+        "#[derive(Clone, Debug)]\n#[inline(always)]\n#[cfg(test)]\nfn demo() {}\n";
+    assert!(!source_needs_hyperlane_attr_format(
+        non_hyperlane_attrs,
+        &mut scratch
+    ));
+    assert!(
+        try_format_hyperlane_attributes_with_scratch(non_hyperlane_attrs, &mut scratch).is_none()
+    );
+
     let inline_attr: &str = "let raw: &str = \"#[route( a , b )]\";\nfn f() {}\n";
     assert!(!source_needs_hyperlane_attr_format(
         inline_attr,
@@ -227,6 +245,10 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
         &mut scratch
     ));
     assert!(try_format_hyperlane_attributes_with_scratch(eof_clean_attr, &mut scratch).is_none());
+    assert!(!source_needs_hyperlane_attr_format(
+        "#[route(a)]\n",
+        &mut scratch
+    ));
 
     let trailing_cr_only: &str = "fn a() {}\r";
     assert!(!source_needs_hyperlane_attr_format(

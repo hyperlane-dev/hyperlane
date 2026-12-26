@@ -83,6 +83,9 @@ impl ChunkedDecoder {
             if &body_bytes[data_end..next] != HTTP_BR_BYTES {
                 return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
             }
+            if decoded.is_empty() {
+                decoded.reserve(body_bytes.len().saturating_sub(*cursor));
+            }
             decoded.extend_from_slice(&body_bytes[data_start..data_end]);
             *cursor = next;
         }

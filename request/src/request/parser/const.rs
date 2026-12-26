@@ -145,6 +145,9 @@ pub(crate) const REASON_OK_BYTES: &[u8] = b"OK";
 /// Canonical reason phrase string for HTTP `200 OK`.
 pub(crate) const REASON_OK_STR: &str = "OK";
 
+/// Fast-path HTTP/1.1 `200 OK` status line with CRLF terminator.
+pub(crate) const FAST_HTTP11_200_OK_CRLF: &[u8] = b"HTTP/1.1 200 OK\r\n";
+
 /// The separator before a chunk extension.
 pub(crate) const CHUNK_EXTENSION_SEPARATOR: u8 = b';';
 

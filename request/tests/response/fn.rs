@@ -30,6 +30,12 @@ fn test_response_from_bytes_parses_status_headers_body() {
     assert_eq!(response.text(), "hello");
     assert!(response.is_success());
     assert!(!response.is_redirect());
+    let long_key: String = "X-".to_owned() + &"A".repeat(70);
+    let extra_raw: String =
+        format!("HTTP/1.1 200 OK\r\n{long_key}: longval\r\nX-Caf\u{00E9}: utf8val\r\n\r\n");
+    let extra_resp: HttpResponse = HttpResponse::from_bytes(extra_raw.as_bytes());
+    assert_eq!(extra_resp.get_header(&long_key), Some("longval"));
+    assert_eq!(extra_resp.get_header("x-caf\u{00E9}"), Some("utf8val"));
 }
 
 #[test]

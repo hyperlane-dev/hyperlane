@@ -38,111 +38,106 @@ impl HttpResponse {
         if response.is_empty() {
             return Self::default();
         }
-        let status_end: usize = find_crlf(response, 0).unwrap_or(response.len());
-        let status_line: &[u8] = &response[..status_end];
-        let sl_len: usize = status_line.len();
-        let mut idx: usize = 0;
-        while idx < sl_len && (status_line[idx] == SPACE_U8 || status_line[idx] == TAB_U8) {
-            idx += 1;
-        }
-        let v_start: usize = idx;
-        while idx < sl_len && status_line[idx] != SPACE_U8 && status_line[idx] != TAB_U8 {
-            idx += 1;
-        }
-        let version_bytes: &[u8] = &status_line[v_start..idx];
-        while idx < sl_len && (status_line[idx] == SPACE_U8 || status_line[idx] == TAB_U8) {
-            idx += 1;
-        }
-        let c_start: usize = idx;
-        while idx < sl_len && status_line[idx] != SPACE_U8 && status_line[idx] != TAB_U8 {
-            idx += 1;
-        }
-        let code_bytes: &[u8] = &status_line[c_start..idx];
-        while idx < sl_len && (status_line[idx] == SPACE_U8 || status_line[idx] == TAB_U8) {
-            idx += 1;
-        }
-        let mut r_end: usize = sl_len;
-        while r_end > idx
-            && (status_line[r_end - 1] == SPACE_U8 || status_line[r_end - 1] == TAB_U8)
-        {
-            r_end -= 1;
-        }
-        let reason_bytes: &[u8] = &status_line[idx..r_end];
-        let version: HttpVersion = if version_bytes.is_empty() {
-            HttpVersion::default()
-        } else if version_bytes == HTTP_VERSION_1_1.as_bytes() {
-            HttpVersion::Http1_1
-        } else if version_bytes == HTTP_VERSION_1_0.as_bytes() {
-            HttpVersion::Http1_0
-        } else if version_bytes == HTTP_VERSION_2.as_bytes() {
-            HttpVersion::Http2
-        } else {
-            from_utf8(version_bytes)
-                .ok()
-                .and_then(|version_str: &str| version_str.parse::<HttpVersion>().ok())
-                .unwrap_or_default()
-        };
-        let status_code: usize = if code_bytes.is_empty() {
-            HttpStatus::Unknown.code()
-        } else {
-            let mut parsed: usize = 0;
-            let mut valid: bool = true;
-            for &byte in code_bytes {
-                if byte.is_ascii_digit() {
-                    if let Some(next) = parsed
-                        .checked_mul(10)
-                        .and_then(|val: usize| val.checked_add((byte - ASCII_ZERO) as usize))
-                    {
-                        parsed = next;
-                    } else {
-                        valid = false;
-                        break;
-                    }
+        let (version, status_code, reason_phrase, mut pos): (HttpVersion, usize, String, usize) =
+            if response.starts_with(FAST_HTTP11_200_OK_CRLF) {
+                (
+                    HttpVersion::Http1_1,
+                    200,
+                    REASON_OK_STR.to_owned(),
+                    FAST_HTTP11_200_OK_CRLF.len(),
+                )
+            } else {
+                let status_end: usize = find_crlf(response, 0).unwrap_or(response.len());
+                let status_line: &[u8] = &response[..status_end];
+                let sl_len: usize = status_line.len();
+                let mut idx: usize = 0;
+                while idx < sl_len && (status_line[idx] == SPACE_U8 || status_line[idx] == TAB_U8) {
+                    idx += 1;
+                }
+                let v_start: usize = idx;
+                while idx < sl_len && status_line[idx] != SPACE_U8 && status_line[idx] != TAB_U8 {
+                    idx += 1;
+                }
+                let version_bytes: &[u8] = &status_line[v_start..idx];
+                while idx < sl_len && (status_line[idx] == SPACE_U8 || status_line[idx] == TAB_U8) {
+                    idx += 1;
+                }
+                let c_start: usize = idx;
+                while idx < sl_len && status_line[idx] != SPACE_U8 && status_line[idx] != TAB_U8 {
+                    idx += 1;
+                }
+                let code_bytes: &[u8] = &status_line[c_start..idx];
+                while idx < sl_len && (status_line[idx] == SPACE_U8 || status_line[idx] == TAB_U8) {
+                    idx += 1;
+                }
+                let mut r_end: usize = sl_len;
+                while r_end > idx
+                    && (status_line[r_end - 1] == SPACE_U8 || status_line[r_end - 1] == TAB_U8)
+                {
+                    r_end -= 1;
+                }
+                let reason_bytes: &[u8] = &status_line[idx..r_end];
+                let version: HttpVersion = if version_bytes.is_empty() {
+                    HttpVersion::default()
+                } else if version_bytes == HTTP_VERSION_1_1.as_bytes() {
+                    HttpVersion::Http1_1
+                } else if version_bytes == HTTP_VERSION_1_0.as_bytes() {
+                    HttpVersion::Http1_0
+                } else if version_bytes == HTTP_VERSION_2.as_bytes() {
+                    HttpVersion::Http2
                 } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                parsed
-            } else {
-                HttpStatus::Unknown.code()
-            }
-        };
-        let reason_phrase: String = if reason_bytes.is_empty() {
-            HttpStatus::Unknown.to_string()
-        } else {
-            let needs_ws_collapse: bool = reason_bytes.contains(&TAB_U8)
-                || reason_bytes
-                    .windows(2)
-                    .any(|pair: &[u8]| pair[0] == SPACE_U8 && pair[1] == SPACE_U8);
-            if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
-                reason_str.to_owned()
-            } else {
-                let mut result: String = String::with_capacity(reason_bytes.len());
-                for word in reason_bytes.split(|b: &u8| *b == SPACE_U8 || *b == TAB_U8) {
-                    if word.is_empty() {
-                        continue;
+                    from_utf8(version_bytes)
+                        .ok()
+                        .and_then(|version_str: &str| version_str.parse::<HttpVersion>().ok())
+                        .unwrap_or_default()
+                };
+                let status_code: usize = if code_bytes.len() == 3 {
+                    parse_status_code(code_bytes)
+                } else if code_bytes.is_empty() {
+                    HttpStatus::Unknown.code()
+                } else {
+                    parse_decimal_bytes(code_bytes).unwrap_or_else(|_| HttpStatus::Unknown.code())
+                };
+                let reason_phrase: String = if reason_bytes.is_empty() {
+                    HttpStatus::Unknown.to_string()
+                } else if reason_bytes == REASON_OK_BYTES {
+                    REASON_OK_STR.to_owned()
+                } else {
+                    let needs_ws_collapse: bool = reason_bytes.contains(&TAB_U8)
+                        || reason_bytes
+                            .windows(2)
+                            .any(|pair: &[u8]| pair[0] == SPACE_U8 && pair[1] == SPACE_U8);
+                    if !needs_ws_collapse && let Ok(reason_str) = from_utf8(reason_bytes) {
+                        reason_str.to_owned()
+                    } else {
+                        let mut result: String = String::with_capacity(reason_bytes.len());
+                        for word in reason_bytes.split(|b: &u8| *b == SPACE_U8 || *b == TAB_U8) {
+                            if word.is_empty() {
+                                continue;
+                            }
+                            if !result.is_empty() {
+                                result.push(' ');
+                            }
+                            result.push_str(&String::from_utf8_lossy(word));
+                        }
+                        result
                     }
-                    if !result.is_empty() {
-                        result.push(' ');
-                    }
-                    result.push_str(&String::from_utf8_lossy(word));
-                }
-                result
-            }
-        };
-        let mut pos: usize = if status_end < response.len() {
-            status_end + HTTP_BR_BYTES.len()
-        } else {
-            response.len()
-        };
+                };
+                let next: usize = if status_end < response.len() {
+                    status_end + HTTP_BR_BYTES.len()
+                } else {
+                    response.len()
+                };
+                (version, status_code, reason_phrase, next)
+            };
         let mut headers: HashMapXxHash3_64<String, String> =
             if pos < response.len() && !response[pos..].starts_with(HTTP_BR_BYTES) {
-                HashMap::with_capacity_and_hasher(4, BuildHasherDefault::default())
+                HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default())
             } else {
                 Self::new_response_headers()
             };
+        let mut lower_buf: [MaybeUninit<u8>; STACK_RESP_HEADER_KEY_LIMIT] =
+            [const { MaybeUninit::uninit() }; STACK_RESP_HEADER_KEY_LIMIT];
         let mut body_start: usize = response.len();
         while pos < response.len() {
             let line_end: usize = find_crlf(response, pos).unwrap_or(response.len());
@@ -160,25 +155,34 @@ impl HttpResponse {
                 && colon_pos > 0
                 && colon_pos + 1 < line.len()
             {
-                let key_bytes: &[u8] = &line[..colon_pos];
-                let value_start: usize = if line[colon_pos + 1] == SPACE_U8 {
-                    colon_pos + 2
-                } else {
-                    colon_pos + 1
-                };
-                let value_bytes: &[u8] = &line[value_start..];
-                if let (Ok(key_str), Ok(value_str)) = (from_utf8(key_bytes), from_utf8(value_bytes))
+                let key_bytes: &[u8] = line[..colon_pos].trim_ascii();
+                let value_bytes: &[u8] = line[colon_pos + 1..].trim_ascii();
+                if key_bytes.len() <= STACK_RESP_HEADER_KEY_LIMIT
+                    && key_bytes.is_ascii()
+                    && let Ok(val_str) = from_utf8(value_bytes)
                 {
-                    let key_owned: String = key_str.trim().to_ascii_lowercase();
-                    let val_trimmed: &str = value_str.trim();
-                    if key_owned == SET_COOKIE
+                    for (idx, &byte) in key_bytes.iter().enumerate() {
+                        lower_buf[idx].write(byte.to_ascii_lowercase());
+                    }
+                    // SAFETY: Every byte in `0..key_bytes.len()` is ASCII (< 0x80) and initialized above.
+                    let lower_key: &str = unsafe {
+                        from_utf8_unchecked(slice::from_raw_parts(
+                            lower_buf.as_ptr().cast::<u8>(),
+                            key_bytes.len(),
+                        ))
+                    };
+                    if lower_key == SET_COOKIE
                         && let Some(existing) = headers.get_mut(SET_COOKIE)
                     {
                         existing.push(SET_COOKIE_DELIMITER);
-                        existing.push_str(val_trimmed);
+                        existing.push_str(val_str);
                     } else {
-                        headers.insert(key_owned, val_trimmed.to_owned());
+                        headers.insert(lower_key.to_owned(), val_str.to_owned());
                     }
+                } else if let (Ok(key_str), Ok(value_str)) =
+                    (from_utf8(key_bytes), from_utf8(value_bytes))
+                {
+                    headers.insert(key_str.to_ascii_lowercase(), value_str.to_owned());
                 }
             }
             pos = next_pos;

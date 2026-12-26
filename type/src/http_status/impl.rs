@@ -13,6 +13,7 @@ impl HttpStatus {
     /// # Returns
     ///
     /// - `usize` - The numeric status code.
+    #[inline(always)]
     pub fn code(&self) -> usize {
         match self {
             Self::Continue => 100,
@@ -108,6 +109,7 @@ impl HttpStatus {
     /// # Returns
     ///
     /// - `&'static str` - The standard status text description.
+    #[inline(always)]
     pub fn phrase_ref(code: usize) -> &'static str {
         match code {
             100 => CONTINUE,
@@ -187,11 +189,12 @@ impl HttpStatus {
     /// # Returns
     ///
     /// - `bool` - True if the string matches either code or description.
+    #[inline(always)]
     pub fn same<C>(&self, code_str: C) -> bool
     where
         C: AsRef<str>,
     {
-        self.to_string().eq_ignore_ascii_case(code_str.as_ref())
+        Self::phrase_ref(self.code()).eq_ignore_ascii_case(code_str.as_ref())
     }
 }
 
@@ -292,8 +295,26 @@ impl FromStr for HttpStatus {
     /// # Returns
     ///
     /// - `Result<Self, Self::Err>` - The parsed status or error.
+    #[inline(always)]
     fn from_str(code_str: &str) -> Result<Self, Self::Err> {
-        if let Ok(code) = code_str.parse::<usize>() {
+        let bytes: &[u8] = code_str.as_bytes();
+        let parsed: Option<usize> = if bytes.len() == 3 {
+            let word: u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], b'0']);
+            let non_digit: u32 =
+                (word.wrapping_sub(0x3030_3030) | 0x3939_3939u32.wrapping_sub(word)) & 0x8080_8080;
+            if non_digit == 0 {
+                Some(
+                    usize::from(bytes[0] - b'0') * 100
+                        + usize::from(bytes[1] - b'0') * 10
+                        + usize::from(bytes[2] - b'0'),
+                )
+            } else {
+                None
+            }
+        } else {
+            code_str.parse::<usize>().ok()
+        };
+        if let Some(code) = parsed {
             match code {
                 100 => Ok(Self::Continue),
                 101 => Ok(Self::SwitchingProtocols),
