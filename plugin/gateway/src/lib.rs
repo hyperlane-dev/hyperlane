@@ -25,8 +25,10 @@ pub(crate) use {r#fn::*, r#static::*};
 use std::{
     collections::{HashSet, VecDeque},
     fmt::{self, Write},
+    mem::MaybeUninit,
     net::{IpAddr, SocketAddr},
-    str::{from_utf8, from_utf8_unchecked},
+    slice::from_raw_parts,
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},

@@ -399,3 +399,22 @@ async fn test_waf_hook_lifecycle_and_end_to_end_server() {
     control.shutdown().await;
     control.wait().await;
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_waf_dfa_x86_ssse3_and_scalar_parity() {
+    let entries: Vec<(String, String, WafCategory)> = vec![(
+        "r1".to_owned(),
+        "<script".to_owned(),
+        WafCategory::CrossSiteScripting,
+    )];
+    let dfa: AhoCorasickDfa = AhoCorasickDfa::compile(&entries);
+    let clean: &[u8] = b"0123456789012345678901234567890123456789";
+    let dirty: &[u8] = b"01234567890123456789<script>alert(1)</script>";
+    assert!(dfa.find_raw_x86_or_scalar(clean, false).is_none());
+    assert!(dfa.find_raw_x86_or_scalar(dirty, false).is_some());
+    if has_x86_ssse3() {
+        assert!(dfa.find_raw_x86_or_scalar(clean, true).is_none());
+        assert!(dfa.find_raw_x86_or_scalar(dirty, true).is_some());
+    }
+}

@@ -153,6 +153,17 @@ pub(crate) fn dfa_class_to_category(code: u8) -> BotCategory {
     }
 }
 
+/// Reports whether the running `x86_64` CPU supports SSSE3 (`pshufb`) instructions.
+///
+/// # Returns
+///
+/// - `bool` - `true` when SSSE3 is available at runtime.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_x86_ssse3() -> bool {
+    is_x86_feature_detected!("ssse3")
+}
+
 /// Compiles case-insensitive `(pattern, dfa_class)` pairs into an alphabet-compressed flat-table Aho-Corasick DFA.
 ///
 /// # Arguments
@@ -225,14 +236,34 @@ pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
         }
     }
     let mut transitions: Vec<u32> = Vec::with_capacity(state_count * stride);
-    for row in trie_next {
-        transitions.extend_from_slice(&row);
+    for row in &trie_next {
+        for &next_raw in row {
+            let next_state: usize = next_raw as usize;
+            let out_bits: u32 = u32::from(outputs[next_state]) << DFA_CLASS_SHIFT;
+            let row_offset: u32 = (next_state * stride) as u32;
+            transitions.push(row_offset | out_bits);
+        }
+    }
+    let mut root_start_lo: [u8; 16] = [0u8; 16];
+    let mut root_start_hi: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (byte_val, &cls_u8) in class_map.iter().enumerate() {
+        let cls: usize = usize::from(cls_u8);
+        if transitions[cls] != 0 {
+            let lo: usize = byte_val & 0x0F;
+            let hi: usize = byte_val >> 4;
+            if hi < 8 {
+                root_start_lo[lo] |= 1u8 << hi;
+            } else {
+                root_start_lo[lo] = 0xFF;
+                root_start_hi[hi] = 0xFF;
+            }
+        }
     }
     UaDfa {
         class_map,
-        stride,
         transitions: transitions.into_boxed_slice(),
-        outputs: outputs.into_boxed_slice(),
+        root_start_lo,
+        root_start_hi,
     }
 }
 
@@ -253,22 +284,63 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) ->
         return false;
     }
     let first: u8 = needle[0];
+    let first_upper: u8 = first.to_ascii_uppercase();
     let limit: usize = haystack.len() - n_len;
     let mut idx: usize = 0;
-    while idx <= limit {
-        if haystack[idx].to_ascii_lowercase() == first {
-            let mut matched: bool = true;
-            let mut off: usize = 1;
-            while off < n_len {
-                if haystack[idx + off].to_ascii_lowercase() != needle[off] {
-                    matched = false;
-                    break;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let v_lo: uint8x16_t = vdupq_n_u8(first);
+        let v_hi: uint8x16_t = vdupq_n_u8(first_upper);
+        while idx + 16 <= limit + 1 {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vorrq_u8(vceqq_u8(chunk, v_lo), vceqq_u8(chunk, v_hi));
+            if vmaxvq_u8(eq) == 0 {
+                idx += 16;
+                continue;
+            }
+            let mut nibbles: u64 = vget_lane_u64(
+                vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                0,
+            );
+            while nibbles != 0 {
+                let lane: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                let pos: usize = idx + lane;
+                if haystack[pos + 1..pos + n_len].eq_ignore_ascii_case(&needle[1..]) {
+                    return true;
                 }
-                off += 1;
+                nibbles &= !(0xFu64 << (lane * 4));
             }
-            if matched {
-                return true;
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let v_lo: __m128i = _mm_set1_epi8(first as i8);
+        let v_hi: __m128i = _mm_set1_epi8(first_upper as i8);
+        while idx + 16 <= limit + 1 {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let eq: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lo), _mm_cmpeq_epi8(chunk, v_hi));
+            let mut mask: u32 = _mm_movemask_epi8(eq) as u32;
+            while mask != 0 {
+                let lane: usize = mask.trailing_zeros() as usize;
+                let pos: usize = idx + lane;
+                if haystack[pos + 1..pos + n_len].eq_ignore_ascii_case(&needle[1..]) {
+                    return true;
+                }
+                mask &= mask - 1;
             }
+            idx += 16;
+        }
+    }
+    while idx <= limit {
+        let b: u8 = haystack[idx];
+        if (b == first || b == first_upper)
+            && haystack[idx + 1..idx + n_len].eq_ignore_ascii_case(&needle[1..])
+        {
+            return true;
         }
         idx += 1;
     }

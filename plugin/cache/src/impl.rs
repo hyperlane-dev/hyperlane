@@ -786,18 +786,23 @@ impl CachePlugin {
                 return;
             }
             let age_secs: u64 = now_ms.saturating_sub(hit.get_stored_at_ms()) / MILLIS_PER_SECOND;
-            let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
+            let mut age_buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
             let age_bytes: &[u8] = format_u64_stack(age_secs, &mut age_buf).as_bytes();
             let prefix_len: usize = wire_parts.with_diag_prefix.len();
             let suffix_len: usize = wire_parts.with_diag_suffix.len();
             let total_len: usize = prefix_len + age_bytes.len() + suffix_len;
             if total_len <= CACHE_WIRE_FAST_STACK_CAP {
-                let mut stack: [u8; CACHE_WIRE_FAST_STACK_CAP] = [0u8; CACHE_WIRE_FAST_STACK_CAP];
-                stack[..prefix_len].copy_from_slice(&wire_parts.with_diag_prefix);
-                stack[prefix_len..prefix_len + age_bytes.len()].copy_from_slice(age_bytes);
-                stack[prefix_len + age_bytes.len()..total_len]
-                    .copy_from_slice(&wire_parts.with_diag_suffix);
-                let _: Result<(), ResponseError> = stream.try_send(&stack[..total_len]).await;
+                let mut stack: MaybeUninit<[u8; CACHE_WIRE_FAST_STACK_CAP]> = MaybeUninit::uninit();
+                let wire_slice: &[u8] = unsafe {
+                    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                    dst.copy_from_nonoverlapping(wire_parts.with_diag_prefix.as_ptr(), prefix_len);
+                    dst.add(prefix_len)
+                        .copy_from_nonoverlapping(age_bytes.as_ptr(), age_bytes.len());
+                    dst.add(prefix_len + age_bytes.len())
+                        .copy_from_nonoverlapping(wire_parts.with_diag_suffix.as_ptr(), suffix_len);
+                    from_raw_parts(dst.cast_const(), total_len)
+                };
+                let _: Result<(), ResponseError> = stream.try_send(wire_slice).await;
             } else {
                 let mut wire: Vec<u8> = Vec::with_capacity(total_len);
                 wire.extend_from_slice(&wire_parts.with_diag_prefix);
@@ -814,7 +819,7 @@ impl CachePlugin {
         }
         if emit_diag {
             let age_secs: u64 = now_ms.saturating_sub(hit.get_stored_at_ms()) / MILLIS_PER_SECOND;
-            let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
+            let mut age_buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
             let age_str: &str = format_u64_stack(age_secs, &mut age_buf);
             resp.set_header(HEADER_X_CACHE, X_CACHE_HIT)
                 .set_header(AGE, age_str);
@@ -911,7 +916,7 @@ impl CacheRequestHook {
             }
             if config.get_emit_diagnostic_headers() {
                 let age_secs: u64 = hit.age_secs();
-                let mut age_buf: [u8; AGE_STACK_BUF_LEN] = [0u8; AGE_STACK_BUF_LEN];
+                let mut age_buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
                 let age_str: &str = format_u64_stack(age_secs, &mut age_buf);
                 resp.set_header(HEADER_X_CACHE, X_CACHE_HIT)
                     .set_header(AGE, age_str);

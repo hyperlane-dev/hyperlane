@@ -155,12 +155,12 @@ pub struct BotGuardMetricsSnapshot {
 pub(crate) struct UaDfa {
     /// Case-folded byte-to-equivalence-class table (`0` represents all unused bytes).
     pub(crate) class_map: [u8; 256],
-    /// Number of equivalence classes per state row.
-    pub(crate) stride: usize,
-    /// Flat row-major transition table (`transitions[state * stride + class] -> next_state`).
+    /// Pre-multiplied flat row-major transitions (`(class_code << 30) | (next_state * stride)`).
     pub(crate) transitions: Box<[u32]>,
-    /// Highest-priority [`DFA_CLASS_*`](crate) classification triggered at each state.
-    pub(crate) outputs: Box<[u8]>,
+    /// Low-nibble 16-byte SIMD mask table for root-state skip prefiltering.
+    pub(crate) root_start_lo: [u8; 16],
+    /// High-nibble 16-byte SIMD mask table for root-state skip prefiltering.
+    pub(crate) root_start_hi: [u8; 16],
 }
 
 /// Fixed-size behavioral rate-tracking entry stored inside one [`BotRateShard`].

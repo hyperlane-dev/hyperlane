@@ -10,6 +10,17 @@ pub(crate) fn current_waf_stripe() -> usize {
     WAF_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
 
+/// Reports whether the running `x86_64` CPU supports SSSE3 (`pshufb`) instructions.
+///
+/// # Returns
+///
+/// - `bool` - `true` when SSSE3 is available at runtime.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_x86_ssse3() -> bool {
+    is_x86_feature_detected!("ssse3")
+}
+
 /// Checks in a single pass whether `input` contains `%` (or `+` when `decode_plus` is true) using 16-byte SIMD/SWAR.
 ///
 /// # Arguments

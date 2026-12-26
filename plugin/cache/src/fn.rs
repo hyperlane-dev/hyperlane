@@ -64,36 +64,45 @@ pub(crate) fn response_header_back<'a>(resp: &'a Response, lower_key: &str) -> O
         .map(String::as_str)
 }
 
-/// Formats a `u64` into a caller-provided 20-byte stack buffer with zero heap allocations.
+/// Formats a `u64` into a caller-provided 20-byte uninitialized stack buffer with zero heap allocations.
 ///
 /// # Arguments
 ///
 /// - `u64` - Integer value to format.
-/// - `&mut [u8; AGE_STACK_BUF_LEN]` - Stack byte buffer.
+/// - `&mut MaybeUninit<[u8; AGE_STACK_BUF_LEN]>` - Uninitialized stack byte buffer.
 ///
 /// # Returns
 ///
 /// - `&str` - Borrowed decimal string slice inside `buf`.
 #[inline(always)]
-pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; AGE_STACK_BUF_LEN]) -> &str {
+pub(crate) fn format_u64_stack(
+    mut value: u64,
+    buf: &mut MaybeUninit<[u8; AGE_STACK_BUF_LEN]>,
+) -> &str {
+    let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
     let mut pos: usize = AGE_STACK_BUF_LEN;
-    while value >= 100 {
-        let pair: usize = ((value % 100) as usize) * 2;
-        value /= 100;
-        pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+    unsafe {
+        while value >= 100 {
+            let pair: usize = ((value % 100) as usize) * 2;
+            value /= 100;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        if value < 10 {
+            pos -= 1;
+            base.add(pos).write(ASCII_ZERO + (value as u8));
+        } else {
+            let pair: usize = (value as usize) * 2;
+            pos -= 2;
+            base.add(pos).write(DEC_DIGITS_LUT[pair]);
+            base.add(pos + 1).write(DEC_DIGITS_LUT[pair + 1]);
+        }
+        from_utf8_unchecked(from_raw_parts(
+            base.add(pos).cast_const(),
+            AGE_STACK_BUF_LEN - pos,
+        ))
     }
-    if value < 10 {
-        pos -= 1;
-        buf[pos] = ASCII_ZERO + (value as u8);
-    } else {
-        let pair: usize = (value as usize) * 2;
-        pos -= 2;
-        buf[pos] = DEC_DIGITS_LUT[pair];
-        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
-    }
-    from_utf8(&buf[pos..]).unwrap_or_default()
 }
 
 /// Computes the shard index for `key` using fast inline 8-byte word mixing.
@@ -322,6 +331,29 @@ pub(crate) fn build_http_cache_key_cow<'a>(ctx: &'a Context) -> Cow<'a, str> {
     if querys.is_empty() {
         return Cow::Borrowed(path);
     }
+    if querys.len() == 1 {
+        let mut key: String = String::new();
+        for (k, vals) in querys {
+            let mut query_bytes: usize = 1;
+            for v in vals {
+                query_bytes += k.len() + v.len() + 2;
+            }
+            key.reserve(path.len() + query_bytes);
+            key.push_str(path);
+            key.push('?');
+            let mut first: bool = true;
+            for v in vals {
+                if !first {
+                    key.push('&');
+                }
+                first = false;
+                key.push_str(k);
+                key.push('=');
+                key.push_str(v);
+            }
+        }
+        return Cow::Owned(key);
+    }
     let mut pairs: Vec<(&str, &VecDeque<String>)> = Vec::with_capacity(querys.len());
     let mut query_bytes: usize = 1;
     for (k, vals) in querys {
@@ -330,11 +362,9 @@ pub(crate) fn build_http_cache_key_cow<'a>(ctx: &'a Context) -> Cow<'a, str> {
             query_bytes += k.len() + v.len() + 2;
         }
     }
-    if pairs.len() > 1 {
-        pairs.sort_unstable_by(
-            |a: &(&str, &VecDeque<String>), b: &(&str, &VecDeque<String>)| a.0.cmp(b.0),
-        );
-    }
+    pairs.sort_unstable_by(
+        |a: &(&str, &VecDeque<String>), b: &(&str, &VecDeque<String>)| a.0.cmp(b.0),
+    );
     let mut key: String = String::with_capacity(path.len() + query_bytes);
     key.push_str(path);
     key.push('?');
