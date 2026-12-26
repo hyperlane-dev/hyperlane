@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-api-version"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 8594 Deprecation/Sunset and multi-strategy API versioning middleware for Hyperlane supporting configurable path-prefix, header, RFC 9110 Accept media-type (16-byte NEON/SSE2/SWAR scanner), and query-parameter extraction, compiled XxHash3_64 version policy tables with aliases, pre-formatted Deprecation/Sunset/Link/X-API-Version/Vary response headers, frozen HTTP/1.1 410/400/406 rejections with H2/H3/HEAD fallback, zero-future synchronous fast paths, Enforce/Monitor modes, and 32-stripe atomic telemetry."""
+keywords = ["http", "api-versioning", "deprecation", "sunset", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

@@ -1,0 +1,648 @@
+use super::*;
+
+/// Returns the current worker thread's telemetry stripe index (`0..32`).
+///
+/// # Returns
+///
+/// - `usize` - Thread-local telemetry stripe index.
+#[inline(always)]
+pub(crate) fn current_stripe_index() -> usize {
+    TELEMETRY_STRIPE_INDEX.with(|idx: &usize| *idx)
+}
+
+/// Maps an HTTP [`Method`] to its single-bit [`METHOD_BIT_*`] mask.
+///
+/// # Arguments
+///
+/// - `&Method` - Request HTTP method.
+///
+/// # Returns
+///
+/// - `u16` - Single-bit mask corresponding to `method`.
+#[inline(always)]
+pub(crate) fn method_to_bit(method: &Method) -> u16 {
+    match method {
+        Method::Get => METHOD_BIT_GET,
+        Method::Post => METHOD_BIT_POST,
+        Method::Put => METHOD_BIT_PUT,
+        Method::Delete => METHOD_BIT_DELETE,
+        Method::Patch => METHOD_BIT_PATCH,
+        Method::Head => METHOD_BIT_HEAD,
+        Method::Options => METHOD_BIT_OPTIONS,
+        Method::Connect => METHOD_BIT_CONNECT,
+        Method::Trace => METHOD_BIT_TRACE,
+        Method::Unknown(_) => METHOD_BIT_OTHER,
+    }
+}
+
+/// Validates that `bytes` is a non-empty RFC 9110 HTTP token within `max_len`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate token bytes.
+/// - `usize` - Maximum permitted byte length.
+///
+/// # Returns
+///
+/// - `bool` - `true` when non-empty, within `max_len`, and every byte is a valid RFC 9110 token byte.
+#[inline(always)]
+pub(crate) fn is_valid_token(bytes: &[u8], max_len: usize) -> bool {
+    if bytes.is_empty() || bytes.len() > max_len {
+        return false;
+    }
+    bytes.iter().all(|&b: &u8| HTTP_TOKEN_LUT[b as usize])
+}
+
+/// Checks whether `bytes` contains forbidden HTTP header control bytes (`< 0x20` except HTAB, or `0x7F`)
+/// using 16-byte NEON/SSE2 SIMD chunks, an 8-byte SWAR fast path, and a scalar tail.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate HTTP header value bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any disallowed control byte is present.
+#[inline(always)]
+pub(crate) fn has_invalid_header_bytes(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            // SAFETY: NEON is mandatory on `aarch64` and `i + 16 <= len` is verified on every iteration.
+            unsafe {
+                let v_space: uint8x16_t = vdupq_n_u8(0x20);
+                let v_tab: uint8x16_t = vdupq_n_u8(b'\t');
+                let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+                while i + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(bytes.as_ptr().add(i));
+                    let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(v, v_space), vceqq_u8(v, v_tab));
+                    let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(v, v_del));
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            // SAFETY: SSE2 is mandatory on `x86_64` and `i + 16 <= len` is verified on every iteration.
+            unsafe {
+                let v_neg1: __m128i = _mm_set1_epi8(-1);
+                let v_space: __m128i = _mm_set1_epi8(0x20);
+                let v_tab: __m128i = _mm_set1_epi8(b'\t' as i8);
+                let v_del: __m128i = _mm_set1_epi8(0x7F);
+                while i + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
+                    let non_neg: __m128i = _mm_cmplt_epi8(v_neg1, v);
+                    let lt_space: __m128i = _mm_and_si128(non_neg, _mm_cmplt_epi8(v, v_space));
+                    let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(v, v_tab), lt_space);
+                    let bad: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(v, v_del));
+                    if _mm_movemask_epi8(bad) != 0 {
+                        return true;
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    while i + 8 <= len {
+        let word: u64 = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let lt_space: u64 = word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HI_BITS;
+        let del_xor: u64 = word ^ SWAR_DEL;
+        let is_del: u64 = del_xor.wrapping_sub(SWAR_ONES) & !del_xor & SWAR_HI_BITS;
+        if (lt_space | is_del) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if (b < 0x20 && b != b'\t') || b == 0x7F {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Scans `bytes` for the first occurrence of `;` or `,` using 16-byte NEON/SSE2 SIMD chunks.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Slice inside an RFC 9110 `Accept` header value.
+///
+/// # Returns
+///
+/// - `usize` - Byte offset of the first `;` or `,`, or `bytes.len()` if none is present.
+#[inline(always)]
+pub(crate) fn find_accept_delim(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            // SAFETY: NEON is mandatory on `aarch64` and `i + 16 <= len` is verified on every iteration.
+            unsafe {
+                let v_semi: uint8x16_t = vdupq_n_u8(b';');
+                let v_comma: uint8x16_t = vdupq_n_u8(b',');
+                while i + 16 <= len {
+                    let v: uint8x16_t = vld1q_u8(bytes.as_ptr().add(i));
+                    let m: uint8x16_t = vorrq_u8(vceqq_u8(v, v_semi), vceqq_u8(v, v_comma));
+                    let bits: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                        vreinterpretq_u16_u8(m),
+                    )));
+                    if bits != 0 {
+                        return i + (bits.trailing_zeros() as usize >> 2);
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            // SAFETY: SSE2 is mandatory on `x86_64` and `i + 16 <= len` is verified on every iteration.
+            unsafe {
+                let v_semi: __m128i = _mm_set1_epi8(b';' as i8);
+                let v_comma: __m128i = _mm_set1_epi8(b',' as i8);
+                while i + 16 <= len {
+                    let v: __m128i = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
+                    let m: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(v, v_semi), _mm_cmpeq_epi8(v, v_comma));
+                    let mask: i32 = _mm_movemask_epi8(m);
+                    if mask != 0 {
+                        return i + (mask.trailing_zeros() as usize);
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if b == b';' || b == b',' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Validates and normalizes a path or path prefix so it begins with `/` and drops trailing slashes
+/// (except for `"/"` itself).
+///
+/// # Arguments
+///
+/// - `&str` - Candidate path or prefix.
+///
+/// # Returns
+///
+/// - `Result<String, ApiVersionConfigError>` - Normalized path string or `InvalidPath`.
+pub(crate) fn normalize_path(path: &str) -> Result<String, ApiVersionConfigError> {
+    if !path.starts_with(ROOT_PATH) || has_invalid_header_bytes(path.as_bytes()) {
+        return Err(ApiVersionConfigError::InvalidPath);
+    }
+    let trimmed: &str = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok(ROOT_PATH.to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+/// Checks whether `path` matches a normalized segment-bounded `prefix` (e.g., `"/health"` matches
+/// `"/health"` and `"/health/live"`, but not `"/healthz"`).
+///
+/// # Arguments
+///
+/// - `&str` - Request path.
+/// - `&str` - Normalized prefix starting with `/`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` is equal to `prefix` or starts with `prefix` followed by `/`.
+#[inline(always)]
+pub(crate) fn path_matches_segment_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_PATH {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/')
+}
+
+/// Extracts an API version token from a URL path prefix and computes the stripped remainder path
+/// when `strip_version_prefix` is enabled.
+///
+/// # Arguments
+///
+/// - `&'a str` - Incoming request path.
+/// - `&str` - Optional normalized base prefix (empty for `/v1/...` or `"/api"` for `/api/v1/...`).
+/// - `&HashMapXxHash3_64<String, usize>` - Compiled policy table used to recognize registered version segments.
+///
+/// # Returns
+///
+/// - `Option<(&'a str, String)>` - `(matched_segment, normalized_stripped_path)` when a version segment matches.
+pub(crate) fn extract_path_prefix_version<'a>(
+    path: &'a str,
+    base_prefix: &str,
+    policy_lookup: &HashMapXxHash3_64<String, usize>,
+) -> Option<(&'a str, String)> {
+    let after_base: &'a str = if base_prefix.is_empty() {
+        path.strip_prefix('/')?
+    } else {
+        let rem: &'a str = path.strip_prefix(base_prefix)?;
+        rem.strip_prefix('/')?
+    };
+    let (seg, tail): (&'a str, &'a str) = match after_base.find('/') {
+        Some(idx) => (&after_base[..idx], &after_base[idx..]),
+        None => (after_base, ""),
+    };
+    if seg.is_empty() || !policy_lookup.contains_key(seg) {
+        return None;
+    }
+    let stripped: String = if base_prefix.is_empty() {
+        if tail.is_empty() {
+            ROOT_PATH.to_owned()
+        } else {
+            tail.to_owned()
+        }
+    } else {
+        let mut buf: String = String::with_capacity(base_prefix.len() + tail.len());
+        buf.push_str(base_prefix);
+        buf.push_str(tail);
+        buf
+    };
+    Some((seg, stripped))
+}
+
+/// Extracts a version token from an RFC 9110 `Accept` header value via either a configured vendor
+/// media-type prefix (`application/vnd.acme.v2+json`) or a media-type parameter (`; version=2`).
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Accept` header value.
+/// - `Option<&str>` - Optional lowercase vendor prefix (e.g., `"application/vnd.acme."`).
+/// - `&str` - Lowercase parameter name (e.g., `"version"`).
+///
+/// # Returns
+///
+/// - `Option<String>` - Extracted version token when matched.
+pub(crate) fn extract_accept_version(
+    accept: &str,
+    vendor_prefix: Option<&str>,
+    param_name: &str,
+) -> Option<String> {
+    if has_invalid_header_bytes(accept.as_bytes()) {
+        return None;
+    }
+    let mut rest: &str = accept;
+    while !rest.is_empty() {
+        let delim_pos: usize = find_accept_delim(rest.as_bytes());
+        let media_part: &str = rest[..delim_pos].trim();
+        let delim: Option<u8> = rest.as_bytes().get(delim_pos).copied();
+        rest = if delim_pos < rest.len() {
+            &rest[delim_pos + 1..]
+        } else {
+            ""
+        };
+        if let Some(prefix) = vendor_prefix
+            && media_part.len() > prefix.len()
+            && media_part.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            let tail: &str = &media_part[prefix.len()..];
+            let token: &str = match tail.find('+') {
+                Some(plus) => &tail[..plus],
+                None => tail,
+            };
+            if is_valid_token(token.as_bytes(), MAX_VERSION_TOKEN_LEN) {
+                return Some(token.to_owned());
+            }
+        }
+        let mut next_delim: Option<u8> = delim;
+        while next_delim == Some(b';') {
+            let p_delim: usize = find_accept_delim(rest.as_bytes());
+            let param: &str = rest[..p_delim].trim();
+            next_delim = rest.as_bytes().get(p_delim).copied();
+            rest = if p_delim < rest.len() {
+                &rest[p_delim + 1..]
+            } else {
+                ""
+            };
+            if let Some((k, v)) = param.split_once('=') {
+                let key: &str = k.trim();
+                if key.eq_ignore_ascii_case(param_name) {
+                    let raw_val: &str = v.trim();
+                    let unquoted: &str = raw_val
+                        .strip_prefix('"')
+                        .and_then(|s: &str| s.strip_suffix('"'))
+                        .unwrap_or(raw_val)
+                        .trim();
+                    if is_valid_token(unquoted.as_bytes(), MAX_VERSION_TOKEN_LEN) {
+                        return Some(unquoted.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inserts or replaces a single response header entry in `headers`.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Target response headers map.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Header value string.
+#[inline(always)]
+pub(crate) fn set_response_header(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    headers.insert(name.to_owned(), vals);
+}
+
+/// Appends a single response header entry without clobbering existing values (used for `Link`).
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Target response headers map.
+/// - `&str` - Lowercase header name.
+/// - `&str` - Header value to append if not already present.
+#[inline(always)]
+pub(crate) fn append_response_header_unique(
+    headers: &mut ResponseHeaders,
+    name: &str,
+    value: &str,
+) {
+    if let Some(existing) = headers.get_mut(name) {
+        if !existing.iter().any(|v: &String| v == value) {
+            existing.push_back(value.to_owned());
+        }
+    } else {
+        set_response_header(headers, name, value);
+    }
+}
+
+/// Merges pre-computed `Vary` tokens into `headers` without duplicating existing entries.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Target response headers map.
+/// - `&[String]` - Individual `Vary` tokens required by active extraction strategies.
+/// - `&str` - Pre-formatted joined `Vary` header value when no `Vary` header exists yet.
+#[inline(always)]
+pub(crate) fn merge_vary_header(headers: &mut ResponseHeaders, tokens: &[String], joined: &str) {
+    if let Some(existing_vals) = headers.get_mut(VARY)
+        && let Some(first) = existing_vals.front_mut()
+    {
+        if first.trim() == "*" {
+            return;
+        }
+        for token in tokens {
+            let present: bool = first
+                .split(',')
+                .any(|part: &str| part.trim().eq_ignore_ascii_case(token));
+            if !present {
+                if !first.is_empty() {
+                    first.push_str(COMMA_SPACE);
+                }
+                first.push_str(token);
+            }
+        }
+        return;
+    }
+    set_response_header(headers, VARY, joined);
+}
+
+/// Builds a frozen HTTP/1.1 wire response frame for `410 Gone` sunset rejections.
+///
+/// # Arguments
+///
+/// - `&str` - Canonical sunset version string.
+/// - `Option<&str>` - Optional `Sunset` IMF-fixdate value.
+/// - `Option<&str>` - Optional RFC 8288 `Link` header value.
+/// - `Option<&str>` - Optional `X-API-Version` response header name.
+/// - `&[u8]` - Pre-serialized JSON payload bytes.
+///
+/// # Returns
+///
+/// - `Arc<[u8]>` - Frozen HTTP/1.1 wire frame bytes.
+pub(crate) fn build_sunset_wire(
+    canonical_version: &str,
+    sunset_header: Option<&str>,
+    link_header: Option<&str>,
+    response_version_header: Option<&str>,
+    body: &[u8],
+) -> Arc<[u8]> {
+    let mut wire: String = String::with_capacity(256 + body.len());
+    wire.push_str(H1_STATUS_410);
+    wire.push_str(CONTENT_TYPE);
+    wire.push_str(WIRE_COLON_SPACE);
+    wire.push_str(JSON_CONTENT_TYPE);
+    wire.push_str(WIRE_CRLF);
+    wire.push_str(CONTENT_LENGTH);
+    wire.push_str(WIRE_COLON_SPACE);
+    wire.push_str(&body.len().to_string());
+    wire.push_str(WIRE_CRLF);
+    wire.push_str(DEPRECATION_HEADER);
+    wire.push_str(WIRE_COLON_SPACE);
+    wire.push_str(DEPRECATION_TRUE_VALUE);
+    wire.push_str(WIRE_CRLF);
+    if let Some(sunset) = sunset_header {
+        wire.push_str(SUNSET_HEADER);
+        wire.push_str(WIRE_COLON_SPACE);
+        wire.push_str(sunset);
+        wire.push_str(WIRE_CRLF);
+    }
+    if let Some(link) = link_header {
+        wire.push_str(LINK_HEADER);
+        wire.push_str(WIRE_COLON_SPACE);
+        wire.push_str(link);
+        wire.push_str(WIRE_CRLF);
+    }
+    if let Some(ver_hdr) = response_version_header {
+        wire.push_str(ver_hdr);
+        wire.push_str(WIRE_COLON_SPACE);
+        wire.push_str(canonical_version);
+        wire.push_str(WIRE_CRLF);
+    }
+    wire.push_str(WIRE_CRLF);
+    let mut bytes: Vec<u8> = wire.into_bytes();
+    bytes.extend_from_slice(body);
+    Arc::from(bytes)
+}
+
+/// Builds a frozen HTTP/1.1 wire response frame for `400`/`406` unsupported version rejections.
+///
+/// # Arguments
+///
+/// - `UnsupportedVersionStatus` - Configured rejection status (`400` or `406`).
+/// - `Option<&str>` - Optional `X-API-Supported-Versions` value.
+/// - `Option<&str>` - Optional pre-formatted `Vary` header value.
+///
+/// # Returns
+///
+/// - `Arc<[u8]>` - Frozen HTTP/1.1 wire frame bytes.
+pub(crate) fn build_unsupported_wire(
+    status: UnsupportedVersionStatus,
+    supported_header: Option<&str>,
+    vary_joined: Option<&str>,
+) -> Arc<[u8]> {
+    let status_line: &str = match status {
+        UnsupportedVersionStatus::BadRequest => H1_STATUS_400,
+        UnsupportedVersionStatus::NotAcceptable => H1_STATUS_406,
+    };
+    let body: &[u8] = UNSUPPORTED_BODY.as_bytes();
+    let mut wire: String = String::with_capacity(256 + body.len());
+    wire.push_str(status_line);
+    wire.push_str(CONTENT_TYPE);
+    wire.push_str(WIRE_COLON_SPACE);
+    wire.push_str(JSON_CONTENT_TYPE);
+    wire.push_str(WIRE_CRLF);
+    wire.push_str(CONTENT_LENGTH);
+    wire.push_str(WIRE_COLON_SPACE);
+    wire.push_str(&body.len().to_string());
+    wire.push_str(WIRE_CRLF);
+    if let Some(supported) = supported_header {
+        wire.push_str(SUPPORTED_VERSIONS_HEADER);
+        wire.push_str(WIRE_COLON_SPACE);
+        wire.push_str(supported);
+        wire.push_str(WIRE_CRLF);
+    }
+    if let Some(vary) = vary_joined {
+        wire.push_str(VARY);
+        wire.push_str(WIRE_COLON_SPACE);
+        wire.push_str(vary);
+        wire.push_str(WIRE_CRLF);
+    }
+    wire.push_str(WIRE_CRLF);
+    let mut bytes: Vec<u8> = wire.into_bytes();
+    bytes.extend_from_slice(body);
+    Arc::from(bytes)
+}
+
+/// Reports whether the active request can emit a frozen HTTP/1.1 wire frame directly.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+///
+/// # Returns
+///
+/// - `bool` - `true` for non-`HEAD` HTTP/1.1 requests.
+#[inline(always)]
+pub(crate) fn can_use_frozen_h1_wire(req: &Request) -> bool {
+    *req.get_version() == HttpVersion::Http1_1 && !req.get_method().is_head()
+}
+
+/// Sends a `410 Gone` sunset rejection using the frozen HTTP/1.1 wire fast path or structured
+/// HTTP/2, HTTP/3, and `HEAD` fallback.
+///
+/// # Arguments
+///
+/// - `&ApiVersionEngineInner` - Compiled engine state.
+/// - `usize` - Matched sunset policy index.
+/// - `&mut Stream` - Active client transport stream.
+/// - `&mut Context` - Active request/response context.
+pub(crate) async fn send_sunset_rejection(
+    inner: &ApiVersionEngineInner,
+    policy_index: usize,
+    stream: &mut Stream,
+    ctx: &mut Context,
+) {
+    let policy: &CompiledPolicy = &inner.policies[policy_index];
+    if can_use_frozen_h1_wire(ctx.get_request()) {
+        let _: Result<(), ResponseError> = stream.try_send(policy.sunset_wire.as_ref()).await;
+        return;
+    }
+    let version: HttpVersion = ctx.get_request().get_version().clone();
+    let is_head: bool = ctx.get_request().get_method().is_head();
+    let resp: &mut Response = ctx.get_mut_response();
+    resp.reset()
+        .set_version(version)
+        .set_status_code(HttpStatus::Gone.code());
+    let headers: &mut ResponseHeaders = resp.get_mut_headers();
+    set_response_header(headers, CONTENT_TYPE, JSON_CONTENT_TYPE);
+    set_response_header(headers, DEPRECATION_HEADER, DEPRECATION_TRUE_VALUE);
+    if let Some(sunset) = policy.sunset_header.as_deref() {
+        set_response_header(headers, SUNSET_HEADER, sunset);
+    }
+    if let Some(link) = policy.link_header.as_deref() {
+        set_response_header(headers, LINK_HEADER, link);
+    }
+    if let Some(ver_hdr) = inner.response_version_header.as_deref() {
+        set_response_header(headers, ver_hdr, &policy.canonical_version);
+    }
+    if is_head {
+        set_response_header(
+            headers,
+            CONTENT_LENGTH,
+            &policy.sunset_body.len().to_string(),
+        );
+        let _: Result<(), ResponseError> = stream.try_send_response_head(resp).await;
+    } else {
+        resp.set_body(policy.sunset_body.as_ref());
+        let _: Result<(), ResponseError> = stream.try_send_response(resp).await;
+    }
+}
+
+/// Sends a `400`/`406` unsupported-version rejection using the frozen HTTP/1.1 wire fast path
+/// or structured HTTP/2, HTTP/3, and `HEAD` fallback.
+///
+/// # Arguments
+///
+/// - `&ApiVersionEngineInner` - Compiled engine state.
+/// - `&mut Stream` - Active client transport stream.
+/// - `&mut Context` - Active request/response context.
+pub(crate) async fn send_unsupported_rejection(
+    inner: &ApiVersionEngineInner,
+    stream: &mut Stream,
+    ctx: &mut Context,
+) {
+    if can_use_frozen_h1_wire(ctx.get_request()) {
+        let _: Result<(), ResponseError> = stream.try_send(inner.unsupported_wire.as_ref()).await;
+        return;
+    }
+    let version: HttpVersion = ctx.get_request().get_version().clone();
+    let is_head: bool = ctx.get_request().get_method().is_head();
+    let status_code: usize = match inner.unknown_status {
+        UnsupportedVersionStatus::BadRequest => HttpStatus::BadRequest.code(),
+        UnsupportedVersionStatus::NotAcceptable => HttpStatus::NotAcceptable.code(),
+    };
+    let resp: &mut Response = ctx.get_mut_response();
+    resp.reset()
+        .set_version(version)
+        .set_status_code(status_code);
+    let headers: &mut ResponseHeaders = resp.get_mut_headers();
+    set_response_header(headers, CONTENT_TYPE, JSON_CONTENT_TYPE);
+    if let Some(supported) = inner.supported_versions_header.as_deref() {
+        set_response_header(headers, SUPPORTED_VERSIONS_HEADER, supported);
+    }
+    if let Some(vary) = inner.vary_joined.as_deref() {
+        set_response_header(headers, VARY, vary);
+    }
+    if is_head {
+        set_response_header(headers, CONTENT_LENGTH, &UNSUPPORTED_BODY.len().to_string());
+        let _: Result<(), ResponseError> = stream.try_send_response_head(resp).await;
+    } else {
+        resp.set_body(UNSUPPORTED_BODY.as_bytes());
+        let _: Result<(), ResponseError> = stream.try_send_response(resp).await;
+    }
+}

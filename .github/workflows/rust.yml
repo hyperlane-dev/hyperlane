@@ -484,6 +484,7 @@ jobs:
             "hyperlane-macros"
             "hyperlane"
             "hyperlane-cli"
+            "hyperlane-plugin-api-version"
             "hyperlane-plugin-audit"
             "hyperlane-plugin-auth"
             "hyperlane-plugin-body-limit"

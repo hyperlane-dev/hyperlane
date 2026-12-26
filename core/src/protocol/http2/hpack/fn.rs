@@ -152,14 +152,22 @@ where
         *pos += name_int_len;
         usize::try_from(name_idx_u64).map_err(|_| HpackDecodeError::Compression)?
     };
-    let mut name_scratch: Vec<u8> = mem::take(&mut table.name_scratch);
     let mut val_scratch: Vec<u8> = mem::take(&mut table.val_scratch);
+    let mut name_scratch: Vec<u8> = Vec::new();
     let (static_name, name_raw, name_in_scratch, known_tag): (
         Option<&'static str>,
         &[u8],
         bool,
         Option<u8>,
-    ) = if name_idx == 0 {
+    ) = if name_idx > 0 && name_idx <= HPACK_STATIC_LEN {
+        (
+            Some(HPACK_STATIC_TABLE[name_idx - 1].0),
+            &[],
+            false,
+            Some(HPACK_STATIC_TAGS[name_idx - 1]),
+        )
+    } else if name_idx == 0 {
+        name_scratch = mem::take(&mut table.name_scratch);
         let res: Result<(&[u8], bool, usize), HpackDecodeError> =
             decode_hpack_string(&payload[*pos..], &mut name_scratch, tables_cache);
         let (raw, used_scratch, consumed): (&[u8], bool, usize) = match res {
@@ -172,14 +180,8 @@ where
         };
         *pos += consumed;
         (None, raw, used_scratch, None)
-    } else if name_idx <= HPACK_STATIC_LEN {
-        (
-            Some(HPACK_STATIC_TABLE[name_idx - 1].0),
-            &[],
-            false,
-            Some(HPACK_STATIC_TAGS[name_idx - 1]),
-        )
     } else {
+        name_scratch = mem::take(&mut table.name_scratch);
         let Some((dyn_name, _, dyn_tag)) = table.get_tagged(name_idx) else {
             table.name_scratch = name_scratch;
             table.val_scratch = val_scratch;
@@ -194,7 +196,9 @@ where
     let (val_raw, val_in_scratch, val_consumed): (&[u8], bool, usize) = match val_res {
         Ok(ok) => ok,
         Err(err) => {
-            table.name_scratch = name_scratch;
+            if name_scratch.capacity() > 0 {
+                table.name_scratch = name_scratch;
+            }
             table.val_scratch = val_scratch;
             return Err(err);
         }
@@ -229,9 +233,11 @@ where
     } else {
         on_field(EMPTY_STR, EMPTY_STR, false, HPACK_TAG_SPECIAL);
     }
-    name_scratch.clear();
+    if name_scratch.capacity() > 0 {
+        name_scratch.clear();
+        table.name_scratch = name_scratch;
+    }
     val_scratch.clear();
-    table.name_scratch = name_scratch;
     table.val_scratch = val_scratch;
     Ok(())
 }
@@ -321,6 +327,7 @@ pub(crate) fn decode_hpack_request(
     let max_key_size: usize = config.get_max_header_key_size();
     let max_val_size: usize = config.get_max_header_value_size();
     let max_body_size: usize = config.get_max_body_size();
+    let has_header_limits: bool = (max_header_count & max_key_size & max_val_size) != usize::MAX;
     let mut method: Option<Method> = None;
     let mut scheme: Option<&'static str> = None;
     let mut has_path: bool = false;
@@ -378,6 +385,7 @@ pub(crate) fn decode_hpack_request(
         max_key_size,
         max_val_size,
         max_body_size,
+        has_header_limits,
         total_list_size,
         method,
         scheme,
