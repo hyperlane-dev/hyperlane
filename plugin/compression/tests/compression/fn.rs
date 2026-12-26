@@ -110,14 +110,17 @@ fn test_compression_helpers_negotiation_matrix_and_edge_cases() {
     assert!(status_has_no_body(304));
     assert!(!status_has_no_body(200));
     let skip_list: Vec<String> = vec!["image/".to_owned()];
-    assert!(is_mime_excluded("image/jpeg; q=1", &skip_list));
-    assert!(!is_mime_excluded("img", &skip_list));
-    assert!(!is_mime_excluded("text/plain", &skip_list));
+    let skip_mask: [u64; 4] = build_mime_first_byte_mask(&skip_list);
+    assert!(is_mime_excluded("image/jpeg; q=1", &skip_list, &skip_mask));
+    assert!(!is_mime_excluded("img", &skip_list, &skip_mask));
+    assert!(!is_mime_excluded("text/plain", &skip_list, &skip_mask));
+    assert!(!is_mime_excluded("", &skip_list, &skip_mask));
     assert!(has_no_transform("public, NO-TRANSFORM"));
     assert!(!has_no_transform("public, max-age=60"));
     assert!(!contains_ascii_icase(b"abc", b""));
     assert!(!contains_ascii_icase(b"ab", b"abcd"));
     assert!(contains_ascii_icase(b"x-GZip-y", b"gzip"));
+    assert!(!contains_ascii_icase(b"get-br", b"gzip"));
     assert!(!contains_ascii_icase(b"deflate", b"gzip"));
     let empty_req: Request = Request::default();
     assert_eq!(

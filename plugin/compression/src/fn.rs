@@ -96,24 +96,58 @@ pub(crate) fn status_has_no_body(status: usize) -> bool {
     (100..200).contains(&status) || status == 204 || status == 304
 }
 
+/// Builds a 256-bit first-byte prefilter mask covering lowercased and uppercased leading bytes of `prefixes`.
+///
+/// # Arguments
+///
+/// - `&[String]` - Non-empty lowercased excluded MIME prefixes.
+///
+/// # Returns
+///
+/// - `[u64; 4]` - 256-bit first-byte lookup mask.
+pub(crate) fn build_mime_first_byte_mask(prefixes: &[String]) -> [u64; 4] {
+    let mut mask: [u64; 4] = [0u64; 4];
+    for prefix in prefixes {
+        let lower: u8 = prefix.as_bytes()[0];
+        let upper: u8 = lower.to_ascii_uppercase();
+        mask[(lower >> 6) as usize] |= 1u64 << (lower & 63);
+        mask[(upper >> 6) as usize] |= 1u64 << (upper & 63);
+    }
+    mask
+}
+
 /// Checks whether a `Content-Type` value matches any excluded MIME prefix case-insensitively.
+///
+/// Uses an `O(1)` 256-bit first-byte prefilter to reject non-excluded media types in two instructions.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw `Content-Type` header value.
 /// - `&[String]` - Lowercased excluded MIME prefixes.
+/// - `&[u64; 4]` - Precomputed 256-bit first-byte filter mask.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when response compression should be skipped.
 #[inline]
-pub(crate) fn is_mime_excluded(content_type: &str, excluded_prefixes: &[String]) -> bool {
+pub(crate) fn is_mime_excluded(
+    content_type: &str,
+    excluded_prefixes: &[String],
+    first_mask: &[u64; 4],
+) -> bool {
     let media: &str = match content_type.split_once(';') {
         Some((head, _)) => head.trim_ascii(),
         None => content_type.trim_ascii(),
     };
     let media_bytes: &[u8] = media.as_bytes();
     let media_len: usize = media_bytes.len();
+    if media_len == 0 {
+        return false;
+    }
+    let first: u8 = media_bytes[0];
+    if (first_mask[(first >> 6) as usize] & (1u64 << (first & 63))) == 0 {
+        return false;
+    }
     for prefix in excluded_prefixes {
         let p_bytes: &[u8] = prefix.as_bytes();
         let p_len: usize = p_bytes.len();
@@ -160,9 +194,18 @@ pub(crate) fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
     if n_len == 0 || haystack.len() < n_len {
         return false;
     }
-    haystack
-        .windows(n_len)
-        .any(|win: &[u8]| win.eq_ignore_ascii_case(needle))
+    let first: u8 = needle[0];
+    let limit: usize = haystack.len() - n_len;
+    let mut idx: usize = 0;
+    while idx <= limit {
+        if haystack[idx].to_ascii_lowercase() == first
+            && haystack[idx..idx + n_len].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
 }
 
 /// Negotiates the preferred [`Compress`] algorithm from a request's `Accept-Encoding` header.

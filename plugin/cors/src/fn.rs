@@ -118,7 +118,119 @@ pub(crate) fn should_mirror_request_headers(headers: &[String]) -> bool {
             .any(|item: &String| item.trim() == CORS_WILDCARD)
 }
 
-/// Validates that `value` contains no HTTP control bytes (`CR`, `LF`, `NUL`, `DEL`, or `< 0x20` except `HTAB`).
+/// Reports whether `bytes` contains any ASCII uppercase byte (`A..=Z`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate ASCII/UTF-8 byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one byte is in `b'A'..=b'Z'`.
+#[inline(always)]
+pub(crate) fn has_ascii_uppercase_simd(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let va: uint8x16_t = vdupq_n_u8(ASCII_UPPER_A);
+            let vz: uint8x16_t = vdupq_n_u8(ASCII_UPPER_Z);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+                if vmaxvq_u8(is_upper) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        for &b in &bytes[idx..] {
+            if b.is_ascii_uppercase() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+            let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+                if _mm_movemask_epi8(is_upper) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        for &b in &bytes[idx..] {
+            if b.is_ascii_uppercase() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        bytes.iter().any(|b: &u8| b.is_ascii_uppercase())
+    }
+}
+
+/// Lowercases ASCII bytes from `bytes` into uninitialized destination memory `dst` using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Source UTF-8 byte slice.
+/// - `*mut u8` - Destination buffer with capacity at least `bytes.len()`.
+#[inline(always)]
+pub(crate) unsafe fn lowercase_ascii_into_ptr(bytes: &[u8], dst: *mut u8) {
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    let src: *const u8 = bytes.as_ptr();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let va: uint8x16_t = vdupq_n_u8(ASCII_UPPER_A);
+        let vz: uint8x16_t = vdupq_n_u8(ASCII_UPPER_Z);
+        let vbit: uint8x16_t = vdupq_n_u8(ASCII_CASE_BIT);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(src.add(idx));
+            let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va), vcleq_u8(chunk, vz));
+            let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit));
+            vst1q_u8(dst.add(idx), lowered);
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let va_m1: __m128i = _mm_set1_epi8(ASCII_BEFORE_UPPER_A);
+        let vz_p1: __m128i = _mm_set1_epi8(ASCII_AFTER_UPPER_Z);
+        let vbit: __m128i = _mm_set1_epi8(ASCII_CASE_BIT as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(src.add(idx).cast::<__m128i>());
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, va_m1), _mm_cmplt_epi8(chunk, vz_p1));
+            let lowered: __m128i = _mm_or_si128(chunk, _mm_and_si128(is_upper, vbit));
+            _mm_storeu_si128(dst.add(idx).cast::<__m128i>(), lowered);
+            idx += 16;
+        }
+    }
+    while idx < len {
+        unsafe {
+            *dst.add(idx) = (*src.add(idx)).to_ascii_lowercase();
+        }
+        idx += 1;
+    }
+}
+
+/// Validates that `value` contains no HTTP control bytes (`CR`, `LF`, `NUL`, `DEL`, or `< 0x20` except `HTAB`) using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -129,7 +241,66 @@ pub(crate) fn should_mirror_request_headers(headers: &[String]) -> bool {
 /// - `bool` - `true` when safe to emit as an HTTP header value.
 #[inline(always)]
 pub(crate) fn is_valid_cors_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b: u8| b == b'\t' || (b >= 0x20 && b != 0x7f))
+    let bytes: &[u8] = value.as_bytes();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
+            let vtab: uint8x16_t = vdupq_n_u8(ASCII_TAB);
+            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                idx += 16;
+            }
+        }
+        for &b in &bytes[idx..] {
+            if b != ASCII_TAB && (b < ASCII_SPACE || b == ASCII_DEL) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
+            let vtab: __m128i = _mm_set1_epi8(ASCII_TAB as i8);
+            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+                let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                    return false;
+                }
+                idx += 16;
+            }
+        }
+        for &b in &bytes[idx..] {
+            if b != ASCII_TAB && (b < ASCII_SPACE || b == ASCII_DEL) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        bytes
+            .iter()
+            .all(|&b: &u8| b == ASCII_TAB || (b >= ASCII_SPACE && b != ASCII_DEL))
+    }
 }

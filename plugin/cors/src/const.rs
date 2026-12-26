@@ -81,3 +81,32 @@ pub(crate) const DEBUG_ALLOW_ORIGIN_SUFFIX: &str = "Suffix";
 
 /// Debug label rendered for `AllowOrigin::Custom`.
 pub(crate) const DEBUG_ALLOW_ORIGIN_CUSTOM: &str = "Custom(<fn>)";
+
+/// ASCII horizontal tab byte permitted in HTTP header field values.
+pub(crate) const ASCII_TAB: u8 = b'\t';
+
+/// ASCII space byte threshold (`0x20`).
+pub(crate) const ASCII_SPACE: u8 = 0x20;
+
+/// ASCII DEL control byte (`0x7F`).
+pub(crate) const ASCII_DEL: u8 = 0x7F;
+
+/// ASCII uppercase `'A'` byte.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ASCII_UPPER_A: u8 = b'A';
+
+/// ASCII uppercase `'Z'` byte.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const ASCII_UPPER_Z: u8 = b'Z';
+
+/// ASCII case-folding bit (`0x20`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const ASCII_CASE_BIT: u8 = 0x20;
+
+/// Signed byte just below `'A'` for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_BEFORE_UPPER_A: i8 = (b'A' - 1) as i8;
+
+/// Signed byte just above `'Z'` for SSE2 signed range comparison.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const ASCII_AFTER_UPPER_Z: i8 = (b'Z' + 1) as i8;

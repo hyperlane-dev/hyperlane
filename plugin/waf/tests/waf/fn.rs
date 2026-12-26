@@ -92,13 +92,33 @@ fn test_waf_helpers_display_and_dfa_edge_cases() {
         ("r-dup".to_owned(), "abcd".to_owned(), WafCategory::Custom),
         ("r-suf".to_owned(), "bc".to_owned(), WafCategory::Custom),
         ("r-pct".to_owned(), "%zz".to_owned(), WafCategory::Custom),
+        ("r-utf8".to_owned(), "éx".to_owned(), WafCategory::Custom),
     ]);
-    assert_eq!(dfa.rule_count(), 4);
+    assert_eq!(dfa.rule_count(), 5);
     assert!(dfa.state_count() > 1);
     assert!(dfa.find_raw(b"").is_none());
     assert!(dfa.find_decoded(b"", false).is_none());
     assert_eq!(dfa.find_raw(b"xxABCD").unwrap().id, "r-suf");
+    assert_eq!(
+        dfa.find_raw("xxxx_zzzz_0000_1111_éx".as_bytes())
+            .unwrap()
+            .id,
+        "r-utf8"
+    );
+    assert!(dfa.find_raw(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none());
     assert_eq!(dfa.find_decoded(b"a%62%43", false).unwrap().id, "r-suf");
+    assert_eq!(
+        dfa.find_decoded(b"0123456789abcdef%62%43", false)
+            .unwrap()
+            .id,
+        "r-suf"
+    );
+    assert_eq!(
+        dfa.find_decoded(b"0123456789abcdef+a%62%43", true)
+            .unwrap()
+            .id,
+        "r-suf"
+    );
     assert_eq!(dfa.find_decoded(b"x%zz!", false).unwrap().id, "r-pct");
     assert!(dfa.find_decoded(b"tail%", false).is_none());
     assert!(dfa.find_decoded(b"tail%2", false).is_none());

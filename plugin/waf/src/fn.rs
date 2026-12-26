@@ -10,6 +10,111 @@ pub(crate) fn current_waf_stripe() -> usize {
     WAF_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
 
+/// Checks in a single pass whether `input` contains `%` (or `+` when `decode_plus` is true) using 16-byte SIMD/SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw byte slice to scan.
+/// - `bool` - Whether `+` should also trigger streaming decoding.
+///
+/// # Returns
+///
+/// - `bool` - `true` when streaming URL decoding is required.
+#[inline(always)]
+pub(crate) fn needs_url_decode_simd(input: &[u8], decode_plus: bool) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = input.len();
+        let ptr: *const u8 = input.as_ptr();
+        unsafe {
+            let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+            if decode_plus {
+                let vplus: uint8x16_t = vdupq_n_u8(BYTE_PLUS);
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vpct), vceqq_u8(chunk, vplus));
+                    if vmaxvq_u8(hit) != 0 {
+                        return true;
+                    }
+                    idx += 16;
+                }
+            } else {
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    if vmaxvq_u8(vceqq_u8(chunk, vpct)) != 0 {
+                        return true;
+                    }
+                    idx += 16;
+                }
+            }
+        }
+        for &byte in &input[idx..] {
+            if byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = input.len();
+        let ptr: *const u8 = input.as_ptr();
+        unsafe {
+            let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+            if decode_plus {
+                let vplus: __m128i = _mm_set1_epi8(BYTE_PLUS as i8);
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let hit: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vpct), _mm_cmpeq_epi8(chunk, vplus));
+                    if _mm_movemask_epi8(hit) != 0 {
+                        return true;
+                    }
+                    idx += 16;
+                }
+            } else {
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vpct)) != 0 {
+                        return true;
+                    }
+                    idx += 16;
+                }
+            }
+        }
+        for &byte in &input[idx..] {
+            if byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = input.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_ne_bytes(block);
+            let xp: u64 = word ^ SWAR_PERCENT;
+            let mut mask: u64 = xp.wrapping_sub(SWAR_LO_ONES) & !xp;
+            if decode_plus {
+                let xplus: u64 = word ^ SWAR_PLUS;
+                mask |= xplus.wrapping_sub(SWAR_LO_ONES) & !xplus;
+            }
+            if (mask & SWAR_HI_BITS) != 0 {
+                return true;
+            }
+        }
+        for &byte in tail {
+            if byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Decodes one ASCII hexadecimal digit byte into its 4-bit value (`0..=15`).
 ///
 /// # Arguments

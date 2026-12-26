@@ -110,17 +110,17 @@ impl AllowOrigin {
                     return true;
                 }
                 let bytes: &[u8] = trimmed.as_bytes();
-                if !bytes.iter().any(|b: &u8| b.is_ascii_uppercase()) {
+                if !has_ascii_uppercase_simd(bytes) {
                     return false;
                 }
                 if bytes.len() <= ORIGIN_LOWER_STACK_CAP {
-                    let mut stack: [u8; ORIGIN_LOWER_STACK_CAP] = [0u8; ORIGIN_LOWER_STACK_CAP];
-                    let mut i: usize = 0;
-                    while i < bytes.len() {
-                        stack[i] = bytes[i].to_ascii_lowercase();
-                        i += 1;
-                    }
-                    let lower: &str = from_utf8(&stack[..bytes.len()]).unwrap_or_default();
+                    let mut stack: [MaybeUninit<u8>; ORIGIN_LOWER_STACK_CAP] =
+                        [MaybeUninit::uninit(); ORIGIN_LOWER_STACK_CAP];
+                    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+                    let lower: &str = unsafe {
+                        lowercase_ascii_into_ptr(bytes, dst);
+                        from_utf8_unchecked(from_raw_parts(dst, bytes.len()))
+                    };
                     return set.contains(lower);
                 }
                 set.contains(&trimmed.to_ascii_lowercase())
@@ -514,11 +514,18 @@ impl CompiledCors {
             return;
         };
         let raw_bytes: &[u8] = allow_origin_val.as_bytes();
-        let mut origin_stack: [u8; ORIGIN_LOWER_STACK_CAP] = [0u8; ORIGIN_LOWER_STACK_CAP];
+        let mut origin_stack: [MaybeUninit<u8>; ORIGIN_LOWER_STACK_CAP] =
+            [MaybeUninit::uninit(); ORIGIN_LOWER_STACK_CAP];
         let mut origin_stack_len: usize = 0;
         let mut origin_heap: Option<String> = None;
         if raw_bytes.len() <= ORIGIN_LOWER_STACK_CAP {
-            origin_stack[..raw_bytes.len()].copy_from_slice(raw_bytes);
+            unsafe {
+                copy_nonoverlapping(
+                    raw_bytes.as_ptr(),
+                    origin_stack.as_mut_ptr().cast::<u8>(),
+                    raw_bytes.len(),
+                );
+            }
             origin_stack_len = raw_bytes.len();
         } else {
             origin_heap = Some(allow_origin_val.to_owned());
@@ -526,7 +533,12 @@ impl CompiledCors {
         let allow_origin_str: &str = if let Some(ref owned) = origin_heap {
             owned.as_str()
         } else {
-            from_utf8(&origin_stack[..origin_stack_len]).unwrap_or_default()
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    origin_stack.as_ptr().cast::<u8>(),
+                    origin_stack_len,
+                ))
+            }
         };
         let response: &mut Response = ctx.get_mut_response();
         if response.get_headers().is_empty() {
@@ -596,13 +608,20 @@ impl CompiledCors {
             return false;
         };
         let is_wildcard: bool = allow_origin_val == CORS_WILDCARD;
-        let mut origin_stack: [u8; ORIGIN_LOWER_STACK_CAP] = [0u8; ORIGIN_LOWER_STACK_CAP];
+        let mut origin_stack: [MaybeUninit<u8>; ORIGIN_LOWER_STACK_CAP] =
+            [MaybeUninit::uninit(); ORIGIN_LOWER_STACK_CAP];
         let mut origin_stack_len: usize = 0;
         let mut origin_heap: Option<String> = None;
         if !is_wildcard {
             let raw_bytes: &[u8] = allow_origin_val.as_bytes();
             if raw_bytes.len() <= ORIGIN_LOWER_STACK_CAP {
-                origin_stack[..raw_bytes.len()].copy_from_slice(raw_bytes);
+                unsafe {
+                    copy_nonoverlapping(
+                        raw_bytes.as_ptr(),
+                        origin_stack.as_mut_ptr().cast::<u8>(),
+                        raw_bytes.len(),
+                    );
+                }
                 origin_stack_len = raw_bytes.len();
             } else {
                 origin_heap = Some(allow_origin_val.to_owned());
@@ -621,7 +640,12 @@ impl CompiledCors {
         } else if let Some(ref owned) = origin_heap {
             owned.as_str()
         } else {
-            from_utf8(&origin_stack[..origin_stack_len]).unwrap_or_default()
+            unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    origin_stack.as_ptr().cast::<u8>(),
+                    origin_stack_len,
+                ))
+            }
         };
         let response: &mut Response = ctx.get_mut_response();
         if response.get_headers().is_empty() {
@@ -784,36 +808,66 @@ impl CompiledCors {
             total_len += PREFLIGHT_WIRE_PRIVATE_NET.len();
         }
         if total_len <= PREFLIGHT_WIRE_STACK_CAP {
-            let mut stack: [u8; PREFLIGHT_WIRE_STACK_CAP] = [0u8; PREFLIGHT_WIRE_STACK_CAP];
+            let mut stack: [MaybeUninit<u8>; PREFLIGHT_WIRE_STACK_CAP] =
+                [MaybeUninit::uninit(); PREFLIGHT_WIRE_STACK_CAP];
+            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
             let mut pos: usize = 0;
-            stack[pos..pos + PREFLIGHT_WIRE_STATUS_ORIGIN.len()]
-                .copy_from_slice(PREFLIGHT_WIRE_STATUS_ORIGIN);
-            pos += PREFLIGHT_WIRE_STATUS_ORIGIN.len();
-            let orig_b: &[u8] = allow_origin_val.as_bytes();
-            stack[pos..pos + orig_b.len()].copy_from_slice(orig_b);
-            pos += orig_b.len();
-            stack[pos..pos + PREFLIGHT_WIRE_CRLF.len()].copy_from_slice(PREFLIGHT_WIRE_CRLF);
-            pos += PREFLIGHT_WIRE_CRLF.len();
-            stack[pos..pos + preflight_static_lines.len()].copy_from_slice(preflight_static_lines);
-            pos += preflight_static_lines.len();
-            if let Some(mh) = mirrored_headers {
-                stack[pos..pos + PREFLIGHT_WIRE_ALLOW_HEADERS.len()]
-                    .copy_from_slice(PREFLIGHT_WIRE_ALLOW_HEADERS);
-                pos += PREFLIGHT_WIRE_ALLOW_HEADERS.len();
-                let mh_b: &[u8] = mh.as_bytes();
-                stack[pos..pos + mh_b.len()].copy_from_slice(mh_b);
-                pos += mh_b.len();
-                stack[pos..pos + PREFLIGHT_WIRE_CRLF.len()].copy_from_slice(PREFLIGHT_WIRE_CRLF);
+            let wire: &[u8] = unsafe {
+                copy_nonoverlapping(
+                    PREFLIGHT_WIRE_STATUS_ORIGIN.as_ptr(),
+                    base.add(pos),
+                    PREFLIGHT_WIRE_STATUS_ORIGIN.len(),
+                );
+                pos += PREFLIGHT_WIRE_STATUS_ORIGIN.len();
+                let orig_b: &[u8] = allow_origin_val.as_bytes();
+                copy_nonoverlapping(orig_b.as_ptr(), base.add(pos), orig_b.len());
+                pos += orig_b.len();
+                copy_nonoverlapping(
+                    PREFLIGHT_WIRE_CRLF.as_ptr(),
+                    base.add(pos),
+                    PREFLIGHT_WIRE_CRLF.len(),
+                );
                 pos += PREFLIGHT_WIRE_CRLF.len();
-            }
-            if wants_private_net {
-                stack[pos..pos + PREFLIGHT_WIRE_PRIVATE_NET.len()]
-                    .copy_from_slice(PREFLIGHT_WIRE_PRIVATE_NET);
-                pos += PREFLIGHT_WIRE_PRIVATE_NET.len();
-            }
-            stack[pos..pos + PREFLIGHT_WIRE_CRLF.len()].copy_from_slice(PREFLIGHT_WIRE_CRLF);
-            pos += PREFLIGHT_WIRE_CRLF.len();
-            let _: Result<(), ResponseError> = stream.try_send(&stack[..pos]).await;
+                copy_nonoverlapping(
+                    preflight_static_lines.as_ptr(),
+                    base.add(pos),
+                    preflight_static_lines.len(),
+                );
+                pos += preflight_static_lines.len();
+                if let Some(mh) = mirrored_headers {
+                    copy_nonoverlapping(
+                        PREFLIGHT_WIRE_ALLOW_HEADERS.as_ptr(),
+                        base.add(pos),
+                        PREFLIGHT_WIRE_ALLOW_HEADERS.len(),
+                    );
+                    pos += PREFLIGHT_WIRE_ALLOW_HEADERS.len();
+                    let mh_b: &[u8] = mh.as_bytes();
+                    copy_nonoverlapping(mh_b.as_ptr(), base.add(pos), mh_b.len());
+                    pos += mh_b.len();
+                    copy_nonoverlapping(
+                        PREFLIGHT_WIRE_CRLF.as_ptr(),
+                        base.add(pos),
+                        PREFLIGHT_WIRE_CRLF.len(),
+                    );
+                    pos += PREFLIGHT_WIRE_CRLF.len();
+                }
+                if wants_private_net {
+                    copy_nonoverlapping(
+                        PREFLIGHT_WIRE_PRIVATE_NET.as_ptr(),
+                        base.add(pos),
+                        PREFLIGHT_WIRE_PRIVATE_NET.len(),
+                    );
+                    pos += PREFLIGHT_WIRE_PRIVATE_NET.len();
+                }
+                copy_nonoverlapping(
+                    PREFLIGHT_WIRE_CRLF.as_ptr(),
+                    base.add(pos),
+                    PREFLIGHT_WIRE_CRLF.len(),
+                );
+                pos += PREFLIGHT_WIRE_CRLF.len();
+                from_raw_parts(base, pos)
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return Some(true);
         }
         let mut wire: Vec<u8> = Vec::with_capacity(total_len);
