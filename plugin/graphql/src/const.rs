@@ -130,13 +130,19 @@ pub(crate) const JSON_KEY_VARIABLES: &[u8] = b"variables";
 /// JSON null literal bytes for fast envelope extraction.
 pub(crate) const JSON_LITERAL_NULL: &[u8] = b"null";
 
-/// Pre-serialized prefix for single-field GraphQL `{"data":{"<key>":` direct JSON responses.
-pub(crate) const GRAPHQL_SINGLE_DATA_PREFIX: &[u8] = br#"{"data":{""#;
+/// Pre-serialized prefix for GraphQL `{"data":{` direct JSON streaming responses.
+pub(crate) const GRAPHQL_DATA_OPEN: &[u8] = br#"{"data":{"#;
 
-/// Separator between a single-field response key and its serialized JSON value.
-pub(crate) const GRAPHQL_SINGLE_DATA_COLON: &[u8] = br#"":"#;
+/// Separator between a field response key and its serialized JSON value.
+pub(crate) const GRAPHQL_KEY_COLON: &[u8] = br#"":"#;
 
-/// Closing braces terminating a single-field GraphQL `{"data":{...}}` JSON response.
+/// Field prefix for optional GraphQL errors array (`,"errors":`).
+pub(crate) const GRAPHQL_ERRORS_KEY: &[u8] = br#","errors":"#;
+
+/// JSON null literal written when a GraphQL resolver fails or a field is unknown.
+pub(crate) const GRAPHQL_VALUE_NULL: &[u8] = b"null";
+
+/// Closing braces terminating a successful GraphQL `{"data":{...}}` JSON response.
 pub(crate) const GRAPHQL_SINGLE_DATA_SUFFIX: &[u8] = b"}}";
 
 /// HTTP/1.1 `200 OK` GraphQL JSON response prefix up to the `content-length` value.

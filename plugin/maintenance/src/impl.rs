@@ -441,7 +441,7 @@ impl ServerHook for MaintenanceHook {
         match decision {
             MaintenanceDecision::Allow | MaintenanceDecision::Bypassed => Some(Status::Continue),
             MaintenanceDecision::RejectReadOnly | MaintenanceDecision::RejectMaintenance => {
-                ctx.set_attribute(ATTR_MAINTENANCE_REJECT, decision);
+                stash_reject_decision(ctx, decision);
                 None
             }
         }
@@ -463,14 +463,8 @@ impl ServerHook for MaintenanceHook {
         let Some(plugin) = MaintenancePlugin::get() else {
             return Status::Continue;
         };
-        let stashed: Option<MaintenanceDecision> = ctx
-            .try_get_attribute_ref::<MaintenanceDecision, _>(ATTR_MAINTENANCE_REJECT)
-            .copied();
-        let decision: MaintenanceDecision = match stashed {
-            Some(cached) => {
-                ctx.remove_attribute(ATTR_MAINTENANCE_REJECT);
-                cached
-            }
+        let decision: MaintenanceDecision = match take_reject_decision(ctx) {
+            Some(cached) => cached,
             None => plugin.evaluate(ctx.get_request()),
         };
         match decision {

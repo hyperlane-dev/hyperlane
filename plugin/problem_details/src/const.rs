@@ -76,6 +76,9 @@ pub(crate) const JSON_INSTANCE_KEY: &[u8] = br#","instance":"#;
 /// Lowercase hexadecimal digits used for `\u00XX` JSON control escapes.
 pub(crate) const JSON_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
+/// Two-digit ASCII decimal lookup pairs for branch-light status code formatting.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 /// JSON Unicode escape prefix for ASCII control bytes.
 pub(crate) const JSON_UNICODE_PREFIX: &[u8] = b"\\u00";
 

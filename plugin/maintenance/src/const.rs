@@ -30,5 +30,6 @@ pub(crate) const MODE_TAG_MAINTENANCE: u8 = 2;
 /// Root slash path constant.
 pub(crate) const ROOT_SLASH: &str = "/";
 
-/// Context attribute key stashing a synchronous maintenance rejection decision.
-pub(crate) const ATTR_MAINTENANCE_REJECT: &str = "hyperlane_plugin_maintenance_reject";
+/// Preformatted internal context attribute map key for zero-allocation rejection stashing.
+pub(crate) const ATTR_MAINTENANCE_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane_plugin_maintenance_reject\")";

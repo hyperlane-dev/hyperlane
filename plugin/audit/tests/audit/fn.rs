@@ -142,6 +142,13 @@ fn test_audit_sha256_hw_and_sw_kernels_streaming_and_helpers() {
     assert_eq!(format_u64_bytes(10, &mut num_buf), b"10");
     assert_eq!(format_u64_bytes(42, &mut num_buf), b"42");
     assert_eq!(format_u64_bytes(9999, &mut num_buf), b"9999");
+    let mut uninit_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
+    assert_eq!(format_u64_uninit(0, &mut uninit_buf), b"0");
+    assert_eq!(format_u64_uninit(9, &mut uninit_buf), b"9");
+    assert_eq!(format_u64_uninit(10, &mut uninit_buf), b"10");
+    assert_eq!(format_u64_uninit(42, &mut uninit_buf), b"42");
+    assert_eq!(format_u64_uninit(9999, &mut uninit_buf), b"9999");
     let before_epoch: SystemTime = UNIX_EPOCH.checked_sub(Duration::from_secs(1)).unwrap();
     assert_eq!(unix_ms_from_system_time(before_epoch), 0);
     assert!(unix_ms_from_system_time(UNIX_EPOCH + Duration::from_millis(25)) == 25);

@@ -23,8 +23,10 @@ pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     future::Future,
+    mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
+    slice::from_raw_parts,
     sync::{
         Arc, OnceLock, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,8 +37,8 @@ use std::{
 
 use {
     hyperlane::{
-        APPLICATION_JSON, CACHE_CONTROL, CONTENT_TYPE, Context, HttpStatus, Request, Response,
-        ResponseError, ServerHook, Status, Stream,
+        APPLICATION_JSON, CACHE_CONTROL, CONTENT_TYPE, Context, HttpStatus, Request, ResponseError,
+        ServerHook, Status, Stream,
         tokio::{
             sync::{Mutex, MutexGuard},
             time::{Sleep, sleep},
@@ -44,5 +46,4 @@ use {
     },
     lombok_macros::*,
     serde::{Deserialize, Serialize},
-    serde_json::to_vec,
 };

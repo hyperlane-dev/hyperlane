@@ -92,7 +92,7 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
 }
 
-/// Stores the active leader RAII guard inside `ctx` for pickup by [`DedupResponseHook`].
+/// Stores the active leader RAII guard inside `ctx` for pickup by [`DedupResponseHook`], reusing any existing unique slot in place.
 ///
 /// # Arguments
 ///
@@ -100,13 +100,23 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// - `DedupLeaderGuard` - Active leader flight guard.
 #[inline(always)]
 pub(crate) fn put_leader_guard(ctx: &mut Context, guard: DedupLeaderGuard) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_LEADER_GUARD) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Mutex<Option<DedupLeaderGuard>>>()
+        {
+            *existing.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(guard);
+            return;
+        }
+        *slot = Arc::new(Mutex::new(Some(guard)));
+        return;
+    }
     let boxed: ArcAnySendSync = Arc::new(Mutex::new(Some(guard)));
     let _: Option<ArcAnySendSync> = ctx
         .get_mut_attributes()
         .insert(ATTR_DEDUP_LEADER_GUARD.to_owned(), boxed);
 }
 
-/// Extracts and removes the active leader RAII guard from `ctx`, if present.
+/// Extracts the active leader RAII guard from `ctx`, retaining the empty slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -117,8 +127,19 @@ pub(crate) fn put_leader_guard(ctx: &mut Context, guard: DedupLeaderGuard) {
 /// - `Option<DedupLeaderGuard>` - Leader guard owned by this request, if any.
 #[inline(always)]
 pub(crate) fn take_leader_guard(ctx: &mut Context) -> Option<DedupLeaderGuard> {
-    let attr: ArcAnySendSync = ctx.get_mut_attributes().remove(ATTR_DEDUP_LEADER_GUARD)?;
-    let cell: &Mutex<Option<DedupLeaderGuard>> = attr.downcast_ref()?;
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_LEADER_GUARD)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<Mutex<Option<DedupLeaderGuard>>>()
+    {
+        return existing
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+    let cell: &Mutex<Option<DedupLeaderGuard>> = slot.downcast_ref()?;
     cell.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
@@ -129,13 +150,22 @@ pub(crate) fn take_leader_guard(ctx: &mut Context) -> Option<DedupLeaderGuard> {
 /// - `&mut Context` - Active request context.
 #[inline(always)]
 pub(crate) fn mark_bypassed(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(DEDUP_BYPASSED_MARKER.get_or_init(|| Arc::new(true)));
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_BYPASSED) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(flag) = any_mut.downcast_mut::<bool>()
+        {
+            *flag = true;
+            return;
+        }
+        *slot = Arc::new(true);
+        return;
+    }
     let _: Option<ArcAnySendSync> = ctx
         .get_mut_attributes()
-        .insert(ATTR_DEDUP_BYPASSED.to_owned(), marker);
+        .insert(ATTR_DEDUP_BYPASSED.to_owned(), Arc::new(true));
 }
 
-/// Consumes and clears any bypass marker stashed on `ctx`.
+/// Consumes and clears any bypass marker stashed on `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -146,6 +176,19 @@ pub(crate) fn mark_bypassed(ctx: &mut Context) {
 /// - `bool` - `true` when the request was marked bypassed.
 #[inline(always)]
 pub(crate) fn take_bypassed(ctx: &mut Context) -> bool {
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
+    let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_DEDUP_BYPASSED) else {
+        return false;
+    };
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(flag) = any_mut.downcast_mut::<bool>()
+    {
+        let was: bool = *flag;
+        *flag = false;
+        return was;
+    }
     ctx.get_mut_attributes()
         .remove(ATTR_DEDUP_BYPASSED)
         .is_some()

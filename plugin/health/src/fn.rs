@@ -1,6 +1,126 @@
 use super::*;
 
-/// Prebuilds an HTTP/1.1 wire response for a health JSON body and status code.
+/// Formats an unsigned 64-bit integer into `digits` without prior zero-initialization.
+///
+/// # Arguments
+///
+/// - `u64` - Unsigned integer to format.
+/// - `&mut [MaybeUninit<u8>; 20]` - Uninitialized stack digit buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Initialized ASCII decimal digit slice inside `digits`.
+#[inline(always)]
+pub(crate) fn format_u64_uninit(mut value: u64, digits: &mut [MaybeUninit<u8>; 20]) -> &[u8] {
+    let mut pos: usize = 20;
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        digits[pos].write(DEC_DIGITS_LUT[pair]);
+        digits[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    if value >= 10 {
+        let pair: usize = (value as usize) * 2;
+        pos -= 2;
+        digits[pos].write(DEC_DIGITS_LUT[pair]);
+        digits[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    } else {
+        pos -= 1;
+        digits[pos].write(b'0' + (value as u8));
+    }
+    unsafe { from_raw_parts(digits.as_ptr().add(pos).cast::<u8>(), 20 - pos) }
+}
+
+/// Appends `text` as a JSON-escaped quoted string directly into `out`.
+///
+/// # Arguments
+///
+/// - `&str` - Valid UTF-8 text to serialize.
+/// - `&mut Vec<u8>` - Destination JSON output buffer.
+#[inline]
+pub(crate) fn write_json_str(text: &str, out: &mut Vec<u8>) {
+    let bytes: &[u8] = text.as_bytes();
+    out.push(b'"');
+    let mut start: usize = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        if start < idx {
+            out.extend_from_slice(&bytes[start..idx]);
+        }
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0C => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            _ => {
+                out.extend_from_slice(JSON_UNICODE_PREFIX);
+                out.push(HEX_DIGITS[usize::from(b >> 4)]);
+                out.push(HEX_DIGITS[usize::from(b & 0x0F)]);
+            }
+        }
+        start = idx + 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
+}
+
+/// Serializes a [`HealthReport`] directly into compact JSON bytes without `serde_json` overhead.
+///
+/// # Arguments
+///
+/// - `&HealthReport` - Evaluated health report.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Compact UTF-8 JSON bytes matching `serde_json::to_vec`.
+#[inline]
+pub(crate) fn serialize_health_report_json(report: &HealthReport) -> Vec<u8> {
+    let checks: &[CheckReport] = report.get_checks();
+    let prefix: &[u8] = match (report.get_status(), report.get_draining()) {
+        (HealthStatus::Up, false) => JSON_REPORT_UP_FALSE,
+        (HealthStatus::Up, true) => JSON_REPORT_UP_TRUE,
+        (HealthStatus::Degraded, false) => JSON_REPORT_DEGRADED_FALSE,
+        (HealthStatus::Degraded, true) => JSON_REPORT_DEGRADED_TRUE,
+        (HealthStatus::Down, false) => JSON_REPORT_DOWN_FALSE,
+        (HealthStatus::Down, true) => JSON_REPORT_DOWN_TRUE,
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(prefix.len() + 2 + checks.len() * 64);
+    out.extend_from_slice(prefix);
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+    for (idx, check) in checks.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(JSON_CHECK_NAME);
+        write_json_str(check.get_name(), &mut out);
+        let status_bytes: &[u8] = match check.get_status() {
+            HealthStatus::Up => JSON_CHECK_STATUS_UP,
+            HealthStatus::Degraded => JSON_CHECK_STATUS_DEGRADED,
+            HealthStatus::Down => JSON_CHECK_STATUS_DOWN,
+        };
+        out.extend_from_slice(status_bytes);
+        if let Some(detail) = check.try_get_detail() {
+            out.extend_from_slice(JSON_CHECK_DETAIL);
+            write_json_str(&detail, &mut out);
+        }
+        out.extend_from_slice(JSON_CHECK_LATENCY);
+        let lat_bytes: &[u8] = format_u64_uninit(check.get_latency_ms(), &mut digits);
+        out.extend_from_slice(lat_bytes);
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    out
+}
+
+/// Prebuilds an HTTP/1.1 wire response directly from frozen status headers and `Content-Length`.
 ///
 /// # Arguments
 ///
@@ -9,14 +129,22 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `Arc<[u8]>` - Prebuilt wire bytes identical to [`Response::build`].
+/// - `Arc<[u8]>` - Prebuilt wire bytes ready for direct `stream.try_send`.
+#[inline]
 pub(crate) fn build_health_http11_wire(status_code: usize, json_body: &[u8]) -> Arc<[u8]> {
-    let mut resp: Response = Response::default();
-    resp.set_status_code(status_code)
-        .set_header(CONTENT_TYPE, APPLICATION_JSON)
-        .set_header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
-        .set_body(json_body);
-    let wire: Vec<u8> = resp.build();
+    let prefix: &[u8] = if status_code == HttpStatus::ServiceUnavailable.code() {
+        WIRE_HEALTH_503_PREFIX
+    } else {
+        WIRE_HEALTH_200_PREFIX
+    };
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+    let len_bytes: &[u8] = format_u64_uninit(json_body.len() as u64, &mut digits);
+    let total_len: usize = prefix.len() + len_bytes.len() + WIRE_HEADER_END.len() + json_body.len();
+    let mut wire: Vec<u8> = Vec::with_capacity(total_len);
+    wire.extend_from_slice(prefix);
+    wire.extend_from_slice(len_bytes);
+    wire.extend_from_slice(WIRE_HEADER_END);
+    wire.extend_from_slice(json_body);
     Arc::from(wire)
 }
 
@@ -39,7 +167,7 @@ pub(crate) fn build_cached_snapshot(
     } else {
         HttpStatus::Ok.code()
     };
-    let json_vec: Vec<u8> = to_vec(&report).unwrap_or_default();
+    let json_vec: Vec<u8> = serialize_health_report_json(&report);
     let http11_wire: Arc<[u8]> = build_health_http11_wire(status_code, &json_vec);
     let http11_head_wire: Arc<[u8]> = build_health_http11_wire(status_code, &[]);
     Arc::new(CachedHealthSnapshot {

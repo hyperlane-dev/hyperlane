@@ -38,24 +38,105 @@ pub(crate) fn default_template_for_status(status: usize) -> Option<&'static [u8]
 #[inline(always)]
 pub(crate) fn write_usize_decimal(mut value: usize, out: &mut Vec<u8>) {
     if (100..=999).contains(&value) {
-        let h: u8 = (value / 100) as u8;
-        let rem: usize = value % 100;
-        out.push(BYTE_ZERO + h);
-        out.push(BYTE_ZERO + (rem / 10) as u8);
-        out.push(BYTE_ZERO + (rem % 10) as u8);
+        let h: u8 = BYTE_ZERO + (value / 100) as u8;
+        let pair: usize = (value % 100) * 2;
+        let buf: [u8; 3] = [h, DEC_DIGITS_LUT[pair], DEC_DIGITS_LUT[pair + 1]];
+        out.extend_from_slice(&buf);
         return;
     }
-    let mut digits: [u8; 20] = [0u8; 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
     let mut pos: usize = 20;
-    loop {
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        digits[pos].write(DEC_DIGITS_LUT[pair]);
+        digits[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    if value >= 10 {
+        let pair: usize = value * 2;
+        pos -= 2;
+        digits[pos].write(DEC_DIGITS_LUT[pair]);
+        digits[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    } else {
         pos -= 1;
-        digits[pos] = BYTE_ZERO + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
+        digits[pos].write(BYTE_ZERO + value as u8);
+    }
+    let formatted: &[u8] =
+        unsafe { slice::from_raw_parts(digits.as_ptr().add(pos).cast::<u8>(), 20 - pos) };
+    out.extend_from_slice(formatted);
+}
+
+/// Finds the byte offset of the first JSON-escapable byte (`< 0x20`, `'"'`, or `'\\'`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining UTF-8 input slice.
+///
+/// # Returns
+///
+/// - `usize` - Byte offset of the first byte requiring escaping, or `bytes.len()` when clean.
+#[inline(always)]
+pub(crate) fn find_json_escape_offset(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_quote: uint8x16_t = unsafe { vdupq_n_u8(BYTE_QUOTE) };
+        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(BYTE_BACKSLASH) };
+        let v_ctrl: uint8x16_t = unsafe { vdupq_n_u8(BYTE_CONTROL_LIMIT) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe {
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)),
+                    vcltq_u8(chunk, v_ctrl),
+                )
+            };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            i += 16;
         }
     }
-    out.extend_from_slice(&digits[pos..]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_quote: __m128i = unsafe { _mm_set1_epi8(BYTE_QUOTE as i8) };
+        let v_bs: __m128i = unsafe { _mm_set1_epi8(BYTE_BACKSLASH as i8) };
+        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_ctrl_biased: __m128i =
+            unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(BYTE_CONTROL_LIMIT as i8)) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs)),
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_ctrl_biased),
+                )
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return i + (mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if b < BYTE_CONTROL_LIMIT || b == BYTE_QUOTE || b == BYTE_BACKSLASH {
+            return i;
+        }
+        i += 1;
+    }
+    len
 }
 
 /// Appends raw UTF-8 `bytes` as JSON string contents (without outer quotes), escaping only when required.
@@ -67,13 +148,17 @@ pub(crate) fn write_usize_decimal(mut value: usize, out: &mut Vec<u8>) {
 #[inline]
 pub(crate) fn write_json_escaped_inner(bytes: &[u8], out: &mut Vec<u8>) {
     let mut start: usize = 0;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b >= BYTE_CONTROL_LIMIT && b != BYTE_QUOTE && b != BYTE_BACKSLASH {
-            continue;
-        }
-        if start < idx {
+    let len: usize = bytes.len();
+    while start < len {
+        let rel: usize = find_json_escape_offset(&bytes[start..]);
+        let idx: usize = start + rel;
+        if rel > 0 {
             out.extend_from_slice(&bytes[start..idx]);
         }
+        if idx >= len {
+            break;
+        }
+        let b: u8 = bytes[idx];
         match b {
             BYTE_QUOTE => out.extend_from_slice(ESC_QUOTE),
             BYTE_BACKSLASH => out.extend_from_slice(ESC_BACKSLASH),
@@ -89,9 +174,6 @@ pub(crate) fn write_json_escaped_inner(bytes: &[u8], out: &mut Vec<u8>) {
             }
         }
         start = idx + 1;
-    }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
     }
 }
 

@@ -105,6 +105,8 @@ pub(crate) struct CachedFieldSelection {
     pub(crate) sub_fields: Vec<CachedFieldSelection>,
     /// `true` when two or more sibling sub-fields share the same schema field name.
     pub(crate) has_duplicate_sub_names: bool,
+    /// `true` when all direct sub-field response keys are distinct and safe for direct JSON streaming.
+    pub(crate) has_unique_sub_response_keys: bool,
 }
 
 /// Cached parsed GraphQL operation template shared via `Arc` across concurrent requests.
@@ -114,6 +116,8 @@ pub(crate) struct CachedOperation {
     pub(crate) kind: OperationKind,
     /// Root field selection templates.
     pub(crate) selections: Vec<CachedFieldSelection>,
+    /// `true` when all root field response keys are distinct and safe for direct JSON streaming.
+    pub(crate) has_unique_response_keys: bool,
 }
 
 /// Interior map and FIFO eviction queue protected by one shard lock in [`GraphqlAstCache`].

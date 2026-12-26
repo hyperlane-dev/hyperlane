@@ -640,4 +640,98 @@ fn test_graphql_fast_post_envelope_and_single_field_writer() {
         .set_body(huge_query.into_bytes());
     let (_, body_h): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_huge);
     assert!(from_utf8(&body_h).unwrap().contains(ERR_QUERY_TOO_LARGE));
+    let rich_plugin: GraphqlPlugin = GraphqlPlugin::new(GraphqlConfig::default())
+        .with_query("ping", |args: &GraphqlFieldArgs| {
+            Ok(json!(args.arg_str("msg").unwrap_or("pong")))
+        })
+        .with_query("user", |_: &GraphqlFieldArgs| {
+            Ok(json!({ "id": 1, "name": "Alice", "secret": "x" }))
+        })
+        .with_query("users", |_: &GraphqlFieldArgs| {
+            Ok(json!([
+                { "id": 1, "name": "A" },
+                { "id": 2, "name": "B" }
+            ]))
+        })
+        .with_query("scalar", |_: &GraphqlFieldArgs| Ok(json!(7)))
+        .with_query("fail", |_: &GraphqlFieldArgs| Err("err1".to_owned()));
+    let mut dup_root_req: Request = Request::default();
+    dup_root_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ a: ping a: scalar }"}"#.to_vec());
+    let (st_dr, body_dr): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&dup_root_req);
+    assert_eq!(st_dr, HttpStatus::Ok);
+    assert_eq!(body_dr, br#"{"data":{"a":7}}"#);
+    let mut empty_sel_req: Request = Request::default();
+    empty_sel_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ }"}"#.to_vec());
+    let (st_es, body_es): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&empty_sel_req);
+    assert_eq!(st_es, HttpStatus::Ok);
+    assert_eq!(body_es, br#"{"data":{}}"#);
+    let mut proj_req: Request = Request::default();
+    proj_req.set_method(Method::Post).set_body(
+        br#"{"query":"{ user { id name } u2: user { a: id b: id } u3: user { k: id k: name } users { id } scalar { id } fail missing }"}"#
+            .to_vec(),
+    );
+    let (st_pr, body_pr): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&proj_req);
+    assert_eq!(st_pr, HttpStatus::Ok);
+    let parsed_pr: Value = from_slice(&body_pr).unwrap();
+    assert_eq!(
+        parsed_pr["data"]["user"],
+        json!({ "id": 1, "name": "Alice" })
+    );
+    assert_eq!(parsed_pr["data"]["u2"], json!({ "a": 1, "b": 1 }));
+    assert_eq!(parsed_pr["data"]["u3"], json!({ "k": "Alice" }));
+    assert_eq!(
+        parsed_pr["data"]["users"],
+        json!([{ "id": 1 }, { "id": 2 }])
+    );
+    assert_eq!(parsed_pr["data"]["scalar"], json!(7));
+    assert_eq!(parsed_pr["errors"].as_array().unwrap().len(), 2usize);
+    assert!(try_extract_fast_graphql_batch(b"").is_none());
+    assert!(try_extract_fast_graphql_batch(b"{}").is_none());
+    assert!(try_extract_fast_graphql_batch(b"[").is_none());
+    assert!(try_extract_fast_graphql_batch(b"[]").is_none());
+    assert!(try_extract_fast_graphql_batch(br#"[{"query":"{ ping }""#).is_none());
+    assert!(try_extract_fast_graphql_batch(br#"[{"query":"{ ping }"}"#).is_none());
+    assert!(try_extract_fast_graphql_batch(br#"[{"query":"{ ping }"} 1]"#).is_none());
+    assert!(try_extract_fast_graphql_batch(br#"[{"query":"{ ping }"}] extra"#).is_none());
+    let mut empty_post_req: Request = Request::default();
+    empty_post_req.set_method(Method::Post).set_body(Vec::new());
+    let (st_ep, _): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&empty_post_req);
+    assert_eq!(st_ep, HttpStatus::BadRequest);
+    let mut fast_batch_req: Request = Request::default();
+    fast_batch_req
+        .set_method(Method::Post)
+        .set_body(br#"[{"query":"{ ping }"},{"query":"{ scalar }"}]"#.to_vec());
+    let (st_fb, body_fb): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&fast_batch_req);
+    assert_eq!(st_fb, HttpStatus::Ok);
+    assert_eq!(
+        body_fb,
+        br#"[{"data":{"ping":"pong"}},{"data":{"scalar":7}}]"#
+    );
+    let mut vars_batch_req: Request = Request::default();
+    vars_batch_req.set_method(Method::Post).set_body(
+        br#"[{"query":"query($m: String) { ping(msg: $m) }","variables":{"m":"yo"}},{"query":"{ scalar }"}]"#
+            .to_vec(),
+    );
+    let (st_vb, body_vb): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&vars_batch_req);
+    assert_eq!(st_vb, HttpStatus::Ok);
+    assert_eq!(
+        body_vb,
+        br#"[{"data":{"ping":"yo"}},{"data":{"scalar":7}}]"#
+    );
+    let mut empty_batch_req: Request = Request::default();
+    empty_batch_req
+        .set_method(Method::Post)
+        .set_body(b"[]".to_vec());
+    let (st_eb, _): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&empty_batch_req);
+    assert_eq!(st_eb, HttpStatus::BadRequest);
+    let mut bad_batch_req: Request = Request::default();
+    bad_batch_req
+        .set_method(Method::Post)
+        .set_body(b"[{bad".to_vec());
+    let (st_bb, _): (HttpStatus, Vec<u8>) = rich_plugin.handle_http_request(&bad_batch_req);
+    assert_eq!(st_bb, HttpStatus::BadRequest);
 }

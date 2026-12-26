@@ -235,4 +235,63 @@ async fn test_maintenance_global_singleton_and_hook() {
         MaintenanceHook::try_handle_sync(&mut stream, &mut exempt_ctx),
         Some(Status::Continue)
     );
+    assert!(path_matches_prefix("/anything", "/"));
+    assert!(path_matches_prefix("/api", "/api"));
+    assert!(path_matches_prefix("/api/v1", "/api"));
+    assert!(!path_matches_prefix("/a", "/api"));
+    assert!(!path_matches_prefix("/apix", "/api"));
+    assert!(!path_matches_prefix("/apx", "/api"));
+    assert!(!path_matches_prefix("/xpi", "/api"));
+    assert!(constant_time_eq(
+        b"0123456789abcdef0123456789abcdef_tail",
+        b"0123456789abcdef0123456789abcdef_tail"
+    ));
+    assert!(!constant_time_eq(
+        b"0123456789abcdef0123456789abcdef_tail",
+        b"0123456789abcdef0123456789abcdef_diff"
+    ));
+    assert!(!constant_time_eq(
+        b"0123456789abcdef0123456789abcdef",
+        b"X123456789abcdef0123456789abcdef"
+    ));
+    assert!(!constant_time_eq(
+        b"0123456789abcdef0123456789abcdef",
+        b"0123456789abcdefX123456789abcdef"
+    ));
+    let mut slot_ctx: Context = Context::default();
+    assert!(take_reject_decision(&mut slot_ctx).is_none());
+    stash_reject_decision(&mut slot_ctx, MaintenanceDecision::RejectReadOnly);
+    stash_reject_decision(&mut slot_ctx, MaintenanceDecision::RejectMaintenance);
+    assert_eq!(
+        take_reject_decision(&mut slot_ctx),
+        Some(MaintenanceDecision::RejectMaintenance)
+    );
+    assert!(take_reject_decision(&mut slot_ctx).is_none());
+    let shared_slot: ArcAnySendSync = Arc::clone(
+        slot_ctx
+            .get_attributes()
+            .get(ATTR_MAINTENANCE_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    stash_reject_decision(&mut slot_ctx, MaintenanceDecision::RejectReadOnly);
+    drop(shared_slot);
+    let shared_slot2: ArcAnySendSync = Arc::clone(
+        slot_ctx
+            .get_attributes()
+            .get(ATTR_MAINTENANCE_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert_eq!(
+        take_reject_decision(&mut slot_ctx),
+        Some(MaintenanceDecision::RejectReadOnly)
+    );
+    drop(shared_slot2);
+    let _: Option<ArcAnySendSync> = slot_ctx
+        .get_mut_attributes()
+        .insert(ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(), Arc::new(9u32));
+    stash_reject_decision(&mut slot_ctx, MaintenanceDecision::RejectMaintenance);
+    let _: Option<ArcAnySendSync> = slot_ctx
+        .get_mut_attributes()
+        .insert(ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(), Arc::new(9u32));
+    assert!(take_reject_decision(&mut slot_ctx).is_none());
 }

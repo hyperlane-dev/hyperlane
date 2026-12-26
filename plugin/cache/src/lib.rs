@@ -27,7 +27,7 @@ use std::{
     future::Future,
     mem::{MaybeUninit, take},
     pin::Pin,
-    slice::from_raw_parts,
+    slice::{from_raw_parts, from_raw_parts_mut},
     str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,

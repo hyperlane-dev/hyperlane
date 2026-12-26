@@ -30,3 +30,59 @@ pub(crate) const JSON_LIVE_DRAINING: &[u8] = br#"{"status":"up","draining":true,
 
 /// Pre-serialized JSON payload for a readiness/health response while draining.
 pub(crate) const JSON_READY_DRAINING: &[u8] = br#"{"status":"down","draining":true,"checks":[]}"#;
+
+/// Pre-baked HTTP/1.1 `200 OK` JSON response prefix up to the `content-length` value.
+pub(crate) const WIRE_HEALTH_200_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncache-control: no-store\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// Pre-baked HTTP/1.1 `503 Service Unavailable` JSON response prefix up to the `content-length` value.
+pub(crate) const WIRE_HEALTH_503_PREFIX: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncache-control: no-store\r\nconnection: keep-alive\r\ncontent-length: ";
+
+/// HTTP/1.1 header terminator (`\r\n\r\n`).
+pub(crate) const WIRE_HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// JSON prefix for serialized [`HealthReport`] when overall status is `up` and not draining.
+pub(crate) const JSON_REPORT_UP_FALSE: &[u8] = br#"{"status":"up","draining":false,"checks":["#;
+
+/// JSON prefix for serialized [`HealthReport`] when overall status is `up` and draining.
+pub(crate) const JSON_REPORT_UP_TRUE: &[u8] = br#"{"status":"up","draining":true,"checks":["#;
+
+/// JSON prefix for serialized [`HealthReport`] when overall status is `degraded` and not draining.
+pub(crate) const JSON_REPORT_DEGRADED_FALSE: &[u8] =
+    br#"{"status":"degraded","draining":false,"checks":["#;
+
+/// JSON prefix for serialized [`HealthReport`] when overall status is `degraded` and draining.
+pub(crate) const JSON_REPORT_DEGRADED_TRUE: &[u8] =
+    br#"{"status":"degraded","draining":true,"checks":["#;
+
+/// JSON prefix for serialized [`HealthReport`] when overall status is `down` and not draining.
+pub(crate) const JSON_REPORT_DOWN_FALSE: &[u8] = br#"{"status":"down","draining":false,"checks":["#;
+
+/// JSON prefix for serialized [`HealthReport`] when overall status is `down` and draining.
+pub(crate) const JSON_REPORT_DOWN_TRUE: &[u8] = br#"{"status":"down","draining":true,"checks":["#;
+
+/// JSON field prefix for `name` inside a serialized [`CheckReport`].
+pub(crate) const JSON_CHECK_NAME: &[u8] = br#"{"name":"#;
+
+/// JSON field prefix for `status` `"up"` inside a serialized [`CheckReport`].
+pub(crate) const JSON_CHECK_STATUS_UP: &[u8] = br#","status":"up""#;
+
+/// JSON field prefix for `status` `"degraded"` inside a serialized [`CheckReport`].
+pub(crate) const JSON_CHECK_STATUS_DEGRADED: &[u8] = br#","status":"degraded""#;
+
+/// JSON field prefix for `status` `"down"` inside a serialized [`CheckReport`].
+pub(crate) const JSON_CHECK_STATUS_DOWN: &[u8] = br#","status":"down""#;
+
+/// JSON field prefix for optional `detail` inside a serialized [`CheckReport`].
+pub(crate) const JSON_CHECK_DETAIL: &[u8] = br#","detail":"#;
+
+/// JSON field prefix for `latency_ms` inside a serialized [`CheckReport`].
+pub(crate) const JSON_CHECK_LATENCY: &[u8] = br#","latency_ms":"#;
+
+/// Two-digit ASCII decimal lookup pairs for `00..=99`.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// Lowercase hexadecimal digits for `\u00XX` JSON control escapes.
+pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// JSON Unicode escape prefix for ASCII control bytes.
+pub(crate) const JSON_UNICODE_PREFIX: &[u8] = b"\\u00";

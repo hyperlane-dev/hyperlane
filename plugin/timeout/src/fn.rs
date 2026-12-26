@@ -31,16 +31,24 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when matched.
-#[inline]
+#[inline(always)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == ROOT_SLASH {
+    let p_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = p_bytes.len();
+    if plen == 1 {
         return true;
     }
-    if let Some(rest) = path.strip_prefix(prefix) {
-        rest.is_empty() || rest.starts_with('/')
-    } else {
-        false
+    let path_bytes: &[u8] = path.as_bytes();
+    if path_bytes.len() < plen {
+        return false;
     }
+    if path_bytes.len() > plen && path_bytes[plen] != b'/' {
+        return false;
+    }
+    if path_bytes[plen - 1] != p_bytes[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == p_bytes
 }
 
 /// Parses a non-empty ASCII unsigned decimal integer without `fmt`/`ParseIntError` overhead.
@@ -111,26 +119,21 @@ pub(crate) fn find_deadline_ref(ctx: &Context) -> Option<RequestDeadline> {
 #[inline(always)]
 pub(crate) fn format_u64_decimal_stack(mut value: u64, buf: &mut [u8; 20]) -> &str {
     let mut pos: usize = buf.len();
-    if value < 10 {
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+    }
+    if value >= 10 {
+        let pair: usize = (value as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
+    } else {
         pos -= 1;
         buf[pos] = b'0' + (value as u8);
-    } else {
-        while value >= 100 {
-            let pair: usize = ((value % 100) as usize) * 2;
-            value /= 100;
-            pos -= 2;
-            buf[pos] = DEC_DIGITS_LUT[pair];
-            buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
-        }
-        if value >= 10 {
-            let pair: usize = (value as usize) * 2;
-            pos -= 2;
-            buf[pos] = DEC_DIGITS_LUT[pair];
-            buf[pos + 1] = DEC_DIGITS_LUT[pair + 1];
-        } else {
-            pos -= 1;
-            buf[pos] = b'0' + (value as u8);
-        }
     }
-    from_utf8(&buf[pos..]).unwrap_or_default()
+    unsafe { from_utf8_unchecked(&buf[pos..]) }
 }

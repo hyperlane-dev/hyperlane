@@ -199,10 +199,21 @@ pub(crate) fn build_cached_http11_wire(value: &CachedValue) -> Option<Box<Cached
         Vec::with_capacity(CACHE_WIRE_CRLF.len() + tail_slice.len());
     with_diag_suffix.extend_from_slice(CACHE_WIRE_CRLF);
     with_diag_suffix.extend_from_slice(tail_slice);
+    resp.set_body(&[] as &[u8]);
+    let without_diag_head: Vec<u8> = resp.build();
+    let head_insert_pos: usize = without_diag_head
+        .len()
+        .saturating_sub(CACHE_WIRE_CRLF.len());
+    let mut with_diag_head_prefix: Vec<u8> =
+        Vec::with_capacity(head_insert_pos + CACHE_WIRE_DIAG_PREFIX.len());
+    with_diag_head_prefix.extend_from_slice(&without_diag_head[..head_insert_pos]);
+    with_diag_head_prefix.extend_from_slice(CACHE_WIRE_DIAG_PREFIX);
     Some(Box::new(CachedHttp11Wire {
         without_diag,
         with_diag_prefix,
         with_diag_suffix,
+        without_diag_head,
+        with_diag_head_prefix,
     }))
 }
 
@@ -354,7 +365,52 @@ pub(crate) fn build_http_cache_key_cow<'a>(ctx: &'a Context) -> Cow<'a, str> {
         }
         return Cow::Owned(key);
     }
-    let mut pairs: Vec<(&str, &VecDeque<String>)> = Vec::with_capacity(querys.len());
+    let qlen: usize = querys.len();
+    if qlen <= CACHE_QUERY_STACK_SORT_CAP {
+        let mut stack_pairs: [MaybeUninit<(&str, &VecDeque<String>)>; CACHE_QUERY_STACK_SORT_CAP] =
+            [const { MaybeUninit::uninit() }; CACHE_QUERY_STACK_SORT_CAP];
+        let mut count: usize = 0;
+        let mut query_bytes: usize = 1;
+        for (k, vals) in querys {
+            stack_pairs[count].write((k.as_str(), vals));
+            count += 1;
+            for v in vals {
+                query_bytes += k.len() + v.len() + 2;
+            }
+        }
+        let pairs_slice: &mut [(&str, &VecDeque<String>)] = unsafe {
+            from_raw_parts_mut(
+                stack_pairs.as_mut_ptr().cast::<(&str, &VecDeque<String>)>(),
+                count,
+            )
+        };
+        let mut i: usize = 1;
+        while i < count {
+            let mut j: usize = i;
+            while j > 0 && pairs_slice[j - 1].0 > pairs_slice[j].0 {
+                pairs_slice.swap(j - 1, j);
+                j -= 1;
+            }
+            i += 1;
+        }
+        let mut key: String = String::with_capacity(path.len() + query_bytes);
+        key.push_str(path);
+        key.push('?');
+        let mut first: bool = true;
+        for &(k, vals) in pairs_slice.iter() {
+            for v in vals {
+                if !first {
+                    key.push('&');
+                }
+                first = false;
+                key.push_str(k);
+                key.push('=');
+                key.push_str(v);
+            }
+        }
+        return Cow::Owned(key);
+    }
+    let mut pairs: Vec<(&str, &VecDeque<String>)> = Vec::with_capacity(qlen);
     let mut query_bytes: usize = 1;
     for (k, vals) in querys {
         pairs.push((k.as_str(), vals));

@@ -31,19 +31,27 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
 /// # Returns
 ///
 /// - `bool` - `true` when matched.
-#[inline]
+#[inline(always)]
 pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == ROOT_SLASH {
+    let p_bytes: &[u8] = prefix.as_bytes();
+    let plen: usize = p_bytes.len();
+    if plen == 1 {
         return true;
     }
-    if let Some(rest) = path.strip_prefix(prefix) {
-        rest.is_empty() || rest.starts_with('/')
-    } else {
-        false
+    let path_bytes: &[u8] = path.as_bytes();
+    if path_bytes.len() < plen {
+        return false;
     }
+    if path_bytes.len() > plen && path_bytes[plen] != b'/' {
+        return false;
+    }
+    if path_bytes[plen - 1] != p_bytes[plen - 1] {
+        return false;
+    }
+    &path_bytes[..plen] == p_bytes
 }
 
-/// Performs constant-time equality comparison for bypass tokens.
+/// Performs constant-time equality comparison for bypass tokens using 16-byte SIMD XOR accumulation.
 ///
 /// # Arguments
 ///
@@ -55,14 +63,94 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// - `bool` - `true` iff slices match identically.
 #[inline(never)]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    let len: usize = a.len();
+    if len != b.len() {
         return false;
     }
     let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let mut acc: uint8x16_t = unsafe { veorq_u8(vld1q_u8(a.as_ptr()), vld1q_u8(b.as_ptr())) };
+        i = 16;
+        while i + 16 <= len {
+            let x: uint8x16_t =
+                unsafe { veorq_u8(vld1q_u8(a.as_ptr().add(i)), vld1q_u8(b.as_ptr().add(i))) };
+            acc = unsafe { vorrq_u8(acc, x) };
+            i += 16;
+        }
+        diff |= unsafe { vmaxvq_u8(acc) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let mut acc: __m128i = unsafe { _mm_setzero_si128() };
+        while i + 16 <= len {
+            let va: __m128i = unsafe { _mm_loadu_si128(a.as_ptr().add(i).cast::<__m128i>()) };
+            let vb: __m128i = unsafe { _mm_loadu_si128(b.as_ptr().add(i).cast::<__m128i>()) };
+            acc = unsafe { _mm_or_si128(acc, _mm_xor_si128(va, vb)) };
+            i += 16;
+        }
+        let eq_mask: i32 = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) };
+        diff |= u8::from(eq_mask != 0xFFFF);
+    }
+    while i < len {
+        diff |= a[i] ^ b[i];
+        i += 1;
     }
     black_box(diff) == 0
+}
+
+/// Stashes a rejected [`MaintenanceDecision`] into `ctx`, reusing any existing unique attribute slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `MaintenanceDecision` - Rejection decision.
+#[inline(always)]
+pub(crate) fn stash_reject_decision(ctx: &mut Context, decision: MaintenanceDecision) {
+    if let Some(slot) = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)
+    {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Option<MaintenanceDecision>>()
+        {
+            *existing = Some(decision);
+            return;
+        }
+        *slot = Arc::new(Some(decision));
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_MAINTENANCE_REJECT_MAP_KEY.to_owned(),
+        Arc::new(Some(decision)),
+    );
+}
+
+/// Takes a stashed [`MaintenanceDecision`] from `ctx`, retaining the attribute slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<MaintenanceDecision>` - Stashed rejection decision, if present.
+#[inline(always)]
+pub(crate) fn take_reject_decision(ctx: &mut Context) -> Option<MaintenanceDecision> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    let slot: &mut ArcAnySendSync = ctx
+        .get_mut_attributes()
+        .get_mut(ATTR_MAINTENANCE_REJECT_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<Option<MaintenanceDecision>>()
+    {
+        return existing.take();
+    }
+    slot.downcast_ref::<Option<MaintenanceDecision>>()
+        .and_then(|opt: &Option<MaintenanceDecision>| *opt)
 }
 
 /// Reports whether `method` is a safe read-only HTTP method.

@@ -773,8 +773,7 @@ impl CachePlugin {
         let Self { config, .. } = self;
         let hit: &CachedValue = &entry.value;
         let emit_diag: bool = config.get_emit_diagnostic_headers();
-        let can_fast_wire: bool = !is_head
-            && ctx.get_request().get_version().is_http1_1()
+        let can_fast_wire: bool = ctx.get_request().get_version().is_http1_1()
             && ctx.get_response().get_headers().is_empty();
         if can_fast_wire
             && let Some(wire_parts) = entry
@@ -782,32 +781,47 @@ impl CachePlugin {
                 .get_or_init(|| build_cached_http11_wire(hit))
         {
             if !emit_diag {
-                let _: Result<(), ResponseError> = stream.try_send(&wire_parts.without_diag).await;
+                let raw_wire: &[u8] = if is_head {
+                    &wire_parts.without_diag_head
+                } else {
+                    &wire_parts.without_diag
+                };
+                let _: Result<(), ResponseError> = stream.try_send(raw_wire).await;
                 return;
             }
             let age_secs: u64 = now_ms.saturating_sub(hit.get_stored_at_ms()) / MILLIS_PER_SECOND;
             let mut age_buf: MaybeUninit<[u8; AGE_STACK_BUF_LEN]> = MaybeUninit::uninit();
             let age_bytes: &[u8] = format_u64_stack(age_secs, &mut age_buf).as_bytes();
-            let prefix_len: usize = wire_parts.with_diag_prefix.len();
-            let suffix_len: usize = wire_parts.with_diag_suffix.len();
+            let prefix_slice: &[u8] = if is_head {
+                &wire_parts.with_diag_head_prefix
+            } else {
+                &wire_parts.with_diag_prefix
+            };
+            let suffix_slice: &[u8] = if is_head {
+                CACHE_WIRE_HEADER_END
+            } else {
+                &wire_parts.with_diag_suffix
+            };
+            let prefix_len: usize = prefix_slice.len();
+            let suffix_len: usize = suffix_slice.len();
             let total_len: usize = prefix_len + age_bytes.len() + suffix_len;
             if total_len <= CACHE_WIRE_FAST_STACK_CAP {
                 let mut stack: MaybeUninit<[u8; CACHE_WIRE_FAST_STACK_CAP]> = MaybeUninit::uninit();
                 let wire_slice: &[u8] = unsafe {
                     let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
-                    dst.copy_from_nonoverlapping(wire_parts.with_diag_prefix.as_ptr(), prefix_len);
+                    dst.copy_from_nonoverlapping(prefix_slice.as_ptr(), prefix_len);
                     dst.add(prefix_len)
                         .copy_from_nonoverlapping(age_bytes.as_ptr(), age_bytes.len());
                     dst.add(prefix_len + age_bytes.len())
-                        .copy_from_nonoverlapping(wire_parts.with_diag_suffix.as_ptr(), suffix_len);
+                        .copy_from_nonoverlapping(suffix_slice.as_ptr(), suffix_len);
                     from_raw_parts(dst.cast_const(), total_len)
                 };
                 let _: Result<(), ResponseError> = stream.try_send(wire_slice).await;
             } else {
                 let mut wire: Vec<u8> = Vec::with_capacity(total_len);
-                wire.extend_from_slice(&wire_parts.with_diag_prefix);
+                wire.extend_from_slice(prefix_slice);
                 wire.extend_from_slice(age_bytes);
-                wire.extend_from_slice(&wire_parts.with_diag_suffix);
+                wire.extend_from_slice(suffix_slice);
                 let _: Result<(), ResponseError> = stream.try_send(&wire).await;
             }
             return;
@@ -887,23 +901,48 @@ impl CacheRequestHook {
             return Status::Continue;
         }
         if let Some(local) = plugin.get_local_store() {
-            let lookup: Result<(Arc<CacheEntry>, u64), String> = {
+            let mut key_stack: MaybeUninit<[u8; CACHE_KEY_STACK_CAP]> = MaybeUninit::uninit();
+            let mut key_stack_len: usize = 0;
+            let mut key_owned: Option<String> = None;
+            let hit_opt: Option<(Arc<CacheEntry>, u64)> = {
                 let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
-                match local.get_entry_sync(&key_cow) {
-                    Some(found) => Ok(found),
-                    None => Err(key_cow.into_owned()),
+                if let Some(found) = local.get_entry_sync(&key_cow) {
+                    Some(found)
+                } else {
+                    match key_cow {
+                        Cow::Borrowed(borrowed) if borrowed.len() <= CACHE_KEY_STACK_CAP => {
+                            let bytes: &[u8] = borrowed.as_bytes();
+                            key_stack_len = bytes.len();
+                            unsafe {
+                                key_stack
+                                    .as_mut_ptr()
+                                    .cast::<u8>()
+                                    .copy_from_nonoverlapping(bytes.as_ptr(), key_stack_len);
+                            }
+                        }
+                        other => {
+                            key_owned = Some(other.into_owned());
+                        }
+                    }
+                    None
                 }
             };
-            match lookup {
-                Ok((entry, now_ms)) => {
-                    plugin
-                        .send_cached_entry(stream, ctx, &entry, now_ms, is_head)
-                        .await;
-                    return Status::Reject;
-                }
-                Err(owned_key) => {
-                    put_cache_key(ctx, Cow::Owned(owned_key));
-                }
+            if let Some((entry, now_ms)) = hit_opt {
+                plugin
+                    .send_cached_entry(stream, ctx, &entry, now_ms, is_head)
+                    .await;
+                return Status::Reject;
+            }
+            if let Some(owned) = key_owned {
+                put_cache_key(ctx, Cow::Owned(owned));
+            } else {
+                let stack_str: &str = unsafe {
+                    from_utf8_unchecked(from_raw_parts(
+                        key_stack.as_ptr().cast::<u8>(),
+                        key_stack_len,
+                    ))
+                };
+                put_cache_key(ctx, Cow::Borrowed(stack_str));
             }
             return Status::Continue;
         }
@@ -975,28 +1014,53 @@ impl CacheRequestHook {
             return Some(Status::Continue);
         }
         if let Some(local) = plugin.get_local_store() {
-            let lookup: Result<(Arc<CacheEntry>, u64), String> = {
+            let mut key_stack: MaybeUninit<[u8; CACHE_KEY_STACK_CAP]> = MaybeUninit::uninit();
+            let mut key_stack_len: usize = 0;
+            let mut key_owned: Option<String> = None;
+            let hit_opt: Option<(Arc<CacheEntry>, u64)> = {
                 let key_cow: Cow<'_, str> = build_http_cache_key_cow(ctx);
-                match local.get_entry_sync(&key_cow) {
-                    Some(found) => Ok(found),
-                    None => Err(key_cow.into_owned()),
+                if let Some(found) = local.get_entry_sync(&key_cow) {
+                    Some(found)
+                } else {
+                    match key_cow {
+                        Cow::Borrowed(borrowed) if borrowed.len() <= CACHE_KEY_STACK_CAP => {
+                            let bytes: &[u8] = borrowed.as_bytes();
+                            key_stack_len = bytes.len();
+                            unsafe {
+                                key_stack
+                                    .as_mut_ptr()
+                                    .cast::<u8>()
+                                    .copy_from_nonoverlapping(bytes.as_ptr(), key_stack_len);
+                            }
+                        }
+                        other => {
+                            key_owned = Some(other.into_owned());
+                        }
+                    }
+                    None
                 }
             };
-            match lookup {
-                Ok((entry, now_ms)) => {
-                    stash_cache_hit(
-                        ctx,
-                        StashedCacheHit {
-                            entry,
-                            now_ms,
-                            is_head,
-                        },
-                    );
-                    return None;
-                }
-                Err(owned_key) => {
-                    put_cache_key(ctx, Cow::Owned(owned_key));
-                }
+            if let Some((entry, now_ms)) = hit_opt {
+                stash_cache_hit(
+                    ctx,
+                    StashedCacheHit {
+                        entry,
+                        now_ms,
+                        is_head,
+                    },
+                );
+                return None;
+            }
+            if let Some(owned) = key_owned {
+                put_cache_key(ctx, Cow::Owned(owned));
+            } else {
+                let stack_str: &str = unsafe {
+                    from_utf8_unchecked(from_raw_parts(
+                        key_stack.as_ptr().cast::<u8>(),
+                        key_stack_len,
+                    ))
+                };
+                put_cache_key(ctx, Cow::Borrowed(stack_str));
             }
             return Some(Status::Continue);
         }

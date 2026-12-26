@@ -40,6 +40,9 @@ pub(crate) const DEDUP_SHARD_MUL2: u64 = 0x517c_c1b7_2722_0a95;
 /// Maximum number of exact bypass paths scanned linearly before switching to an `O(1)` hash set.
 pub(crate) const BYPASS_HASH_THRESHOLD: usize = 4;
 
+/// Maximum query parameter count sorted on the stack before falling back to heap `Vec`.
+pub(crate) const DEDUP_QUERY_STACK_SORT_CAP: usize = 8;
+
 /// Internal [`hyperlane::Context`] attribute key storing the active [`crate::DedupLeaderGuard`].
 pub(crate) const ATTR_DEDUP_LEADER_GUARD: &str = "hyperlane.dedup.leader_guard";
 

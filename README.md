@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 70 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 71 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 70 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 70 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 71 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["70 Opt-In Plugins\nAPI Version · Auth · Bot Guard · Bulkhead · Cache · Chaos · Content Negotiation · CORS · CSP · CSRF · Decompression · Dedup · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Header Transform · HSTS · i18n · Load Shed · OAuth2 · OpenAPI · Permissions Policy · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Request ID · Robots · Shadow · Signing · TUS · Validation · WAF ..."]
+    App --> Plugins["71 Opt-In Plugins\nAPI Version · Auth · Bot Guard · Bulkhead · Cache · Chaos · Content Negotiation · CORS · CSP · CSRF · Decompression · Dedup · Early Data · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Header Transform · HSTS · i18n · Load Shed · OAuth2 · OpenAPI · Permissions Policy · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Request ID · Robots · Shadow · Signing · TUS · Validation · WAF ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -179,6 +179,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-csrf`](./plugin/csrf/README.md)                               | `plugin/csrf/`                | Zero-alloc constant-time CSRF middleware, Fetch Metadata/Origin guards, HKDF-HMAC-SHA256 & BREACH XOR token masking              |
 | [`hyperlane-plugin-decompression`](./plugin/decompression/README.md)             | `plugin/decompression/`       | Zero-alloc bypass request decompression & zip-bomb defense (`gzip`/`deflate`/`br`/`zstd`), byte/ratio/chain caps & wire          |
 | [`hyperlane-plugin-dedup`](./plugin/dedup/README.md)                             | `plugin/dedup/`               | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt H1.1 wire & RAII guard              |
+| [`hyperlane-plugin-early-data`](./plugin/early_data/README.md)                   | `plugin/early_data/`          | Zero-alloc RFC 8470 TLS 0-RTT Early Data replay guard, bitmask safe methods, path rules, frozen `425` wire & `Vary` merge        |
 | [`hyperlane-plugin-early-hints`](./plugin/early_hints/README.md)                 | `plugin/early_hints/`         | Zero-alloc HTTP `103 Early Hints` & RFC 8288 `Link` preload engine, exact/prefix trie, frozen `103` wire & SIMD guard            |
 | [`hyperlane-plugin-env`](./plugin/env/README.md)                                 | `plugin/env/`                 | Zero-dep `.env` parser, layered typed config loader, redacting `SecretValue` & `HYPERLANE_*` `ServerConfig`                      |
 | [`hyperlane-plugin-etag`](./plugin/etag/README.md)                               | `plugin/etag/`                | Automatic strong/weak `XxHash3_64` ETag, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) concurrency                     |
