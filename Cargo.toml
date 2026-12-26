@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.32.0"
+version = "24.33.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -77,6 +77,7 @@ members = [
     "plugin/grpc",
     "plugin/header_transform",
     "plugin/health",
+    "plugin/hsts",
     "plugin/i18n",
     "plugin/idempotency",
     "plugin/ip_filter",
@@ -122,13 +123,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.32.0" }
-http-type = { path = "type", version = "24.32.0" }
-hyperlane-core = { path = "core", version = "24.32.0" }
-http-request = { path = "request", version = "24.32.0" }
-http-compress = { path = "compress", version = "24.32.0" }
-http-constant = { path = "constant", version = "24.32.0" }
-hyperlane-macros = { path = "macros", version = "24.32.0" }
+hyperlane = { path = ".", version = "24.33.0" }
+http-type = { path = "type", version = "24.33.0" }
+hyperlane-core = { path = "core", version = "24.33.0" }
+http-request = { path = "request", version = "24.33.0" }
+http-compress = { path = "compress", version = "24.33.0" }
+http-constant = { path = "constant", version = "24.33.0" }
+hyperlane-macros = { path = "macros", version = "24.33.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"

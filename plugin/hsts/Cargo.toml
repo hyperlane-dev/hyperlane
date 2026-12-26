@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-hsts"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path HTTP Strict-Transport-Security (RFC 6797), HSTS Preload, HTTP-to-HTTPS upgrade redirect, and RFC 7838 Alt-Svc HTTP/3 advertisement middleware plugin for Hyperlane with precompiled headers, proxy-aware scheme detection, SIMD/SWAR host and path CRLF sanitization, frozen HTTP/1.1 redirect wire builder with H2/H3/HEAD fallback, Enforce/Monitor modes, zero-future synchronous fast paths, and 32-stripe atomic telemetry."""
+keywords = ["http", "hsts", "https", "security", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

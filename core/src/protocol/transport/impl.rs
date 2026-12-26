@@ -300,6 +300,51 @@ impl Tls13Direct {
         Ok(2)
     }
 
+    /// Outlined cold path handling non-application-data TLS 1.3 inner records (`Alert`, `Handshake`, or invalid type).
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Decrypted inner TLS 1.3 record content type.
+    /// - `&[u8]` - Decrypted inner record payload bytes.
+    /// - `bool` - Whether application data has already been decrypted in this batch.
+    /// - `&mut Vec<u8>` - Outgoing ciphertext buffer for `KeyUpdate` replies.
+    /// - `&mut usize` - Current valid byte count in `out_buf`.
+    /// - `&mut bool` - Flag set when peer sends `close_notify`.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<u8>` - Step code (`0` continue loop, `1` read, `3` flush, `4` EOF) or protocol error.
+    #[cold]
+    #[inline(never)]
+    fn handle_non_app_data_inner(
+        &mut self,
+        inner_type: u8,
+        content: &[u8],
+        got_app_data: bool,
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+        peer_closed: &mut bool,
+    ) -> io::Result<u8> {
+        match inner_type {
+            TLS_CONTENT_ALERT => {
+                if content.len() == 2 && content[1] == TLS_ALERT_CLOSE_NOTIFY {
+                    *peer_closed = true;
+                    if got_app_data {
+                        return Ok(1);
+                    }
+                    return Ok(4);
+                }
+                Err(io::Error::other(TLS_PEER_ALERT))
+            }
+            TLS_CONTENT_HANDSHAKE => match self.handle_peer_handshake(content, out_buf, out_len) {
+                Ok(3) => Ok(3),
+                Ok(_) => Ok(0),
+                Err(error) => Err(error),
+            },
+            _ => Err(io::Error::other(TLS_INVALID_RECORD)),
+        }
+    }
+
     /// Decrypts one or more complete TLS 1.3 records in place directly inside `incoming`.
     ///
     /// # Arguments
@@ -390,43 +435,36 @@ impl Tls13Direct {
             }
             let inner_type: u8 = incoming[end_idx - 1];
             let content: &[u8] = &incoming[payload_start..end_idx - 1];
-            match inner_type {
-                TLS_CONTENT_APPLICATION_DATA => {
-                    if !content.is_empty() {
-                        got_app_data = true;
-                        if plain_buf.is_empty() && buffer.remaining() > 0 {
-                            let direct: usize = content.len().min(buffer.remaining());
-                            buffer.put_slice(&content[..direct]);
-                            if direct < content.len() {
-                                *plain_buf = take_tls_buffer_empty();
-                                plain_buf.extend_from_slice(&content[direct..]);
-                            }
-                        } else {
-                            if plain_buf.capacity() == 0 {
-                                *plain_buf = take_tls_buffer_empty();
-                            }
-                            plain_buf.extend_from_slice(content);
+            if inner_type == TLS_CONTENT_APPLICATION_DATA {
+                if !content.is_empty() {
+                    got_app_data = true;
+                    if plain_buf.is_empty() && buffer.remaining() > 0 {
+                        let direct: usize = content.len().min(buffer.remaining());
+                        buffer.put_slice(&content[..direct]);
+                        if direct < content.len() {
+                            *plain_buf = take_tls_buffer_empty();
+                            plain_buf.extend_from_slice(&content[direct..]);
                         }
-                    }
-                }
-                TLS_CONTENT_ALERT => {
-                    if content.len() == 2 && content[1] == TLS_ALERT_CLOSE_NOTIFY {
-                        *peer_closed = true;
-                        if got_app_data {
-                            return (consumed, Ok(1));
+                    } else {
+                        if plain_buf.capacity() == 0 {
+                            *plain_buf = take_tls_buffer_empty();
                         }
-                        return (consumed, Ok(4));
-                    }
-                    return (consumed, Err(io::Error::other(TLS_PEER_ALERT)));
-                }
-                TLS_CONTENT_HANDSHAKE => {
-                    match self.handle_peer_handshake(content, out_buf, out_len) {
-                        Ok(3) => return (consumed, Ok(3)),
-                        Ok(_) => {}
-                        Err(error) => return (consumed, Err(error)),
+                        plain_buf.extend_from_slice(content);
                     }
                 }
-                _ => return (consumed, Err(io::Error::other(TLS_INVALID_RECORD))),
+            } else {
+                match self.handle_non_app_data_inner(
+                    inner_type,
+                    content,
+                    got_app_data,
+                    out_buf,
+                    out_len,
+                    peer_closed,
+                ) {
+                    Ok(0) => {}
+                    Ok(code) => return (consumed, Ok(code)),
+                    Err(error) => return (consumed, Err(error)),
+                }
             }
         }
         if got_app_data {
@@ -581,6 +619,29 @@ where
         }
     }
 
+    /// Outlined cold path spilling unwritten encrypted bytes into a pooled outgoing buffer.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Vec<u8>` - Spillover outgoing ciphertext buffer.
+    /// - `&mut usize` - Read cursor in `out_buf`.
+    /// - `&mut usize` - Valid length in `out_buf`.
+    /// - `&[u8]` - Remaining encrypted TLS record bytes not yet accepted by the socket.
+    #[cold]
+    #[inline(never)]
+    fn spill_encrypted_stack_slice(
+        out_buf: &mut Vec<u8>,
+        out_pos: &mut usize,
+        out_len: &mut usize,
+        remaining: &[u8],
+    ) {
+        let rem: usize = remaining.len();
+        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
+        out_buf[..rem].copy_from_slice(remaining);
+        *out_pos = 0;
+        *out_len = rem;
+    }
+
     /// Writes an already-encrypted stack slice to `tcp`, spilling unwritten tail bytes to `out_buf`.
     ///
     /// # Arguments
@@ -614,19 +675,17 @@ where
             )),
             Poll::Ready(Ok(written)) => {
                 if written < encrypted_len {
-                    let rem: usize = encrypted_len - written;
-                    *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(rem));
-                    out_buf[..rem].copy_from_slice(&encrypted[written..encrypted_len]);
-                    *out_pos = 0;
-                    *out_len = rem;
+                    Self::spill_encrypted_stack_slice(
+                        out_buf,
+                        out_pos,
+                        out_len,
+                        &encrypted[written..encrypted_len],
+                    );
                 }
                 Ok(Poll::Ready(plaintext_len))
             }
             Poll::Pending => {
-                *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE.max(encrypted_len));
-                out_buf[..encrypted_len].copy_from_slice(encrypted);
-                *out_pos = 0;
-                *out_len = encrypted_len;
+                Self::spill_encrypted_stack_slice(out_buf, out_pos, out_len, encrypted);
                 Ok(Poll::Ready(plaintext_len))
             }
             Poll::Ready(Err(error)) => Err(error),
