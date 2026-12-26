@@ -10,6 +10,7 @@ pub(crate) const ATTR_REWRITE_REDIRECT_MAP_KEY: &str =
     "External(\"hyperlane_plugin_rewrite_redirect\")";
 
 /// SWAR broadcast mask for ASCII forward slash (`'/'`, `0x2F`).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SLASH_MASK: u64 = 0x2f2f_2f2f_2f2f_2f2f;
 
 /// Maximum prefix rule count evaluated linearly before promoting to `O(1)` first-segment indexing.
@@ -43,12 +44,15 @@ pub(crate) const ERR_UNSAFE_LOCATION: &str = "unsafe CR/LF character in rewrite 
 pub(crate) const FX_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
 
 /// SWAR broadcast low-bit mask across 8 bytes (`0x01` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_BITS: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR broadcast high-bit mask across 8 bytes (`0x80` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR broadcast ASCII space mask across 8 bytes (`0x20` repeated).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_SPACES: u64 = 0x2020_2020_2020_2020;
 
 /// RFC 9110 valid HTTP header field-value byte lookup table (matching `Response::set_header`).
@@ -65,10 +69,24 @@ pub(crate) const HTTP_HEADER_VALUE_VALID_LUT: [bool; 256] = {
 };
 
 /// SWAR broadcast mask for ASCII LF (`0x0A`).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LF_MASK: u64 = 0x0a0a_0a0a_0a0a_0a0a;
 
 /// SWAR broadcast mask for ASCII CR (`0x0D`).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_CR_MASK: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+
+/// ASCII horizontal tab byte (`\t`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// ASCII space threshold (`0x20`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_SPACE: u8 = 0x20;
+
+/// ASCII DEL control byte (`0x7F`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const BYTE_DEL: u8 = 0x7F;
 
 /// Sentinel index indicating an exact rule has no prebuilt HTTP/1.1 redirect wire.
 pub(crate) const PREBUILT_WIRE_NONE: usize = usize::MAX;

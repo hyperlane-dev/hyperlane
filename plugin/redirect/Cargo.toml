@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-redirect"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path URL redirect, canonicalization, and scheme/host/slash normalization middleware for Hyperlane with O(1) XxHash3_64 exact tables, segment-bounded prefix trie, pre-serialized frozen HTTP/1.1 301/302/307/308 wire responses with H2/H3/HEAD fallback, HTTPS upgrade (X-Forwarded-Proto aware), WWW/apex/fixed host canonicalization, trailing-slash normalization, query preservation, SIMD/SWAR CRLF and open-redirect guards, loop prevention, zero-future synchronous fast path, and 32-stripe cache-line-aligned telemetry."""
+keywords = ["http", "redirect", "canonical", "https", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

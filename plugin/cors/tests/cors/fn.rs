@@ -472,6 +472,8 @@ fn test_cors_helpers_allow_origin_variants_and_all_preflight_branches() {
     assert!(is_valid_cors_header_value("a\tb"));
     assert!(!is_valid_cors_header_value("a\rb"));
     assert!(!is_valid_cors_header_value("a\x7fb"));
+    assert!(has_ascii_uppercase_simd(b"0123456789abcdefZ"));
+    assert!(!has_ascii_uppercase_simd(b"0123456789abcdefz"));
     assert_eq!(format!("{:?}", AllowOrigin::Any), DEBUG_ALLOW_ORIGIN_ANY);
     let exact_many_list: Vec<String> = (0..10usize)
         .map(|i: usize| format!("https://host{i}.example.com"))

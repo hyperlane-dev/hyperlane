@@ -148,6 +148,22 @@ fn test_rate_limit_helpers_fast_div_bucket_overflow_and_shard_edge_cases() {
         get_request_header_back_ref(&req, &long_hdr_upper),
         Some("k2")
     );
+    let collision_limiter: ShardedRateLimiter =
+        ShardedRateLimiter::new(RateLimitPolicy::new(100, 1_000).with_max_keys(256));
+    let target_shard: usize = rate_limit_shard_index("k0");
+    let mut second_key: String = String::new();
+    for i in 1..2000usize {
+        let cand: String = format!("k{i}");
+        if rate_limit_shard_index(&cand) == target_shard {
+            second_key = cand;
+            break;
+        }
+    }
+    assert!(!second_key.is_empty());
+    assert!(collision_limiter.check("k0").get_allowed());
+    assert!(collision_limiter.check(&second_key).get_allowed());
+    assert!(collision_limiter.check("k0").get_allowed());
+    assert!(collision_limiter.check(&second_key).get_allowed());
     assert_eq!(get_request_header_back_ref(&req, "missing"), None);
     let default_policy: RateLimitPolicy = RateLimitPolicy::default()
         .with_include_headers(false)

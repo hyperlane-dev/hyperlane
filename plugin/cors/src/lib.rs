@@ -20,10 +20,25 @@ pub use {r#const::*, r#enum::*, r#struct::*, r#type::*};
 
 pub(crate) use {r#fn::*, r#static::*};
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    uint8x16_t, vandq_u8, vbicq_u8, vceqq_u8, vcgeq_u8, vcleq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8,
+    vmaxvq_u8, vorrq_u8, vst1q_u8,
+};
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8,
+    _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128,
+};
+
 use std::{
     collections::VecDeque,
     fmt::{self, Debug, Formatter},
-    str::from_utf8,
+    mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
+    slice::from_raw_parts,
+    str::from_utf8_unchecked,
     sync::{Arc, OnceLock},
 };
 

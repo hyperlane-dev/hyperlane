@@ -54,6 +54,8 @@ pub struct CompressionPlugin {
     pub(crate) any_codec_enabled: bool,
     /// Lowercased excluded MIME prefixes.
     pub(crate) skip_mime_lower: Box<[String]>,
+    /// 256-bit first-byte filter mask over `skip_mime_lower` (both lower and upper ASCII forms).
+    pub(crate) skip_mime_first_mask: [u64; 4],
     /// Prebuilt `415 Unsupported Media Type` wire response.
     pub(crate) unsupported_wire: Vec<u8>,
     /// Prebuilt `413 Payload Too Large` wire response.

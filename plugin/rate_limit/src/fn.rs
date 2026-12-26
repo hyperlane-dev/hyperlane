@@ -93,11 +93,14 @@ pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) 
             .map(String::as_str);
     }
     if bytes.len() <= STACK_HEADER_NAME_LEN {
-        let mut stack_key: [u8; STACK_HEADER_NAME_LEN] = [0u8; STACK_HEADER_NAME_LEN];
+        let mut stack_key: [MaybeUninit<u8>; STACK_HEADER_NAME_LEN] =
+            [MaybeUninit::uninit(); STACK_HEADER_NAME_LEN];
         for (dst, &src) in stack_key.iter_mut().zip(bytes.iter()) {
-            *dst = src.to_ascii_lowercase();
+            dst.write(src.to_ascii_lowercase());
         }
-        let lower: &str = from_utf8(&stack_key[..bytes.len()]).unwrap_or_default();
+        let lowered_bytes: &[u8] =
+            unsafe { from_raw_parts(stack_key.as_ptr().cast::<u8>(), bytes.len()) };
+        let lower: &str = from_utf8(lowered_bytes).unwrap_or_default();
         return request
             .get_headers()
             .get(lower)

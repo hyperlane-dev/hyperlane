@@ -307,6 +307,26 @@ fn test_rewrite_helper_functions_and_edge_branches() {
         Cow::<str>::Owned("/a/".to_owned())
     );
     assert_eq!(
+        collapse_slashes("/0123456789abcd//0123456789abcdef"),
+        Cow::<str>::Owned("/0123456789abcd/0123456789abcdef".to_owned())
+    );
+    assert_eq!(
+        collapse_slashes("/0123456789abcd/0123456789abcdef"),
+        Cow::Borrowed("/0123456789abcd/0123456789abcdef")
+    );
+    assert_eq!(
+        collapse_slashes("/0123456789abcd//tail"),
+        Cow::<str>::Owned("/0123456789abcd/tail".to_owned())
+    );
+    assert_eq!(
+        collapse_slashes("/0123456789abcd/tail"),
+        Cow::Borrowed("/0123456789abcd/tail")
+    );
+    assert_eq!(
+        collapse_slashes("/0123456789abcdef/a//b"),
+        Cow::<str>::Owned("/0123456789abcdef/a/b".to_owned())
+    );
+    assert_eq!(
         normalize_trailing_slash_borrowed(Cow::Borrowed("/"), TrailingSlashMode::Strip),
         (Cow::Borrowed("/"), false)
     );

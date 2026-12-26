@@ -107,6 +107,7 @@ impl CompressionPlugin {
             .filter(|s: &String| !s.is_empty())
             .collect::<Vec<String>>()
             .into_boxed_slice();
+        let skip_mime_first_mask: [u64; 4] = build_mime_first_byte_mask(&skip_mime_lower);
         let mut r415: Response = Response::default();
         r415.set_status_code(HttpStatus::UnsupportedMediaType.code())
             .set_header(CONTENT_TYPE, DEFAULT_ERROR_CONTENT_TYPE)
@@ -138,6 +139,7 @@ impl CompressionPlugin {
             enable_deflate,
             any_codec_enabled,
             skip_mime_lower,
+            skip_mime_first_mask,
             unsupported_wire,
             limit_wire,
         }
@@ -264,6 +266,7 @@ impl CompressionPlugin {
             enable_deflate,
             any_codec_enabled,
             skip_mime_lower,
+            skip_mime_first_mask,
             ..
         } = self;
         if !*compress_responses || !*any_codec_enabled {
@@ -285,9 +288,9 @@ impl CompressionPlugin {
                         && vals.back().is_some_and(|cc: &String| has_no_transform(cc)))
                     || (key == CONTENT_TYPE
                         && !skip_mime_lower.is_empty()
-                        && vals
-                            .back()
-                            .is_some_and(|ct: &String| is_mime_excluded(ct, skip_mime_lower)))
+                        && vals.back().is_some_and(|ct: &String| {
+                            is_mime_excluded(ct, skip_mime_lower, skip_mime_first_mask)
+                        }))
                 {
                     return false;
                 }
@@ -308,7 +311,7 @@ impl CompressionPlugin {
                 && let Some(ct) = resp_headers
                     .get(CONTENT_TYPE)
                     .and_then(|vals: &VecDeque<String>| vals.back())
-                && is_mime_excluded(ct, skip_mime_lower)
+                && is_mime_excluded(ct, skip_mime_lower, skip_mime_first_mask)
             {
                 return false;
             }

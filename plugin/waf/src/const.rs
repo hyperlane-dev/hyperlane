@@ -172,3 +172,19 @@ pub(crate) const LABEL_LOCATION_USER_AGENT: &str = "user-agent";
 
 /// Display label for [`crate::WafLocation::Body`].
 pub(crate) const LABEL_LOCATION_BODY: &str = "body";
+
+/// SWAR broadcast constant of `0x01` across 8 byte lanes.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast constant of `0x80` across 8 byte lanes.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast constant of `'%'` across 8 byte lanes.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_PERCENT: u64 = 0x2525_2525_2525_2525;
+
+/// SWAR broadcast constant of `'+'` across 8 byte lanes.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const SWAR_PLUS: u64 = 0x2b2b_2b2b_2b2b_2b2b;

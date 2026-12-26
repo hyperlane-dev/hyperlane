@@ -26,7 +26,9 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::{self, Write},
     hash::{BuildHasherDefault, Hasher},
+    mem::MaybeUninit,
     net::{IpAddr, SocketAddr},
+    slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
     sync::{
         Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,

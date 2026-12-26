@@ -719,10 +719,16 @@ impl ShardedRateLimiter {
         let Self { inner } = self;
         let now_ns: u64 = inner.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let idx: usize = rate_limit_shard_index(key);
-        if let Ok(read_map) = inner.shards[idx].map.read()
-            && let Some(existing) = read_map.get(key)
-        {
-            return self.eval_entry(existing, now_ns);
+        if let Ok(read_map) = inner.shards[idx].map.read() {
+            if read_map.len() == 1 {
+                for (existing_key, existing) in read_map.iter() {
+                    if existing_key.as_str() == key {
+                        return self.eval_entry(existing, now_ns);
+                    }
+                }
+            } else if let Some(existing) = read_map.get(key) {
+                return self.eval_entry(existing, now_ns);
+            }
         }
         if let Some(decision) = self.check_or_insert_slow(key, idx, now_ns) {
             return decision;

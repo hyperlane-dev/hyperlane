@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.17.0"
+version = "24.18.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -91,6 +91,7 @@ members = [
     "plugin/range",
     "plugin/rate_limit",
     "plugin/rbac",
+    "plugin/redirect",
     "plugin/rewrite",
     "plugin/rpc",
     "plugin/scheduler",
@@ -112,13 +113,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.17.0" }
-http-type = { path = "type", version = "24.17.0" }
-hyperlane-core = { path = "core", version = "24.17.0" }
-http-request = { path = "request", version = "24.17.0" }
-http-compress = { path = "compress", version = "24.17.0" }
-http-constant = { path = "constant", version = "24.17.0" }
-hyperlane-macros = { path = "macros", version = "24.17.0" }
+hyperlane = { path = ".", version = "24.18.0" }
+http-type = { path = "type", version = "24.18.0" }
+hyperlane-core = { path = "core", version = "24.18.0" }
+http-request = { path = "request", version = "24.18.0" }
+http-compress = { path = "compress", version = "24.18.0" }
+http-constant = { path = "constant", version = "24.18.0" }
+hyperlane-macros = { path = "macros", version = "24.18.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"
@@ -136,19 +137,19 @@ futures = "0.3.34"
 h3-quinn = "0.0.12"
 io-uring = "0.7.17"
 twox-hash = "2.1.5"
-crate-cli = "17.8.0"
+crate-cli = "17.9.0"
 inventory = "0.3.25"
 thiserror = "2.0.21"
 toml_edit = "0.25.21"
 serde-xml-rs = "0.8.2"
 serde_json = "1.0.157"
-color-output = "17.8.0"
+color-output = "17.9.0"
 proc-macro2 = "1.0.107"
-raw-ptr-cast = "17.8.0"
+raw-ptr-cast = "17.9.0"
 webpki-roots = "1.0.12"
-lombok-macros = "17.8.0"
+lombok-macros = "17.9.0"
 serde_urlencoded = "0.7.1"
-tokio-broadcast = "17.8.0"
+tokio-broadcast = "17.9.0"
 syn = { version = "3.0.10", features = ["full"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 tokio = { version = "1.54.2", features = ["full"] }

@@ -1,6 +1,6 @@
 use super::*;
 
-/// Reports whether `bytes` contains only RFC 9110 valid HTTP header field-value bytes (matching `Response::set_header`).
+/// Reports whether `bytes` contains only RFC 9110 valid HTTP header field-value bytes using 16-byte SIMD/SWAR.
 ///
 /// # Arguments
 ///
@@ -11,29 +11,87 @@ use super::*;
 /// - `bool` - `true` iff every byte is valid on an HTTP/1.1 header value wire line.
 #[inline]
 pub(crate) fn is_valid_wire_header_value_bytes(bytes: &[u8]) -> bool {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let mut mask: u64 = word & SWAR_HI_BITS;
-        mask |= word.wrapping_sub(SWAR_SPACES) & SWAR_HI_BITS;
-        mask |= word.wrapping_add(SWAR_LO_BITS) & SWAR_HI_BITS;
-        if mask != 0 {
-            for &byte in chunk {
-                if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
                     return false;
+                }
+                idx += 16;
+            }
+        }
+        for &byte in &bytes[idx..] {
+            if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+            let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+                let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                    return false;
+                }
+                idx += 16;
+            }
+        }
+        for &byte in &bytes[idx..] {
+            if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word: u64 = u64::from_ne_bytes(*chunk);
+            let mut mask: u64 = word & SWAR_HI_BITS;
+            mask |= word.wrapping_sub(SWAR_SPACES) & SWAR_HI_BITS;
+            mask |= word.wrapping_add(SWAR_LO_BITS) & SWAR_HI_BITS;
+            if mask != 0 {
+                for &byte in chunk {
+                    if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
+                        return false;
+                    }
                 }
             }
         }
-    }
-    for &byte in rem {
-        if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
-            return false;
+        for &byte in rem {
+            if !HTTP_HEADER_VALUE_VALID_LUT[byte as usize] {
+                return false;
+            }
         }
+        true
     }
-    true
 }
 
-/// Reports whether `value` contains forbidden HTTP header CR, LF, or NUL bytes using 8-byte SWAR scanning.
+/// Reports whether `value` contains forbidden HTTP header CR, LF, or NUL bytes using 16-byte SIMD/SWAR scanning.
 ///
 /// # Arguments
 ///
@@ -44,27 +102,87 @@ pub(crate) fn is_valid_wire_header_value_bytes(bytes: &[u8]) -> bool {
 /// - `bool` - `true` when CR (`\r`), LF (`\n`), or NUL (`\0`) is present.
 #[inline]
 pub(crate) fn has_unsafe_header_chars(value: &str) -> bool {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = value.as_bytes().as_chunks::<8>();
-    for chunk in chunks {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let z0: u64 = word.wrapping_sub(SWAR_LO_BITS) & !word;
-        let xlf: u64 = word ^ SWAR_LF_MASK;
-        let zlf: u64 = xlf.wrapping_sub(SWAR_LO_BITS) & !xlf;
-        let xcr: u64 = word ^ SWAR_CR_MASK;
-        let zcr: u64 = xcr.wrapping_sub(SWAR_LO_BITS) & !xcr;
-        let mut mask: u64 = z0;
-        mask |= zlf;
-        mask |= zcr;
-        if (mask & SWAR_HI_BITS) != 0 {
-            return true;
+    let bytes: &[u8] = value.as_bytes();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vnul: uint8x16_t = vdupq_n_u8(BYTE_NUL);
+            let vlf: uint8x16_t = vdupq_n_u8(BYTE_LF);
+            let vcr: uint8x16_t = vdupq_n_u8(BYTE_CR);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vnul), vceqq_u8(chunk, vlf)),
+                    vceqq_u8(chunk, vcr),
+                );
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
         }
-    }
-    for &b in rem {
-        if b == BYTE_CR || b == BYTE_LF || b == BYTE_NUL {
-            return true;
+        for &b in &bytes[idx..] {
+            if b == BYTE_CR || b == BYTE_LF || b == BYTE_NUL {
+                return true;
+            }
         }
+        false
     }
-    false
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vnul: __m128i = _mm_set1_epi8(BYTE_NUL as i8);
+            let vlf: __m128i = _mm_set1_epi8(BYTE_LF as i8);
+            let vcr: __m128i = _mm_set1_epi8(BYTE_CR as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let bad: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vnul), _mm_cmpeq_epi8(chunk, vlf)),
+                    _mm_cmpeq_epi8(chunk, vcr),
+                );
+                if _mm_movemask_epi8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        for &b in &bytes[idx..] {
+            if b == BYTE_CR || b == BYTE_LF || b == BYTE_NUL {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word: u64 = u64::from_ne_bytes(*chunk);
+            let z0: u64 = word.wrapping_sub(SWAR_LO_BITS) & !word;
+            let xlf: u64 = word ^ SWAR_LF_MASK;
+            let zlf: u64 = xlf.wrapping_sub(SWAR_LO_BITS) & !xlf;
+            let xcr: u64 = word ^ SWAR_CR_MASK;
+            let zcr: u64 = xcr.wrapping_sub(SWAR_LO_BITS) & !xcr;
+            let mut mask: u64 = z0;
+            mask |= zlf;
+            mask |= zcr;
+            if (mask & SWAR_HI_BITS) != 0 {
+                return true;
+            }
+        }
+        for &b in rem {
+            if b == BYTE_CR || b == BYTE_LF || b == BYTE_NUL {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Reports whether `text` contains no regular-expression metacharacters.
@@ -315,7 +433,133 @@ pub(crate) fn host_matches_canonical(raw_host: &str, canonical_lower: &str) -> b
     stripped.eq_ignore_ascii_case(canonical_lower)
 }
 
-/// Collapses consecutive `'/'` bytes into a single `'/'` using an 8-byte SWAR clean-path scan.
+/// Finds the index of the first consecutive `'/'` pair (`"//"`), or `bytes.len()` when clean, using 16-byte SIMD/SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate path byte slice (length `>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - First index `i` where `bytes[i] == b'/' && bytes[i + 1] == b'/'`, or `bytes.len()`.
+#[inline(always)]
+pub(crate) fn find_first_dup_slash_simd(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut idx: usize = 0;
+        let mut prev_slash: bool = false;
+        unsafe {
+            let vslash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
+            let vzero: uint8x16_t = vdupq_n_u8(0);
+            while idx + 16 <= len {
+                if prev_slash && *ptr.add(idx) == BYTE_SLASH {
+                    return idx - 1;
+                }
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vslash);
+                let shifted: uint8x16_t = vextq_u8::<1>(eq, vzero);
+                let dup: uint8x16_t = vandq_u8(eq, shifted);
+                if vmaxvq_u8(dup) != 0 {
+                    let mut j: usize = 0;
+                    loop {
+                        if *ptr.add(idx + j) == BYTE_SLASH && *ptr.add(idx + j + 1) == BYTE_SLASH {
+                            return idx + j;
+                        }
+                        j += 1;
+                    }
+                }
+                prev_slash = *ptr.add(idx + 15) == BYTE_SLASH;
+                idx += 16;
+            }
+        }
+        if idx < len {
+            if prev_slash && bytes[idx] == BYTE_SLASH {
+                return idx - 1;
+            }
+            let mut j: usize = idx;
+            while j + 1 < len {
+                if bytes[j] == BYTE_SLASH && bytes[j + 1] == BYTE_SLASH {
+                    return j;
+                }
+                j += 1;
+            }
+        }
+        len
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let mut idx: usize = 0;
+        let mut prev_slash: bool = false;
+        unsafe {
+            let vslash: __m128i = _mm_set1_epi8(BYTE_SLASH as i8);
+            while idx + 16 <= len {
+                if prev_slash && *ptr.add(idx) == BYTE_SLASH {
+                    return idx - 1;
+                }
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let eq: __m128i = _mm_cmpeq_epi8(chunk, vslash);
+                let shifted: __m128i = _mm_srli_si128::<1>(eq);
+                let mask: i32 = _mm_movemask_epi8(_mm_and_si128(eq, shifted));
+                if mask != 0 {
+                    return idx + (mask.trailing_zeros() as usize);
+                }
+                prev_slash = *ptr.add(idx + 15) == BYTE_SLASH;
+                idx += 16;
+            }
+        }
+        if idx < len {
+            if prev_slash && bytes[idx] == BYTE_SLASH {
+                return idx - 1;
+            }
+            let mut j: usize = idx;
+            while j + 1 < len {
+                if bytes[j] == BYTE_SLASH && bytes[j + 1] == BYTE_SLASH {
+                    return j;
+                }
+                j += 1;
+            }
+        }
+        len
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        let mut prev_slash: bool = false;
+        let mut base: usize = 0;
+        for chunk in chunks {
+            if prev_slash && chunk[0] == BYTE_SLASH {
+                return base - 1;
+            }
+            let word: u64 = u64::from_le_bytes(*chunk);
+            let x: u64 = word ^ SWAR_SLASH_MASK;
+            let eq_slash: u64 = x.wrapping_sub(SWAR_LO_BITS) & !x & SWAR_HI_BITS;
+            let dup_mask: u64 = eq_slash & (eq_slash >> 8);
+            if dup_mask != 0 {
+                return base + ((dup_mask.trailing_zeros() as usize) >> 3);
+            }
+            prev_slash = chunk[7] == BYTE_SLASH;
+            base += 8;
+        }
+        if !rem.is_empty() {
+            if prev_slash && rem[0] == BYTE_SLASH {
+                return base - 1;
+            }
+            let mut j: usize = 0;
+            while j + 1 < rem.len() {
+                if rem[j] == BYTE_SLASH && rem[j + 1] == BYTE_SLASH {
+                    return base + j;
+                }
+                j += 1;
+            }
+        }
+        len
+    }
+}
+
+/// Collapses consecutive `'/'` bytes into a single `'/'` using a 16-byte SIMD/SWAR clean-path scan.
 ///
 /// # Arguments
 ///
@@ -331,40 +575,7 @@ pub(crate) fn collapse_slashes(path: &str) -> Cow<'_, str> {
     if len < 2 {
         return Cow::Borrowed(path);
     }
-    let mut first_dup: usize = len;
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    let mut prev_slash: bool = false;
-    let mut base: usize = 0;
-    for chunk in chunks {
-        if prev_slash && chunk[0] == BYTE_SLASH {
-            first_dup = base - 1;
-            break;
-        }
-        let word: u64 = u64::from_le_bytes(*chunk);
-        let x: u64 = word ^ SWAR_SLASH_MASK;
-        let eq_slash: u64 = x.wrapping_sub(SWAR_LO_BITS) & !x & SWAR_HI_BITS;
-        let dup_mask: u64 = eq_slash & (eq_slash >> 8);
-        if dup_mask != 0 {
-            first_dup = base + ((dup_mask.trailing_zeros() as usize) >> 3);
-            break;
-        }
-        prev_slash = chunk[7] == BYTE_SLASH;
-        base += 8;
-    }
-    if first_dup == len && !rem.is_empty() {
-        if prev_slash && rem[0] == BYTE_SLASH {
-            first_dup = base - 1;
-        } else {
-            let mut j: usize = 0;
-            while j + 1 < rem.len() {
-                if rem[j] == BYTE_SLASH && rem[j + 1] == BYTE_SLASH {
-                    first_dup = base + j;
-                    break;
-                }
-                j += 1;
-            }
-        }
-    }
+    let first_dup: usize = find_first_dup_slash_simd(bytes);
     if first_dup == len {
         return Cow::Borrowed(path);
     }

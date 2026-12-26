@@ -128,6 +128,10 @@ pub(crate) struct AhoCorasickDfa {
     pub(crate) outputs: Box<[u32]>,
     /// Compiled rule metadata indexed by `outputs[state]`.
     pub(crate) rules: Box<[CompiledRuleMeta]>,
+    /// Low-nibble bitmask table for exact SIMD root-state byte acceleration.
+    pub(crate) root_start_lo: [u8; 16],
+    /// High-nibble bitmask table for exact SIMD root-state byte acceleration.
+    pub(crate) root_start_hi: [u8; 16],
 }
 
 /// Single cache-line-aligned per-thread telemetry counter stripe for [`WafMetrics`].
