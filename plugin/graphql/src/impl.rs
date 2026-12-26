@@ -487,6 +487,74 @@ impl GraphqlPlugin {
         }
     }
 
+    /// Executes a GraphQL query and writes its JSON response directly into `out`.
+    ///
+    /// Uses a zero-map fast path for single-field operations that succeed without errors,
+    /// avoiding `serde_json::Map` and `GraphqlResponse` allocations while remaining byte-for-byte
+    /// identical to `serde_json::to_writer`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw GraphQL query text.
+    /// - `Arc<Map<String, Value>>` - Shared top-level variables map.
+    /// - `bool` - Whether mutations are permitted.
+    /// - `&mut Vec<u8>` - Destination JSON output buffer.
+    #[inline]
+    pub(crate) fn execute_and_write_json(
+        &self,
+        query: &str,
+        vars: Arc<Map<String, Value>>,
+        allow_mutation: bool,
+        out: &mut Vec<u8>,
+    ) {
+        let Self {
+            config,
+            queries,
+            mutations,
+            ast_cache,
+        } = self;
+        if query.len() <= config.get_max_query_bytes()
+            && let Ok(op) =
+                ast_cache.get_or_parse(query, config.get_max_depth(), config.get_max_fields())
+            && (op.kind != OperationKind::Mutation || allow_mutation)
+            && op.selections.len() == 1
+        {
+            let sel: &CachedFieldSelection = &op.selections[0];
+            let registry: &HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>> = match op.kind {
+                OperationKind::Query => queries,
+                OperationKind::Mutation => mutations,
+            };
+            if let Some(resolver) = registry.get(sel.name.as_str()) {
+                let arguments: Arc<BTreeMap<String, Value>> = if sel.dynamic_arguments.is_empty() {
+                    Arc::clone(&sel.static_arguments)
+                } else {
+                    let mut resolved: BTreeMap<String, Value> = BTreeMap::new();
+                    for (arg_k, arg_v) in &sel.dynamic_arguments {
+                        let _: Option<Value> =
+                            resolved.insert(arg_k.clone(), resolve_cached_arg(arg_v, &vars));
+                    }
+                    Arc::new(resolved)
+                };
+                let args: GraphqlFieldArgs = GraphqlFieldArgs {
+                    arguments,
+                    variables: Arc::clone(&vars),
+                };
+                if let Ok(val) = resolver.resolve(&args) {
+                    let projected: Value =
+                        project_cached_selection(val, &sel.sub_fields, sel.has_duplicate_sub_names);
+                    out.extend_from_slice(GRAPHQL_SINGLE_DATA_PREFIX);
+                    out.extend_from_slice(sel.response_key.as_bytes());
+                    out.extend_from_slice(GRAPHQL_SINGLE_DATA_COLON);
+                    let _: Result<(), Error> = to_writer(&mut *out, &projected);
+                    out.extend_from_slice(GRAPHQL_SINGLE_DATA_SUFFIX);
+                    return;
+                }
+            }
+        }
+        let resp: GraphqlResponse = self.execute_with_shared_vars(query, vars, allow_mutation);
+        let _: Result<(), Error> = to_writer(out, &resp);
+    }
+
     /// Executes a [`GraphqlRequest`] against registered query or mutation resolvers.
     ///
     /// # Arguments
@@ -516,42 +584,9 @@ impl GraphqlPlugin {
     ///
     /// - `(HttpStatus, Vec<u8>)` - HTTP status code and serialized JSON response bytes.
     pub fn handle_http_request(&self, request: &Request) -> (HttpStatus, Vec<u8>) {
-        let Self { config, .. } = self;
-        let method: &Method = request.get_method();
-        if method.is_post() {
-            let gql_req: GraphqlRequest = match from_slice(request.get_body()) {
-                Ok(parsed) => parsed,
-                Err(_) => {
-                    return (HttpStatus::BadRequest, JSON_ERR_INVALID_JSON.to_vec());
-                }
-            };
-            let GraphqlRequest {
-                query, variables, ..
-            } = gql_req;
-            let shared_vars: Arc<Map<String, Value>> = if variables.is_empty() {
-                empty_graphql_vars()
-            } else {
-                Arc::new(variables)
-            };
-            let resp: GraphqlResponse = self.execute_with_shared_vars(&query, shared_vars, true);
-            (HttpStatus::Ok, serialize_graphql_response(&resp))
-        } else if method.is_get() && config.get_allow_get() {
-            let Some(query_val) = request
-                .get_querys()
-                .get(QUERY_PARAM_KEY)
-                .and_then(|vals: &VecDeque<String>| vals.front())
-            else {
-                return (HttpStatus::BadRequest, JSON_ERR_MISSING_QUERY.to_vec());
-            };
-            let resp: GraphqlResponse =
-                self.execute_with_shared_vars(query_val.as_str(), empty_graphql_vars(), false);
-            (HttpStatus::Ok, serialize_graphql_response(&resp))
-        } else {
-            (
-                HttpStatus::MethodNotAllowed,
-                JSON_ERR_METHOD_NOT_ALLOWED.to_vec(),
-            )
-        }
+        let mut out: Vec<u8> = Vec::with_capacity(GRAPHQL_JSON_INITIAL_CAP);
+        let status: HttpStatus = self.handle_http_request_into(request, &mut out);
+        (status, out)
     }
 
     /// Executes an incoming HTTP [`Request`] and appends its JSON response directly into `wire`.
@@ -573,7 +608,12 @@ impl GraphqlPlugin {
         let Self { config, .. } = self;
         let method: &Method = request.get_method();
         if method.is_post() {
-            let gql_req: GraphqlRequest = match from_slice(request.get_body()) {
+            let body: &[u8] = request.get_body();
+            if let Some(fast_query) = try_extract_fast_graphql_post(body) {
+                self.execute_and_write_json(fast_query, empty_graphql_vars(), true, wire);
+                return HttpStatus::Ok;
+            }
+            let gql_req: GraphqlRequest = match from_slice(body) {
                 Ok(parsed) => parsed,
                 Err(_) => {
                     wire.extend_from_slice(JSON_ERR_INVALID_JSON);
@@ -588,8 +628,7 @@ impl GraphqlPlugin {
             } else {
                 Arc::new(variables)
             };
-            let resp: GraphqlResponse = self.execute_with_shared_vars(&query, shared_vars, true);
-            let _: Result<(), Error> = to_writer(wire, &resp);
+            self.execute_and_write_json(&query, shared_vars, true, wire);
             HttpStatus::Ok
         } else if method.is_get() && config.get_allow_get() {
             let Some(query_val) = request
@@ -600,9 +639,7 @@ impl GraphqlPlugin {
                 wire.extend_from_slice(JSON_ERR_MISSING_QUERY);
                 return HttpStatus::BadRequest;
             };
-            let resp: GraphqlResponse =
-                self.execute_with_shared_vars(query_val.as_str(), empty_graphql_vars(), false);
-            let _: Result<(), Error> = to_writer(wire, &resp);
+            self.execute_and_write_json(query_val.as_str(), empty_graphql_vars(), false, wire);
             HttpStatus::Ok
         } else {
             wire.extend_from_slice(JSON_ERR_METHOD_NOT_ALLOWED);

@@ -1042,7 +1042,8 @@ impl IdempotencyPlugin {
     ) -> Result<(String, u64), IdempotencyPendingReject> {
         let fingerprint: u64 = IdempotencyPlugin::compute_request_fingerprint(method, path, body);
         let in_flight_ttl_ms: u64 = self.get_config().get_in_flight_ttl_ms();
-        let mut key_buf: [u8; STACK_STORAGE_KEY_CAP] = [0u8; STACK_STORAGE_KEY_CAP];
+        let mut key_buf: [MaybeUninit<u8>; STACK_STORAGE_KEY_CAP] =
+            [MaybeUninit::uninit(); STACK_STORAGE_KEY_CAP];
         if let Some(stack_key) = build_storage_key_stack(method, path, trimmed_key, &mut key_buf) {
             Self::classify_lookup(
                 local.acquire_sync(stack_key, fingerprint, in_flight_ttl_ms),

@@ -509,3 +509,135 @@ async fn test_graphql_global_singleton_and_hook() {
     let reused: Vec<u8> = take_graphql_wire_buf();
     return_graphql_wire_buf(reused);
 }
+
+#[test]
+fn test_graphql_fast_post_envelope_and_single_field_writer() {
+    assert_eq!(
+        find_json_str_special(b"0123456789abcdef0123456789abcdef\"tail"),
+        32usize
+    );
+    assert_eq!(
+        find_json_str_special(b"0123456789abcdef0123456789abcdef\\n"),
+        32usize
+    );
+    assert_eq!(find_json_str_special(b"0123456789abcdef\x01tail"), 16usize);
+    assert_eq!(find_json_str_special(b"0123456789abcdef"), 16usize);
+    assert_eq!(find_json_str_special(b"short\x01x"), 5usize);
+    assert_eq!(find_json_str_special(b"short\\x"), 5usize);
+    assert_eq!(find_json_str_special(b"short"), 5usize);
+    assert_eq!(
+        try_extract_fast_graphql_post(
+            b" \t\r\n{ \"query\" : \"{ ping }\" , \"operationName\" : null , \"variables\" : null } "
+        ),
+        Some("{ ping }")
+    );
+    assert_eq!(
+        try_extract_fast_graphql_post(
+            br#"{"operationName":"Op","variables":{},"query":"{ ping }"}"#
+        ),
+        Some("{ ping }")
+    );
+    assert!(try_extract_fast_graphql_post(b"").is_none());
+    assert!(try_extract_fast_graphql_post(b"{").is_none());
+    assert!(try_extract_fast_graphql_post(b"[]").is_none());
+    assert!(try_extract_fast_graphql_post(b"{}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\"").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\" \"x\"}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\":\"a\",\"query\":\"b\"}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"operationName\":123,\"query\":\"a\"}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"variables\":{\"a\":1},\"query\":\"a\"}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"variables\":123,\"query\":\"a\"}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"variables\":").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"variables\":{").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"unknown\":\"x\",\"query\":\"a\"}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\":\"a\"").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\":\"a\"} extra").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\":\"a\" 1}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\":\"a\\nb\"}").is_none());
+    assert!(try_extract_fast_graphql_post(b"{\"query\":\"unterminated").is_none());
+    assert!(
+        try_extract_fast_graphql_post(&[
+            b'{', b'"', b'q', b'u', b'e', b'r', b'y', b'"', b':', b'"', 0xff, b'"', b'}'
+        ])
+        .is_none()
+    );
+    let plugin: GraphqlPlugin = GraphqlPlugin::new(GraphqlConfig::default().with_max_depth(4))
+        .with_query("ping", |args: &GraphqlFieldArgs| {
+            if let Some(v) = args.arg_str("fail")
+                && v == "yes"
+            {
+                return Err("boom".to_owned());
+            }
+            Ok(Value::String(
+                args.arg_str("msg").unwrap_or("pong").to_owned(),
+            ))
+        })
+        .with_mutation("set", |_: &GraphqlFieldArgs| Ok(Value::Bool(true)));
+    let mut req_post_fast: Request = Request::default();
+    req_post_fast
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ ping }"}"#.to_vec());
+    let (st_ok, body_ok): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_post_fast);
+    assert_eq!(st_ok, HttpStatus::Ok);
+    assert_eq!(body_ok, br#"{"data":{"ping":"pong"}}"#);
+    let mut req_mut: Request = Request::default();
+    req_mut
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"mutation { set }"}"#.to_vec());
+    let (st_mut, body_mut): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_mut);
+    assert_eq!(st_mut, HttpStatus::Ok);
+    assert_eq!(body_mut, br#"{"data":{"set":true}}"#);
+    let mut req_vars: Request = Request::default();
+    req_vars.set_method(Method::Post).set_body(
+        br#"{"query":"query($m: String) { ping(msg: $m) }","variables":{"m":"hi"}}"#.to_vec(),
+    );
+    let (st_v, body_v): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_vars);
+    assert_eq!(st_v, HttpStatus::Ok);
+    assert_eq!(body_v, br#"{"data":{"ping":"hi"}}"#);
+    let mut req_err: Request = Request::default();
+    req_err
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ ping(fail: \"yes\") }"}"#.to_vec());
+    let (st_e, body_e): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_err);
+    assert_eq!(st_e, HttpStatus::Ok);
+    assert!(from_utf8(&body_e).unwrap().contains("boom"));
+    let mut req_unknown: Request = Request::default();
+    req_unknown
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ missing }"}"#.to_vec());
+    let (_, body_u): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_unknown);
+    assert!(
+        from_utf8(&body_u)
+            .unwrap()
+            .contains("unknown GraphQL field")
+    );
+    let mut req_multi: Request = Request::default();
+    req_multi
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ a: ping b: ping }"}"#.to_vec());
+    let (_, body_m): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_multi);
+    assert_eq!(body_m, br#"{"data":{"a":"pong","b":"pong"}}"#);
+    let mut req_get_mut: Request = Request::default();
+    req_get_mut.set_method(Method::Get).get_mut_querys().insert(
+        QUERY_PARAM_KEY.to_owned(),
+        VecDeque::from(["mutation { set }".to_owned()]),
+    );
+    let (_, body_gm): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_get_mut);
+    assert!(from_utf8(&body_gm).unwrap().contains(ERR_GET_MUTATION));
+    let mut req_syntax: Request = Request::default();
+    req_syntax
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ broken"}"#.to_vec());
+    let (_, body_syn): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_syntax);
+    assert!(from_utf8(&body_syn).unwrap().contains("errors"));
+    let huge_query: String = format!(
+        "{{\"query\":\"{}\"}}",
+        "a".repeat(DEFAULT_MAX_QUERY_BYTES + 10)
+    );
+    let mut req_huge: Request = Request::default();
+    req_huge
+        .set_method(Method::Post)
+        .set_body(huge_query.into_bytes());
+    let (_, body_h): (HttpStatus, Vec<u8>) = plugin.handle_http_request(&req_huge);
+    assert!(from_utf8(&body_h).unwrap().contains(ERR_QUERY_TOO_LARGE));
+}

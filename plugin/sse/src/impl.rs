@@ -314,11 +314,11 @@ impl SseEvent {
                 let pfx: &[u8] = SSE_FIELD_RETRY.as_bytes();
                 ptr::copy_nonoverlapping(pfx.as_ptr(), dst, pfx.len());
                 dst = dst.add(pfx.len());
-                let mut digits: [u8; U64_DECIMAL_BUF_LEN] = [0u8; U64_DECIMAL_BUF_LEN];
-                let dpos: usize = format_u64_digits(retry_ms, &mut digits);
-                let dlen: usize = U64_DECIMAL_BUF_LEN - dpos;
-                ptr::copy_nonoverlapping(digits.as_ptr().add(dpos), dst, dlen);
-                dst = dst.add(dlen);
+                let mut digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
+                    [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
+                let dslice: &[u8] = format_u64_digits(retry_ms, &mut digits);
+                ptr::copy_nonoverlapping(dslice.as_ptr(), dst, dslice.len());
+                dst = dst.add(dslice.len());
                 *dst = BYTE_LF;
                 dst = dst.add(1);
             }
@@ -369,17 +369,20 @@ impl SseEvent {
         }
     }
 
-    /// Encodes this event directly into fixed stack buffer `buf` with zero heap allocations.
+    /// Encodes this event directly into uninitialized fixed stack buffer `buf` with zero heap allocations.
     ///
     /// # Arguments
     ///
-    /// - `&mut [u8; SSE_EVENT_STACK_CAP]` - Stack wire output buffer.
+    /// - `&'a mut [MaybeUninit<u8>; SSE_EVENT_STACK_CAP]` - Uninitialized stack wire output buffer.
     ///
     /// # Returns
     ///
-    /// - `Option<usize>` - Total wire bytes written when the frame fits in `buf`.
+    /// - `Option<&'a [u8]>` - Initialized wire bytes inside `buf` when the frame fits.
     #[inline]
-    pub(crate) fn encode_into_stack(&self, buf: &mut [u8; SSE_EVENT_STACK_CAP]) -> Option<usize> {
+    pub(crate) fn encode_into_stack<'a>(
+        &self,
+        buf: &'a mut [MaybeUninit<u8>; SSE_EVENT_STACK_CAP],
+    ) -> Option<&'a [u8]> {
         let Self {
             id,
             event,
@@ -388,14 +391,17 @@ impl SseEvent {
             comment,
         } = self;
         let mut pos: usize = 0;
+        let base: *mut u8 = buf.as_mut_ptr().cast::<u8>();
         if let Some(comment_text) = comment.as_deref() {
             let pfx: &[u8] = SSE_COMMENT_PREFIX.as_bytes();
-            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            unsafe {
+                ptr::copy_nonoverlapping(pfx.as_ptr(), base.add(pos), pfx.len());
+            }
             pos = write_sanitized_sse_slice(comment_text, buf, pos + pfx.len())?;
             if pos >= SSE_EVENT_STACK_CAP {
                 return None;
             }
-            buf[pos] = BYTE_LF;
+            buf[pos].write(BYTE_LF);
             pos += 1;
         }
         if let Some(id_text) = id.as_deref() {
@@ -403,12 +409,14 @@ impl SseEvent {
             if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
                 return None;
             }
-            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            unsafe {
+                ptr::copy_nonoverlapping(pfx.as_ptr(), base.add(pos), pfx.len());
+            }
             pos = write_sanitized_sse_slice(id_text, buf, pos + pfx.len())?;
             if pos >= SSE_EVENT_STACK_CAP {
                 return None;
             }
-            buf[pos] = BYTE_LF;
+            buf[pos].write(BYTE_LF);
             pos += 1;
         }
         if let Some(event_text) = event.as_deref() {
@@ -416,12 +424,14 @@ impl SseEvent {
             if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
                 return None;
             }
-            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            unsafe {
+                ptr::copy_nonoverlapping(pfx.as_ptr(), base.add(pos), pfx.len());
+            }
             pos = write_sanitized_sse_slice(event_text, buf, pos + pfx.len())?;
             if pos >= SSE_EVENT_STACK_CAP {
                 return None;
             }
-            buf[pos] = BYTE_LF;
+            buf[pos].write(BYTE_LF);
             pos += 1;
         }
         if let Some(retry_ms) = *retry {
@@ -429,12 +439,14 @@ impl SseEvent {
             if pos + pfx.len() >= SSE_EVENT_STACK_CAP {
                 return None;
             }
-            buf[pos..pos + pfx.len()].copy_from_slice(pfx);
+            unsafe {
+                ptr::copy_nonoverlapping(pfx.as_ptr(), base.add(pos), pfx.len());
+            }
             pos = write_u64_decimal_slice(retry_ms, buf, pos + pfx.len())?;
             if pos >= SSE_EVENT_STACK_CAP {
                 return None;
             }
-            buf[pos] = BYTE_LF;
+            buf[pos].write(BYTE_LF);
             pos += 1;
         }
         let has_data: bool = !data.is_empty() || comment.is_none();
@@ -448,10 +460,15 @@ impl SseEvent {
                         if next >= SSE_EVENT_STACK_CAP {
                             return None;
                         }
-                        buf[pos..pos + pfx.len()].copy_from_slice(pfx);
-                        let d_start: usize = pos + pfx.len();
-                        buf[d_start..d_start + rest.len()].copy_from_slice(rest);
-                        buf[next - 1] = BYTE_LF;
+                        unsafe {
+                            ptr::copy_nonoverlapping(pfx.as_ptr(), base.add(pos), pfx.len());
+                            ptr::copy_nonoverlapping(
+                                rest.as_ptr(),
+                                base.add(pos + pfx.len()),
+                                rest.len(),
+                            );
+                        }
+                        buf[next - 1].write(BYTE_LF);
                         pos = next;
                         break;
                     }
@@ -460,10 +477,11 @@ impl SseEvent {
                         if next >= SSE_EVENT_STACK_CAP {
                             return None;
                         }
-                        buf[pos..pos + pfx.len()].copy_from_slice(pfx);
-                        let d_start: usize = pos + pfx.len();
-                        buf[d_start..d_start + lb].copy_from_slice(&rest[..lb]);
-                        buf[next - 1] = BYTE_LF;
+                        unsafe {
+                            ptr::copy_nonoverlapping(pfx.as_ptr(), base.add(pos), pfx.len());
+                            ptr::copy_nonoverlapping(rest.as_ptr(), base.add(pos + pfx.len()), lb);
+                        }
+                        buf[next - 1].write(BYTE_LF);
                         pos = next;
                         let advance: usize = if rest[lb] == BYTE_CR
                             && lb + 1 < rest.len()
@@ -481,8 +499,8 @@ impl SseEvent {
         if pos >= SSE_EVENT_STACK_CAP {
             return None;
         }
-        buf[pos] = BYTE_LF;
-        Some(pos + 1)
+        buf[pos].write(BYTE_LF);
+        Some(unsafe { from_raw_parts(base.cast_const(), pos + 1) })
     }
 
     /// Encodes this event into WHATWG EventSource wire bytes with CRLF injection sanitization.
@@ -526,9 +544,10 @@ impl SharedSseEvent {
         let Self { event, encoded } = self;
         encoded
             .get_or_init(|| {
-                let mut stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
-                if let Some(len) = event.encode_into_stack(&mut stack) {
-                    return Box::from(&stack[..len]);
+                let mut stack: [MaybeUninit<u8>; SSE_EVENT_STACK_CAP] =
+                    [MaybeUninit::uninit(); SSE_EVENT_STACK_CAP];
+                if let Some(slice) = event.encode_into_stack(&mut stack) {
+                    return Box::from(slice);
                 }
                 let mut scratch: SseScratchBuf = take_sse_coalesce_buf();
                 event.encode_into(&mut scratch.buf);
@@ -1507,10 +1526,11 @@ impl SseStream {
     /// - `Result<(), SseError>` - `Ok(())` on successful write, or [`SseError::Transport`].
     #[inline]
     pub async fn send_event(stream: &mut Stream, event: &SseEvent) -> Result<(), SseError> {
-        let mut stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
-        if let Some(len) = event.encode_into_stack(&mut stack) {
+        let mut stack: [MaybeUninit<u8>; SSE_EVENT_STACK_CAP] =
+            [MaybeUninit::uninit(); SSE_EVENT_STACK_CAP];
+        if let Some(slice) = event.encode_into_stack(&mut stack) {
             return stream
-                .try_send(&stack[..len])
+                .try_send(slice)
                 .await
                 .map_err(|err: ResponseError| SseError::Transport(err.to_string()));
         }
@@ -1558,14 +1578,19 @@ impl SseStream {
     pub async fn send_comment(stream: &mut Stream, comment: &str) -> Result<(), SseError> {
         let pfx: &[u8] = SSE_COMMENT_PREFIX.as_bytes();
         if pfx.len() + comment.len() + 2 <= SSE_COMMENT_STACK_CAP {
-            let mut stack: [u8; SSE_COMMENT_STACK_CAP] = [0u8; SSE_COMMENT_STACK_CAP];
-            stack[..pfx.len()].copy_from_slice(pfx);
+            let mut stack: [MaybeUninit<u8>; SSE_COMMENT_STACK_CAP] =
+                [MaybeUninit::uninit(); SSE_COMMENT_STACK_CAP];
+            let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+            unsafe {
+                ptr::copy_nonoverlapping(pfx.as_ptr(), base, pfx.len());
+            }
             let pos: usize =
                 write_sanitized_sse_slice(comment, &mut stack, pfx.len()).unwrap_or(pfx.len());
-            stack[pos] = BYTE_LF;
-            stack[pos + 1] = BYTE_LF;
+            stack[pos].write(BYTE_LF);
+            stack[pos + 1].write(BYTE_LF);
+            let wire: &[u8] = unsafe { from_raw_parts(base.cast_const(), pos + 2) };
             return stream
-                .try_send(&stack[..pos + 2])
+                .try_send(wire)
                 .await
                 .map_err(|err: ResponseError| SseError::Transport(err.to_string()));
         }

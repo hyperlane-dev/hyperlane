@@ -21,7 +21,7 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
         .map(String::as_str)
 }
 
-/// Finds the index of the first byte in `bytes` that requires gRPC percent-encoding using 8-byte SWAR.
+/// Finds the index of the first byte in `bytes` that requires gRPC percent-encoding using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -32,29 +32,63 @@ pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Opti
 /// - `Option<usize>` - Byte offset of the first unsafe character, or `None` if all bytes are clean.
 #[inline]
 pub(crate) fn find_first_grpc_unsafe(bytes: &[u8]) -> Option<usize> {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let non_ascii: u64 = word & SWAR_HIGH_BITS;
-        let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & SWAR_HIGH_BITS;
-        let is_del: u64 = word.wrapping_add(SWAR_ONES_BROADCAST) & SWAR_HIGH_BITS;
-        let xor_pct: u64 = word ^ SWAR_PERCENT_BROADCAST;
-        let is_pct: u64 = xor_pct.wrapping_sub(SWAR_ONES_BROADCAST) & !xor_pct & SWAR_HIGH_BITS;
-        let mask: u64 = (non_ascii | below_space) | (is_del | is_pct);
-        if mask != 0 {
-            let base: usize = idx * 8;
-            for (j, &b) in chunk.iter().enumerate() {
-                if !((0x20..=0x7e).contains(&b) && b != ASCII_PERCENT) {
-                    return Some(base + j);
-                }
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
+        let v_pct: uint8x16_t = unsafe { vdupq_n_u8(ASCII_PERCENT) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe {
+                vorrq_u8(
+                    vorrq_u8(vcltq_u8(chunk, v_sp), vcgeq_u8(chunk, v_del)),
+                    vceqq_u8(chunk, v_pct),
+                )
+            };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
             }
+            i += 16;
         }
     }
-    let base: usize = chunks.len() * 8;
-    for (j, &b) in rem.iter().enumerate() {
-        if !((0x20..=0x7e).contains(&b) && b != ASCII_PERCENT) {
-            return Some(base + j);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_lo: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
+        let v_hi: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x7E)) };
+        let v_pct: __m128i = unsafe { _mm_set1_epi8(ASCII_PERCENT as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let biased: __m128i = unsafe { _mm_add_epi8(chunk, v_bias) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_or_si128(_mm_cmplt_epi8(biased, v_lo), _mm_cmpgt_epi8(biased, v_hi)),
+                    _mm_cmpeq_epi8(chunk, v_pct),
+                )
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return Some(i + (mask.trailing_zeros() as usize));
+            }
+            i += 16;
         }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if !((0x20..=0x7e).contains(&b) && b != ASCII_PERCENT) {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -79,30 +113,39 @@ pub(crate) fn parse_grpc_encoding(raw: Option<&str>) -> Compress {
     Compress::from_str(token).unwrap_or(Compress::Unknown)
 }
 
-/// Formats a `usize` decimal length into a 20-byte stack buffer with zero heap allocations.
+/// Formats a `usize` decimal length into an uninitialized 20-byte stack buffer using a 2-digit LUT.
 ///
 /// # Arguments
 ///
 /// - `usize` - Non-negative integer length.
-/// - `&mut [u8; GRPC_LEN_STACK_BUF]` - Caller-provided stack byte buffer.
+/// - `&mut [MaybeUninit<u8>; GRPC_LEN_STACK_BUF]` - Caller-provided uninitialized stack byte buffer.
 ///
 /// # Returns
 ///
-/// - `&[u8]` - Borrowed ASCII decimal byte slice inside `buf`.
-#[inline]
-pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; GRPC_LEN_STACK_BUF]) -> &[u8] {
+/// - `&[u8]` - Borrowed initialized ASCII decimal byte slice inside `buf`.
+#[inline(always)]
+pub(crate) fn format_usize_uninit(
+    mut value: usize,
+    buf: &mut [MaybeUninit<u8>; GRPC_LEN_STACK_BUF],
+) -> &[u8] {
     let mut pos: usize = GRPC_LEN_STACK_BUF;
-    if value == 0 {
-        pos -= 1;
-        buf[pos] = ASCII_ZERO;
-    } else {
-        while value > 0 {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO + (value % 10) as u8;
-            value /= 10;
-        }
+    while value >= 100 {
+        let pair: usize = (value % 100) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos].write(GRPC_DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(GRPC_DEC_DIGITS_LUT[pair + 1]);
     }
-    &buf[pos..]
+    if value >= 10 {
+        let pair: usize = value * 2;
+        pos -= 2;
+        buf[pos].write(GRPC_DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(GRPC_DEC_DIGITS_LUT[pair + 1]);
+    } else {
+        pos -= 1;
+        buf[pos].write(ASCII_ZERO + value as u8);
+    }
+    unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), GRPC_LEN_STACK_BUF - pos) }
 }
 
 /// Validates that a gRPC frame payload length fits in a 32-bit big-endian wire length field.
@@ -178,26 +221,27 @@ pub(crate) fn encode_uncompressed_payload(mut payload: Vec<u8>) -> Result<Vec<u8
     Ok(wire)
 }
 
-/// Formats an HTTP/1.1 uncompressed gRPC response into a compact stack buffer if it fits.
+/// Formats an HTTP/1.1 uncompressed gRPC response into an uninitialized compact stack buffer if it fits.
 ///
 /// # Arguments
 ///
 /// - `&str` - Preformatted numeric gRPC status string.
 /// - `&[u8]` - Framed gRPC response payload bytes.
-/// - `&mut [u8; GRPC_WIRE_STACK_CAP]` - Caller-supplied compact stack buffer.
+/// - `&'a mut [MaybeUninit<u8>; GRPC_WIRE_STACK_CAP]` - Caller-supplied uninitialized stack buffer.
 ///
 /// # Returns
 ///
-/// - `Option<usize>` - Written byte count when the wire response fits in `stack`.
+/// - `Option<&'a [u8]>` - Initialized HTTP/1.1 wire byte slice inside `stack` when it fits.
 #[inline]
-pub(crate) fn format_http11_grpc_wire_stack(
+pub(crate) fn format_http11_grpc_wire_stack<'a>(
     status_code_str: &str,
     wire_body: &[u8],
-    stack: &mut [u8; GRPC_WIRE_STACK_CAP],
-) -> Option<usize> {
+    stack: &'a mut [MaybeUninit<u8>; GRPC_WIRE_STACK_CAP],
+) -> Option<&'a [u8]> {
     let status_bytes: &[u8] = status_code_str.as_bytes();
-    let mut len_buf: [u8; GRPC_LEN_STACK_BUF] = [0u8; GRPC_LEN_STACK_BUF];
-    let len_bytes: &[u8] = format_usize_stack(wire_body.len(), &mut len_buf);
+    let mut len_buf: [MaybeUninit<u8>; GRPC_LEN_STACK_BUF] =
+        [MaybeUninit::uninit(); GRPC_LEN_STACK_BUF];
+    let len_bytes: &[u8] = format_usize_uninit(wire_body.len(), &mut len_buf);
     let total_len: usize = GRPC_WIRE_PREFIX.len()
         + status_bytes.len()
         + GRPC_WIRE_CL.len()
@@ -207,19 +251,26 @@ pub(crate) fn format_http11_grpc_wire_stack(
     if total_len > GRPC_WIRE_STACK_CAP {
         return None;
     }
-    let mut off: usize = 0;
-    stack[off..off + GRPC_WIRE_PREFIX.len()].copy_from_slice(GRPC_WIRE_PREFIX);
-    off += GRPC_WIRE_PREFIX.len();
-    stack[off..off + status_bytes.len()].copy_from_slice(status_bytes);
-    off += status_bytes.len();
-    stack[off..off + GRPC_WIRE_CL.len()].copy_from_slice(GRPC_WIRE_CL);
-    off += GRPC_WIRE_CL.len();
-    stack[off..off + len_bytes.len()].copy_from_slice(len_bytes);
-    off += len_bytes.len();
-    stack[off..off + GRPC_WIRE_END.len()].copy_from_slice(GRPC_WIRE_END);
-    off += GRPC_WIRE_END.len();
-    stack[off..off + wire_body.len()].copy_from_slice(wire_body);
-    Some(total_len)
+    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+    unsafe {
+        let mut off: usize = 0;
+        ptr::copy_nonoverlapping(
+            GRPC_WIRE_PREFIX.as_ptr(),
+            dst.add(off),
+            GRPC_WIRE_PREFIX.len(),
+        );
+        off += GRPC_WIRE_PREFIX.len();
+        ptr::copy_nonoverlapping(status_bytes.as_ptr(), dst.add(off), status_bytes.len());
+        off += status_bytes.len();
+        ptr::copy_nonoverlapping(GRPC_WIRE_CL.as_ptr(), dst.add(off), GRPC_WIRE_CL.len());
+        off += GRPC_WIRE_CL.len();
+        ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(off), len_bytes.len());
+        off += len_bytes.len();
+        ptr::copy_nonoverlapping(GRPC_WIRE_END.as_ptr(), dst.add(off), GRPC_WIRE_END.len());
+        off += GRPC_WIRE_END.len();
+        ptr::copy_nonoverlapping(wire_body.as_ptr(), dst.add(off), wire_body.len());
+        Some(from_raw_parts(dst.cast_const(), total_len))
+    }
 }
 
 /// Builds an exact-sized HTTP/1.1 uncompressed gRPC response wire buffer on the heap.
@@ -235,8 +286,9 @@ pub(crate) fn format_http11_grpc_wire_stack(
 #[inline]
 pub(crate) fn build_http11_grpc_wire(status_code_str: &str, wire_body: &[u8]) -> Vec<u8> {
     let status_bytes: &[u8] = status_code_str.as_bytes();
-    let mut len_buf: [u8; GRPC_LEN_STACK_BUF] = [0u8; GRPC_LEN_STACK_BUF];
-    let len_bytes: &[u8] = format_usize_stack(wire_body.len(), &mut len_buf);
+    let mut len_buf: [MaybeUninit<u8>; GRPC_LEN_STACK_BUF] =
+        [MaybeUninit::uninit(); GRPC_LEN_STACK_BUF];
+    let len_bytes: &[u8] = format_usize_uninit(wire_body.len(), &mut len_buf);
     let total_len: usize = GRPC_WIRE_PREFIX.len()
         + status_bytes.len()
         + GRPC_WIRE_CL.len()

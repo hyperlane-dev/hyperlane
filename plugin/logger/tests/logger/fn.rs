@@ -711,4 +711,17 @@ fn test_background_writer_helpers_and_batch_drain() {
 #[test]
 fn test_logger_sanitize_exact_swar_tail() {
     assert_eq!(LoggerPlugin::sanitize_log_text("\rabcdefgh"), "\\rabcdefgh");
+    let mut num_out: String = String::new();
+    push_u128_ascii(42, &mut num_out);
+    assert_eq!(num_out, "42");
+    assert_eq!(
+        find_first_plain_unsafe(b"0123456789abcdef0123456789abcdef"),
+        None
+    );
+    assert_eq!(find_first_plain_unsafe(b"01234567\n89abcdef"), Some(8usize));
+    assert_eq!(
+        find_first_json_unsafe(b"0123456789abcdef0123456789abcdef"),
+        None
+    );
+    assert_eq!(find_first_json_unsafe(b"01234567\"89abcdef"), Some(8usize));
 }

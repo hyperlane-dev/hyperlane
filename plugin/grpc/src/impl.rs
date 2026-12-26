@@ -810,11 +810,12 @@ impl ServerHook for GrpcHook {
             && encoded_msg.is_empty()
             && matches!(config.get_compression(), Compress::Unknown);
         if can_fast_wire {
-            let mut stack: [u8; GRPC_WIRE_STACK_CAP] = [0u8; GRPC_WIRE_STACK_CAP];
-            if let Some(total_len) =
+            let mut stack: [MaybeUninit<u8>; GRPC_WIRE_STACK_CAP] =
+                [MaybeUninit::uninit(); GRPC_WIRE_STACK_CAP];
+            if let Some(wire_slice) =
                 format_http11_grpc_wire_stack(status.code_str(), &wire_body, &mut stack)
             {
-                let _: Result<(), ResponseError> = stream.try_send(&stack[..total_len]).await;
+                let _: Result<(), ResponseError> = stream.try_send(wire_slice).await;
                 return Status::Reject;
             }
             let wire: Vec<u8> = build_http11_grpc_wire(status.code_str(), &wire_body);

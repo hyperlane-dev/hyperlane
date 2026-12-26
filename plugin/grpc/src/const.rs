@@ -37,17 +37,17 @@ pub(crate) const GZIP_MIN_LEN: usize = 18;
 /// Maximum registered method count scanned linearly in [`GrpcRouter`] before hashing.
 pub(crate) const GRPC_SMALL_METHODS_LIMIT: usize = 4;
 
-/// SWAR high-bit mask for testing 8 ASCII bytes simultaneously.
-pub(crate) const SWAR_HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-
-/// SWAR broadcast of `0x20` (ASCII space) for `< 0x20` range check.
-pub(crate) const SWAR_SPACE_BROADCAST: u64 = 0x2020_2020_2020_2020;
-
-/// SWAR broadcast of `0x01` for `0x7f` and byte-equality tests.
-pub(crate) const SWAR_ONES_BROADCAST: u64 = 0x0101_0101_0101_0101;
-
-/// SWAR broadcast of `b'%'` (`0x25`) for percent-sign detection.
-pub(crate) const SWAR_PERCENT_BROADCAST: u64 = 0x2525_2525_2525_2525;
+/// Two-digit ASCII decimal lookup pairs for `00..=99`.
+pub(crate) const GRPC_DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
 
 /// Stack buffer capacity for formatting `usize` content-length values.
 pub(crate) const GRPC_LEN_STACK_BUF: usize = 20;

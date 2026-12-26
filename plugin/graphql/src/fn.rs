@@ -421,20 +421,206 @@ pub(crate) fn graphql_query_shard_index(query: &str) -> usize {
     (hasher.finish() as usize) & (GRAPHQL_AST_CACHE_SHARDS - 1)
 }
 
-/// Serializes a [`GraphqlResponse`] into a pre-sized `Vec<u8>` buffer.
+/// Finds the byte offset of the first `'"'`, `'\\'`, or control byte (`< 0x20`) using 16-byte SIMD.
 ///
 /// # Arguments
 ///
-/// - `&GraphqlResponse` - Response envelope to serialize.
+/// - `&[u8]` - Remaining JSON string bytes after the opening quote.
 ///
 /// # Returns
 ///
-/// - `Vec<u8>` - Serialized JSON bytes.
+/// - `usize` - Offset of the first closing quote, escape, or control byte, or `bytes.len()`.
+#[inline(always)]
+pub(crate) fn find_json_str_special(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_quote: uint8x16_t = unsafe { vdupq_n_u8(b'"') };
+        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(b'\\') };
+        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe {
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)),
+                    vcltq_u8(chunk, v_sp),
+                )
+            };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return i + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_quote: __m128i = unsafe { _mm_set1_epi8(b'"' as i8) };
+        let v_bs: __m128i = unsafe { _mm_set1_epi8(b'\\' as i8) };
+        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_sp_biased: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_quote), _mm_cmpeq_epi8(chunk, v_bs)),
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                )
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return i + (mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        let ch: u8 = bytes[i];
+        if ch == b'"' || ch == b'\\' || ch < 0x20 {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Advances `pos` past RFC 8259 JSON whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - JSON envelope bytes.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `usize` - First non-whitespace byte offset or `bytes.len()`.
+#[inline(always)]
+pub(crate) fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
+    let len: usize = bytes.len();
+    while pos < len {
+        let ch: u8 = bytes[pos];
+        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Parses an unescaped, control-free UTF-8 JSON string literal starting at `'"'` using 16-byte SIMD.
+///
+/// Returns `None` on escapes, control bytes, unterminated literals, or invalid UTF-8 so callers
+/// fall back to `serde_json::from_slice`.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - JSON envelope bytes.
+/// - `&mut usize` - Cursor positioned at the opening `'"'`.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed string contents on fast-path match.
+#[inline(always)]
+pub(crate) fn parse_fast_json_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    if *pos >= bytes.len() || bytes[*pos] != b'"' {
+        return None;
+    }
+    let start: usize = *pos + 1;
+    let rel_end: usize = find_json_str_special(&bytes[start..]);
+    let end: usize = start + rel_end;
+    if end >= bytes.len() || bytes[end] != b'"' {
+        return None;
+    }
+    let text: &'a str = from_utf8(&bytes[start..end]).ok()?;
+    *pos = end + 1;
+    Some(text)
+}
+
+/// Extracts a zero-copy GraphQL `query` string from simple JSON POST envelopes without `serde_json`.
+///
+/// Handles `{"query":"..."}` with optional `"operationName": null|"..."` and optional
+/// `"variables": null|{}` in any key order when no backslash escapes or non-empty variables appear.
+/// Returns `None` for any complex, escaped, or malformed payload so the caller falls back cleanly
+/// to `serde_json::from_slice::<GraphqlRequest>`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw HTTP POST request body bytes.
+///
+/// # Returns
+///
+/// - `Option<&str>` - Zero-copy borrowed GraphQL query string when eligible for the fast path.
 #[inline]
-pub(crate) fn serialize_graphql_response(resp: &GraphqlResponse) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(GRAPHQL_JSON_INITIAL_CAP);
-    let _: Result<(), Error> = to_writer(&mut out, resp);
-    out
+pub(crate) fn try_extract_fast_graphql_post(body: &[u8]) -> Option<&str> {
+    let len: usize = body.len();
+    let mut pos: usize = skip_json_ws(body, 0);
+    if pos >= len || body[pos] != b'{' {
+        return None;
+    }
+    pos = skip_json_ws(body, pos + 1);
+    let mut query: Option<&str> = None;
+    loop {
+        let key: &str = parse_fast_json_str(body, &mut pos)?;
+        pos = skip_json_ws(body, pos);
+        if pos >= len || body[pos] != b':' {
+            return None;
+        }
+        pos = skip_json_ws(body, pos + 1);
+        match key.as_bytes() {
+            JSON_KEY_QUERY => {
+                if query.is_some() {
+                    return None;
+                }
+                query = Some(parse_fast_json_str(body, &mut pos)?);
+            }
+            JSON_KEY_OPERATION_NAME => {
+                if body.get(pos..pos + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
+                    pos += JSON_LITERAL_NULL.len();
+                } else {
+                    let _: &str = parse_fast_json_str(body, &mut pos)?;
+                }
+            }
+            JSON_KEY_VARIABLES => {
+                if body.get(pos..pos + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
+                    pos += JSON_LITERAL_NULL.len();
+                } else if pos < len && body[pos] == b'{' {
+                    pos = skip_json_ws(body, pos + 1);
+                    if pos >= len || body[pos] != b'}' {
+                        return None;
+                    }
+                    pos += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        pos = skip_json_ws(body, pos);
+        if pos >= len {
+            return None;
+        }
+        if body[pos] == b',' {
+            pos = skip_json_ws(body, pos + 1);
+            continue;
+        }
+        if body[pos] == b'}' {
+            pos = skip_json_ws(body, pos + 1);
+            if pos == len {
+                return query;
+            }
+            return None;
+        }
+        return None;
+    }
 }
 
 /// Evaluates a [`CachedArgValue`] against request variables into a concrete JSON [`Value`].

@@ -17,7 +17,7 @@ pub(crate) fn sse_shard_index(topic: &str) -> usize {
     (((h >> 32) ^ h) as usize) & (SSE_SHARD_COUNT - 1)
 }
 
-/// Reports whether `bytes` contains any `\r`, `\n`, or NUL byte using 8-byte SWAR scanning.
+/// Reports whether `bytes` contains any `\r`, `\n`, or NUL byte using 16-byte SIMD scanning.
 ///
 /// # Arguments
 ///
@@ -28,28 +28,59 @@ pub(crate) fn sse_shard_index(topic: &str) -> usize {
 /// - `bool` - `true` when any forbidden control byte is present.
 #[inline]
 pub(crate) fn has_forbidden_sse_byte(bytes: &[u8]) -> bool {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let w: u64 = u64::from_ne_bytes(*chunk);
-        let lf: u64 = w ^ SWAR_LF_MASK;
-        let cr: u64 = w ^ SWAR_CR_MASK;
-        let mask: u64 = ((w.wrapping_sub(SWAR_LO_ONES) & !w)
-            | (lf.wrapping_sub(SWAR_LO_ONES) & !lf)
-            | (cr.wrapping_sub(SWAR_LO_ONES) & !cr))
-            & SWAR_HI_BITS;
-        if mask != 0 {
-            return true;
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_lf: uint8x16_t = unsafe { vdupq_n_u8(BYTE_LF) };
+        let v_cr: uint8x16_t = unsafe { vdupq_n_u8(BYTE_CR) };
+        let v_nul: uint8x16_t = unsafe { vdupq_n_u8(0) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe {
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr)),
+                    vceqq_u8(chunk, v_nul),
+                )
+            };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                return true;
+            }
+            i += 16;
         }
     }
-    for &b in rem {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_lf: __m128i = unsafe { _mm_set1_epi8(BYTE_LF as i8) };
+        let v_cr: __m128i = unsafe { _mm_set1_epi8(BYTE_CR as i8) };
+        let v_nul: __m128i = unsafe { _mm_set1_epi8(0) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)),
+                    _mm_cmpeq_epi8(chunk, v_nul),
+                )
+            };
+            if unsafe { _mm_movemask_epi8(hit) } != 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
         if b == BYTE_LF || b == BYTE_CR || b == 0 {
             return true;
         }
+        i += 1;
     }
     false
 }
 
-/// Finds the first `\r` or `\n` offset within `bytes` using 8-byte SWAR scanning.
+/// Finds the first `\r` or `\n` offset within `bytes` using 16-byte SIMD scanning.
 ///
 /// # Arguments
 ///
@@ -60,33 +91,50 @@ pub(crate) fn has_forbidden_sse_byte(bytes: &[u8]) -> bool {
 /// - `Option<usize>` - Byte index of the first line break, or `None` if single-line.
 #[inline]
 pub(crate) fn find_line_break(bytes: &[u8]) -> Option<usize> {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for (ci, chunk) in chunks.iter().enumerate() {
-        let w: u64 = u64::from_ne_bytes(*chunk);
-        let lf: u64 = w ^ SWAR_LF_MASK;
-        let cr: u64 = w ^ SWAR_CR_MASK;
-        let mask: u64 = ((lf.wrapping_sub(SWAR_LO_ONES) & !lf)
-            | (cr.wrapping_sub(SWAR_LO_ONES) & !cr))
-            & SWAR_HI_BITS;
-        if mask != 0 {
-            let base: usize = ci * 8;
-            #[cfg(target_endian = "little")]
-            {
-                return Some(base + ((mask.trailing_zeros() as usize) >> 3));
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_lf: uint8x16_t = unsafe { vdupq_n_u8(BYTE_LF) };
+        let v_cr: uint8x16_t = unsafe { vdupq_n_u8(BYTE_CR) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe { vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr)) };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
             }
-            #[cfg(not(target_endian = "little"))]
-            for (j, &b) in chunk.iter().enumerate() {
-                if b == BYTE_LF || b == BYTE_CR {
-                    return Some(base + j);
-                }
-            }
+            i += 16;
         }
     }
-    let tail_base: usize = chunks.len() * 8;
-    for (j, &b) in rem.iter().enumerate() {
-        if b == BYTE_LF || b == BYTE_CR {
-            return Some(tail_base + j);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_lf: __m128i = unsafe { _mm_set1_epi8(BYTE_LF as i8) };
+        let v_cr: __m128i = unsafe { _mm_set1_epi8(BYTE_CR as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i =
+                unsafe { _mm_or_si128(_mm_cmpeq_epi8(chunk, v_lf), _mm_cmpeq_epi8(chunk, v_cr)) };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return Some(i + (mask.trailing_zeros() as usize));
+            }
+            i += 16;
         }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if b == BYTE_LF || b == BYTE_CR {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -155,26 +203,36 @@ pub(crate) fn write_sanitized_sse_bytes(raw: &str, out: &mut Vec<u8>) {
     }
 }
 
-/// Writes sanitized single-line SSE bytes into fixed stack slice `buf` at `pos`, returning new offset.
+/// Writes sanitized single-line SSE bytes into uninitialized stack slice `buf` at `pos`, returning new offset.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw field text.
-/// - `&mut [u8]` - Destination stack buffer.
+/// - `&mut [MaybeUninit<u8>]` - Destination uninitialized stack buffer.
 /// - `usize` - Starting write offset.
 ///
 /// # Returns
 ///
 /// - `Option<usize>` - Updated write offset, or `None` on overflow.
 #[inline]
-pub(crate) fn write_sanitized_sse_slice(raw: &str, buf: &mut [u8], pos: usize) -> Option<usize> {
+pub(crate) fn write_sanitized_sse_slice(
+    raw: &str,
+    buf: &mut [MaybeUninit<u8>],
+    pos: usize,
+) -> Option<usize> {
     let bytes: &[u8] = raw.as_bytes();
     if !has_forbidden_sse_byte(bytes) {
         let next: usize = pos + bytes.len();
         if next > buf.len() {
             return None;
         }
-        buf[pos..next].copy_from_slice(bytes);
+        unsafe {
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                buf.as_mut_ptr().add(pos).cast::<u8>(),
+                bytes.len(),
+            );
+        }
         return Some(next);
     }
     let mut cur: usize = pos;
@@ -183,48 +241,51 @@ pub(crate) fn write_sanitized_sse_slice(raw: &str, buf: &mut [u8], pos: usize) -
             if cur >= buf.len() {
                 return None;
             }
-            buf[cur] = b;
+            buf[cur].write(b);
             cur += 1;
         }
     }
     Some(cur)
 }
 
-/// Writes an unsigned 64-bit decimal integer into a 20-byte stack array, returning the start index.
+/// Writes an unsigned 64-bit decimal integer into an uninitialized 20-byte stack array, returning the initialized slice.
 ///
 /// # Arguments
 ///
 /// - `u64` - Unsigned integer to format.
-/// - `&mut [u8; U64_DECIMAL_BUF_LEN]` - Destination digit array.
+/// - `&mut [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN]` - Destination uninitialized digit array.
 ///
 /// # Returns
 ///
-/// - `usize` - Start index inside `digits` (`digits[idx..]` holds the formatted digits).
+/// - `&[u8]` - Initialized ASCII decimal digit slice inside `digits`.
 #[inline(always)]
-pub(crate) fn format_u64_digits(mut value: u64, digits: &mut [u8; U64_DECIMAL_BUF_LEN]) -> usize {
-    if value < 10 {
-        let idx: usize = U64_DECIMAL_BUF_LEN - 1;
-        digits[idx] = BYTE_ZERO + value as u8;
-        return idx;
-    }
+pub(crate) fn format_u64_digits(
+    mut value: u64,
+    digits: &mut [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN],
+) -> &[u8] {
     let mut idx: usize = U64_DECIMAL_BUF_LEN;
     while value >= 100 {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     if value >= 10 {
         let pair: usize = (value as usize) * 2;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         idx -= 1;
-        digits[idx] = BYTE_ZERO + value as u8;
+        digits[idx].write(BYTE_ZERO + value as u8);
     }
-    idx
+    unsafe {
+        from_raw_parts(
+            digits.as_ptr().add(idx).cast::<u8>(),
+            U64_DECIMAL_BUF_LEN - idx,
+        )
+    }
 }
 
 /// Writes an unsigned 64-bit decimal integer directly into `out` without allocating.
@@ -235,32 +296,43 @@ pub(crate) fn format_u64_digits(mut value: u64, digits: &mut [u8; U64_DECIMAL_BU
 /// - `&mut Vec<u8>` - Destination wire buffer.
 #[inline]
 pub(crate) fn write_u64_decimal(value: u64, out: &mut Vec<u8>) {
-    let mut digits: [u8; U64_DECIMAL_BUF_LEN] = [0u8; U64_DECIMAL_BUF_LEN];
-    let pos: usize = format_u64_digits(value, &mut digits);
-    out.extend_from_slice(&digits[pos..]);
+    let mut digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
+        [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
+    let slice: &[u8] = format_u64_digits(value, &mut digits);
+    out.extend_from_slice(slice);
 }
 
-/// Writes an unsigned 64-bit decimal integer into fixed stack slice `buf` at `pos`.
+/// Writes an unsigned 64-bit decimal integer into uninitialized fixed stack slice `buf` at `pos`.
 ///
 /// # Arguments
 ///
 /// - `u64` - Unsigned integer to format.
-/// - `&mut [u8]` - Destination stack buffer.
+/// - `&mut [MaybeUninit<u8>]` - Destination uninitialized stack buffer.
 /// - `usize` - Starting write offset.
 ///
 /// # Returns
 ///
 /// - `Option<usize>` - Updated write offset, or `None` on overflow.
 #[inline]
-pub(crate) fn write_u64_decimal_slice(value: u64, buf: &mut [u8], pos: usize) -> Option<usize> {
-    let mut digits: [u8; U64_DECIMAL_BUF_LEN] = [0u8; U64_DECIMAL_BUF_LEN];
-    let start: usize = format_u64_digits(value, &mut digits);
-    let slice: &[u8] = &digits[start..];
+pub(crate) fn write_u64_decimal_slice(
+    value: u64,
+    buf: &mut [MaybeUninit<u8>],
+    pos: usize,
+) -> Option<usize> {
+    let mut digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
+        [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
+    let slice: &[u8] = format_u64_digits(value, &mut digits);
     let next: usize = pos + slice.len();
     if next > buf.len() {
         return None;
     }
-    buf[pos..next].copy_from_slice(slice);
+    unsafe {
+        ptr::copy_nonoverlapping(
+            slice.as_ptr(),
+            buf.as_mut_ptr().add(pos).cast::<u8>(),
+            slice.len(),
+        );
+    }
     Some(next)
 }
 
@@ -278,9 +350,10 @@ pub(crate) fn format_u64_string(value: u64) -> String {
     if value == 0 {
         return ZERO_STR.to_owned();
     }
-    let mut digits: [u8; U64_DECIMAL_BUF_LEN] = [0u8; U64_DECIMAL_BUF_LEN];
-    let pos: usize = format_u64_digits(value, &mut digits);
-    from_utf8(&digits[pos..]).unwrap_or_default().to_owned()
+    let mut digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
+        [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
+    let slice: &[u8] = format_u64_digits(value, &mut digits);
+    unsafe { from_utf8_unchecked(slice) }.to_owned()
 }
 
 /// Parses a `Last-Event-ID` string into a numeric sequence id when valid.

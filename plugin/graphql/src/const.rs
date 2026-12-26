@@ -118,6 +118,27 @@ pub(crate) const JSON_ERR_MISSING_QUERY: &[u8] =
 pub(crate) const JSON_ERR_METHOD_NOT_ALLOWED: &[u8] =
     br#"{"errors":[{"message":"only GET and POST are supported on GraphQL endpoint"}]}"#;
 
+/// JSON field key for GraphQL query text inside HTTP POST envelopes.
+pub(crate) const JSON_KEY_QUERY: &[u8] = b"query";
+
+/// JSON field key for GraphQL operation name inside HTTP POST envelopes.
+pub(crate) const JSON_KEY_OPERATION_NAME: &[u8] = b"operationName";
+
+/// JSON field key for GraphQL variables map inside HTTP POST envelopes.
+pub(crate) const JSON_KEY_VARIABLES: &[u8] = b"variables";
+
+/// JSON null literal bytes for fast envelope extraction.
+pub(crate) const JSON_LITERAL_NULL: &[u8] = b"null";
+
+/// Pre-serialized prefix for single-field GraphQL `{"data":{"<key>":` direct JSON responses.
+pub(crate) const GRAPHQL_SINGLE_DATA_PREFIX: &[u8] = br#"{"data":{""#;
+
+/// Separator between a single-field response key and its serialized JSON value.
+pub(crate) const GRAPHQL_SINGLE_DATA_COLON: &[u8] = br#"":"#;
+
+/// Closing braces terminating a single-field GraphQL `{"data":{...}}` JSON response.
+pub(crate) const GRAPHQL_SINGLE_DATA_SUFFIX: &[u8] = b"}}";
+
 /// HTTP/1.1 `200 OK` GraphQL JSON response prefix up to the `content-length` value.
 pub(crate) const WIRE_HTTP11_200_JSON_PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\nconnection: keep-alive\r\ncontent-length: ";
 
