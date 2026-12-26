@@ -112,15 +112,6 @@ fn response_head_boundary_detection_waits_for_a_complete_blank_line() {
 }
 
 #[test]
-fn bounded_body_rejects_excess_without_mutating_existing_bytes() {
-    let mut body: Vec<u8> = vec![1, 2];
-    push_bounded_body(3, &mut body, Bytes::from_static(&[3])).unwrap();
-    assert_eq!(body, vec![1, 2, 3]);
-    assert!(push_bounded_body(3, &mut body, Bytes::from_static(&[4])).is_err());
-    assert_eq!(body, vec![1, 2, 3]);
-}
-
-#[test]
 fn request_target_distinguishes_absent_and_empty_queries() {
     assert_eq!(request_target("/path", Some("q=a%20b")), "/path?q=a%20b");
     assert_eq!(request_target("/path", Some("")), "/path?");

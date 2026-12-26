@@ -1,0 +1,237 @@
+use super::*;
+
+/// Route-scoped proactive content negotiation profile specifying server-offered variants.
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct NegotiationProfile {
+    /// Exact or segment-bounded prefix route path starting with `/`.
+    pub(crate) path: String,
+    /// Server-ordered offered media types (for example `["application/json", "text/html"]`).
+    pub(crate) media_types: Vec<String>,
+    /// Server-ordered offered BCP-47 language tags (for example `["en-US", "en", "zh-CN"]`).
+    pub(crate) languages: Vec<String>,
+    /// Server-ordered offered content codings (for example `["br", "gzip", "identity"]`).
+    pub(crate) encodings: Vec<String>,
+    /// Server-ordered offered character sets (for example `["utf-8"]`).
+    pub(crate) charsets: Vec<String>,
+    /// Bitmask of HTTP methods scoped by this profile (defaults to [`METHOD_MASK_ALL`]).
+    #[get(type(copy))]
+    pub(crate) allowed_methods: u16,
+    /// Whether [`ContentNegotiationResponseHook`] merges `Vary` headers (default `true`).
+    #[get(type(copy))]
+    pub(crate) inject_vary: bool,
+    /// Whether [`ContentNegotiationResponseHook`] sets `Content-Type` when absent (default `false`).
+    #[get(type(copy))]
+    pub(crate) set_content_type: bool,
+    /// Whether [`ContentNegotiationResponseHook`] sets `Content-Language` when absent (default `false`).
+    #[get(type(copy))]
+    pub(crate) set_content_language: bool,
+}
+
+/// Top-level configuration for [`ContentNegotiationEngine`] and [`ContentNegotiationPlugin`].
+#[derive(Clone, Data, Debug, Eq, PartialEq)]
+pub struct ContentNegotiationConfig {
+    /// Mode governing unnegotiable request handling (`Enforce`, `FallbackDefault`, or `Monitor`).
+    #[get(type(copy))]
+    pub(crate) mode: NegotiationMode,
+    /// Exact-path route negotiation profiles (`O(1)` hash lookup).
+    pub(crate) exact_profiles: Vec<NegotiationProfile>,
+    /// Segment-bounded prefix route negotiation profiles (longest-prefix trie lookup).
+    pub(crate) prefix_profiles: Vec<NegotiationProfile>,
+    /// Optional fallback profile evaluated when no exact or prefix profile matches.
+    pub(crate) default_profile: Option<NegotiationProfile>,
+    /// Maximum comma-separated tokens parsed per negotiation header.
+    #[get(type(copy))]
+    pub(crate) max_header_tokens: usize,
+    /// Maximum header byte length accepted per negotiation header.
+    #[get(type(copy))]
+    pub(crate) max_header_bytes: usize,
+    /// Response body returned with HTTP `406 Not Acceptable`.
+    pub(crate) reject_body: String,
+    /// `Content-Type` returned with HTTP `406 Not Acceptable`.
+    pub(crate) reject_content_type: String,
+}
+
+/// Negotiated representation variants stored in [`Context`] for downstream handlers.
+#[derive(Clone, Debug, Default, Eq, Getter, PartialEq)]
+pub struct NegotiationResult {
+    /// Selected media type from the profile's offered `media_types`, if negotiated.
+    pub(crate) media_type: Option<String>,
+    /// Fixed-point quality score (`0..=1000`) for `media_type`.
+    #[get(type(copy))]
+    pub(crate) media_quality: u16,
+    /// Selected BCP-47 language tag from the profile's offered `languages`, if negotiated.
+    pub(crate) language: Option<String>,
+    /// Fixed-point quality score (`0..=1000`) for `language`.
+    #[get(type(copy))]
+    pub(crate) language_quality: u16,
+    /// Selected content coding from the profile's offered `encodings`, if negotiated.
+    pub(crate) encoding: Option<String>,
+    /// Fixed-point quality score (`0..=1000`) for `encoding`.
+    #[get(type(copy))]
+    pub(crate) encoding_quality: u16,
+    /// Selected charset from the profile's offered `charsets`, if negotiated.
+    pub(crate) charset: Option<String>,
+    /// Fixed-point quality score (`0..=1000`) for `charset`.
+    #[get(type(copy))]
+    pub(crate) charset_quality: u16,
+    /// Bitmask of negotiated headers contributing to `Vary`.
+    #[get(type(copy))]
+    pub(crate) vary_mask: u8,
+    /// Whether any dimension fell back to its default offer under `FallbackDefault` mode.
+    #[get(type(copy))]
+    pub(crate) used_fallback: bool,
+    /// Pre-formatted `Vary` header value for the matched profile, if `inject_vary` is enabled.
+    pub(crate) vary_header: Option<String>,
+    /// Whether the response hook should set `Content-Type` when absent.
+    #[get(type(copy))]
+    pub(crate) set_content_type: bool,
+    /// Whether the response hook should set `Content-Language` when absent.
+    #[get(type(copy))]
+    pub(crate) set_content_language: bool,
+}
+
+/// Immutable telemetry snapshot reported by [`ContentNegotiationEngine::metrics`] and [`ContentNegotiationPlugin::metrics`].
+#[derive(Clone, Copy, Debug, Default, Eq, Getter, PartialEq)]
+pub struct ContentNegotiationMetricsSnapshot {
+    /// Total requests inspected by the engine.
+    #[get(type(copy))]
+    pub(crate) requests_total: u64,
+    /// Total requests successfully negotiated across all active profile dimensions.
+    #[get(type(copy))]
+    pub(crate) matched_total: u64,
+    /// Total requests served via default offer fallback under `FallbackDefault` mode.
+    #[get(type(copy))]
+    pub(crate) fallback_total: u64,
+    /// Total requests rejected with HTTP `406 Not Acceptable` (or flagged in `Monitor` mode).
+    #[get(type(copy))]
+    pub(crate) rejected_406_total: u64,
+    /// Total requests bypassed due to unmatched route or HTTP method scope.
+    #[get(type(copy))]
+    pub(crate) bypassed_total: u64,
+    /// Total requests carrying an oversized or syntactically malformed negotiation header.
+    #[get(type(copy))]
+    pub(crate) invalid_header_total: u64,
+    /// Total responses enriched with merged `Vary` (or representation) headers.
+    #[get(type(copy))]
+    pub(crate) vary_injected_total: u64,
+}
+
+/// Pre-parsed offered media type split into lowercase `type` and `subtype`.
+pub(crate) struct CompiledMediaOffer {
+    /// Canonical normalized offer string returned to handlers.
+    pub(crate) canonical: String,
+    /// Lowercase media type prefix before `/`.
+    pub(crate) kind: String,
+    /// Lowercase media subtype after `/`.
+    pub(crate) subtype: String,
+}
+
+/// Pre-parsed offered token normalized to lowercase ASCII for fast matching.
+pub(crate) struct CompiledTokenOffer {
+    /// Canonical original offer string returned to handlers.
+    pub(crate) canonical: String,
+    /// Lowercase ASCII representation used for zero-allocation comparison.
+    pub(crate) lower: String,
+}
+
+/// Pre-compiled route negotiation profile with frozen HTTP/1.1 `406` wire bytes.
+pub(crate) struct CompiledProfile {
+    /// Pre-parsed media type offers in server preference order.
+    pub(crate) media_types: Vec<CompiledMediaOffer>,
+    /// Pre-parsed BCP-47 language offers in server preference order.
+    pub(crate) languages: Vec<CompiledTokenOffer>,
+    /// Pre-parsed content coding offers in server preference order.
+    pub(crate) encodings: Vec<CompiledTokenOffer>,
+    /// Pre-parsed charset offers in server preference order.
+    pub(crate) charsets: Vec<CompiledTokenOffer>,
+    /// Allowed HTTP method bitmask.
+    pub(crate) allowed_methods: u16,
+    /// Bitmask of configured dimensions (`VARY_BIT_*`).
+    pub(crate) vary_mask: u8,
+    /// Pre-computed `Vary` header value when `inject_vary` is enabled.
+    pub(crate) vary_header: Option<String>,
+    /// Whether response hook sets `Content-Type` if absent.
+    pub(crate) set_content_type: bool,
+    /// Whether response hook sets `Content-Language` if absent.
+    pub(crate) set_content_language: bool,
+    /// Pre-serialized frozen HTTP/1.1 `406 Not Acceptable` response wire bytes (with body).
+    pub(crate) wire_406_full: Vec<u8>,
+    /// Pre-serialized frozen HTTP/1.1 `406 Not Acceptable` wire bytes for `HEAD` (no body).
+    pub(crate) wire_406_head: Vec<u8>,
+}
+
+/// Segment-bounded prefix trie node mapping path segments to compiled profile indices.
+#[derive(Default)]
+pub(crate) struct PrefixTrieNode {
+    /// Compiled profile index when a prefix profile ends at this segment.
+    pub(crate) profile_idx: Option<usize>,
+    /// Child segment transitions.
+    pub(crate) children: HashMapXxHash3_64<String, usize>,
+}
+
+/// Cache-line-aligned atomic telemetry stripe eliminating false sharing across workers.
+#[repr(align(128))]
+#[derive(Default)]
+pub(crate) struct NegotiationTelemetryStripe {
+    /// Total inspected requests.
+    pub(crate) requests_total: AtomicU64,
+    /// Matched requests.
+    pub(crate) matched_total: AtomicU64,
+    /// Fallback requests.
+    pub(crate) fallback_total: AtomicU64,
+    /// Rejected `406` requests (or monitor-mode mismatches).
+    pub(crate) rejected_406_total: AtomicU64,
+    /// Bypassed requests.
+    pub(crate) bypassed_total: AtomicU64,
+    /// Requests with invalid or oversized negotiation headers.
+    pub(crate) invalid_header_total: AtomicU64,
+    /// Responses enriched with `Vary` headers.
+    pub(crate) vary_injected_total: AtomicU64,
+}
+
+/// Shared immutable state backing [`ContentNegotiationEngine`].
+pub(crate) struct ContentNegotiationEngineInner {
+    /// Active negotiation mode.
+    pub(crate) mode: NegotiationMode,
+    /// Compiled profile table.
+    pub(crate) profiles: Vec<CompiledProfile>,
+    /// `O(1)` exact-path lookup mapping normalized path -> profile index.
+    pub(crate) exact_map: HashMapXxHash3_64<String, usize>,
+    /// Flat segment-bounded prefix trie arena (index 0 is root).
+    pub(crate) prefix_nodes: Vec<PrefixTrieNode>,
+    /// Whether any prefix profile exists.
+    pub(crate) has_prefixes: bool,
+    /// Optional fallback profile index when no exact or prefix profile matches.
+    pub(crate) default_profile_idx: Option<usize>,
+    /// Maximum comma-separated tokens parsed per header.
+    pub(crate) max_header_tokens: usize,
+    /// Maximum header byte length accepted per header.
+    pub(crate) max_header_bytes: usize,
+    /// Body used for HTTP/2 and HTTP/3 structured `406` responses.
+    pub(crate) reject_body: Vec<u8>,
+    /// `Content-Type` used for HTTP/2 and HTTP/3 structured `406` responses.
+    pub(crate) reject_content_type: String,
+    /// 32-stripe cache-line-aligned atomic telemetry counters.
+    pub(crate) telemetry: Box<[NegotiationTelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
+}
+
+/// Compiled zero-allocation RFC 9110 proactive content negotiation engine.
+#[derive(Clone)]
+pub struct ContentNegotiationEngine {
+    /// Shared immutable compiled profiles, route matcher, and striped telemetry.
+    pub(crate) inner: Arc<ContentNegotiationEngineInner>,
+}
+
+/// Zero-sized namespace exposing [`ContentNegotiationPlugin`] initialization, context access, and telemetry APIs.
+pub struct ContentNegotiationPlugin;
+
+/// Auto-registered request middleware (`order = -73`) evaluating RFC 9110 content negotiation.
+#[request_middleware(-73)]
+pub struct ContentNegotiationRequestHook {
+    /// Pre-serialized frozen HTTP/1.1 `406` bytes deferred to async `handle` when `Enforce` rejects.
+    pub(crate) reject_wire: Option<Vec<u8>>,
+}
+
+/// Auto-registered response middleware (`order = -57`) merging `Vary` and optional representation headers.
+#[response_middleware(-57)]
+pub struct ContentNegotiationResponseHook;

@@ -1452,13 +1452,13 @@ async fn listener_paths_full_coverage() {
     client_task8.await.unwrap();
     let mut cfg_lc: RequestConfig = RequestConfig::default();
     cfg_lc.set_max_header_count(DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT);
-    let _: Builder = h2_server_builder(&cfg_lc);
+    assert!(compute_max_header_list_size(&cfg_lc) >= 1024);
     let mut cfg_lk: RequestConfig = RequestConfig::default();
     cfg_lk.set_max_header_key_size(DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE);
-    let _: Builder = h2_server_builder(&cfg_lk);
+    assert!(compute_max_header_list_size(&cfg_lk) >= 1024);
     let mut cfg_lv: RequestConfig = RequestConfig::default();
     cfg_lv.set_max_header_value_size(DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE);
-    let _: Builder = h2_server_builder(&cfg_lv);
+    assert!(compute_max_header_list_size(&cfg_lv) >= 1024);
     let q_tls: Arc<rustls::ServerConfig> =
         build_test_server_tls(vec![b"h3".to_vec(), b"bad".to_vec()], 0);
     let q_cfg: quinn::ServerConfig =
@@ -1507,5 +1507,12 @@ async fn listener_paths_full_coverage() {
     assert!(*q_run_rx.borrow_and_update());
     let non_str_panic: PanicData = panic_data_from_payload(Box::new(42u32));
     assert!(non_str_panic.try_get_message().is_none());
+    TLS_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| pool.borrow_mut().clear());
+    let empty_pooled: Vec<u8> = take_tls_buffer_empty();
+    assert!(empty_pooled.is_empty());
+    assert!(empty_pooled.capacity() >= TLS_RECORD_BUFFER_SIZE);
+    return_tls_buffer(empty_pooled);
+    let reused_empty: Vec<u8> = take_tls_buffer_empty();
+    assert!(reused_empty.is_empty());
     drop(sh_tx);
 }

@@ -267,6 +267,8 @@ pub(crate) async fn serve_h3_connection(
     let mut accept_bi: Pin<&mut _> = pin!(connection.accept_bi());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
         loop {
+            let pre_existing_active: u16 = active_mask;
+            let mut completed_inline: usize = 0;
             let mut pending_mask: u16 = active_mask;
             while pending_mask != 0 {
                 let idx: usize = pending_mask.trailing_zeros() as usize;
@@ -283,6 +285,7 @@ pub(crate) async fn serve_h3_connection(
                     slot.set(None);
                     active_mask &= !(1u16 << idx);
                     store_or_recycle_h3_slot(&mut cached_slots, &mut cached_len, returned);
+                    completed_inline += 1;
                 }
             }
             let mut completed_reqs: usize = 0;
@@ -356,7 +359,10 @@ pub(crate) async fn serve_h3_connection(
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let need_loop: bool = completed_reqs > 0 || pushed_extra;
+            let need_loop: bool = completed_reqs > 0
+                || completed_inline > 0
+                || pushed_extra
+                || (accepted_bi > 0 && pre_existing_active != 0);
             if !need_loop {
                 return Poll::Pending;
             }

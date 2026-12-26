@@ -1,0 +1,908 @@
+use super::*;
+
+fn set_req_header(ctx: &mut Context, key: &str, value: &str) {
+    let mut vals: VecDeque<String> = VecDeque::new();
+    vals.push_back(value.to_owned());
+    ctx.get_mut_request()
+        .get_mut_headers()
+        .insert(key.to_owned(), vals);
+}
+
+fn make_ctx(method: Method, path: &str, version: HttpVersion) -> Context {
+    let mut ctx: Context = Context::default();
+    ctx.get_mut_request()
+        .set_method(method)
+        .set_path(path.to_owned())
+        .set_version(version);
+    ctx
+}
+
+async fn make_connected_stream() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client_fut: JoinHandle<io::Result<TcpStream>> = spawn(TcpStream::connect(addr));
+    let (server_tcp, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let client_tcp: TcpStream = client_fut.await.unwrap().unwrap();
+    let stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    (stream, client_tcp)
+}
+
+#[test]
+fn simd_delimiter_and_qvalue_parsing_full_coverage() {
+    assert_eq!(find_byte_simd(b"short,tail", b','), Some(5));
+    assert_eq!(find_byte_simd(b"no-comma-here", b','), None);
+    let long_hit: &[u8] = b"0123456789abcdef,0123456789abcdef";
+    assert_eq!(find_byte_simd(long_hit, b','), Some(16));
+    let long_first_chunk: &[u8] = b"012345,789abcdef0123456789abcdef";
+    assert_eq!(find_byte_simd(long_first_chunk, b','), Some(6));
+    let long_tail_hit: &[u8] = b"0123456789abcdef0123456789abcdef,x";
+    assert_eq!(find_byte_simd(long_tail_hit, b','), Some(32));
+    let long_miss: &[u8] = b"0123456789abcdef0123456789abcdefxyz";
+    assert_eq!(find_byte_simd(long_miss, b','), None);
+    assert_eq!(trim_ows(b" \t abc \t "), b"abc");
+    assert_eq!(trim_ows(b"   "), b"");
+    assert_eq!(parse_qvalue(b"1"), Some(1000));
+    assert_eq!(parse_qvalue(b"1."), Some(1000));
+    assert_eq!(parse_qvalue(b"1.0"), Some(1000));
+    assert_eq!(parse_qvalue(b"1.000"), Some(1000));
+    assert_eq!(parse_qvalue(b"1.001"), None);
+    assert_eq!(parse_qvalue(b"1.0000"), None);
+    assert_eq!(parse_qvalue(b"1x"), None);
+    assert_eq!(parse_qvalue(b"0"), Some(0));
+    assert_eq!(parse_qvalue(b"0."), Some(0));
+    assert_eq!(parse_qvalue(b"0.5"), Some(500));
+    assert_eq!(parse_qvalue(b"0.75"), Some(750));
+    assert_eq!(parse_qvalue(b"0.123"), Some(123));
+    assert_eq!(parse_qvalue(b"0.1234"), None);
+    assert_eq!(parse_qvalue(b"0.1a"), None);
+    assert_eq!(parse_qvalue(b"0x"), None);
+    assert_eq!(parse_qvalue(b"2"), None);
+    assert_eq!(parse_qvalue(b""), None);
+    assert_eq!(
+        parse_weighted_token(b"application/json").unwrap(),
+        (&b"application/json"[..], 1000)
+    );
+    assert_eq!(
+        parse_weighted_token(b"application/json; charset=utf-8; Q=0.8; level=1").unwrap(),
+        (&b"application/json"[..], 800)
+    );
+    assert_eq!(
+        parse_weighted_token(b"text/html; level=2; flag").unwrap(),
+        (&b"text/html"[..], 1000)
+    );
+    assert!(parse_weighted_token(b"text/html; q=bad").is_err());
+    assert_eq!(method_to_bit(&Method::Get), METHOD_BIT_GET);
+    assert_eq!(method_to_bit(&Method::Head), METHOD_BIT_HEAD);
+    assert_eq!(method_to_bit(&Method::Post), METHOD_BIT_POST);
+    assert_eq!(method_to_bit(&Method::Put), METHOD_BIT_PUT);
+    assert_eq!(method_to_bit(&Method::Patch), METHOD_BIT_PATCH);
+    assert_eq!(method_to_bit(&Method::Delete), METHOD_BIT_DELETE);
+    assert_eq!(method_to_bit(&Method::Options), METHOD_BIT_OPTIONS);
+    assert_eq!(method_to_bit(&Method::Trace), METHOD_BIT_OTHER);
+}
+
+#[test]
+fn compilation_validation_and_error_display_full_coverage() {
+    assert_eq!(NegotiationDimension::MediaType.to_string(), "media-type");
+    assert_eq!(NegotiationDimension::Language.to_string(), "language");
+    assert_eq!(NegotiationDimension::Encoding.to_string(), "encoding");
+    assert_eq!(NegotiationDimension::Charset.to_string(), "charset");
+    assert!(!NegotiationError::EmptyProfile.to_string().is_empty());
+    assert!(
+        !NegotiationError::InvalidPath("bad".to_owned())
+            .to_string()
+            .is_empty()
+    );
+    assert!(
+        !NegotiationError::DuplicatePath("/a".to_owned())
+            .to_string()
+            .is_empty()
+    );
+    assert!(
+        !NegotiationError::InvalidOffer {
+            dimension: NegotiationDimension::MediaType,
+            value: "bad".to_owned(),
+        }
+        .to_string()
+        .is_empty()
+    );
+    assert!(!NegotiationError::TooManyOffers(33).to_string().is_empty());
+    assert!(!NegotiationError::AlreadyInitialized.to_string().is_empty());
+    let empty_cfg: ContentNegotiationConfig =
+        ContentNegotiationConfig::default().with_exact_profile(NegotiationProfile::for_path("/a"));
+    assert_eq!(
+        ContentNegotiationEngine::compile(empty_cfg).err(),
+        Some(NegotiationError::EmptyProfile)
+    );
+    let bad_path_cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_exact_profile(
+            NegotiationProfile::for_path("no-slash").with_media_types(["text/plain"]),
+        );
+    assert!(matches!(
+        ContentNegotiationEngine::compile(bad_path_cfg),
+        Err(NegotiationError::InvalidPath(_))
+    ));
+    let ctl_path_cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_exact_profile(
+            NegotiationProfile::for_path("/a\r\nb").with_media_types(["text/plain"]),
+        );
+    assert!(matches!(
+        ContentNegotiationEngine::compile(ctl_path_cfg),
+        Err(NegotiationError::InvalidPath(_))
+    ));
+    let del_path_cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_prefix_profile(
+            NegotiationProfile::for_path("/a\x7fb").with_media_types(["text/plain"]),
+        );
+    assert!(matches!(
+        ContentNegotiationEngine::compile(del_path_cfg),
+        Err(NegotiationError::InvalidPath(_))
+    ));
+    let dup_exact: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_exact_profile(NegotiationProfile::for_path("/api/").with_media_types(["text/plain"]))
+        .with_exact_profile(NegotiationProfile::for_path("/api").with_media_types(["text/html"]));
+    assert!(matches!(
+        ContentNegotiationEngine::compile(dup_exact),
+        Err(NegotiationError::DuplicatePath(_))
+    ));
+    let dup_prefix: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_prefix_profile(NegotiationProfile::for_path("/v1/").with_media_types(["text/plain"]))
+        .with_prefix_profile(NegotiationProfile::for_path("/v1").with_media_types(["text/html"]));
+    assert!(matches!(
+        ContentNegotiationEngine::compile(dup_prefix),
+        Err(NegotiationError::DuplicatePath(_))
+    ));
+    let too_many_offers: Vec<String> = (0..=MAX_OFFERS_PER_DIMENSION)
+        .map(|i: usize| format!("text/t{i}"))
+        .collect();
+    let too_many_cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_default_profile(NegotiationProfile::default().with_media_types(too_many_offers));
+    assert!(matches!(
+        ContentNegotiationEngine::compile(too_many_cfg),
+        Err(NegotiationError::TooManyOffers(_))
+    ));
+    for bad_media in [
+        "noslash",
+        "*/json",
+        "text/*",
+        "bad type/json",
+        "text/bad sub",
+    ] {
+        let cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+            .with_default_profile(NegotiationProfile::default().with_media_types([bad_media]));
+        assert!(matches!(
+            ContentNegotiationEngine::compile(cfg),
+            Err(NegotiationError::InvalidOffer {
+                dimension: NegotiationDimension::MediaType,
+                ..
+            })
+        ));
+    }
+    let bad_lang: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_default_profile(NegotiationProfile::default().with_languages(["*"]));
+    assert!(matches!(
+        ContentNegotiationEngine::compile(bad_lang),
+        Err(NegotiationError::InvalidOffer {
+            dimension: NegotiationDimension::Language,
+            ..
+        })
+    ));
+    let bad_enc: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_default_profile(NegotiationProfile::default().with_encodings(["bad enc"]));
+    assert!(matches!(
+        ContentNegotiationEngine::compile(bad_enc),
+        Err(NegotiationError::InvalidOffer {
+            dimension: NegotiationDimension::Encoding,
+            ..
+        })
+    ));
+    let bad_cs: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_default_profile(NegotiationProfile::default().with_charsets([""]));
+    assert!(matches!(
+        ContentNegotiationEngine::compile(bad_cs),
+        Err(NegotiationError::InvalidOffer {
+            dimension: NegotiationDimension::Charset,
+            ..
+        })
+    ));
+    let bad_prefix_offer: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_prefix_profile(NegotiationProfile::for_path("/p").with_media_types(["bad"]));
+    assert!(ContentNegotiationEngine::compile(bad_prefix_offer).is_err());
+    let bad_exact_offer: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_exact_profile(NegotiationProfile::for_path("/e").with_media_types(["bad"]));
+    assert!(ContentNegotiationEngine::compile(bad_exact_offer).is_err());
+    let punct_offer: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_default_profile(
+            NegotiationProfile::default().with_media_types(["application/vnd.api+json"]),
+        );
+    assert!(ContentNegotiationEngine::compile(punct_offer).is_ok());
+}
+
+#[test]
+fn negotiation_all_dimensions_specificity_modes_and_vary_full_coverage() {
+    let media_offers: Vec<CompiledMediaOffer> = vec![
+        compile_media_offer("application/json").unwrap(),
+        compile_media_offer("text/html").unwrap(),
+        compile_media_offer("text/plain").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_media(None, &media_offers, 16, 256),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_media(Some("  "), &media_offers, 16, 256),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_media(
+            Some("text/*;q=0.8, text/plain;q=0.8, */*;q=0.1"),
+            &media_offers,
+            16,
+            256
+        ),
+        Ok(Some((2, 800)))
+    );
+    assert_eq!(
+        negotiate_media(
+            Some("text/*;q=0.9, application/json;q=0.5"),
+            &media_offers,
+            16,
+            256
+        ),
+        Ok(Some((1, 900)))
+    );
+    assert_eq!(
+        negotiate_media(Some("invalid-no-slash, , *"), &media_offers, 16, 256),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_media(
+            Some("text/html;q=0, text/html;q=0.4"),
+            &media_offers,
+            16,
+            256
+        ),
+        Ok(Some((1, 400)))
+    );
+    assert_eq!(
+        negotiate_media(Some("image/png"), &media_offers, 16, 256),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_media(Some("application/json"), &media_offers, 16, 4),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_media(Some("a/b, c/d, e/f"), &media_offers, 2, 256),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_media(Some("application/json; q=invalid"), &media_offers, 16, 256),
+        Err(())
+    );
+    let lang_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Language, "en").unwrap(),
+        compile_token_offer(NegotiationDimension::Language, "en-US").unwrap(),
+        compile_token_offer(NegotiationDimension::Language, "zh-Hans-CN").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_language(None, &lang_offers, 16, 256),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_language(Some(""), &lang_offers, 16, 256),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_language(Some("en-GB;q=0.9, zh-Hans;q=0.9"), &lang_offers, 16, 256),
+        Ok(Some((2, 900)))
+    );
+    assert_eq!(
+        negotiate_language(Some("en-US;q=0.8, en;q=0.8"), &lang_offers, 16, 256),
+        Ok(Some((1, 800)))
+    );
+    assert_eq!(
+        negotiate_language(Some("fr, , *;q=0.2"), &lang_offers, 16, 256),
+        Ok(Some((0, 200)))
+    );
+    assert_eq!(
+        negotiate_language(Some("en;q=0.1, en;q=0.5"), &lang_offers, 16, 256),
+        Ok(Some((0, 500)))
+    );
+    assert_eq!(
+        negotiate_language(Some("de-DE"), &lang_offers, 16, 256),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_language(Some("en-US"), &lang_offers, 16, 2),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_language(Some("en, fr, de"), &lang_offers, 2, 256),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_language(Some("en;q=9"), &lang_offers, 16, 256),
+        Err(())
+    );
+    let enc_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Encoding, "br").unwrap(),
+        compile_token_offer(NegotiationDimension::Encoding, "gzip").unwrap(),
+        compile_token_offer(NegotiationDimension::Encoding, "identity").unwrap(),
+    ];
+    let enc_no_id: Vec<CompiledTokenOffer> =
+        vec![compile_token_offer(NegotiationDimension::Encoding, "br").unwrap()];
+    assert_eq!(
+        negotiate_token(None, &enc_offers, 16, 256, true),
+        Ok(Some((2, 1000)))
+    );
+    assert_eq!(
+        negotiate_token(None, &enc_no_id, 16, 256, true),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token(Some(""), &enc_offers, 16, 256, true),
+        Ok(Some((2, 1000)))
+    );
+    assert_eq!(
+        negotiate_token(Some(""), &enc_no_id, 16, 256, true),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_token(Some("gzip;q=0.7, br;q=0.9"), &enc_offers, 16, 256, true),
+        Ok(Some((0, 900)))
+    );
+    assert_eq!(
+        negotiate_token(Some("deflate"), &enc_offers, 16, 256, true),
+        Ok(Some((2, 1)))
+    );
+    assert_eq!(
+        negotiate_token(Some("deflate, identity;q=0"), &enc_offers, 16, 256, true),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_token(Some("deflate, *;q=0"), &enc_offers, 16, 256, true),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_token(Some("*, , br;q=0.5, br;q=0.8"), &enc_offers, 16, 256, true),
+        Ok(Some((1, 1000)))
+    );
+    assert_eq!(
+        negotiate_token(Some("gzip"), &enc_offers, 16, 2, true),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_token(Some("a, b, c"), &enc_offers, 2, 256, true),
+        Err(())
+    );
+    assert_eq!(
+        negotiate_token(Some("gzip;q=bad"), &enc_offers, 16, 256, true),
+        Err(())
+    );
+    let cs_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Charset, "utf-8").unwrap(),
+        compile_token_offer(NegotiationDimension::Charset, "iso-8859-1").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_token(None, &cs_offers, 16, 256, false),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token(Some(" "), &cs_offers, 16, 256, false),
+        Ok(Some((0, 1000)))
+    );
+    assert_eq!(
+        negotiate_token(
+            Some("iso-8859-1;q=0.8, *;q=0.8"),
+            &cs_offers,
+            16,
+            256,
+            false
+        ),
+        Ok(Some((1, 800)))
+    );
+    let profile: NegotiationProfile = NegotiationProfile::for_path("/api/items")
+        .with_media_types(["application/json", "text/plain"])
+        .with_languages(["en-US", "zh-CN"])
+        .with_encodings(["br", "gzip", "identity"])
+        .with_charsets(["utf-8"])
+        .with_allowed_methods(METHOD_BIT_GET | METHOD_BIT_HEAD)
+        .with_inject_vary(true)
+        .with_set_content_type(true)
+        .with_set_content_language(true);
+    let prefix_profile: NegotiationProfile = NegotiationProfile::for_path("/api")
+        .with_media_types(["application/json"])
+        .with_inject_vary(false);
+    let root_prefix: NegotiationProfile = NegotiationProfile::for_path("/")
+        .with_media_types(["text/html"])
+        .with_inject_vary(true);
+    let cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_mode(NegotiationMode::Enforce)
+        .with_exact_profile(profile.clone())
+        .with_prefix_profile(prefix_profile)
+        .with_prefix_profile(root_prefix)
+        .with_default_profile(NegotiationProfile::default().with_media_types(["text/plain"]))
+        .with_max_header_tokens(16)
+        .with_max_header_bytes(1024)
+        .with_reject_response("text/plain", "not acceptable");
+    let engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(cfg).unwrap();
+    let mut ctx_ok: Context = make_ctx(Method::Get, "/api/items/", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_ok, ACCEPT, "text/plain;q=0.9");
+    set_req_header(&mut ctx_ok, ACCEPT_LANGUAGE, "zh-CN");
+    set_req_header(&mut ctx_ok, ACCEPT_ENCODING, "br");
+    set_req_header(&mut ctx_ok, ACCEPT_CHARSET, "utf-8");
+    assert_eq!(engine.evaluate_context(&mut ctx_ok), Ok(Status::Continue));
+    let res: NegotiationResult = ContentNegotiationPlugin::get_result(&ctx_ok).unwrap();
+    assert_eq!(res.try_get_media_type().as_deref(), Some("text/plain"));
+    assert_eq!(res.get_media_quality(), 900);
+    assert_eq!(res.try_get_language().as_deref(), Some("zh-CN"));
+    assert_eq!(res.try_get_encoding().as_deref(), Some("br"));
+    assert_eq!(res.try_get_charset().as_deref(), Some("utf-8"));
+    assert!(!res.get_used_fallback());
+    ctx_ok.get_mut_response().set_header(VARY, "Origin, Accept");
+    engine.apply_response_headers(&mut ctx_ok);
+    let vary_val: String = ctx_ok.get_response().try_get_header_back(VARY).unwrap();
+    assert!(vary_val.contains("Origin"));
+    assert!(vary_val.contains("Accept-Language"));
+    assert_eq!(
+        ctx_ok
+            .get_response()
+            .try_get_header_back(CONTENT_TYPE)
+            .as_deref(),
+        Some("text/plain")
+    );
+    assert_eq!(
+        ctx_ok
+            .get_response()
+            .try_get_header_back(CONTENT_LANGUAGE)
+            .as_deref(),
+        Some("zh-CN")
+    );
+    let mut ctx_star_vary: Context = make_ctx(Method::Get, "/api/items", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.evaluate_context(&mut ctx_star_vary),
+        Ok(Status::Continue)
+    );
+    ctx_star_vary.get_mut_response().set_header(VARY, "*");
+    ctx_star_vary
+        .get_mut_response()
+        .set_header(CONTENT_TYPE, "custom/type");
+    ctx_star_vary
+        .get_mut_response()
+        .set_header(CONTENT_LANGUAGE, "fr");
+    engine.apply_response_headers(&mut ctx_star_vary);
+    assert_eq!(
+        ctx_star_vary
+            .get_response()
+            .try_get_header_back(VARY)
+            .as_deref(),
+        Some("*")
+    );
+    let mut ctx_empty_vary: Context = make_ctx(Method::Get, "/api/items", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.evaluate_context(&mut ctx_empty_vary),
+        Ok(Status::Continue)
+    );
+    ctx_empty_vary.get_mut_response().set_header(VARY, "");
+    engine.apply_response_headers(&mut ctx_empty_vary);
+    assert!(
+        ctx_empty_vary
+            .get_response()
+            .try_get_header_back(VARY)
+            .unwrap()
+            .starts_with("Accept")
+    );
+    let mut ctx_no_attr: Context = make_ctx(Method::Post, "/api/items", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.evaluate_context(&mut ctx_no_attr),
+        Ok(Status::Continue)
+    );
+    engine.apply_response_headers(&mut ctx_no_attr);
+    let mut ctx_prefix_novary: Context = make_ctx(Method::Get, "/api/other", HttpVersion::Http2);
+    assert_eq!(
+        engine.evaluate_context(&mut ctx_prefix_novary),
+        Ok(Status::Continue)
+    );
+    engine.apply_response_headers(&mut ctx_prefix_novary);
+    let mut ctx_prefix_406_h2: Context = make_ctx(Method::Get, "/api/other", HttpVersion::Http2);
+    set_req_header(&mut ctx_prefix_406_h2, ACCEPT, "image/png");
+    assert_eq!(engine.evaluate_context(&mut ctx_prefix_406_h2), Err(None));
+    assert_eq!(
+        ctx_prefix_406_h2.get_response().get_status_code(),
+        HttpStatus::NotAcceptable.code()
+    );
+    let mut ctx_406_h1: Context = make_ctx(Method::Get, "/api/items", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_406_h1, ACCEPT, "image/png");
+    let wire_full: Vec<u8> = engine
+        .evaluate_context(&mut ctx_406_h1)
+        .unwrap_err()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&wire_full).contains("406 Not Acceptable"));
+    assert!(String::from_utf8_lossy(&wire_full).contains("not acceptable"));
+    let mut ctx_406_head: Context = make_ctx(Method::Head, "/api/items", HttpVersion::Http1_0);
+    set_req_header(&mut ctx_406_head, ACCEPT, "image/png");
+    let wire_head: Vec<u8> = engine
+        .evaluate_context(&mut ctx_406_head)
+        .unwrap_err()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&wire_head).ends_with("\r\n\r\n"));
+    let mut ctx_406_h2: Context = make_ctx(Method::Get, "/api/items", HttpVersion::Http2);
+    set_req_header(&mut ctx_406_h2, ACCEPT_LANGUAGE, "de");
+    assert_eq!(engine.evaluate_context(&mut ctx_406_h2), Err(None));
+    assert_eq!(ctx_406_h2.get_response().get_body(), b"not acceptable");
+    let mut ctx_406_h3_head: Context = make_ctx(Method::Head, "/api/items", HttpVersion::Http3);
+    set_req_header(&mut ctx_406_h3_head, ACCEPT_ENCODING, "identity;q=0");
+    set_req_header(&mut ctx_406_h3_head, ACCEPT_CHARSET, "shift_jis");
+    assert_eq!(engine.evaluate_context(&mut ctx_406_h3_head), Err(None));
+    assert!(ctx_406_h3_head.get_response().get_body().is_empty());
+    let mut ctx_invalid: Context = make_ctx(Method::Get, "/api/items", HttpVersion::Http2);
+    set_req_header(&mut ctx_invalid, ACCEPT, "a/b;q=invalid");
+    set_req_header(&mut ctx_invalid, ACCEPT_LANGUAGE, "en;q=invalid");
+    set_req_header(&mut ctx_invalid, ACCEPT_ENCODING, "br;q=invalid");
+    set_req_header(&mut ctx_invalid, ACCEPT_CHARSET, "utf-8;q=invalid");
+    assert_eq!(engine.evaluate_context(&mut ctx_invalid), Err(None));
+    let mut ctx_root: Context = make_ctx(Method::Get, "/", HttpVersion::Http1_1);
+    assert_eq!(engine.evaluate_context(&mut ctx_root), Ok(Status::Continue));
+    let mut ctx_unmatched_prefix: Context =
+        make_ctx(Method::Get, "/unmatched", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.evaluate_context(&mut ctx_unmatched_prefix),
+        Ok(Status::Continue)
+    );
+    let snap: ContentNegotiationMetricsSnapshot = engine.metrics();
+    assert!(snap.get_requests_total() >= 10);
+    assert!(snap.get_matched_total() >= 4);
+    assert!(snap.get_rejected_406_total() >= 5);
+    assert!(snap.get_bypassed_total() >= 1);
+    assert!(snap.get_invalid_header_total() >= 1);
+    assert!(snap.get_vary_injected_total() >= 3);
+    engine.reset_metrics();
+    assert_eq!(engine.metrics().get_requests_total(), 0);
+    let no_default_engine: ContentNegotiationEngine =
+        ContentNegotiationEngine::compile(ContentNegotiationConfig::default().with_exact_profile(
+            NegotiationProfile::for_path("/only").with_media_types(["text/plain"]),
+        ))
+        .unwrap();
+    let mut ctx_bypass: Context = make_ctx(Method::Get, "/miss", HttpVersion::Http1_1);
+    assert_eq!(
+        no_default_engine.evaluate_context(&mut ctx_bypass),
+        Ok(Status::Continue)
+    );
+    assert_eq!(no_default_engine.metrics().get_bypassed_total(), 1);
+    let fallback_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default()
+            .with_mode(NegotiationMode::FallbackDefault)
+            .with_default_profile(profile.clone()),
+    )
+    .unwrap();
+    let mut ctx_fb: Context = make_ctx(Method::Get, "/fb", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_fb, ACCEPT, "image/png");
+    set_req_header(&mut ctx_fb, ACCEPT_LANGUAGE, "de");
+    set_req_header(&mut ctx_fb, ACCEPT_ENCODING, "identity;q=0");
+    set_req_header(&mut ctx_fb, ACCEPT_CHARSET, "ebcdic");
+    assert_eq!(
+        fallback_engine.evaluate_context(&mut ctx_fb),
+        Ok(Status::Continue)
+    );
+    let fb_res: NegotiationResult = ContentNegotiationPlugin::get_result(&ctx_fb).unwrap();
+    assert!(fb_res.get_used_fallback());
+    assert_eq!(
+        fb_res.try_get_media_type().as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(fb_res.try_get_language().as_deref(), Some("en-US"));
+    assert_eq!(fb_res.try_get_encoding().as_deref(), Some("br"));
+    assert_eq!(fb_res.try_get_charset().as_deref(), Some("utf-8"));
+    let mut ctx_fb_partial: Context = make_ctx(Method::Get, "/fb", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_fb_partial, ACCEPT, "text/plain");
+    set_req_header(&mut ctx_fb_partial, ACCEPT_LANGUAGE, "zh-CN");
+    set_req_header(&mut ctx_fb_partial, ACCEPT_ENCODING, "gzip");
+    set_req_header(&mut ctx_fb_partial, ACCEPT_CHARSET, "ebcdic");
+    assert_eq!(
+        fallback_engine.evaluate_context(&mut ctx_fb_partial),
+        Ok(Status::Continue)
+    );
+    let fb_partial_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default()
+            .with_mode(NegotiationMode::FallbackDefault)
+            .with_default_profile(
+                NegotiationProfile::default()
+                    .with_media_types(["application/json"])
+                    .with_set_content_type(true)
+                    .with_set_content_language(true),
+            ),
+    )
+    .unwrap();
+    let mut ctx_fb_media_only: Context = make_ctx(Method::Get, "/m", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_fb_media_only, ACCEPT, "image/png");
+    assert_eq!(
+        fb_partial_engine.evaluate_context(&mut ctx_fb_media_only),
+        Ok(Status::Continue)
+    );
+    fb_partial_engine.apply_response_headers(&mut ctx_fb_media_only);
+    let monitor_engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default()
+            .with_mode(NegotiationMode::Monitor)
+            .with_default_profile(profile),
+    )
+    .unwrap();
+    let mut ctx_mon: Context = make_ctx(Method::Get, "/mon", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_mon, ACCEPT, "image/png");
+    assert_eq!(
+        monitor_engine.evaluate_context(&mut ctx_mon),
+        Ok(Status::Continue)
+    );
+    assert_eq!(monitor_engine.metrics().get_rejected_406_total(), 1);
+}
+
+#[test]
+fn global_plugin_and_hooks_lifecycle_full_coverage() {
+    let rt: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        assert!(!ContentNegotiationPlugin::is_initialized());
+        assert!(ContentNegotiationPlugin::engine().is_none());
+        assert_eq!(ContentNegotiationPlugin::metrics().get_requests_total(), 0);
+        ContentNegotiationPlugin::reset_metrics();
+        let (mut stream, mut client): (Stream, TcpStream) = make_connected_stream().await;
+        let mut ctx_uninit: Context = make_ctx(Method::Get, "/a", HttpVersion::Http1_1);
+        assert_eq!(
+            ContentNegotiationRequestHook::try_handle_sync(&mut stream, &mut ctx_uninit),
+            Some(Status::Continue)
+        );
+        let req_uninit: ContentNegotiationRequestHook =
+            ContentNegotiationRequestHook::new(&mut stream, &mut ctx_uninit).await;
+        assert_eq!(
+            req_uninit.handle(&mut stream, &mut ctx_uninit).await,
+            Status::Continue
+        );
+        assert_eq!(
+            ContentNegotiationResponseHook::try_handle_sync(&mut stream, &mut ctx_uninit),
+            Some(Status::Continue)
+        );
+        let resp_uninit: ContentNegotiationResponseHook =
+            ContentNegotiationResponseHook::new(&mut stream, &mut ctx_uninit).await;
+        assert_eq!(
+            resp_uninit.handle(&mut stream, &mut ctx_uninit).await,
+            Status::Continue
+        );
+        let cfg: ContentNegotiationConfig = ContentNegotiationConfig::default()
+            .with_mode(NegotiationMode::Enforce)
+            .with_default_profile(
+                NegotiationProfile::default()
+                    .with_media_types(["application/json"])
+                    .with_inject_vary(true)
+                    .with_set_content_type(true),
+            );
+        ContentNegotiationPlugin::init(cfg.clone()).unwrap();
+        assert!(ContentNegotiationPlugin::is_initialized());
+        assert!(ContentNegotiationPlugin::engine().is_some());
+        assert_eq!(
+            ContentNegotiationPlugin::init(cfg),
+            Err(NegotiationError::AlreadyInitialized)
+        );
+        let mut ctx_ok: Context = make_ctx(Method::Get, "/ok", HttpVersion::Http1_1);
+        set_req_header(&mut ctx_ok, ACCEPT, "application/json");
+        assert_eq!(
+            ContentNegotiationRequestHook::try_handle_sync(&mut stream, &mut ctx_ok),
+            Some(Status::Continue)
+        );
+        assert_eq!(
+            ContentNegotiationResponseHook::try_handle_sync(&mut stream, &mut ctx_ok),
+            Some(Status::Continue)
+        );
+        let resp_hook: ContentNegotiationResponseHook =
+            ContentNegotiationResponseHook::new(&mut stream, &mut ctx_ok).await;
+        assert_eq!(
+            resp_hook.handle(&mut stream, &mut ctx_ok).await,
+            Status::Continue
+        );
+        let mut ctx_h2_406: Context = make_ctx(Method::Get, "/h2", HttpVersion::Http2);
+        set_req_header(&mut ctx_h2_406, ACCEPT, "image/png");
+        assert_eq!(
+            ContentNegotiationRequestHook::try_handle_sync(&mut stream, &mut ctx_h2_406),
+            Some(Status::Reject)
+        );
+        let mut ctx_h1_406: Context = make_ctx(Method::Get, "/h1", HttpVersion::Http1_1);
+        set_req_header(&mut ctx_h1_406, ACCEPT, "image/png");
+        assert_eq!(
+            ContentNegotiationRequestHook::try_handle_sync(&mut stream, &mut ctx_h1_406),
+            None
+        );
+        let req_hook: ContentNegotiationRequestHook =
+            ContentNegotiationRequestHook::new(&mut stream, &mut ctx_h1_406).await;
+        assert_eq!(
+            req_hook.handle(&mut stream, &mut ctx_h1_406).await,
+            Status::Reject
+        );
+        let mut buf: [u8; 256] = [0; 256];
+        let n: usize = client.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 406 Not Acceptable"));
+        let mut ctx_direct_ok: Context = make_ctx(Method::Get, "/ok2", HttpVersion::Http1_1);
+        set_req_header(&mut ctx_direct_ok, ACCEPT, "application/json");
+        let direct_ok: ContentNegotiationRequestHook =
+            ContentNegotiationRequestHook::new(&mut stream, &mut ctx_direct_ok).await;
+        assert_eq!(
+            direct_ok.handle(&mut stream, &mut ctx_direct_ok).await,
+            Status::Continue
+        );
+        let mut ctx_direct_406: Context = make_ctx(Method::Get, "/bad2", HttpVersion::Http1_1);
+        set_req_header(&mut ctx_direct_406, ACCEPT, "image/png");
+        let direct_406: ContentNegotiationRequestHook =
+            ContentNegotiationRequestHook::new(&mut stream, &mut ctx_direct_406).await;
+        drop(client);
+        let _: Status = direct_406.handle(&mut stream, &mut ctx_direct_406).await;
+        assert!(ContentNegotiationPlugin::metrics().get_requests_total() >= 4);
+        ContentNegotiationPlugin::reset_metrics();
+        assert_eq!(ContentNegotiationPlugin::metrics().get_requests_total(), 0);
+    });
+}
+
+#[test]
+fn remaining_negotiation_branches_100_percent_coverage() {
+    assert_eq!(
+        parse_weighted_token(b"application/json;v=1;Q=0.5"),
+        Ok((&b"application/json"[..], 500))
+    );
+    let media_offers: Vec<CompiledMediaOffer> = vec![
+        compile_media_offer("text/html").unwrap(),
+        compile_media_offer("application/json").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_media(
+            Some("text/html;q=0.3, text/html;q=0.7, text/html;q=0.4"),
+            &media_offers,
+            32,
+            2048
+        ),
+        Ok(Some((0, 700)))
+    );
+    assert_eq!(
+        negotiate_media(
+            Some("text/html;q=0.9, application/json;q=0.3"),
+            &media_offers,
+            32,
+            2048
+        ),
+        Ok(Some((0, 900)))
+    );
+    assert_eq!(
+        negotiate_media(
+            Some("text/html;q=0.8, application/json;q=0.8"),
+            &media_offers,
+            32,
+            2048
+        ),
+        Ok(Some((0, 800)))
+    );
+    assert_eq!(
+        negotiate_media(
+            Some("text/*;q=0.8, application/json;q=0.8"),
+            &media_offers,
+            32,
+            2048
+        ),
+        Ok(Some((1, 800)))
+    );
+    assert_eq!(
+        negotiate_media(
+            Some("application/json;q=0.8, text/*;q=0.8"),
+            &media_offers,
+            32,
+            2048
+        ),
+        Ok(Some((1, 800)))
+    );
+    let lang_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Language, "en").unwrap(),
+        compile_token_offer(NegotiationDimension::Language, "en-US").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_language(
+            Some("en;q=0.2, en;q=0.9, en;q=0.5, en-US;q=0.4"),
+            &lang_offers,
+            32,
+            2048
+        ),
+        Ok(Some((0, 900)))
+    );
+    assert_eq!(
+        negotiate_language(Some("*;q=0.8, en-US;q=0.8"), &lang_offers, 32, 2048),
+        Ok(Some((1, 800)))
+    );
+    assert_eq!(
+        negotiate_language(Some("en-US;q=0.8, *;q=0.8"), &lang_offers, 32, 2048),
+        Ok(Some((1, 800)))
+    );
+    assert_eq!(
+        negotiate_language(Some("en-US;q=0.8, de;q=0.9"), &lang_offers, 32, 2048),
+        Ok(Some((1, 800)))
+    );
+    let lang_equal_spec: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Language, "en").unwrap(),
+        compile_token_offer(NegotiationDimension::Language, "fr").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_language(Some("en;q=0.7, fr;q=0.7"), &lang_equal_spec, 32, 2048),
+        Ok(Some((0, 700)))
+    );
+    assert_eq!(
+        negotiate_language(Some("en;q=0.3, fr;q=0.9"), &lang_equal_spec, 32, 2048),
+        Ok(Some((1, 900)))
+    );
+    let enc_offers: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Encoding, "br").unwrap(),
+        compile_token_offer(NegotiationDimension::Encoding, "gzip").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_token(
+            Some("gzip;q=0.3, gzip;q=0.9, gzip;q=0.5"),
+            &enc_offers,
+            32,
+            2048,
+            true
+        ),
+        Ok(Some((1, 900)))
+    );
+    assert_eq!(
+        negotiate_token(Some("*;q=0.6, gzip;q=0.6"), &enc_offers, 32, 2048, true),
+        Ok(Some((1, 600)))
+    );
+    assert_eq!(
+        negotiate_token(Some("deflate"), &enc_offers, 32, 2048, true),
+        Ok(None)
+    );
+    let enc_with_id: Vec<CompiledTokenOffer> = vec![
+        compile_token_offer(NegotiationDimension::Encoding, "br").unwrap(),
+        compile_token_offer(NegotiationDimension::Encoding, "identity").unwrap(),
+    ];
+    assert_eq!(
+        negotiate_token(Some("*;q=0, br;q=0"), &enc_with_id, 32, 2048, true),
+        Ok(None)
+    );
+    assert_eq!(
+        negotiate_token(Some("deflate, *;q=0.1"), &enc_with_id, 32, 2048, true),
+        Ok(Some((0, 100)))
+    );
+    let no_vary_prof: NegotiationProfile = NegotiationProfile::for_path("/api/v1")
+        .with_languages(["en-US"])
+        .with_charsets(["utf-8"])
+        .with_set_content_type(true)
+        .with_inject_vary(false);
+    let _: bool = no_vary_prof.get_inject_vary();
+    let prof_v2: NegotiationProfile = NegotiationProfile::for_path("/api/v2")
+        .with_media_types(["application/json"])
+        .with_languages(["en-US"])
+        .with_charsets(["utf-8"]);
+    let cfg_enforce: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_mode(NegotiationMode::Enforce)
+        .with_prefix_profile(no_vary_prof.clone())
+        .with_prefix_profile(prof_v2.clone());
+    let eng_enforce: ContentNegotiationEngine =
+        ContentNegotiationEngine::compile(cfg_enforce).unwrap();
+    let mut ctx_miss_prefix: Context = make_ctx(Method::Get, "/api/v3/item", HttpVersion::Http2);
+    assert!(eng_enforce.evaluate_context(&mut ctx_miss_prefix).is_ok());
+    let mut ctx_h2_novary: Context = make_ctx(Method::Get, "/api/v1/doc", HttpVersion::Http2);
+    set_req_header(&mut ctx_h2_novary, ACCEPT_LANGUAGE, "ja");
+    assert_eq!(eng_enforce.evaluate_context(&mut ctx_h2_novary), Err(None));
+    assert!(
+        ctx_h2_novary
+            .get_response()
+            .try_get_header_back(VARY)
+            .is_none()
+    );
+    let cfg_fb: ContentNegotiationConfig = ContentNegotiationConfig::default()
+        .with_mode(NegotiationMode::FallbackDefault)
+        .with_exact_profile(no_vary_prof)
+        .with_exact_profile(prof_v2);
+    let eng_fb: ContentNegotiationEngine = ContentNegotiationEngine::compile(cfg_fb).unwrap();
+    let mut ctx_fb_partial: Context = make_ctx(Method::Get, "/api/v2", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_fb_partial, ACCEPT, "application/json");
+    set_req_header(&mut ctx_fb_partial, ACCEPT_LANGUAGE, "ja");
+    set_req_header(&mut ctx_fb_partial, ACCEPT_CHARSET, "utf-8");
+    assert!(eng_fb.evaluate_context(&mut ctx_fb_partial).is_ok());
+    let mut ctx_fb_lang_only: Context = make_ctx(Method::Get, "/api/v1", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_fb_lang_only, ACCEPT_LANGUAGE, "ja");
+    assert!(eng_fb.evaluate_context(&mut ctx_fb_lang_only).is_ok());
+    eng_fb.apply_response_headers(&mut ctx_fb_lang_only);
+}

@@ -1,0 +1,996 @@
+use super::*;
+
+/// Implements [`Display`] for [`NegotiationDimension`].
+impl Display for NegotiationDimension {
+    /// Formats the negotiation dimension name.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let label: &str = match self {
+            Self::MediaType => DIM_LABEL_MEDIA_TYPE,
+            Self::Language => DIM_LABEL_LANGUAGE,
+            Self::Encoding => DIM_LABEL_ENCODING,
+            Self::Charset => DIM_LABEL_CHARSET,
+        };
+        formatter.write_str(label)
+    }
+}
+
+/// Implements [`Display`] for [`NegotiationError`].
+impl Display for NegotiationError {
+    /// Formats the configuration or initialization error message.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyProfile => formatter.write_str(ERR_EMPTY_PROFILE),
+            Self::InvalidPath(path) => write!(formatter, "{ERR_INVALID_PATH_PREFIX}{path}"),
+            Self::DuplicatePath(path) => write!(formatter, "{ERR_DUPLICATE_PATH_PREFIX}{path}"),
+            Self::InvalidOffer { dimension, value } => {
+                write!(formatter, "{ERR_INVALID_OFFER_PREFIX}{dimension}: {value}")
+            }
+            Self::TooManyOffers(count) => write!(formatter, "{ERR_TOO_MANY_OFFERS_PREFIX}{count}"),
+            Self::AlreadyInitialized => formatter.write_str(ERR_ALREADY_INITIALIZED),
+        }
+    }
+}
+
+/// Implements [`Error`] for [`NegotiationError`].
+impl Error for NegotiationError {}
+
+/// Implements [`Default`] for [`NegotiationProfile`].
+impl Default for NegotiationProfile {
+    /// Constructs an empty negotiation profile targeting `/` with all HTTP methods allowed.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default negotiation profile.
+    fn default() -> Self {
+        Self {
+            path: ROOT_PATH.to_owned(),
+            media_types: Vec::new(),
+            languages: Vec::new(),
+            encodings: Vec::new(),
+            charsets: Vec::new(),
+            allowed_methods: METHOD_MASK_ALL,
+            inject_vary: true,
+            set_content_type: false,
+            set_content_language: false,
+        }
+    }
+}
+
+/// Inherent builder implementation of [`NegotiationProfile`].
+impl NegotiationProfile {
+    /// Creates a new negotiation profile scoped to `path`.
+    ///
+    /// # Arguments
+    ///
+    /// - `impl Into<String>` - Exact or prefix route path starting with `/`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Profile ready for offer registration.
+    pub fn for_path(path: impl Into<String>) -> Self {
+        let mut profile: Self = Self::default();
+        profile.set_path(path.into());
+        profile
+    }
+
+    /// Configures server-ordered offered media types for `Accept` negotiation.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Ordered sequence of media type strings (for example `["application/json", "text/html"]`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_media_types<I, S>(mut self, offers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_media_types(offers.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Configures server-ordered offered BCP-47 languages for `Accept-Language` negotiation.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Ordered sequence of BCP-47 language tags.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_languages<I, S>(mut self, offers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_languages(offers.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Configures server-ordered offered content codings for `Accept-Encoding` negotiation.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Ordered sequence of content coding tokens.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_encodings<I, S>(mut self, offers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_encodings(offers.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Configures server-ordered offered character sets for `Accept-Charset` negotiation.
+    ///
+    /// # Arguments
+    ///
+    /// - `I` - Ordered sequence of charset tokens.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_charsets<I, S>(mut self, offers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_charsets(offers.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Restricts this profile to HTTP methods matching `mask` (`METHOD_BIT_*`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Allowed HTTP method bitmask.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_allowed_methods(mut self, mask: u16) -> Self {
+        self.set_allowed_methods(mask);
+        self
+    }
+
+    /// Controls whether [`ContentNegotiationResponseHook`] injects merged `Vary` headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether to inject `Vary`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_inject_vary(mut self, enabled: bool) -> Self {
+        self.set_inject_vary(enabled);
+        self
+    }
+
+    /// Controls whether [`ContentNegotiationResponseHook`] populates `Content-Type` if unset.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether to set `Content-Type`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_set_content_type(mut self, enabled: bool) -> Self {
+        self.set_set_content_type(enabled);
+        self
+    }
+
+    /// Controls whether [`ContentNegotiationResponseHook`] populates `Content-Language` if unset.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether to set `Content-Language`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated profile.
+    pub fn with_set_content_language(mut self, enabled: bool) -> Self {
+        self.set_set_content_language(enabled);
+        self
+    }
+}
+
+/// Implements [`Default`] for [`ContentNegotiationConfig`].
+impl Default for ContentNegotiationConfig {
+    /// Builds a default `Enforce`-mode configuration with RFC 9457 `406` body and bounded parser limits.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            mode: NegotiationMode::Enforce,
+            exact_profiles: Vec::new(),
+            prefix_profiles: Vec::new(),
+            default_profile: None,
+            max_header_tokens: DEFAULT_MAX_HEADER_TOKENS,
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            reject_body: DEFAULT_REJECT_BODY.to_owned(),
+            reject_content_type: DEFAULT_REJECT_CONTENT_TYPE.to_owned(),
+        }
+    }
+}
+
+/// Inherent builder implementation of [`ContentNegotiationConfig`].
+impl ContentNegotiationConfig {
+    /// Sets the negotiation operating mode.
+    ///
+    /// # Arguments
+    ///
+    /// - `NegotiationMode` - Desired operating mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_mode(mut self, mode: NegotiationMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+
+    /// Appends an exact-path [`NegotiationProfile`].
+    ///
+    /// # Arguments
+    ///
+    /// - `NegotiationProfile` - Exact route profile.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exact_profile(mut self, profile: NegotiationProfile) -> Self {
+        self.get_mut_exact_profiles().push(profile);
+        self
+    }
+
+    /// Appends a segment-bounded prefix [`NegotiationProfile`].
+    ///
+    /// # Arguments
+    ///
+    /// - `NegotiationProfile` - Prefix route profile.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_prefix_profile(mut self, profile: NegotiationProfile) -> Self {
+        self.get_mut_prefix_profiles().push(profile);
+        self
+    }
+
+    /// Sets the fallback [`NegotiationProfile`] applied when no exact or prefix profile matches.
+    ///
+    /// # Arguments
+    ///
+    /// - `NegotiationProfile` - Default profile.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_default_profile(mut self, profile: NegotiationProfile) -> Self {
+        self.set_default_profile(Some(profile));
+        self
+    }
+
+    /// Sets the maximum number of comma-separated tokens parsed per negotiation header.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum token count (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_header_tokens(mut self, max_tokens: usize) -> Self {
+        self.set_max_header_tokens(max_tokens.max(1));
+        self
+    }
+
+    /// Sets the maximum header byte length accepted per negotiation header.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum byte length (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_header_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_max_header_bytes(max_bytes.max(1));
+        self
+    }
+
+    /// Sets custom `406 Not Acceptable` response content type and body.
+    ///
+    /// # Arguments
+    ///
+    /// - `impl Into<String>` - Response `Content-Type` header value.
+    /// - `impl Into<String>` - Response body text.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_reject_response(
+        mut self,
+        content_type: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        self.set_reject_content_type(content_type.into());
+        self.set_reject_body(body.into());
+        self
+    }
+}
+
+/// Inherent implementation of [`CompiledProfile`].
+impl CompiledProfile {
+    /// Validates and compiles a [`NegotiationProfile`] into pre-parsed offers and frozen `406` wire bytes.
+    ///
+    /// # Arguments
+    ///
+    /// - `&NegotiationProfile` - Raw user profile.
+    /// - `&str` - `Content-Type` for prebuilt `406` responses.
+    /// - `&[u8]` - Body bytes for prebuilt `406` responses.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, NegotiationError>` - Compiled immutable profile or validation error.
+    pub(crate) fn compile(
+        profile: &NegotiationProfile,
+        reject_content_type: &str,
+        reject_body: &[u8],
+    ) -> Result<Self, NegotiationError> {
+        let media_src: &Vec<String> = profile.get_media_types();
+        let lang_src: &Vec<String> = profile.get_languages();
+        let enc_src: &Vec<String> = profile.get_encodings();
+        let cs_src: &Vec<String> = profile.get_charsets();
+        if media_src.is_empty() && lang_src.is_empty() && enc_src.is_empty() && cs_src.is_empty() {
+            return Err(NegotiationError::EmptyProfile);
+        }
+        for count in [media_src.len(), lang_src.len(), enc_src.len(), cs_src.len()] {
+            if count > MAX_OFFERS_PER_DIMENSION {
+                return Err(NegotiationError::TooManyOffers(count));
+            }
+        }
+        let mut media_types: Vec<CompiledMediaOffer> = Vec::with_capacity(media_src.len());
+        for offer in media_src {
+            media_types.push(compile_media_offer(offer)?);
+        }
+        let mut languages: Vec<CompiledTokenOffer> = Vec::with_capacity(lang_src.len());
+        for offer in lang_src {
+            languages.push(compile_token_offer(NegotiationDimension::Language, offer)?);
+        }
+        let mut encodings: Vec<CompiledTokenOffer> = Vec::with_capacity(enc_src.len());
+        for offer in enc_src {
+            encodings.push(compile_token_offer(NegotiationDimension::Encoding, offer)?);
+        }
+        let mut charsets: Vec<CompiledTokenOffer> = Vec::with_capacity(cs_src.len());
+        for offer in cs_src {
+            charsets.push(compile_token_offer(NegotiationDimension::Charset, offer)?);
+        }
+        let mut vary_mask: u8 = 0;
+        if !media_types.is_empty() {
+            vary_mask |= VARY_BIT_ACCEPT;
+        }
+        if !languages.is_empty() {
+            vary_mask |= VARY_BIT_ACCEPT_LANGUAGE;
+        }
+        if !encodings.is_empty() {
+            vary_mask |= VARY_BIT_ACCEPT_ENCODING;
+        }
+        if !charsets.is_empty() {
+            vary_mask |= VARY_BIT_ACCEPT_CHARSET;
+        }
+        let vary_header: Option<String> = if profile.get_inject_vary() {
+            Some(format_vary_mask(vary_mask))
+        } else {
+            None
+        };
+        let (wire_406_full, wire_406_head): (Vec<u8>, Vec<u8>) =
+            build_406_wire(reject_content_type, vary_header.as_deref(), reject_body);
+        Ok(Self {
+            media_types,
+            languages,
+            encodings,
+            charsets,
+            allowed_methods: profile.get_allowed_methods(),
+            vary_mask,
+            vary_header,
+            set_content_type: profile.get_set_content_type(),
+            set_content_language: profile.get_set_content_language(),
+            wire_406_full,
+            wire_406_head,
+        })
+    }
+}
+
+/// Inherent implementation of [`ContentNegotiationEngine`].
+impl ContentNegotiationEngine {
+    /// Compiles and validates a [`ContentNegotiationConfig`] into an immutable runtime engine.
+    ///
+    /// # Arguments
+    ///
+    /// - `ContentNegotiationConfig` - User negotiation configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, NegotiationError>` - Compiled engine or configuration error.
+    pub fn compile(config: ContentNegotiationConfig) -> Result<Self, NegotiationError> {
+        let mut profiles: Vec<CompiledProfile> = Vec::new();
+        let mut exact_map: HashMapXxHash3_64<String, usize> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut prefix_nodes: Vec<PrefixTrieNode> = vec![PrefixTrieNode::default()];
+        let mut seen_prefixes: HashMapXxHash3_64<String, ()> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let reject_ct: String = config.get_reject_content_type().clone();
+        let reject_body: Vec<u8> = config.get_reject_body().as_bytes().to_vec();
+        for profile in config.get_exact_profiles() {
+            let norm: String = normalize_route_path(profile.get_path())?;
+            if exact_map.contains_key(&norm) {
+                return Err(NegotiationError::DuplicatePath(norm));
+            }
+            let compiled: CompiledProfile =
+                CompiledProfile::compile(profile, &reject_ct, &reject_body)?;
+            let idx: usize = profiles.len();
+            profiles.push(compiled);
+            exact_map.insert(norm, idx);
+        }
+        let mut has_prefixes: bool = false;
+        for profile in config.get_prefix_profiles() {
+            let norm: String = normalize_route_path(profile.get_path())?;
+            if seen_prefixes.insert(norm.clone(), ()).is_some() {
+                return Err(NegotiationError::DuplicatePath(norm));
+            }
+            let compiled: CompiledProfile =
+                CompiledProfile::compile(profile, &reject_ct, &reject_body)?;
+            let idx: usize = profiles.len();
+            profiles.push(compiled);
+            insert_prefix_trie(&mut prefix_nodes, &norm, idx);
+            has_prefixes = true;
+        }
+        let default_profile_idx: Option<usize> = match config.try_get_default_profile() {
+            Some(profile) => {
+                let compiled: CompiledProfile =
+                    CompiledProfile::compile(profile, &reject_ct, &reject_body)?;
+                let idx: usize = profiles.len();
+                profiles.push(compiled);
+                Some(idx)
+            }
+            None => None,
+        };
+        let telemetry: Box<[NegotiationTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
+            Box::new(from_fn(|_: usize| NegotiationTelemetryStripe::default()));
+        Ok(Self {
+            inner: Arc::new(ContentNegotiationEngineInner {
+                mode: config.get_mode(),
+                profiles,
+                exact_map,
+                prefix_nodes,
+                has_prefixes,
+                default_profile_idx,
+                max_header_tokens: config.get_max_header_tokens().max(1),
+                max_header_bytes: config.get_max_header_bytes().max(1),
+                reject_body,
+                reject_content_type: reject_ct,
+                telemetry,
+            }),
+        })
+    }
+
+    /// Resolves the matching [`CompiledProfile`] index for `path` (exact > longest prefix > default).
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Matched profile index, if any.
+    #[inline(always)]
+    fn resolve_profile_idx(&self, path: &str) -> Option<usize> {
+        let Self { inner } = self;
+        let normalized: &str = if path.len() > 1 {
+            path.trim_end_matches('/')
+        } else {
+            path
+        };
+        if let Some(&idx) = inner.exact_map.get(normalized) {
+            return Some(idx);
+        }
+        if inner.has_prefixes
+            && let Some(idx) = lookup_prefix_trie(&inner.prefix_nodes, normalized)
+        {
+            return Some(idx);
+        }
+        inner.default_profile_idx
+    }
+
+    /// Evaluates proactive content negotiation for `ctx`, storing [`NegotiationResult`] on match.
+    ///
+    /// Returns `Ok(Status::Continue)` when allowed or `Err(Option<Vec<u8>>)` on `406 Not Acceptable`,
+    /// carrying frozen HTTP/1.1 wire bytes when the connection speaks HTTP/1.x or `None` when
+    /// the structured `Response` was populated for HTTP/2 or HTTP/3.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, Option<Vec<u8>>>` - Pipeline continuation or `406` rejection payload.
+    pub fn evaluate_context(&self, ctx: &mut Context) -> Result<Status, Option<Vec<u8>>> {
+        let Self { inner } = self;
+        let stripe: &NegotiationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+        stripe.requests_total.fetch_add(1, Ordering::Relaxed);
+        let request: &Request = ctx.get_request();
+        let Some(profile_idx) = self.resolve_profile_idx(request.get_path()) else {
+            stripe.bypassed_total.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        };
+        let profile: &CompiledProfile = &inner.profiles[profile_idx];
+        let method_bit: u16 = method_to_bit(request.get_method());
+        if (profile.allowed_methods & method_bit) == 0 {
+            stripe.bypassed_total.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        }
+        let mut result: NegotiationResult = NegotiationResult {
+            media_type: None,
+            media_quality: 0,
+            language: None,
+            language_quality: 0,
+            encoding: None,
+            encoding_quality: 0,
+            charset: None,
+            charset_quality: 0,
+            vary_mask: profile.vary_mask,
+            used_fallback: false,
+            vary_header: profile.vary_header.clone(),
+            set_content_type: profile.set_content_type,
+            set_content_language: profile.set_content_language,
+        };
+        let mut any_invalid: bool = false;
+        let mut any_failed: bool = false;
+        if !profile.media_types.is_empty() {
+            let hdr: Option<String> = request.try_get_header_back(ACCEPT);
+            match negotiate_media(
+                hdr.as_deref(),
+                &profile.media_types,
+                inner.max_header_tokens,
+                inner.max_header_bytes,
+            ) {
+                Ok(Some((idx, q))) => {
+                    result.media_type = Some(profile.media_types[idx].canonical.clone());
+                    result.media_quality = q;
+                }
+                Ok(None) => {
+                    any_failed = true;
+                }
+                Err(()) => {
+                    any_invalid = true;
+                    any_failed = true;
+                }
+            }
+        }
+        if !profile.languages.is_empty() {
+            let hdr: Option<String> = request.try_get_header_back(ACCEPT_LANGUAGE);
+            match negotiate_language(
+                hdr.as_deref(),
+                &profile.languages,
+                inner.max_header_tokens,
+                inner.max_header_bytes,
+            ) {
+                Ok(Some((idx, q))) => {
+                    result.language = Some(profile.languages[idx].canonical.clone());
+                    result.language_quality = q;
+                }
+                Ok(None) => {
+                    any_failed = true;
+                }
+                Err(()) => {
+                    any_invalid = true;
+                    any_failed = true;
+                }
+            }
+        }
+        if !profile.encodings.is_empty() {
+            let hdr: Option<String> = request.try_get_header_back(ACCEPT_ENCODING);
+            match negotiate_token(
+                hdr.as_deref(),
+                &profile.encodings,
+                inner.max_header_tokens,
+                inner.max_header_bytes,
+                true,
+            ) {
+                Ok(Some((idx, q))) => {
+                    result.encoding = Some(profile.encodings[idx].canonical.clone());
+                    result.encoding_quality = q;
+                }
+                Ok(None) => {
+                    any_failed = true;
+                }
+                Err(()) => {
+                    any_invalid = true;
+                    any_failed = true;
+                }
+            }
+        }
+        if !profile.charsets.is_empty() {
+            let hdr: Option<String> = request.try_get_header_back(ACCEPT_CHARSET);
+            match negotiate_token(
+                hdr.as_deref(),
+                &profile.charsets,
+                inner.max_header_tokens,
+                inner.max_header_bytes,
+                false,
+            ) {
+                Ok(Some((idx, q))) => {
+                    result.charset = Some(profile.charsets[idx].canonical.clone());
+                    result.charset_quality = q;
+                }
+                Ok(None) => {
+                    any_failed = true;
+                }
+                Err(()) => {
+                    any_invalid = true;
+                    any_failed = true;
+                }
+            }
+        }
+        if any_invalid {
+            stripe.invalid_header_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if !any_failed {
+            stripe.matched_total.fetch_add(1, Ordering::Relaxed);
+            ctx.set_attribute(NEGOTIATION_ATTR_KEY, result);
+            return Ok(Status::Continue);
+        }
+        match inner.mode {
+            NegotiationMode::FallbackDefault => {
+                if !profile.media_types.is_empty() && result.media_type.is_none() {
+                    result.media_type = Some(profile.media_types[0].canonical.clone());
+                    result.media_quality = MAX_QUALITY_VALUE;
+                }
+                if !profile.languages.is_empty() && result.language.is_none() {
+                    result.language = Some(profile.languages[0].canonical.clone());
+                    result.language_quality = MAX_QUALITY_VALUE;
+                }
+                if !profile.encodings.is_empty() && result.encoding.is_none() {
+                    result.encoding = Some(profile.encodings[0].canonical.clone());
+                    result.encoding_quality = MAX_QUALITY_VALUE;
+                }
+                if !profile.charsets.is_empty() && result.charset.is_none() {
+                    result.charset = Some(profile.charsets[0].canonical.clone());
+                    result.charset_quality = MAX_QUALITY_VALUE;
+                }
+                result.used_fallback = true;
+                stripe.fallback_total.fetch_add(1, Ordering::Relaxed);
+                ctx.set_attribute(NEGOTIATION_ATTR_KEY, result);
+                Ok(Status::Continue)
+            }
+            NegotiationMode::Monitor => {
+                stripe.rejected_406_total.fetch_add(1, Ordering::Relaxed);
+                ctx.set_attribute(NEGOTIATION_ATTR_KEY, result);
+                Ok(Status::Continue)
+            }
+            NegotiationMode::Enforce => {
+                stripe.rejected_406_total.fetch_add(1, Ordering::Relaxed);
+                let is_head: bool = request.get_method().is_head();
+                let is_http1: bool = matches!(
+                    request.get_version(),
+                    HttpVersion::Http1_1 | HttpVersion::Http1_0
+                );
+                if is_http1 {
+                    let wire: Vec<u8> = if is_head {
+                        profile.wire_406_head.clone()
+                    } else {
+                        profile.wire_406_full.clone()
+                    };
+                    return Err(Some(wire));
+                }
+                let response: &mut Response = ctx.get_mut_response();
+                response.set_status_code(HttpStatus::NotAcceptable.code());
+                response.set_header(CONTENT_TYPE, inner.reject_content_type.clone());
+                if let Some(vary_val) = profile.vary_header.as_deref() {
+                    merge_response_vary(response, profile.vary_mask, vary_val);
+                }
+                if !is_head {
+                    response.set_body(inner.reject_body.clone());
+                }
+                Err(None)
+            }
+        }
+    }
+
+    /// Merges negotiated `Vary` and optional representation headers onto the outgoing [`Response`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    pub fn apply_response_headers(&self, ctx: &mut Context) {
+        let Some(result) = ctx.try_get_attribute::<NegotiationResult, _>(NEGOTIATION_ATTR_KEY)
+        else {
+            return;
+        };
+        let Self { inner } = self;
+        let response: &mut Response = ctx.get_mut_response();
+        let mut modified: bool = false;
+        if let Some(vary_val) = result.try_get_vary_header() {
+            merge_response_vary(response, result.get_vary_mask(), vary_val);
+            modified = true;
+        }
+        if result.get_set_content_type()
+            && let Some(media) = result.try_get_media_type()
+            && response.try_get_header_back(CONTENT_TYPE).is_none()
+        {
+            response.set_header(CONTENT_TYPE, media);
+            modified = true;
+        }
+        if result.get_set_content_language()
+            && let Some(lang) = result.try_get_language()
+            && response.try_get_header_back(CONTENT_LANGUAGE).is_none()
+        {
+            response.set_header(CONTENT_LANGUAGE, lang);
+            modified = true;
+        }
+        if modified {
+            let stripe: &NegotiationTelemetryStripe = &inner.telemetry[current_stripe_idx()];
+            stripe.vary_injected_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Aggregates all 32 atomic telemetry stripes into a [`ContentNegotiationMetricsSnapshot`].
+    ///
+    /// # Returns
+    ///
+    /// - `ContentNegotiationMetricsSnapshot` - Aggregated telemetry counts.
+    pub fn metrics(&self) -> ContentNegotiationMetricsSnapshot {
+        let Self { inner } = self;
+        let mut snap: ContentNegotiationMetricsSnapshot =
+            ContentNegotiationMetricsSnapshot::default();
+        for stripe in inner.telemetry.iter() {
+            snap.requests_total += stripe.requests_total.load(Ordering::Relaxed);
+            snap.matched_total += stripe.matched_total.load(Ordering::Relaxed);
+            snap.fallback_total += stripe.fallback_total.load(Ordering::Relaxed);
+            snap.rejected_406_total += stripe.rejected_406_total.load(Ordering::Relaxed);
+            snap.bypassed_total += stripe.bypassed_total.load(Ordering::Relaxed);
+            snap.invalid_header_total += stripe.invalid_header_total.load(Ordering::Relaxed);
+            snap.vary_injected_total += stripe.vary_injected_total.load(Ordering::Relaxed);
+        }
+        snap
+    }
+
+    /// Resets every atomic telemetry stripe to zero.
+    pub fn reset_metrics(&self) {
+        let Self { inner } = self;
+        for stripe in inner.telemetry.iter() {
+            stripe.requests_total.store(0, Ordering::Relaxed);
+            stripe.matched_total.store(0, Ordering::Relaxed);
+            stripe.fallback_total.store(0, Ordering::Relaxed);
+            stripe.rejected_406_total.store(0, Ordering::Relaxed);
+            stripe.bypassed_total.store(0, Ordering::Relaxed);
+            stripe.invalid_header_total.store(0, Ordering::Relaxed);
+            stripe.vary_injected_total.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Inherent implementation of [`ContentNegotiationPlugin`].
+impl ContentNegotiationPlugin {
+    /// Compiles and installs the global [`ContentNegotiationEngine`] once before server startup.
+    ///
+    /// # Arguments
+    ///
+    /// - `ContentNegotiationConfig` - Negotiation configuration to compile and install.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<(), NegotiationError>` - `Ok(())` on first valid install, or an error.
+    pub fn init(config: ContentNegotiationConfig) -> Result<(), NegotiationError> {
+        let engine: ContentNegotiationEngine = ContentNegotiationEngine::compile(config)?;
+        CONTENT_NEGOTIATION_ENGINE
+            .set(engine)
+            .map_err(|_: ContentNegotiationEngine| NegotiationError::AlreadyInitialized)
+    }
+
+    /// Reports whether the global content negotiation engine has been initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` after a successful [`Self::init`] call.
+    pub fn is_initialized() -> bool {
+        CONTENT_NEGOTIATION_ENGINE.get().is_some()
+    }
+
+    /// Returns a cloned handle to the global [`ContentNegotiationEngine`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<ContentNegotiationEngine>` - Installed engine handle, or `None`.
+    pub fn engine() -> Option<ContentNegotiationEngine> {
+        CONTENT_NEGOTIATION_ENGINE.get().cloned()
+    }
+
+    /// Reads the negotiated [`NegotiationResult`] attached to `ctx` by the request middleware.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active request context inside a downstream handler.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<NegotiationResult>` - Negotiated representation metadata, if present.
+    pub fn get_result(ctx: &Context) -> Option<NegotiationResult> {
+        ctx.try_get_attribute::<NegotiationResult, _>(NEGOTIATION_ATTR_KEY)
+    }
+
+    /// Returns aggregated global telemetry, or zeroed defaults when uninitialized.
+    ///
+    /// # Returns
+    ///
+    /// - `ContentNegotiationMetricsSnapshot` - Aggregated global metrics.
+    pub fn metrics() -> ContentNegotiationMetricsSnapshot {
+        CONTENT_NEGOTIATION_ENGINE.get().map_or_else(
+            ContentNegotiationMetricsSnapshot::default,
+            ContentNegotiationEngine::metrics,
+        )
+    }
+
+    /// Resets global telemetry counters when initialized.
+    pub fn reset_metrics() {
+        if let Some(engine) = CONTENT_NEGOTIATION_ENGINE.get() {
+            engine.reset_metrics();
+        }
+    }
+}
+
+/// Implements [`ServerHook`] for [`ContentNegotiationRequestHook`].
+impl ServerHook for ContentNegotiationRequestHook {
+    /// Evaluates content negotiation synchronously when no async HTTP/1.x `406` wire write is needed.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Synchronous continuation/rejection, or `None` to flush HTTP/1.x `406` asynchronously.
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(engine) = CONTENT_NEGOTIATION_ENGINE.get() else {
+            return Some(Status::Continue);
+        };
+        match engine.evaluate_context(ctx) {
+            Ok(status) => Some(status),
+            Err(None) => Some(Status::Reject),
+            Err(Some(wire)) => {
+                ctx.set_attribute(PENDING_406_ATTR_KEY, wire);
+                None
+            }
+        }
+    }
+
+    /// Constructs the request hook, consuming any pending HTTP/1.x `406` wire bytes staged by `try_handle_sync`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed request hook.
+    async fn new(_stream: &mut Stream, ctx: &mut Context) -> Self {
+        if let Some(wire) = ctx.try_get_attribute::<Vec<u8>, _>(PENDING_406_ATTR_KEY) {
+            ctx.remove_attribute(PENDING_406_ATTR_KEY);
+            return Self {
+                reject_wire: Some(wire),
+            };
+        }
+        let Some(engine) = CONTENT_NEGOTIATION_ENGINE.get() else {
+            return Self { reject_wire: None };
+        };
+        match engine.evaluate_context(ctx) {
+            Err(Some(wire)) => Self {
+                reject_wire: Some(wire),
+            },
+            _ => Self { reject_wire: None },
+        }
+    }
+
+    /// Writes a prebuilt HTTP/1.x `406 Not Acceptable` response and rejects the pipeline when needed.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Constructed request hook.
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` when `406` was emitted, otherwise `Status::Continue`.
+    async fn handle(self, stream: &mut Stream, _ctx: &mut Context) -> Status {
+        let Self { reject_wire } = self;
+        let Some(wire) = reject_wire else {
+            return Status::Continue;
+        };
+        let _: Result<(), ResponseError> = stream.try_send(wire).await;
+        let _: Result<(), ResponseError> = stream.try_flush().await;
+        Status::Reject
+    }
+}
+
+/// Implements [`ServerHook`] for [`ContentNegotiationResponseHook`].
+impl ServerHook for ContentNegotiationResponseHook {
+    /// Merges negotiated `Vary` and optional representation headers synchronously with zero future overhead.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if let Some(engine) = CONTENT_NEGOTIATION_ENGINE.get() {
+            engine.apply_response_headers(ctx);
+        }
+        Some(Status::Continue)
+    }
+
+    /// Constructs the response hook.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed response hook.
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    /// Applies negotiated response headers on the async fallback path.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Constructed response hook.
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    async fn handle(self, _stream: &mut Stream, ctx: &mut Context) -> Status {
+        if let Some(engine) = CONTENT_NEGOTIATION_ENGINE.get() {
+            engine.apply_response_headers(ctx);
+        }
+        Status::Continue
+    }
+}

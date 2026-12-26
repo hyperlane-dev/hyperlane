@@ -15,7 +15,6 @@ exclude.workspace = true
 [dependencies]
 http-type = { workspace = true }
 
-h2 = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 quinn = { workspace = true }
@@ -31,6 +30,7 @@ lombok-macros = { workspace = true }
 rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
+h2 = { workspace = true }
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
 tokio-rustls = { workspace = true }

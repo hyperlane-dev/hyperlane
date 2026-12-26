@@ -20,6 +20,23 @@ pub(crate) fn take_tls_buffer(size: usize) -> Vec<u8> {
     })
 }
 
+/// Takes an empty pooled TLS buffer preserving worker-pool capacity without zero-filling.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - An empty reusable byte buffer.
+#[inline(always)]
+pub(crate) fn take_tls_buffer_empty() -> Vec<u8> {
+    TLS_BUFFER_POOL.with(|pool: &RefCell<Vec<Vec<u8>>>| {
+        let mut buf: Vec<u8> = pool
+            .borrow_mut()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(TLS_RECORD_BUFFER_SIZE));
+        buf.clear();
+        buf
+    })
+}
+
 /// Returns a TLS record buffer to the worker-local pool if within size limits.
 ///
 /// # Arguments

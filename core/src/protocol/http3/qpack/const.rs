@@ -42,6 +42,27 @@ pub(crate) const QPACK_STATIC_METHOD_POST: u8 = 0xD4;
 /// QPACK single-byte static index encoding for `:scheme https` (index 23).
 pub(crate) const QPACK_STATIC_SCHEME_HTTPS: u8 = 0xD7;
 
+/// QPACK single-byte static index encoding for `content-type: text/html; charset=utf-8` (index 52).
+pub(crate) const QPACK_STATIC_CT_HTML: u8 = 0xC0 | 52;
+
+/// QPACK single-byte static index encoding for `content-type: text/plain` (index 53).
+pub(crate) const QPACK_STATIC_CT_PLAIN: u8 = 0xC0 | 53;
+
+/// QPACK single-byte static index encoding for `content-type: text/plain;charset=utf-8` (index 54).
+pub(crate) const QPACK_STATIC_CT_PLAIN_UTF8: u8 = 0xC0 | 54;
+
+/// QPACK single-byte static index encoding for `content-type: application/json` (index 46).
+pub(crate) const QPACK_STATIC_CT_JSON: u8 = 0xC0 | 46;
+
+/// Pre-serialized HTTP/3 `HEADERS` frame for a `200 OK` zero-body `text/html; charset=utf-8` response.
+pub(crate) const H3_STATIC_200_ZERO_HTML: &[u8] = &[0x01, 0x05, 0x00, 0x00, 0xD9, 0xC4, 0xF4];
+
+/// Pre-serialized HTTP/3 `HEADERS` frame for a `200 OK` zero-body `text/plain` response.
+pub(crate) const H3_STATIC_200_ZERO_PLAIN: &[u8] = &[0x01, 0x05, 0x00, 0x00, 0xD9, 0xC4, 0xF5];
+
+/// Pre-serialized HTTP/3 `HEADERS` frame for a `200 OK` zero-body `application/json` response.
+pub(crate) const H3_STATIC_200_ZERO_JSON: &[u8] = &[0x01, 0x05, 0x00, 0x00, 0xD9, 0xC4, 0xEE];
+
 /// QPACK match key for the content type field.
 pub(crate) const QPACK_CONTENT_TYPE_NAME: &[u8] = CONTENT_TYPE.as_bytes();
 

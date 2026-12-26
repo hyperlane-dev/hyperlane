@@ -536,48 +536,6 @@ pub(crate) fn configure_socket(stream: &TcpStream, server: &Server) {
     }
 }
 
-/// Builds the HTTP/2 server handshake builder with tuned flow-control windows and DoS bounds.
-///
-/// # Arguments
-///
-/// - `&RequestConfig` - Request limits used to derive `SETTINGS_MAX_HEADER_LIST_SIZE`.
-///
-/// # Returns
-///
-/// - `Builder` - The configured HTTP/2 server handshake builder.
-pub(crate) fn h2_server_builder(request_config: &RequestConfig) -> Builder {
-    let max_header_count: usize = request_config.get_max_header_count();
-    let max_header_key_size: usize = request_config.get_max_header_key_size();
-    let max_header_value_size: usize = request_config.get_max_header_value_size();
-    let is_low_security: bool = max_header_count == DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
-        || max_header_key_size == DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
-        || max_header_value_size == DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE;
-    let max_header_list_size: u32 = if is_low_security {
-        H2_MAX_HEADER_LIST_SIZE_CAP
-    } else {
-        let per_header: usize = max_header_key_size
-            .saturating_add(max_header_value_size)
-            .saturating_add(32);
-        let budget: usize = max_header_count
-            .saturating_mul(per_header)
-            .saturating_add(request_config.get_max_path_size());
-        u32::try_from(budget)
-            .unwrap_or(H2_MAX_HEADER_LIST_SIZE_CAP)
-            .clamp(H2_MIN_MAX_HEADER_LIST_SIZE, H2_MAX_HEADER_LIST_SIZE_CAP)
-    };
-    let mut builder: Builder = Builder::new();
-    builder
-        .initial_window_size(H2_INITIAL_STREAM_WINDOW_SIZE)
-        .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_SIZE)
-        .max_frame_size(H2_MAX_FRAME_SIZE)
-        .max_send_buffer_size(H2_MAX_SEND_BUFFER_SIZE)
-        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
-        .max_header_list_size(max_header_list_size)
-        .max_concurrent_reset_streams(H2_MAX_CONCURRENT_RESET_STREAMS)
-        .max_pending_accept_reset_streams(H2_MAX_PENDING_ACCEPT_RESET_STREAMS);
-    builder
-}
-
 /// Serves a plaintext connection, selecting the protocol it speaks.
 ///
 /// # Arguments
@@ -598,15 +556,13 @@ pub(crate) async fn serve_plain_tcp(
 ) {
     match env.shared.protocol {
         ServerProtocol::Http2 => {
-            let handshake: Result<ConnectionH2<TcpStream>, String> = bounded_handshake(
+            let handshake: Result<H2Connection<TcpStream>, String> = bounded_handshake(
                 env.shared.request_config,
-                h2_server_builder(&env.shared.request_config).handshake(stream),
+                handshake_h2(stream, &env.shared.request_config),
             )
             .await
             .map_err(|_: Elapsed| H2_HANDSHAKE_TIMEOUT.to_owned())
-            .and_then(|connection: Result<_, h2::Error>| {
-                connection.map_err(|error: h2::Error| error.to_string())
-            });
+            .and_then(|connection: Result<H2Connection<TcpStream>, String>| connection);
             serve_h2_connection(env, peers, handshake, shutdown_receiver).await;
         }
         _ => {
@@ -639,16 +595,13 @@ pub(crate) async fn serve_tls_stream(
 ) {
     match env.shared.protocol {
         ServerProtocol::Http2 => {
-            let session: TlsTransport = transport;
-            let handshake: Result<ConnectionH2<TlsTransport>, String> = bounded_handshake(
+            let handshake: Result<H2Connection<TlsTransport>, String> = bounded_handshake(
                 env.shared.request_config,
-                h2_server_builder(&env.shared.request_config).handshake(session),
+                handshake_h2(transport, &env.shared.request_config),
             )
             .await
             .map_err(|_: Elapsed| H2_HANDSHAKE_TIMEOUT.to_owned())
-            .and_then(|connection: Result<_, h2::Error>| {
-                connection.map_err(|error: h2::Error| error.to_string())
-            });
+            .and_then(|connection: Result<H2Connection<TlsTransport>, String>| connection);
             serve_h2_connection(env, peers, handshake, shutdown_receiver).await;
         }
         _ => {

@@ -5,7 +5,7 @@ use super::*;
 /// # Returns
 ///
 /// - `&'static [[u16; 256]]` - The flat table slice rooted at index `0`.
-fn huffman_tables() -> &'static [[u16; 256]] {
+pub(crate) fn huffman_tables() -> &'static [[u16; 256]] {
     HUFFMAN_DECODE_TABLES
         .get_or_init(build_huffman_tables)
         .as_slice()
@@ -119,7 +119,7 @@ pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), Requ
 ///
 /// - `Result<(), RequestError>` - `Ok(())` on valid Huffman input, or bad request.
 #[inline(always)]
-fn decode_huffman_with_tables(
+pub(crate) fn decode_huffman_with_tables(
     input: &[u8],
     out: &mut Vec<u8>,
     tables: &[[u16; 256]],
@@ -304,7 +304,7 @@ pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) {
 ///
 /// - `Result<(u64, usize), RequestError>` - The decoded integer and bytes consumed.
 #[inline(always)]
-fn decode_prefix_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), RequestError> {
+pub(crate) fn decode_prefix_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), RequestError> {
     let first: u8 = *buf
         .first()
         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
@@ -343,7 +343,7 @@ fn decode_prefix_int(buf: &[u8], prefix_bits: u8) -> Result<(u64, usize), Reques
 /// - `u64` - The integer value to encode.
 /// - `&mut Vec<u8>` - The destination buffer.
 #[inline(always)]
-fn encode_prefix_int(flags: u8, prefix_bits: u8, mut val: u64, out: &mut Vec<u8>) {
+pub(crate) fn encode_prefix_int(flags: u8, prefix_bits: u8, mut val: u64, out: &mut Vec<u8>) {
     let max_prefix: u64 = (1u64 << prefix_bits) - 1;
     if val < max_prefix {
         out.push(flags | (val as u8));
@@ -410,7 +410,7 @@ fn decode_qpack_string<'a>(
 ///
 /// - `Result<&str, RequestError>` - The validated lowercase field name.
 #[inline(always)]
-fn validate_h3_header_name(bytes: &[u8]) -> Result<&str, RequestError> {
+pub(crate) fn validate_h3_header_name(bytes: &[u8]) -> Result<&str, RequestError> {
     if bytes.is_empty() {
         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     }
@@ -435,7 +435,7 @@ fn validate_h3_header_name(bytes: &[u8]) -> Result<&str, RequestError> {
 ///
 /// - `Result<&str, RequestError>` - The validated UTF-8 header value.
 #[inline(always)]
-fn validate_h3_header_value(bytes: &[u8]) -> Result<&str, RequestError> {
+pub(crate) fn validate_h3_header_value(bytes: &[u8]) -> Result<&str, RequestError> {
     let len: usize = bytes.len();
     let mut idx: usize = 0;
     while idx + 8 <= len {
@@ -1290,7 +1290,7 @@ fn encode_qpack_status(status_code: usize, out: &mut Vec<u8>) {
 ///
 /// - `bool` - `true` when every byte is a legal HTTP token character.
 #[inline(always)]
-fn is_valid_response_header_name(bytes: &[u8]) -> bool {
+pub(crate) fn is_valid_response_header_name(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(|byte: &u8| H3_TOKEN_TABLE[*byte as usize])
 }
 
@@ -1304,7 +1304,7 @@ fn is_valid_response_header_name(bytes: &[u8]) -> bool {
 ///
 /// - `bool` - `true` when every byte is visible ASCII, space, HTAB, or obs-text (`>= 0x80`).
 #[inline(always)]
-fn is_valid_response_header_value(bytes: &[u8]) -> bool {
+pub(crate) fn is_valid_response_header_value(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .all(|&byte: &u8| byte >= 0x20 && byte != 0x7f || byte == b'\t')
@@ -1320,7 +1320,7 @@ fn is_valid_response_header_value(bytes: &[u8]) -> bool {
 ///
 /// - `bool` - `true` when the header must be stripped.
 #[inline(always)]
-fn is_hop_by_hop_h3_header(name: &str) -> bool {
+pub(crate) fn is_hop_by_hop_h3_header(name: &str) -> bool {
     name.eq_ignore_ascii_case(CONNECTION)
         || name.eq_ignore_ascii_case(KEEP_ALIVE)
         || name.eq_ignore_ascii_case(PROXY_CONNECTION)
