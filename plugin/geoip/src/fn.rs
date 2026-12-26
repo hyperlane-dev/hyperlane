@@ -1,0 +1,1099 @@
+use super::*;
+
+/// Canonicalizes an [`IpAddr`], converting IPv4-mapped IPv6 (`::ffff:a.b.c.d`) into IPv4.
+///
+/// # Arguments
+///
+/// - `IpAddr` - Raw client or proxy IP address.
+///
+/// # Returns
+///
+/// - `IpAddr` - Canonicalized IPv4 or IPv6 address.
+#[inline(always)]
+pub(crate) fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Computes the bit index (`0..676`) for an uppercase ISO-3166-1 alpha-2 country code.
+///
+/// # Arguments
+///
+/// - `[u8; 2]` - Two-byte uppercase country code.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Bit index in `0..676`, or `None` if either byte is not `A..=Z`.
+#[inline(always)]
+pub(crate) fn country_bit_index(code: [u8; 2]) -> Option<usize> {
+    if !code[0].is_ascii_uppercase() || !code[1].is_ascii_uppercase() {
+        return None;
+    }
+    let hi: usize = (code[0] - BYTE_UPPER_A) as usize;
+    let lo: usize = (code[1] - BYTE_UPPER_A) as usize;
+    Some(hi * COUNTRY_ALPHABET_LEN + lo)
+}
+
+/// Validates and uppercases a 2-letter ISO-3166-1 alpha-2 country code.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate country code (e.g. `"us"` or `"DE"`).
+///
+/// # Returns
+///
+/// - `Result<[u8; 2], GeoIpError>` - Uppercase two-byte code or validation error.
+pub(crate) fn parse_country_code(raw: &str) -> Result<[u8; 2], GeoIpError> {
+    let bytes: &[u8] = raw.as_bytes();
+    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || !bytes[1].is_ascii_alphabetic() {
+        return Err(GeoIpError::InvalidCountryCode(raw.to_owned()));
+    }
+    Ok([bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()])
+}
+
+/// Maps an uppercase two-byte continent code to its [`CONTINENT_MASK_*`](crate) bit.
+///
+/// # Arguments
+///
+/// - `[u8; 2]` - Two-byte uppercase continent code (`[0, 0]` for unknown).
+///
+/// # Returns
+///
+/// - `u8` - Single continent mask bit, or `0` when unrecognized.
+#[inline(always)]
+pub(crate) fn continent_mask_for_code(code: [u8; 2]) -> u8 {
+    match code {
+        CONTINENT_CODE_AF => CONTINENT_MASK_AF,
+        CONTINENT_CODE_AN => CONTINENT_MASK_AN,
+        CONTINENT_CODE_AS => CONTINENT_MASK_AS,
+        CONTINENT_CODE_EU => CONTINENT_MASK_EU,
+        CONTINENT_CODE_NA => CONTINENT_MASK_NA,
+        CONTINENT_CODE_OC => CONTINENT_MASK_OC,
+        CONTINENT_CODE_SA => CONTINENT_MASK_SA,
+        [0, 0] => CONTINENT_MASK_UNKNOWN,
+        _ => CONTINENT_MASK_NONE,
+    }
+}
+
+/// Validates and uppercases a two-letter continent code (`AF`, `AN`, `AS`, `EU`, `NA`, `OC`, `SA`).
+///
+/// # Arguments
+///
+/// - `&str` - Candidate continent code.
+///
+/// # Returns
+///
+/// - `Result<[u8; 2], GeoIpError>` - Uppercase two-byte continent code or error.
+pub(crate) fn parse_continent_code(raw: &str) -> Result<[u8; 2], GeoIpError> {
+    let bytes: &[u8] = raw.as_bytes();
+    if bytes.len() != 2 {
+        return Err(GeoIpError::InvalidContinentCode(raw.to_owned()));
+    }
+    let upper: [u8; 2] = [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()];
+    let mask: u8 = continent_mask_for_code(upper);
+    if mask == CONTINENT_MASK_NONE || mask == CONTINENT_MASK_UNKNOWN {
+        return Err(GeoIpError::InvalidContinentCode(raw.to_owned()));
+    }
+    Ok(upper)
+}
+
+/// Maps an HTTP [`Method`] to its single-bit [`METHOD_MASK_*`](crate) flag.
+///
+/// # Arguments
+///
+/// - `&Method` - Incoming HTTP request method.
+///
+/// # Returns
+///
+/// - `u16` - Single-bit method flag.
+#[inline(always)]
+pub(crate) fn method_bit(method: &Method) -> u16 {
+    match method {
+        Method::Get => METHOD_MASK_GET,
+        Method::Post => METHOD_MASK_POST,
+        Method::Put => METHOD_MASK_PUT,
+        Method::Delete => METHOD_MASK_DELETE,
+        Method::Patch => METHOD_MASK_PATCH,
+        Method::Head => METHOD_MASK_HEAD,
+        Method::Options => METHOD_MASK_OPTIONS,
+        Method::Connect => METHOD_MASK_CONNECT,
+        Method::Trace => METHOD_MASK_TRACE,
+        Method::Unknown(_) => METHOD_MASK_OTHER,
+    }
+}
+
+/// Checks whether a single byte is a valid RFC 9110 HTTP token byte.
+///
+/// # Arguments
+///
+/// - `u8` - Byte to inspect.
+///
+/// # Returns
+///
+/// - `bool` - `true` when permitted inside an HTTP header name.
+#[inline(always)]
+pub(crate) fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || HTTP_TOKEN_EXTRA_BYTES.contains(&byte)
+}
+
+/// Validates an HTTP header name against RFC 9110 token syntax.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when non-empty and all bytes are valid HTTP token characters.
+pub(crate) fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_http_token_byte)
+}
+
+/// Validates that all bytes are printable ASCII (`0x20..=0x7E`) or HTAB (`0x09`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate HTTP header value bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when free of control bytes, CR/LF, DEL, and non-ASCII octets.
+#[inline(always)]
+pub(crate) fn is_valid_header_value_bytes(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            // SAFETY: NEON is always available on aarch64 and `idx + 16 <= len`.
+            unsafe {
+                let lo: uint8x16_t = vdupq_n_u8(0x20);
+                let hi: uint8x16_t = vdupq_n_u8(0x7E);
+                let tab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(bytes.as_ptr().add(idx));
+                    let ge_lo: uint8x16_t = vcgeq_u8(chunk, lo);
+                    let le_hi: uint8x16_t = vcleq_u8(chunk, hi);
+                    let is_tab: uint8x16_t = vceqq_u8(chunk, tab);
+                    let in_range: uint8x16_t = vorrq_u8(vandq_u8(ge_lo, le_hi), is_tab);
+                    if vminvq_u8(in_range) == 0 {
+                        return false;
+                    }
+                    idx += 16;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 16 {
+            // SAFETY: SSE2 is baseline on x86_64 and `idx + 16 <= len`.
+            unsafe {
+                let lo_minus: __m128i = _mm_set1_epi8(0x1F);
+                let hi_plus: __m128i = _mm_set1_epi8(0x7F);
+                let tab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(bytes.as_ptr().add(idx).cast::<__m128i>());
+                    let gt_lo: __m128i = _mm_cmpgt_epi8(chunk, lo_minus);
+                    let lt_hi: __m128i = _mm_cmplt_epi8(chunk, hi_plus);
+                    let is_tab: __m128i = _mm_cmpeq_epi8(chunk, tab);
+                    let valid: __m128i = _mm_or_si128(_mm_and_si128(gt_lo, lt_hi), is_tab);
+                    if _mm_movemask_epi8(valid) != 0xFFFF {
+                        return false;
+                    }
+                    idx += 16;
+                }
+            }
+        }
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if !((0x20..=0x7E).contains(&byte) || byte == BYTE_TAB) {
+            return false;
+        }
+        idx += 1;
+    }
+    true
+}
+
+/// Validates and normalizes a configured route path or prefix.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate route path (must start with `/`).
+///
+/// # Returns
+///
+/// - `Result<String, GeoIpError>` - Normalized path with trailing slashes stripped (except `/`).
+pub(crate) fn normalize_route_path(raw: &str) -> Result<String, GeoIpError> {
+    if !raw.starts_with('/') || raw.bytes().any(|b: u8| b <= 0x20 || b >= 0x7F) {
+        return Err(GeoIpError::InvalidPath(raw.to_owned()));
+    }
+    let trimmed: &str = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok(ROOT_PATH.to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+/// Tests whether `path` matches a normalized segment-bounded `prefix`.
+///
+/// # Arguments
+///
+/// - `&str` - Normalized prefix (e.g. `"/api"` or `"/"`).
+/// - `&str` - Incoming request path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `prefix` or starts with `prefix` followed by `/`.
+#[inline(always)]
+pub(crate) fn prefix_matches_path(prefix: &str, path: &str) -> bool {
+    if prefix == ROOT_PATH {
+        return true;
+    }
+    if path.len() < prefix.len() || !path.as_bytes().starts_with(prefix.as_bytes()) {
+        return false;
+    }
+    path.len() == prefix.len() || path.as_bytes()[prefix.len()] == BYTE_SLASH
+}
+
+/// Computes the canonical IPv4 network mask for `prefix_len` (`0..=32`).
+///
+/// # Arguments
+///
+/// - `u8` - Prefix length in bits.
+///
+/// # Returns
+///
+/// - `u32` - Big-endian bitmask.
+#[inline(always)]
+pub(crate) fn ipv4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (IPV4_MAX_PREFIX - prefix_len)
+    }
+}
+
+/// Computes the canonical IPv6 network mask for `prefix_len` (`0..=128`).
+///
+/// # Arguments
+///
+/// - `u8` - Prefix length in bits.
+///
+/// # Returns
+///
+/// - `u128` - Big-endian bitmask.
+#[inline(always)]
+pub(crate) fn ipv6_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (IPV6_MAX_PREFIX - prefix_len)
+    }
+}
+
+/// Fast zero-allocation dotted-quad IPv4 parser (`a.b.c.d`, rejecting leading zeros and malformed octets).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate ASCII IPv4 bytes.
+///
+/// # Returns
+///
+/// - `Option<Ipv4Addr>` - Parsed IPv4 address, or `None`.
+#[inline(always)]
+pub(crate) fn fast_parse_ipv4(bytes: &[u8]) -> Option<Ipv4Addr> {
+    let len: usize = bytes.len();
+    if !(7..=15).contains(&len) {
+        return None;
+    }
+    let mut octets: [u8; 4] = [0; 4];
+    let mut octet_idx: usize = 0;
+    let mut idx: usize = 0;
+    while idx < len {
+        let start: usize = idx;
+        let mut val: u16 = 0;
+        while idx < len && bytes[idx] != BYTE_DOT {
+            let byte: u8 = bytes[idx];
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            val = val * 10 + u16::from(byte - BYTE_ZERO);
+            if val > 255 {
+                return None;
+            }
+            idx += 1;
+        }
+        let digits: usize = idx - start;
+        if digits == 0 || (digits > 1 && bytes[start] == BYTE_ZERO) {
+            return None;
+        }
+        octets[octet_idx] = val as u8;
+        octet_idx += 1;
+        if idx < len {
+            if octet_idx == 4 {
+                return None;
+            }
+            idx += 1;
+            if idx == len {
+                return None;
+            }
+        }
+    }
+    if octet_idx != 4 {
+        return None;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+/// Parses a single client IP token from forwarding headers (handling quotes, brackets, and optional `:port`).
+///
+/// # Arguments
+///
+/// - `&str` - Raw header element token.
+///
+/// # Returns
+///
+/// - `Option<IpAddr>` - Canonicalized IP address, or `None` when invalid or obfuscated.
+#[inline(always)]
+pub(crate) fn parse_forwarded_ip_token(raw: &str) -> Option<IpAddr> {
+    let trimmed: &str = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(FORWARDED_UNKNOWN)
+        || trimmed.starts_with('_')
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end: usize = rest.find(']')?;
+        let host: &str = &rest[..end];
+        let v6: Ipv6Addr = Ipv6Addr::from_str(host).ok()?;
+        return Some(canonicalize_ip(IpAddr::V6(v6)));
+    }
+    if let Some(v4) = fast_parse_ipv4(trimmed.as_bytes()) {
+        return Some(IpAddr::V4(v4));
+    }
+    if let Some((left, right)) = trimmed.rsplit_once(':')
+        && !left.contains(':')
+        && !right.is_empty()
+        && right.bytes().all(|b: u8| b.is_ascii_digit())
+        && let Some(v4) = fast_parse_ipv4(left.as_bytes())
+    {
+        return Some(IpAddr::V4(v4));
+    }
+    Ipv6Addr::from_str(trimmed)
+        .ok()
+        .map(|v6: Ipv6Addr| canonicalize_ip(IpAddr::V6(v6)))
+}
+
+/// Parses a strict IPv4 or IPv6 CIDR string (`1.2.3.0/24`, `2001:db8::/32`, or bare IP).
+///
+/// # Arguments
+///
+/// - `&str` - CIDR string to parse.
+///
+/// # Returns
+///
+/// - `Result<GeoCidr, GeoIpError>` - Canonicalized CIDR prefix or error.
+pub(crate) fn parse_cidr_str(raw: &str) -> Result<GeoCidr, GeoIpError> {
+    let trimmed: &str = raw.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let prefix: u8 = prefix_part
+            .parse::<u8>()
+            .map_err(|_| GeoIpError::InvalidCidr(raw.to_owned()))?;
+        if let Some(v4) = fast_parse_ipv4(ip_part.as_bytes()) {
+            if prefix > IPV4_MAX_PREFIX {
+                return Err(GeoIpError::InvalidCidr(raw.to_owned()));
+            }
+            let addr: u32 = u32::from(v4) & ipv4_mask(prefix);
+            return Ok(GeoCidr::V4 {
+                addr,
+                prefix_len: prefix,
+            });
+        }
+        let v6: Ipv6Addr =
+            Ipv6Addr::from_str(ip_part).map_err(|_| GeoIpError::InvalidCidr(raw.to_owned()))?;
+        if prefix > IPV6_MAX_PREFIX {
+            return Err(GeoIpError::InvalidCidr(raw.to_owned()));
+        }
+        if prefix >= 96
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            let v4_prefix: u8 = prefix - 96;
+            let addr: u32 = u32::from(v4) & ipv4_mask(v4_prefix);
+            return Ok(GeoCidr::V4 {
+                addr,
+                prefix_len: v4_prefix,
+            });
+        }
+        let addr: u128 = u128::from(v6) & ipv6_mask(prefix);
+        return Ok(GeoCidr::V6 {
+            addr,
+            prefix_len: prefix,
+        });
+    }
+    if let Some(v4) = fast_parse_ipv4(trimmed.as_bytes()) {
+        return Ok(GeoCidr::V4 {
+            addr: u32::from(v4),
+            prefix_len: IPV4_MAX_PREFIX,
+        });
+    }
+    let v6: Ipv6Addr =
+        Ipv6Addr::from_str(trimmed).map_err(|_| GeoIpError::InvalidCidr(raw.to_owned()))?;
+    match v6.to_ipv4_mapped() {
+        Some(v4) => Ok(GeoCidr::V4 {
+            addr: u32::from(v4),
+            prefix_len: IPV4_MAX_PREFIX,
+        }),
+        None => Ok(GeoCidr::V6 {
+            addr: u128::from(v6),
+            prefix_len: IPV6_MAX_PREFIX,
+        }),
+    }
+}
+
+/// Converts a [`GeoCidr`] into an inclusive IPv4 `(start, end)` range when IPv4.
+///
+/// # Arguments
+///
+/// - `u32` - Masked IPv4 network address.
+/// - `u8` - Prefix length (`0..=32`).
+///
+/// # Returns
+///
+/// - `(u32, u32)` - Inclusive `(start, end)` IPv4 range.
+#[inline(always)]
+pub(crate) fn ipv4_cidr_bounds(addr: u32, prefix_len: u8) -> (u32, u32) {
+    let mask: u32 = ipv4_mask(prefix_len);
+    let start: u32 = addr & mask;
+    let end: u32 = start | !mask;
+    (start, end)
+}
+
+/// Converts an IPv6 CIDR into an inclusive `(start, end)` 128-bit range.
+///
+/// # Arguments
+///
+/// - `u128` - Masked IPv6 network address.
+/// - `u8` - Prefix length (`0..=128`).
+///
+/// # Returns
+///
+/// - `(u128, u128)` - Inclusive `(start, end)` IPv6 range.
+#[inline(always)]
+pub(crate) fn ipv6_cidr_bounds(addr: u128, prefix_len: u8) -> (u128, u128) {
+    let mask: u128 = ipv6_mask(prefix_len);
+    let start: u128 = addr & mask;
+    let end: u128 = start | !mask;
+    (start, end)
+}
+
+/// Merges overlapping or contiguous IPv4 `(start, end)` intervals into sorted disjoint ranges.
+///
+/// # Arguments
+///
+/// - `Vec<(u32, u32)>` - Unsorted IPv4 intervals.
+///
+/// # Returns
+///
+/// - `Box<[(u32, u32)]>` - Sorted disjoint merged intervals.
+pub(crate) fn merge_v4_intervals(mut intervals: Vec<(u32, u32)>) -> Box<[(u32, u32)]> {
+    if intervals.is_empty() {
+        return Box::new([]);
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged.into_boxed_slice()
+}
+
+/// Merges overlapping or contiguous IPv6 `(start, end)` intervals into sorted disjoint ranges.
+///
+/// # Arguments
+///
+/// - `Vec<(u128, u128)>` - Unsorted IPv6 intervals.
+///
+/// # Returns
+///
+/// - `Box<[(u128, u128)]>` - Sorted disjoint merged intervals.
+pub(crate) fn merge_v6_intervals(mut intervals: Vec<(u128, u128)>) -> Box<[(u128, u128)]> {
+    if intervals.is_empty() {
+        return Box::new([]);
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged.into_boxed_slice()
+}
+
+/// Compiles trusted proxy CIDRs into sorted disjoint IPv4/IPv6 interval tables.
+///
+/// # Arguments
+///
+/// - `&[GeoCidr]` - Trusted proxy CIDR prefixes.
+///
+/// # Returns
+///
+/// - `TrustedProxyTable` - Zero-allocation binary-search lookup table.
+pub(crate) fn compile_trusted_proxies(cidrs: &[GeoCidr]) -> TrustedProxyTable {
+    let mut v4: Vec<(u32, u32)> = Vec::new();
+    let mut v6: Vec<(u128, u128)> = Vec::new();
+    for &cidr in cidrs {
+        match cidr {
+            GeoCidr::V4 { addr, prefix_len } => v4.push(ipv4_cidr_bounds(addr, prefix_len)),
+            GeoCidr::V6 { addr, prefix_len } => v6.push(ipv6_cidr_bounds(addr, prefix_len)),
+        }
+    }
+    TrustedProxyTable {
+        v4: merge_v4_intervals(v4),
+        v6: merge_v6_intervals(v6),
+    }
+}
+
+/// Flattens overlapping 16-bit sub-prefix intervals `(start, end, prefix_len, order, record_idx)`
+/// into sorted disjoint [`V4SubSpan`] segments preserving longest-prefix-match priority.
+///
+/// # Arguments
+///
+/// - `&mut [V4RawInterval]` - Raw sub-`/16` prefix intervals in one `/16` bucket.
+///
+/// # Returns
+///
+/// - `Vec<V4SubSpan>` - Sorted disjoint LPM intervals ready for binary search.
+pub(crate) fn flatten_v4_bucket_lpm(raw: &mut [V4RawInterval]) -> Vec<V4SubSpan> {
+    raw.sort_unstable_by(|a: &V4RawInterval, b: &V4RawInterval| {
+        b.2.cmp(&a.2).then_with(|| b.3.cmp(&a.3))
+    });
+    let mut cuts: Vec<u32> = Vec::with_capacity(raw.len() * 2);
+    for &(start, end, _, _, _) in raw.iter() {
+        cuts.push(u32::from(start));
+        cuts.push(u32::from(end) + 1);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<V4SubSpan> = Vec::new();
+    for pair in cuts.windows(2) {
+        let seg_start: u16 = pair[0] as u16;
+        let seg_end: u16 = (pair[1] - 1) as u16;
+        let winner: Option<u16> = raw
+            .iter()
+            .find(|&&(s, e, _, _, _): &&V4RawInterval| s <= seg_start && seg_end <= e)
+            .map(|&(_, _, _, _, rec): &V4RawInterval| rec);
+        if let Some(record_idx) = winner {
+            if let Some(last) = out.last_mut()
+                && last.record_idx == record_idx
+                && u32::from(last.end_lo) + 1 == u32::from(seg_start)
+            {
+                last.end_lo = seg_end;
+                continue;
+            }
+            out.push(V4SubSpan {
+                start_lo: seg_start,
+                end_lo: seg_end,
+                record_idx,
+            });
+        }
+    }
+    out
+}
+
+/// Flattens overlapping 128-bit IPv6 intervals `(start, end, prefix_len, order, record_idx)`
+/// inside one `/8` bucket into sorted disjoint [`V6Span`] segments preserving LPM priority.
+///
+/// # Arguments
+///
+/// - `&mut [V6RawInterval]` - Clamped IPv6 prefix intervals inside one `/8` bucket.
+///
+/// # Returns
+///
+/// - `Vec<V6Span>` - Sorted disjoint LPM intervals ready for binary search.
+pub(crate) fn flatten_v6_bucket_lpm(raw: &mut [V6RawInterval]) -> Vec<V6Span> {
+    raw.sort_unstable_by(|a: &V6RawInterval, b: &V6RawInterval| {
+        b.2.cmp(&a.2).then_with(|| b.3.cmp(&a.3))
+    });
+    let mut cuts: Vec<(u128, bool)> = Vec::with_capacity(raw.len() * 2);
+    for &(start, end, _, _, _) in raw.iter() {
+        cuts.push((start, false));
+        if end == u128::MAX {
+            cuts.push((u128::MAX, true));
+        } else {
+            cuts.push((end + 1, false));
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<V6Span> = Vec::new();
+    for pair in cuts.windows(2) {
+        let seg_start: u128 = pair[0].0;
+        let seg_end: u128 = if pair[1].1 { u128::MAX } else { pair[1].0 - 1 };
+        let winner: Option<u16> = raw
+            .iter()
+            .find(|&&(s, e, _, _, _): &&V6RawInterval| s <= seg_start && seg_end <= e)
+            .map(|&(_, _, _, _, rec): &V6RawInterval| rec);
+        if let Some(record_idx) = winner {
+            if let Some(last) = out.last_mut()
+                && last.record_idx == record_idx
+                && last.end + 1 == seg_start
+            {
+                last.end = seg_end;
+                continue;
+            }
+            out.push(V6Span {
+                start: seg_start,
+                end: seg_end,
+                record_idx,
+            });
+        }
+    }
+    out
+}
+
+/// Compiles source [`GeoCidrEntry`] rows into the zero-allocation DIR-16 IPv4 + `/8` CSR IPv6 database.
+///
+/// # Arguments
+///
+/// - `&[GeoCidrEntry]` - Source CIDR entries.
+///
+/// # Returns
+///
+/// - `Result<GeoCidrDb, GeoIpError>` - Compiled GeoIP lookup database or capacity error.
+pub(crate) fn compile_geo_db(entries: &[GeoCidrEntry]) -> Result<GeoCidrDb, GeoIpError> {
+    let mut record_map: HashMapXxHash3_64<GeoRecord, u16> =
+        HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+    let mut records: Vec<GeoRecord> = Vec::new();
+    let mut v4_shallow: Vec<V4RawInterval> = Vec::new();
+    let mut v4_deep: HashMapXxHash3_64<u16, Vec<V4RawInterval>> =
+        HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+    let mut v6_by_bucket: Vec<Vec<V6RawInterval>> = vec![Vec::new(); V6_RADIX_BUCKETS];
+    for (order, entry) in entries.iter().enumerate() {
+        let rec: GeoRecord = entry.get_record();
+        let rec_idx: u16 = if let Some(&idx) = record_map.get(&rec) {
+            idx
+        } else {
+            if records.len() >= MAX_GEO_RECORDS {
+                return Err(GeoIpError::TooManyRecords(records.len() + 1));
+            }
+            records.push(rec);
+            let idx: u16 = records.len() as u16;
+            record_map.insert(rec, idx);
+            idx
+        };
+        match entry.get_cidr() {
+            GeoCidr::V4 { addr, prefix_len } => {
+                let (start, end): (u32, u32) = ipv4_cidr_bounds(addr, prefix_len);
+                let hi_start: u16 = (start >> 16) as u16;
+                let hi_end: u16 = (end >> 16) as u16;
+                if prefix_len <= 16 {
+                    v4_shallow.push((hi_start, hi_end, prefix_len, order, rec_idx));
+                } else {
+                    v4_deep.entry(hi_start).or_default().push((
+                        start as u16,
+                        end as u16,
+                        prefix_len,
+                        order,
+                        rec_idx,
+                    ));
+                }
+            }
+            GeoCidr::V6 { addr, prefix_len } => {
+                let (start, end): (u128, u128) = ipv6_cidr_bounds(addr, prefix_len);
+                let b_start: usize = (start >> 120) as usize;
+                let b_end: usize = (end >> 120) as usize;
+                for (bucket_idx, bucket) in v6_by_bucket
+                    .iter_mut()
+                    .enumerate()
+                    .take(b_end + 1)
+                    .skip(b_start)
+                {
+                    let bucket_lo: u128 = (bucket_idx as u128) << 120;
+                    let bucket_hi: u128 = bucket_lo | ((1u128 << 120) - 1);
+                    let clamped_start: u128 = start.max(bucket_lo);
+                    let clamped_end: u128 = end.min(bucket_hi);
+                    bucket.push((clamped_start, clamped_end, prefix_len, order, rec_idx));
+                }
+            }
+        }
+    }
+    let mut dir16: Box<[u32]> = vec![0u32; DIR16_TABLE_LEN].into_boxed_slice();
+    v4_shallow.sort_unstable_by(|a: &V4RawInterval, b: &V4RawInterval| {
+        a.2.cmp(&b.2).then_with(|| a.3.cmp(&b.3))
+    });
+    for (hi_start, hi_end, _, _, rec_idx) in v4_shallow {
+        for slot in &mut dir16[usize::from(hi_start)..=usize::from(hi_end)] {
+            *slot = u32::from(rec_idx);
+        }
+    }
+    let mut deep_buckets: Vec<(u16, Vec<V4RawInterval>)> = v4_deep.into_iter().collect();
+    deep_buckets.sort_unstable_by_key(|(hi, _): &(u16, Vec<V4RawInterval>)| *hi);
+    let mut v4_buckets: Vec<V4BucketMeta> = Vec::with_capacity(deep_buckets.len());
+    let mut v4_sub: Vec<V4SubSpan> = Vec::new();
+    for (hi, mut bucket_entries) in deep_buckets {
+        let fallback_record: u16 = dir16[usize::from(hi)] as u16;
+        let spans: Vec<V4SubSpan> = flatten_v4_bucket_lpm(&mut bucket_entries);
+        let start: u32 = v4_sub.len() as u32;
+        let len: u32 = spans.len() as u32;
+        v4_sub.extend(spans);
+        let bucket_idx: u32 = v4_buckets.len() as u32;
+        v4_buckets.push(V4BucketMeta {
+            start,
+            len,
+            fallback_record,
+        });
+        dir16[usize::from(hi)] = DIR16_BUCKET_FLAG | bucket_idx;
+    }
+    let mut v6_offsets: Box<[u32; V6_OFFSET_LEN]> = Box::new([0u32; V6_OFFSET_LEN]);
+    let mut v6_spans: Vec<V6Span> = Vec::new();
+    for (bucket_idx, bucket_entries) in v6_by_bucket.iter_mut().enumerate() {
+        v6_offsets[bucket_idx] = v6_spans.len() as u32;
+        if !bucket_entries.is_empty() {
+            let flattened: Vec<V6Span> = flatten_v6_bucket_lpm(bucket_entries);
+            v6_spans.extend(flattened);
+        }
+    }
+    v6_offsets[V6_RADIX_BUCKETS] = v6_spans.len() as u32;
+    Ok(GeoCidrDb {
+        dir16,
+        v4_buckets: v4_buckets.into_boxed_slice(),
+        v4_sub: v4_sub.into_boxed_slice(),
+        v6_offsets,
+        v6_spans: v6_spans.into_boxed_slice(),
+        records: records.into_boxed_slice(),
+    })
+}
+
+/// Finds the first header value matching `target_name` ignoring ASCII letter case.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Request header map.
+/// - `&str` - Lowercase ASCII header name to search for.
+///
+/// # Returns
+///
+/// - `Option<&VecDeque<String>>` - Matched header value list, if present.
+#[inline(always)]
+pub(crate) fn find_header_values<'a>(
+    headers: &'a RequestHeaders,
+    target_name: &str,
+) -> Option<&'a VecDeque<String>> {
+    if let Some(exact) = headers.get(target_name) {
+        return Some(exact);
+    }
+    let target_len: usize = target_name.len();
+    for (name, values) in headers {
+        if name.len() == target_len && name.eq_ignore_ascii_case(target_name) {
+            return Some(values);
+        }
+    }
+    None
+}
+
+/// Extracts a single valid IP address from a single-value forwarding header (`CF-Connecting-IP` / `X-Real-IP`).
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming request headers.
+/// - `&str` - Lowercase header name to inspect.
+///
+/// # Returns
+///
+/// - `Option<IpAddr>` - Canonicalized client IP, if valid.
+pub(crate) fn extract_single_header_ip(
+    headers: &RequestHeaders,
+    header_name: &str,
+) -> Option<IpAddr> {
+    let values: &VecDeque<String> = find_header_values(headers, header_name)?;
+    let last: &String = values.back()?;
+    if last.len() > MAX_IP_HEADER_BYTES || !is_valid_header_value_bytes(last.as_bytes()) {
+        return None;
+    }
+    parse_forwarded_ip_token(last)
+}
+
+/// Peels `X-Forwarded-For` right-to-left skipping trusted proxies up to `max_trusted_hops`.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming request headers.
+/// - `&TrustedProxyTable` - Compiled trusted proxy CIDRs.
+/// - `usize` - Maximum trusted hops to peel.
+///
+/// # Returns
+///
+/// - `Option<IpAddr>` - Resolved client IP from `X-Forwarded-For`, if present and valid.
+pub(crate) fn peel_x_forwarded_for(
+    headers: &RequestHeaders,
+    trusted: &TrustedProxyTable,
+    max_trusted_hops: usize,
+) -> Option<IpAddr> {
+    let values: &VecDeque<String> = find_header_values(headers, X_FORWARDED_FOR)?;
+    let mut hops_peeled: usize = 0;
+    let mut last_valid: Option<IpAddr> = None;
+    for header_val in values.iter().rev() {
+        if header_val.len() > MAX_IP_HEADER_BYTES
+            || !is_valid_header_value_bytes(header_val.as_bytes())
+        {
+            return None;
+        }
+        for part in header_val.rsplit(',') {
+            let ip: IpAddr = parse_forwarded_ip_token(part)?;
+            last_valid = Some(ip);
+            if hops_peeled >= max_trusted_hops || !trusted.contains(ip) {
+                return Some(ip);
+            }
+            hops_peeled += 1;
+        }
+    }
+    last_valid
+}
+
+/// Extracts the `for=` IP token from one RFC 7239 `Forwarded` element.
+///
+/// # Arguments
+///
+/// - `&str` - Single comma-delimited `Forwarded` element.
+///
+/// # Returns
+///
+/// - `Option<IpAddr>` - Parsed client IP, or `None`.
+pub(crate) fn parse_forwarded_element_for(element: &str) -> Option<IpAddr> {
+    for param in element.split(';') {
+        let trimmed: &str = param.trim();
+        if trimmed.len() >= FORWARDED_FOR_PREFIX.len()
+            && trimmed[..FORWARDED_FOR_PREFIX.len()].eq_ignore_ascii_case(FORWARDED_FOR_PREFIX)
+        {
+            return parse_forwarded_ip_token(&trimmed[FORWARDED_FOR_PREFIX.len()..]);
+        }
+    }
+    None
+}
+
+/// Peels RFC 7239 `Forwarded` (`for=...`) right-to-left skipping trusted proxies up to `max_trusted_hops`.
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming request headers.
+/// - `&TrustedProxyTable` - Compiled trusted proxy CIDRs.
+/// - `usize` - Maximum trusted hops to peel.
+///
+/// # Returns
+///
+/// - `Option<IpAddr>` - Resolved client IP, if present and valid.
+pub(crate) fn peel_forwarded_header(
+    headers: &RequestHeaders,
+    trusted: &TrustedProxyTable,
+    max_trusted_hops: usize,
+) -> Option<IpAddr> {
+    let values: &VecDeque<String> = find_header_values(headers, FORWARDED)?;
+    let mut hops_peeled: usize = 0;
+    let mut last_valid: Option<IpAddr> = None;
+    for header_val in values.iter().rev() {
+        if header_val.len() > MAX_IP_HEADER_BYTES
+            || !is_valid_header_value_bytes(header_val.as_bytes())
+        {
+            return None;
+        }
+        for element in header_val.rsplit(',') {
+            let ip: IpAddr = parse_forwarded_element_for(element)?;
+            last_valid = Some(ip);
+            if hops_peeled >= max_trusted_hops || !trusted.contains(ip) {
+                return Some(ip);
+            }
+            hops_peeled += 1;
+        }
+    }
+    last_valid
+}
+
+/// Extracts the canonicalized client IP from peer socket address and configured trusted-proxy headers.
+///
+/// # Arguments
+///
+/// - `Option<SocketAddr>` - Direct TCP/QUIC peer socket address, when available.
+/// - `&RequestHeaders` - Incoming request headers.
+/// - `&GeoIpEngineInner` - Compiled GeoIP engine holding trusted-proxy policy.
+///
+/// # Returns
+///
+/// - `Option<(IpAddr, bool)>` - `(canonical_client_ip, extracted_via_trusted_proxy)`.
+pub(crate) fn resolve_client_ip(
+    peer_addr: Option<SocketAddr>,
+    headers: &RequestHeaders,
+    inner: &GeoIpEngineInner,
+) -> Option<(IpAddr, bool)> {
+    let peer_ip: IpAddr = canonicalize_ip(peer_addr?.ip());
+    if inner.max_trusted_hops == 0 || !inner.trusted_proxies.contains(peer_ip) {
+        return Some((peer_ip, false));
+    }
+    if inner.trust_cf_connecting_ip
+        && let Some(ip) = extract_single_header_ip(headers, CF_CONNECTING_IP)
+    {
+        return Some((ip, true));
+    }
+    if inner.trust_x_forwarded_for
+        && let Some(ip) =
+            peel_x_forwarded_for(headers, &inner.trusted_proxies, inner.max_trusted_hops)
+    {
+        return Some((ip, true));
+    }
+    if inner.trust_forwarded
+        && let Some(ip) =
+            peel_forwarded_header(headers, &inner.trusted_proxies, inner.max_trusted_hops)
+    {
+        return Some((ip, true));
+    }
+    if inner.trust_x_real_ip
+        && let Some(ip) = extract_single_header_ip(headers, X_REAL_IP)
+    {
+        return Some((ip, true));
+    }
+    Some((peer_ip, false))
+}
+
+/// Formats a `u32` ASN into a caller-owned stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `u32` - Non-zero ASN number.
+/// - `&mut [u8; 16]` - Destination stack buffer.
+///
+/// # Returns
+///
+/// - `&str` - Decimal ASCII slice inside `buf`.
+#[inline(always)]
+pub(crate) fn format_asn_stack(mut asn: u32, buf: &mut [u8; 16]) -> &str {
+    let mut cursor: usize = buf.len();
+    loop {
+        cursor -= 1;
+        buf[cursor] = BYTE_ZERO + (asn % 10) as u8;
+        asn /= 10;
+        if asn == 0 {
+            break;
+        }
+    }
+    from_utf8(&buf[cursor..]).unwrap_or_default()
+}
+
+/// Formats active [`GEO_FLAG_*`](crate) bits as a comma-separated ASCII list into a stack buffer.
+///
+/// # Arguments
+///
+/// - `u8` - Risk-flag bitmask.
+/// - `&mut [u8; 32]` - Destination stack buffer.
+///
+/// # Returns
+///
+/// - `&str` - Comma-separated ASCII label slice inside `buf`.
+#[inline(always)]
+pub(crate) fn format_flags_stack(flags: u8, buf: &mut [u8; 32]) -> &str {
+    let mut len: usize = 0;
+    let items: [(u8, &str); 4] = [
+        (GEO_FLAG_PROXY, LABEL_FLAG_PROXY),
+        (GEO_FLAG_TOR, LABEL_FLAG_TOR),
+        (GEO_FLAG_DATACENTER, LABEL_FLAG_DATACENTER),
+        (GEO_FLAG_BOT, LABEL_FLAG_BOT),
+    ];
+    for (bit, label) in items {
+        if (flags & bit) != 0 {
+            if len > 0 {
+                buf[len] = BYTE_COMMA;
+                len += 1;
+            }
+            let label_bytes: &[u8] = label.as_bytes();
+            buf[len..len + label_bytes.len()].copy_from_slice(label_bytes);
+            len += label_bytes.len();
+        }
+    }
+    from_utf8(&buf[..len]).unwrap_or_default()
+}
+
+/// Prebuilds frozen HTTP/1.1 full and `HEAD`-only rejection responses for zero-alloc enforcement.
+///
+/// # Arguments
+///
+/// - `HttpStatus` - Rejection status code (e.g. `451` or `403`).
+/// - `&str` - Rejection `Content-Type` header value.
+/// - `&[u8]` - Rejection body bytes.
+///
+/// # Returns
+///
+/// - `(Vec<u8>, Vec<u8>)` - `(full_http11_wire, head_only_http11_wire)`.
+pub(crate) fn build_frozen_reject_wires(
+    status: HttpStatus,
+    content_type: &str,
+    body: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut full_resp: Response = Response::default();
+    full_resp
+        .set_status_code(status.code())
+        .set_header(CONTENT_TYPE, content_type)
+        .set_body(body);
+    let full_wire: Vec<u8> = full_resp.build();
+    let mut head_resp: Response = Response::default();
+    head_resp
+        .set_status_code(status.code())
+        .set_header(CONTENT_TYPE, content_type)
+        .set_body(body);
+    let head_wire: Vec<u8> = head_resp.build_head();
+    (full_wire, head_wire)
+}
+
+/// Sets a single header value on a mutable Hyperlane [`Request`].
+///
+/// # Arguments
+///
+/// - `&mut Request` - Active HTTP request.
+/// - `&str` - Header name.
+/// - `&str` - Header value.
+#[inline(always)]
+pub(crate) fn set_request_header(req: &mut Request, key: &str, value: &str) {
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_headers().insert(key.to_ascii_lowercase(), vals);
+}
+
+/// Returns the current worker thread's telemetry stripe inside `telemetry`.
+///
+/// # Arguments
+///
+/// - `&[GeoTelemetryStripe; TELEMETRY_STRIPE_COUNT]` - 32-stripe atomic telemetry array.
+///
+/// # Returns
+///
+/// - `&GeoTelemetryStripe` - Cache-line-aligned stripe owned by this worker.
+#[inline(always)]
+pub(crate) fn current_telemetry_stripe(
+    telemetry: &[GeoTelemetryStripe; TELEMETRY_STRIPE_COUNT],
+) -> &GeoTelemetryStripe {
+    let idx: usize = WORKER_STRIPE_IDX
+        .try_with(|slot: &usize| *slot)
+        .unwrap_or(0);
+    &telemetry[idx]
+}

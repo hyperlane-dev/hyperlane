@@ -632,6 +632,200 @@ pub(crate) fn extract_h2_headers_fragment(
     Ok(&payload[start..end])
 }
 
+/// Finishes an HTTP/2 fast-path slot synchronously when possible, returning `Err(slot)` if slow shutdown is needed.
+///
+/// # Arguments
+///
+/// - `Box<H2ReusableSlot>` - Slot whose request pipeline just completed cleanly.
+///
+/// # Returns
+///
+/// - `Result<Box<H2ReusableSlot>, Box<H2ReusableSlot>>` - `Ok(slot)` when finished and reset inline, or `Err(slot)` for async shutdown.
+#[inline(always)]
+fn finalize_h2_fast_slot_sync(
+    mut slot: Box<H2ReusableSlot>,
+) -> Result<Box<H2ReusableSlot>, Box<H2ReusableSlot>> {
+    let H2ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        recycled_headers: slot_header_pool,
+        ..
+    } = &mut *slot;
+    let finished_sync: bool = stream_slot
+        .as_mut()
+        .is_some_and(H2StreamGuard::finish_bound_sync);
+    if !finished_sync {
+        return Err(slot);
+    }
+    slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
+        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
+        .unwrap_or_default();
+    Ok(slot)
+}
+
+/// Outlined slow task finishing async stream shutdown or panic hooks for a fast-path HTTP/2 slot.
+///
+/// # Arguments
+///
+/// - `&ConnectionShared` - Shared server holding optional task panic hooks.
+/// - `Box<H2ReusableSlot>` - Slot owning the active context and bound HTTP/2 stream.
+/// - `Option<PanicData>` - Captured panic payload when the handler unwound.
+///
+/// # Returns
+///
+/// - `Box<H2ReusableSlot>` - Cleaned slot ready for connection-local reuse.
+#[cold]
+pub(crate) async fn h2_finish_slow_or_panic(
+    shared: &ConnectionShared,
+    mut slot: Box<H2ReusableSlot>,
+    panic: Option<PanicData>,
+) -> Box<H2ReusableSlot> {
+    let H2ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        recycled_headers: slot_header_pool,
+        ..
+    } = &mut *slot;
+    if let Some(stream) = stream_slot.as_mut() {
+        if let Some(panic_data) = panic {
+            shared
+                .server
+                .run_protocol_panic_hooks(stream, ctx, panic_data)
+                .await;
+        }
+        if !H2StreamGuard::finish_bound_sync(stream) {
+            H2StreamGuard::finish_bound_slow(stream).await;
+        }
+    }
+    slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
+        .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
+        .unwrap_or_default();
+    slot
+}
+
+/// Starts and performs the first poll of a zero-overhead HTTP/2 request directly in `fast_slots[idx]`.
+///
+/// Eliminates the outer `h2_request_task`, `run_protocol_lifecycle_in_place`, and `catch_connection_panic`
+/// future state machines when a request completes synchronously on its first poll.
+///
+/// # Arguments
+///
+/// - `(&'a ConnectionShared, StreamPeers, &Arc<H2ConnCell>)` - Shared server, peers, and connection state.
+/// - `(u32, bool)` - Active HTTP/2 stream identifier and whether the method was `HEAD`.
+/// - `Box<H2ReusableSlot>` - Reusable slot owning context, target, and stream.
+/// - `&mut Option<Box<H2ReusableSlot>>` - Stationary slot-box storage for index `idx`.
+/// - `&mut Pin<&mut Option<InlineRequestFuture<'a>>>` - Pinned inline pipeline future slot.
+/// - `&mut task::Context<'_>` - Current connection task context.
+///
+/// # Returns
+///
+/// - `H2DirectPollOutcome` - `None` if pending, `Some(Ok(slot))` if completed synchronously, or `Some(Err((slot, panic)))` if slow cleanup is needed.
+#[inline(always)]
+fn start_h2_direct_slot<'a>(
+    conn_ctx: (&'a ConnectionShared, StreamPeers, &Arc<H2ConnCell>),
+    stream_info: (u32, bool),
+    slot: Box<H2ReusableSlot>,
+    slot_box: &mut Option<Box<H2ReusableSlot>>,
+    fast_slot: &mut Pin<&mut Option<InlineRequestFuture<'a>>>,
+    cx: &mut task::Context<'_>,
+) -> H2DirectPollOutcome {
+    let (shared, peers, conn_shared): (&'a ConnectionShared, StreamPeers, &Arc<H2ConnCell>) =
+        conn_ctx;
+    let (stream_id, is_head): (u32, bool) = stream_info;
+    let slot_ref: &mut H2ReusableSlot = slot_box.insert(slot);
+    let target: String = mem::take(&mut slot_ref.target);
+    let H2ReusableSlot {
+        ctx,
+        stream: stream_slot,
+        ..
+    } = slot_ref;
+    let stream: &mut Stream = H2StreamGuard::bind_slot(
+        stream_slot,
+        conn_shared,
+        stream_id,
+        peers,
+        shared.request_config,
+        is_head,
+    );
+    let stream_ptr: RawPtr<Stream> = RawPtr::from_mut(stream);
+    let ctx_ptr: RawPtr<Context> = RawPtr::from_mut(ctx);
+    fast_slot.set(Some(
+        shared
+            .pipeline
+            .run_protocol_request_raw(stream_ptr, ctx_ptr, target),
+    ));
+    let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
+        catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
+            fast_slot.as_mut().as_pin_mut().map_or(
+                Poll::Ready(false),
+                |fut: Pin<&mut InlineRequestFuture<'a>>| Future::poll(fut, cx),
+            )
+        }));
+    match poll_res {
+        Ok(Poll::Ready(_)) => {
+            fast_slot.set(None);
+            let done_slot: Box<H2ReusableSlot> = slot_box.take()?;
+            match finalize_h2_fast_slot_sync(done_slot) {
+                Ok(clean) => Some(Ok(clean)),
+                Err(slow) => Some(Err((slow, None))),
+            }
+        }
+        Ok(Poll::Pending) => None,
+        Err(payload) => {
+            fast_slot.set(None);
+            let done_slot: Box<H2ReusableSlot> = slot_box.take()?;
+            let panic_data: PanicData = panic_data_from_payload(payload);
+            Some(Err((done_slot, Some(panic_data))))
+        }
+    }
+}
+
+/// Dispatches a ready HTTP/2 request into an available inline direct slot and routes its outcome.
+///
+/// # Arguments
+///
+/// - `(&'a ConnectionShared, StreamPeers, &Arc<H2ConnCell>)` - Shared server, peers, and connection state.
+/// - `(u32, bool)` - Active HTTP/2 stream identifier and whether the method was `HEAD`.
+/// - `Box<H2ReusableSlot>` - Reusable slot owning context, target, and stream.
+/// - `H2InlineSlotState<'a, 'b, 'c>` - Inline slot arrays and active bitmask.
+/// - `H2RecycleSlotState<'a, 'b>` - Connection slot cache and slow task queue.
+/// - `&mut task::Context<'_>` - Current connection task context.
+#[inline(always)]
+fn dispatch_h2_direct_slot<'a, 'b, 'c>(
+    conn_ctx: (&'a ConnectionShared, StreamPeers, &Arc<H2ConnCell>),
+    stream_info: (u32, bool),
+    req_slot: Box<H2ReusableSlot>,
+    inline_state: H2InlineSlotState<'a, 'b, 'c>,
+    recycle_state: H2RecycleSlotState<'a, 'b>,
+    cx: &mut task::Context<'_>,
+) {
+    let (slot_boxes, inline_slots, active_mask): H2InlineSlotState<'a, 'b, 'c> = inline_state;
+    let (cached_slots, cached_len, requests): H2RecycleSlotState<'a, 'b> = recycle_state;
+    let idx: usize = (!*active_mask).trailing_zeros() as usize;
+    match start_h2_direct_slot(
+        conn_ctx,
+        stream_info,
+        req_slot,
+        &mut slot_boxes[idx],
+        &mut inline_slots[idx],
+        cx,
+    ) {
+        Some(Ok(returned)) => {
+            store_or_recycle_h2_slot(cached_slots, cached_len, returned);
+        }
+        Some(Err((slow_slot, panic))) => {
+            requests
+                .get_or_insert_with(FuturesUnordered::new)
+                .push(Box::pin(h2_finish_slow_or_panic(
+                    conn_ctx.0, slow_slot, panic,
+                )));
+        }
+        None => {
+            *active_mask |= 1u16 << idx;
+        }
+    }
+}
+
 /// Serves one HTTP/2 connection until it closes or completes graceful shutdown.
 ///
 /// Reads frames, decodes HPACK directly into pooled request slots, polls multiplexed
@@ -657,28 +851,30 @@ pub(crate) async fn serve_h2_connection<T>(
         Err(_) => return,
     };
     let shared: &ConnectionShared = &env.shared;
-    let slot0: Pin<&mut Option<_>> = pin!(None);
-    let slot1: Pin<&mut Option<_>> = pin!(None);
-    let slot2: Pin<&mut Option<_>> = pin!(None);
-    let slot3: Pin<&mut Option<_>> = pin!(None);
-    let slot4: Pin<&mut Option<_>> = pin!(None);
-    let slot5: Pin<&mut Option<_>> = pin!(None);
-    let slot6: Pin<&mut Option<_>> = pin!(None);
-    let slot7: Pin<&mut Option<_>> = pin!(None);
-    let slot8: Pin<&mut Option<_>> = pin!(None);
-    let slot9: Pin<&mut Option<_>> = pin!(None);
-    let slot10: Pin<&mut Option<_>> = pin!(None);
-    let slot11: Pin<&mut Option<_>> = pin!(None);
-    let slot12: Pin<&mut Option<_>> = pin!(None);
-    let slot13: Pin<&mut Option<_>> = pin!(None);
-    let slot14: Pin<&mut Option<_>> = pin!(None);
-    let slot15: Pin<&mut Option<_>> = pin!(None);
-    let mut inline_slots: [Pin<&mut Option<_>>; 16] = [
+    let mut slot_boxes: [Option<Box<H2ReusableSlot>>; 16] = [const { None }; 16];
+    let slot0: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot1: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot2: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot3: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot4: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot5: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot6: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot7: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot8: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot9: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot10: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot11: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot12: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot13: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot14: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let slot15: Pin<&mut Option<InlineRequestFuture<'_>>> = pin!(None);
+    let mut inline_slots: [Pin<&mut Option<InlineRequestFuture<'_>>>; 16] = [
         slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11,
         slot12, slot13, slot14, slot15,
     ];
     let mut active_mask: u16 = 0;
-    let mut requests: Option<FuturesUnordered<_>> = None;
+    let mut pending_bodies: Vec<(u32, H2DecodedRequestMeta, Box<H2ReusableSlot>)> = Vec::new();
+    let mut requests: Option<H2SlowTaskQueue<'_>> = None;
     let mut cached_slots: [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS] =
         [const { None }; H2_CONN_CACHED_SLOTS];
     let mut cached_len: usize = 0;
@@ -704,7 +900,7 @@ pub(crate) async fn serve_h2_connection<T>(
                     out_empty = false;
                 }
             }
-            if !out_empty {
+            if ticks == 0 && !out_empty {
                 let (write_err, woke_pre, now_empty): (bool, bool, bool) =
                     poll_flush_h2_out_mut(&mut conn.io, owner_guard.get_mut(), cx);
                 if write_err {
@@ -715,6 +911,7 @@ pub(crate) async fn serve_h2_connection<T>(
                     made_progress = true;
                 }
             }
+            let mut full_read: bool = false;
             if !conn.peer_eof && !conn.fatal_close {
                 if conn.read_pos >= conn.read_len {
                     conn.read_pos = 0;
@@ -724,6 +921,7 @@ pub(crate) async fn serve_h2_connection<T>(
                     conn.read_len -= conn.read_pos;
                     conn.read_pos = 0;
                 }
+                let avail: usize = conn.read_buf.len() - conn.read_len;
                 let mut buf: ReadBuf<'_> = ReadBuf::new(&mut conn.read_buf[conn.read_len..]);
                 match Pin::new(&mut conn.io).poll_read(cx, &mut buf) {
                     Poll::Ready(Ok(())) => {
@@ -738,6 +936,7 @@ pub(crate) async fn serve_h2_connection<T>(
                             }
                         } else {
                             conn.read_len += n;
+                            full_read = n == avail;
                             made_progress = true;
                         }
                     }
@@ -1133,6 +1332,10 @@ pub(crate) async fn serve_h2_connection<T>(
                                     break;
                                 }
                                 Ok(meta) => {
+                                    let has_declared_body: bool = meta
+                                        .declared_content_length
+                                        .is_some_and(|len: usize| len > 0);
+                                    let needs_body: bool = !hdr_end || has_declared_body;
                                     if !hdr_end {
                                         let guard: &mut H2ConnShared = owner_guard.get_mut();
                                         let body_buf: Vec<u8> = guard.take_body_buf();
@@ -1146,41 +1349,25 @@ pub(crate) async fn serve_h2_connection<T>(
                                             waker: None,
                                         });
                                     }
-                                    if active_mask != u16::MAX {
-                                        let idx: usize = (!active_mask).trailing_zeros() as usize;
-                                        inline_slots[idx].set(Some(h2_request_task(
-                                            shared,
-                                            peers,
-                                            conn_shared,
-                                            hdr_sid,
-                                            !hdr_end,
-                                            Ok(meta),
+                                    if !needs_body && active_mask != u16::MAX {
+                                        dispatch_h2_direct_slot(
+                                            (shared, peers, conn_shared),
+                                            (hdr_sid, meta.is_head),
                                             req_slot,
-                                        )));
-                                        if hdr_end {
-                                            let completed: Option<Box<H2ReusableSlot>> =
-                                                inline_slots[idx].as_mut().as_pin_mut().and_then(
-                                                    |f: Pin<&mut _>| match Future::poll(f, cx) {
-                                                        Poll::Ready(ret) => Some(ret),
-                                                        Poll::Pending => None,
-                                                    },
-                                                );
-                                            if let Some(returned) = completed {
-                                                inline_slots[idx].set(None);
-                                                store_or_recycle_h2_slot(
-                                                    &mut cached_slots,
-                                                    &mut cached_len,
-                                                    returned,
-                                                );
-                                            } else {
-                                                active_mask |= 1u16 << idx;
-                                            }
-                                        } else {
-                                            active_mask |= 1u16 << idx;
-                                        }
+                                            (&mut slot_boxes, &mut inline_slots, &mut active_mask),
+                                            (&mut cached_slots, &mut cached_len, &mut requests),
+                                            cx,
+                                        );
+                                    } else if !hdr_end
+                                        && !meta.expect_continue
+                                        && (active_mask.count_ones() as usize)
+                                            + pending_bodies.len()
+                                            < 16
+                                    {
+                                        pending_bodies.push((hdr_sid, meta, req_slot));
                                     } else {
                                         requests.get_or_insert_with(FuturesUnordered::new).push(
-                                            h2_request_task(
+                                            Box::pin(h2_request_task(
                                                 shared,
                                                 peers,
                                                 conn_shared,
@@ -1188,15 +1375,14 @@ pub(crate) async fn serve_h2_connection<T>(
                                                 !hdr_end,
                                                 Ok(meta),
                                                 req_slot,
-                                            ),
+                                            )),
                                         );
                                     }
                                     out_empty = false;
                                 }
                                 Err(HpackDecodeError::Request(req_err)) => {
-                                    if active_mask != u16::MAX {
-                                        let idx: usize = (!active_mask).trailing_zeros() as usize;
-                                        inline_slots[idx].set(Some(h2_request_task(
+                                    requests.get_or_insert_with(FuturesUnordered::new).push(
+                                        Box::pin(h2_request_task(
                                             shared,
                                             peers,
                                             conn_shared,
@@ -1204,21 +1390,8 @@ pub(crate) async fn serve_h2_connection<T>(
                                             false,
                                             Err(req_err),
                                             req_slot,
-                                        )));
-                                        active_mask |= 1u16 << idx;
-                                    } else {
-                                        requests.get_or_insert_with(FuturesUnordered::new).push(
-                                            h2_request_task(
-                                                shared,
-                                                peers,
-                                                conn_shared,
-                                                hdr_sid,
-                                                false,
-                                                Err(req_err),
-                                                req_slot,
-                                            ),
-                                        );
-                                    }
+                                        )),
+                                    );
                                     out_empty = false;
                                 }
                             }
@@ -1227,6 +1400,57 @@ pub(crate) async fn serve_h2_connection<T>(
                     if inline_span.is_none() {
                         conn.continuation_buf.clear();
                     }
+                }
+            }
+            if !pending_bodies.is_empty() {
+                for (body_sid, body_meta, mut body_slot) in pending_bodies.drain(..) {
+                    let collected: Option<Result<(), RequestError>> = try_collect_h2_body_fast(
+                        conn_shared,
+                        body_sid,
+                        &shared.request_config,
+                        body_meta.declared_content_length,
+                        body_meta.expect_continue,
+                        body_slot.ctx.get_mut_request().get_mut_body(),
+                    );
+                    match collected {
+                        Some(Ok(())) => {
+                            dispatch_h2_direct_slot(
+                                (shared, peers, conn_shared),
+                                (body_sid, body_meta.is_head),
+                                body_slot,
+                                (&mut slot_boxes, &mut inline_slots, &mut active_mask),
+                                (&mut cached_slots, &mut cached_len, &mut requests),
+                                cx,
+                            );
+                        }
+                        Some(Err(err)) => {
+                            requests
+                                .get_or_insert_with(FuturesUnordered::new)
+                                .push(Box::pin(h2_request_task(
+                                    shared,
+                                    peers,
+                                    conn_shared,
+                                    body_sid,
+                                    false,
+                                    Err(err),
+                                    body_slot,
+                                )));
+                        }
+                        None => {
+                            requests
+                                .get_or_insert_with(FuturesUnordered::new)
+                                .push(Box::pin(h2_request_task(
+                                    shared,
+                                    peers,
+                                    conn_shared,
+                                    body_sid,
+                                    true,
+                                    Ok(body_meta),
+                                    body_slot,
+                                )));
+                        }
+                    }
+                    out_empty = false;
                 }
             }
             if frames_processed > 0 {
@@ -1239,19 +1463,60 @@ pub(crate) async fn serve_h2_connection<T>(
                 polled_tasks = true;
                 let idx: usize = pending_mask.trailing_zeros() as usize;
                 pending_mask &= pending_mask - 1;
-                let slot: &mut Pin<&mut Option<_>> = &mut inline_slots[idx];
-                let completed: Option<Box<H2ReusableSlot>> =
-                    slot.as_mut().as_pin_mut().and_then(|fut: Pin<&mut _>| {
-                        match Future::poll(fut, cx) {
-                            Poll::Ready(returned) => Some(returned),
-                            Poll::Pending => None,
-                        }
-                    });
-                if let Some(returned) = completed {
-                    slot.set(None);
-                    active_mask &= !(1u16 << idx);
-                    store_or_recycle_h2_slot(&mut cached_slots, &mut cached_len, returned);
-                    made_progress = true;
+                let slot: &mut Pin<&mut Option<InlineRequestFuture<'_>>> = &mut inline_slots[idx];
+                let poll_res: Result<Poll<bool>, Box<dyn Any + Send>> =
+                    catch_unwind(AssertUnwindSafe(|| -> Poll<bool> {
+                        slot.as_mut().as_pin_mut().map_or(
+                            Poll::Ready(false),
+                            |fut: Pin<&mut InlineRequestFuture<'_>>| Future::poll(fut, cx),
+                        )
+                    }));
+                match poll_res {
+                    Ok(Poll::Ready(_)) => {
+                        slot.set(None);
+                        active_mask &= !(1u16 << idx);
+                        let _: Option<()> =
+                            slot_boxes[idx]
+                                .take()
+                                .map(|done_slot: Box<H2ReusableSlot>| {
+                                    match finalize_h2_fast_slot_sync(done_slot) {
+                                        Ok(clean) => {
+                                            store_or_recycle_h2_slot(
+                                                &mut cached_slots,
+                                                &mut cached_len,
+                                                clean,
+                                            );
+                                        }
+                                        Err(slow_slot) => {
+                                            requests
+                                                .get_or_insert_with(FuturesUnordered::new)
+                                                .push(Box::pin(h2_finish_slow_or_panic(
+                                                    shared, slow_slot, None,
+                                                )));
+                                        }
+                                    }
+                                });
+                        made_progress = true;
+                    }
+                    Ok(Poll::Pending) => {}
+                    Err(payload) => {
+                        slot.set(None);
+                        active_mask &= !(1u16 << idx);
+                        let _: Option<()> =
+                            slot_boxes[idx]
+                                .take()
+                                .map(|done_slot: Box<H2ReusableSlot>| {
+                                    let panic_data: PanicData = panic_data_from_payload(payload);
+                                    requests.get_or_insert_with(FuturesUnordered::new).push(
+                                        Box::pin(h2_finish_slow_or_panic(
+                                            shared,
+                                            done_slot,
+                                            Some(panic_data),
+                                        )),
+                                    );
+                                });
+                        made_progress = true;
+                    }
                 }
             }
             let mut completed_extra: usize = 0;
@@ -1270,16 +1535,35 @@ pub(crate) async fn serve_h2_connection<T>(
                     }
                 }
             }
+            let queue_empty: bool = requests
+                .as_ref()
+                .is_none_or(|queue: &FuturesUnordered<_>| queue.is_empty());
             let needs_flush: bool = !out_empty || polled_tasks;
             if needs_flush || conn.fatal_close {
-                let (write_err_post, woke_post, now_empty): (bool, bool, bool) =
-                    poll_flush_h2_out_mut(&mut conn.io, owner_guard.get_mut(), cx);
-                if write_err_post {
-                    return Poll::Ready(());
-                }
-                out_empty = now_empty;
-                if woke_post {
-                    made_progress = true;
+                let pending_out: usize = {
+                    let guard: &H2ConnShared = owner_guard.get_mut();
+                    guard.out_buf.len().saturating_sub(guard.out_pos)
+                };
+                let has_waiters: bool = !owner_guard.get_mut().conn_send_waiters.is_empty();
+                let flush_now: bool = conn.fatal_close
+                    || !made_progress
+                    || ticks + 1 >= 64
+                    || pending_out >= H2_TLS_COALESCE_THRESHOLD
+                    || has_waiters
+                    || (conn.read_pos >= conn.read_len
+                        && active_mask == 0
+                        && queue_empty
+                        && !full_read);
+                if flush_now {
+                    let (write_err_post, woke_post, now_empty): (bool, bool, bool) =
+                        poll_flush_h2_out_mut(&mut conn.io, owner_guard.get_mut(), cx);
+                    if write_err_post {
+                        return Poll::Ready(());
+                    }
+                    out_empty = now_empty;
+                    if woke_post {
+                        made_progress = true;
+                    }
                 }
             }
             if conn.fatal_close {
@@ -1289,9 +1573,6 @@ pub(crate) async fn serve_h2_connection<T>(
                 }
                 return Poll::Pending;
             }
-            let queue_empty: bool = requests
-                .as_ref()
-                .is_none_or(|queue: &FuturesUnordered<_>| queue.is_empty());
             let conn_closing: bool = conn.peer_eof || conn.peer_goaway;
             if (conn_closing || conn.goaway_sent) && active_mask == 0 && queue_empty && out_empty {
                 return Poll::Ready(());

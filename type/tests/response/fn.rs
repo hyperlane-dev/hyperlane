@@ -789,6 +789,18 @@ fn response_fast_paths_and_one_pass_headers_full_coverage() {
     r_batch.set_headers_batch(&[("x-a", "3"), ("x-c", "4")]);
     assert_eq!(r_batch.try_get_header_front("x-a").as_deref(), Some("3"));
     assert_eq!(r_batch.try_get_header_front("x-c").as_deref(), Some("4"));
+    r_batch.clear_headers();
+    r_batch.set_headers_batch(&[("x-a", "5"), ("x-fresh", "6")]);
+    assert_eq!(r_batch.try_get_header_front("x-a").as_deref(), Some("5"));
+    assert_eq!(
+        r_batch.try_get_header_front("x-fresh").as_deref(),
+        Some("6")
+    );
+    r_batch.remove_header("x-missing");
+    r_batch.remove_header("x-fresh");
+    assert!(!r_batch.has_header("x-fresh"));
+    r_batch.remove_header_value("x-a", "5");
+    assert!(!r_batch.has_header("x-a"));
     let mut r_tail_grow: Response = Response::default();
     r_tail_grow.set_header("x-grow", "1");
     r_tail_grow.set_body(vec![b'z'; 64]);

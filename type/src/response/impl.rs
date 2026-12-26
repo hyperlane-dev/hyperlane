@@ -701,11 +701,22 @@ impl Response {
                     Self::write_single_header_value(existing, value);
                     continue;
                 }
-                let (mut name, mut values): (String, VecDeque<String>) = pool
-                    .pop()
-                    .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-                name.clear();
-                name.push_str(key);
+                let key_bytes: &[u8] = key.as_bytes();
+                let mut matched_key: bool = false;
+                let (mut name, mut values): (String, VecDeque<String>) = if let Some(pos) = pool
+                    .iter()
+                    .rposition(|entry: &(String, VecDeque<String>)| entry.0.as_bytes() == key_bytes)
+                {
+                    matched_key = true;
+                    pool.swap_remove(pos)
+                } else {
+                    pool.pop()
+                        .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
+                };
+                if !matched_key {
+                    name.clear();
+                    name.push_str(key);
+                }
                 Self::write_single_header_value(&mut values, value);
                 headers.insert(name, values);
             }
@@ -774,7 +785,9 @@ impl Response {
     where
         K: AsRef<str>,
     {
-        let _: bool = self.get_mut_headers().remove(key.as_ref()).is_some();
+        if let Some(entry) = self.get_mut_headers().remove_entry(key.as_ref()) {
+            return_header_entries([entry]);
+        }
         self
     }
 
@@ -807,7 +820,7 @@ impl Response {
             false
         };
         if should_remove {
-            self.get_mut_headers().remove(key_ref);
+            return_header_entries(self.get_mut_headers().remove_entry(key_ref));
         }
         self
     }

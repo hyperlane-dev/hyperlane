@@ -56,7 +56,7 @@ use std::{
     net::{self, SocketAddr},
     num::ParseIntError,
     ops::{Deref, DerefMut},
-    panic::AssertUnwindSafe,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     ptr,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
@@ -141,7 +141,7 @@ use std::arch::x86_64::{
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[cfg(any(target_os = "linux", test))]
-use std::fs;
+use std::{fs, sync::Mutex};
 
 #[cfg(test)]
 use {
@@ -159,7 +159,7 @@ use {
         net::{IpAddr, UdpSocket},
         path::PathBuf,
         process,
-        sync::{Mutex, MutexGuard},
+        sync::MutexGuard,
     },
     tokio::{
         io::{DuplexStream, duplex},

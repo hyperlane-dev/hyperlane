@@ -113,6 +113,36 @@ pub(crate) const WIRE_DOUBLE_CRLF: &str = "\r\n\r\n";
 /// Root route path constant.
 pub(crate) const ROOT_PATH: &str = "/";
 
+/// ASCII hyphen byte (`'-'`).
+pub(crate) const BYTE_DASH: u8 = b'-';
+
+/// ASCII comma byte (`','`).
+pub(crate) const BYTE_COMMA: u8 = b',';
+
+/// ASCII space byte (`' '`).
+pub(crate) const BYTE_SPACE: u8 = b' ';
+
+/// ASCII horizontal tab byte (`'\t'`).
+pub(crate) const BYTE_TAB: u8 = b'\t';
+
+/// ASCII zero digit byte (`'0'`).
+pub(crate) const BYTE_ZERO: u8 = b'0';
+
+/// ASCII double-quote byte (`'"'`).
+pub(crate) const BYTE_QUOTE: u8 = b'"';
+
+/// ASCII underscore byte (`'_'`).
+pub(crate) const BYTE_UNDERSCORE: u8 = b'_';
+
+/// ASCII period byte (`'.'`).
+pub(crate) const BYTE_DOT: u8 = b'.';
+
+/// ASCII plus byte (`'+'`).
+pub(crate) const BYTE_PLUS: u8 = b'+';
+
+/// Single-byte strong ETag quote prefix.
+pub(crate) const BYTE_QUOTE_SLICE: &[u8] = b"\"";
+
 /// SWAR broadcast constant with the lowest bit set in every byte lane.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;

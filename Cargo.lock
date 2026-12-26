@@ -139,9 +139,9 @@ dependencies = [
 
 [[package]]
 name = "color-output"
-version = "17.4.0"
+version = "17.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bf5c28fe4fa1784cafc509b6b19788ac2cdbea700401e96d6632658e8065987"
+checksum = "370a423c7bfcd9967350be2e86d3cc1b7b28476591b4099a5d8f25b085deebf3"
 dependencies = [
  "lombok-macros",
  "system-time",
@@ -177,9 +177,9 @@ dependencies = [
 
 [[package]]
 name = "crate-cli"
-version = "17.4.0"
+version = "17.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b67f3c8b95b540bd6d05ed638ada902ed93fa9066ca9d994361e7003ca7bc63"
+checksum = "08d94dcca939896708b87fa3085f468bd80b02f89b37b20646cc83a4423b1e89"
 dependencies = [
  "color-output",
  "log",
@@ -764,6 +764,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyperlane-plugin-geoip"
+version = "24.13.0"
+dependencies = [
+ "hyperlane",
+ "lombok-macros",
+]
+
+[[package]]
 name = "hyperlane-plugin-graphql"
 version = "24.13.0"
 dependencies = [
@@ -1343,9 +1351,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lombok-macros"
-version = "17.4.0"
+version = "17.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f407ec454bc84b78e60af6243f2e7b034fdc32f112c36a1f539e4d824318e738"
+checksum = "c33d5b10dc404a3fa88bc5f3db32ecc6bbc18acc8b7ac586f86c39380c4389c9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1895,9 +1903,9 @@ dependencies = [
 
 [[package]]
 name = "raw-ptr-cast"
-version = "17.4.0"
+version = "17.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00055d7187eeab7ebfb49277a75a9aed3c9cf409df1b7204681219e72493e65f"
+checksum = "0180c575b39c54e5b904c651a8bee39be87b09a01504d80d6d8ab19dbca3d0a1"
 
 [[package]]
 name = "redox_syscall"
@@ -2222,9 +2230,9 @@ dependencies = [
 
 [[package]]
 name = "system-time"
-version = "17.4.0"
+version = "17.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fe1c8a8a5dfcbd4d4b79c0a1aa1cdb11924b076e3381ee99af3dd02adc833eb"
+checksum = "60d09d603844bc1f929eb361658af2d2d3687cc8acf5adb452ef82a51c30439f"
 
 [[package]]
 name = "textwrap"
@@ -2320,9 +2328,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-broadcast"
-version = "17.4.0"
+version = "17.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b705f609c92b7a74ad9b2445bf619250cb6867c17a0ddbb91b000ee855d6dbf"
+checksum = "3dd375173f72f4f35ae0d941105d1aca6987f7252a4f756165cff4017d870fa4"
 dependencies = [
  "dashmap",
  "tokio",

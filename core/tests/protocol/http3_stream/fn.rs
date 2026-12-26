@@ -2426,7 +2426,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
             },
         );
         let mut resp: Response = Response::default();
-        resp.set_body(vec![b'P'; H3_VECTORED_BODY_THRESHOLD]);
+        resp.set_body(vec![b'P'; H3_WIRE_SLAB_CAPACITY + 64]);
         assert!(matches!(
             Pin::new(&mut tr).poll_write_response(&mut cx, &mut resp, false),
             Some(Poll::Pending)
@@ -3000,12 +3000,12 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
         );
         let mut big_fast_wire: Vec<u8> = format!(
             "HTTP/3 200 OK\r\ncontent-length:{}\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\n",
-            H3_VECTORED_BODY_THRESHOLD
+            H3_WIRE_SLAB_CAPACITY + 64
         )
         .into_bytes();
-        big_fast_wire.extend_from_slice(&vec![b'B'; H3_VECTORED_BODY_THRESHOLD]);
+        big_fast_wire.extend_from_slice(&vec![b'B'; H3_WIRE_SLAB_CAPACITY + 64]);
         let reader_bigw: JoinHandle<Vec<u8>> =
-            spawn(async move { cr_bigw.read_to_end(8_192).await.unwrap() });
+            spawn(async move { cr_bigw.read_to_end(32_768).await.unwrap() });
         poll_fn(|pcx: &mut task::Context<'_>| -> Poll<io::Result<usize>> {
             Pin::new(&mut tr_bigw).poll_write(pcx, &big_fast_wire)
         })
@@ -3016,7 +3016,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
         })
         .await
         .unwrap();
-        assert!(reader_bigw.await.unwrap().len() >= H3_VECTORED_BODY_THRESHOLD);
+        assert!(reader_bigw.await.unwrap().len() >= H3_WIRE_SLAB_CAPACITY + 64);
     }
     {
         let waker: &'static Waker = Waker::noop();

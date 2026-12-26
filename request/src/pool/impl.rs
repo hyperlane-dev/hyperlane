@@ -220,26 +220,25 @@ impl<T> StripedH1Pool<T> {
         }
     }
 
-    /// Attempts to pop one non-expired matching connection from stripe `stripe_idx`.
+    /// Pops one non-expired matching connection from an already-locked stripe.
     ///
     /// # Arguments
     ///
     /// - `usize` - Stripe index (`0..H1_POOL_STRIPES`).
+    /// - `&mut H1PoolStripe<T>` - Locked stripe state.
     /// - `PoolLookup<'_>` - Borrowed origin, proxy, TLS, and timeout matching parameters.
     ///
     /// # Returns
     ///
     /// - `Option<T>` - A fresh pooled connection if found in this stripe.
     #[inline(always)]
-    fn take_from_stripe(&self, stripe_idx: usize, lookup: PoolLookup<'_>) -> Option<T> {
-        let Self {
-            stripes,
-            non_empty_mask,
-        } = self;
-        let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = stripes[stripe_idx]
-            .lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    fn take_from_locked_stripe(
+        &self,
+        stripe_idx: usize,
+        stripe: &mut H1PoolStripe<T>,
+        lookup: PoolLookup<'_>,
+    ) -> Option<T> {
+        let Self { non_empty_mask, .. } = self;
         if stripe.total == 0 {
             non_empty_mask.fetch_and(!(1u64 << stripe_idx), Ordering::Release);
             return None;
@@ -277,7 +276,27 @@ impl<T> StripedH1Pool<T> {
         found
     }
 
-    /// Takes one non-expired matching connection, probing the caller's preferred stripe first.
+    /// Attempts to pop one non-expired matching connection from stripe `stripe_idx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Stripe index (`0..H1_POOL_STRIPES`).
+    /// - `PoolLookup<'_>` - Borrowed origin, proxy, TLS, and timeout matching parameters.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<T>` - A fresh pooled connection if found in this stripe.
+    #[inline(always)]
+    fn take_from_stripe(&self, stripe_idx: usize, lookup: PoolLookup<'_>) -> Option<T> {
+        let Self { stripes, .. } = self;
+        let mut stripe: MutexGuard<'_, H1PoolStripe<T>> = stripes[stripe_idx]
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.take_from_locked_stripe(stripe_idx, &mut stripe, lookup)
+    }
+
+    /// Takes one non-expired matching connection, probing uncontended stripes first before blocking.
     ///
     /// # Arguments
     ///
@@ -288,22 +307,48 @@ impl<T> StripedH1Pool<T> {
     /// - `Option<T>` - A reusable keep-alive connection, or `None`.
     #[inline(always)]
     pub(crate) fn take(&self, lookup: PoolLookup<'_>) -> Option<T> {
-        let Self { non_empty_mask, .. } = self;
+        let Self {
+            stripes,
+            non_empty_mask,
+        } = self;
         let mask: u64 = non_empty_mask.load(Ordering::Acquire);
         if mask == 0 {
             return None;
         }
         let pref: usize = WORKER_H1_STRIPE.with(|idx: &usize| *idx);
         let pref_bit: u64 = 1u64 << pref;
-        if (mask & pref_bit) != 0
-            && let Some(conn) = self.take_from_stripe(pref, lookup)
-        {
-            return Some(conn);
+        let mut contended_mask: u64 = 0;
+        if (mask & pref_bit) != 0 {
+            match stripes[pref].lock.try_lock() {
+                Ok(mut guard) => {
+                    if let Some(conn) = self.take_from_locked_stripe(pref, &mut guard, lookup) {
+                        return Some(conn);
+                    }
+                }
+                Err(_) => {
+                    contended_mask |= pref_bit;
+                }
+            }
         }
         let mut remaining: u64 = mask & !pref_bit;
         while remaining != 0 {
             let idx: usize = remaining.trailing_zeros() as usize;
-            remaining &= remaining - 1;
+            let bit: u64 = 1u64 << idx;
+            remaining &= !bit;
+            match stripes[idx].lock.try_lock() {
+                Ok(mut guard) => {
+                    if let Some(conn) = self.take_from_locked_stripe(idx, &mut guard, lookup) {
+                        return Some(conn);
+                    }
+                }
+                Err(_) => {
+                    contended_mask |= bit;
+                }
+            }
+        }
+        while contended_mask != 0 {
+            let idx: usize = contended_mask.trailing_zeros() as usize;
+            contended_mask &= contended_mask - 1;
             if let Some(conn) = self.take_from_stripe(idx, lookup) {
                 return Some(conn);
             }

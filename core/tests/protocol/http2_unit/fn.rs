@@ -2710,3 +2710,78 @@ fn h2_conn_cell_ownership_and_fast_templates_cover_all_paths() {
         Poll::Ready(Err(_))
     ));
 }
+
+#[tokio::test]
+async fn h2_direct_slot_async_panic_slow_finish_and_post_overflow() {
+    let cfg: RequestConfig = RequestConfig::default();
+    let mut srv: Server = Server::default();
+    srv.route::<DeferredPanicH2Route>("/dpanic");
+    srv.route::<DeferredSilentH2Route>("/dsilent");
+    srv.route::<SilentH2Route>("/silent");
+    srv.route::<GatedH2Route>("/gated");
+    let env: ConnectionEnv = build_env(srv.clone(), cfg);
+    let mut cache: [Option<Box<H2ReusableSlot>>; H2_CONN_CACHED_SLOTS] =
+        [const { None }; H2_CONN_CACHED_SLOTS];
+    let mut cache_len: usize = 0;
+    let empty_slot: Box<H2ReusableSlot> = take_h2_slot(&mut cache, &mut cache_len);
+    let cleaned_empty: Box<H2ReusableSlot> =
+        h2_finish_slow_or_panic(&env.shared, empty_slot, None).await;
+    recycle_h2_slot(cleaned_empty);
+    let mut wire: Vec<u8> = Vec::new();
+    wire.extend_from_slice(H2_CLIENT_PREFACE);
+    wire.extend_from_slice(&build_h2_frame(H2_FRAME_SETTINGS, 0, 0, &[]));
+    let mut hdr_dp: Vec<u8> = vec![0x82, 0x87];
+    encode_hpack_lit_raw(&mut hdr_dp, ":path", "/dpanic", false);
+    wire.extend_from_slice(&build_h2_frame(
+        H2_FRAME_HEADERS,
+        H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM,
+        1,
+        &hdr_dp,
+    ));
+    let mut hdr_ds: Vec<u8> = vec![0x82, 0x87];
+    encode_hpack_lit_raw(&mut hdr_ds, ":path", "/dsilent", false);
+    wire.extend_from_slice(&build_h2_frame(
+        H2_FRAME_HEADERS,
+        H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM,
+        3,
+        &hdr_ds,
+    ));
+    let mut hdr_gated: Vec<u8> = vec![0x82, 0x87];
+    encode_hpack_lit_raw(&mut hdr_gated, ":path", "/gated", false);
+    for idx in 0..16u32 {
+        wire.extend_from_slice(&build_h2_frame(
+            H2_FRAME_HEADERS,
+            H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM,
+            5 + idx * 2,
+            &hdr_gated,
+        ));
+    }
+    let mut hdr_post_silent: Vec<u8> = vec![0x83, 0x87];
+    encode_hpack_lit_raw(&mut hdr_post_silent, ":path", "/silent", false);
+    wire.extend_from_slice(&build_h2_frame(
+        H2_FRAME_HEADERS,
+        H2_FLAG_END_HEADERS,
+        37,
+        &hdr_post_silent,
+    ));
+    wire.extend_from_slice(&build_h2_frame(
+        H2_FRAME_DATA,
+        H2_FLAG_END_STREAM,
+        37,
+        b"hi",
+    ));
+    let (mut client_io, server_io): (DuplexStream, DuplexStream) = duplex(512 * 1024);
+    let (_sh_tx, sh_rx): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
+    let srv_task: JoinHandle<()> = spawn(async move {
+        let conn: Result<H2Connection<DuplexStream>, String> = handshake_h2(server_io, &cfg).await;
+        serve_h2_connection(build_env(srv, cfg), dummy_peers(), conn, sh_rx).await;
+    });
+    client_io.write_all(&wire).await.unwrap();
+    let _: Result<(), io::Error> = client_io.shutdown().await;
+    sleep(Duration::from_millis(25)).await;
+    GATE_NOTIFY.notify_waiters();
+    let mut out: Vec<u8> = Vec::new();
+    let _: Result<usize, io::Error> = client_io.read_to_end(&mut out).await;
+    assert!(srv_task.await.is_ok());
+    assert!(!out.is_empty());
+}

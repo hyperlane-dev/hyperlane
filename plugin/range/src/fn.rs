@@ -98,7 +98,11 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 /// - `bool` - `true` when `byte` is `'0'..='9'`, `'-'`, `','`, `' '`, or `'\t'`.
 #[inline(always)]
 pub(crate) fn is_range_spec_byte(byte: u8) -> bool {
-    byte.is_ascii_digit() || byte == b'-' || byte == b',' || byte == b' ' || byte == b'\t'
+    byte.is_ascii_digit()
+        || byte == BYTE_DASH
+        || byte == BYTE_COMMA
+        || byte == BYTE_SPACE
+        || byte == BYTE_TAB
 }
 
 /// Validates that every byte in `bytes` belongs to the RFC 9110 byte-range-spec alphabet using 16-byte SIMD or scalar fallback.
@@ -230,7 +234,7 @@ pub(crate) fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
         }
         value = value
             .checked_mul(10)?
-            .checked_add(usize::from(byte - b'0'))?;
+            .checked_add(usize::from(byte - BYTE_ZERO))?;
     }
     Some(value)
 }
@@ -355,7 +359,7 @@ pub(crate) fn evaluate_if_range(if_range_raw: &str, response: &Response) -> bool
     if bytes.starts_with(WEAK_ETAG_PREFIX) || bytes.starts_with(WEAK_ETAG_PREFIX_LOWER) {
         return false;
     }
-    if bytes[0] == b'"' {
+    if bytes[0] == BYTE_QUOTE {
         let Some(resp_etag) = find_response_header_ci(response, ETAG) else {
             return false;
         };
@@ -363,7 +367,7 @@ pub(crate) fn evaluate_if_range(if_range_raw: &str, response: &Response) -> bool
         let resp_bytes: &[u8] = resp_trimmed.as_bytes();
         if resp_bytes.starts_with(WEAK_ETAG_PREFIX)
             || resp_bytes.starts_with(WEAK_ETAG_PREFIX_LOWER)
-            || !resp_bytes.starts_with(b"\"")
+            || !resp_bytes.starts_with(BYTE_QUOTE_SLICE)
         {
             return false;
         }
@@ -612,9 +616,13 @@ pub(crate) fn is_valid_boundary(boundary: &str) -> bool {
     if boundary.is_empty() || boundary.len() > 70 {
         return false;
     }
-    boundary
-        .bytes()
-        .all(|b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'+')
+    boundary.bytes().all(|b: u8| {
+        b.is_ascii_alphanumeric()
+            || b == BYTE_DASH
+            || b == BYTE_UNDERSCORE
+            || b == BYTE_DOT
+            || b == BYTE_PLUS
+    })
 }
 
 /// Returns the current worker thread's telemetry stripe index in `0..TELEMETRY_STRIPE_COUNT`.

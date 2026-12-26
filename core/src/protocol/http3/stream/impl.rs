@@ -219,7 +219,9 @@ impl H3DirectState {
         }
     }
 
-    /// Appends an HTTP/3 `DATA` frame header and queues `body`, using vectored `Bytes` chunks for medium/large payloads.
+    /// Appends an HTTP/3 `DATA` frame header and queues `body`, coalescing `HEADERS` + `DATA`
+    /// into one contiguous `wire_slab` `Bytes` chunk whenever the combined payload fits within
+    /// [`H3_WIRE_SLAB_CAPACITY`].
     ///
     /// # Arguments
     ///
@@ -229,8 +231,27 @@ impl H3DirectState {
         let wire: &mut Vec<u8> = self.get_mut_pending_wire();
         wire.push(H3_FRAME_DATA as u8);
         encode_varint(body.len() as u64, wire);
-        if body.len() >= H3_VECTORED_BODY_THRESHOLD {
-            let head_len: usize = wire.len();
+        let head_len: usize = wire.len();
+        let total_len: usize = head_len + body.len();
+        if total_len <= H3_WIRE_SLAB_CAPACITY {
+            let chunk: Bytes = {
+                let Self {
+                    pending_wire,
+                    wire_slab,
+                    ..
+                } = self;
+                if wire_slab.capacity() < total_len {
+                    wire_slab.reserve(H3_WIRE_SLAB_CAPACITY);
+                }
+                wire_slab.extend_from_slice(&pending_wire[..head_len]);
+                wire_slab.extend_from_slice(body);
+                pending_wire.clear();
+                wire_slab.split().freeze()
+            };
+            self.set_pending_wire_offset(0);
+            self.set_pending_chunks([Bytes::new(), chunk]);
+            self.set_pending_chunks_start(1);
+        } else {
             let head_chunk: Bytes = {
                 let Self {
                     pending_wire,
@@ -247,9 +268,6 @@ impl H3DirectState {
             self.set_pending_wire_offset(0);
             self.set_pending_chunks([head_chunk, Bytes::copy_from_slice(body)]);
             self.set_pending_chunks_start(0);
-        } else {
-            wire.extend_from_slice(body);
-            self.set_pending_wire_offset(0);
         }
     }
 
@@ -403,7 +421,7 @@ impl H3DirectState {
         let is_head: bool = self.get_is_head();
         let emit_body: bool = !is_head && !body_slice.is_empty();
         if emit_body
-            && (body_slice.len() > length || body_slice.len() >= H3_VECTORED_BODY_THRESHOLD)
+            && (body_slice.len() > length || body_slice.len() > H3_FAST_SINGLE_CHUNK_BODY_MAX)
         {
             return None;
         }
@@ -946,7 +964,7 @@ impl Transport for H3DirectTransport {
         let body_slice: &[u8] = response.get_body().as_slice();
         let fast_ct_byte: Option<u8> = if response.get_status_code() == HttpStatus::Ok.code()
             && !is_head_call
-            && body_slice.len() < H3_VECTORED_BODY_THRESHOLD
+            && body_slice.len() <= H3_FAST_SINGLE_CHUNK_BODY_MAX
         {
             let resp_headers: &ResponseHeaders = response.get_headers();
             if resp_headers.is_empty() {

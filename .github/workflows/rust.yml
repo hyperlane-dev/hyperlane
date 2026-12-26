@@ -502,6 +502,7 @@ jobs:
             "hyperlane-plugin-etag"
             "hyperlane-plugin-feature-flags"
             "hyperlane-plugin-gateway"
+            "hyperlane-plugin-geoip"
             "hyperlane-plugin-graphql"
             "hyperlane-plugin-grpc"
             "hyperlane-plugin-health"
