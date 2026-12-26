@@ -97,6 +97,30 @@ pub(crate) const RESPONSE_TOO_LARGE: &str = "HTTP response exceeds maximum allow
 /// The error for an excessive sequence of 1xx interim responses.
 pub(crate) const TOO_MANY_INTERIM_RESPONSES: &str = "Too many interim HTTP responses";
 
+/// ASCII `'0'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_ZERO: u8 = b'0';
+
+/// ASCII `'9'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_NINE: u8 = b'9';
+
+/// ASCII `'a'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_LOWER_A: u8 = b'a';
+
+/// ASCII `'f'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_LOWER_F: u8 = b'f';
+
+/// ASCII `'A'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_UPPER_A: u8 = b'A';
+
+/// ASCII `'F'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_UPPER_F: u8 = b'F';
+
+/// Canonical ASCII reason phrase bytes for HTTP `200 OK`.
+pub(crate) const REASON_OK_BYTES: &[u8] = b"OK";
+
+/// Canonical reason phrase string for HTTP `200 OK`.
+pub(crate) const REASON_OK_STR: &str = "OK";
+
 /// The separator before a chunk extension.
 pub(crate) const CHUNK_EXTENSION_SEPARATOR: u8 = b';';
 

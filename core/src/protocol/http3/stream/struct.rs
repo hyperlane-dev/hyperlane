@@ -78,6 +78,11 @@ pub(crate) struct H3DirectState {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) pending_chunks_start: u8,
+    /// Per-stream reusable `BytesMut` slab supplying zero-alloc `Bytes` chunks directly to Quinn.
+    #[get(skip)]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) wire_slab: BytesMut,
 }
 
 /// Direct `Transport` implementation that encodes responses straight into

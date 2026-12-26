@@ -1058,6 +1058,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
             direct_complete: false,
             pending_chunks: [Bytes::new(), Bytes::new()],
             pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+            wire_slab: BytesMut::new(),
         };
         st.release();
         assert_eq!(st.pending_head.capacity(), 0);
@@ -1122,6 +1123,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         drop(tr_unfin);
@@ -1146,6 +1148,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let mut resp_te: Response = Response::default();
@@ -1194,6 +1197,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let mut resp_bad: Response = Response::default();
@@ -1223,6 +1227,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let mut resp_head: Response = Response::default();
@@ -1260,6 +1265,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let mut resp_sse: Response = Response::default();
@@ -1297,6 +1303,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let fast_wire: Vec<u8> = [
@@ -1331,6 +1338,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let over_end: Vec<u8> = [vec![b'a'; RESPONSE_HEAD_MAX + 8], b"\r\n\r\n".to_vec()].concat();
@@ -1359,6 +1367,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         assert!(matches!(
@@ -1386,6 +1395,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         assert!(matches!(
@@ -1417,6 +1427,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         assert!(matches!(
@@ -1462,6 +1473,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         assert!(matches!(
@@ -1492,6 +1504,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         assert!(matches!(
@@ -1524,6 +1537,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         tr.state.send_stream = None;
@@ -1552,6 +1566,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         tr.state.send_stream = None;
@@ -1580,6 +1595,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         tr.state.send_stream = None;
@@ -1640,6 +1656,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let mut resp: Response = Response::default();
@@ -1683,6 +1700,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         assert!(matches!(
@@ -1715,6 +1733,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let mut resp: Response = Response::default();
@@ -1756,6 +1775,7 @@ async fn h3_direct_transport_and_guard_full_coverage() {
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         assert!(matches!(
@@ -2292,6 +2312,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let payload: Vec<u8> = vec![b'V'; H3_VECTORED_BODY_THRESHOLD + 2048];
@@ -2325,6 +2346,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let body: Vec<u8> = vec![b'W'; H3_VECTORED_BODY_THRESHOLD + 128];
@@ -2359,6 +2381,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let body: Vec<u8> = vec![b'B'; H3_VECTORED_BODY_THRESHOLD + 64];
@@ -2399,6 +2422,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let mut resp: Response = Response::default();
@@ -2435,6 +2459,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
             direct_complete: false,
             pending_chunks: [Bytes::from_static(b"a"), Bytes::from_static(b"b")],
             pending_chunks_start: 0,
+            wire_slab: BytesMut::new(),
         };
         assert!(matches!(
             st.poll_drain_pending_chunks(&mut cx),
@@ -2465,6 +2490,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
                 direct_complete: false,
                 pending_chunks: [Bytes::new(), Bytes::new()],
                 pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
             },
         );
         let payload: Vec<u8> = vec![b'Q'; H3_VECTORED_BODY_THRESHOLD + 512];
@@ -2485,6 +2511,287 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
         .unwrap();
         let got: Vec<u8> = reader.await.unwrap();
         assert!(got.ends_with(&payload));
+    }
+    {
+        let (ss_empty, mut cr_empty): (SendStream, RecvStream) =
+            open_pair(&s_cl_conn, &s_srv_conn).await;
+        let mut tr_empty: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_empty),
+                pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_empty: Response = Response::default();
+        assert!(matches!(
+            Pin::new(&mut tr_empty).poll_write_response(&mut cx, &mut resp_empty, false),
+            Some(Poll::Ready(Ok(())))
+        ));
+        let got_empty: Vec<u8> = cr_empty.read_to_end(1024).await.unwrap();
+        assert!(!got_empty.is_empty());
+    }
+    {
+        let (ss_head, mut cr_head): (SendStream, RecvStream) =
+            open_pair(&s_cl_conn, &s_srv_conn).await;
+        let mut tr_head: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_head),
+                pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: true,
+                is_head: true,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_head: Response = Response::default();
+        resp_head.set_body(b"abc");
+        assert!(matches!(
+            Pin::new(&mut tr_head).poll_write_response(&mut cx, &mut resp_head, false),
+            Some(Poll::Ready(Ok(())))
+        ));
+        let got_head: Vec<u8> = cr_head.read_to_end(1024).await.unwrap();
+        assert!(!got_head.ends_with(b"abc"));
+    }
+    {
+        let (ss_bp, mut cr_bp): (SendStream, RecvStream) = open_pair(&s_cl_conn, &s_srv_conn).await;
+        let mut tr_bp: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_bp),
+                pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let bp_payload: Vec<u8> = vec![b'B'; 128];
+        let mut resp_bp: Response = Response::default();
+        resp_bp.set_body(bp_payload.clone());
+        assert!(matches!(
+            Pin::new(&mut tr_bp).poll_write_response(&mut cx, &mut resp_bp, false),
+            Some(Poll::Pending)
+        ));
+        let reader_bp: JoinHandle<Vec<u8>> =
+            spawn(async move { cr_bp.read_to_end(1024).await.unwrap() });
+        poll_fn(|pcx: &mut task::Context<'_>| -> Poll<io::Result<()>> {
+            Pin::new(&mut tr_bp)
+                .poll_write_response(pcx, &mut resp_bp, false)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(reader_bp.await.unwrap().ends_with(&bp_payload));
+    }
+    {
+        let mut tr_err: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: None,
+                pending_wire: Vec::new(),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_err: Response = Response::default();
+        resp_err.set_body(b"err");
+        assert!(matches!(
+            Pin::new(&mut tr_err).poll_write_response(&mut cx, &mut resp_err, false),
+            Some(Poll::Ready(Err(_)))
+        ));
+    }
+    {
+        let (ss_multi, mut cr_multi): (SendStream, RecvStream) =
+            open_pair(&s_cl_conn, &s_srv_conn).await;
+        let big_wire: Vec<u8> = vec![b'M'; H3_SLAB_MAX_WRITE + 64];
+        let mut st_multi: H3DirectState = H3DirectState {
+            send_stream: Some(ss_multi),
+            pending_wire: big_wire.clone(),
+            pending_wire_offset: 0,
+            pending_head: Vec::new(),
+            head_sent: true,
+            suppress_body: false,
+            is_head: false,
+            announced_len: None,
+            body_len: 0,
+            finished: false,
+            failed: false,
+            direct_inflight: false,
+            direct_complete: false,
+            pending_chunks: [Bytes::new(), Bytes::new()],
+            pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+            wire_slab: BytesMut::new(),
+        };
+        let reader_multi: JoinHandle<Vec<u8>> =
+            spawn(async move { cr_multi.read_to_end(16_384).await.unwrap() });
+        poll_fn(|pcx: &mut task::Context<'_>| -> Poll<io::Result<()>> {
+            st_multi.poll_drain_pending_wire(pcx)
+        })
+        .await
+        .unwrap();
+        st_multi.mark_finished();
+        assert_eq!(reader_multi.await.unwrap(), big_wire);
+    }
+    {
+        let (ss_large, mut cr_large): (SendStream, RecvStream) =
+            open_pair(&s_cl_conn, &s_srv_conn).await;
+        let mut tr_large: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_large),
+                pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let large_body: Vec<u8> = vec![b'L'; H3_VECTORED_BODY_THRESHOLD];
+        let mut resp_large: Response = Response::default();
+        resp_large.set_body(large_body.clone());
+        let reader_large: JoinHandle<Vec<u8>> =
+            spawn(async move { cr_large.read_to_end(8_192).await.unwrap() });
+        poll_fn(|pcx: &mut task::Context<'_>| -> Poll<io::Result<()>> {
+            Pin::new(&mut tr_large)
+                .poll_write_response(pcx, &mut resp_large, false)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(reader_large.await.unwrap().ends_with(&large_body));
+    }
+    {
+        let (ss_204, mut cr_204): (SendStream, RecvStream) =
+            open_pair(&s_cl_conn, &s_srv_conn).await;
+        let mut tr_204: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_204),
+                pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_204: Response = Response::default();
+        resp_204.set_status_code(204);
+        resp_204.set_body(b"ignored");
+        let reader_204: JoinHandle<Vec<u8>> =
+            spawn(async move { cr_204.read_to_end(1024).await.unwrap() });
+        poll_fn(|pcx: &mut task::Context<'_>| -> Poll<io::Result<()>> {
+            Pin::new(&mut tr_204)
+                .poll_write_response(pcx, &mut resp_204, false)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!reader_204.await.unwrap().ends_with(b"ignored"));
+    }
+    {
+        let (ss_hdr_only, mut cr_hdr_only): (SendStream, RecvStream) =
+            open_pair(&s_cl_conn, &s_srv_conn).await;
+        let mut tr_hdr_only: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_hdr_only),
+                pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_hdr_only: Response = Response::default();
+        let reader_hdr_only: JoinHandle<Vec<u8>> =
+            spawn(async move { cr_hdr_only.read_to_end(1024).await.unwrap() });
+        poll_fn(|pcx: &mut task::Context<'_>| -> Poll<io::Result<()>> {
+            Pin::new(&mut tr_hdr_only)
+                .poll_write_response(pcx, &mut resp_hdr_only, true)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(tr_hdr_only.state.get_head_sent());
+        tr_hdr_only.state.mark_finished();
+        assert!(!reader_hdr_only.await.unwrap().is_empty());
     }
     s_cl_ep.close(VarInt::from_u32(0), b"done");
     s_srv_ep.close(VarInt::from_u32(0), b"done");

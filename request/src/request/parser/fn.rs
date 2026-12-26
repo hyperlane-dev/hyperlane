@@ -166,9 +166,9 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
     let mut size: usize = 0;
     for &byte in size_bytes {
         let nibble: usize = match byte {
-            b'0'..=b'9' => usize::from(byte - b'0'),
-            b'a'..=b'f' => usize::from(byte - b'a' + 10),
-            b'A'..=b'F' => usize::from(byte - b'A' + 10),
+            PARSER_HEX_ZERO..=PARSER_HEX_NINE => usize::from(byte - PARSER_HEX_ZERO),
+            PARSER_HEX_LOWER_A..=PARSER_HEX_LOWER_F => usize::from(byte - PARSER_HEX_LOWER_A + 10),
+            PARSER_HEX_UPPER_A..=PARSER_HEX_UPPER_F => usize::from(byte - PARSER_HEX_UPPER_A + 10),
             _ => return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest)),
         };
         size = size
@@ -1161,8 +1161,8 @@ pub(crate) fn parse_final_response_head(
     let reason_bytes: &[u8] = headers_bytes[reason_start..status_line_end].trim_ascii();
     let reason_phrase: String = if reason_bytes.is_empty() {
         HttpStatus::Unknown.to_string()
-    } else if reason_bytes == b"OK" {
-        "OK".to_owned()
+    } else if reason_bytes == REASON_OK_BYTES {
+        REASON_OK_STR.to_owned()
     } else {
         let needs_ws_collapse: bool = reason_bytes.contains(&TAB_U8)
             || reason_bytes

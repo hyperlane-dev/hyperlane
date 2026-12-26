@@ -94,7 +94,7 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     if !path.starts_with(prefix) {
         return false;
     }
-    path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/'
+    path.len() == prefix.len() || path.as_bytes()[prefix.len()] == QUOTA_BYTE_SLASH
 }
 
 /// Borrows the trimmed first value of a lowercased request header without heap allocation.
@@ -129,13 +129,13 @@ pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &str {
     let mut pos: usize = buf.len();
     loop {
         pos -= 1;
-        buf[pos] = b'0' + ((value % 10) as u8);
+        buf[pos] = QUOTA_BYTE_ZERO + ((value % 10) as u8);
         value /= 10;
         if value == 0 {
             break;
         }
     }
-    // SAFETY: Every byte written in `pos..20` is an ASCII decimal digit (`b'0'..=b'9'`).
+    // SAFETY: Every byte written in `pos..20` is an ASCII decimal digit.
     unsafe { from_utf8_unchecked(&buf[pos..]) }
 }
 

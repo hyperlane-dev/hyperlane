@@ -169,7 +169,9 @@ pub(crate) async fn serve_h2_connection<T>(
                     store_or_recycle_h2_slot(&mut cached_slots, &mut cached_len, returned);
                 }
             }
+            let pre_existing_active: u16 = active_mask;
             let mut accepted_batch: usize = 0;
+            let mut pushed_extra: bool = false;
             let mut just_closed_accept: bool = false;
             while accepting && accepted_batch < 64 {
                 match connection.poll_accept(cx) {
@@ -207,6 +209,7 @@ pub(crate) async fn serve_h2_connection<T>(
                             requests.get_or_insert_with(FuturesUnordered::new).push(
                                 h2_request_task(shared, peers, request, send_response, req_slot),
                             );
+                            pushed_extra = true;
                         }
                         accepted_batch += 1;
                     }
@@ -242,7 +245,8 @@ pub(crate) async fn serve_h2_connection<T>(
                 return Poll::Pending;
             }
             let need_loop: bool = completed_batch > 0
-                || (accepted_batch > 0 && active_mask != 0)
+                || pushed_extra
+                || (accepted_batch > 0 && pre_existing_active != 0)
                 || just_closed_accept;
             if !need_loop {
                 return Poll::Pending;

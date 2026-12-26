@@ -681,6 +681,7 @@ fn tls_transport_read_write_shutdown_full_coverage() {
         Pin::new(&mut tr).poll_write_vectored(
             &mut cx,
             &[
+                IoSlice::new(&[]),
                 IoSlice::new(&half_big),
                 IoSlice::new(&[b'r'; 32]),
                 IoSlice::new(b"extra")

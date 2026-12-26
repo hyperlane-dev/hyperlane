@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**50 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**51 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (50)
+## Official Plugins (51)
 
 | Crate                                                             | Path                     | Hook Order (Req / Resp) | Capabilities                                                                                                                                                    |
 | :---------------------------------------------------------------- | :----------------------- | :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -55,6 +55,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-rate-limit`](./rate_limit/README.md)           | `plugin/rate_limit`      | `-95` / —               | 64-shard lock-free atomic GCRA & fixed-window limiter, bounded key store, `KeyExtractor`/`RateLimitStore` traits, RFC `RateLimit-*` headers                     |
 | [`hyperlane-plugin-bulkhead`](./bulkhead/README.md)               | `plugin/bulkhead`        | `-93` / `86`            | Partitioned wait-free CAS bulkhead isolation, bounded FIFO wait queue with deadline eviction, AIMD/Vegas adaptive ceiling, RAII permits, prebuilt `503`         |
 | [`hyperlane-plugin-circuit-breaker`](./circuit_breaker/README.md) | `plugin/circuit_breaker` | `-92` / `88`            | Route/prefix-scoped lock-free atomic sliding-window HTTP circuit breaker (`Closed`/`Open`/`HalfOpen` probe gating), status predicate, prebuilt `503`            |
+| [`hyperlane-plugin-signing`](./signing/README.md)                 | `plugin/signing`         | `-91` / —               | Pure-Rust FIPS 180-4 HMAC-SHA256 request signature verification, precomputed midstates, `O(1)` key rotation, streaming canonical base, 64-shard replay guard    |
 | [`hyperlane-plugin-auth`](./auth/README.md)                       | `plugin/auth`            | `-90` / —               | Pure-Rust HS256 JWT (`kid` rotation), API key, HTTP Basic, RBAC `AuthPrincipal`, extensible async `Authenticator`                                               |
 | [`hyperlane-plugin-rbac`](./rbac/README.md)                       | `plugin/rbac`            | `-89` / —               | Compiled transitive-DAG 256-bit bitset RBAC/ABAC policy engine, deny-overrides-allow, `O(1)` exact/prefix routes, zero-alloc CSV roles, prebuilt `401`/`403`    |
 | [`hyperlane-plugin-canary`](./canary/README.md)                   | `plugin/canary`          | `-88` / `-68`           | Feature flags, A/B experiments & deterministic `XxHash3_64` basis-point sticky rollouts, forced overrides, `X-Variant` + `Vary`                                 |

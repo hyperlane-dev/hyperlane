@@ -132,6 +132,18 @@ pub(crate) const HTTP_MAX_QUERY_PARAM_COUNT: usize = 1024;
 /// Maximum existing header count reused in place across consecutive keep-alive requests.
 pub(crate) const MAX_REUSED_HEADERS: usize = 16;
 
+/// Leading uppercase `'H'` byte for fast-path wire header matching.
+pub(crate) const WIRE_HDR_FIRST_H: u8 = b'H';
+
+/// Leading uppercase `'A'` byte for fast-path wire header matching.
+pub(crate) const WIRE_HDR_FIRST_A: u8 = b'A';
+
+/// Leading uppercase `'U'` byte for fast-path wire header matching.
+pub(crate) const WIRE_HDR_FIRST_U: u8 = b'U';
+
+/// Leading uppercase `'C'` byte for fast-path wire header matching.
+pub(crate) const WIRE_HDR_FIRST_C: u8 = b'C';
+
 /// Compile-time lookup table of valid RFC 9110 HTTP header token bytes.
 pub(crate) const HTTP_HEADER_TOKEN_TABLE: [bool; 256] = {
     let mut table: [bool; 256] = [false; 256];

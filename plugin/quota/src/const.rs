@@ -137,3 +137,9 @@ pub(crate) const ERR_EMPTY_ROUTE_PATH: &str = "quota route path must not be empt
 
 /// Error message when a route cost is zero.
 pub(crate) const ERR_INVALID_ROUTE_COST: &str = "quota route cost must be greater than zero";
+
+/// ASCII `'/'` slash byte for segment-bounded prefix checks.
+pub(crate) const QUOTA_BYTE_SLASH: u8 = b'/';
+
+/// ASCII `'0'` byte for decimal digit rendering.
+pub(crate) const QUOTA_BYTE_ZERO: u8 = b'0';

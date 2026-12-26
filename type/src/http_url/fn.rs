@@ -1,6 +1,6 @@
 use super::*;
 
-/// Scans 4-byte unrolled batches for URL query or fragment validation until `stop_byte` or invalid byte.
+/// Scans 16-byte SIMD and 4-byte unrolled batches for URL query or fragment validation until `stop_byte` or invalid byte.
 ///
 /// # Arguments
 ///
@@ -15,6 +15,65 @@ use super::*;
 #[inline(always)]
 fn scan_url_component(bytes: &[u8], mut pos: usize, mask: u8, stop_byte: u8) -> Option<usize> {
     let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vmin: uint8x16_t = vdupq_n_u8(0x21);
+            let vmax: uint8x16_t = vdupq_n_u8(0x7e);
+            let vquote: uint8x16_t = vdupq_n_u8(b'"');
+            let vlt: uint8x16_t = vdupq_n_u8(b'<');
+            let vgt: uint8x16_t = vdupq_n_u8(b'>');
+            let vhash: uint8x16_t = vdupq_n_u8(b'#');
+            let vbt: uint8x16_t = vdupq_n_u8(b'`');
+            while pos + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let in_range: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vmin), vcleq_u8(chunk, vmax));
+                let bad: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vlt)),
+                    vorrq_u8(
+                        vceqq_u8(chunk, vgt),
+                        vorrq_u8(vceqq_u8(chunk, vhash), vceqq_u8(chunk, vbt)),
+                    ),
+                );
+                if vminvq_u8(in_range) == 0 || vmaxvq_u8(bad) != 0 {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(0x20);
+            let vdel: __m128i = _mm_set1_epi8(0x7f);
+            let vquote: __m128i = _mm_set1_epi8(b'"' as i8);
+            let vlt: __m128i = _mm_set1_epi8(b'<' as i8);
+            let vgt: __m128i = _mm_set1_epi8(b'>' as i8);
+            let vhash: __m128i = _mm_set1_epi8(b'#' as i8);
+            let vbt: __m128i = _mm_set1_epi8(b'`' as i8);
+            while pos + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let in_range: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vspace), _mm_cmplt_epi8(chunk, vdel));
+                let bad: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vlt)),
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(chunk, vgt),
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vhash), _mm_cmpeq_epi8(chunk, vbt)),
+                    ),
+                );
+                if _mm_movemask_epi8(in_range) != 0xFFFF || _mm_movemask_epi8(bad) != 0 {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
     while pos + 4 <= len {
         let b0: u8 = bytes[pos];
         let b1: u8 = bytes[pos + 1];

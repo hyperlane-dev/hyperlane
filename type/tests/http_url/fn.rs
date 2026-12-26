@@ -146,4 +146,23 @@ fn test_http_url_fast_path_and_fallback_full_branch_coverage() {
         let reference: Result<Url, ParseError> = Url::parse(raw);
         assert_eq!(parsed.is_ok(), reference.is_ok());
     }
+    let long_url: &str = "https://example.com/api/v1/items?alpha=0123456789abcdef&beta=fedcba9876543210#section_0123456789abcdef";
+    let parsed_long: HttpUrlComponents = HttpUrlComponents::parse(long_url).unwrap();
+    assert_eq!(
+        parsed_long.query.as_deref(),
+        Some("alpha=0123456789abcdef&beta=fedcba9876543210")
+    );
+    assert_eq!(
+        parsed_long.fragment.as_deref(),
+        Some("section_0123456789abcdef")
+    );
+    let long_bad_query: &str =
+        "https://example.com/api?alpha=0123456789abcdef<bad>0123456789abcdef";
+    let parsed_bad: HttpUrlComponents = HttpUrlComponents::parse(long_bad_query).unwrap();
+    let ref_bad: Url = Url::parse(long_bad_query).unwrap();
+    assert_eq!(parsed_bad.query.as_deref(), ref_bad.query());
+    let long_space_query: &str = "https://example.com/api?alpha=0123456789abcdef spaced_0123456789";
+    let parsed_space: HttpUrlComponents = HttpUrlComponents::parse(long_space_query).unwrap();
+    let ref_space: Url = Url::parse(long_space_query).unwrap();
+    assert_eq!(parsed_space.query.as_deref(), ref_space.query());
 }

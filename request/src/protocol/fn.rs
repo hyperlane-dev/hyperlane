@@ -1,5 +1,99 @@
 use super::*;
 
+/// Advances past leading RFC 3986 unreserved ASCII bytes using 16-byte SIMD (NEON/SSE2) when available.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw UTF-8 input slice.
+///
+/// # Returns
+///
+/// - `usize` - Number of leading bytes that require no percent-encoding.
+#[inline(always)]
+fn scan_unreserved_prefix(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: uint8x16_t = vdupq_n_u8(b'a');
+            let vlz: uint8x16_t = vdupq_n_u8(b'z');
+            let vua: uint8x16_t = vdupq_n_u8(b'A');
+            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
+            let v0: uint8x16_t = vdupq_n_u8(b'0');
+            let v9: uint8x16_t = vdupq_n_u8(b'9');
+            let vdash: uint8x16_t = vdupq_n_u8(b'-');
+            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            let vdot: uint8x16_t = vdupq_n_u8(b'.');
+            let vtilde: uint8x16_t = vdupq_n_u8(b'~');
+            while pos + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
+                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
+                let is_punct: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder)),
+                    vorrq_u8(vceqq_u8(chunk, vdot), vceqq_u8(chunk, vtilde)),
+                );
+                let ok: uint8x16_t =
+                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
+                if vminvq_u8(ok) == 0 {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            let vdot: __m128i = _mm_set1_epi8(b'.' as i8);
+            let vtilde: __m128i = _mm_set1_epi8(b'~' as i8);
+            while pos + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let is_lower: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                let is_punct: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder)),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdot), _mm_cmpeq_epi8(chunk, vtilde)),
+                );
+                let ok: __m128i = _mm_or_si128(
+                    _mm_or_si128(is_lower, is_upper),
+                    _mm_or_si128(is_digit, is_punct),
+                );
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    while pos < len {
+        let byte: u8 = bytes[pos];
+        if !(byte.is_ascii_alphanumeric() || UNRESERVED_PUNCT_BYTES.contains(&byte)) {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
 /// Percent-encodes one query or form component using unreserved RFC 3986 characters.
 ///
 /// # Arguments
@@ -7,15 +101,27 @@ use super::*;
 /// - `&str` - Raw unencoded key or value text.
 /// - `&mut String` - Destination string receiving percent-encoded bytes.
 pub(crate) fn push_percent_encoded(input: &str, out: &mut String) {
-    for &byte in input.as_bytes() {
-        let unreserved: bool = byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte);
-        if unreserved {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX_UPPER[(byte >> 4) as usize]));
-            out.push(char::from(HEX_UPPER[(byte & 0x0f) as usize]));
+    let bytes: &[u8] = input.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    while pos < len {
+        let clean: usize = scan_unreserved_prefix(&bytes[pos..]);
+        if clean > 0 {
+            out.push_str(&input[pos..pos + clean]);
+            pos += clean;
+            if pos >= len {
+                break;
+            }
         }
+        let byte: u8 = bytes[pos];
+        let encoded: [u8; 3] = [
+            PERCENT_U8,
+            HEX_UPPER[(byte >> 4) as usize],
+            HEX_UPPER[(byte & 0x0f) as usize],
+        ];
+        // SAFETY: `encoded` consists solely of ASCII `'%'` and uppercase hex digits.
+        out.push_str(unsafe { from_utf8_unchecked(&encoded) });
+        pos += 1;
     }
 }
 
@@ -265,7 +371,7 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
                 ipv4_ok = false;
             }
         } else {
-            if prev == POINT_U8 && byte == b'x' {
+            if prev == POINT_U8 && byte == LOWER_X_U8 {
                 saw_x_label = true;
             }
             all_numeric_or_dot = false;
@@ -383,9 +489,9 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(HOST.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
         if needs_brackets {
-            out.push(b'[');
+            out.push(LBRACKET_U8);
             out.extend_from_slice(host_value.as_bytes());
-            out.push(b']');
+            out.push(RBRACKET_U8);
         } else {
             out.extend_from_slice(host_value.as_bytes());
         }
@@ -461,9 +567,9 @@ pub(crate) fn build_wire_request_parts_into(
         out.extend_from_slice(HOST.as_bytes());
         out.extend_from_slice(HEADER_VALUE_SEPARATOR);
         if needs_brackets {
-            out.push(b'[');
+            out.push(LBRACKET_U8);
             out.extend_from_slice(host_value.as_bytes());
-            out.push(b']');
+            out.push(RBRACKET_U8);
         } else {
             out.extend_from_slice(host_value.as_bytes());
         }
@@ -793,16 +899,16 @@ fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
         let mut off: usize = 0;
         stack[off..off + scheme.len()].copy_from_slice(scheme);
         off += scheme.len();
-        stack[off..off + 3].copy_from_slice(b"://");
+        stack[off..off + 3].copy_from_slice(SCHEME_SEPARATOR_BYTES);
         off += 3;
         if needs_brackets {
-            stack[off] = b'[';
+            stack[off] = LBRACKET_U8;
             off += 1;
         }
         stack[off..off + host_bytes.len()].copy_from_slice(host_bytes);
         off += host_bytes.len();
         if needs_brackets {
-            stack[off] = b']';
+            stack[off] = RBRACKET_U8;
             off += 1;
         }
         if !port_slice.is_empty() {
@@ -824,13 +930,13 @@ fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
     }
     let mut owned: Vec<u8> = take_client_buffer(total_len);
     owned.extend_from_slice(scheme);
-    owned.extend_from_slice(b"://");
+    owned.extend_from_slice(SCHEME_SEPARATOR_BYTES);
     if needs_brackets {
-        owned.push(b'[');
+        owned.push(LBRACKET_U8);
     }
     owned.extend_from_slice(host_bytes);
     if needs_brackets {
-        owned.push(b']');
+        owned.push(RBRACKET_U8);
     }
     if !port_slice.is_empty() {
         owned.push(COLON_U8);

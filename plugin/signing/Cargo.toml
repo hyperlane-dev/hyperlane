@@ -1,0 +1,20 @@
+[package]
+name = "hyperlane-plugin-signing"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Ultra-fast HMAC-SHA256 HTTP request signature verification and anti-replay middleware for Hyperlane with zero-dependency pure-Rust FIPS 180-4 SHA-256, precomputed per-key ipad/opad midstates, O(1) multi-key rotation ring with expiration, zero-allocation streaming canonical signing base, constant-time verification, monotonic clock-skew window guard, 64-way cache-line-aligned sharded nonce replay protection, zero-future synchronous hot path, prebuilt HTTP/1.1 401 wire responses, and 32-stripe telemetry."""
+keywords = ["http", "hmac", "signing", "security", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }

@@ -427,4 +427,19 @@ fn multipart_and_form_edge_cases_cover_all_branches() {
     assert_eq!(form.get("a"), Some(&"/".to_string()));
     assert_eq!(form.get("b"), Some(&"foo%2".to_string()));
     assert_eq!(form.get("c"), Some(&"\u{FFFD}\u{FFFD}".to_string()));
+    let long_form: HashMapXxHash3_64<String, String> = MultipartFormData::parse_url_encoded(
+        "clean_long_key_0123456789=clean_long_value_0123456789abcdef&escaped=0123456789abcdef01+tail_0123456789abcdef%21end&ends_plus=0123456789abcdef+",
+    );
+    assert_eq!(
+        long_form.get("clean_long_key_0123456789"),
+        Some(&"clean_long_value_0123456789abcdef".to_string())
+    );
+    assert_eq!(
+        long_form.get("escaped"),
+        Some(&"0123456789abcdef01 tail_0123456789abcdef!end".to_string())
+    );
+    assert_eq!(
+        long_form.get("ends_plus"),
+        Some(&"0123456789abcdef ".to_string())
+    );
 }

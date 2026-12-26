@@ -174,6 +174,51 @@ impl H3DirectState {
         Poll::Ready(Ok(()))
     }
 
+    /// Writes a single slab-backed `Bytes` chunk directly via `SendStream::write_chunks`, spilling to
+    /// `pending_chunks` only under QUIC flow-control backpressure.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    /// - `Bytes` - Encoded HTTP/3 wire chunk.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<()>>` - `Ready(Ok(()))` once accepted, or `Pending` under backpressure.
+    #[inline(always)]
+    pub(super) fn poll_write_single_chunk(
+        &mut self,
+        context: &mut task::Context<'_>,
+        chunk: Bytes,
+    ) -> Poll<io::Result<()>> {
+        let mut single: [Bytes; 1] = [chunk];
+        let Self { send_stream, .. } = self;
+        let Some(stream) = send_stream.as_mut() else {
+            return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
+        };
+        let poll_res: Poll<Result<(), WriteError>> = loop {
+            match pin!(stream.write_chunks(&mut single))
+                .as_mut()
+                .poll(context)
+            {
+                Poll::Ready(Ok(written)) if written.chunks == 1 => break Poll::Ready(Ok(())),
+                Poll::Ready(Ok(_)) => {}
+                Poll::Pending => break Poll::Pending,
+                Poll::Ready(Err(error)) => break Poll::Ready(Err(error)),
+            }
+        };
+        match poll_res {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Pending => {
+                let [rem]: [Bytes; 1] = single;
+                self.set_pending_chunks([Bytes::new(), rem]);
+                self.set_pending_chunks_start(1);
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(self.fail(&error.to_string()))),
+        }
+    }
+
     /// Appends an HTTP/3 `DATA` frame header and queues `body`, using vectored `Bytes` chunks for medium/large payloads.
     ///
     /// # Arguments
@@ -185,8 +230,20 @@ impl H3DirectState {
         wire.push(H3_FRAME_DATA as u8);
         encode_varint(body.len() as u64, wire);
         if body.len() >= H3_VECTORED_BODY_THRESHOLD {
-            let head_chunk: Bytes = Bytes::copy_from_slice(wire.as_slice());
-            wire.clear();
+            let head_len: usize = wire.len();
+            let head_chunk: Bytes = {
+                let Self {
+                    pending_wire,
+                    wire_slab,
+                    ..
+                } = self;
+                if wire_slab.capacity() < head_len {
+                    wire_slab.reserve(H3_WIRE_SLAB_CAPACITY.max(head_len));
+                }
+                wire_slab.extend_from_slice(&pending_wire[..head_len]);
+                pending_wire.clear();
+                wire_slab.split().freeze()
+            };
             self.set_pending_wire_offset(0);
             self.set_pending_chunks([head_chunk, Bytes::copy_from_slice(body)]);
             self.set_pending_chunks_start(0);
@@ -217,28 +274,34 @@ impl H3DirectState {
             }
         }
         while self.get_pending_wire_offset() < self.get_pending_wire().len() {
-            let start: usize = self.get_pending_wire_offset();
-            let Self {
-                send_stream,
-                pending_wire,
-                pending_wire_offset,
-                ..
-            } = self;
-            let Some(stream) = send_stream.as_mut() else {
-                return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
+            let wire_offset: usize = self.get_pending_wire_offset();
+            let wire_len: usize = self.get_pending_wire().len();
+            let take: usize = (wire_len - wire_offset).min(H3_SLAB_MAX_WRITE);
+            let chunk: Bytes = {
+                let Self {
+                    pending_wire,
+                    wire_slab,
+                    ..
+                } = self;
+                let rem: &[u8] = &pending_wire[wire_offset..wire_offset + take];
+                if wire_slab.capacity() < take {
+                    wire_slab.reserve(H3_WIRE_SLAB_CAPACITY);
+                }
+                wire_slab.extend_from_slice(rem);
+                wire_slab.split().freeze()
             };
-            match Pin::new(stream).poll_write(context, &pending_wire[start..]) {
-                Poll::Ready(Ok(written)) => {
-                    *pending_wire_offset += written;
-                }
-                Poll::Ready(Err(error)) => {
-                    return Poll::Ready(Err(self.fail(&error.to_string())));
-                }
-                Poll::Pending => return Poll::Pending,
+            let next_offset: usize = wire_offset + take;
+            if next_offset >= wire_len {
+                self.get_mut_pending_wire().clear();
+                self.set_pending_wire_offset(0);
+            } else {
+                self.set_pending_wire_offset(next_offset);
+            }
+            match self.poll_write_single_chunk(context, chunk) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
             }
         }
-        self.get_mut_pending_wire().clear();
-        self.set_pending_wire_offset(0);
         Poll::Ready(Ok(()))
     }
 
@@ -416,6 +479,7 @@ impl H3StreamGuard {
                     direct_complete: false,
                     pending_chunks: [Bytes::new(), Bytes::new()],
                     pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                    wire_slab: BytesMut::new(),
                 },
             ),
             request_config,
@@ -770,6 +834,73 @@ impl Transport for H3DirectTransport {
             return None;
         }
         let req_is_head: bool = state.is_head;
+        let body_slice: &[u8] = response.get_body().as_slice();
+        if response.get_headers().is_empty()
+            && response.get_status_code() == HttpStatus::Ok.code()
+            && !is_head_call
+            && body_slice.len() < H3_VECTORED_BODY_THRESHOLD
+        {
+            let body_len: usize = body_slice.len();
+            let mut digits_buf: [u8; B_20] = [0; B_20];
+            let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
+            let block_len: usize = if body_len == 0 { 5 } else { 6 + digits.len() };
+            let mut hdr: [u8; 40] = [0; 40];
+            hdr[0] = H3_FRAME_HEADERS as u8;
+            hdr[1] = block_len as u8;
+            hdr[2] = 0x00;
+            hdr[3] = 0x00;
+            hdr[4] = 0xC0 | 25;
+            let mut hdr_len: usize;
+            if body_len == 0 {
+                hdr[5] = 0xC4;
+                hdr[6] = 0xF4;
+                hdr_len = 7;
+            } else {
+                hdr[5] = 0x50 | 4;
+                hdr[6] = digits.len() as u8;
+                hdr[7..7 + digits.len()].copy_from_slice(digits);
+                hdr_len = 7 + digits.len();
+                hdr[hdr_len] = 0xC0 | 52;
+                hdr_len += 1;
+            }
+            let emit_body: bool = !req_is_head && body_len > 0;
+            if emit_body {
+                let mut varint_buf: [u8; 8] = [0; 8];
+                let varint_len: usize = encode_varint_stack(body_len as u64, &mut varint_buf);
+                hdr[hdr_len] = H3_FRAME_DATA as u8;
+                hdr_len += 1;
+                hdr[hdr_len..hdr_len + varint_len].copy_from_slice(&varint_buf[..varint_len]);
+                hdr_len += varint_len;
+            }
+            let total_wire: usize = hdr_len + if emit_body { body_len } else { 0 };
+            let slab: &mut BytesMut = state.get_mut_wire_slab();
+            if slab.capacity() < total_wire {
+                slab.reserve(H3_WIRE_SLAB_CAPACITY);
+            }
+            slab.extend_from_slice(&hdr[..hdr_len]);
+            if emit_body {
+                slab.extend_from_slice(body_slice);
+            }
+            let chunk: Bytes = slab.split().freeze();
+            if emit_body {
+                state.body_len = body_len;
+            }
+            state.announced_len = if req_is_head { None } else { Some(body_len) };
+            state.suppress_body = req_is_head;
+            state.head_sent = true;
+            return Some(match state.poll_write_single_chunk(context, chunk) {
+                Poll::Ready(Ok(())) => {
+                    state.mark_finished();
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Pending => {
+                    state.direct_inflight = true;
+                    state.direct_complete = true;
+                    Poll::Pending
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            });
+        }
         let wire: &mut Vec<u8> = state.get_mut_pending_wire();
         wire.clear();
         let meta: H3EncodedResponseMeta =

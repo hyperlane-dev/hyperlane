@@ -337,9 +337,9 @@ pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
 #[inline(always)]
 pub(crate) fn decode_hex_nibble(byte: u8) -> Option<u8> {
     match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
+        BYTE_ASCII_ZERO..=BYTE_ASCII_NINE => Some(byte - BYTE_ASCII_ZERO),
+        BYTE_ASCII_LOWER_A..=BYTE_ASCII_LOWER_F => Some(byte - BYTE_ASCII_LOWER_A + 10),
+        BYTE_ASCII_UPPER_A..=BYTE_ASCII_UPPER_F => Some(byte - BYTE_ASCII_UPPER_A + 10),
         _ => None,
     }
 }
@@ -588,7 +588,7 @@ pub(crate) fn extract_origin_from_referer(referer: &str) -> Option<&str> {
     let rest: &str = &trimmed[after_scheme..];
     let end_rel: usize = rest
         .bytes()
-        .position(|b: u8| b == BYTE_SLASH || b == b'?' || b == b'#')
+        .position(|b: u8| b == BYTE_SLASH || b == BYTE_QUERY_MARK || b == BYTE_FRAGMENT_HASH)
         .unwrap_or(rest.len());
     if end_rel == 0 {
         return None;

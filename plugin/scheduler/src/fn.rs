@@ -147,17 +147,26 @@ pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
-/// Returns current Unix epoch seconds.
+/// Returns current Unix epoch seconds using a process-wide monotonic anchor.
 ///
 /// # Returns
 ///
 /// - `i64` - Signed seconds since Unix epoch.
 #[inline]
 pub(crate) fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d: Duration| d.as_secs() as i64)
-        .unwrap_or(0)
+    let anchor: &SchedulerClockAnchor = SCHEDULER_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_secs: i64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d: Duration| d.as_secs() as i64)
+            .unwrap_or(0);
+        SchedulerClockAnchor {
+            instant: Instant::now(),
+            unix_secs,
+        }
+    });
+    anchor
+        .unix_secs
+        .saturating_add(anchor.instant.elapsed().as_secs() as i64)
 }
 
 /// Spawns one panic-isolated execution of `job` with lock-free overlap skipping before task allocation.
