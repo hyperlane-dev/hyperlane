@@ -45,7 +45,11 @@ pub use {
 
 pub use {http_compress::*, http_constant::*, serde_json, tokio};
 
-pub(crate) use {chunked::fill_chunked_body, request::find_byte_swar, response::DIGITS_200};
+pub(crate) use {
+    chunked::fill_chunked_body,
+    request::{HTTP_HEADER_TOKEN_TABLE, find_amp_or_eq, find_byte_swar},
+    response::DIGITS_200,
+};
 
 use std::{
     any::Any,
@@ -112,8 +116,9 @@ use std::arch::aarch64::{
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8, _mm_loadu_si128,
-    _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128, _mm_xor_si128,
+    __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_cmplt_epi8,
+    _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128,
+    _mm_xor_si128,
 };
 
 #[cfg(test)]

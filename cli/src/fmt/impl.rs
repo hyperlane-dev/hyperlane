@@ -84,40 +84,80 @@ impl HyperlaneFormatter {
         root: &Path,
         check: bool,
     ) -> io::Result<(usize, Vec<String>)> {
-        let mut files: Vec<PathBuf> = Vec::new();
-        collect_rs_files(root, &mut files)?;
-        files.sort();
-        let scanned: usize = files.len();
-        let workers: usize = if scanned >= FMT_PARALLEL_MIN_FILES {
-            available_parallelism()
-                .map_or(1, NonZeroUsize::get)
-                .min(scanned / 8)
-                .clamp(1, FMT_MAX_WORKERS)
-        } else {
-            1
-        };
-        let changed: Vec<String> = if workers <= 1 {
-            Self::process_attr_file_batch(&files, check)?
-        } else {
-            let chunk_size: usize = scanned.div_ceil(workers);
-            let chunk_count: usize = scanned.div_ceil(chunk_size);
-            let mut slots: Vec<io::Result<Vec<String>>> = Vec::with_capacity(chunk_count);
-            for _ in 0..chunk_count {
-                slots.push(Ok(Vec::new()));
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut scratch: String = String::new();
+        let mut changed: Vec<String> = Vec::new();
+        let mut scanned: usize = 0;
+        if root.is_file() {
+            if root.extension().and_then(OsStr::to_str) == Some(FMT_EXT_RS) {
+                scanned = 1;
+                Self::process_attr_file_one(root, check, &mut raw_buf, &mut scratch, &mut changed)?;
             }
-            thread::scope(|scope: &thread::Scope<'_, '_>| {
-                for (chunk, slot) in files.chunks(chunk_size).zip(slots.iter_mut()) {
-                    scope.spawn(move || {
-                        *slot = Self::process_attr_file_batch(chunk, check);
-                    });
+        } else if root.is_dir() {
+            let mut work_dirs: Vec<PathBuf> = Vec::new();
+            let mut level1_dirs: Vec<PathBuf> = Vec::new();
+            Self::split_dir_entries(
+                root,
+                check,
+                &mut raw_buf,
+                &mut scratch,
+                &mut scanned,
+                &mut changed,
+                &mut level1_dirs,
+            )?;
+            for dir in level1_dirs {
+                Self::split_dir_entries(
+                    &dir,
+                    check,
+                    &mut raw_buf,
+                    &mut scratch,
+                    &mut scanned,
+                    &mut changed,
+                    &mut work_dirs,
+                )?;
+            }
+            let workers: usize = if work_dirs.len() >= FMT_PARALLEL_MIN_DIRS {
+                available_parallelism()
+                    .map_or(1, NonZeroUsize::get)
+                    .min(work_dirs.len())
+                    .clamp(1, FMT_MAX_WORKERS)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                for dir in &work_dirs {
+                    Self::walk_and_process_attr_dir(
+                        dir,
+                        check,
+                        &mut raw_buf,
+                        &mut scratch,
+                        &mut scanned,
+                        &mut changed,
+                    )?;
                 }
-            });
-            let mut merged: Vec<String> = Vec::new();
-            for res in slots {
-                merged.extend(res?);
+            } else {
+                let next_idx: AtomicUsize = AtomicUsize::new(0);
+                let dirs_ref: &[PathBuf] = work_dirs.as_slice();
+                let mut slots: Vec<io::Result<(usize, Vec<String>)>> = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    slots.push(Ok((0, Vec::new())));
+                }
+                thread::scope(|scope: &thread::Scope<'_, '_>| {
+                    for slot in &mut slots {
+                        let cursor: &AtomicUsize = &next_idx;
+                        scope.spawn(move || {
+                            *slot = Self::process_attr_dirs_work_stealing(dirs_ref, cursor, check);
+                        });
+                    }
+                });
+                for res in slots {
+                    let (worker_scanned, worker_changed): (usize, Vec<String>) = res?;
+                    scanned += worker_scanned;
+                    changed.extend(worker_changed);
+                }
             }
-            merged
-        };
+        }
+        changed.sort();
         if check && !changed.is_empty() {
             return Err(io::Error::other(format!(
                 "{ERR_HYPERLANE_ATTR_CHECK_FAILED}: {}",
@@ -127,34 +167,194 @@ impl HyperlaneFormatter {
         Ok((scanned, changed))
     }
 
-    /// Formats or checks a contiguous slice of Rust source files while reusing read and scratch buffers.
+    /// Reads one directory level, processing immediate `.rs` files and collecting non-skipped subdirectories into `subdirs`.
     ///
     /// # Arguments
     ///
-    /// - `&[PathBuf]` - Slice of Rust source file paths to process.
+    /// - `&Path` - Directory to inspect.
+    /// - `bool` - When `true`, inspects files without writing to disk.
+    /// - `&mut Vec<u8>` - Reusable byte read buffer.
+    /// - `&mut String` - Reusable attribute scratch buffer.
+    /// - `&mut usize` - Running count of scanned `.rs` files.
+    /// - `&mut Vec<String>` - Output list of changed file paths.
+    /// - `&mut Vec<PathBuf>` - Output list of non-skipped child directories.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - Directory inspection result.
+    fn split_dir_entries(
+        dir: &Path,
+        check: bool,
+        raw_buf: &mut Vec<u8>,
+        scratch: &mut String,
+        scanned: &mut usize,
+        changed: &mut Vec<String>,
+        subdirs: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
+        for entry_res in fs::read_dir(dir)? {
+            let entry: DirEntry = entry_res?;
+            let file_type: FileType = entry.file_type()?;
+            let is_dir: bool = if file_type.is_symlink() {
+                entry.path().is_dir()
+            } else {
+                file_type.is_dir()
+            };
+            if is_dir {
+                let name: OsString = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|dir_name: &str| FMT_SKIP_DIRS.contains(&dir_name))
+                {
+                    continue;
+                }
+                subdirs.push(entry.path());
+            } else if entry
+                .file_name()
+                .as_encoded_bytes()
+                .ends_with(FMT_EXT_RS_SUFFIX)
+            {
+                *scanned += 1;
+                Self::process_attr_file_one(&entry.path(), check, raw_buf, scratch, changed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively walks `dir` and formats or checks every `.rs` file directly in place without intermediate path lists.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Subtree root directory.
+    /// - `bool` - When `true`, inspects files without writing to disk.
+    /// - `&mut Vec<u8>` - Reusable byte read buffer.
+    /// - `&mut String` - Reusable attribute scratch buffer.
+    /// - `&mut usize` - Running count of scanned `.rs` files.
+    /// - `&mut Vec<String>` - Output list of changed file paths.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - Traversal and processing result.
+    fn walk_and_process_attr_dir(
+        dir: &Path,
+        check: bool,
+        raw_buf: &mut Vec<u8>,
+        scratch: &mut String,
+        scanned: &mut usize,
+        changed: &mut Vec<String>,
+    ) -> io::Result<()> {
+        for entry_res in fs::read_dir(dir)? {
+            let entry: DirEntry = entry_res?;
+            let file_type: FileType = entry.file_type()?;
+            let is_dir: bool = if file_type.is_symlink() {
+                entry.path().is_dir()
+            } else {
+                file_type.is_dir()
+            };
+            if is_dir {
+                let name: OsString = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|dir_name: &str| FMT_SKIP_DIRS.contains(&dir_name))
+                {
+                    continue;
+                }
+                Self::walk_and_process_attr_dir(
+                    &entry.path(),
+                    check,
+                    raw_buf,
+                    scratch,
+                    scanned,
+                    changed,
+                )?;
+            } else if entry
+                .file_name()
+                .as_encoded_bytes()
+                .ends_with(FMT_EXT_RS_SUFFIX)
+            {
+                *scanned += 1;
+                Self::process_attr_file_one(&entry.path(), check, raw_buf, scratch, changed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Claims flattened workspace subdirectories dynamically via `cursor`, walking and formatting each subtree on worker threads.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[PathBuf]` - Shared slice of flattened workspace subdirectories.
+    /// - `&AtomicUsize` - Shared atomic work cursor.
     /// - `bool` - When `true`, inspects files without writing back to disk.
     ///
     /// # Returns
     ///
-    /// - `io::Result<Vec<String>>` - List of modified or non-compliant file paths in input order.
-    fn process_attr_file_batch(files: &[PathBuf], check: bool) -> io::Result<Vec<String>> {
+    /// - `io::Result<(usize, Vec<String>)>` - Tuple of `(scanned_count, changed_file_paths)` processed by this worker.
+    fn process_attr_dirs_work_stealing(
+        dirs: &[PathBuf],
+        cursor: &AtomicUsize,
+        check: bool,
+    ) -> io::Result<(usize, Vec<String>)> {
         let mut changed: Vec<String> = Vec::new();
-        let mut read_buf: String = String::with_capacity(8192);
+        let mut scanned: usize = 0;
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
         let mut scratch: String = String::new();
-        for file_path in files {
-            read_buf.clear();
-            let _: usize = File::open(file_path)?.read_to_string(&mut read_buf)?;
-            if check {
-                if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
-                    changed.push(file_path.display().to_string());
-                }
-            } else if let Some((formatted, _)) =
-                try_format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch)
-            {
-                changed.push(file_path.display().to_string());
-                fs::write(file_path, formatted)?;
+        let total: usize = dirs.len();
+        loop {
+            let idx: usize = cursor.fetch_add(1, Ordering::Relaxed);
+            if idx >= total {
+                break;
             }
+            Self::walk_and_process_attr_dir(
+                &dirs[idx],
+                check,
+                &mut raw_buf,
+                &mut scratch,
+                &mut scanned,
+                &mut changed,
+            )?;
         }
-        Ok(changed)
+        Ok((scanned, changed))
+    }
+
+    /// Processes a single Rust source file reusing `raw_buf` and `scratch`, appending its path to `changed` when needed.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Source file path.
+    /// - `bool` - When `true`, inspects without writing to disk.
+    /// - `&mut Vec<u8>` - Reusable byte read buffer.
+    /// - `&mut String` - Reusable attribute scratch buffer.
+    /// - `&mut Vec<String>` - Output list of changed file paths.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - Processing result.
+    fn process_attr_file_one(
+        file_path: &Path,
+        check: bool,
+        raw_buf: &mut Vec<u8>,
+        scratch: &mut String,
+        changed: &mut Vec<String>,
+    ) -> io::Result<()> {
+        raw_buf.clear();
+        let _: usize = File::open(file_path)?.read_to_end(raw_buf)?;
+        let source: &str = if raw_buf.is_ascii() {
+            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+            unsafe { from_utf8_unchecked(raw_buf) }
+        } else {
+            from_utf8(raw_buf)
+                .map_err(|err: Utf8Error| io::Error::new(ErrorKind::InvalidData, err))?
+        };
+        if check {
+            if source_needs_hyperlane_attr_format(source, scratch) {
+                changed.push(file_path.display().to_string());
+            }
+        } else if let Some((formatted, _)) =
+            try_format_hyperlane_attributes_with_scratch(source, scratch)
+        {
+            changed.push(file_path.display().to_string());
+            fs::write(file_path, formatted)?;
+        }
+        Ok(())
     }
 }

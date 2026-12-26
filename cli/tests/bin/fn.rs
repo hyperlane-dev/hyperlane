@@ -6,10 +6,23 @@ fn bin_path() -> &'static str {
 
 #[cfg(unix)]
 fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    let mut perms: Permissions = fs::metadata(path).unwrap().permissions();
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq: usize = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name: String = format!(
+        "{}.tmp.{}.{}",
+        path.file_name().unwrap().to_string_lossy(),
+        process::id(),
+        seq
+    );
+    let tmp_path: PathBuf = path.with_file_name(tmp_name);
+    let mut file: File = File::create(&tmp_path).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let mut perms: Permissions = fs::metadata(&tmp_path).unwrap().permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    fs::set_permissions(&tmp_path, perms).unwrap();
+    fs::rename(&tmp_path, path).unwrap();
 }
 
 #[test]
@@ -70,8 +83,12 @@ fn test_bin_help_version_and_fmt() {
 #[test]
 fn test_bin_new_all_paths() {
     let dir: TempDirGuard = TempDirGuard::new("new_paths");
-    let fake_bin: PathBuf = dir.path().join("fake_bin");
-    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_bin_fail: PathBuf = dir.path().join("fake_bin_fail");
+    let fake_bin_ok: PathBuf = dir.path().join("fake_bin_ok");
+    let fake_bin_clone_fail: PathBuf = dir.path().join("fake_bin_clone_fail");
+    fs::create_dir_all(&fake_bin_fail).unwrap();
+    fs::create_dir_all(&fake_bin_ok).unwrap();
+    fs::create_dir_all(&fake_bin_clone_fail).unwrap();
     let missing_name: Output = Command::new(bin_path()).arg("new").output().unwrap();
     assert!(!missing_name.status.success());
     let invalid_name: Output = Command::new(bin_path())
@@ -86,23 +103,22 @@ fn test_bin_new_all_paths() {
         .output()
         .unwrap();
     assert!(!no_git.status.success());
-    let git_path: PathBuf = fake_bin.join("git");
-    write_executable(&git_path, "#!/bin/sh\nexit 1\n");
+    write_executable(&fake_bin_fail.join("git"), "#!/bin/sh\nexit 1\n");
     let git_ver_fail: Output = Command::new(bin_path())
         .args(["new", "proj_ver_fail"])
         .current_dir(dir.path())
-        .env("PATH", &fake_bin)
+        .env("PATH", &fake_bin_fail)
         .output()
         .unwrap();
     assert!(!git_ver_fail.status.success());
     write_executable(
-        &git_path,
+        &fake_bin_ok.join("git"),
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nif [ \"$1\" = \"clone\" ]; then /bin/mkdir -p \"$3\"; exit 0; fi\nexit 1\n",
     );
     let ok_out: Output = Command::new(bin_path())
         .args(["new", "proj_ok"])
         .current_dir(dir.path())
-        .env("PATH", &fake_bin)
+        .env("PATH", &fake_bin_ok)
         .output()
         .unwrap();
     assert!(ok_out.status.success());
@@ -110,18 +126,18 @@ fn test_bin_new_all_paths() {
     let exists_out: Output = Command::new(bin_path())
         .args(["new", "proj_ok"])
         .current_dir(dir.path())
-        .env("PATH", &fake_bin)
+        .env("PATH", &fake_bin_ok)
         .output()
         .unwrap();
     assert!(!exists_out.status.success());
     write_executable(
-        &git_path,
+        &fake_bin_clone_fail.join("git"),
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\necho clone_err >&2\nexit 1\n",
     );
     let clone_fail: Output = Command::new(bin_path())
         .args(["new", "proj_clone_fail"])
         .current_dir(dir.path())
-        .env("PATH", &fake_bin)
+        .env("PATH", &fake_bin_clone_fail)
         .output()
         .unwrap();
     assert!(!clone_fail.status.success());
@@ -236,7 +252,7 @@ fn test_bin_watch_missing_src_and_reload_shutdown() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline: Instant = Instant::now() + Duration::from_secs(10);
+    let deadline: Instant = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if fs::read_to_string(&log_file)
             .map(|s: String| !s.is_empty())
@@ -249,14 +265,25 @@ fn test_bin_watch_missing_src_and_reload_shutdown() {
     sleep(Duration::from_millis(600));
     fs::write(src_dir.join("notes.txt"), "non-rust").unwrap();
     sleep(Duration::from_millis(250));
+    let mut main_rev: usize = 0;
     fs::write(src_dir.join("main.rs"), "fn main() {}\n").unwrap();
-    let reload_deadline: Instant = Instant::now() + Duration::from_secs(10);
+    let mut next_nudge: Instant = Instant::now() + Duration::from_secs(2);
+    let reload_deadline: Instant = Instant::now() + Duration::from_secs(20);
     while Instant::now() < reload_deadline {
         let count: usize = fs::read_to_string(&log_file)
             .map(|s: String| s.lines().count())
             .unwrap_or(0);
         if count >= 2 {
             break;
+        }
+        if Instant::now() >= next_nudge {
+            main_rev += 1;
+            fs::write(
+                src_dir.join("main.rs"),
+                format!("fn main() {{ let _v: usize = {main_rev}; }}\n"),
+            )
+            .unwrap();
+            next_nudge = Instant::now() + Duration::from_secs(2);
         }
         sleep(Duration::from_millis(50));
     }

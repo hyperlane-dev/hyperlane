@@ -1,5 +1,43 @@
 use super::*;
 
+/// Parses a validated chunk-size line (without CRLF) into its decoded chunk length and checks extension budget.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Chunk-size line bytes excluding trailing `\r\n`.
+/// - `&mut usize` - Remaining chunk extension byte budget.
+///
+/// # Returns
+///
+/// - `Result<usize, RequestError>` - Decoded chunk size, or framing/limit error.
+#[inline(always)]
+fn parse_chunk_size_line(line: &[u8], extension_budget: &mut usize) -> Result<usize, RequestError> {
+    let mut size: usize = 0;
+    let mut size_end: usize = 0;
+    for &byte in line {
+        let digit: u8 = CHUNK_HEX_LUT[usize::from(byte)];
+        if digit == CHUNK_HEX_INVALID {
+            break;
+        }
+        size = size
+            .checked_mul(16)
+            .and_then(|v: usize| v.checked_add(usize::from(digit)))
+            .ok_or(INVALID_CHUNK)?;
+        size_end += 1;
+    }
+    if size_end == 0 {
+        return Err(INVALID_CHUNK);
+    }
+    let extensions: &[u8] = &line[size_end..];
+    if !extensions.is_empty() {
+        *extension_budget = extension_budget
+            .checked_sub(extensions.len())
+            .ok_or(CHUNK_METADATA_TOO_LARGE)?;
+        validate_chunk_extensions(extensions)?;
+    }
+    Ok(size)
+}
+
 /// Decodes one HTTP/1.1 chunked body, discarding trailers without consuming the next message.
 ///
 /// # Arguments
@@ -24,30 +62,26 @@ where
     let mut extension_budget: usize = MAX_CHUNK_EXTENSION_BYTES;
     let max_body_size: usize = config.get_max_body_size();
     loop {
-        read_chunk_line(reader, &mut line, MAX_CHUNK_LINE_BYTES).await?;
-        let mut size: usize = 0;
-        let mut size_end: usize = 0;
-        for &byte in &line {
-            let digit: usize = match byte {
-                CHUNK_HEX_ZERO..=CHUNK_HEX_NINE => (byte - CHUNK_HEX_ZERO) as usize,
-                CHUNK_HEX_LOWER_A..=CHUNK_HEX_LOWER_F => (byte - CHUNK_HEX_LOWER_A + 10) as usize,
-                CHUNK_HEX_UPPER_A..=CHUNK_HEX_UPPER_F => (byte - CHUNK_HEX_UPPER_A + 10) as usize,
-                _ => break,
-            };
-            size = size
-                .checked_mul(16)
-                .and_then(|v: usize| v.checked_add(digit))
-                .ok_or(INVALID_CHUNK)?;
-            size_end += 1;
-        }
-        if size_end == 0 {
-            return Err(INVALID_CHUNK);
-        }
-        let extensions: &[u8] = &line[size_end..];
-        extension_budget = extension_budget
-            .checked_sub(extensions.len())
-            .ok_or(CHUNK_METADATA_TOO_LARGE)?;
-        validate_chunk_extensions(extensions)?;
+        let size: usize = {
+            let available: &[u8] = reader.fill_buf().await?;
+            if available.is_empty() {
+                return Err(INVALID_CHUNK);
+            }
+            let scan_len: usize = available.len().min(MAX_CHUNK_LINE_BYTES);
+            if let Some(nl_idx) = find_byte_swar(&available[..scan_len], BR_U8) {
+                let consumed: usize = nl_idx + 1;
+                if nl_idx == 0 || available[nl_idx - 1] != HTTP_BR_BYTES[0] {
+                    return Err(INVALID_CHUNK);
+                }
+                let parsed: usize =
+                    parse_chunk_size_line(&available[..nl_idx - 1], &mut extension_budget)?;
+                reader.consume(consumed);
+                parsed
+            } else {
+                read_chunk_line(reader, &mut line, MAX_CHUNK_LINE_BYTES).await?;
+                parse_chunk_size_line(&line, &mut extension_budget)?
+            }
+        };
         if size == 0 {
             return discard_chunk_trailers(reader, &mut line, config).await;
         }
@@ -86,9 +120,7 @@ where
             return Err(INVALID_CHUNK);
         }
         let scan_len: usize = available.len().min(max_len - line.len());
-        let newline: Option<usize> = available[..scan_len]
-            .iter()
-            .position(|byte: &u8| *byte == b'\n');
+        let newline: Option<usize> = find_byte_swar(&available[..scan_len], BR_U8);
         let consumed: usize = newline.map_or(scan_len, |index: usize| index + 1);
         line.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
@@ -336,8 +368,9 @@ fn is_chunk_ows(byte: u8) -> bool {
 /// # Returns
 ///
 /// - `bool` - Whether the byte may appear in a token.
+#[inline(always)]
 fn is_chunk_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || HTTP_HEADER_TOKEN_PUNCTUATION.contains(&byte)
+    HTTP_HEADER_TOKEN_TABLE[usize::from(byte)]
 }
 
 /// Checks if a byte is visible, obsolete text, or allowed whitespace.

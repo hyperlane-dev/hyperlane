@@ -38,12 +38,33 @@ impl ChunkedDecoder {
         if wire_end.is_some() {
             return Ok(true);
         }
-        while *cursor < body_bytes.len() {
-            let Some(line_end) = find_crlf(body_bytes, *cursor) else {
-                return Ok(false);
+        let total_len: usize = body_bytes.len();
+        while *cursor < total_len {
+            let mut fast_size: usize = 0;
+            let mut fast_idx: usize = *cursor;
+            let fast_limit: usize = (fast_idx + 8).min(total_len);
+            while fast_idx < fast_limit {
+                let nibble: u8 = PARSER_HEX_LUT[usize::from(body_bytes[fast_idx])];
+                if nibble == PARSER_HEX_INVALID {
+                    break;
+                }
+                fast_size = (fast_size << 4) | usize::from(nibble);
+                fast_idx += 1;
+            }
+            let (chunk_size, data_start): (usize, usize) = if fast_idx > *cursor
+                && fast_idx + 1 < total_len
+                && body_bytes[fast_idx] == b'\r'
+                && body_bytes[fast_idx + 1] == b'\n'
+                && fast_size <= MAX_RESPONSE_CHUNK_SIZE
+            {
+                (fast_size, fast_idx + HTTP_BR_BYTES.len())
+            } else {
+                let Some(line_end) = find_crlf(body_bytes, *cursor) else {
+                    return Ok(false);
+                };
+                let parsed_size: usize = parse_chunk_size(&body_bytes[*cursor..line_end])?;
+                (parsed_size, line_end + HTTP_BR_BYTES.len())
             };
-            let chunk_size: usize = parse_chunk_size(&body_bytes[*cursor..line_end])?;
-            let data_start: usize = line_end + HTTP_BR_BYTES.len();
             if chunk_size == 0 {
                 if body_bytes[data_start..].starts_with(HTTP_CARRIAGE_RETURN_LINE_FEED) {
                     let end: usize = data_start + HTTP_BR_BYTES.len();
@@ -84,9 +105,22 @@ impl ChunkedDecoder {
                 return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
             }
             if decoded.is_empty() {
-                decoded.reserve(body_bytes.len().saturating_sub(*cursor));
+                decoded.reserve(total_len.saturating_sub(*cursor));
             }
-            decoded.extend_from_slice(&body_bytes[data_start..data_end]);
+            let cur_len: usize = decoded.len();
+            if decoded.capacity() - cur_len >= chunk_size {
+                // SAFETY: Spare capacity is at least `chunk_size` and source does not alias `decoded`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        body_bytes.as_ptr().add(data_start),
+                        decoded.as_mut_ptr().add(cur_len),
+                        chunk_size,
+                    );
+                    decoded.set_len(cur_len + chunk_size);
+                }
+            } else {
+                decoded.extend_from_slice(&body_bytes[data_start..data_end]);
+            }
             *cursor = next;
         }
         Ok(false)

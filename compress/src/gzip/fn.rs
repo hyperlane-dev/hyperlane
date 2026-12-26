@@ -12,7 +12,7 @@ use super::*;
 #[inline(always)]
 fn gzip_reserve_hint(input_len: usize) -> usize {
     let framing_overhead: usize = GZIP_HEADER_LEN + GZIP_TRAILER_LEN + 16;
-    if input_len <= 16_384 {
+    if input_len <= deflate::DEFLATE_DIRECT_RESERVE_MAX {
         input_len.saturating_add(framing_overhead + 64)
     } else {
         (input_len >> 1)
@@ -76,7 +76,7 @@ pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
         return Cow::Borrowed(GZIP_EMPTY_STREAM);
     }
     let hint: usize = gzip_reserve_hint(data.len());
-    let initial_capacity: usize = if data.len() <= 16_384 {
+    let initial_capacity: usize = if data.len() <= deflate::DEFLATE_DIRECT_RESERVE_MAX {
         hint
     } else {
         hint.min(buffer_size.max(hint))

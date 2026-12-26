@@ -245,14 +245,23 @@ fn format_req_usize(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
 #[inline(always)]
 fn try_static_req_header_name(name: &str) -> Option<HeaderName> {
     match name.len() {
+        5 if name.eq_ignore_ascii_case(REQ_HDR_RANGE) => {
+            Some(HeaderName::from_static(REQ_HDR_RANGE))
+        }
         6 if name.eq_ignore_ascii_case(ACCEPT) => Some(HeaderName::from_static(ACCEPT)),
         6 if name.eq_ignore_ascii_case(COOKIE) => Some(HeaderName::from_static(COOKIE)),
         6 if name.eq_ignore_ascii_case(REQ_HDR_ORIGIN) => {
             Some(HeaderName::from_static(REQ_HDR_ORIGIN))
         }
+        7 if name.eq_ignore_ascii_case(REQ_HDR_REFERER) => {
+            Some(HeaderName::from_static(REQ_HDR_REFERER))
+        }
         10 if name.eq_ignore_ascii_case(USER_AGENT) => Some(HeaderName::from_static(USER_AGENT)),
         12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
             Some(HeaderName::from_static(CONTENT_TYPE))
+        }
+        12 if name.eq_ignore_ascii_case(REQ_HDR_X_REQUEST_ID) => {
+            Some(HeaderName::from_static(REQ_HDR_X_REQUEST_ID))
         }
         13 if name.eq_ignore_ascii_case(HEADER_AUTHORIZATION) => {
             Some(HeaderName::from_static(HEADER_AUTHORIZATION))
@@ -260,8 +269,23 @@ fn try_static_req_header_name(name: &str) -> Option<HeaderName> {
         13 if name.eq_ignore_ascii_case(REQ_HDR_CACHE_CONTROL) => {
             Some(HeaderName::from_static(REQ_HDR_CACHE_CONTROL))
         }
+        13 if name.eq_ignore_ascii_case(REQ_HDR_IF_NONE_MATCH) => {
+            Some(HeaderName::from_static(REQ_HDR_IF_NONE_MATCH))
+        }
+        14 if name.eq_ignore_ascii_case(CONTENT_LENGTH) => {
+            Some(HeaderName::from_static(CONTENT_LENGTH))
+        }
+        14 if name.eq_ignore_ascii_case(REQ_HDR_CONTENT_DIGEST) => {
+            Some(HeaderName::from_static(REQ_HDR_CONTENT_DIGEST))
+        }
         15 if name.eq_ignore_ascii_case(REQ_HDR_ACCEPT_ENCODING) => {
             Some(HeaderName::from_static(REQ_HDR_ACCEPT_ENCODING))
+        }
+        15 if name.eq_ignore_ascii_case(REQ_HDR_ACCEPT_LANGUAGE) => {
+            Some(HeaderName::from_static(REQ_HDR_ACCEPT_LANGUAGE))
+        }
+        16 if name.eq_ignore_ascii_case(RESP_KEY_CONTENT_ENCODING) => {
+            Some(HeaderName::from_static(RESP_KEY_CONTENT_ENCODING))
         }
         _ => None,
     }
@@ -398,8 +422,81 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
     let path: &str = if raw_path.is_empty() {
         DEFAULT_HTTP_PATH
     } else {
-        let mut prev_p: u8 = 0;
-        for &byte in raw_path.as_bytes() {
+        let pbytes: &[u8] = raw_path.as_bytes();
+        let plen: usize = pbytes.len();
+        let mut ppos: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        if plen >= 16 {
+            let ptr: *const u8 = pbytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..plen`.
+            unsafe {
+                let vla: uint8x16_t = vdupq_n_u8(b'a');
+                let vlz: uint8x16_t = vdupq_n_u8(b'z');
+                let vua: uint8x16_t = vdupq_n_u8(b'A');
+                let vuz: uint8x16_t = vdupq_n_u8(b'Z');
+                let v0: uint8x16_t = vdupq_n_u8(b'0');
+                let v9: uint8x16_t = vdupq_n_u8(b'9');
+                let vslash: uint8x16_t = vdupq_n_u8(ROOT_PATH_U8);
+                let vdash: uint8x16_t = vdupq_n_u8(HYPHEN_U8);
+                let vunder: uint8x16_t = vdupq_n_u8(UNDERSCORE_U8);
+                while ppos + 16 <= plen {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(ppos));
+                    let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
+                    let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
+                    let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
+                    let is_sep: uint8x16_t = vorrq_u8(
+                        vceqq_u8(chunk, vslash),
+                        vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder)),
+                    );
+                    let ok: uint8x16_t =
+                        vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_sep));
+                    if vminvq_u8(ok) == 0 {
+                        break;
+                    }
+                    ppos += 16;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if plen >= 16 {
+            let ptr: *const u8 = pbytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..plen`.
+            unsafe {
+                let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+                let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+                let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+                let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+                let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+                let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+                let vslash: __m128i = _mm_set1_epi8(ROOT_PATH_U8 as i8);
+                let vdash: __m128i = _mm_set1_epi8(HYPHEN_U8 as i8);
+                let vunder: __m128i = _mm_set1_epi8(UNDERSCORE_U8 as i8);
+                while ppos + 16 <= plen {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(ppos).cast::<__m128i>());
+                    let is_lower: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
+                    let is_upper: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+                    let is_digit: __m128i =
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                    let is_sep: __m128i = _mm_or_si128(
+                        _mm_cmpeq_epi8(chunk, vslash),
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder)),
+                    );
+                    let ok: __m128i = _mm_or_si128(
+                        _mm_or_si128(is_lower, is_upper),
+                        _mm_or_si128(is_digit, is_sep),
+                    );
+                    if _mm_movemask_epi8(ok) != 0xFFFF {
+                        break;
+                    }
+                    ppos += 16;
+                }
+            }
+        }
+        let mut prev_p: u8 = if ppos > 0 { pbytes[ppos - 1] } else { 0 };
+        while ppos < plen {
+            let byte: u8 = pbytes[ppos];
             if !FAST_URL_PATH_LUT[usize::from(byte)] {
                 return None;
             }
@@ -407,13 +504,71 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
                 return None;
             }
             prev_p = byte;
+            ppos += 1;
         }
         raw_path
     };
-    for &byte in query.as_bytes() {
-        if !FAST_URL_QUERY_LUT[usize::from(byte)] {
+    let qbytes: &[u8] = query.as_bytes();
+    let qlen: usize = qbytes.len();
+    let mut qpos: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if qlen >= 16 {
+        let ptr: *const u8 = qbytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..qlen`.
+        unsafe {
+            let vmin: uint8x16_t = vdupq_n_u8(0x21);
+            let vmax: uint8x16_t = vdupq_n_u8(0x7e);
+            let vquote: uint8x16_t = vdupq_n_u8(QUOTE_U8);
+            let vlt: uint8x16_t = vdupq_n_u8(b'<');
+            let vgt: uint8x16_t = vdupq_n_u8(b'>');
+            let vbt: uint8x16_t = vdupq_n_u8(b'`');
+            while qpos + 16 <= qlen {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(qpos));
+                let in_range: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vmin), vcleq_u8(chunk, vmax));
+                let bad: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vlt)),
+                    vorrq_u8(vceqq_u8(chunk, vgt), vceqq_u8(chunk, vbt)),
+                );
+                let ok: uint8x16_t = vandq_u8(in_range, vmvnq_u8(bad));
+                if vminvq_u8(ok) == 0 {
+                    break;
+                }
+                qpos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if qlen >= 16 {
+        let ptr: *const u8 = qbytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..qlen`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(SPACE_U8 as i8);
+            let vdel: __m128i = _mm_set1_epi8(0x7f);
+            let vquote: __m128i = _mm_set1_epi8(QUOTE_U8 as i8);
+            let vlt: __m128i = _mm_set1_epi8(b'<' as i8);
+            let vgt: __m128i = _mm_set1_epi8(b'>' as i8);
+            let vbt: __m128i = _mm_set1_epi8(b'`' as i8);
+            while qpos + 16 <= qlen {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(qpos).cast::<__m128i>());
+                let in_range: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vspace), _mm_cmplt_epi8(chunk, vdel));
+                let bad: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vlt)),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vgt), _mm_cmpeq_epi8(chunk, vbt)),
+                );
+                let ok: __m128i = _mm_andnot_si128(bad, in_range);
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    break;
+                }
+                qpos += 16;
+            }
+        }
+    }
+    while qpos < qlen {
+        if !FAST_URL_QUERY_LUT[usize::from(qbytes[qpos])] {
             return None;
         }
+        qpos += 1;
     }
     Some(FastUrlParts {
         is_https,
@@ -468,27 +623,31 @@ unsafe fn write_uninit_byte(base: *mut u8, offset: &mut usize, byte: u8) {
     *offset += 1;
 }
 
-/// Serializes an HTTP/1 request directly into `out` from borrowed URL slices without extra allocations.
+/// Validates outgoing headers and serializes an HTTP/1 request directly into `out` in a fused pass.
 ///
-/// Uses a single-reserve unchecked write pass over `out`'s uninitialized spare capacity and a
-/// single-tail fast path when no custom request headers are set.
+/// Eliminates the redundant separate header-validation traversal over `request.get_headers()`
+/// before serializing wire bytes into `out`.
 ///
 /// # Arguments
 ///
-/// - `&HttpRequest` - Outgoing request with validated headers and body.
+/// - `&HttpRequest` - Outgoing request with headers and body.
 /// - `&FastUrlParts<'_>` - Borrowed URL components for the target origin and request path.
 /// - `&str` - Validated HTTP method token.
 /// - `bool` - Whether the method is `HEAD`.
 /// - `&str` - Validated HTTP version token.
 /// - `&mut Vec<u8>` - Destination wire buffer (cleared before writing).
-pub(crate) fn build_wire_request_parts_into(
+///
+/// # Returns
+///
+/// - `Result<(), RequestError>` - `Ok(())` when headers are valid and serialized, or an error.
+pub(crate) fn try_build_wire_request_parts_into(
     request: &HttpRequest,
     target: &FastUrlParts<'_>,
     method_token: &str,
     is_head: bool,
     version: &str,
     out: &mut Vec<u8>,
-) {
+) -> Result<(), RequestError> {
     let host_value: &str = target.host;
     let path: &str = target.path;
     let query: &str = target.query;
@@ -579,7 +738,7 @@ pub(crate) fn build_wire_request_parts_into(
             write_uninit_bytes(base, &mut off, body_slice);
             out.set_len(off);
         }
-        return;
+        return Ok(());
     }
     let mut has_host: bool = false;
     let mut has_content_length: bool = false;
@@ -588,6 +747,9 @@ pub(crate) fn build_wire_request_parts_into(
     let mut has_connection: bool = false;
     let mut custom_headers_len: usize = 0;
     for (name, value) in headers {
+        if !is_valid_header_name(name.as_bytes()) || !is_valid_header_value(value.as_bytes()) {
+            return Err(RequestError::Request(INVALID_REQUEST_HEADER.to_owned()));
+        }
         match name.len() {
             4 if name.eq_ignore_ascii_case(HOST) => has_host = true,
             6 if name.eq_ignore_ascii_case(ACCEPT) => has_accept = true,
@@ -714,6 +876,30 @@ pub(crate) fn build_wire_request_parts_into(
         write_uninit_bytes(base, &mut off, body_slice);
         out.set_len(off);
     }
+    Ok(())
+}
+
+/// Serializes an HTTP/1 request directly into `out` from borrowed URL slices without extra allocations.
+///
+/// # Arguments
+///
+/// - `&HttpRequest` - Outgoing request with validated headers and body.
+/// - `&FastUrlParts<'_>` - Borrowed URL components for the target origin and request path.
+/// - `&str` - Validated HTTP method token.
+/// - `bool` - Whether the method is `HEAD`.
+/// - `&str` - Validated HTTP version token.
+/// - `&mut Vec<u8>` - Destination wire buffer (cleared before writing).
+#[cfg(test)]
+pub(crate) fn build_wire_request_parts_into(
+    request: &HttpRequest,
+    target: &FastUrlParts<'_>,
+    method_token: &str,
+    is_head: bool,
+    version: &str,
+    out: &mut Vec<u8>,
+) {
+    let _: Result<(), RequestError> =
+        try_build_wire_request_parts_into(request, target, method_token, is_head, version, out);
 }
 
 /// Reports whether the outgoing request opts out of HTTP keep-alive connection pooling.

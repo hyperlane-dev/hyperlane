@@ -151,7 +151,27 @@ impl HttpResponse {
                 body_start = next_pos;
                 break;
             }
-            if let Some(colon_pos) = line.iter().position(|byte: &u8| *byte == COLON_U8)
+            if let Some((fast_key, colon_pos)) = match_fast_resp_header(line) {
+                if colon_pos + 1 < line.len() {
+                    let value_bytes: &[u8] = line[colon_pos + 1..].trim_ascii();
+                    let val_opt: Option<&str> = if value_bytes.is_ascii() {
+                        // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`.
+                        Some(unsafe { from_utf8_unchecked(value_bytes) })
+                    } else {
+                        from_utf8(value_bytes).ok()
+                    };
+                    if let Some(val_str) = val_opt {
+                        if fast_key == SET_COOKIE
+                            && let Some(existing) = headers.get_mut(SET_COOKIE)
+                        {
+                            existing.push(SET_COOKIE_DELIMITER);
+                            existing.push_str(val_str);
+                        } else {
+                            headers.insert(fast_key.to_owned(), val_str.to_owned());
+                        }
+                    }
+                }
+            } else if let Some(colon_pos) = line.iter().position(|byte: &u8| *byte == COLON_U8)
                 && colon_pos > 0
                 && colon_pos + 1 < line.len()
             {

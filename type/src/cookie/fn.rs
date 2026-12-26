@@ -346,6 +346,71 @@ pub(crate) fn is_control_byte(byte: u8) -> bool {
     byte <= COOKIE_CTL_LAST || byte == COOKIE_DELETE
 }
 
+/// Finds the first `;` or `=` byte inside `bytes` in a single 16-byte SIMD (NEON/SSE2) or scalar scan.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Cookie header bytes to scan.
+///
+/// # Returns
+///
+/// - `Option<(usize, u8)>` - Relative byte offset and matched delimiter (`;` or `=`), or `None`.
+#[inline(always)]
+pub(crate) fn find_semi_or_eq(bytes: &[u8]) -> Option<(usize, u8)> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: uint8x16_t = vdupq_n_u8(SEMICOLON_U8);
+            let veq: uint8x16_t = vdupq_n_u8(EQUAL_U8);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vsemi), vceqq_u8(chunk, veq));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    let pos: usize = idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                    return Some((pos, bytes[pos]));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: __m128i = _mm_set1_epi8(SEMICOLON_U8 as i8);
+            let veq: __m128i = _mm_set1_epi8(EQUAL_U8 as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vsemi), _mm_cmpeq_epi8(chunk, veq));
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    let pos: usize = idx + (mask.trailing_zeros() as usize);
+                    return Some((pos, bytes[pos]));
+                }
+                idx += 16;
+            }
+        }
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if byte == SEMICOLON_U8 || byte == EQUAL_U8 {
+            return Some((idx, byte));
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Reports whether a byte may appear in a token.
 ///
 /// # Arguments
