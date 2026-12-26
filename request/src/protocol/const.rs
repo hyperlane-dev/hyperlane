@@ -156,6 +156,24 @@ pub(crate) const REQ_HDR_ORIGIN: &str = "origin";
 /// Lowercase `upgrade` hop-by-hop header name stripped on HTTP/2 requests.
 pub(crate) const REQ_HDR_UPGRADE: &str = "upgrade";
 
+/// Lowercase `range` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_RANGE: &str = "range";
+
+/// Lowercase `referer` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_REFERER: &str = "referer";
+
+/// Lowercase `if-none-match` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_IF_NONE_MATCH: &str = "if-none-match";
+
+/// Lowercase `accept-language` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_ACCEPT_LANGUAGE: &str = "accept-language";
+
+/// Lowercase `content-digest` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_CONTENT_DIGEST: &str = "content-digest";
+
+/// Lowercase `x-request-id` header name for static H2 request header matching.
+pub(crate) const REQ_HDR_X_REQUEST_ID: &str = "x-request-id";
+
 /// Unreserved RFC 3986 punctuation bytes exempt from percent-encoding.
 pub(crate) const UNRESERVED_PUNCT_BYTES: &[u8] = b"-_.~";
 

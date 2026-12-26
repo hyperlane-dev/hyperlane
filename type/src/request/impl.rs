@@ -649,9 +649,59 @@ impl Request {
         {
             let target_end: usize = len - WIRE_SP_VERSION_1_1.len();
             let path_bytes: &[u8] = &bytes[path_start..target_end];
+            let path_len: usize = path_bytes.len();
+            let mut idx: usize = 0;
+            #[cfg(target_arch = "aarch64")]
+            if path_len >= 16 {
+                let ptr: *const u8 = path_bytes.as_ptr();
+                // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..path_len`.
+                unsafe {
+                    let vspace: uint8x16_t = vdupq_n_u8(SPACE_U8);
+                    let vdel: uint8x16_t = vdupq_n_u8(HTTP_HEADER_DELETE);
+                    let vq: uint8x16_t = vdupq_n_u8(QUERY_U8);
+                    let vh: uint8x16_t = vdupq_n_u8(HASH_U8);
+                    while idx + 16 <= path_len {
+                        let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                        let bad_or_sep: uint8x16_t = vorrq_u8(
+                            vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel)),
+                            vorrq_u8(vceqq_u8(chunk, vq), vceqq_u8(chunk, vh)),
+                        );
+                        if vmaxvq_u8(bad_or_sep) != 0 {
+                            break;
+                        }
+                        idx += 16;
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if path_len >= 16 {
+                let ptr: *const u8 = path_bytes.as_ptr();
+                // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..path_len`.
+                unsafe {
+                    let vspace: __m128i = _mm_set1_epi8(SPACE_U8 as i8);
+                    let vdel: __m128i = _mm_set1_epi8(HTTP_HEADER_DELETE as i8);
+                    let vq: __m128i = _mm_set1_epi8(QUERY_U8 as i8);
+                    let vh: __m128i = _mm_set1_epi8(HASH_U8 as i8);
+                    while idx + 16 <= path_len {
+                        let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                        let in_range: __m128i = _mm_and_si128(
+                            _mm_cmpgt_epi8(chunk, vspace),
+                            _mm_cmplt_epi8(chunk, vdel),
+                        );
+                        let sep: __m128i =
+                            _mm_or_si128(_mm_cmpeq_epi8(chunk, vq), _mm_cmpeq_epi8(chunk, vh));
+                        let ok: __m128i = _mm_andnot_si128(sep, in_range);
+                        if _mm_movemask_epi8(ok) != 0xFFFF {
+                            break;
+                        }
+                        idx += 16;
+                    }
+                }
+            }
             let mut q_idx: Option<usize> = None;
             let mut h_idx: Option<usize> = None;
-            for (idx, &byte) in path_bytes.iter().enumerate() {
+            while idx < path_len {
+                let byte: u8 = path_bytes[idx];
                 if byte <= SPACE_U8 || byte == HTTP_HEADER_DELETE {
                     return Err(RequestError::HttpRequestPartsInsufficient(
                         HttpStatus::BadRequest,
@@ -662,6 +712,7 @@ impl Request {
                 } else if byte == HASH_U8 && h_idx.is_none() {
                     h_idx = Some(idx);
                 }
+                idx += 1;
             }
             (target_end, HttpVersion::Http1_1, q_idx, h_idx)
         } else {
@@ -855,72 +906,105 @@ impl Request {
         }
         let mut seen_mask: u64 = if querys.is_empty() { 0 } else { u64::MAX };
         let mut count: usize = 0;
-        for pair in query.split(AND_U8 as char) {
-            if let Some((key, value)) = pair.split_once(EQUAL_U8 as char) {
-                if !key.is_empty() {
-                    count += 1;
-                    if count > max_count {
-                        return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
-                    }
-                    let key_bytes: &[u8] = key.as_bytes();
-                    let bit: u64 = Self::header_bloom_bit(key_bytes);
-                    if (seen_mask & bit) != 0
-                        && let Some(existing) = querys.get_mut(key)
-                    {
-                        existing.push_back(value.to_owned());
-                        continue;
-                    }
-                    seen_mask |= bit;
-                    let mut matched_key: bool = false;
-                    let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
-                        if let Some(pos) =
-                            pool.iter().rposition(|entry: &(String, VecDeque<String>)| {
-                                entry.0.as_bytes() == key_bytes
-                            })
-                        {
-                            matched_key = true;
-                            pool.swap_remove(pos)
-                        } else {
-                            pool.pop()
-                                .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
-                        };
-                    if !matched_key {
-                        pooled_key.clear();
-                        pooled_key.push_str(key);
-                    }
-                    Self::write_pooled_header_value(&mut pooled_values, value);
-                    let _: Option<VecDeque<String>> = querys.insert(pooled_key, pooled_values);
-                }
-            } else if !pair.is_empty() {
-                let pair_bytes: &[u8] = pair.as_bytes();
-                let bit: u64 = Self::header_bloom_bit(pair_bytes);
-                if (seen_mask & bit) != 0 && querys.contains_key(pair) {
-                    continue;
-                }
-                count += 1;
-                if count > max_count {
-                    return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
-                }
-                seen_mask |= bit;
-                let mut matched_key: bool = false;
-                let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
-                    if let Some(pos) =
-                        pool.iter().rposition(|entry: &(String, VecDeque<String>)| {
-                            entry.0.as_bytes() == pair_bytes
-                        })
-                    {
-                        matched_key = true;
-                        pool.swap_remove(pos)
-                    } else {
-                        pool.pop()
-                            .unwrap_or_else(|| (String::new(), VecDeque::new()))
+        let query_bytes: &[u8] = query.as_bytes();
+        let query_len: usize = query_bytes.len();
+        let mut pos: usize = 0;
+        while pos < query_len {
+            match find_amp_or_eq(&query_bytes[pos..]) {
+                Some((rel, delim)) if delim == EQUAL_U8 => {
+                    let eq_pos: usize = pos + rel;
+                    let val_start: usize = eq_pos + 1;
+                    let pair_end: usize = match find_byte_swar(&query_bytes[val_start..], AND_U8) {
+                        Some(amp_rel) => val_start + amp_rel,
+                        None => query_len,
                     };
-                if !matched_key {
-                    pooled_key.clear();
-                    pooled_key.push_str(pair);
+                    if eq_pos > pos {
+                        let key: &str = &query[pos..eq_pos];
+                        let value: &str = &query[val_start..pair_end];
+                        count += 1;
+                        if count > max_count {
+                            return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
+                        }
+                        let key_bytes: &[u8] = key.as_bytes();
+                        let bit: u64 = Self::header_bloom_bit(key_bytes);
+                        if (seen_mask & bit) != 0
+                            && let Some(existing) = querys.get_mut(key)
+                        {
+                            existing.push_back(value.to_owned());
+                        } else {
+                            seen_mask |= bit;
+                            let mut matched_key: bool = false;
+                            let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
+                                if let Some(pool_pos) =
+                                    pool.iter().rposition(|entry: &(String, VecDeque<String>)| {
+                                        entry.0.as_bytes() == key_bytes
+                                    })
+                                {
+                                    matched_key = true;
+                                    pool.swap_remove(pool_pos)
+                                } else {
+                                    pool.pop().unwrap_or_else(|| {
+                                        (String::new(), VecDeque::with_capacity(1))
+                                    })
+                                };
+                            if !matched_key {
+                                pooled_key.clear();
+                                pooled_key.push_str(key);
+                            }
+                            Self::write_pooled_header_value(&mut pooled_values, value);
+                            let _: Option<VecDeque<String>> =
+                                querys.insert(pooled_key, pooled_values);
+                        }
+                    }
+                    pos = if pair_end < query_len {
+                        pair_end + 1
+                    } else {
+                        query_len
+                    };
                 }
-                pooled_values.clear();
-                let _: Option<VecDeque<String>> = querys.insert(pooled_key, pooled_values);
+                other => {
+                    let pair_end: usize = match other {
+                        Some((rel, _)) => pos + rel,
+                        None => query_len,
+                    };
+                    if pair_end > pos {
+                        let pair: &str = &query[pos..pair_end];
+                        let pair_bytes: &[u8] = pair.as_bytes();
+                        let bit: u64 = Self::header_bloom_bit(pair_bytes);
+                        if (seen_mask & bit) == 0 || !querys.contains_key(pair) {
+                            count += 1;
+                            if count > max_count {
+                                return Err(RequestError::QueryTooLong(HttpStatus::URITooLong));
+                            }
+                            seen_mask |= bit;
+                            let mut matched_key: bool = false;
+                            let (mut pooled_key, mut pooled_values): (String, VecDeque<String>) =
+                                if let Some(pool_pos) =
+                                    pool.iter().rposition(|entry: &(String, VecDeque<String>)| {
+                                        entry.0.as_bytes() == pair_bytes
+                                    })
+                                {
+                                    matched_key = true;
+                                    pool.swap_remove(pool_pos)
+                                } else {
+                                    pool.pop()
+                                        .unwrap_or_else(|| (String::new(), VecDeque::new()))
+                                };
+                            if !matched_key {
+                                pooled_key.clear();
+                                pooled_key.push_str(pair);
+                            }
+                            pooled_values.clear();
+                            let _: Option<VecDeque<String>> =
+                                querys.insert(pooled_key, pooled_values);
+                        }
+                    }
+                    pos = if pair_end < query_len {
+                        pair_end + 1
+                    } else {
+                        query_len
+                    };
+                }
             }
         }
         Ok(())
@@ -1986,18 +2070,27 @@ impl Request {
     #[inline(always)]
     fn get_header_ref(&self, key: &str) -> Option<&VecDeque<String>> {
         let bytes: &[u8] = key.as_bytes();
-        if !bytes.iter().any(|byte: &u8| byte.is_ascii_uppercase()) {
+        let len: usize = bytes.len();
+        let Some(first_upper) = bytes.iter().position(|byte: &u8| byte.is_ascii_uppercase()) else {
             return self.get_headers().get(key);
-        }
-        if bytes.len() <= STACK_HEADER_KEY_LIMIT {
-            let mut stack_buf: [u8; STACK_HEADER_KEY_LIMIT] = [0; STACK_HEADER_KEY_LIMIT];
-            let mut idx: usize = 0;
-            while idx < bytes.len() {
-                stack_buf[idx] = bytes[idx].to_ascii_lowercase();
-                idx += 1;
-            }
-            // SAFETY: Replacing ASCII uppercase bytes with ASCII lowercase preserves UTF-8 validity.
-            let lower: &str = unsafe { from_utf8_unchecked(&stack_buf[..bytes.len()]) };
+        };
+        if len <= STACK_HEADER_KEY_LIMIT {
+            let mut stack_buf: [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT] =
+                [const { MaybeUninit::uninit() }; STACK_HEADER_KEY_LIMIT];
+            let dst: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `first_upper < len <= STACK_HEADER_KEY_LIMIT`; every byte in `0..len`
+            // is initialized below and ASCII lowercasing preserves UTF-8 validity.
+            let lower: &str = unsafe {
+                if first_upper > 0 {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), dst, first_upper);
+                }
+                let mut idx: usize = first_upper;
+                while idx < len {
+                    dst.add(idx).write(bytes[idx].to_ascii_lowercase());
+                    idx += 1;
+                }
+                from_utf8_unchecked(RawCast::uninit_slice_assume_init(&stack_buf, len))
+            };
             return self.get_headers().get(lower);
         }
         self.get_headers().get(&key.to_ascii_lowercase())
@@ -2324,13 +2417,12 @@ impl Request {
         if values.len() == 1 {
             return Some(Cookie::parse(&values[0]));
         }
-        let mut merged: HashMapXxHash3_64<String, String> =
-            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut merged: HashMapXxHash3_64<String, String> = HashMap::with_capacity_and_hasher(
+            values.len().saturating_mul(4).max(8),
+            BuildHasherDefault::default(),
+        );
         for header_value in values {
-            let parsed: HashMapXxHash3_64<String, String> = Cookie::parse(header_value);
-            for (name, value) in parsed {
-                merged.entry(name).or_insert(value);
-            }
+            Cookie::parse_into(header_value, &mut merged);
         }
         Some(merged)
     }
@@ -2513,9 +2605,18 @@ impl Request {
     /// - `bool` - Whether the request content type is `multipart/form-data`.
     #[inline(always)]
     pub fn is_multipart_form_data(&self) -> bool {
-        self.try_get_content_type()
-            .map(|content_type: String| MultipartFormData::is_form_data(content_type))
-            .unwrap_or(false)
+        let Some(value) = self
+            .get_headers()
+            .get(CONTENT_TYPE)
+            .and_then(|values: &VecDeque<String>| values.front())
+        else {
+            return false;
+        };
+        let media_type: &str = match value.split_once(SEMICOLON) {
+            Some((head, _)) => head.trim(),
+            None => value.trim(),
+        };
+        media_type.eq_ignore_ascii_case(MULTIPART_FORM_DATA)
     }
 
     /// Tries to get the request content type with its parameters stripped.
@@ -2529,15 +2630,19 @@ impl Request {
     /// - `Option<String>` - The media type, or `None` when the header is absent.
     #[inline(always)]
     pub fn try_get_content_type(&self) -> Option<String> {
-        self.try_get_header_front(CONTENT_TYPE)
-            .map(|value: String| {
-                value
-                    .split(SEMICOLON)
-                    .next()
-                    .unwrap_or(EMPTY_STR)
-                    .trim()
-                    .to_ascii_lowercase()
-            })
+        let value: &String = self.get_headers().get(CONTENT_TYPE)?.front()?;
+        let media_type: &str = match value.split_once(SEMICOLON) {
+            Some((head, _)) => head.trim(),
+            None => value.trim(),
+        };
+        if !media_type
+            .as_bytes()
+            .iter()
+            .any(|byte: &u8| byte.is_ascii_uppercase())
+        {
+            return Some(media_type.to_owned());
+        }
+        Some(media_type.to_ascii_lowercase())
     }
 
     /// Tries to get one parameter of the request `Content-Type` header.

@@ -167,11 +167,14 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The compressed bytes, or an empty owned `Vec<u8>` on failure.
-pub(crate) fn encode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn encode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Borrowed(BROTLI_EMPTY_STREAM);
     }
-    let mut out: Vec<u8> = Vec::new();
+    let initial_capacity: usize = (data.len() >> 1)
+        .saturating_add(64)
+        .min(buffer_size.max(BROTLI_ENCODE_SCRATCH_LEN));
+    let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
     let _: bool = encode_into(data, &mut out);
     Cow::Owned(out)
 }
@@ -190,12 +193,11 @@ pub(crate) fn encode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
 /// # Returns
 ///
 /// - `Cow<'_, [u8]>` - The decompressed bytes, or an empty owned `Vec<u8>` on failure.
-pub(crate) fn decode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
+pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     if data.is_empty() {
         return Cow::Owned(Vec::new());
     }
-    let mut out: Vec<u8> = Vec::new();
-    let ok: bool = BROTLI_WORKSPACE.with(|cell: &RefCell<BrotliWorkspace>| {
+    let decoded: Option<Vec<u8>> = BROTLI_WORKSPACE.with(|cell: &RefCell<BrotliWorkspace>| {
         let mut ws: RefMut<'_, BrotliWorkspace> = cell.borrow_mut();
         let BrotliWorkspace {
             pool,
@@ -223,6 +225,7 @@ pub(crate) fn decode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
         let mut input_offset: usize = 0;
         let mut total_out: usize = 0;
         let scratch: &mut [u8] = decode_scratch.as_mut();
+        let mut out: Option<Vec<u8>> = None;
         loop {
             let mut available_out: usize = scratch.len();
             let mut output_offset: usize = 0;
@@ -236,25 +239,37 @@ pub(crate) fn decode(data: &'_ [u8], _buffer_size: usize) -> Cow<'_, [u8]> {
                 &mut total_out,
                 &mut state,
             );
-            if out.len().saturating_add(output_offset) > MAX_DECOMPRESSED_BYTES {
-                return false;
+            let current_len: usize = out.as_ref().map_or(0, Vec::len);
+            if current_len.saturating_add(output_offset) > MAX_DECOMPRESSED_BYTES {
+                return None;
             }
             match result {
                 BrotliResult::ResultSuccess => {
-                    out.extend_from_slice(&scratch[..output_offset]);
-                    return true;
+                    return match out {
+                        Some(mut buf) => {
+                            buf.extend_from_slice(&scratch[..output_offset]);
+                            Some(buf)
+                        }
+                        None => Some(scratch[..output_offset].to_vec()),
+                    };
                 }
                 BrotliResult::NeedsMoreOutput => {
-                    out.extend_from_slice(&scratch[..output_offset]);
+                    let buf: &mut Vec<u8> = out.get_or_insert_with(|| {
+                        let initial_capacity: usize = data
+                            .len()
+                            .saturating_mul(4)
+                            .min(buffer_size.max(BROTLI_HINT_DIRECT_CAP))
+                            .max(output_offset.saturating_mul(2))
+                            .min(MAX_DECOMPRESSED_BYTES);
+                        Vec::with_capacity(initial_capacity)
+                    });
+                    buf.extend_from_slice(&scratch[..output_offset]);
                 }
                 BrotliResult::NeedsMoreInput | BrotliResult::ResultFailure => {
-                    return false;
+                    return None;
                 }
             }
         }
     });
-    if !ok {
-        return Cow::Owned(Vec::new());
-    }
-    Cow::Owned(out)
+    Cow::Owned(decoded.unwrap_or_default())
 }

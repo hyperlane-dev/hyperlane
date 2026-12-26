@@ -442,9 +442,30 @@ fn multipart_and_form_edge_cases_cover_all_branches() {
         long_form.get("ends_plus"),
         Some(&"0123456789abcdef ".to_string())
     );
+    let bare_form: HashMapXxHash3_64<String, String> =
+        MultipartFormData::parse_url_encoded("flag&a=1&bare");
+    assert_eq!(bare_form.get("flag"), Some(&String::new()));
+    assert_eq!(bare_form.get("a"), Some(&"1".to_string()));
+    assert_eq!(bare_form.get("bare"), Some(&String::new()));
     let non_ascii_form: HashMapXxHash3_64<String, String> =
         MultipartFormData::parse_url_encoded(b"name=caf\xc3\xa9&&=drop&bare&k=v");
     assert_eq!(non_ascii_form.get("name"), Some(&"café".to_string()));
     assert_eq!(non_ascii_form.get("bare"), Some(&String::new()));
     assert_eq!(non_ascii_form.get("k"), Some(&"v".to_string()));
+    let simd_form: HashMapXxHash3_64<String, String> = MultipartFormData::parse_url_encoded(
+        "plus_long=word1+word2+word3+word4+word5+word6&pct_mid=0123456789abcdef+a%20b%C3%A9+0123456789abcdef%ZZ+0123456789abcdef&pct_end=+123456789abcde%&pct_tail=short+%C3%A9",
+    );
+    assert_eq!(
+        simd_form.get("plus_long"),
+        Some(&"word1 word2 word3 word4 word5 word6".to_string())
+    );
+    assert_eq!(
+        simd_form.get("pct_mid"),
+        Some(&"0123456789abcdef a bé 0123456789abcdef%ZZ 0123456789abcdef".to_string())
+    );
+    assert_eq!(
+        simd_form.get("pct_end"),
+        Some(&" 123456789abcde%".to_string())
+    );
+    assert_eq!(simd_form.get("pct_tail"), Some(&"short é".to_string()));
 }

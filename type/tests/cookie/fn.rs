@@ -609,4 +609,20 @@ fn test_cookie_trim_find_value_find_values_and_parse_edges() {
     let mut small_age: CookieBuilder = CookieBuilder::new("age", "v");
     small_age.set_max_age(5);
     assert!(small_age.try_build().unwrap().contains("max-age=5"));
+    let parsed_unknown_attrs: CookieBuilder = CookieBuilder::parse(
+        "long_cookie_name_0123456789=val; x123=a; x12345=b; x123456=c; x1234567=d; x12345; x1234567; long_unknown_flag_0123456789",
+    );
+    assert_eq!(
+        parsed_unknown_attrs.get_name(),
+        "long_cookie_name_0123456789"
+    );
+    let parsed_map: HashMapXxHash3_64<String, String> = Cookie::parse(
+        "bare_no_eq_0123456789; long_cookie_name_0123456789=ok; tail_bare_no_eq_0123456789",
+    );
+    assert_eq!(
+        parsed_map
+            .get("long_cookie_name_0123456789")
+            .map(String::as_str),
+        Some("ok")
+    );
 }

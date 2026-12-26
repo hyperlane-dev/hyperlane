@@ -1,0 +1,969 @@
+use super::*;
+
+/// Executes one register-rotating scalar SHA-256 compression round.
+///
+/// # Arguments
+///
+/// - `(u32, u32, u32, &mut u32)` - Working registers `(a, b, c, &mut d)`.
+/// - `(u32, u32, u32, &mut u32)` - Working registers `(e, f, g, &mut h)`.
+/// - `u32` - Message schedule word `w[i]`.
+/// - `u32` - Round constant `k[i]`.
+#[inline(always)]
+pub(crate) fn sha256_step(
+    abcd: (u32, u32, u32, &mut u32),
+    efgh: (u32, u32, u32, &mut u32),
+    w: u32,
+    k: u32,
+) {
+    let (a, b, c, d): (u32, u32, u32, &mut u32) = abcd;
+    let (e, f, g, h): (u32, u32, u32, &mut u32) = efgh;
+    let s1: u32 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let ch: u32 = (e & f) ^ ((!e) & g);
+    let t1: u32 = (*h)
+        .wrapping_add(s1)
+        .wrapping_add(ch)
+        .wrapping_add(k)
+        .wrapping_add(w);
+    let s0: u32 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+    *d = (*d).wrapping_add(t1);
+    *h = t1.wrapping_add(s0.wrapping_add(maj));
+}
+
+/// Computes the next SHA-256 message schedule word from its four predecessors.
+///
+/// # Arguments
+///
+/// - `u32` - Schedule word `w[t - 16]`.
+/// - `u32` - Schedule word `w[t - 15]`.
+/// - `u32` - Schedule word `w[t - 7]`.
+/// - `u32` - Schedule word `w[t - 2]`.
+///
+/// # Returns
+///
+/// - `u32` - Expanded schedule word `w[t]`.
+#[inline(always)]
+pub(crate) fn sha256_w_next(w0: u32, w1: u32, w9: u32, w14: u32) -> u32 {
+    let s0: u32 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
+    let s1: u32 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
+    w0.wrapping_add(s0).wrapping_add(w9).wrapping_add(s1)
+}
+
+/// Expands the rolling 16-word SHA-256 message schedule in place.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 16]` - Rolling 16-word message schedule window.
+#[inline(always)]
+pub(crate) fn sha256_expand_16(w: &mut [u32; 16]) {
+    w[0] = sha256_w_next(w[0], w[1], w[9], w[14]);
+    w[1] = sha256_w_next(w[1], w[2], w[10], w[15]);
+    w[2] = sha256_w_next(w[2], w[3], w[11], w[0]);
+    w[3] = sha256_w_next(w[3], w[4], w[12], w[1]);
+    w[4] = sha256_w_next(w[4], w[5], w[13], w[2]);
+    w[5] = sha256_w_next(w[5], w[6], w[14], w[3]);
+    w[6] = sha256_w_next(w[6], w[7], w[15], w[4]);
+    w[7] = sha256_w_next(w[7], w[8], w[0], w[5]);
+    w[8] = sha256_w_next(w[8], w[9], w[1], w[6]);
+    w[9] = sha256_w_next(w[9], w[10], w[2], w[7]);
+    w[10] = sha256_w_next(w[10], w[11], w[3], w[8]);
+    w[11] = sha256_w_next(w[11], w[12], w[4], w[9]);
+    w[12] = sha256_w_next(w[12], w[13], w[5], w[10]);
+    w[13] = sha256_w_next(w[13], w[14], w[6], w[11]);
+    w[14] = sha256_w_next(w[14], w[15], w[7], w[12]);
+    w[15] = sha256_w_next(w[15], w[0], w[8], w[13]);
+}
+
+/// Executes 16 fully unrolled register-rotating scalar SHA-256 rounds.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Working registers `[a, b, c, d, e, f, g, h]`.
+/// - `&[u32; 16]` - Current 16-word message schedule window.
+/// - `&[u32; 16]` - 16 round constants for this quarter.
+#[inline(always)]
+pub(crate) fn sha256_rounds_16(regs: &mut [u32; 8], w: &[u32; 16], k: &[u32; 16]) {
+    let mut a: u32 = regs[0];
+    let mut b: u32 = regs[1];
+    let mut c: u32 = regs[2];
+    let mut d: u32 = regs[3];
+    let mut e: u32 = regs[4];
+    let mut f: u32 = regs[5];
+    let mut g: u32 = regs[6];
+    let mut h: u32 = regs[7];
+    sha256_step((a, b, c, &mut d), (e, f, g, &mut h), w[0], k[0]);
+    sha256_step((h, a, b, &mut c), (d, e, f, &mut g), w[1], k[1]);
+    sha256_step((g, h, a, &mut b), (c, d, e, &mut f), w[2], k[2]);
+    sha256_step((f, g, h, &mut a), (b, c, d, &mut e), w[3], k[3]);
+    sha256_step((e, f, g, &mut h), (a, b, c, &mut d), w[4], k[4]);
+    sha256_step((d, e, f, &mut g), (h, a, b, &mut c), w[5], k[5]);
+    sha256_step((c, d, e, &mut f), (g, h, a, &mut b), w[6], k[6]);
+    sha256_step((b, c, d, &mut e), (f, g, h, &mut a), w[7], k[7]);
+    sha256_step((a, b, c, &mut d), (e, f, g, &mut h), w[8], k[8]);
+    sha256_step((h, a, b, &mut c), (d, e, f, &mut g), w[9], k[9]);
+    sha256_step((g, h, a, &mut b), (c, d, e, &mut f), w[10], k[10]);
+    sha256_step((f, g, h, &mut a), (b, c, d, &mut e), w[11], k[11]);
+    sha256_step((e, f, g, &mut h), (a, b, c, &mut d), w[12], k[12]);
+    sha256_step((d, e, f, &mut g), (h, a, b, &mut c), w[13], k[13]);
+    sha256_step((c, d, e, &mut f), (g, h, a, &mut b), w[14], k[14]);
+    sha256_step((b, c, d, &mut e), (f, g, h, &mut a), w[15], k[15]);
+    regs[0] = a;
+    regs[1] = b;
+    regs[2] = c;
+    regs[3] = d;
+    regs[4] = e;
+    regs[5] = f;
+    regs[6] = g;
+    regs[7] = h;
+}
+
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state`.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block.
+#[inline]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w: [u32; 16] = [
+        u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+        u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+        u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
+        u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
+        u32::from_be_bytes([block[16], block[17], block[18], block[19]]),
+        u32::from_be_bytes([block[20], block[21], block[22], block[23]]),
+        u32::from_be_bytes([block[24], block[25], block[26], block[27]]),
+        u32::from_be_bytes([block[28], block[29], block[30], block[31]]),
+        u32::from_be_bytes([block[32], block[33], block[34], block[35]]),
+        u32::from_be_bytes([block[36], block[37], block[38], block[39]]),
+        u32::from_be_bytes([block[40], block[41], block[42], block[43]]),
+        u32::from_be_bytes([block[44], block[45], block[46], block[47]]),
+        u32::from_be_bytes([block[48], block[49], block[50], block[51]]),
+        u32::from_be_bytes([block[52], block[53], block[54], block[55]]),
+        u32::from_be_bytes([block[56], block[57], block[58], block[59]]),
+        u32::from_be_bytes([block[60], block[61], block[62], block[63]]),
+    ];
+    let mut regs: [u32; 8] = *state;
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[0]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[1]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[2]);
+    sha256_expand_16(&mut w);
+    sha256_rounds_16(&mut regs, &w, &SHA256_K_BLOCKS[3]);
+    state[0] = state[0].wrapping_add(regs[0]);
+    state[1] = state[1].wrapping_add(regs[1]);
+    state[2] = state[2].wrapping_add(regs[2]);
+    state[3] = state[3].wrapping_add(regs[3]);
+    state[4] = state[4].wrapping_add(regs[4]);
+    state[5] = state[5].wrapping_add(regs[5]);
+    state[6] = state[6].wrapping_add(regs[6]);
+    state[7] = state[7].wrapping_add(regs[7]);
+}
+
+/// Converts eight big-endian SHA-256 state words into a 32-byte digest.
+///
+/// # Arguments
+///
+/// - `&[u32; 8]` - Final SHA-256 state words.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 256-bit digest.
+#[inline(always)]
+pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    out[0..4].copy_from_slice(&state[0].to_be_bytes());
+    out[4..8].copy_from_slice(&state[1].to_be_bytes());
+    out[8..12].copy_from_slice(&state[2].to_be_bytes());
+    out[12..16].copy_from_slice(&state[3].to_be_bytes());
+    out[16..20].copy_from_slice(&state[4].to_be_bytes());
+    out[20..24].copy_from_slice(&state[5].to_be_bytes());
+    out[24..28].copy_from_slice(&state[6].to_be_bytes());
+    out[28..32].copy_from_slice(&state[7].to_be_bytes());
+    out
+}
+
+/// Computes the FIPS 180-4 SHA-256 digest of `data`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 256-bit SHA-256 digest.
+#[inline]
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher: Sha256State = Sha256State::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Precomputes ipad and opad SHA-256 midstates for an HMAC-SHA256 signing key.
+///
+/// # Arguments
+///
+/// - `String` - Key identifier (`kid`).
+/// - `&[u8]` - Raw secret key bytes.
+/// - `Option<u64>` - Optional per-key maximum age override in seconds.
+///
+/// # Returns
+///
+/// - `CompiledSigningKey` - Precomputed midstate key ready for stack HMAC-SHA256 operations.
+pub(crate) fn compile_signing_key(
+    kid: String,
+    secret: &[u8],
+    max_age_secs: Option<u64>,
+) -> CompiledSigningKey {
+    let mut key_block: [u8; 64] = [0u8; 64];
+    if secret.len() > 64 {
+        let hashed: [u8; 32] = sha256_bytes(secret);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut ipad: [u8; 64] = [0x36; 64];
+    let mut opad: [u8; 64] = [0x5c; 64];
+    let mut idx: usize = 0;
+    while idx < 64 {
+        ipad[idx] ^= key_block[idx];
+        opad[idx] ^= key_block[idx];
+        idx += 1;
+    }
+    let mut ipad_state: [u32; 8] = SHA256_INIT;
+    let mut opad_state: [u32; 8] = SHA256_INIT;
+    sha256_compress(&mut ipad_state, &ipad);
+    sha256_compress(&mut opad_state, &opad);
+    CompiledSigningKey {
+        kid,
+        ipad_state,
+        opad_state,
+        max_age_secs,
+    }
+}
+
+/// Finalizes the single-block outer HMAC-SHA256 compression from `opad_state` and `inner_digest`.
+///
+/// # Arguments
+///
+/// - `[u32; 8]` - Precomputed opad SHA-256 midstate (64 bytes absorbed).
+/// - `&[u8; 32]` - 32-byte inner SHA-256 digest.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - Final 256-bit HMAC-SHA256 tag.
+#[inline(always)]
+pub(crate) fn hmac_outer_finalize(mut opad_state: [u32; 8], inner_digest: &[u8; 32]) -> [u8; 32] {
+    let mut outer_block: [u8; 64] = [0u8; 64];
+    outer_block[..32].copy_from_slice(inner_digest);
+    outer_block[32] = 0x80;
+    outer_block[56..64].copy_from_slice(&(96u64 * 8).to_be_bytes());
+    sha256_compress(&mut opad_state, &outer_block);
+    sha256_state_to_bytes(&opad_state)
+}
+
+/// Computes the standard RFC 4231 HMAC-SHA256 tag for `message` using `key`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Secret key bytes.
+/// - `&[u8]` - Message payload bytes.
+///
+/// # Returns
+///
+/// - `[u8; 32]` - 256-bit HMAC-SHA256 tag.
+#[cfg(test)]
+pub(crate) fn hmac_sha256_raw(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let compiled: CompiledSigningKey = compile_signing_key(String::new(), key, None);
+    let mut inner: Sha256State = Sha256State::from_midstate(compiled.ipad_state, 64);
+    inner.update(message);
+    let inner_digest: [u8; 32] = inner.finalize();
+    hmac_outer_finalize(compiled.opad_state, &inner_digest)
+}
+
+/// Encodes a 32-byte HMAC-SHA256 digest into 43 unpadded Base64URL ASCII bytes inside a `MaybeUninit` stack buffer.
+///
+/// # Arguments
+///
+/// - `&[u8; 32]` - 256-bit HMAC-SHA256 tag.
+/// - `&'a mut [MaybeUninit<u8>; HMAC_B64URL_LEN]` - Uninitialized 43-byte stack buffer.
+///
+/// # Returns
+///
+/// - `&'a str` - Borrowed 43-character ASCII Base64URL string slice backed by `out`.
+#[inline(always)]
+pub(crate) fn base64url_encode_32_into<'a>(
+    tag: &[u8; 32],
+    out: &'a mut [MaybeUninit<u8>; HMAC_B64URL_LEN],
+) -> &'a str {
+    let mut in_idx: usize = 0;
+    let mut out_idx: usize = 0;
+    while in_idx < 30 {
+        let b0: u32 = u32::from(tag[in_idx]);
+        let b1: u32 = u32::from(tag[in_idx + 1]);
+        let b2: u32 = u32::from(tag[in_idx + 2]);
+        let triple: u32 = (b0 << 16) | (b1 << 8) | b2;
+        out[out_idx].write(BASE64URL_ALPHABET[((triple >> 18) & 0x3f) as usize]);
+        out[out_idx + 1].write(BASE64URL_ALPHABET[((triple >> 12) & 0x3f) as usize]);
+        out[out_idx + 2].write(BASE64URL_ALPHABET[((triple >> 6) & 0x3f) as usize]);
+        out[out_idx + 3].write(BASE64URL_ALPHABET[(triple & 0x3f) as usize]);
+        in_idx += 3;
+        out_idx += 4;
+    }
+    let rem0: u32 = u32::from(tag[30]);
+    let rem1: u32 = u32::from(tag[31]);
+    let pair: u32 = (rem0 << 16) | (rem1 << 8);
+    out[40].write(BASE64URL_ALPHABET[((pair >> 18) & 0x3f) as usize]);
+    out[41].write(BASE64URL_ALPHABET[((pair >> 12) & 0x3f) as usize]);
+    out[42].write(BASE64URL_ALPHABET[((pair >> 6) & 0x3f) as usize]);
+    // SAFETY: All 43 bytes were written with ASCII bytes from `BASE64URL_ALPHABET`.
+    unsafe {
+        from_utf8_unchecked(slice::from_raw_parts(
+            out.as_ptr().cast::<u8>(),
+            HMAC_B64URL_LEN,
+        ))
+    }
+}
+
+/// Compares two byte slices in constant time with respect to their contents.
+///
+/// # Arguments
+///
+/// - `&[u8]` - First byte slice.
+/// - `&[u8]` - Second byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` iff both slices have identical length and identical bytes.
+#[inline(always)]
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    let mut idx: usize = 0;
+    while idx < left.len() {
+        diff |= left[idx] ^ right[idx];
+        idx += 1;
+    }
+    diff == 0
+}
+
+/// Returns the current Unix epoch timestamp in seconds using a process-wide monotonic anchor.
+///
+/// # Returns
+///
+/// - `u64` - Current Unix epoch seconds.
+#[inline(always)]
+pub(crate) fn current_unix_secs() -> u64 {
+    let anchor: &SignedCookiesClockAnchor = CLOCK_ANCHOR.get_or_init(|| {
+        let unix_secs: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d: Duration| d.as_secs());
+        SignedCookiesClockAnchor {
+            instant: Instant::now(),
+            unix_secs,
+        }
+    });
+    anchor
+        .unix_secs
+        .saturating_add(anchor.instant.elapsed().as_secs())
+}
+
+/// Returns the current thread's telemetry stripe index in `0..TELEMETRY_STRIPES`.
+///
+/// # Returns
+///
+/// - `usize` - Thread-local stripe index.
+#[inline(always)]
+pub(crate) fn current_stripe_idx() -> usize {
+    THREAD_STRIPE_IDX.with(|idx: &usize| *idx)
+}
+
+/// Formats a `u64` into ASCII decimal bytes inside a 20-byte stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `u64` - Non-negative integer to format.
+/// - `&mut [u8; 20]` - Stack scratch buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed ASCII decimal string backed by `buf`.
+#[inline(always)]
+pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &str {
+    let mut pos: usize = 20;
+    if value == 0 {
+        pos -= 1;
+        buf[pos] = BYTE_ASCII_ZERO;
+    } else {
+        while value > 0 {
+            pos -= 1;
+            buf[pos] = BYTE_ASCII_ZERO + (value % 10) as u8;
+            value /= 10;
+        }
+    }
+    // SAFETY: Every byte written in `pos..20` is an ASCII decimal digit (`'0'..='9'`).
+    unsafe { from_utf8_unchecked(&buf[pos..]) }
+}
+
+/// Parses a non-empty strict ASCII decimal `u64` without overflow.
+///
+/// # Arguments
+///
+/// - `&[u8]` - ASCII decimal byte slice.
+///
+/// # Returns
+///
+/// - `Option<u64>` - Parsed integer, or `None` on empty input, non-digit, or overflow.
+#[inline(always)]
+pub(crate) fn parse_u64_strict(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &byte in bytes {
+        let digit: u8 = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    Some(acc)
+}
+
+/// Finds the first `;` or `=` byte inside `bytes` using 16-byte NEON/SSE2 (+ 8-byte SWAR fallback).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw RFC 6265 `Cookie` header slice.
+///
+/// # Returns
+///
+/// - `Option<(usize, u8)>` - Offset and matched delimiter (`b';'` or `b'='`), or `None`.
+#[inline(always)]
+pub(crate) fn find_semi_or_eq(bytes: &[u8]) -> Option<(usize, u8)> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: uint8x16_t = vdupq_n_u8(b';');
+            let veq: uint8x16_t = vdupq_n_u8(b'=');
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vsemi), vceqq_u8(chunk, veq));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    let pos: usize = idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                    return Some((pos, bytes[pos]));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: __m128i = _mm_set1_epi8(b';' as i8);
+            let veq: __m128i = _mm_set1_epi8(b'=' as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vsemi), _mm_cmpeq_epi8(chunk, veq));
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    let pos: usize = idx + (mask.trailing_zeros() as usize);
+                    return Some((pos, bytes[pos]));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let semi_rep: u64 = u64::from_ne_bytes([b';'; 8]);
+        let eq_rep: u64 = u64::from_ne_bytes([b'='; 8]);
+        while idx + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let x_s: u64 = word ^ semi_rep;
+            let x_e: u64 = word ^ eq_rep;
+            let hit: u64 = (x_s.wrapping_sub(SWAR_LO_ONES) & !x_s & SWAR_HI_BITS)
+                | (x_e.wrapping_sub(SWAR_LO_ONES) & !x_e & SWAR_HI_BITS);
+            if hit != 0 {
+                let pos: usize = idx + ((hit.trailing_zeros() as usize) >> 3);
+                return Some((pos, bytes[pos]));
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if byte == BYTE_SEMICOLON || byte == BYTE_EQUAL {
+            return Some((idx, byte));
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Finds the first `;` byte inside `bytes` using 16-byte NEON/SSE2 (+ 8-byte SWAR fallback).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw RFC 6265 `Cookie` or `Set-Cookie` slice.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of the first `;`, or `None`.
+#[inline(always)]
+pub(crate) fn find_semicolon(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: uint8x16_t = vdupq_n_u8(b';');
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vsemi: __m128i = _mm_set1_epi8(b';' as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let semi_rep: u64 = u64::from_ne_bytes([b';'; 8]);
+        while idx + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let x_s: u64 = word ^ semi_rep;
+            let hit: u64 = x_s.wrapping_sub(SWAR_LO_ONES) & !x_s & SWAR_HI_BITS;
+            if hit != 0 {
+                return Some(idx + ((hit.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        if bytes[idx] == BYTE_SEMICOLON {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Validates an RFC 6265 cookie name using 16-byte NEON/SSE2 fast path plus 256-byte LUT fallback.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate cookie name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when non-empty and every byte is a valid RFC 6265 token character.
+#[inline(always)]
+pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
+    let bytes: &[u8] = name.as_bytes();
+    let len: usize = bytes.len();
+    if len == 0 {
+        return false;
+    }
+    let mut pos: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: uint8x16_t = vdupq_n_u8(b'a');
+            let vlz: uint8x16_t = vdupq_n_u8(b'z');
+            let vua: uint8x16_t = vdupq_n_u8(b'A');
+            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
+            let v0: uint8x16_t = vdupq_n_u8(b'0');
+            let v9: uint8x16_t = vdupq_n_u8(b'9');
+            let vdash: uint8x16_t = vdupq_n_u8(b'-');
+            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            while pos + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let ok: uint8x16_t = vorrq_u8(
+                    vorrq_u8(
+                        vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz)),
+                        vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz)),
+                    ),
+                    vorrq_u8(
+                        vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9)),
+                        vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder)),
+                    ),
+                );
+                if vminvq_u8(ok) == 0 {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            while pos + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let ok: __m128i = _mm_or_si128(
+                    _mm_or_si128(
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz)),
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz)),
+                    ),
+                    _mm_or_si128(
+                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9)),
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder)),
+                    ),
+                );
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    while pos < len {
+        if !COOKIE_NAME_LUT[usize::from(bytes[pos])] {
+            return false;
+        }
+        pos += 1;
+    }
+    true
+}
+
+/// Validates an RFC 6265 cookie value using 16-byte NEON/SSE2 fast path plus 256-byte LUT fallback.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate cookie value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when every byte is a valid RFC 6265 cookie-octet.
+#[inline(always)]
+pub(crate) fn is_valid_cookie_value(value: &str) -> bool {
+    let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vmin: uint8x16_t = vdupq_n_u8(0x21);
+            let vdel: uint8x16_t = vdupq_n_u8(0x7f);
+            let vquote: uint8x16_t = vdupq_n_u8(b'"');
+            let vcomma: uint8x16_t = vdupq_n_u8(b',');
+            let vsemi: uint8x16_t = vdupq_n_u8(b';');
+            let vbslash: uint8x16_t = vdupq_n_u8(b'\\');
+            while pos + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let bad: uint8x16_t = vorrq_u8(
+                    vorrq_u8(vcltq_u8(chunk, vmin), vcgeq_u8(chunk, vdel)),
+                    vorrq_u8(
+                        vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vcomma)),
+                        vorrq_u8(vceqq_u8(chunk, vsemi), vceqq_u8(chunk, vbslash)),
+                    ),
+                );
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                pos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(0x20);
+            let vdel: __m128i = _mm_set1_epi8(0x7f);
+            let vquote: __m128i = _mm_set1_epi8(b'"' as i8);
+            let vcomma: __m128i = _mm_set1_epi8(b',' as i8);
+            let vsemi: __m128i = _mm_set1_epi8(b';' as i8);
+            let vbslash: __m128i = _mm_set1_epi8(b'\\' as i8);
+            while pos + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let in_range: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vspace), _mm_cmplt_epi8(chunk, vdel));
+                let bad_sep: __m128i = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vcomma)),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vsemi), _mm_cmpeq_epi8(chunk, vbslash)),
+                );
+                let ok: __m128i = _mm_andnot_si128(bad_sep, in_range);
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    return false;
+                }
+                pos += 16;
+            }
+        }
+    }
+    while pos < len {
+        if !COOKIE_VALUE_LUT[usize::from(bytes[pos])] {
+            return false;
+        }
+        pos += 1;
+    }
+    true
+}
+
+/// Validates a signing key identifier (`kid`) against `[A-Za-z0-9_-]` and `1..=MAX_KEY_ID_LEN`.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate key identifier.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `kid` is valid.
+#[inline(always)]
+pub(crate) fn is_valid_kid(kid: &str) -> bool {
+    let bytes: &[u8] = kid.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_KEY_ID_LEN
+        && bytes.iter().all(|b: &u8| KID_CHAR_LUT[usize::from(*b)])
+}
+
+/// Checks whether `path` matches a segment-bounded normalized `prefix`.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming HTTP request path.
+/// - `&str` - Normalized path prefix starting with `/`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `prefix` or starts with `prefix` followed by `/`.
+#[inline(always)]
+pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_PATH_STR {
+        return true;
+    }
+    match path.strip_prefix(prefix) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    }
+}
+
+/// Normalizes a configured path prefix by stripping trailing slashes except on `"/"`.
+///
+/// # Arguments
+///
+/// - `&str` - Configured path prefix.
+///
+/// # Returns
+///
+/// - `Result<String, SignedCookiesError>` - Normalized prefix or `InvalidPath`.
+pub(crate) fn normalize_route_prefix(raw: &str) -> Result<String, SignedCookiesError> {
+    if !raw.starts_with('/') {
+        return Err(SignedCookiesError::InvalidPath(raw.to_owned()));
+    }
+    let trimmed: &str = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok(ROOT_PATH_STR.to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+/// Parses a `v1.<kid>.<ts>.<value>.<sig>` signed cookie envelope into its components without allocating.
+///
+/// # Arguments
+///
+/// - `&str` - Raw signed cookie value.
+///
+/// # Returns
+///
+/// - `Option<(&str, &str, u64, &str, &str)>` - `(kid, ts_str, ts_u64, plain_value, sig_b64url)`, or `None` if malformed.
+#[inline]
+pub(crate) fn parse_signed_envelope(raw: &str) -> Option<(&str, &str, u64, &str, &str)> {
+    let rest: &str = raw.strip_prefix(ENVELOPE_V1_DOT)?;
+    let (kid, after_kid): (&str, &str) = rest.split_once('.')?;
+    if !is_valid_kid(kid) {
+        return None;
+    }
+    let (ts_str, after_ts): (&str, &str) = after_kid.split_once('.')?;
+    let ts_u64: u64 = parse_u64_strict(ts_str.as_bytes())?;
+    let (plain_value, sig_b64url): (&str, &str) = after_ts.rsplit_once('.')?;
+    if sig_b64url.len() != HMAC_B64URL_LEN {
+        return None;
+    }
+    Some((kid, ts_str, ts_u64, plain_value, sig_b64url))
+}
+
+/// Hardens RFC 6265bis `__Host-` and `__Secure-` attributes on a `Set-Cookie` tail infallibly.
+///
+/// # Arguments
+///
+/// - `&str` - Cookie name.
+/// - `&str` - Raw attribute tail (everything starting at the first `;`, or `""`).
+///
+/// # Returns
+///
+/// - `String` - Hardened attribute tail conforming to RFC 6265bis prefix invariants.
+pub(crate) fn harden_prefix_attrs(name: &str, attrs_tail: &str) -> String {
+    let is_host: bool = name.starts_with(COOKIE_PREFIX_HOST);
+    let is_secure: bool = is_host || name.starts_with(COOKIE_PREFIX_SECURE);
+    if !is_secure {
+        return attrs_tail.to_owned();
+    }
+    let mut has_secure: bool = false;
+    let mut has_root_path: bool = false;
+    let mut kept_attrs: Vec<&str> = Vec::new();
+    for segment in attrs_tail.split(';') {
+        let trimmed: &str = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((attr_key, attr_val)) = trimmed.split_once('=') {
+            let key_trimmed: &str = attr_key.trim();
+            let val_trimmed: &str = attr_val.trim();
+            if is_host && key_trimmed.eq_ignore_ascii_case(ATTR_DOMAIN_LOWER) {
+                continue;
+            }
+            if key_trimmed.eq_ignore_ascii_case(ATTR_PATH_LOWER) {
+                if val_trimmed == ROOT_PATH_STR {
+                    has_root_path = true;
+                } else if is_host {
+                    continue;
+                }
+            }
+        } else if trimmed.eq_ignore_ascii_case(ATTR_SECURE_LOWER) {
+            has_secure = true;
+        }
+        kept_attrs.push(trimmed);
+    }
+    let mut rebuilt: String = String::with_capacity(attrs_tail.len() + 24);
+    for attr in kept_attrs {
+        rebuilt.push_str(COOKIE_PAIR_SEP);
+        rebuilt.push_str(attr);
+    }
+    if !has_secure {
+        rebuilt.push_str(ATTR_SECURE_CANONICAL);
+    }
+    if is_host && !has_root_path {
+        rebuilt.push_str(ATTR_PATH_ROOT_CANONICAL);
+    }
+    rebuilt
+}
+
+/// Validates or hardens RFC 6265bis `__Host-` and `__Secure-` prefix invariants on a `Set-Cookie` attribute tail.
+///
+/// # Arguments
+///
+/// - `&str` - Cookie name.
+/// - `&str` - Raw attribute tail (everything starting at the first `;`, or `""`).
+/// - `PrefixEnforcement` - Configured enforcement policy.
+///
+/// # Returns
+///
+/// - `Result<String, SignedCookiesError>` - Final validated or hardened attribute tail.
+pub(crate) fn enforce_prefix_invariants(
+    name: &str,
+    attrs_tail: &str,
+    policy: PrefixEnforcement,
+) -> Result<String, SignedCookiesError> {
+    if policy == PrefixEnforcement::Disabled {
+        return Ok(attrs_tail.to_owned());
+    }
+    if policy == PrefixEnforcement::AutoHarden {
+        return Ok(harden_prefix_attrs(name, attrs_tail));
+    }
+    let is_host: bool = name.starts_with(COOKIE_PREFIX_HOST);
+    let is_secure: bool = is_host || name.starts_with(COOKIE_PREFIX_SECURE);
+    if !is_secure {
+        return Ok(attrs_tail.to_owned());
+    }
+    let mut has_secure: bool = false;
+    let mut has_domain: bool = false;
+    let mut has_root_path: bool = false;
+    for segment in attrs_tail.split(';') {
+        let trimmed: &str = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((attr_key, attr_val)) = trimmed.split_once('=') {
+            let key_trimmed: &str = attr_key.trim();
+            let val_trimmed: &str = attr_val.trim();
+            if key_trimmed.eq_ignore_ascii_case(ATTR_DOMAIN_LOWER) {
+                has_domain = true;
+            } else if key_trimmed.eq_ignore_ascii_case(ATTR_PATH_LOWER)
+                && val_trimmed == ROOT_PATH_STR
+            {
+                has_root_path = true;
+            }
+        } else if trimmed.eq_ignore_ascii_case(ATTR_SECURE_LOWER) {
+            has_secure = true;
+        }
+    }
+    if !has_secure || (is_host && (has_domain || !has_root_path)) {
+        return Err(SignedCookiesError::PrefixInvariantViolation(
+            name.to_owned(),
+        ));
+    }
+    Ok(attrs_tail.to_owned())
+}

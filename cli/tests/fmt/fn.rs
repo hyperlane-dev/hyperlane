@@ -264,6 +264,8 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
         let file_path: PathBuf = parallel_dir.join(format!("mod_{idx:02}.rs"));
         let content: String = if idx == 9 {
             "#[methods( get , post )]\npub fn hit() {}\n".to_owned()
+        } else if idx == 10 {
+            "pub fn utf8_ok() { let label: &str = \"café\"; let _: &str = label; }\n".to_owned()
         } else {
             format!("pub fn clean_{idx}() {{ let v: usize = {idx}; let _: usize = v; }}\n")
         };
@@ -280,5 +282,78 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
         HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&parallel_dir, true).unwrap();
     assert_eq!(re_scanned, 18);
     assert!(re_changed.is_empty());
+    let invalid_utf8_path: PathBuf = parallel_dir.join("invalid_utf8.rs");
+    fs::write(&invalid_utf8_path, [0xffu8, 0xfeu8]).unwrap();
+    assert!(
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&invalid_utf8_path, true)
+            .is_err()
+    );
+    let deep_dir: PathBuf = temp_dir().join("hyperlane_cli_deep_parallel_fmt_test");
+    let _: Result<(), io::Error> = fs::remove_dir_all(&deep_dir);
+    for idx in 0..6usize {
+        let leaf: PathBuf = deep_dir
+            .join("crates")
+            .join(format!("pkg_{idx}"))
+            .join("nested");
+        fs::create_dir_all(&leaf).unwrap();
+        let file_content: String = if idx == 3 {
+            "#[methods( get , post )]\npub fn deep_hit() {}\n".to_owned()
+        } else {
+            format!("pub fn deep_{idx}() {{ let v: usize = {idx}; let _: usize = v; }}\n")
+        };
+        fs::write(leaf.join("lib.rs"), file_content).unwrap();
+        fs::write(leaf.join("readme.txt"), "skip").unwrap();
+        let skipped: PathBuf = leaf.join("target");
+        fs::create_dir_all(&skipped).unwrap();
+        fs::write(skipped.join("gen.rs"), "#[methods( get , post )]\n").unwrap();
+    }
+    let linked_target: PathBuf = temp_dir().join("hyperlane_cli_deep_symlink_target");
+    let _: Result<(), io::Error> = fs::remove_dir_all(&linked_target);
+    fs::create_dir_all(&linked_target).unwrap();
+    fs::write(linked_target.join("linked.rs"), "pub fn linked() {}\n").unwrap();
+    #[cfg(unix)]
+    {
+        let _: Result<(), io::Error> = symlink(
+            &linked_target,
+            deep_dir
+                .join("crates")
+                .join("pkg_0")
+                .join("nested")
+                .join("sym"),
+        );
+    }
+    let (deep_scanned, deep_changed): (usize, Vec<String>) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&deep_dir, false).unwrap();
+    assert!(deep_scanned >= 6);
+    assert_eq!(deep_changed.len(), 1);
+    let serial_deep_dir: PathBuf = deep_dir.join("crates").join("pkg_0");
+    let (serial_scanned, serial_changed): (usize, Vec<String>) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&serial_deep_dir, true)
+            .unwrap();
+    assert!(serial_scanned >= 2);
+    assert!(serial_changed.is_empty());
+    let (missing_scanned, missing_changed): (usize, Vec<String>) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(
+            &deep_dir.join("does_not_exist"),
+            true,
+        )
+        .unwrap();
+    assert_eq!(missing_scanned, 0);
+    assert!(missing_changed.is_empty());
+    let mut collected: Vec<PathBuf> = Vec::new();
+    collect_rs_files(&deep_dir.join("crates/pkg_0/nested/lib.rs"), &mut collected).unwrap();
+    assert_eq!(collected.len(), 1);
+    collect_rs_files(
+        &deep_dir.join("crates/pkg_0/nested/readme.txt"),
+        &mut collected,
+    )
+    .unwrap();
+    assert_eq!(collected.len(), 1);
+    collect_rs_files(&deep_dir.join("does_not_exist"), &mut collected).unwrap();
+    assert_eq!(collected.len(), 1);
+    collect_rs_files(&deep_dir, &mut collected).unwrap();
+    assert!(collected.len() >= 7);
+    drop(fs::remove_dir_all(&linked_target));
+    drop(fs::remove_dir_all(&deep_dir));
     drop(fs::remove_dir_all(&parallel_dir));
 }

@@ -33,6 +33,30 @@ pub(crate) const CHUNK_HEX_UPPER_A: u8 = b'A';
 /// ASCII `'F'` byte for chunk-size hexadecimal decoding.
 pub(crate) const CHUNK_HEX_UPPER_F: u8 = b'F';
 
+/// Sentinel value in [`CHUNK_HEX_LUT`] marking non-hexadecimal bytes.
+pub(crate) const CHUNK_HEX_INVALID: u8 = 0xFF;
+
+/// 256-byte branchless hexadecimal digit lookup table for chunk-size decoding.
+pub(crate) const CHUNK_HEX_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [CHUNK_HEX_INVALID; 256];
+    let mut b: usize = CHUNK_HEX_ZERO as usize;
+    while b <= CHUNK_HEX_NINE as usize {
+        table[b] = (b - CHUNK_HEX_ZERO as usize) as u8;
+        b += 1;
+    }
+    let mut b: usize = CHUNK_HEX_LOWER_A as usize;
+    while b <= CHUNK_HEX_LOWER_F as usize {
+        table[b] = (b - CHUNK_HEX_LOWER_A as usize + 10) as u8;
+        b += 1;
+    }
+    let mut b: usize = CHUNK_HEX_UPPER_A as usize;
+    while b <= CHUNK_HEX_UPPER_F as usize {
+        table[b] = (b - CHUNK_HEX_UPPER_A as usize + 10) as u8;
+        b += 1;
+    }
+    table
+};
+
 /// Error returned when the chunk metadata exceeds its bounds.
 pub(crate) const CHUNK_METADATA_TOO_LARGE: RequestError =
     RequestError::HeaderLineTooLong(HttpStatus::RequestHeaderFieldsTooLarge);

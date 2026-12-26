@@ -574,4 +574,65 @@ fn test_chunked_decoder_and_parser_edge_branches() {
             .is_none()
     );
     assert!(parse_decimal_bytes(b"1234567890123456789x").is_err());
+    let fast_hdrs_wire: &[u8] = b"HTTP/1.1 302 Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nContent-Encoding: gzip\r\nServer: hyperlane\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nDate: Fri, 26 Dec 2026 00:00:00 GMT\r\nLocation: /next\r\nVary: Accept-Encoding\r\nETag: \"v1\"\r\nC-Other: 1\r\nS-Other: 2\r\nD-Other: 3\r\nT-Other: 4\r\nL-Other: 5\r\nV-Other: 6\r\nE-Other: 7\r\n\r\n";
+    let parsed_fast: ParsedFinalHead =
+        parse_final_response_head(fast_hdrs_wire, fast_hdrs_wire.len(), false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        parsed_fast.headers.get("etag").map(String::as_str),
+        Some("\"v1\"")
+    );
+    assert_eq!(
+        parsed_fast.headers.get("vary").map(String::as_str),
+        Some("Accept-Encoding")
+    );
+    let te_fast_wire: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let parsed_te: ParsedFinalHead =
+        parse_final_response_head(te_fast_wire, te_fast_wire.len(), false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(parsed_te.framing, ResponseFraming::Chunked);
+    let mut dec_trunc: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(!dec_trunc.advance(b"4\r").unwrap());
+    let mut dec_bad_lf: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(dec_bad_lf.advance(b"4\rx\r\n").is_err());
+    let mut dec_oversize: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(dec_oversize.advance(b"4000001\r\n").is_err());
+    let mut dec_grow: ChunkedDecoder = ChunkedDecoder::new();
+    let mut chunk_stream: Vec<u8> = b"1\r\na\r\n".to_vec();
+    assert!(!dec_grow.advance(&chunk_stream).unwrap());
+    chunk_stream.extend_from_slice(b"80\r\n");
+    chunk_stream.extend_from_slice(&[b'b'; 128]);
+    chunk_stream.extend_from_slice(b"\r\n0\r\n\r\n");
+    assert!(dec_grow.advance(&chunk_stream).unwrap());
+    assert_eq!(dec_grow.take_decoded().len(), 129);
+    let lower_hdrs_wire: &[u8] = b"HTTP/1.1 302 Found\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nconnection: keep-alive\r\ncache-control: no-store\r\ncontent-encoding: gzip\r\nserver: hyperlane\r\nset-cookie: a=1\r\nset-cookie: b=2\r\ndate: Fri, 26 Dec 2026 00:00:00 GMT\r\nlocation: /next\r\nvary: Accept-Encoding\r\netag: \"v1\"\r\nc-other: 1\r\ns-other: 2\r\nd-other: 3\r\nt-other: 4\r\nl-other: 5\r\nv-other: 6\r\ne-other: 7\r\n\r\n";
+    let parsed_lower: ParsedFinalHead =
+        parse_final_response_head(lower_hdrs_wire, lower_hdrs_wire.len(), false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        parsed_lower.headers.get("etag").map(String::as_str),
+        Some("\"v1\"")
+    );
+    assert_eq!(
+        parsed_lower.headers.get("vary").map(String::as_str),
+        Some("Accept-Encoding")
+    );
+    let lower_te_wire: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+    let parsed_lower_te: ParsedFinalHead =
+        parse_final_response_head(lower_te_wire, lower_te_wire.len(), false)
+            .unwrap()
+            .unwrap();
+    assert_eq!(parsed_lower_te.framing, ResponseFraming::Chunked);
+    assert!(is_valid_header_name(
+        b"x-very-long-valid-header-name-0123456789"
+    ));
+    assert!(is_valid_header_name(b"x-valid-header-name+extra"));
+    assert!(!is_valid_header_name(
+        b"x-very-long-bad header-name-0123456789"
+    ));
+    assert!(!is_valid_header_name(b"abcd bad"));
+    assert!(!is_valid_header_name(b"ab "));
 }

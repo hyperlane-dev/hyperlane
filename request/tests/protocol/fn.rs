@@ -3855,7 +3855,6 @@ async fn test_interim_plus_complete_chunked_and_h2_content_length_multi_frame() 
     let sync_resp: HttpResponse = sync_client.join().unwrap();
     assert_eq!(sync_resp.bytes(), b"hello");
     sync_srv.await.unwrap();
-
     let trail_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let trail_addr: SocketAddr = trail_listener.local_addr().unwrap();
     let trail_srv: JoinHandle<()> = spawn(async move {
@@ -3877,7 +3876,6 @@ async fn test_interim_plus_complete_chunked_and_h2_content_length_multi_frame() 
     let trail_resp: HttpResponse = trail_client.join().unwrap();
     assert_eq!(trail_resp.bytes(), b"hello");
     trail_srv.await.unwrap();
-
     let async_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let async_addr: SocketAddr = async_listener.local_addr().unwrap();
     let async_srv: JoinHandle<()> = spawn(async move {
@@ -3898,7 +3896,6 @@ async fn test_interim_plus_complete_chunked_and_h2_content_length_multi_frame() 
     let async_resp: HttpResponse = async_req.send_async().await.unwrap();
     assert_eq!(async_resp.bytes(), b"world");
     async_srv.await.unwrap();
-
     let h2_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let h2_addr: SocketAddr = h2_listener.local_addr().unwrap();
     let h2_srv: JoinHandle<()> = spawn(async move {
@@ -3918,6 +3915,20 @@ async fn test_interim_plus_complete_chunked_and_h2_content_length_multi_frame() 
     });
     let mut h2_req: HttpRequest = RequestBuilder::new()
         .get(format!("http://{h2_addr}/multi-frame"))
+        .header("range", "bytes=0-9")
+        .header("referer", "https://example.com/")
+        .header("x-request-id", "req-123")
+        .header("if-none-match", "\"v1\"")
+        .header("content-length", "0")
+        .header(
+            "content-digest",
+            "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+        )
+        .header("accept-language", "en-US")
+        .header("content-encoding", "identity")
+        .header("x-foo", "len5")
+        .header("x-custom-hdr14", "len14")
+        .header("x-custom-hdr-016", "len16")
         .http2_only()
         .timeout(2000)
         .build();
@@ -3932,4 +3943,30 @@ async fn test_interim_plus_complete_chunked_and_h2_content_length_multi_frame() 
         sync_timeout_ms: 0,
     });
     h2_srv.abort();
+    let fast_long_url: FastUrlParts<'_> = parse_url_fast(
+        "https://api.example.com/api/v1/organizations/acme-corp/resources/items?filter=active&sort=updated_at_desc&limit=100",
+    )
+    .unwrap();
+    assert_eq!(
+        fast_long_url.path,
+        "/api/v1/organizations/acme-corp/resources/items"
+    );
+    assert!(
+        parse_url_fast(
+            "https://api.example.com/api/v1/organizations/acme.corp/path?query=good_long_param_1234567890"
+        )
+        .is_some()
+    );
+    assert!(
+        parse_url_fast(
+            "https://api.example.com/api/v1/organizations/acme-corp/path?query=bad_long_param_12345<script>"
+        )
+        .is_none()
+    );
+    let mut bad_hdr_sync: HttpRequest = HttpRequest::get("http://127.0.0.1:9/test");
+    bad_hdr_sync.set_header("bad header", "v");
+    assert!(bad_hdr_sync.send().is_err());
+    let mut bad_hdr_async: HttpRequest = HttpRequest::get("http://127.0.0.1:9/test");
+    bad_hdr_async.set_header("bad header", "v");
+    assert!(bad_hdr_async.send_async().await.is_err());
 }

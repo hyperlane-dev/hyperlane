@@ -553,10 +553,90 @@ pub(crate) fn parse_decimal_bytes(bytes: &[u8]) -> Result<usize, RequestError> {
 /// - `bool` - Whether every byte is an allowed token character.
 #[inline(always)]
 pub(crate) fn is_valid_header_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name
-            .iter()
-            .all(|byte: &u8| HEADER_NAME_TOKEN_TABLE[usize::from(*byte)])
+    let len: usize = name.len();
+    if len == 0 {
+        return false;
+    }
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = name.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: uint8x16_t = vdupq_n_u8(b'a');
+            let vlz: uint8x16_t = vdupq_n_u8(b'z');
+            let vua: uint8x16_t = vdupq_n_u8(b'A');
+            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
+            let v0: uint8x16_t = vdupq_n_u8(b'0');
+            let v9: uint8x16_t = vdupq_n_u8(b'9');
+            let vdash: uint8x16_t = vdupq_n_u8(b'-');
+            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
+                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
+                let is_sep: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
+                let ok: uint8x16_t =
+                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_sep));
+                if vminvq_u8(ok) == 0 {
+                    break;
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = name.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_lower: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                let is_sep: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder));
+                let ok: __m128i = _mm_or_si128(
+                    _mm_or_si128(is_lower, is_upper),
+                    _mm_or_si128(is_digit, is_sep),
+                );
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    break;
+                }
+                idx += 16;
+            }
+        }
+    }
+    while idx + 4 <= len {
+        let ok: bool = HEADER_NAME_TOKEN_TABLE[usize::from(name[idx])]
+            & HEADER_NAME_TOKEN_TABLE[usize::from(name[idx + 1])]
+            & HEADER_NAME_TOKEN_TABLE[usize::from(name[idx + 2])]
+            & HEADER_NAME_TOKEN_TABLE[usize::from(name[idx + 3])];
+        if !ok {
+            return false;
+        }
+        idx += 4;
+    }
+    while idx < len {
+        if !HEADER_NAME_TOKEN_TABLE[usize::from(name[idx])] {
+            return false;
+        }
+        idx += 1;
+    }
+    true
 }
 
 /// Check a field value for forbidden control bytes and report whether it is pure ASCII.
@@ -947,6 +1027,84 @@ pub(crate) fn parse_response_headers(
     Ok(Some((framing, redirect)))
 }
 
+/// Matches common canonical Title-Case HTTP response header prefixes in `O(1)` without scanning or lowercasing.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw HTTP response header line without CRLF.
+///
+/// # Returns
+///
+/// - `Option<(&'static str, usize)>` - Canonical lowercase header name and colon offset when matched.
+#[inline(always)]
+pub(crate) fn match_fast_resp_header(line: &[u8]) -> Option<(&'static str, usize)> {
+    match *line.first()? {
+        RESP_TAG_LOWER_C => {
+            if line.starts_with(RESP_HDR_CONTENT_TYPE_LOWER) {
+                Some((CONTENT_TYPE, 12))
+            } else if line.starts_with(RESP_HDR_CONTENT_LENGTH_LOWER) {
+                Some((CONTENT_LENGTH, 14))
+            } else if line.starts_with(RESP_HDR_CONNECTION_LOWER) {
+                Some((CONNECTION, 10))
+            } else if line.starts_with(RESP_HDR_CACHE_CONTROL_LOWER) {
+                Some((REQ_HDR_CACHE_CONTROL, 13))
+            } else if line.starts_with(RESP_HDR_CONTENT_ENCODING_LOWER) {
+                Some((RESP_KEY_CONTENT_ENCODING, 16))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_UPPER_C => {
+            if line.starts_with(RESP_HDR_CONTENT_TYPE) {
+                Some((CONTENT_TYPE, 12))
+            } else if line.starts_with(RESP_HDR_CONTENT_LENGTH) {
+                Some((CONTENT_LENGTH, 14))
+            } else if line.starts_with(RESP_HDR_CONNECTION) {
+                Some((CONNECTION, 10))
+            } else if line.starts_with(RESP_HDR_CACHE_CONTROL) {
+                Some((REQ_HDR_CACHE_CONTROL, 13))
+            } else if line.starts_with(RESP_HDR_CONTENT_ENCODING) {
+                Some((RESP_KEY_CONTENT_ENCODING, 16))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_LOWER_S => {
+            if line.starts_with(RESP_HDR_SERVER_LOWER) {
+                Some((RESP_KEY_SERVER, 6))
+            } else if line.starts_with(RESP_HDR_SET_COOKIE_LOWER) {
+                Some((SET_COOKIE, 10))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_UPPER_S => {
+            if line.starts_with(RESP_HDR_SERVER) {
+                Some((RESP_KEY_SERVER, 6))
+            } else if line.starts_with(RESP_HDR_SET_COOKIE) {
+                Some((SET_COOKIE, 10))
+            } else {
+                None
+            }
+        }
+        RESP_TAG_LOWER_D if line.starts_with(RESP_HDR_DATE_LOWER) => Some((RESP_KEY_DATE, 4)),
+        RESP_TAG_UPPER_D if line.starts_with(RESP_HDR_DATE) => Some((RESP_KEY_DATE, 4)),
+        RESP_TAG_LOWER_T if line.starts_with(RESP_HDR_TRANSFER_ENCODING_LOWER) => {
+            Some((RESP_KEY_TRANSFER_ENCODING, 17))
+        }
+        RESP_TAG_UPPER_T if line.starts_with(RESP_HDR_TRANSFER_ENCODING) => {
+            Some((RESP_KEY_TRANSFER_ENCODING, 17))
+        }
+        RESP_TAG_LOWER_L if line.starts_with(RESP_HDR_LOCATION_LOWER) => Some((LOCATION, 8)),
+        RESP_TAG_UPPER_L if line.starts_with(RESP_HDR_LOCATION) => Some((LOCATION, 8)),
+        RESP_TAG_LOWER_V if line.starts_with(RESP_HDR_VARY_LOWER) => Some((RESP_KEY_VARY, 4)),
+        RESP_TAG_UPPER_V if line.starts_with(RESP_HDR_VARY) => Some((RESP_KEY_VARY, 4)),
+        RESP_TAG_LOWER_E if line.starts_with(RESP_HDR_ETAG_LOWER) => Some((RESP_KEY_ETAG, 4)),
+        RESP_TAG_UPPER_E if line.starts_with(RESP_HDR_ETAG) => Some((RESP_KEY_ETAG, 4)),
+        _ => None,
+    }
+}
+
 /// Scans an HTTP/1 response header line for `:`, validating RFC 9110 tchar bytes and lowercasing into `lower_buf`.
 ///
 /// Uses a 16-byte SIMD (NEON/SSE2) fast path for `[A-Za-z0-9_-]` prefixes directly into uninitialized
@@ -1172,8 +1330,15 @@ pub(crate) fn parse_final_response_head(
         if line.is_empty() {
             break;
         }
-        let (separator, has_upper): (usize, bool) =
-            scan_resp_header_name_lower(line, &mut lower_buf)?;
+        let (separator, has_upper, fast_key): (usize, bool, Option<&'static str>) =
+            match match_fast_resp_header(line) {
+                Some((key, colon_pos)) => (colon_pos, false, Some(key)),
+                None => {
+                    let (colon_pos, upper): (usize, bool) =
+                        scan_resp_header_name_lower(line, &mut lower_buf)?;
+                    (colon_pos, upper, None)
+                }
+            };
         let name: &[u8] = &line[..separator];
         let raw_value: &[u8] = &line[separator + 1..];
         let Some(is_ascii_val) = validate_header_value_ascii(raw_value) else {
@@ -1181,9 +1346,19 @@ pub(crate) fn parse_final_response_head(
         };
         let trimmed_value: &[u8] = raw_value.trim_ascii();
         if separator <= STACK_RESP_HEADER_KEY_LIMIT {
-            // SAFETY: `scan_resp_header_name_lower` initialized every byte in `0..separator`.
-            let lower_name: &[u8] =
-                unsafe { slice::from_raw_parts(lower_buf.as_ptr().cast::<u8>(), separator) };
+            let lower_key: &str = match fast_key {
+                Some(key) => key,
+                None => {
+                    // SAFETY: `scan_resp_header_name_lower` initialized `0..separator` with lowercase ASCII bytes.
+                    unsafe {
+                        from_utf8_unchecked(slice::from_raw_parts(
+                            lower_buf.as_ptr().cast::<u8>(),
+                            separator,
+                        ))
+                    }
+                }
+            };
+            let lower_name: &[u8] = lower_key.as_bytes();
             match separator {
                 14 if !is_head && lower_name == cl_name => {
                     if cl_raw.is_some() {
@@ -1229,8 +1404,6 @@ pub(crate) fn parse_final_response_head(
                     from_utf8(trimmed_value).ok()
                 };
                 if let Some(val_str) = val_opt {
-                    // SAFETY: Every byte in `lower_name` came from `HEADER_NAME_LOWER_TABLE` (ASCII < 0x80).
-                    let lower_key: &str = unsafe { from_utf8_unchecked(lower_name) };
                     if separator == SET_COOKIE.len()
                         && lower_key == SET_COOKIE
                         && let Some(existing) = headers.get_mut(SET_COOKIE)

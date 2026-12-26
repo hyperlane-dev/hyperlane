@@ -633,19 +633,21 @@ impl HttpRequest {
                     query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
                 active.validated_http_method()?;
             let version: &str = active.validated_http_version()?;
             let mut wire_buf: Vec<u8> = take_client_buffer(256);
-            build_wire_request_parts_into(
+            if let Err(err) = try_build_wire_request_parts_into(
                 active,
                 &target,
                 method_token.as_ref(),
                 is_head,
                 version,
                 &mut wire_buf,
-            );
+            ) {
+                return_client_buffer(wire_buf);
+                return Err(err);
+            }
             let max_retries: usize = if is_idempotent_method(&active.get_method()) {
                 active.get_config().get_max_retries()
             } else {
@@ -821,22 +823,25 @@ impl HttpRequest {
                     query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
                 active.validated_http_method()?;
             let mut request_bytes: Option<Vec<u8>> = if is_h2 {
+                validate_request_headers(active.get_headers())?;
                 None
             } else {
                 let version: &str = active.validated_http_version()?;
                 let mut wire_buf: Vec<u8> = take_client_buffer(256);
-                build_wire_request_parts_into(
+                if let Err(err) = try_build_wire_request_parts_into(
                     active,
                     &target,
                     method_token.as_ref(),
                     is_head,
                     version,
                     &mut wire_buf,
-                );
+                ) {
+                    return_client_buffer(wire_buf);
+                    return Err(err);
+                }
                 Some(wire_buf)
             };
             let timeout_ms: u64 = active.get_config().get_timeout();
@@ -1241,6 +1246,7 @@ impl HttpRequest {
             ));
         }
         let mut pre_parsed_head: Option<ParsedFinalHead> = None;
+        let mut pre_chunked: Option<ChunkedDecoder> = None;
         if let Some(pos) = find_double_crlf(&scratch[..first_n], 0) {
             let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
             if let Ok(Some(parsed_head)) =
@@ -1273,22 +1279,29 @@ impl HttpRequest {
                 if parsed_head.framing == ResponseFraming::Chunked {
                     let body_slice: &[u8] = &scratch[head_end..first_n];
                     let mut fast_chunked: ChunkedDecoder = ChunkedDecoder::new();
-                    if let Ok(true) = fast_chunked.advance(body_slice) {
-                        let has_trailing: bool = fast_chunked.has_trailing(body_slice.len());
-                        let body: Vec<u8> = fast_chunked.take_decoded();
-                        let reusable: bool =
-                            !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
-                        SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
-                            *cell.borrow_mut() = scratch;
-                        });
-                        let response: HttpResponse = HttpResponse {
-                            version: parsed_head.version,
-                            status_code: parsed_head.status_code,
-                            reason_phrase: parsed_head.reason_phrase,
-                            headers: parsed_head.headers,
-                            body,
-                        };
-                        return Ok((response, parsed_head.redirect_url, reusable));
+                    match fast_chunked.advance(body_slice) {
+                        Ok(true) => {
+                            let has_trailing: bool = fast_chunked.has_trailing(body_slice.len());
+                            let body: Vec<u8> = fast_chunked.take_decoded();
+                            let reusable: bool = !disable_keep_alive
+                                && !has_trailing
+                                && parsed_head.allows_keep_alive;
+                            SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                                *cell.borrow_mut() = scratch;
+                            });
+                            let response: HttpResponse = HttpResponse {
+                                version: parsed_head.version,
+                                status_code: parsed_head.status_code,
+                                reason_phrase: parsed_head.reason_phrase,
+                                headers: parsed_head.headers,
+                                body,
+                            };
+                            return Ok((response, parsed_head.redirect_url, reusable));
+                        }
+                        Ok(false) => {
+                            pre_chunked = Some(fast_chunked);
+                        }
+                        Err(_) => {}
                     }
                 }
                 pre_parsed_head = Some(parsed_head);
@@ -1297,7 +1310,8 @@ impl HttpRequest {
         let mut response_bytes: Vec<u8> = take_client_buffer(buffer_size.max(8192));
         response_bytes.extend_from_slice(&scratch[..first_n]);
         let mut head: Option<ParsedFinalHead> = pre_parsed_head;
-        let mut chunked: ChunkedDecoder = ChunkedDecoder::new();
+        let chunked_prefed: bool = pre_chunked.is_some();
+        let mut chunked: ChunkedDecoder = pre_chunked.unwrap_or_else(ChunkedDecoder::new);
         let mut interim_count: usize = 0;
         let mut total_read: usize = first_n;
         let mut read_error: Option<RequestError> = None;
@@ -1309,6 +1323,7 @@ impl HttpRequest {
         }
         let mut already_done: bool = false;
         if read_error.is_none()
+            && !chunked_prefed
             && let Some(ref parsed) = head
         {
             let body_slice: &[u8] = &response_bytes[parsed.head_end..];
@@ -1319,8 +1334,7 @@ impl HttpRequest {
                     }
                 }
                 ResponseFraming::Chunked => match chunked.advance(body_slice) {
-                    Ok(true) => already_done = true,
-                    Ok(false) => {}
+                    Ok(done) => already_done = done,
                     Err(error) => read_error = Some(error),
                 },
                 ResponseFraming::Close => {}
@@ -1576,6 +1590,7 @@ impl HttpRequest {
                         return Poll::Ready(Ok(None));
                     }
                     let mut pre_parsed_head: Option<ParsedFinalHead> = None;
+                    let mut pre_chunked: Option<ChunkedDecoder> = None;
                     if let Some(pos) = find_double_crlf(filled, 0) {
                         let head_end: usize = pos + HTTP_BR_BYTES.len() * 2;
                         if let Ok(Some(parsed_head)) =
@@ -1610,25 +1625,31 @@ impl HttpRequest {
                             if parsed_head.framing == ResponseFraming::Chunked {
                                 let body_slice: &[u8] = &filled[head_end..first_n];
                                 let mut fast_chunked: ChunkedDecoder = ChunkedDecoder::new();
-                                if let Ok(true) = fast_chunked.advance(body_slice) {
-                                    let has_trailing: bool =
-                                        fast_chunked.has_trailing(body_slice.len());
-                                    let body: Vec<u8> = fast_chunked.take_decoded();
-                                    let reusable: bool = !disable_keep_alive
-                                        && !has_trailing
-                                        && parsed_head.allows_keep_alive;
-                                    let response: HttpResponse = HttpResponse {
-                                        version: parsed_head.version,
-                                        status_code: parsed_head.status_code,
-                                        reason_phrase: parsed_head.reason_phrase,
-                                        headers: parsed_head.headers,
-                                        body,
-                                    };
-                                    return Poll::Ready(Ok(Some((
-                                        response,
-                                        parsed_head.redirect_url,
-                                        reusable,
-                                    ))));
+                                match fast_chunked.advance(body_slice) {
+                                    Ok(true) => {
+                                        let has_trailing: bool =
+                                            fast_chunked.has_trailing(body_slice.len());
+                                        let body: Vec<u8> = fast_chunked.take_decoded();
+                                        let reusable: bool = !disable_keep_alive
+                                            && !has_trailing
+                                            && parsed_head.allows_keep_alive;
+                                        let response: HttpResponse = HttpResponse {
+                                            version: parsed_head.version,
+                                            status_code: parsed_head.status_code,
+                                            reason_phrase: parsed_head.reason_phrase,
+                                            headers: parsed_head.headers,
+                                            body,
+                                        };
+                                        return Poll::Ready(Ok(Some((
+                                            response,
+                                            parsed_head.redirect_url,
+                                            reusable,
+                                        ))));
+                                    }
+                                    Ok(false) => {
+                                        pre_chunked = Some(fast_chunked);
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                             pre_parsed_head = Some(parsed_head);
@@ -1636,13 +1657,16 @@ impl HttpRequest {
                     }
                     let mut spill: Vec<u8> = take_client_buffer(buffer_size.max(8192).max(first_n));
                     spill.extend_from_slice(filled);
-                    Poll::Ready(Err(Ok((spill, pre_parsed_head))))
+                    Poll::Ready(Err(Ok((spill, pre_parsed_head, pre_chunked))))
                 }
             }
         })
         .await;
-        let (mut response_bytes, mut head): (Vec<u8>, Option<ParsedFinalHead>) = match fast_outcome
-        {
+        let (mut response_bytes, mut head, pre_chunked): (
+            Vec<u8>,
+            Option<ParsedFinalHead>,
+            Option<ChunkedDecoder>,
+        ) = match fast_outcome {
             Ok(Some(done)) => return Ok(done),
             Ok(None) => {
                 return Err((
@@ -1651,9 +1675,10 @@ impl HttpRequest {
                 ));
             }
             Err(Err(err)) => return Err((err, 0)),
-            Err(Ok((spill, parsed_head))) => (spill, parsed_head),
+            Err(Ok((spill, parsed_head, pre_chunked))) => (spill, parsed_head, pre_chunked),
         };
-        let mut chunked: ChunkedDecoder = ChunkedDecoder::new();
+        let chunked_prefed: bool = pre_chunked.is_some();
+        let mut chunked: ChunkedDecoder = pre_chunked.unwrap_or_else(ChunkedDecoder::new);
         let mut interim_count: usize = 0;
         let mut total_read: usize = response_bytes.len();
         let mut read_error: Option<RequestError> = None;
@@ -1665,6 +1690,7 @@ impl HttpRequest {
         }
         let mut already_done: bool = false;
         if read_error.is_none()
+            && !chunked_prefed
             && let Some(ref parsed) = head
         {
             let body_slice: &[u8] = &response_bytes[parsed.head_end..];
@@ -1675,8 +1701,7 @@ impl HttpRequest {
                     }
                 }
                 ResponseFraming::Chunked => match chunked.advance(body_slice) {
-                    Ok(true) => already_done = true,
-                    Ok(false) => {}
+                    Ok(done) => already_done = done,
                     Err(error) => read_error = Some(error),
                 },
                 ResponseFraming::Close => {}

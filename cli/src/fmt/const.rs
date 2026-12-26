@@ -16,11 +16,14 @@ pub(crate) const FMT_ARG_DOUBLE_DASH: &str = "--";
 /// Dry-run verification flag forwarded to rustfmt.
 pub(crate) const FMT_ARG_CHECK: &str = "--check";
 
+/// Rust source file suffix bytes used to filter directory entries before `PathBuf` allocation.
+pub(crate) const FMT_EXT_RS_SUFFIX: &[u8] = b".rs";
+
 /// Rust source file extension scanned for Hyperlane attribute formatting.
 pub(crate) const FMT_EXT_RS: &str = "rs";
 
-/// Minimum number of Rust source files required to fan out workspace attribute formatting across worker threads.
-pub(crate) const FMT_PARALLEL_MIN_FILES: usize = 16;
+/// Minimum number of flattened subdirectories required to fan out parallel workspace traversal and formatting.
+pub(crate) const FMT_PARALLEL_MIN_DIRS: usize = 4;
 
 /// Maximum worker threads spawned for parallel workspace attribute formatting.
 pub(crate) const FMT_MAX_WORKERS: usize = 8;
@@ -148,3 +151,12 @@ pub(crate) const ERR_HYPERLANE_ATTR_CHECK_FAILED: &str =
 
 /// Error prefix returned when `cargo fmt` fails.
 pub(crate) const ERR_CARGO_FMT_FAILED: &str = "cargo fmt exited with non-zero status";
+
+/// ASCII `#` byte starting Rust attributes.
+pub(crate) const FMT_BYTE_HASH: u8 = b'#';
+
+/// ASCII `\r` carriage return byte normalized by the formatter.
+pub(crate) const FMT_BYTE_CR: u8 = b'\r';
+
+/// ASCII `[` byte following `#` in outer Rust attributes.
+pub(crate) const FMT_BYTE_LBRACKET: u8 = b'[';

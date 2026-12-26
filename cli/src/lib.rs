@@ -23,14 +23,15 @@ pub(crate) use fmt::{FMT_ARG_DOUBLE_DASH, FMT_ARG_FMT, collect_rs_files};
 
 pub(crate) use std::{
     env::args,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::Arguments,
     fs::{self, DirEntry, File, FileType},
     io::{self, ErrorKind, Read},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    str::FromStr,
+    str::{FromStr, Utf8Error, from_utf8, from_utf8_unchecked},
+    sync::atomic::{AtomicUsize, Ordering},
     thread::{self, available_parallelism},
 };
 

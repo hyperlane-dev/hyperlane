@@ -533,6 +533,98 @@ pub(crate) fn validate_header_value_swar(bytes: &[u8]) -> Option<bool> {
     }
 }
 
+/// Finds the first `&` or `=` byte inside `bytes` using 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Query or form-encoded byte slice to scan.
+///
+/// # Returns
+///
+/// - `Option<(usize, u8)>` - Byte offset and matched delimiter byte (`&` or `=`), or `None`.
+#[inline(always)]
+pub(crate) fn find_amp_or_eq(bytes: &[u8]) -> Option<(usize, u8)> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vamp: uint8x16_t = vdupq_n_u8(AND_U8);
+            let veq: uint8x16_t = vdupq_n_u8(EQUAL_U8);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vamp), vceqq_u8(chunk, veq));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    let pos: usize = idx + ((nibbles.trailing_zeros() as usize) >> 2);
+                    return Some((pos, bytes[pos]));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vamp: __m128i = _mm_set1_epi8(AND_U8 as i8);
+            let veq: __m128i = _mm_set1_epi8(EQUAL_U8 as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vamp), _mm_cmpeq_epi8(chunk, veq));
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    let pos: usize = idx + (mask.trailing_zeros() as usize);
+                    return Some((pos, bytes[pos]));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let amp_rep: u64 = u64::from_ne_bytes([AND_U8; 8]);
+        let eq_rep: u64 = u64::from_ne_bytes([EQUAL_U8; 8]);
+        while idx + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let x_amp: u64 = word ^ amp_rep;
+            let x_eq: u64 = word ^ eq_rep;
+            let m_amp: u64 = x_amp.wrapping_sub(SWAR_LO_ONES) & !x_amp & SWAR_HI_BITS;
+            let m_eq: u64 = x_eq.wrapping_sub(SWAR_LO_ONES) & !x_eq & SWAR_HI_BITS;
+            let hit: u64 = m_amp | m_eq;
+            if hit != 0 {
+                let pos: usize = idx + ((hit.trailing_zeros() as usize) >> 3);
+                return Some((pos, bytes[pos]));
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if byte == AND_U8 || byte == EQUAL_U8 {
+            return Some((idx, byte));
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Parses one entity-tag prefix without allocating or interpreting escapes.
 ///
 /// # Arguments

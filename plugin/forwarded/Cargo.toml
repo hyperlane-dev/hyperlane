@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-forwarded"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 7239 Forwarded, X-Forwarded-*, and X-Real-IP trusted-proxy chain resolution and anti-spoofing middleware plugin for Hyperlane with precompiled IPv4/IPv6 CIDR bitmasks, right-to-left hop peeling, 16-byte SIMD delimiter and CRLF scanning, Context attribute propagation, zero-future synchronous fast paths, and 32-stripe atomic telemetry."""
+keywords = ["http", "forwarded", "proxy", "security", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

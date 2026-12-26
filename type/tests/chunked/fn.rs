@@ -41,8 +41,9 @@ async fn chunked_body_covers_hex_extensions_slow_path_and_errors() {
             .await
             .is_err()
     );
-    let invalid_cases: [&[u8]; 15] = [
+    let invalid_cases: [&[u8]; 18] = [
         b"",
+        b"\n",
         b"\r\n",
         b"1\na\r\n0\r\n\r\n",
         b"5\r\nab",
@@ -50,6 +51,8 @@ async fn chunked_body_covers_hex_extensions_slow_path_and_errors() {
         b"1;k=\"\x01\"\r\na\r\n0\r\n\r\n",
         b"1;k=\"\x7f\"\r\na\r\n0\r\n\r\n",
         b"1;k=\"unterminated\r\na\r\n0\r\n\r\n",
+        b"0\r\n",
+        b"0\r\nX-NoCr: 1\n\r\n",
         b"0\r\n: val\r\n\r\n",
         b"0\r\nbad key: val\r\n\r\n",
         b"0\r\nX-Bad: a\x01b\r\n\r\n",
