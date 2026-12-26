@@ -115,6 +115,30 @@ pub(crate) const PARSER_HEX_UPPER_A: u8 = b'A';
 /// ASCII `'F'` byte boundary for chunk-size hex parsing.
 pub(crate) const PARSER_HEX_UPPER_F: u8 = b'F';
 
+/// Sentinel byte in [`PARSER_HEX_LUT`] indicating an invalid hexadecimal character.
+pub(crate) const PARSER_HEX_INVALID: u8 = 0xFF;
+
+/// Maximum ASCII decimal digit count guaranteed not to overflow `u64` without checked arithmetic.
+pub(crate) const FAST_DECIMAL_MAX_DIGITS: usize = 18;
+
+/// 256-entry lookup table mapping ASCII hexadecimal bytes to `0..=15` (or [`PARSER_HEX_INVALID`]).
+pub(crate) const PARSER_HEX_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [PARSER_HEX_INVALID; 256];
+    let mut idx: usize = 0;
+    while idx < 256 {
+        let byte: u8 = idx as u8;
+        if byte >= PARSER_HEX_ZERO && byte <= PARSER_HEX_NINE {
+            table[idx] = byte - PARSER_HEX_ZERO;
+        } else if byte >= PARSER_HEX_LOWER_A && byte <= PARSER_HEX_LOWER_F {
+            table[idx] = byte - PARSER_HEX_LOWER_A + 10;
+        } else if byte >= PARSER_HEX_UPPER_A && byte <= PARSER_HEX_UPPER_F {
+            table[idx] = byte - PARSER_HEX_UPPER_A + 10;
+        }
+        idx += 1;
+    }
+    table
+};
+
 /// Canonical ASCII reason phrase bytes for HTTP `200 OK`.
 pub(crate) const REASON_OK_BYTES: &[u8] = b"OK";
 

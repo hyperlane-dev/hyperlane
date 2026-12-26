@@ -400,7 +400,7 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
     } else {
         let mut prev_p: u8 = 0;
         for &byte in raw_path.as_bytes() {
-            if !(0x21..=0x7e).contains(&byte) || FAST_URL_PATH_FORBIDDEN.contains(&byte) {
+            if !FAST_URL_PATH_LUT[usize::from(byte)] {
                 return None;
             }
             if prev_p == ROOT_PATH_U8 && (byte == POINT_U8 || byte == PERCENT_U8) {
@@ -411,7 +411,7 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
         raw_path
     };
     for &byte in query.as_bytes() {
-        if !(0x21..=0x7e).contains(&byte) || FAST_URL_QUERY_FORBIDDEN.contains(&byte) {
+        if !FAST_URL_QUERY_LUT[usize::from(byte)] {
             return None;
         }
     }
@@ -1191,6 +1191,7 @@ async fn run_h2_request_on_sender(
     };
     let is_redirect_status: bool = [301, 302, 303, 307, 308].contains(&status_code);
     let mut redirect_url: Option<Vec<u8>> = None;
+    let mut content_length_hint: usize = 0;
     for (name, value) in proto_resp.headers() {
         let key_str: &str = name.as_str();
         let val_bytes: &[u8] = value.as_bytes();
@@ -1200,6 +1201,14 @@ async fn run_h2_request_on_sender(
         };
         if is_redirect_status && key_str == LOCATION && redirect_url.is_none() {
             redirect_url = Some(val_bytes.to_vec());
+        } else if key_str == CONTENT_LENGTH {
+            let mut parsed: usize = 0;
+            for &byte in val_bytes {
+                parsed = parsed
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(byte.wrapping_sub(ASCII_ZERO)));
+            }
+            content_length_hint = parsed.min(H2_MAX_PREALLOC_BODY_BYTES);
         }
         if key_str == SET_COOKIE
             && let Some(existing) = headers.get_mut(SET_COOKIE)
@@ -1224,6 +1233,9 @@ async fn run_h2_request_on_sender(
                 let _: Result<(), h2::Error> =
                     recv_stream.flow_control().release_capacity(release_len);
                 break;
+            }
+            if body.is_empty() && content_length_hint > chunk.len() {
+                body.reserve(content_length_hint);
             }
             body.extend_from_slice(&chunk);
             let _: Result<(), h2::Error> = recv_stream.flow_control().release_capacity(chunk.len());

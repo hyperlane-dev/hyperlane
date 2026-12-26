@@ -165,4 +165,18 @@ fn test_http_url_fast_path_and_fallback_full_branch_coverage() {
     let parsed_space: HttpUrlComponents = HttpUrlComponents::parse(long_space_query).unwrap();
     let ref_space: Url = Url::parse(long_space_query).unwrap();
     assert_eq!(parsed_space.query.as_deref(), ref_space.query());
+
+    let long_clean_path: &str =
+        "https://example.com/api/v2/organizations/org_1234567890/deployments";
+    let parsed_path: HttpUrlComponents = HttpUrlComponents::parse(long_clean_path).unwrap();
+    assert_eq!(
+        parsed_path.path.as_deref(),
+        Some("/api/v2/organizations/org_1234567890/deployments")
+    );
+    let long_dot_path: &str = "https://example.com/api/v2/organizations/file.json?k=1";
+    let parsed_dot: HttpUrlComponents = HttpUrlComponents::parse(long_dot_path).unwrap();
+    assert_eq!(
+        parsed_dot.path.as_deref(),
+        Some("/api/v2/organizations/file.json")
+    );
 }

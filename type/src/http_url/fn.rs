@@ -197,7 +197,76 @@ pub(crate) fn try_parse_fast_http_url(raw: &str) -> Option<HttpUrlComponents> {
         None
     };
     let path_start: usize = pos;
-    let mut prev_path: u8 = 0;
+    #[cfg(target_arch = "aarch64")]
+    if pos + 16 <= len {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: uint8x16_t = vdupq_n_u8(b'a');
+            let vlz: uint8x16_t = vdupq_n_u8(b'z');
+            let vua: uint8x16_t = vdupq_n_u8(b'A');
+            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
+            let v0: uint8x16_t = vdupq_n_u8(b'0');
+            let v9: uint8x16_t = vdupq_n_u8(b'9');
+            let vslash: uint8x16_t = vdupq_n_u8(ROOT_PATH_U8);
+            let vdash: uint8x16_t = vdupq_n_u8(URL_HYPHEN_U8);
+            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            while pos + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
+                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
+                let is_sep: uint8x16_t = vorrq_u8(
+                    vceqq_u8(chunk, vslash),
+                    vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder)),
+                );
+                let ok: uint8x16_t =
+                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_sep));
+                if vminvq_u8(ok) == 0 {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if pos + 16 <= len {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vslash: __m128i = _mm_set1_epi8(ROOT_PATH_U8 as i8);
+            let vdash: __m128i = _mm_set1_epi8(URL_HYPHEN_U8 as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            while pos + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let is_lower: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                let is_sep: __m128i = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, vslash),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder)),
+                );
+                let ok: __m128i = _mm_or_si128(
+                    _mm_or_si128(is_lower, is_upper),
+                    _mm_or_si128(is_digit, is_sep),
+                );
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    let mut prev_path: u8 = if pos > path_start { bytes[pos - 1] } else { 0 };
     while pos < len {
         let byte: u8 = bytes[pos];
         if byte == QUERY_U8 || byte == HASH_U8 {

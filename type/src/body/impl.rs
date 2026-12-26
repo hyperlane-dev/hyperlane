@@ -479,8 +479,43 @@ impl MultipartFormData {
         if raw_bytes.is_empty() {
             return HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         }
+        if raw_bytes.is_ascii() {
+            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+            let raw_str: &str = unsafe { from_utf8_unchecked(raw_bytes) };
+            let mut form: HashMapXxHash3_64<String, String> =
+                HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default());
+            let len: usize = raw_bytes.len();
+            let mut pos: usize = 0;
+            while pos < len {
+                let pair_end: usize = match find_byte_swar(&raw_bytes[pos..], AND_U8) {
+                    Some(rel) => pos + rel,
+                    None => len,
+                };
+                if pair_end > pos {
+                    let pair_bytes: &[u8] = &raw_bytes[pos..pair_end];
+                    let (raw_key, raw_val): (&str, &str) =
+                        match find_byte_swar(pair_bytes, EQUAL_U8) {
+                            Some(eq_rel) => (
+                                &raw_str[pos..pos + eq_rel],
+                                &raw_str[pos + eq_rel + 1..pair_end],
+                            ),
+                            None => (&raw_str[pos..pair_end], EMPTY_STR),
+                        };
+                    let key: String = Self::decode_form_component(raw_key);
+                    if !key.is_empty() {
+                        form.insert(key, Self::decode_form_component(raw_val));
+                    }
+                }
+                pos = if pair_end < len { pair_end + 1 } else { len };
+            }
+            return form;
+        }
         let decoded: Cow<'_, str> = String::from_utf8_lossy(raw_bytes);
-        let estimated: usize = raw_bytes.iter().filter(|byte: &&u8| **byte == b'&').count() + 1;
+        let estimated: usize = raw_bytes
+            .iter()
+            .filter(|byte: &&u8| **byte == AND_U8)
+            .count()
+            + 1;
         let mut form: HashMapXxHash3_64<String, String> =
             HashMap::with_capacity_and_hasher(estimated, BuildHasherDefault::default());
         for pair in decoded.split(AND) {
@@ -628,32 +663,14 @@ impl MultipartFormData {
     /// # Returns
     ///
     /// - `Option<u8>` - The decoded byte, or `None` when a digit is not hexadecimal.
+    #[inline(always)]
     fn parse_hex_pair(high: &u8, low: &u8) -> Option<u8> {
-        let high_digit: u8 = Self::hex_digit(high)?;
-        let low_digit: u8 = Self::hex_digit(low)?;
-        Some(high_digit * HEX_RADIX + low_digit)
-    }
-
-    /// Converts one hexadecimal digit into its numeric value.
-    ///
-    /// # Arguments
-    ///
-    /// - `&u8` - The ASCII byte of the digit.
-    ///
-    /// # Returns
-    ///
-    /// - `Option<u8>` - The numeric value, or `None` when the byte is not hexadecimal.
-    fn hex_digit(byte: &u8) -> Option<u8> {
-        match byte {
-            HEX_DIGIT_ZERO..=HEX_DIGIT_NINE => Some(byte - HEX_DIGIT_ZERO),
-            HEX_DIGIT_LOWER_A..=HEX_DIGIT_LOWER_F => {
-                Some(byte - HEX_DIGIT_LOWER_A + HEX_LOWER_OFFSET)
-            }
-            HEX_DIGIT_UPPER_A..=HEX_DIGIT_UPPER_F => {
-                Some(byte - HEX_DIGIT_UPPER_A + HEX_LOWER_OFFSET)
-            }
-            _ => None,
+        let high_digit: u8 = FORM_HEX_LUT[*high as usize];
+        let low_digit: u8 = FORM_HEX_LUT[*low as usize];
+        if (high_digit | low_digit) == FORM_HEX_INVALID {
+            return None;
         }
+        Some((high_digit << 4) | low_digit)
     }
 }
 

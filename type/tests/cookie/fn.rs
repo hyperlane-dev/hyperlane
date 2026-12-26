@@ -558,4 +558,55 @@ fn test_cookie_trim_find_value_find_values_and_parse_edges() {
     assert_eq!(Cookie::find_value("a = ok; b=2", "a"), Some("ok"));
     assert_eq!(Cookie::find_value("a = \x01; a = good", "a"), Some("good"));
     assert_eq!(Cookie::find_value("b=1=2; a=3", "a"), Some("3"));
+
+    assert_eq!(
+        Cookie::find_value(
+            "long_cookie_name_0123456789=value_0123456789abcdef_clean",
+            "long_cookie_name_0123456789"
+        ),
+        Some("value_0123456789abcdef_clean")
+    );
+    assert_eq!(
+        Cookie::find_value(
+            "long_cookie_name_0123456789=0123456789abcde\x01_bad",
+            "long_cookie_name_0123456789"
+        ),
+        None
+    );
+    assert_eq!(
+        Cookie::find_value(
+            "long_cookie_name!#0123456789=ok",
+            "long_cookie_name!#0123456789"
+        ),
+        Some("ok")
+    );
+    assert_eq!(
+        Cookie::find_value(
+            "bad_long_cookie name_012345=ok",
+            "bad_long_cookie name_012345"
+        ),
+        None
+    );
+    let mut long_ok_builder: CookieBuilder = CookieBuilder::new(
+        "long_cookie_name_0123456789",
+        "long_clean_cookie_value_0123456789abcdef",
+    );
+    long_ok_builder
+        .set_domain("subdomain.example.com")
+        .set_path("/very/long/cookie/path/v1")
+        .set_max_age(42);
+    assert!(long_ok_builder.try_build().is_ok());
+
+    let mut long_bad_val: CookieBuilder = CookieBuilder::new(
+        "long_cookie_name_0123456789",
+        "0123456789abcdef;injected_value",
+    );
+    assert!(long_bad_val.try_build().is_err());
+    long_bad_val.set_value("clean_long_value_0123456789");
+    long_bad_val.set_path("/0123456789abcdef;bad");
+    assert!(long_bad_val.try_build().is_err());
+
+    let mut small_age: CookieBuilder = CookieBuilder::new("age", "v");
+    small_age.set_max_age(5);
+    assert!(small_age.try_build().unwrap().contains("max-age=5"));
 }

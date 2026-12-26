@@ -165,15 +165,13 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestError> {
     }
     let mut size: usize = 0;
     for &byte in size_bytes {
-        let nibble: usize = match byte {
-            PARSER_HEX_ZERO..=PARSER_HEX_NINE => usize::from(byte - PARSER_HEX_ZERO),
-            PARSER_HEX_LOWER_A..=PARSER_HEX_LOWER_F => usize::from(byte - PARSER_HEX_LOWER_A + 10),
-            PARSER_HEX_UPPER_A..=PARSER_HEX_UPPER_F => usize::from(byte - PARSER_HEX_UPPER_A + 10),
-            _ => return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest)),
-        };
+        let raw_nibble: u8 = PARSER_HEX_LUT[usize::from(byte)];
+        if raw_nibble == PARSER_HEX_INVALID {
+            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+        }
         size = size
             .checked_mul(16)
-            .and_then(|v: usize| v.checked_add(nibble))
+            .and_then(|v: usize| v.checked_add(usize::from(raw_nibble)))
             .ok_or(RequestError::ContentLengthTooLarge(HttpStatus::BadRequest))?;
     }
     if size > MAX_RESPONSE_CHUNK_SIZE {
@@ -501,6 +499,18 @@ pub(crate) fn is_chunked_encoding(headers_bytes: &[u8]) -> Result<bool, RequestE
 pub(crate) fn parse_decimal_bytes(bytes: &[u8]) -> Result<usize, RequestError> {
     if bytes.is_empty() {
         return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+    }
+    #[cfg(target_pointer_width = "64")]
+    if bytes.len() <= FAST_DECIMAL_MAX_DIGITS {
+        let mut result: usize = 0;
+        for &byte in bytes {
+            let digit: u8 = byte.wrapping_sub(ASCII_ZERO);
+            if digit > 9 {
+                return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+            }
+            result = result * 10 + usize::from(digit);
+        }
+        return Ok(result);
     }
     let mut result: usize = 0;
     for (idx, &byte) in bytes.iter().enumerate() {
@@ -927,6 +937,129 @@ pub(crate) fn parse_response_headers(
     Ok(Some((framing, redirect)))
 }
 
+/// Scans an HTTP/1 response header line for `:`, validating RFC 9110 tchar bytes and lowercasing into `lower_buf`.
+///
+/// Uses a 16-byte SIMD (NEON/SSE2) fast path for `[A-Za-z0-9_-]` prefixes directly into uninitialized
+/// stack memory and finishes cleanly via `HEADER_NAME_LOWER_TABLE`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw HTTP header line without line terminator.
+/// - `&mut [MaybeUninit<u8>; STACK_RESP_HEADER_KEY_LIMIT]` - Stack buffer receiving lowercased key bytes.
+///
+/// # Returns
+///
+/// - `Result<(usize, bool), RequestError>` - `(separator_idx, has_upper_overflow)` or framing error.
+#[inline(always)]
+fn scan_resp_header_name_lower(
+    line: &[u8],
+    lower_buf: &mut [MaybeUninit<u8>; STACK_RESP_HEADER_KEY_LIMIT],
+) -> Result<(usize, bool), RequestError> {
+    let len: usize = line.len();
+    let mut scan_idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let simd_limit: usize = len.min(STACK_RESP_HEADER_KEY_LIMIT);
+        let src_ptr: *const u8 = line.as_ptr();
+        let dst_ptr: *mut u8 = lower_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: NEON is mandatory on `aarch64`; `scan_idx + 16 <= simd_limit <= len` and `<= STACK_RESP_HEADER_KEY_LIMIT`.
+        unsafe {
+            let va_lo: uint8x16_t = vdupq_n_u8(b'a');
+            let vz_lo: uint8x16_t = vdupq_n_u8(b'z');
+            let va_hi: uint8x16_t = vdupq_n_u8(b'A');
+            let vz_hi: uint8x16_t = vdupq_n_u8(b'Z');
+            let v0: uint8x16_t = vdupq_n_u8(b'0');
+            let v9: uint8x16_t = vdupq_n_u8(b'9');
+            let vdash: uint8x16_t = vdupq_n_u8(b'-');
+            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            let vbit5: uint8x16_t = vdupq_n_u8(0x20);
+            while scan_idx + 16 <= simd_limit {
+                let chunk: uint8x16_t = vld1q_u8(src_ptr.add(scan_idx));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va_hi), vcleq_u8(chunk, vz_hi));
+                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, va_lo), vcleq_u8(chunk, vz_lo));
+                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
+                let is_sep: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
+                let is_fast: uint8x16_t =
+                    vorrq_u8(vorrq_u8(is_upper, is_lower), vorrq_u8(is_digit, is_sep));
+                let lowered: uint8x16_t = vorrq_u8(chunk, vandq_u8(is_upper, vbit5));
+                vst1q_u8(dst_ptr.add(scan_idx), lowered);
+                let not_fast: uint8x16_t = vmvnq_u8(is_fast);
+                if vmaxvq_u8(not_fast) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(not_fast), 4)),
+                        0,
+                    );
+                    scan_idx += (nibbles.trailing_zeros() as usize) >> 2;
+                    break;
+                }
+                scan_idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let simd_limit: usize = len.min(STACK_RESP_HEADER_KEY_LIMIT);
+        let src_ptr: *const u8 = line.as_ptr();
+        let dst_ptr: *mut u8 = lower_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: SSE2 is mandatory on `x86_64`; `scan_idx + 16 <= simd_limit <= len` and `<= STACK_RESP_HEADER_KEY_LIMIT`.
+        unsafe {
+            let va_lo: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vz_lo: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let va_hi: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vz_hi: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            let vbit5: __m128i = _mm_set1_epi8(0x20);
+            while scan_idx + 16 <= simd_limit {
+                let chunk: __m128i = _mm_loadu_si128(src_ptr.add(scan_idx).cast::<__m128i>());
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, va_hi), _mm_cmplt_epi8(chunk, vz_hi));
+                let is_lower: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, va_lo), _mm_cmplt_epi8(chunk, vz_lo));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                let is_sep: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder));
+                let is_fast: __m128i = _mm_or_si128(
+                    _mm_or_si128(is_upper, is_lower),
+                    _mm_or_si128(is_digit, is_sep),
+                );
+                let lowered: __m128i = _mm_or_si128(chunk, _mm_and_si128(is_upper, vbit5));
+                _mm_storeu_si128(dst_ptr.add(scan_idx).cast::<__m128i>(), lowered);
+                let fast_mask: i32 = _mm_movemask_epi8(is_fast);
+                if fast_mask != 0xFFFF {
+                    scan_idx += ((!fast_mask) as u16).trailing_zeros() as usize;
+                    break;
+                }
+                scan_idx += 16;
+            }
+        }
+    }
+    let mut has_upper: bool = false;
+    while scan_idx < len {
+        let byte: u8 = line[scan_idx];
+        let lowered: u8 = HEADER_NAME_LOWER_TABLE[usize::from(byte)];
+        if lowered == 0 {
+            if byte == COLON_U8 {
+                if scan_idx == 0 {
+                    return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+                }
+                return Ok((scan_idx, has_upper));
+            }
+            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
+        }
+        if scan_idx < STACK_RESP_HEADER_KEY_LIMIT {
+            lower_buf[scan_idx].write(lowered);
+        } else if lowered != byte {
+            has_upper = true;
+        }
+        scan_idx += 1;
+    }
+    Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()))
+}
+
 /// Parses, validates, and extracts framing, keep-alive, and response headers in a single pass.
 ///
 /// Eliminates redundant scans for header validation, `Connection` inspection, and `HttpResponse`
@@ -1001,33 +1134,16 @@ pub(crate) fn parse_final_response_head(
     } else {
         HttpResponse::new_response_headers()
     };
-    let mut lower_buf: [u8; STACK_RESP_HEADER_KEY_LIMIT] = [0u8; STACK_RESP_HEADER_KEY_LIMIT];
+    let mut lower_buf: [MaybeUninit<u8>; STACK_RESP_HEADER_KEY_LIMIT] =
+        [const { MaybeUninit::uninit() }; STACK_RESP_HEADER_KEY_LIMIT];
     while pos < headers_bytes.len() {
         let end: usize = find_crlf(headers_bytes, pos).unwrap_or(headers_bytes.len());
         let line: &[u8] = &headers_bytes[pos..end];
         if line.is_empty() {
             break;
         }
-        let mut separator: usize = line.len();
-        let mut has_upper: bool = false;
-        for (scan_idx, &byte) in line.iter().enumerate() {
-            let lowered: u8 = HEADER_NAME_LOWER_TABLE[usize::from(byte)];
-            if lowered == 0 {
-                if byte == COLON_U8 {
-                    separator = scan_idx;
-                    break;
-                }
-                return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
-            }
-            if scan_idx < STACK_RESP_HEADER_KEY_LIMIT {
-                lower_buf[scan_idx] = lowered;
-            } else if lowered != byte {
-                has_upper = true;
-            }
-        }
-        if separator == 0 || separator == line.len() {
-            return Err(RequestError::Request(INVALID_RESPONSE_FRAMING.to_owned()));
-        }
+        let (separator, has_upper): (usize, bool) =
+            scan_resp_header_name_lower(line, &mut lower_buf)?;
         let name: &[u8] = &line[..separator];
         let raw_value: &[u8] = &line[separator + 1..];
         let Some(is_ascii_val) = validate_header_value_ascii(raw_value) else {
@@ -1035,7 +1151,9 @@ pub(crate) fn parse_final_response_head(
         };
         let trimmed_value: &[u8] = raw_value.trim_ascii();
         if separator <= STACK_RESP_HEADER_KEY_LIMIT {
-            let lower_name: &[u8] = &lower_buf[..separator];
+            // SAFETY: `scan_resp_header_name_lower` initialized every byte in `0..separator`.
+            let lower_name: &[u8] =
+                unsafe { slice::from_raw_parts(lower_buf.as_ptr().cast::<u8>(), separator) };
             match separator {
                 14 if !is_head && lower_name == cl_name => {
                     if cl_raw.is_some() {

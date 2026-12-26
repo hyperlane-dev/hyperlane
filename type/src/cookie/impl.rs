@@ -333,13 +333,21 @@ impl CookieBuilder {
         let mut max_age_start: usize = max_age_buf.len();
         let has_max_age: bool = if let Some(max_age_value) = self.try_get_max_age() {
             let mut num: u64 = max_age_value.unsigned_abs();
-            loop {
+            while num >= 100 {
+                let pair: usize = ((num % 100) as usize) * 2;
+                num /= 100;
+                max_age_start -= 2;
+                max_age_buf[max_age_start] = DIGITS_200[pair];
+                max_age_buf[max_age_start + 1] = DIGITS_200[pair + 1];
+            }
+            if num < 10 {
                 max_age_start -= 1;
-                max_age_buf[max_age_start] = ZERO_STR_U8 + (num % 10) as u8;
-                num /= 10;
-                if num == 0 {
-                    break;
-                }
+                max_age_buf[max_age_start] = ZERO_STR_U8 + (num as u8);
+            } else {
+                let pair: usize = (num as usize) * 2;
+                max_age_start -= 2;
+                max_age_buf[max_age_start] = DIGITS_200[pair];
+                max_age_buf[max_age_start + 1] = DIGITS_200[pair + 1];
             }
             if max_age_value < 0 {
                 max_age_start -= 1;
@@ -439,43 +447,33 @@ impl Cookie {
             if pos >= len {
                 break;
             }
-            if pos + target_len < len
+            let seg_end: usize = match find_byte_swar(&bytes[pos..], SEMICOLON_U8) {
+                Some(rel) => pos + rel,
+                None => len,
+            };
+            let next_pos: usize = if seg_end < len { seg_end + 1 } else { len };
+            if pos + target_len < seg_end
                 && &bytes[pos..pos + target_len] == target_bytes
                 && bytes[pos + target_len] == EQUAL_U8
             {
-                let val_start: usize = pos + target_len + 1;
-                let mut seg_end: usize = val_start;
-                while seg_end < len && bytes[seg_end] != SEMICOLON_U8 {
-                    seg_end += 1;
-                }
-                let raw_val: &str = trim_cookie_slice(&cookie[val_start..seg_end]);
-                if !raw_val.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                let raw_val: &str = trim_cookie_slice(&cookie[pos + target_len + 1..seg_end]);
+                if !has_control_byte(raw_val.as_bytes()) {
                     return Some(raw_val);
                 }
-                pos = if seg_end < len { seg_end + 1 } else { len };
+                pos = next_pos;
                 continue;
             }
-            let seg_start: usize = pos;
-            let mut eq_pos: Option<usize> = None;
-            while pos < len && bytes[pos] != SEMICOLON_U8 {
-                if bytes[pos] == EQUAL_U8 && eq_pos.is_none() {
-                    eq_pos = Some(pos);
-                }
-                pos += 1;
-            }
-            let seg_end: usize = pos;
-            if pos < len {
-                pos += 1;
-            }
-            if let Some(eq_idx) = eq_pos {
-                let raw_name: &str = trim_cookie_slice(&cookie[seg_start..eq_idx]);
+            if let Some(eq_rel) = find_byte_swar(&bytes[pos..seg_end], EQUAL_U8) {
+                let eq_idx: usize = pos + eq_rel;
+                let raw_name: &str = trim_cookie_slice(&cookie[pos..eq_idx]);
                 if raw_name.as_bytes() == target_bytes {
                     let raw_val: &str = trim_cookie_slice(&cookie[eq_idx + 1..seg_end]);
-                    if !raw_val.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                    if !has_control_byte(raw_val.as_bytes()) {
                         return Some(raw_val);
                     }
                 }
             }
+            pos = next_pos;
         }
         None
     }
@@ -517,18 +515,13 @@ impl Cookie {
         let mut pos: usize = 0;
         while pos < len {
             let seg_start: usize = pos;
-            let mut eq_pos: Option<usize> = None;
-            while pos < len && bytes[pos] != SEMICOLON_U8 {
-                if bytes[pos] == EQUAL_U8 && eq_pos.is_none() {
-                    eq_pos = Some(pos);
-                }
-                pos += 1;
-            }
-            let seg_end: usize = pos;
-            if pos < len {
-                pos += 1;
-            }
-            if let Some(eq_idx) = eq_pos {
+            let seg_end: usize = match find_byte_swar(&bytes[seg_start..], SEMICOLON_U8) {
+                Some(rel) => seg_start + rel,
+                None => len,
+            };
+            pos = if seg_end < len { seg_end + 1 } else { len };
+            if let Some(eq_rel) = find_byte_swar(&bytes[seg_start..seg_end], EQUAL_U8) {
+                let eq_idx: usize = seg_start + eq_rel;
                 let raw_name: &[u8] = trim_cookie_slice(&cookie[seg_start..eq_idx]).as_bytes();
                 let mut k_idx: usize = 0;
                 while k_idx < N {
@@ -537,7 +530,7 @@ impl Cookie {
                         && raw_name == target_names[k_idx].as_bytes()
                     {
                         let raw_val: &str = trim_cookie_slice(&cookie[eq_idx + 1..seg_end]);
-                        if !raw_val.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                        if !has_control_byte(raw_val.as_bytes()) {
                             results[k_idx] = Some(raw_val);
                             remaining -= 1;
                             if remaining == 0 {
@@ -584,32 +577,23 @@ impl Cookie {
         let mut pos: usize = 0;
         while pos < len {
             let seg_start: usize = pos;
-            let mut eq_pos: Option<usize> = None;
-            while pos < len && bytes[pos] != SEMICOLON_U8 {
-                if bytes[pos] == EQUAL_U8 && eq_pos.is_none() {
-                    eq_pos = Some(pos);
-                }
-                pos += 1;
-            }
-            let seg_end: usize = pos;
-            if pos < len {
-                pos += 1;
-            }
-            if let Some(eq_idx) = eq_pos {
+            let seg_end: usize = match find_byte_swar(&bytes[seg_start..], SEMICOLON_U8) {
+                Some(rel) => seg_start + rel,
+                None => len,
+            };
+            pos = if seg_end < len { seg_end + 1 } else { len };
+            if let Some(eq_rel) = find_byte_swar(&bytes[seg_start..seg_end], EQUAL_U8) {
+                let eq_idx: usize = seg_start + eq_rel;
                 let name: &str = trim_cookie_slice(&cookie_ref[seg_start..eq_idx]);
                 if !is_cookie_name_valid(name) {
                     continue;
                 }
                 let value: &str = trim_cookie_slice(&cookie_ref[eq_idx + 1..seg_end]);
-                if value.as_bytes().iter().any(|&b: &u8| is_control_byte(b)) {
+                if has_control_byte(value.as_bytes()) {
                     continue;
                 }
-                if cookies.is_empty() {
+                if !cookies.contains_key(name) {
                     cookies.insert(name.to_owned(), value.to_owned());
-                } else {
-                    cookies
-                        .entry(name.to_owned())
-                        .or_insert_with(|| value.to_owned());
                 }
             }
         }

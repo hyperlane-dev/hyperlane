@@ -88,12 +88,62 @@ impl HyperlaneFormatter {
         collect_rs_files(root, &mut files)?;
         files.sort();
         let scanned: usize = files.len();
+        let workers: usize = if scanned >= FMT_PARALLEL_MIN_FILES {
+            available_parallelism()
+                .map_or(1, NonZeroUsize::get)
+                .min(scanned / 8)
+                .clamp(1, FMT_MAX_WORKERS)
+        } else {
+            1
+        };
+        let changed: Vec<String> = if workers <= 1 {
+            Self::process_attr_file_batch(&files, check)?
+        } else {
+            let chunk_size: usize = scanned.div_ceil(workers);
+            let chunk_count: usize = scanned.div_ceil(chunk_size);
+            let mut slots: Vec<io::Result<Vec<String>>> = Vec::with_capacity(chunk_count);
+            for _ in 0..chunk_count {
+                slots.push(Ok(Vec::new()));
+            }
+            thread::scope(|scope: &thread::Scope<'_, '_>| {
+                for (chunk, slot) in files.chunks(chunk_size).zip(slots.iter_mut()) {
+                    scope.spawn(move || {
+                        *slot = Self::process_attr_file_batch(chunk, check);
+                    });
+                }
+            });
+            let mut merged: Vec<String> = Vec::new();
+            for res in slots {
+                merged.extend(res?);
+            }
+            merged
+        };
+        if check && !changed.is_empty() {
+            return Err(io::Error::other(format!(
+                "{ERR_HYPERLANE_ATTR_CHECK_FAILED}: {}",
+                changed.join(", ")
+            )));
+        }
+        Ok((scanned, changed))
+    }
+
+    /// Formats or checks a contiguous slice of Rust source files while reusing read and scratch buffers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[PathBuf]` - Slice of Rust source file paths to process.
+    /// - `bool` - When `true`, inspects files without writing back to disk.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<Vec<String>>` - List of modified or non-compliant file paths in input order.
+    fn process_attr_file_batch(files: &[PathBuf], check: bool) -> io::Result<Vec<String>> {
         let mut changed: Vec<String> = Vec::new();
         let mut read_buf: String = String::new();
         let mut scratch: String = String::new();
         for file_path in files {
             read_buf.clear();
-            let _: usize = File::open(&file_path)?.read_to_string(&mut read_buf)?;
+            let _: usize = File::open(file_path)?.read_to_string(&mut read_buf)?;
             if check {
                 if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
                     changed.push(file_path.display().to_string());
@@ -102,15 +152,9 @@ impl HyperlaneFormatter {
                 try_format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch)
             {
                 changed.push(file_path.display().to_string());
-                fs::write(&file_path, formatted)?;
+                fs::write(file_path, formatted)?;
             }
         }
-        if check && !changed.is_empty() {
-            return Err(io::Error::other(format!(
-                "{ERR_HYPERLANE_ATTR_CHECK_FAILED}: {}",
-                changed.join(", ")
-            )));
-        }
-        Ok((scanned, changed))
+        Ok(changed)
     }
 }

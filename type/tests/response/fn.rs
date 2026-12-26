@@ -988,4 +988,10 @@ fn response_pool_key_reuse_and_identical_value_fast_path() {
     resp.add_header("x-multi", "v2");
     resp.set_header("x-multi", "v3");
     assert_eq!(resp.try_get_header_front("x-multi").as_deref(), Some("v3"));
+    resp.set_header("x-long.header!name-0123", "ok");
+    assert_eq!(
+        resp.try_get_header_front("x-long.header!name-0123")
+            .as_deref(),
+        Some("ok")
+    );
 }

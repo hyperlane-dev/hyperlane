@@ -183,3 +183,80 @@ async fn test_execute_fmt_single_file_and_cargo_workspace() {
     assert!(HyperlaneFormatter::execute_fmt(&dir, true).await.is_err());
     drop(fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn test_simd_attr_scanner_and_parallel_workspace_batch() {
+    let mut scratch: String = String::new();
+    let eof_hash: &str = "let x: i32 = 1; #";
+    assert!(!source_needs_hyperlane_attr_format(eof_hash, &mut scratch));
+    assert!(try_format_hyperlane_attributes_with_scratch(eof_hash, &mut scratch).is_none());
+
+    let inline_attr: &str = "let raw: &str = \"#[route( a , b )]\";\nfn f() {}\n";
+    assert!(!source_needs_hyperlane_attr_format(
+        inline_attr,
+        &mut scratch
+    ));
+    assert!(try_format_hyperlane_attributes_with_scratch(inline_attr, &mut scratch).is_none());
+
+    let attr_with_crlf: &str = "fn lead() {}\n    #[route(\"/a\")]\r\nfn tail() {}\n";
+    assert!(source_needs_hyperlane_attr_format(
+        attr_with_crlf,
+        &mut scratch
+    ));
+    let (fixed_crlf, hits_crlf): (String, usize) =
+        try_format_hyperlane_attributes_with_scratch(attr_with_crlf, &mut scratch).unwrap();
+    assert_eq!(hits_crlf, 0);
+    assert_eq!(
+        fixed_crlf,
+        "fn lead() {}\n    #[route(\"/a\")]\nfn tail() {}\n"
+    );
+
+    let bare_cr_and_eof_attr: &str = "fn a() {}\rlet s = r#\"abc\"#;\n\t#[methods( get , post )]";
+    assert!(source_needs_hyperlane_attr_format(
+        bare_cr_and_eof_attr,
+        &mut scratch
+    ));
+    let (fixed_eof, hits_eof): (String, usize) =
+        try_format_hyperlane_attributes_with_scratch(bare_cr_and_eof_attr, &mut scratch).unwrap();
+    assert_eq!(hits_eof, 1);
+    assert!(fixed_eof.ends_with("\t#[methods(get, post)]"));
+
+    let eof_clean_attr: &str = "    #[methods(get)]";
+    assert!(!source_needs_hyperlane_attr_format(
+        eof_clean_attr,
+        &mut scratch
+    ));
+    assert!(try_format_hyperlane_attributes_with_scratch(eof_clean_attr, &mut scratch).is_none());
+
+    let trailing_cr_only: &str = "fn a() {}\r";
+    assert!(!source_needs_hyperlane_attr_format(
+        trailing_cr_only,
+        &mut scratch
+    ));
+    assert!(try_format_hyperlane_attributes_with_scratch(trailing_cr_only, &mut scratch).is_none());
+
+    let parallel_dir: PathBuf = temp_dir().join("hyperlane_cli_parallel_fmt_test");
+    let _: Result<(), io::Error> = fs::remove_dir_all(&parallel_dir);
+    fs::create_dir_all(&parallel_dir).unwrap();
+    for idx in 0..18usize {
+        let file_path: PathBuf = parallel_dir.join(format!("mod_{idx:02}.rs"));
+        let content: String = if idx == 9 {
+            "#[methods( get , post )]\npub fn hit() {}\n".to_owned()
+        } else {
+            format!("pub fn clean_{idx}() {{ let v: usize = {idx}; let _: usize = v; }}\n")
+        };
+        fs::write(&file_path, content).unwrap();
+    }
+    assert!(
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&parallel_dir, true).is_err()
+    );
+    let (scanned, changed): (usize, Vec<String>) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&parallel_dir, false).unwrap();
+    assert_eq!(scanned, 18);
+    assert_eq!(changed.len(), 1);
+    let (re_scanned, re_changed): (usize, Vec<String>) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&parallel_dir, true).unwrap();
+    assert_eq!(re_scanned, 18);
+    assert!(re_changed.is_empty());
+    drop(fs::remove_dir_all(&parallel_dir));
+}

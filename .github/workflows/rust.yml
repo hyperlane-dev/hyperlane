@@ -507,6 +507,7 @@ jobs:
             "hyperlane-plugin-geoip"
             "hyperlane-plugin-graphql"
             "hyperlane-plugin-grpc"
+            "hyperlane-plugin-header-transform"
             "hyperlane-plugin-health"
             "hyperlane-plugin-idempotency"
             "hyperlane-plugin-ip-filter"

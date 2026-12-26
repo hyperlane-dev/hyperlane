@@ -1270,6 +1270,27 @@ impl HttpRequest {
                     };
                     return Ok((response, parsed_head.redirect_url, reusable));
                 }
+                if parsed_head.framing == ResponseFraming::Chunked {
+                    let body_slice: &[u8] = &scratch[head_end..first_n];
+                    let mut fast_chunked: ChunkedDecoder = ChunkedDecoder::new();
+                    if let Ok(true) = fast_chunked.advance(body_slice) {
+                        let has_trailing: bool = fast_chunked.has_trailing(body_slice.len());
+                        let body: Vec<u8> = fast_chunked.take_decoded();
+                        let reusable: bool =
+                            !disable_keep_alive && !has_trailing && parsed_head.allows_keep_alive;
+                        SYNC_READ_SCRATCH.with(|cell: &RefCell<Vec<u8>>| {
+                            *cell.borrow_mut() = scratch;
+                        });
+                        let response: HttpResponse = HttpResponse {
+                            version: parsed_head.version,
+                            status_code: parsed_head.status_code,
+                            reason_phrase: parsed_head.reason_phrase,
+                            headers: parsed_head.headers,
+                            body,
+                        };
+                        return Ok((response, parsed_head.redirect_url, reusable));
+                    }
+                }
                 pre_parsed_head = Some(parsed_head);
             }
         }
@@ -1585,6 +1606,30 @@ impl HttpRequest {
                                     parsed_head.redirect_url,
                                     reusable,
                                 ))));
+                            }
+                            if parsed_head.framing == ResponseFraming::Chunked {
+                                let body_slice: &[u8] = &filled[head_end..first_n];
+                                let mut fast_chunked: ChunkedDecoder = ChunkedDecoder::new();
+                                if let Ok(true) = fast_chunked.advance(body_slice) {
+                                    let has_trailing: bool =
+                                        fast_chunked.has_trailing(body_slice.len());
+                                    let body: Vec<u8> = fast_chunked.take_decoded();
+                                    let reusable: bool = !disable_keep_alive
+                                        && !has_trailing
+                                        && parsed_head.allows_keep_alive;
+                                    let response: HttpResponse = HttpResponse {
+                                        version: parsed_head.version,
+                                        status_code: parsed_head.status_code,
+                                        reason_phrase: parsed_head.reason_phrase,
+                                        headers: parsed_head.headers,
+                                        body,
+                                    };
+                                    return Poll::Ready(Ok(Some((
+                                        response,
+                                        parsed_head.redirect_url,
+                                        reusable,
+                                    ))));
+                                }
                             }
                             pre_parsed_head = Some(parsed_head);
                         }

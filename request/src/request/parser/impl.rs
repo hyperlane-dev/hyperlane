@@ -107,6 +107,17 @@ impl ChunkedDecoder {
         }
     }
 
+    /// Consumes a completed decoder and returns the decoded payload bytes directly.
+    ///
+    /// # Returns
+    ///
+    /// - `Vec<u8>` - Decoded payload bytes.
+    #[inline(always)]
+    pub(crate) fn take_decoded(self) -> Vec<u8> {
+        let Self { decoded, .. } = self;
+        decoded
+    }
+
     /// Consumes the decoder and returns the decoded payload bytes if complete.
     ///
     /// # Returns

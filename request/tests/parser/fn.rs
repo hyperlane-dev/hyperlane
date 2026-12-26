@@ -562,4 +562,5 @@ fn test_chunked_decoder_and_parser_edge_branches() {
             .unwrap()
             .is_none()
     );
+    assert!(parse_decimal_bytes(b"1234567890123456789x").is_err());
 }

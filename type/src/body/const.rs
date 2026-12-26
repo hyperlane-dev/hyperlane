@@ -22,9 +22,6 @@ pub(crate) const MULTIPART_MAX_PARTS: usize = 1024;
 /// The bare line feed used by lenient parsers that accept `\n` line breaks.
 pub(crate) const MULTIPART_LINE_FEED: &[u8] = b"\n";
 
-/// The radix of a hexadecimal digit pair in a percent escape.
-pub(crate) const HEX_RADIX: u8 = 16;
-
 /// The offset turning a hexadecimal letter digit into its numeric value.
 pub(crate) const HEX_LOWER_OFFSET: u8 = 10;
 
@@ -66,3 +63,24 @@ pub(crate) const HEADER_PARAM_QUOTE: u8 = b'"';
 
 /// Backslash byte escaping the next character inside a quoted header parameter.
 pub(crate) const HEADER_PARAM_BACKSLASH: u8 = b'\\';
+
+/// Sentinel entry in [`FORM_HEX_LUT`] marking non-hexadecimal bytes.
+pub(crate) const FORM_HEX_INVALID: u8 = 0xFF;
+
+/// 256-entry lookup table mapping ASCII hexadecimal digits to `0..=15` (or [`FORM_HEX_INVALID`]).
+pub(crate) const FORM_HEX_LUT: [u8; 256] = {
+    let mut table: [u8; 256] = [FORM_HEX_INVALID; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let byte: u8 = i as u8;
+        if byte >= HEX_DIGIT_ZERO && byte <= HEX_DIGIT_NINE {
+            table[i] = byte - HEX_DIGIT_ZERO;
+        } else if byte >= HEX_DIGIT_LOWER_A && byte <= HEX_DIGIT_LOWER_F {
+            table[i] = byte - HEX_DIGIT_LOWER_A + HEX_LOWER_OFFSET;
+        } else if byte >= HEX_DIGIT_UPPER_A && byte <= HEX_DIGIT_UPPER_F {
+            table[i] = byte - HEX_DIGIT_UPPER_A + HEX_LOWER_OFFSET;
+        }
+        i += 1;
+    }
+    table
+};
