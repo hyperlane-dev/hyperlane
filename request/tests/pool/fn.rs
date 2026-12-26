@@ -289,6 +289,124 @@ fn test_striped_h1_pool_caps_eviction_cross_stripe_and_contention() {
         }),
         Some(888)
     );
+    let exp_take_pool: StripedH1Pool<usize> = StripedH1Pool::new();
+    {
+        let mut guard: MutexGuard<'_, H1PoolStripe<usize>> =
+            exp_take_pool.stripes[pref].lock.lock().unwrap();
+        let mut q: VecDeque<PooledConn<usize>> = VecDeque::new();
+        q.push_back(PooledConn {
+            stream: 501,
+            idle_since: Instant::now(),
+        });
+        q.push_back(PooledConn {
+            stream: 502,
+            idle_since: expired_time,
+        });
+        guard
+            .entries
+            .push((make_pool_key(false, "exp-take.test", 9310, None, 0, 0), q));
+        guard.total = 2;
+        exp_take_pool
+            .non_empty_mask
+            .fetch_or(1u64 << pref, Ordering::Release);
+    }
+    assert_eq!(
+        exp_take_pool.take(PoolLookup {
+            host: "exp-take.test",
+            port: 9310,
+            ..base
+        }),
+        Some(501)
+    );
+    let contended_take: Arc<StripedH1Pool<usize>> = Arc::new(StripedH1Pool::new());
+    let worker_pref: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(usize::MAX));
+    let locks_held: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    let ct_worker: Arc<StripedH1Pool<usize>> = Arc::clone(&contended_take);
+    let wp_worker: Arc<AtomicUsize> = Arc::clone(&worker_pref);
+    let lh_worker: Arc<AtomicUsize> = Arc::clone(&locks_held);
+    let take_worker: thread::JoinHandle<(Option<usize>, Option<usize>)> =
+        thread::spawn(move || {
+            let wp: usize = WORKER_H1_STRIPE.with(|idx: &usize| *idx);
+            let wo: usize = (wp + 1) & (H1_POOL_STRIPES - 1);
+            {
+                let mut g1: MutexGuard<'_, H1PoolStripe<usize>> =
+                    ct_worker.stripes[wp].lock.lock().unwrap();
+                let mut q1: VecDeque<PooledConn<usize>> = VecDeque::new();
+                q1.push_back(PooledConn {
+                    stream: 901,
+                    idle_since: Instant::now(),
+                });
+                g1.entries
+                    .push((make_pool_key(false, "busy-miss.test", 9302, None, 0, 0), q1));
+                g1.total = 1;
+                ct_worker
+                    .non_empty_mask
+                    .fetch_or(1u64 << wp, Ordering::Release);
+            }
+            {
+                let mut g2: MutexGuard<'_, H1PoolStripe<usize>> =
+                    ct_worker.stripes[wo].lock.lock().unwrap();
+                let mut q2: VecDeque<PooledConn<usize>> = VecDeque::new();
+                q2.push_back(PooledConn {
+                    stream: 902,
+                    idle_since: Instant::now(),
+                });
+                g2.entries
+                    .push((make_pool_key(false, "busy-hit.test", 9301, None, 0, 0), q2));
+                g2.total = 1;
+                ct_worker
+                    .non_empty_mask
+                    .fetch_or(1u64 << wo, Ordering::Release);
+            }
+            wp_worker.store(wp, Ordering::Release);
+            while lh_worker.load(Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+            let hit: Option<usize> = ct_worker.take(PoolLookup {
+                is_https: false,
+                host: "busy-hit.test",
+                port: 9301,
+                proxy: None,
+                root_fp: 0,
+                sync_timeout_ms: 0,
+            });
+            while lh_worker.load(Ordering::Acquire) == 1 {
+                thread::yield_now();
+            }
+            let miss: Option<usize> = ct_worker.take(PoolLookup {
+                is_https: false,
+                host: "busy-none.test",
+                port: 9399,
+                proxy: None,
+                root_fp: 0,
+                sync_timeout_ms: 0,
+            });
+            (hit, miss)
+        });
+    while worker_pref.load(Ordering::Acquire) == usize::MAX {
+        thread::yield_now();
+    }
+    let wp: usize = worker_pref.load(Ordering::Acquire);
+    let wo: usize = (wp + 1) & (H1_POOL_STRIPES - 1);
+    {
+        let g1: MutexGuard<'_, H1PoolStripe<usize>> =
+            contended_take.stripes[wp].lock.lock().unwrap();
+        let g2: MutexGuard<'_, H1PoolStripe<usize>> =
+            contended_take.stripes[wo].lock.lock().unwrap();
+        locks_held.store(1, Ordering::Release);
+        thread::sleep(Duration::from_millis(20));
+        drop(g2);
+        drop(g1);
+    }
+    thread::sleep(Duration::from_millis(10));
+    {
+        let g1: MutexGuard<'_, H1PoolStripe<usize>> =
+            contended_take.stripes[wp].lock.lock().unwrap();
+        locks_held.store(2, Ordering::Release);
+        thread::sleep(Duration::from_millis(20));
+        drop(g1);
+    }
+    assert_eq!(take_worker.join().unwrap(), (Some(902), None));
 }
 
 #[test]

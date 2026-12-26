@@ -159,6 +159,56 @@ pub(crate) const DIM_LABEL_ENCODING: &str = "encoding";
 /// Display label for [`NegotiationDimension::Charset`].
 pub(crate) const DIM_LABEL_CHARSET: &str = "charset";
 
+/// ASCII byte `'0'`.
+pub(crate) const BYTE_ASCII_ZERO: u8 = b'0';
+
+/// ASCII byte `'1'`.
+pub(crate) const BYTE_ASCII_ONE: u8 = b'1';
+
+/// ASCII byte `'.'`.
+pub(crate) const BYTE_ASCII_DOT: u8 = b'.';
+
+/// ASCII byte `'='`.
+pub(crate) const BYTE_ASCII_EQ: u8 = b'=';
+
+/// ASCII byte `'q'`.
+pub(crate) const BYTE_ASCII_Q_LOWER: u8 = b'q';
+
+/// ASCII byte `'Q'`.
+pub(crate) const BYTE_ASCII_Q_UPPER: u8 = b'Q';
+
+/// ASCII byte `'-'`.
+pub(crate) const BYTE_ASCII_DASH: u8 = b'-';
+
+/// Lookup table marking valid RFC 9110 HTTP token (`tchar`) bytes.
+pub(crate) const HTTP_TOKEN_TABLE: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut b: usize = 0;
+    while b < 256 {
+        let byte: u8 = b as u8;
+        table[b] = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        b += 1;
+    }
+    table
+};
+
 /// SWAR constant with the lowest bit set in every byte lane of a `u64`.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;

@@ -522,6 +522,7 @@ async fn test_security_async_timeout_interim_cap_and_proxy_hardening() {
     });
     let mut interim_req: HttpRequest = RequestBuilder::new()
         .get(format!("http://{interim_addr}/many-1xx"))
+        .header("x-id", "1")
         .timeout(2000)
         .build();
     assert!(interim_req.send_async().await.is_err());

@@ -1,0 +1,739 @@
+use super::*;
+
+/// Implements [`Display`] for [`RangeError`].
+impl Display for RangeError {
+    /// Formats the configuration or initialization error message.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Destination formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting result.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMaxRanges(limit) => {
+                write!(formatter, "{ERR_INVALID_MAX_RANGES_PREFIX}{limit}")
+            }
+            Self::InvalidMaxHeaderBytes => formatter.write_str(ERR_INVALID_MAX_HEADER_BYTES),
+            Self::InvalidBoundary(val) => {
+                write!(formatter, "{ERR_INVALID_BOUNDARY_PREFIX}{val}")
+            }
+            Self::InvalidPath(path) => write!(formatter, "{ERR_INVALID_PATH_PREFIX}{path}"),
+            Self::DuplicatePath(path) => write!(formatter, "{ERR_DUPLICATE_PATH_PREFIX}{path}"),
+            Self::AlreadyInitialized => formatter.write_str(ERR_ALREADY_INITIALIZED),
+        }
+    }
+}
+
+/// Implements [`Error`] for [`RangeError`].
+impl Error for RangeError {}
+
+/// Inherent implementation of [`ByteRange`].
+impl ByteRange {
+    /// Creates an inclusive byte range (`start..=end`).
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Inclusive start offset.
+    /// - `usize` - Inclusive end offset.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed inclusive byte range.
+    #[inline(always)]
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+
+    /// Returns the number of bytes covered by this inclusive range (`end - start + 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Inclusive byte length.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.get_end() - self.get_start() + 1
+    }
+
+    /// Always returns `false` because every validated inclusive [`ByteRange`] spans at least one byte.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - Always `false`.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+/// Implements [`Default`] for [`RangeConfig`].
+impl Default for RangeConfig {
+    /// Builds a default `Enabled`-mode range configuration matching `GET`/`HEAD` on all routes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            mode: RangeMode::Enabled,
+            exact_paths: Vec::new(),
+            prefix_paths: Vec::new(),
+            allowed_methods: METHOD_MASK_GET_HEAD,
+            min_body_size: 0,
+            max_ranges: DEFAULT_MAX_RANGES,
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            advertise_accept_ranges: true,
+            boundary: DEFAULT_MULTIPART_BOUNDARY.to_owned(),
+            reject_body: DEFAULT_REJECT_416_BODY.to_owned(),
+            reject_content_type: DEFAULT_REJECT_416_CONTENT_TYPE.to_owned(),
+        }
+    }
+}
+
+/// Inherent builder implementation of [`RangeConfig`].
+impl RangeConfig {
+    /// Sets the operating mode (`Enabled` or `Monitor`).
+    ///
+    /// # Arguments
+    ///
+    /// - `RangeMode` - Desired operating mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_mode(mut self, mode: RangeMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+
+    /// Adds an exact route path to the range scope.
+    ///
+    /// # Arguments
+    ///
+    /// - `impl Into<String>` - Exact route path starting with `/`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exact_path(mut self, path: impl Into<String>) -> Self {
+        self.get_mut_exact_paths().push(path.into());
+        self
+    }
+
+    /// Adds a segment-bounded prefix route path to the range scope.
+    ///
+    /// # Arguments
+    ///
+    /// - `impl Into<String>` - Prefix route path starting with `/`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_prefix_path(mut self, path: impl Into<String>) -> Self {
+        self.get_mut_prefix_paths().push(path.into());
+        self
+    }
+
+    /// Sets the bitmask of eligible HTTP methods (`METHOD_BIT_*`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Allowed HTTP method bitmask.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_allowed_methods(mut self, mask: u16) -> Self {
+        self.set_allowed_methods(mask);
+        self
+    }
+
+    /// Sets the minimum response body length required before range slicing applies.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Minimum body size in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_min_body_size(mut self, min_body_size: usize) -> Self {
+        self.set_min_body_size(min_body_size);
+        self
+    }
+
+    /// Sets the maximum number of ranges accepted per `Range` header (`1..=MAX_CONFIGURED_RANGES`).
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum allowed range specs.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_ranges(mut self, max_ranges: usize) -> Self {
+        self.set_max_ranges(max_ranges);
+        self
+    }
+
+    /// Sets the maximum `Range` header byte length parsed before ignoring.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum header byte length.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_header_bytes(mut self, max_header_bytes: usize) -> Self {
+        self.set_max_header_bytes(max_header_bytes);
+        self
+    }
+
+    /// Controls whether `Accept-Ranges: bytes` is advertised on eligible `200 OK` responses.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether to inject `Accept-Ranges: bytes`.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_advertise_accept_ranges(mut self, advertise: bool) -> Self {
+        self.set_advertise_accept_ranges(advertise);
+        self
+    }
+
+    /// Sets the deterministic `multipart/byteranges` boundary string.
+    ///
+    /// # Arguments
+    ///
+    /// - `impl Into<String>` - Valid boundary string (`1..=70` ASCII token characters).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_boundary(mut self, boundary: impl Into<String>) -> Self {
+        self.set_boundary(boundary.into());
+        self
+    }
+
+    /// Sets the `416 Range Not Satisfiable` response body and `Content-Type`.
+    ///
+    /// # Arguments
+    ///
+    /// - `impl Into<String>` - Response body text.
+    /// - `impl Into<String>` - Response `Content-Type` header value.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_reject_response(
+        mut self,
+        body: impl Into<String>,
+        content_type: impl Into<String>,
+    ) -> Self {
+        self.set_reject_body(body.into());
+        self.set_reject_content_type(content_type.into());
+        self
+    }
+}
+
+/// Inherent implementation of [`RangeEngineInner`].
+impl RangeEngineInner {
+    /// Checks whether `path` falls inside the configured exact or segment-bounded prefix scope.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming normalized request path.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when range handling applies to `path`.
+    #[inline(always)]
+    pub(crate) fn matches_route(&self, path: &str) -> bool {
+        let Self {
+            has_route_scope,
+            exact_paths,
+            prefix_nodes,
+            has_prefixes,
+            ..
+        } = self;
+        if !*has_route_scope {
+            return true;
+        }
+        let normalized: &str = if path.len() > 1 {
+            path.trim_end_matches('/')
+        } else {
+            path
+        };
+        if exact_paths.contains_key(normalized) {
+            return true;
+        }
+        if !*has_prefixes {
+            return false;
+        }
+        let mut node_idx: usize = 0;
+        let mut matched: bool = prefix_nodes[0].matched;
+        let stripped: &str = normalized.strip_prefix('/').unwrap_or(normalized);
+        if !stripped.is_empty() {
+            for segment in stripped.split('/') {
+                let Some(&child_idx) = prefix_nodes[node_idx].children.get(segment) else {
+                    break;
+                };
+                node_idx = child_idx;
+                if prefix_nodes[node_idx].matched {
+                    matched = true;
+                }
+            }
+        }
+        matched
+    }
+
+    /// Returns a reference to the calling worker's cache-line-aligned telemetry stripe.
+    ///
+    /// # Returns
+    ///
+    /// - `&RangeTelemetryStripe` - Active telemetry stripe.
+    #[inline(always)]
+    pub(crate) fn stripe(&self) -> &RangeTelemetryStripe {
+        let Self { telemetry, .. } = self;
+        &telemetry[current_stripe_index()]
+    }
+}
+
+/// Inherent implementation of [`RangeEngine`].
+impl RangeEngine {
+    /// Validates and compiles a [`RangeConfig`] into an immutable zero-allocation-hot-path [`RangeEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// - `RangeConfig` - Range middleware configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, RangeError>` - Compiled engine or validation error.
+    pub fn compile(config: RangeConfig) -> Result<Self, RangeError> {
+        let max_ranges: usize = config.get_max_ranges();
+        if max_ranges == 0 || max_ranges > MAX_CONFIGURED_RANGES {
+            return Err(RangeError::InvalidMaxRanges(max_ranges));
+        }
+        let max_header_bytes: usize = config.get_max_header_bytes();
+        if max_header_bytes == 0 {
+            return Err(RangeError::InvalidMaxHeaderBytes);
+        }
+        let boundary: &str = config.get_boundary();
+        if !is_valid_boundary(boundary) {
+            return Err(RangeError::InvalidBoundary(boundary.to_owned()));
+        }
+        let mut exact_paths: HashMapXxHash3_64<String, ()> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        for raw_path in config.get_exact_paths() {
+            let norm: String = normalize_route_path(raw_path)?;
+            if exact_paths.insert(norm.clone(), ()).is_some() {
+                return Err(RangeError::DuplicatePath(norm));
+            }
+        }
+        let mut prefix_nodes: Vec<PrefixTrieNode> = vec![PrefixTrieNode::default()];
+        let mut seen_prefixes: HashMapXxHash3_64<String, ()> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        for raw_prefix in config.get_prefix_paths() {
+            let norm: String = normalize_route_path(raw_prefix)?;
+            if seen_prefixes.insert(norm.clone(), ()).is_some() {
+                return Err(RangeError::DuplicatePath(norm));
+            }
+            let stripped: &str = norm.strip_prefix('/').unwrap_or(&norm);
+            let mut node_idx: usize = 0;
+            if !stripped.is_empty() {
+                for segment in stripped.split('/') {
+                    let next_idx: usize =
+                        if let Some(&child) = prefix_nodes[node_idx].children.get(segment) {
+                            child
+                        } else {
+                            let idx: usize = prefix_nodes.len();
+                            prefix_nodes.push(PrefixTrieNode::default());
+                            prefix_nodes[node_idx]
+                                .children
+                                .insert(segment.to_owned(), idx);
+                            idx
+                        };
+                    node_idx = next_idx;
+                }
+            }
+            prefix_nodes[node_idx].matched = true;
+        }
+        let has_prefixes: bool = !seen_prefixes.is_empty();
+        let has_route_scope: bool = !exact_paths.is_empty() || has_prefixes;
+        let reject_body: Vec<u8> = config.get_reject_body().as_bytes().to_vec();
+        let reject_content_type: String = config.get_reject_content_type().clone();
+        let wire_416_full_prefix: Vec<u8> =
+            build_frozen_416_prefix(&reject_content_type, reject_body.len());
+        let wire_416_head_prefix: Vec<u8> = build_frozen_416_prefix(&reject_content_type, 0);
+        let multipart_content_type: String = format!("{MULTIPART_BYTERANGES_PREFIX}{boundary}");
+        let telemetry: Box<[RangeTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
+            Box::new(from_fn(|_: usize| RangeTelemetryStripe::default()));
+        Ok(Self {
+            inner: Arc::new(RangeEngineInner {
+                mode: config.get_mode(),
+                has_route_scope,
+                exact_paths,
+                prefix_nodes,
+                has_prefixes,
+                allowed_methods: config.get_allowed_methods(),
+                min_body_size: config.get_min_body_size(),
+                max_ranges,
+                max_header_bytes,
+                advertise_accept_ranges: config.get_advertise_accept_ranges(),
+                multipart_content_type,
+                boundary: boundary.to_owned(),
+                wire_416_full_prefix,
+                wire_416_head_prefix,
+                reject_body,
+                reject_content_type,
+                telemetry,
+            }),
+        })
+    }
+
+    /// Parses a raw `Range` header value against `total_len` using this engine's configured DoS limits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Range` header value.
+    /// - `usize` - Total representation length in bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `ParsedRangeHeader` - Parsed range evaluation outcome.
+    pub fn parse_range(&self, header_value: &str, total_len: usize) -> ParsedRangeHeader {
+        let Self { inner } = self;
+        parse_range_header(
+            header_value.as_bytes(),
+            total_len,
+            inner.max_ranges,
+            inner.max_header_bytes,
+        )
+    }
+
+    /// Applies RFC 9110 range processing to `ctx`, mutating `ctx.response` in place for `206` or structured `416`.
+    ///
+    /// Returns `Ok(Status::Continue)` when response middleware should continue (including `206`,
+    /// `If-Range` fallback, skipped responses, `Monitor` mode, or structured H2/H3 `416`), or
+    /// `Err(wire_bytes)` when HTTP/1.1 should flush a prebuilt frozen `416` wire response and reject.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, Vec<u8>>` - `Ok(Status::Continue)` or `Err(frozen_http11_416_wire)`.
+    pub fn evaluate_context(&self, ctx: &mut Context) -> Result<Status, Vec<u8>> {
+        let Self { inner } = self;
+        let stripe: &RangeTelemetryStripe = inner.stripe();
+        stripe.requests_total.fetch_add(1, Ordering::Relaxed);
+        let req_method_bit: u16 = method_to_bit(ctx.get_request().get_method());
+        if (inner.allowed_methods & req_method_bit) == 0 {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        }
+        if !inner.matches_route(ctx.get_request().get_path()) {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        }
+        if ctx.get_response().get_status_code() != HttpStatus::Ok.code() {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        }
+        let total_len: usize = ctx.get_response().get_body().len();
+        if total_len < inner.min_body_size {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        }
+        let is_enabled: bool = inner.mode == RangeMode::Enabled;
+        if is_enabled
+            && inner.advertise_accept_ranges
+            && find_response_header_ci(ctx.get_response(), ACCEPT_RANGES).is_none()
+        {
+            ctx.get_mut_response().set_header(ACCEPT_RANGES, BYTES_UNIT);
+        }
+        let Some(range_val) = find_request_header_ci(ctx.get_request(), RANGE) else {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        };
+        let range_owned: String = range_val.to_owned();
+        if let Some(if_range_val) = find_request_header_ci(ctx.get_request(), IF_RANGE)
+            && !evaluate_if_range(if_range_val, ctx.get_response())
+        {
+            stripe.bypassed_if_range.fetch_add(1, Ordering::Relaxed);
+            return Ok(Status::Continue);
+        }
+        match parse_range_header(
+            range_owned.as_bytes(),
+            total_len,
+            inner.max_ranges,
+            inner.max_header_bytes,
+        ) {
+            ParsedRangeHeader::Ignore => {
+                stripe.skipped.fetch_add(1, Ordering::Relaxed);
+                Ok(Status::Continue)
+            }
+            ParsedRangeHeader::Unsatisfiable => {
+                stripe.rejected_416.fetch_add(1, Ordering::Relaxed);
+                if !is_enabled {
+                    return Ok(Status::Continue);
+                }
+                let is_head: bool = ctx.get_request().get_method().is_head();
+                let is_http11: bool = ctx.get_request().get_version().is_http1_1();
+                if is_http11 {
+                    let wire: Vec<u8> = if is_head {
+                        build_416_wire_response(&inner.wire_416_head_prefix, total_len, None)
+                    } else {
+                        build_416_wire_response(
+                            &inner.wire_416_full_prefix,
+                            total_len,
+                            Some(&inner.reject_body),
+                        )
+                    };
+                    return Err(wire);
+                }
+                let resp: &mut Response = ctx.get_mut_response();
+                remove_response_header_ci(resp, CONTENT_RANGE);
+                remove_response_header_ci(resp, CONTENT_LENGTH);
+                remove_response_header_ci(resp, CONTENT_TYPE);
+                resp.set_status_code(HttpStatus::RangeNotSatisfiable.code())
+                    .set_reason_phrase(HttpStatus::phrase(HttpStatus::RangeNotSatisfiable.code()))
+                    .set_header(CONTENT_TYPE, &inner.reject_content_type)
+                    .set_header(
+                        CONTENT_RANGE,
+                        format!("{CONTENT_RANGE_UNSAT_PREFIX}{total_len}"),
+                    );
+                if is_head {
+                    resp.set_body(Vec::new());
+                } else {
+                    resp.set_body(inner.reject_body.clone());
+                }
+                Ok(Status::Continue)
+            }
+            ParsedRangeHeader::Satisfiable(ranges) => {
+                if ranges.len() == 1 {
+                    stripe.served_206_single.fetch_add(1, Ordering::Relaxed);
+                    if !is_enabled {
+                        return Ok(Status::Continue);
+                    }
+                    let range: ByteRange = ranges[0];
+                    let slice_len: usize = range.len();
+                    let resp: &mut Response = ctx.get_mut_response();
+                    let sliced: Vec<u8> =
+                        resp.get_body()[range.get_start()..=range.get_end()].to_vec();
+                    remove_response_header_ci(resp, CONTENT_RANGE);
+                    remove_response_header_ci(resp, CONTENT_LENGTH);
+                    resp.set_status_code(HttpStatus::PartialContent.code())
+                        .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
+                        .set_header(
+                            CONTENT_RANGE,
+                            format!(
+                                "{CONTENT_RANGE_BYTES_PREFIX}{}-{}/{total_len}",
+                                range.get_start(),
+                                range.get_end()
+                            ),
+                        )
+                        .set_header(CONTENT_LENGTH, slice_len.to_string())
+                        .set_body(sliced);
+                    return Ok(Status::Continue);
+                }
+                stripe.served_206_multi.fetch_add(1, Ordering::Relaxed);
+                if !is_enabled {
+                    return Ok(Status::Continue);
+                }
+                let part_ct: String = find_response_header_ci(ctx.get_response(), CONTENT_TYPE)
+                    .map(|val: &str| val.trim().to_owned())
+                    .unwrap_or_else(|| DEFAULT_PART_CONTENT_TYPE.to_owned());
+                let multipart_body: Vec<u8> = build_multipart_byteranges(
+                    ctx.get_response().get_body(),
+                    &ranges,
+                    &part_ct,
+                    &inner.boundary,
+                );
+                let multipart_len: usize = multipart_body.len();
+                let resp: &mut Response = ctx.get_mut_response();
+                remove_response_header_ci(resp, CONTENT_RANGE);
+                remove_response_header_ci(resp, CONTENT_LENGTH);
+                remove_response_header_ci(resp, CONTENT_TYPE);
+                resp.set_status_code(HttpStatus::PartialContent.code())
+                    .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
+                    .set_header(CONTENT_TYPE, &inner.multipart_content_type)
+                    .set_header(CONTENT_LENGTH, multipart_len.to_string())
+                    .set_body(multipart_body);
+                Ok(Status::Continue)
+            }
+        }
+    }
+
+    /// Aggregates all 32 cache-line-aligned atomic telemetry stripes into a single snapshot.
+    ///
+    /// # Returns
+    ///
+    /// - `RangeMetricsSnapshot` - Aggregated telemetry counters.
+    pub fn metrics(&self) -> RangeMetricsSnapshot {
+        let Self { inner } = self;
+        let mut snap: RangeMetricsSnapshot = RangeMetricsSnapshot::default();
+        for stripe in inner.telemetry.iter() {
+            snap.requests_total += stripe.requests_total.load(Ordering::Relaxed);
+            snap.served_206_single += stripe.served_206_single.load(Ordering::Relaxed);
+            snap.served_206_multi += stripe.served_206_multi.load(Ordering::Relaxed);
+            snap.rejected_416 += stripe.rejected_416.load(Ordering::Relaxed);
+            snap.bypassed_if_range += stripe.bypassed_if_range.load(Ordering::Relaxed);
+            snap.skipped += stripe.skipped.load(Ordering::Relaxed);
+        }
+        snap
+    }
+
+    /// Resets all 32 telemetry stripes back to zero.
+    pub fn reset_metrics(&self) {
+        let Self { inner } = self;
+        for stripe in inner.telemetry.iter() {
+            stripe.requests_total.store(0, Ordering::Relaxed);
+            stripe.served_206_single.store(0, Ordering::Relaxed);
+            stripe.served_206_multi.store(0, Ordering::Relaxed);
+            stripe.rejected_416.store(0, Ordering::Relaxed);
+            stripe.bypassed_if_range.store(0, Ordering::Relaxed);
+            stripe.skipped.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Inherent implementation of [`RangePlugin`].
+impl RangePlugin {
+    /// Compiles and installs the global [`RangeEngine`] once before starting the server.
+    ///
+    /// # Arguments
+    ///
+    /// - `RangeConfig` - Range plugin configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<RangeEngine, RangeError>` - Handle to the installed engine, or validation/already-initialized error.
+    pub fn init(config: RangeConfig) -> Result<RangeEngine, RangeError> {
+        let engine: RangeEngine = RangeEngine::compile(config)?;
+        RANGE_ENGINE
+            .set(engine.clone())
+            .map_err(|_: RangeEngine| RangeError::AlreadyInitialized)?;
+        Ok(engine)
+    }
+
+    /// Reports whether [`RangePlugin::init`] has installed a global engine.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when initialized.
+    #[inline(always)]
+    pub fn is_initialized() -> bool {
+        RANGE_ENGINE.get().is_some()
+    }
+
+    /// Returns a cloned handle to the global [`RangeEngine`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<RangeEngine>` - Global engine handle, or `None`.
+    #[inline(always)]
+    pub fn engine() -> Option<RangeEngine> {
+        RANGE_ENGINE.get().cloned()
+    }
+
+    /// Returns aggregated global telemetry, or zeroed defaults when uninitialized.
+    ///
+    /// # Returns
+    ///
+    /// - `RangeMetricsSnapshot` - Aggregated global metrics.
+    pub fn metrics() -> RangeMetricsSnapshot {
+        RANGE_ENGINE
+            .get()
+            .map_or_else(RangeMetricsSnapshot::default, RangeEngine::metrics)
+    }
+
+    /// Resets global telemetry counters when initialized.
+    pub fn reset_metrics() {
+        if let Some(engine) = RANGE_ENGINE.get() {
+            engine.reset_metrics();
+        }
+    }
+}
+
+/// Implements [`ServerHook`] for [`RangeResponseHook`].
+impl ServerHook for RangeResponseHook {
+    /// Evaluates range slicing synchronously with zero future allocation unless an HTTP/1.1 `416` wire flush is required.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Synchronous continuation, or `None` to flush frozen HTTP/1.1 `416` bytes asynchronously.
+    fn try_handle_sync(_stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(engine) = RANGE_ENGINE.get() else {
+            return Some(Status::Continue);
+        };
+        match engine.evaluate_context(ctx) {
+            Ok(status) => Some(status),
+            Err(wire) => {
+                ctx.set_attribute(PENDING_416_ATTR_KEY, wire);
+                None
+            }
+        }
+    }
+
+    /// Constructs the response hook, consuming any pending HTTP/1.1 `416` wire bytes staged by `try_handle_sync`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Constructed response hook.
+    async fn new(_stream: &mut Stream, ctx: &mut Context) -> Self {
+        if let Some(wire) = ctx.try_get_attribute::<Vec<u8>, _>(PENDING_416_ATTR_KEY) {
+            ctx.remove_attribute(PENDING_416_ATTR_KEY);
+            return Self {
+                reject_wire: Some(wire),
+            };
+        }
+        let Some(engine) = RANGE_ENGINE.get() else {
+            return Self { reject_wire: None };
+        };
+        match engine.evaluate_context(ctx) {
+            Err(wire) => Self {
+                reject_wire: Some(wire),
+            },
+            Ok(_) => Self { reject_wire: None },
+        }
+    }
+
+    /// Writes a prebuilt frozen HTTP/1.1 `416 Range Not Satisfiable` wire response and rejects further response hooks.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Constructed response hook.
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` when `416` wire bytes were emitted, otherwise `Status::Continue`.
+    async fn handle(self, stream: &mut Stream, _ctx: &mut Context) -> Status {
+        let Self { reject_wire } = self;
+        let Some(wire) = reject_wire else {
+            return Status::Continue;
+        };
+        let _: Result<(), ResponseError> = stream.try_send(wire).await;
+        let _: Result<(), ResponseError> = stream.try_flush().await;
+        Status::Reject
+    }
+}

@@ -650,7 +650,7 @@ impl Server {
     /// - `&mut Context` - The context whose handler panicked.
     /// - `PanicData` - Captured panic payload.
     #[cold]
-    async fn run_protocol_panic_hooks(
+    pub(crate) async fn run_protocol_panic_hooks(
         &self,
         stream: &mut Stream,
         ctx: &mut Context,

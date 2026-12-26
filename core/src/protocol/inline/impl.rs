@@ -961,6 +961,80 @@ impl CompiledPipeline {
         true
     }
 
+    /// Executes a multiplexed protocol request pipeline directly from stationary raw pointers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - The compiled request pipeline.
+    /// - `RawPtr<Stream>` - Stationary pointer to the bound protocol stream.
+    /// - `RawPtr<Context>` - Stationary pointer to the active request context.
+    /// - `String` - The complete original request target.
+    ///
+    /// # Returns
+    ///
+    /// - `InlineRequestFuture<'a>` - Single-slot pinned pipeline future.
+    #[inline(always)]
+    pub(crate) fn run_protocol_request_raw<'a>(
+        &'a self,
+        stream: RawPtr<Stream>,
+        ctx: RawPtr<Context>,
+        target: String,
+    ) -> InlineRequestFuture<'a> {
+        // SAFETY: Caller guarantees `stream` and `ctx` remain uniquely owned and stationary
+        // for the entire lifetime of the returned `InlineRequestFuture`.
+        let (stream_ref, ctx_ref): (&mut Stream, &mut Context) =
+            unsafe { (stream.as_mut(), ctx.as_mut()) };
+        ctx_ref.set_original_head(Some(ctx_ref.get_request().get_method().is_head()));
+        let req_version: &HttpVersion = ctx_ref.get_request().get_version();
+        let version_differs: bool = ctx_ref.get_response().get_version() != req_version;
+        let next_version: Option<HttpVersion> = if version_differs {
+            Some(req_version.clone())
+        } else {
+            None
+        };
+        let resp: &mut Response = ctx_ref.get_mut_response();
+        resp.set_status_code(HttpStatus::Ok.code());
+        let stored_reason: &mut String = resp.get_mut_reason_phrase();
+        if stored_reason.as_str() != OK {
+            stored_reason.clear();
+            stored_reason.push_str(OK);
+        }
+        if !resp.get_headers().is_empty() {
+            resp.clear_headers();
+        }
+        resp.get_mut_body().clear();
+        if let Some(version) = next_version {
+            resp.set_version(version);
+        }
+        let Self {
+            request_middleware, ..
+        } = self;
+        if !request_middleware.is_empty() {
+            ctx_ref.clear_route_params();
+        }
+        ctx_ref.reset_request_attributes();
+        ctx_ref.set_request_target(target);
+        stream_ref.set_closed(false);
+        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
+            InlinePipelinePhase::Route
+        } else {
+            InlinePipelinePhase::RequestMiddleware
+        };
+        InlineRequestFuture {
+            pipeline: self,
+            stream,
+            ctx,
+            phase: initial_phase,
+            index: 0,
+            keep_alive: false,
+            check_keep_alive: false,
+            state: InlinePollState::Uninit,
+            storage: InlineStorage::uninit(),
+            _marker: PhantomData,
+            _pinned: PhantomPinned,
+        }
+    }
+
     /// Executes the full request pipeline inline in a single pinned storage slot.
     ///
     /// # Arguments

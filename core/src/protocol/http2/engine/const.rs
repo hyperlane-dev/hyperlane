@@ -106,6 +106,9 @@ pub(crate) const H2_READ_BUF_CAP: usize = 64 * 1024;
 /// Initial per-connection coalesced outbound write buffer capacity (`32 KiB`).
 pub(crate) const H2_OUT_BUF_INIT_CAP: usize = 32 * 1024;
 
+/// Coalesced outbound flush threshold (`16 KiB`, matching one maximum TLS 1.3 record).
+pub(crate) const H2_TLS_COALESCE_THRESHOLD: usize = 16 * 1024;
+
 /// Maximum reusable HTTP/2 stream slots cached locally per connection.
 pub(crate) const H2_CONN_CACHED_SLOTS: usize = 16;
 

@@ -39,6 +39,38 @@ impl ServerHook for GatedH2Route {
     }
 }
 
+impl ServerHook for DeferredPanicH2Route {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+        sleep(Duration::from_millis(5)).await;
+        panic!("deferred h2 panic");
+    }
+}
+
+impl ServerHook for DeferredSilentH2Route {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+        sleep(Duration::from_millis(5)).await;
+        Status::Continue
+    }
+}
+
+impl ServerHook for SilentH2Route {
+    async fn new(_stream: &mut Stream, _ctx: &mut Context) -> Self {
+        Self
+    }
+
+    async fn handle(self, _stream: &mut Stream, _ctx: &mut Context) -> Status {
+        Status::Continue
+    }
+}
+
 impl MockH2Io {
     pub(super) fn new(
         read_chunks: Vec<Poll<io::Result<Vec<u8>>>>,

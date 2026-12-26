@@ -62,6 +62,31 @@ pub(crate) struct H2ConnShared {
     pub(crate) closed: bool,
 }
 
+/// Lock-free single-task owner cell protecting [`H2ConnShared`] with zero atomic RMWs
+/// while [`serve_h2_connection`] holds [`H2ConnOwnerGuard`], and atomic CAS fallback otherwise.
+pub(crate) struct H2ConnCell {
+    /// Non-zero per-thread tag of the exclusive owner, or `0` when unowned.
+    pub(super) owner_thread: AtomicUsize,
+    /// Reentrancy flag accessed exclusively by the owning thread.
+    pub(super) borrowed: UnsafeCell<bool>,
+    /// Underlying HTTP/2 framing, flow-control, and coalesced write buffer state.
+    pub(super) inner: UnsafeCell<H2ConnShared>,
+}
+
+/// RAII guard pinning exclusive thread ownership of [`H2ConnCell`] across one connection poll.
+pub(crate) struct H2ConnOwnerGuard<'a> {
+    /// Borrowed cell whose `owner_thread` is cleared on drop.
+    pub(super) cell: &'a H2ConnCell,
+}
+
+/// RAII guard providing mutable access to [`H2ConnShared`] inside [`H2ConnCell`].
+pub(crate) struct H2ConnLockGuard<'a> {
+    /// Borrowed cell being accessed.
+    pub(super) cell: &'a H2ConnCell,
+    /// Whether this guard acquired `owner_thread` and must release it on drop.
+    pub(super) acquired_owner: bool,
+}
+
 /// Active HTTP/2 server connection state produced by [`handshake_h2`] and driven by [`serve_h2_connection`].
 pub(crate) struct H2Connection<T> {
     /// Underlying async transport (`TcpStream`, `TlsTransport`, or test `DuplexStream`).
@@ -75,7 +100,7 @@ pub(crate) struct H2Connection<T> {
     /// Per-connection RFC 7541 HPACK dynamic header table.
     pub(crate) hpack: HpackDynamicTable,
     /// Shared coalesced outbound buffer and flow-control state.
-    pub(crate) shared: Arc<Mutex<H2ConnShared>>,
+    pub(crate) shared: Arc<H2ConnCell>,
     /// Advertised `SETTINGS_MAX_HEADER_LIST_SIZE` enforced on decoded requests.
     pub(crate) max_header_list_size: usize,
     /// Highest valid client-initiated stream identifier accepted so far.
@@ -107,7 +132,7 @@ pub(crate) struct H2DirectState {
     #[get(skip)]
     #[get_mut(skip)]
     #[set(pub(crate))]
-    pub(crate) conn: Arc<Mutex<H2ConnShared>>,
+    pub(crate) conn: Arc<H2ConnCell>,
     /// Active HTTP/2 stream identifier.
     #[get(pub(crate), type(copy))]
     #[get_mut(skip)]

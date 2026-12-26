@@ -814,23 +814,17 @@ pub(crate) fn encode_hpack_header(name: &[u8], value: &[u8], out: &mut Vec<u8>) 
     out.extend_from_slice(value);
 }
 
-/// Fast-path HPACK encoder writing a canonical `200 OK` or gRPC head into a caller stack buffer.
+/// Parses a canonical `200 OK` or gRPC wire head prefix into `(body_len, digits, body_start, is_grpc)`.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - Candidate serialized response bytes (head + optional body).
-/// - `bool` - Whether the incoming request method was `HEAD`.
-/// - `&mut [u8; 80]` - Stack destination buffer for the raw HPACK header block.
 ///
 /// # Returns
 ///
-/// - `Option<(H2EncodedResponseMeta, usize, usize)>` - `(meta, hpack_len, body_start)` when matched.
+/// - `Option<(usize, &[u8], usize, bool)>` - `(body_len, digits, body_start, is_grpc)` when matched.
 #[inline(always)]
-pub(crate) fn try_encode_fast_h2_200_wire_stack(
-    bytes: &[u8],
-    is_head: bool,
-    out: &mut [u8; 80],
-) -> Option<(H2EncodedResponseMeta, usize, usize)> {
+pub(crate) fn try_parse_fast_h2_200_wire(bytes: &[u8]) -> Option<(usize, &[u8], usize, bool)> {
     let (prefix_len, rest, is_grpc): (usize, &[u8], bool) =
         if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H2_200_PREFIX) {
             (FAST_PROTOCOL_H2_200_PREFIX.len(), after, false)
@@ -863,6 +857,78 @@ pub(crate) fn try_encode_fast_h2_200_wire_stack(
     }
     let digits: &[u8] = &rest[..digits_len];
     let body_start: usize = prefix_len + digits_len + suffix.len();
+    Some((length, digits, body_start, is_grpc))
+}
+
+/// Resolves a canonical `200 OK` [`Response`] to its pre-encoded HPACK content-type and zero-body template.
+///
+/// # Arguments
+///
+/// - `&Response` - The framework response to inspect.
+/// - `bool` - Whether the caller invoked a head-only send (`try_send_response_head`).
+///
+/// # Returns
+///
+/// - `Option<(&'static [u8], &'static [u8])>` - `(ct_hpack_field, zero_body_hpack_block)` when matched.
+#[inline(always)]
+pub(crate) fn match_fast_h2_200_ct(
+    response: &Response,
+    is_head_call: bool,
+) -> Option<(&'static [u8], &'static [u8])> {
+    if response.get_status_code() != HttpStatus::Ok.code() || is_head_call {
+        return None;
+    }
+    let resp_headers: &ResponseHeaders = response.get_headers();
+    if resp_headers.is_empty() {
+        return Some((HPACK_FIELD_CT_HTML_UTF8, H2_STATIC_200_ZERO_HTML));
+    }
+    if resp_headers.len() != 1 {
+        return None;
+    }
+    resp_headers
+        .iter()
+        .next()
+        .and_then(|(name, vals): (&String, &VecDeque<String>)| {
+            if name.len() == 12 && name.eq_ignore_ascii_case(CONTENT_TYPE) && vals.len() == 1 {
+                match vals[0].trim().as_bytes() {
+                    QPACK_CONTENT_TYPE_HTML => {
+                        Some((HPACK_FIELD_CT_HTML_UTF8, H2_STATIC_200_ZERO_HTML))
+                    }
+                    QPACK_CONTENT_TYPE_PLAIN => {
+                        Some((HPACK_FIELD_CT_PLAIN, H2_STATIC_200_ZERO_PLAIN))
+                    }
+                    QPACK_CONTENT_TYPE_PLAIN_UTF8 => {
+                        Some((HPACK_FIELD_CT_PLAIN_UTF8, H2_STATIC_200_ZERO_PLAIN_UTF8))
+                    }
+                    QPACK_CONTENT_TYPE_JSON => Some((HPACK_FIELD_CT_JSON, H2_STATIC_200_ZERO_JSON)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+}
+
+/// Fast-path HPACK encoder writing a canonical `200 OK` or gRPC head into a caller stack buffer.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate serialized response bytes (head + optional body).
+/// - `bool` - Whether the incoming request method was `HEAD`.
+/// - `&mut [u8; 80]` - Stack destination buffer for the raw HPACK header block.
+///
+/// # Returns
+///
+/// - `Option<(H2EncodedResponseMeta, usize, usize)>` - `(meta, hpack_len, body_start)` when matched.
+#[inline(always)]
+pub(crate) fn try_encode_fast_h2_200_wire_stack(
+    bytes: &[u8],
+    is_head: bool,
+    out: &mut [u8; 80],
+) -> Option<(H2EncodedResponseMeta, usize, usize)> {
+    let (length, digits, body_start, is_grpc): (usize, &[u8], usize, bool) =
+        try_parse_fast_h2_200_wire(bytes)?;
+    let digits_len: usize = digits.len();
     let tail_fields: &[u8] = if is_grpc {
         HPACK_FIELDS_GRPC_OK
     } else {

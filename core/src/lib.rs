@@ -43,7 +43,7 @@ pub(crate) use {listener::*, protocol::*, route::FastAsciiClass, tls::*};
 
 use std::{
     any::Any,
-    cell::{RefCell, RefMut},
+    cell::{RefCell, RefMut, UnsafeCell},
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
@@ -55,12 +55,13 @@ use std::{
     mem::{self, ManuallyDrop, MaybeUninit},
     net::{self, SocketAddr},
     num::ParseIntError,
-    panic::AssertUnwindSafe,
+    ops::{Deref, DerefMut},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     ptr,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
-        self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
+        self, Arc, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize},
     },
     task::{self, Poll, Waker},
@@ -140,7 +141,7 @@ use std::arch::x86_64::{
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[cfg(any(target_os = "linux", test))]
-use std::fs;
+use std::{fs, sync::Mutex};
 
 #[cfg(test)]
 use {
@@ -158,6 +159,7 @@ use {
         net::{IpAddr, UdpSocket},
         path::PathBuf,
         process,
+        sync::MutexGuard,
     },
     tokio::{
         io::{DuplexStream, duplex},

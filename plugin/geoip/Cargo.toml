@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-geoip"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path IPv4/IPv6 CIDR GeoIP and ASN policy enforcement and header enrichment middleware for Hyperlane with DIR-16 IPv4 fast root lookup, compressed IPv6 radix intervals, 88-byte L1-resident ISO-3166-1 alpha-2 country bitset, continent and risk-flag bitmasks, trusted-proxy header peeling, SIMD/SWAR ASCII validation, frozen HTTP/1.1 451/403 wire responses, zero-future synchronous fast path, and 32-stripe atomic telemetry."""
+keywords = ["http", "geoip", "cidr", "asn", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
