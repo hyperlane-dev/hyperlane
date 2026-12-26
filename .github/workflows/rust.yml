@@ -512,6 +512,7 @@ jobs:
             "hyperlane-plugin-grpc"
             "hyperlane-plugin-header-transform"
             "hyperlane-plugin-health"
+            "hyperlane-plugin-hsts"
             "hyperlane-plugin-i18n"
             "hyperlane-plugin-idempotency"
             "hyperlane-plugin-ip-filter"
