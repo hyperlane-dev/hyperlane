@@ -1333,18 +1333,20 @@ impl Response {
                     + rendered_len.len()
                     + FAST_DEFAULT_HEADERS_SUFFIX.len()
                     + body_len;
-                if out.capacity() - out.len() < total_size {
-                    out.reserve(total_size);
+                let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total_size);
+                // SAFETY: `writer` reserved exact `total_size` bytes matching every write below.
+                unsafe {
+                    writer.write_bytes_unchecked(version_str.as_bytes());
+                    writer.write_byte_unchecked(b' ');
+                    writer.write_bytes_unchecked(rendered_code.as_bytes());
+                    writer.write_byte_unchecked(b' ');
+                    writer.write_bytes_unchecked(phrase_str.as_bytes());
+                    writer.write_bytes_unchecked(FAST_CL_PREFIX);
+                    writer.write_bytes_unchecked(rendered_len.as_bytes());
+                    writer.write_bytes_unchecked(FAST_DEFAULT_HEADERS_SUFFIX);
+                    writer.write_bytes_unchecked(body_slice);
                 }
-                out.extend_from_slice(version_str.as_bytes());
-                out.push(b' ');
-                out.extend_from_slice(rendered_code.as_bytes());
-                out.push(b' ');
-                out.extend_from_slice(phrase_str.as_bytes());
-                out.extend_from_slice(FAST_CL_PREFIX);
-                out.extend_from_slice(rendered_len.as_bytes());
-                out.extend_from_slice(FAST_DEFAULT_HEADERS_SUFFIX);
-                out.extend_from_slice(body_slice);
+                let _: usize = writer.finish();
             }
             if POPULATE_HEADERS {
                 let content_type: &str = default_content_type();
@@ -1365,6 +1367,10 @@ impl Response {
             let mut saw_content_length: bool = false;
             let mut has_non_canonical_cl: bool = false;
             let mut headers_wire_len: usize = 0;
+            let mut inline_headers: [MaybeUninit<(&[u8], &[u8])>; RESPONSE_INLINE_HEADER_CAP] =
+                [const { MaybeUninit::uninit() }; RESPONSE_INLINE_HEADER_CAP];
+            let mut inline_len: usize = 0;
+            let mut overflow_headers: Vec<(&[u8], &[u8])> = Vec::new();
             for (name, values) in self.get_headers() {
                 let name_len: usize = name.len();
                 if name_len == CONTENT_LENGTH.len() && name.eq_ignore_ascii_case(CONTENT_LENGTH) {
@@ -1409,9 +1415,17 @@ impl Response {
                 if !known_valid && !Self::is_valid_header_name(name) {
                     continue;
                 }
+                let name_bytes: &[u8] = name.as_bytes();
                 for header_value in values.iter() {
                     if Self::is_valid_header_value(header_value) {
                         headers_wire_len += name_len + 1 + header_value.len() + HTTP_BR.len();
+                        let pair: (&[u8], &[u8]) = (name_bytes, header_value.as_bytes());
+                        if inline_len < RESPONSE_INLINE_HEADER_CAP {
+                            inline_headers[inline_len].write(pair);
+                            inline_len += 1;
+                        } else {
+                            overflow_headers.push(pair);
+                        }
                     }
                 }
             }
@@ -1420,10 +1434,18 @@ impl Response {
                     if name.len() == CONTENT_LENGTH.len()
                         && name.eq_ignore_ascii_case(CONTENT_LENGTH)
                     {
+                        let name_bytes: &[u8] = name.as_bytes();
                         for header_value in values.iter() {
                             if Self::is_valid_header_value(header_value) {
                                 headers_wire_len +=
                                     name.len() + 1 + header_value.len() + HTTP_BR.len();
+                                let pair: (&[u8], &[u8]) = (name_bytes, header_value.as_bytes());
+                                if inline_len < RESPONSE_INLINE_HEADER_CAP {
+                                    inline_headers[inline_len].write(pair);
+                                    inline_len += 1;
+                                } else {
+                                    overflow_headers.push(pair);
+                                }
                             }
                         }
                     }
@@ -1536,28 +1558,22 @@ impl Response {
                         writer.write_byte_unchecked(b'\n');
                     }
                 }
-                for (name, values) in self.get_headers() {
-                    let name_len: usize = name.len();
-                    let is_cl: bool = name_len == CONTENT_LENGTH.len()
-                        && name.eq_ignore_ascii_case(CONTENT_LENGTH);
-                    if is_cl && !(is_event_stream && !has_transfer_encoding) {
-                        continue;
-                    }
-                    if values.is_empty() {
-                        continue;
-                    }
-                    if !is_cl && !Self::is_valid_header_name(name) {
-                        continue;
-                    }
-                    for header_value in values.iter() {
-                        if Self::is_valid_header_value(header_value) {
-                            writer.write_bytes_unchecked(name.as_bytes());
-                            writer.write_byte_unchecked(COLON_U8);
-                            writer.write_bytes_unchecked(header_value.as_bytes());
-                            writer.write_byte_unchecked(b'\r');
-                            writer.write_byte_unchecked(b'\n');
-                        }
-                    }
+                let mut idx: usize = 0;
+                while idx < inline_len {
+                    let (name_bytes, val_bytes): (&[u8], &[u8]) = inline_headers[idx].assume_init();
+                    writer.write_bytes_unchecked(name_bytes);
+                    writer.write_byte_unchecked(COLON_U8);
+                    writer.write_bytes_unchecked(val_bytes);
+                    writer.write_byte_unchecked(b'\r');
+                    writer.write_byte_unchecked(b'\n');
+                    idx += 1;
+                }
+                for &(name_bytes, val_bytes) in &overflow_headers {
+                    writer.write_bytes_unchecked(name_bytes);
+                    writer.write_byte_unchecked(COLON_U8);
+                    writer.write_bytes_unchecked(val_bytes);
+                    writer.write_byte_unchecked(b'\r');
+                    writer.write_byte_unchecked(b'\n');
                 }
                 if !has_connection {
                     writer.write_bytes_unchecked(FAST_CONNECTION_KEEP_ALIVE_LINE);
@@ -1643,6 +1659,191 @@ impl Response {
             }
             return;
         }
+        if !POPULATE_HEADERS {
+            let mut has_connection: bool = false;
+            let mut has_content_type: bool = false;
+            let mut is_event_stream: bool = false;
+            let mut compress_type: Option<Compress> = None;
+            let mut headers_wire_len: usize = 0;
+            let mut inline_headers: [MaybeUninit<(&[u8], &[u8])>; RESPONSE_INLINE_HEADER_CAP] =
+                [const { MaybeUninit::uninit() }; RESPONSE_INLINE_HEADER_CAP];
+            let mut inline_len: usize = 0;
+            let mut overflow_headers: Vec<(&[u8], &[u8])> = Vec::new();
+            for (name, values) in self.get_headers() {
+                let name_len: usize = name.len();
+                if (name_len == 14 && name.eq_ignore_ascii_case(CONTENT_LENGTH))
+                    || (name_len == 17 && name.eq_ignore_ascii_case(TRANSFER_ENCODING))
+                {
+                    continue;
+                }
+                if values.is_empty() {
+                    continue;
+                }
+                let known_valid: bool = match name_len {
+                    10 if name.eq_ignore_ascii_case(CONNECTION) => {
+                        has_connection = true;
+                        true
+                    }
+                    12 if name.eq_ignore_ascii_case(CONTENT_TYPE) => {
+                        has_content_type = true;
+                        let value: &String = &values[values.len() - 1];
+                        is_event_stream = value.len() >= TEXT_EVENT_STREAM.len()
+                            && value
+                                .split(SEMICOLON)
+                                .next()
+                                .unwrap_or(EMPTY_STR)
+                                .trim()
+                                .eq_ignore_ascii_case(TEXT_EVENT_STREAM);
+                        true
+                    }
+                    16 if name.eq_ignore_ascii_case(CONTENT_ENCODING) => {
+                        compress_type = values
+                            .back()
+                            .map(|value: &String| value.parse::<Compress>().unwrap_or_default());
+                        true
+                    }
+                    _ => false,
+                };
+                if !known_valid && !Self::is_valid_header_name(name) {
+                    continue;
+                }
+                let name_bytes: &[u8] = name.as_bytes();
+                for header_value in values.iter() {
+                    if Self::is_valid_header_value(header_value) {
+                        headers_wire_len += name_len + 1 + header_value.len() + HTTP_BR.len();
+                        let pair: (&[u8], &[u8]) = (name_bytes, header_value.as_bytes());
+                        if inline_len < RESPONSE_INLINE_HEADER_CAP {
+                            inline_headers[inline_len].write(pair);
+                            inline_len += 1;
+                        } else {
+                            overflow_headers.push(pair);
+                        }
+                    }
+                }
+            }
+            let emit_content_length: Option<usize> = if is_bodyless {
+                (status_code == HttpStatus::ResetContent.code()).then_some(0)
+            } else {
+                let body_len: usize = self.get_body().len();
+                (body_len != 0
+                    && !is_event_stream
+                    && !compress_type.is_some_and(|encoding: Compress| !encoding.is_unknown()))
+                .then_some(body_len)
+            };
+            let fast_status_line: Option<&[u8]> = if is_default_ok {
+                match self.get_version() {
+                    HttpVersion::Http1_1 => Some(FAST_HTTP11_200_LINE),
+                    HttpVersion::Http2 => Some(FAST_HTTP2_200_LINE),
+                    HttpVersion::Http3 => Some(FAST_HTTP3_200_LINE),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let mut status_code_digits: [u8; B_20] = [0; B_20];
+            let (status_ver, status_code_bytes, status_phrase, status_line_len): (
+                &[u8],
+                &[u8],
+                &[u8],
+                usize,
+            ) = if let Some(line) = fast_status_line {
+                (&[], &[], &[], line.len())
+            } else {
+                let raw_version: &str = self.get_version().as_str();
+                let version_str: &str = if !matches!(self.get_version(), HttpVersion::Unknown(_))
+                    || Self::is_valid_http_version(raw_version)
+                {
+                    raw_version
+                } else {
+                    HTTP_VERSION_1_1
+                };
+                let code_bytes: &[u8] =
+                    render_length(status_code, &mut status_code_digits).as_bytes();
+                let phrase_bytes: &[u8] = self.get_reason_phrase().as_bytes();
+                (
+                    version_str.as_bytes(),
+                    code_bytes,
+                    phrase_bytes,
+                    version_str.len()
+                        + 1
+                        + code_bytes.len()
+                        + 1
+                        + phrase_bytes.len()
+                        + HTTP_BR.len(),
+                )
+            };
+            let mut cl_digits: [u8; B_20] = [0; B_20];
+            let cl_bytes: &[u8] = match emit_content_length {
+                Some(len) if len > 0 => render_length(len, &mut cl_digits).as_bytes(),
+                _ => &[],
+            };
+            let mut total_size: usize = status_line_len + headers_wire_len + HTTP_BR.len();
+            if !has_connection {
+                total_size += FAST_CONNECTION_KEEP_ALIVE_LINE.len();
+            }
+            if !is_bodyless && !has_content_type {
+                total_size += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
+            }
+            if let Some(body_len) = emit_content_length {
+                total_size += if body_len == 0 {
+                    FAST_CONTENT_LENGTH_ZERO_LINE.len()
+                } else {
+                    FAST_CONTENT_LENGTH_PREFIX.len() + cl_bytes.len() + HTTP_BR.len()
+                };
+            }
+            let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(out, total_size);
+            // SAFETY: `writer` reserved exact `total_size` bytes matching every write below.
+            unsafe {
+                if let Some(line) = fast_status_line {
+                    writer.write_bytes_unchecked(line);
+                } else {
+                    writer.write_bytes_unchecked(status_ver);
+                    writer.write_byte_unchecked(b' ');
+                    writer.write_bytes_unchecked(status_code_bytes);
+                    writer.write_byte_unchecked(b' ');
+                    writer.write_bytes_unchecked(status_phrase);
+                    writer.write_byte_unchecked(b'\r');
+                    writer.write_byte_unchecked(b'\n');
+                }
+                let mut idx: usize = 0;
+                while idx < inline_len {
+                    let (name_bytes, val_bytes): (&[u8], &[u8]) = inline_headers[idx].assume_init();
+                    writer.write_bytes_unchecked(name_bytes);
+                    writer.write_byte_unchecked(COLON_U8);
+                    writer.write_bytes_unchecked(val_bytes);
+                    writer.write_byte_unchecked(b'\r');
+                    writer.write_byte_unchecked(b'\n');
+                    idx += 1;
+                }
+                for &(name_bytes, val_bytes) in &overflow_headers {
+                    writer.write_bytes_unchecked(name_bytes);
+                    writer.write_byte_unchecked(COLON_U8);
+                    writer.write_bytes_unchecked(val_bytes);
+                    writer.write_byte_unchecked(b'\r');
+                    writer.write_byte_unchecked(b'\n');
+                }
+                if !has_connection {
+                    writer.write_bytes_unchecked(FAST_CONNECTION_KEEP_ALIVE_LINE);
+                }
+                if !is_bodyless && !has_content_type {
+                    writer.write_bytes_unchecked(FAST_DEFAULT_CONTENT_TYPE_LINE);
+                }
+                if let Some(body_len) = emit_content_length {
+                    if body_len == 0 {
+                        writer.write_bytes_unchecked(FAST_CONTENT_LENGTH_ZERO_LINE);
+                    } else {
+                        writer.write_bytes_unchecked(FAST_CONTENT_LENGTH_PREFIX);
+                        writer.write_bytes_unchecked(cl_bytes);
+                        writer.write_byte_unchecked(b'\r');
+                        writer.write_byte_unchecked(b'\n');
+                    }
+                }
+                writer.write_byte_unchecked(b'\r');
+                writer.write_byte_unchecked(b'\n');
+            }
+            let _: usize = writer.finish();
+            return;
+        }
         let mut has_connection: bool = false;
         let mut has_content_type: bool = false;
         let mut is_event_stream: bool = false;
@@ -1678,40 +1879,25 @@ impl Response {
                 _ => {}
             }
         }
-        let mut emit_content_length: Option<usize> = None;
-        if POPULATE_HEADERS {
-            if !has_connection {
-                self.set_header_without_check(CONNECTION, KEEP_ALIVE);
-            }
-            if is_bodyless {
-                self.clear_framing_headers();
-                if status_code == HttpStatus::ResetContent.code() {
-                    self.set_header_without_check(CONTENT_LENGTH, ZERO_STR);
-                }
-            } else {
-                if !has_content_type {
-                    self.set_header_without_check(CONTENT_TYPE, default_content_type());
-                }
-                self.clear_framing_headers();
-                let body_len: usize = self.get_body().len();
-                if body_len != 0
-                    && !is_event_stream
-                    && !compress_type.is_some_and(|encoding: Compress| !encoding.is_unknown())
-                {
-                    self.set_wire_content_length(body_len);
-                }
-            }
-        } else if is_bodyless {
+        if !has_connection {
+            self.set_header_without_check(CONNECTION, KEEP_ALIVE);
+        }
+        if is_bodyless {
+            self.clear_framing_headers();
             if status_code == HttpStatus::ResetContent.code() {
-                emit_content_length = Some(0);
+                self.set_header_without_check(CONTENT_LENGTH, ZERO_STR);
             }
         } else {
+            if !has_content_type {
+                self.set_header_without_check(CONTENT_TYPE, default_content_type());
+            }
+            self.clear_framing_headers();
             let body_len: usize = self.get_body().len();
             if body_len != 0
                 && !is_event_stream
                 && !compress_type.is_some_and(|encoding: Compress| !encoding.is_unknown())
             {
-                emit_content_length = Some(body_len);
+                self.set_wire_content_length(body_len);
             }
         }
         let mut extra_default_bytes: usize = 0;
@@ -1721,9 +1907,7 @@ impl Response {
         if !is_bodyless && !has_content_type {
             extra_default_bytes += FAST_DEFAULT_CONTENT_TYPE_LINE.len();
         }
-        if (POPULATE_HEADERS && status_code == HttpStatus::ResetContent.code())
-            || emit_content_length.is_some()
-        {
+        if status_code == HttpStatus::ResetContent.code() {
             extra_default_bytes += FAST_CONTENT_LENGTH_PREFIX.len() + B_20 + HTTP_BR.len();
         }
         let head_size: usize = self.get_reason_phrase().len()
@@ -1734,38 +1918,12 @@ impl Response {
         out.reserve(head_size);
         self.write_status_line_into(out, status_code, is_default_ok);
         for (header_key, header_values) in self.get_headers().iter() {
-            if !POPULATE_HEADERS
-                && ((header_key.len() == 14 && header_key.eq_ignore_ascii_case(CONTENT_LENGTH))
-                    || (header_key.len() == 17
-                        && header_key.eq_ignore_ascii_case(TRANSFER_ENCODING)))
-            {
-                continue;
-            }
             if !Self::is_valid_header_name(header_key) {
                 continue;
             }
             for header_value in header_values.iter() {
                 if Self::is_valid_header_value(header_value) {
                     Self::push_header(out, header_key, header_value);
-                }
-            }
-        }
-        if !POPULATE_HEADERS {
-            if !has_connection {
-                out.extend_from_slice(FAST_CONNECTION_KEEP_ALIVE_LINE);
-            }
-            if !is_bodyless && !has_content_type {
-                out.extend_from_slice(FAST_DEFAULT_CONTENT_TYPE_LINE);
-            }
-            if let Some(body_len) = emit_content_length {
-                if body_len == 0 {
-                    out.extend_from_slice(FAST_CONTENT_LENGTH_ZERO_LINE);
-                } else {
-                    let mut cl_digits: [u8; B_20] = [0; B_20];
-                    let rendered: &str = render_length(body_len, &mut cl_digits);
-                    out.extend_from_slice(FAST_CONTENT_LENGTH_PREFIX);
-                    out.extend_from_slice(rendered.as_bytes());
-                    out.extend_from_slice(HTTP_BR.as_bytes());
                 }
             }
         }

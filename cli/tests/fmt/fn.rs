@@ -353,6 +353,72 @@ fn test_simd_attr_scanner_and_parallel_workspace_batch() {
     assert_eq!(collected.len(), 1);
     collect_rs_files(&deep_dir, &mut collected).unwrap();
     assert!(collected.len() >= 7);
+    let utf8_before_hash_32: String =
+        "pub const A: &str = \"café_0123456789abcdef0123456789\";\n#[methods( get )]\n".to_string();
+    let (h1, na1): (Option<usize>, bool) = scan_hash_cr_and_ascii(utf8_before_hash_32.as_bytes());
+    assert!(h1.is_some());
+    assert!(na1);
+    let utf8_before_hash_16_tail: String =
+        "pub const B: usize = 12345678901234; let s = \"é\"; #[methods(get)]\n".to_string();
+    let (h2, na2): (Option<usize>, bool) =
+        scan_hash_cr_and_ascii(utf8_before_hash_16_tail.as_bytes());
+    assert!(h2.is_some());
+    assert!(na2);
+    let utf8_no_hash_long: String = format!("pub const C: &str = \"café_{}\";\n", "a".repeat(64));
+    let (h3, na3): (Option<usize>, bool) = scan_hash_cr_and_ascii(utf8_no_hash_long.as_bytes());
+    assert!(h3.is_none());
+    assert!(na3);
+    let utf8_after_hash_path: PathBuf = parallel_dir.join("utf8_after_hash.rs");
+    fs::write(
+        &utf8_after_hash_path,
+        "#[methods(get)]\npub const D: &str = \"café\";\n",
+    )
+    .unwrap();
+    let (u_scanned, u_changed): (usize, Vec<String>) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&utf8_after_hash_path, true)
+            .unwrap();
+    assert_eq!(u_scanned, 1);
+    assert!(u_changed.is_empty());
+    let utf8_in_16_block_before_hash: String =
+        "let x = \"0123456789abcdef0123456789abcdef\"; let y = \"é_#0123456789\";\n".to_string();
+    let (h4, na4): (Option<usize>, bool) =
+        scan_hash_cr_and_ascii(utf8_in_16_block_before_hash.as_bytes());
+    assert!(h4.is_some());
+    assert!(na4);
+    let utf8_before_hash_path: PathBuf = parallel_dir.join("utf8_before_hash.rs");
+    fs::write(
+        &utf8_before_hash_path,
+        "pub const E: &str = \"0123456789abcdef0123456789abcdef\";\npub const F: &str = \"é\";\n#[methods(get)]\npub fn f_ok() {}\n",
+    )
+    .unwrap();
+    let (ub_scanned, ub_changed): (usize, Vec<String>) =
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&utf8_before_hash_path, true)
+            .unwrap();
+    assert_eq!(ub_scanned, 1);
+    assert!(ub_changed.is_empty());
+    assert_eq!(scan_hash_cr_and_ascii(b"abc#def"), (Some(3), false));
+    assert_eq!(scan_hash_cr_and_ascii(b"abc\rdef"), (Some(3), false));
+    let bad_nested_dir: PathBuf = deep_dir
+        .join("crates")
+        .join("pkg_0")
+        .join("nested")
+        .join("bad_sub")
+        .join("deeper");
+    fs::create_dir_all(&bad_nested_dir).unwrap();
+    fs::write(bad_nested_dir.join("bad.rs"), b"\xff\xfe").unwrap();
+    assert!(
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(&serial_deep_dir, true)
+            .is_err()
+    );
+    let bad_utf8_after_hash_path: PathBuf = parallel_dir.join("bad_utf8_after_hash.rs");
+    fs::write(&bad_utf8_after_hash_path, b"#[methods(get)]\n\xff\xfe").unwrap();
+    assert!(
+        HyperlaneFormatter::format_hyperlane_attributes_in_workspace(
+            &bad_utf8_after_hash_path,
+            true
+        )
+        .is_err()
+    );
     drop(fs::remove_dir_all(&linked_target));
     drop(fs::remove_dir_all(&deep_dir));
     drop(fs::remove_dir_all(&parallel_dir));

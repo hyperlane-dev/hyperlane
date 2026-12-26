@@ -407,39 +407,43 @@ impl CookieBuilder {
         if let Some(same_site_value) = self.try_get_same_site() {
             total_len += COOKIE_SAME_SITE_ATTRIBUTE_LOWERCASE.len() + same_site_value.len();
         }
-        let mut cookie_string: String = String::with_capacity(total_len);
-        cookie_string.push_str(self.get_name());
-        cookie_string.push_str(EQUAL);
-        cookie_string.push_str(self.get_value());
-        if let Some(expires_value) = self.try_get_expires() {
-            cookie_string.push_str(COOKIE_EXPIRES_ATTRIBUTE_LOWERCASE);
-            cookie_string.push_str(expires_value);
+        let mut out: Vec<u8> = Vec::new();
+        let mut writer: VecSpareWriter<'_> = VecSpareWriter::with_reserved(&mut out, total_len);
+        // SAFETY: `writer` reserved exact `total_len` bytes matching every valid UTF-8 write below.
+        unsafe {
+            writer.write_bytes_unchecked(self.get_name().as_bytes());
+            writer.write_byte_unchecked(EQUAL_U8);
+            writer.write_bytes_unchecked(self.get_value().as_bytes());
+            if let Some(expires_value) = self.try_get_expires() {
+                writer.write_bytes_unchecked(COOKIE_EXPIRES_ATTRIBUTE_LOWERCASE.as_bytes());
+                writer.write_bytes_unchecked(expires_value.as_bytes());
+            }
+            if has_max_age {
+                writer.write_bytes_unchecked(COOKIE_MAX_AGE_ATTRIBUTE_LOWERCASE.as_bytes());
+                writer.write_bytes_unchecked(&max_age_buf[max_age_start..]);
+            }
+            if let Some(domain_value) = self.try_get_domain() {
+                writer.write_bytes_unchecked(COOKIE_DOMAIN_ATTRIBUTE_LOWERCASE.as_bytes());
+                writer.write_bytes_unchecked(domain_value.as_bytes());
+            }
+            if let Some(path_value) = self.try_get_path() {
+                writer.write_bytes_unchecked(COOKIE_PATH_ATTRIBUTE_LOWERCASE.as_bytes());
+                writer.write_bytes_unchecked(path_value.as_bytes());
+            }
+            if let Some(true) = self.try_get_secure() {
+                writer.write_bytes_unchecked(COOKIE_SECURE_ATTRIBUTE_LOWERCASE.as_bytes());
+            }
+            if let Some(true) = self.try_get_http_only() {
+                writer.write_bytes_unchecked(COOKIE_HTTP_ONLY_ATTRIBUTE_LOWERCASE.as_bytes());
+            }
+            if let Some(same_site_value) = self.try_get_same_site() {
+                writer.write_bytes_unchecked(COOKIE_SAME_SITE_ATTRIBUTE_LOWERCASE.as_bytes());
+                writer.write_bytes_unchecked(same_site_value.as_bytes());
+            }
         }
-        if has_max_age {
-            cookie_string.push_str(COOKIE_MAX_AGE_ATTRIBUTE_LOWERCASE);
-            // SAFETY: `max_age_buf[max_age_start..]` contains only ASCII digits and optional '-'.
-            let max_age_str: &str = unsafe { from_utf8_unchecked(&max_age_buf[max_age_start..]) };
-            cookie_string.push_str(max_age_str);
-        }
-        if let Some(domain_value) = self.try_get_domain() {
-            cookie_string.push_str(COOKIE_DOMAIN_ATTRIBUTE_LOWERCASE);
-            cookie_string.push_str(domain_value);
-        }
-        if let Some(path_value) = self.try_get_path() {
-            cookie_string.push_str(COOKIE_PATH_ATTRIBUTE_LOWERCASE);
-            cookie_string.push_str(path_value);
-        }
-        if let Some(true) = self.try_get_secure() {
-            cookie_string.push_str(COOKIE_SECURE_ATTRIBUTE_LOWERCASE);
-        }
-        if let Some(true) = self.try_get_http_only() {
-            cookie_string.push_str(COOKIE_HTTP_ONLY_ATTRIBUTE_LOWERCASE);
-        }
-        if let Some(same_site_value) = self.try_get_same_site() {
-            cookie_string.push_str(COOKIE_SAME_SITE_ATTRIBUTE_LOWERCASE);
-            cookie_string.push_str(same_site_value);
-        }
-        Ok(cookie_string)
+        let _: usize = writer.finish();
+        // SAFETY: Every component written into `out` was a valid `&str` or ASCII byte slice.
+        Ok(unsafe { String::from_utf8_unchecked(out) })
     }
 }
 

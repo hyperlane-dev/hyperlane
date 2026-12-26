@@ -520,6 +520,7 @@ jobs:
             "hyperlane-plugin-i18n"
             "hyperlane-plugin-idempotency"
             "hyperlane-plugin-ip-filter"
+            "hyperlane-plugin-link-preload"
             "hyperlane-plugin-load-shed"
             "hyperlane-plugin-logger"
             "hyperlane-plugin-maintenance"

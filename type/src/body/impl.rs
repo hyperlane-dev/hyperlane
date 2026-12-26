@@ -130,17 +130,18 @@ impl MultipartFormData {
         if needle_len > haystack.len() {
             return None;
         }
-        let first: u8 = needle[0];
-        let rest: &[u8] = &needle[1..];
-        let last_start: usize = haystack.len() - needle_len;
-        let mut pos: usize = 0;
-        while pos <= last_start {
-            let rel: usize = find_byte_swar(&haystack[pos..=last_start], first)?;
-            let cand: usize = pos + rel;
-            if &haystack[cand + 1..cand + needle_len] == rest {
+        let last_off: usize = needle_len - 1;
+        let last: u8 = needle[last_off];
+        let prefix: &[u8] = &needle[..last_off];
+        let mut search_start: usize = last_off;
+        while search_start < haystack.len() {
+            let rel: usize = find_byte_swar(&haystack[search_start..], last)?;
+            let end_idx: usize = search_start + rel;
+            let cand: usize = end_idx - last_off;
+            if &haystack[cand..end_idx] == prefix {
                 return Some(cand);
             }
-            pos = cand + 1;
+            search_start = end_idx + 1;
         }
         None
     }
@@ -201,35 +202,47 @@ impl MultipartFormData {
             || Self::is_closing_delimiter(remainder)
     }
 
-    /// Finds every byte offset at which the boundary delimiter starts.
+    /// Splits a body into trimmed segments between boundary lines using a prebuilt delimiter slice.
     ///
     /// # Arguments
     ///
-    /// - `&[u8]` - The raw request body.
+    /// - `&'a [u8]` - The raw request body.
     /// - `&[u8]` - The boundary delimiter, dash pair included.
     ///
     /// # Returns
     ///
-    /// - `Vec<usize>` - The ascending offsets of every delimiter occurrence.
-    fn find_delimiter_positions(body: &[u8], delimiter: &[u8]) -> Vec<usize> {
-        let mut positions: Vec<usize> = Vec::new();
+    /// - `Option<Vec<&'a [u8]>>` - The body segments, or `None` when no closing delimiter is found.
+    fn split_segments_with_delimiter<'a>(
+        body: &'a [u8],
+        delimiter: &[u8],
+    ) -> Option<Vec<&'a [u8]>> {
+        let delim_len: usize = delimiter.len();
+        let mut segments: Vec<&[u8]> = Vec::new();
+        let mut prev_content_start: Option<usize> = None;
         let mut offset: usize = 0;
+        let mut closed: bool = false;
         while offset < body.len() {
             let Some(found) = Self::find_subslice(&body[offset..], delimiter) else {
                 break;
             };
             let position: usize = offset + found;
             let at_line_start: bool = position == 0 || body[position - 1] == b'\n';
-            let after: usize = position + delimiter.len();
+            let after: usize = position + delim_len;
             if at_line_start && (after == body.len() || Self::is_boundary_tail(&body[after..])) {
-                positions.push(position);
+                if let Some(start) = prev_content_start {
+                    segments.push(Self::trim_boundary_breaks(&body[start..position]));
+                }
                 if Self::is_closing_delimiter(&body[after..]) {
+                    closed = true;
                     break;
                 }
+                prev_content_start = Some(after);
+                offset = after;
+                continue;
             }
             offset = position + 1;
         }
-        positions
+        closed.then_some(segments)
     }
 
     /// Removes the line breaks that belong to a boundary line from a segment.
@@ -274,20 +287,18 @@ impl MultipartFormData {
     ///
     /// - `Option<Vec<&'a [u8]>>` - The body segments, or `None` when malformed.
     fn split_segments<'a>(body: &'a [u8], boundary: &str) -> Option<Vec<&'a [u8]>> {
+        let dash: &[u8] = MULTIPART_DELIMITER_DASH.as_bytes();
+        let bbytes: &[u8] = boundary.as_bytes();
+        let total: usize = dash.len() + bbytes.len();
+        if total <= MULTIPART_STACK_DELIMITER_CAP {
+            let mut stack_delim: [u8; MULTIPART_STACK_DELIMITER_CAP] =
+                [0u8; MULTIPART_STACK_DELIMITER_CAP];
+            stack_delim[..dash.len()].copy_from_slice(dash);
+            stack_delim[dash.len()..total].copy_from_slice(bbytes);
+            return Self::split_segments_with_delimiter(body, &stack_delim[..total]);
+        }
         let delimiter: Vec<u8> = Self::build_delimiter(boundary);
-        let positions: Vec<usize> = Self::find_delimiter_positions(body, &delimiter);
-        let last_position: usize = positions.last().copied()?;
-        let last_end: usize = last_position + delimiter.len();
-        if !Self::is_closing_delimiter(&body[last_end..]) {
-            return None;
-        }
-        let mut segments: Vec<&[u8]> = Vec::with_capacity(positions.len());
-        for index in 0..positions.len().saturating_sub(1) {
-            let start: usize = positions[index] + delimiter.len();
-            let end: usize = positions[index + 1];
-            segments.push(Self::trim_boundary_breaks(&body[start..end]));
-        }
-        Some(segments)
+        Self::split_segments_with_delimiter(body, &delimiter)
     }
 
     /// Splits a part into its header block and its content.

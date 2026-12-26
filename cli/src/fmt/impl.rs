@@ -125,9 +125,12 @@ impl HyperlaneFormatter {
                 1
             };
             if workers <= 1 {
+                let mut dir_buf: PathBuf = PathBuf::new();
                 for dir in &work_dirs {
+                    dir_buf.clear();
+                    dir_buf.push(dir);
                     Self::walk_and_process_attr_dir(
-                        dir,
+                        &mut dir_buf,
                         check,
                         &mut raw_buf,
                         &mut scratch,
@@ -191,40 +194,38 @@ impl HyperlaneFormatter {
         changed: &mut Vec<String>,
         subdirs: &mut Vec<PathBuf>,
     ) -> io::Result<()> {
+        let mut path_buf: PathBuf = dir.to_path_buf();
         for entry_res in fs::read_dir(dir)? {
             let entry: DirEntry = entry_res?;
             let file_type: FileType = entry.file_type()?;
+            let name: OsString = entry.file_name();
+            path_buf.push(&name);
             let is_dir: bool = if file_type.is_symlink() {
-                entry.path().is_dir()
+                path_buf.is_dir()
             } else {
                 file_type.is_dir()
             };
             if is_dir {
-                let name: OsString = entry.file_name();
-                if name
+                if !name
                     .to_str()
                     .is_some_and(|dir_name: &str| FMT_SKIP_DIRS.contains(&dir_name))
                 {
-                    continue;
+                    subdirs.push(path_buf.clone());
                 }
-                subdirs.push(entry.path());
-            } else if entry
-                .file_name()
-                .as_encoded_bytes()
-                .ends_with(FMT_EXT_RS_SUFFIX)
-            {
+            } else if name.as_encoded_bytes().ends_with(FMT_EXT_RS_SUFFIX) {
                 *scanned += 1;
-                Self::process_attr_file_one(&entry.path(), check, raw_buf, scratch, changed)?;
+                Self::process_attr_file_one(&path_buf, check, raw_buf, scratch, changed)?;
             }
+            path_buf.pop();
         }
         Ok(())
     }
 
-    /// Recursively walks `dir` and formats or checks every `.rs` file directly in place without intermediate path lists.
+    /// Recursively walks `dir_buf` and formats or checks every `.rs` file directly in place reusing one path buffer.
     ///
     /// # Arguments
     ///
-    /// - `&Path` - Subtree root directory.
+    /// - `&mut PathBuf` - Reusable mutable subtree path buffer.
     /// - `bool` - When `true`, inspects files without writing to disk.
     /// - `&mut Vec<u8>` - Reusable byte read buffer.
     /// - `&mut String` - Reusable attribute scratch buffer.
@@ -235,45 +236,37 @@ impl HyperlaneFormatter {
     ///
     /// - `io::Result<()>` - Traversal and processing result.
     fn walk_and_process_attr_dir(
-        dir: &Path,
+        dir_buf: &mut PathBuf,
         check: bool,
         raw_buf: &mut Vec<u8>,
         scratch: &mut String,
         scanned: &mut usize,
         changed: &mut Vec<String>,
     ) -> io::Result<()> {
-        for entry_res in fs::read_dir(dir)? {
+        for entry_res in fs::read_dir(dir_buf.as_path())? {
             let entry: DirEntry = entry_res?;
             let file_type: FileType = entry.file_type()?;
+            let name: OsString = entry.file_name();
+            dir_buf.push(&name);
             let is_dir: bool = if file_type.is_symlink() {
-                entry.path().is_dir()
+                dir_buf.is_dir()
             } else {
                 file_type.is_dir()
             };
             if is_dir {
-                let name: OsString = entry.file_name();
-                if name
+                if !name
                     .to_str()
                     .is_some_and(|dir_name: &str| FMT_SKIP_DIRS.contains(&dir_name))
                 {
-                    continue;
+                    Self::walk_and_process_attr_dir(
+                        dir_buf, check, raw_buf, scratch, scanned, changed,
+                    )?;
                 }
-                Self::walk_and_process_attr_dir(
-                    &entry.path(),
-                    check,
-                    raw_buf,
-                    scratch,
-                    scanned,
-                    changed,
-                )?;
-            } else if entry
-                .file_name()
-                .as_encoded_bytes()
-                .ends_with(FMT_EXT_RS_SUFFIX)
-            {
+            } else if name.as_encoded_bytes().ends_with(FMT_EXT_RS_SUFFIX) {
                 *scanned += 1;
-                Self::process_attr_file_one(&entry.path(), check, raw_buf, scratch, changed)?;
+                Self::process_attr_file_one(dir_buf, check, raw_buf, scratch, changed)?;
             }
+            dir_buf.pop();
         }
         Ok(())
     }
@@ -298,14 +291,17 @@ impl HyperlaneFormatter {
         let mut scanned: usize = 0;
         let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
         let mut scratch: String = String::new();
+        let mut dir_buf: PathBuf = PathBuf::with_capacity(256);
         let total: usize = dirs.len();
         loop {
             let idx: usize = cursor.fetch_add(1, Ordering::Relaxed);
             if idx >= total {
                 break;
             }
+            dir_buf.clear();
+            dir_buf.push(&dirs[idx]);
             Self::walk_and_process_attr_dir(
-                &dirs[idx],
+                &mut dir_buf,
                 check,
                 &mut raw_buf,
                 &mut scratch,
@@ -338,8 +334,16 @@ impl HyperlaneFormatter {
     ) -> io::Result<()> {
         raw_buf.clear();
         let _: usize = File::open(file_path)?.read_to_end(raw_buf)?;
-        let source: &str = if raw_buf.is_ascii() {
-            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+        let (first_hit, saw_non_ascii): (Option<usize>, bool) = scan_hash_cr_and_ascii(raw_buf);
+        let Some(hit_pos) = first_hit else {
+            if saw_non_ascii {
+                let _: &str = from_utf8(raw_buf)
+                    .map_err(|err: Utf8Error| io::Error::new(ErrorKind::InvalidData, err))?;
+            }
+            return Ok(());
+        };
+        let source: &str = if !saw_non_ascii && raw_buf[hit_pos..].is_ascii() {
+            // SAFETY: Bytes before `hit_pos` and from `hit_pos..` are pure ASCII (`< 0x80`).
             unsafe { from_utf8_unchecked(raw_buf) }
         } else {
             from_utf8(raw_buf)

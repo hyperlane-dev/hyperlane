@@ -106,7 +106,7 @@ pub(super) fn pool_key_matches(
 ///
 /// # Returns
 ///
-/// - `Option<AsyncClientTransport>` - A reusable keep-alive connection, or `None`.
+/// - `Option<AsyncH1Conn>` - A reusable keep-alive connection and read buffer, or `None`.
 #[inline(always)]
 pub(crate) fn take_async_h1_conn(
     is_https: bool,
@@ -114,7 +114,7 @@ pub(crate) fn take_async_h1_conn(
     port: u16,
     proxy: Option<&Proxy>,
     root_fp: u64,
-) -> Option<AsyncClientTransport> {
+) -> Option<AsyncH1Conn> {
     let lookup: PoolLookup<'_> = PoolLookup {
         is_https,
         host,
@@ -135,7 +135,7 @@ pub(crate) fn take_async_h1_conn(
 /// - `u16` - Target TCP port.
 /// - `Option<&Proxy>` - Optional proxy configuration.
 /// - `u64` - Precomputed TLS trust store fingerprint.
-/// - `AsyncClientTransport` - Idle keep-alive stream ready for the next request.
+/// - `AsyncH1Conn` - Idle keep-alive connection and read buffer ready for the next request.
 #[inline(always)]
 pub(crate) fn put_async_h1_conn(
     is_https: bool,
@@ -143,8 +143,13 @@ pub(crate) fn put_async_h1_conn(
     port: u16,
     proxy: Option<&Proxy>,
     root_fp: u64,
-    stream: AsyncClientTransport,
+    mut conn: AsyncH1Conn,
 ) {
+    if conn.read_buf.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP {
+        conn.read_buf = Vec::new();
+    } else {
+        conn.read_buf.clear();
+    }
     let lookup: PoolLookup<'_> = PoolLookup {
         is_https,
         host,
@@ -155,7 +160,7 @@ pub(crate) fn put_async_h1_conn(
     };
     ASYNC_H1_POOL
         .get_or_init(StripedH1Pool::new)
-        .put(lookup, stream);
+        .put(lookup, conn);
 }
 
 /// Takes one non-expired synchronous HTTP/1.1 connection from the striped pool without allocating a lookup key.
@@ -171,7 +176,7 @@ pub(crate) fn put_async_h1_conn(
 ///
 /// # Returns
 ///
-/// - `Option<SyncClientTransport>` - A reusable keep-alive connection, or `None`.
+/// - `Option<SyncH1Conn>` - A reusable keep-alive connection and read buffer, or `None`.
 #[inline(always)]
 pub(crate) fn take_sync_h1_conn(
     is_https: bool,
@@ -180,7 +185,7 @@ pub(crate) fn take_sync_h1_conn(
     proxy: Option<&Proxy>,
     root_fp: u64,
     sync_timeout_ms: u64,
-) -> Option<SyncClientTransport> {
+) -> Option<SyncH1Conn> {
     let lookup: PoolLookup<'_> = PoolLookup {
         is_https,
         host,
@@ -202,7 +207,7 @@ pub(crate) fn take_sync_h1_conn(
 /// - `Option<&Proxy>` - Optional proxy configuration.
 /// - `u64` - Precomputed TLS trust store fingerprint.
 /// - `u64` - Synchronous socket timeout in milliseconds.
-/// - `SyncClientTransport` - Idle keep-alive stream ready for the next request.
+/// - `SyncH1Conn` - Idle keep-alive connection and persistent read buffer ready for the next request.
 #[inline(always)]
 pub(crate) fn put_sync_h1_conn(
     is_https: bool,
@@ -211,8 +216,11 @@ pub(crate) fn put_sync_h1_conn(
     proxy: Option<&Proxy>,
     root_fp: u64,
     sync_timeout_ms: u64,
-    stream: SyncClientTransport,
+    mut conn: SyncH1Conn,
 ) {
+    if conn.read_buf.capacity() > CLIENT_MAX_POOLED_BUFFER_CAP {
+        conn.read_buf = Vec::new();
+    }
     let lookup: PoolLookup<'_> = PoolLookup {
         is_https,
         host,
@@ -223,7 +231,7 @@ pub(crate) fn put_sync_h1_conn(
     };
     SYNC_H1_POOL
         .get_or_init(StripedH1Pool::new)
-        .put(lookup, stream);
+        .put(lookup, conn);
 }
 
 /// Maps an origin tuple `(is_https, host, port)` deterministically onto one of 16 HTTP/2 pool shards.

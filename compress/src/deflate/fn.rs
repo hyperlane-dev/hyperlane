@@ -140,7 +140,11 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(DEFLATE_EMPTY_STREAM);
         return true;
     }
-    let reserve_hint: usize = data.len().min(16_384).saturating_add(16).max(32);
+    let reserve_hint: usize = if data.len() <= DEFLATE_DIRECT_RESERVE_MAX {
+        data.len().saturating_add(64)
+    } else {
+        (data.len() >> 1).saturating_add(64)
+    };
     if out.capacity() - out.len() < reserve_hint {
         out.reserve(reserve_hint);
     }
@@ -196,7 +200,8 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     }
     let initial_capacity: usize = data
         .len()
-        .saturating_mul(4)
+        .saturating_mul(8)
+        .max(DEFLATE_MIN_RESERVE)
         .min(buffer_size.max(DEFLATE_HINT_DIRECT_CAP))
         .min(MAX_DECOMPRESSED_BYTES);
     let mut decompressed_data: Vec<u8> = Vec::with_capacity(initial_capacity);

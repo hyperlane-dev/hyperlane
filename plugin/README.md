@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**76 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**77 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (76)
+## Official Plugins (77)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                     |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -91,6 +91,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-permissions-policy`](./permissions_policy/README.md)   | `plugin/permissions_policy`  | `-69` / `-49`           | Zero-alloc W3C `Permissions-Policy`, `COOP`/`COEP`/`CORP`, `Origin-Agent-Cluster`, `Document-Policy`, path overrides & Fetch Metadata guard with SIMD validation & frozen `403`  |
 | [`hyperlane-plugin-surrogate-control`](./surrogate_control/README.md)     | `plugin/surrogate_control`   | `-68` / `-46`           | Zero-alloc W3C `Surrogate-Control`, `Surrogate-Key`/`Cache-Tag`, RFC 9213 `CDN-Cache-Control`, `Surrogate-Capability` parsing, SIMD sanitization, path rules & 32-stripe metrics |
 | [`hyperlane-plugin-client-hints`](./client_hints/README.md)               | `plugin/client_hints`        | `-67` / `-45`           | Zero-alloc RFC 8942 Client Hints negotiation (`Accept-CH`/`Critical-CH`/`Accept-CH-Lifetime`), typed hint presets, SIMD `Vary` merge, HTTPS guard & 32-stripe telemetry          |
+| [`hyperlane-plugin-link-preload`](./link_preload/README.md)               | `plugin/link_preload`        | `-66` / `-44`           | Zero-alloc RFC 8288 `Link` preload, preconnect, canonical & pagination engine, frozen rules, exact/prefix overrides, 512B stack merge, SIMD sanitize & 32-stripe telemetry       |
 | [`hyperlane-plugin-grpc`](./grpc/README.md)                               | `plugin/grpc`                | `-65` / —               | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`, `GrpcInterceptor`, `GrpcHook`                                                       |
 | [`hyperlane-plugin-graphql`](./graphql/README.md)                         | `plugin/graphql`             | `-62` / —               | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` query/mutation resolvers                                                          |
 | [`hyperlane-plugin-problem-details`](./problem_details/README.md)         | `plugin/problem_details`     | — / `-62`               | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer with `2xx`/`3xx` fast path                                                     |

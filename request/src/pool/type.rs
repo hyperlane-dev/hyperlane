@@ -8,8 +8,8 @@ pub(crate) type H2PoolList = Vec<(PoolKey, SendRequest<Bytes>)>;
 
 /// Type alias for a pooled asynchronous HTTP/1.1 connection entry.
 #[cfg(test)]
-pub(crate) type PooledAsyncConn = PooledConn<AsyncClientTransport>;
+pub(crate) type PooledAsyncConn = PooledConn<AsyncH1Conn>;
 
 /// Type alias for a pooled synchronous HTTP/1.1 connection entry.
 #[cfg(test)]
-pub(crate) type PooledSyncConn = PooledConn<SyncClientTransport>;
+pub(crate) type PooledSyncConn = PooledConn<SyncH1Conn>;

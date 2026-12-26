@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-link-preload"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 8288 Web Linking (Link header) preload, preconnect, canonical, and pagination middleware plugin for Hyperlane with precompiled frozen Link rules, longest-prefix and exact path overrides, HTML/2xx gating, 512-byte stack-buffered header merging, 16-byte SIMD URI and parameter sanitization, dynamic Context pagination helpers, zero-future synchronous fast paths, and 32-stripe atomic telemetry."""
+keywords = ["http", "link", "preload", "rfc8288", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

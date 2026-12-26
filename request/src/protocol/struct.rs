@@ -26,3 +26,13 @@ pub(crate) struct FastUrlParts<'a> {
     /// Optional query string without the leading `?`.
     pub(crate) query: &'a str,
 }
+
+/// Serialized HTTP/1.1 request bytes stored inline on the stack when small or in a pooled heap buffer.
+pub(crate) struct WireRequestBuf {
+    /// Backing inline stack array initialized across `0..stack_len` when `heap` is `None`.
+    pub(crate) stack: [MaybeUninit<u8>; WIRE_REQUEST_STACK_CAP],
+    /// Exact byte length serialized into `stack` (`0` when stored in `heap`).
+    pub(crate) stack_len: usize,
+    /// Optional pooled heap buffer used only when the request exceeds [`WIRE_REQUEST_STACK_CAP`].
+    pub(crate) heap: Option<Vec<u8>>,
+}

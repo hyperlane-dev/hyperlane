@@ -1,0 +1,552 @@
+use super::*;
+
+/// Returns the calling thread's telemetry stripe index in `0..TELEMETRY_STRIPES`.
+///
+/// # Returns
+///
+/// - `usize` - Stripe index assigned to the current thread.
+#[inline(always)]
+pub(crate) fn current_telemetry_stripe_index() -> usize {
+    TELEMETRY_STRIPE_INDEX.with(|idx: &usize| *idx)
+}
+
+/// Checks whether `bytes` contains forbidden URI characters (`<= 0x20`, `0x7F`, `<`, or `>`) using 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw URI target bytes to validate.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any unsafe byte is detected.
+#[inline(always)]
+pub(crate) fn has_unsafe_uri_bytes(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let vlt: uint8x16_t = vdupq_n_u8(BYTE_LT);
+            let vgt: uint8x16_t = vdupq_n_u8(BYTE_GT);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let m1: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                let m2: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vlt), vceqq_u8(chunk, vgt));
+                if vmaxvq_u8(vorrq_u8(m1, m2)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            let vlt: __m128i = _mm_set1_epi8(BYTE_LT as i8);
+            let vgt: __m128i = _mm_set1_epi8(BYTE_GT as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_ctl_or_sp: __m128i =
+                    _mm_or_si128(_mm_cmplt_epi8(chunk, vspace), _mm_cmpeq_epi8(chunk, vspace));
+                let is_non_neg_ctl: __m128i = _mm_or_si128(
+                    _mm_cmplt_epi8(chunk, vzero),
+                    _mm_or_si128(is_ctl_or_sp, _mm_cmpeq_epi8(chunk, vdel)),
+                );
+                let is_angle: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vlt), _mm_cmpeq_epi8(chunk, vgt));
+                if _mm_movemask_epi8(_mm_or_si128(is_non_neg_ctl, is_angle)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let r_lt: u64 = u64::from_ne_bytes([BYTE_LT; 8]);
+        let r_gt: u64 = u64::from_ne_bytes([BYTE_GT; 8]);
+        let r_del: u64 = u64::from_ne_bytes([BYTE_DEL; 8]);
+        while idx + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let xlt: u64 = word ^ r_lt;
+            let xgt: u64 = word ^ r_gt;
+            let xdel: u64 = word ^ r_del;
+            let has_special: u64 = ((xlt.wrapping_sub(SWAR_LO_ONES) & !xlt)
+                | (xgt.wrapping_sub(SWAR_LO_ONES) & !xgt)
+                | (xdel.wrapping_sub(SWAR_LO_ONES) & !xdel))
+                & SWAR_HI_BITS;
+            if has_special != 0 || (word & SWAR_HI_BITS) != 0 {
+                return true;
+            }
+            let sub: u64 = word.wrapping_sub(u64::from_ne_bytes([BYTE_SPACE + 1; 8]));
+            if (sub & !word & SWAR_HI_BITS) != 0 {
+                return true;
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if byte <= BYTE_SPACE || byte == BYTE_DEL || byte == BYTE_LT || byte == BYTE_GT {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Checks whether `bytes` contains forbidden quoted-parameter characters (`< 0x20`, `0x7F`, `"`, or `\`) using 16-byte SIMD (NEON/SSE2) or 8-byte SWAR.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw parameter value bytes to validate.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any unsafe byte is detected.
+#[inline(always)]
+pub(crate) fn has_unsafe_param_bytes(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vctl: uint8x16_t = vdupq_n_u8(BYTE_CTL_LIMIT);
+            let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+            let vquote: uint8x16_t = vdupq_n_u8(BYTE_QUOTE);
+            let vbs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let m1: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vctl), vceqq_u8(chunk, vdel));
+                let m2: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vbs));
+                if vmaxvq_u8(vorrq_u8(m1, m2)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vctl: __m128i = _mm_set1_epi8(BYTE_CTL_LIMIT as i8);
+            let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+            let vquote: __m128i = _mm_set1_epi8(BYTE_QUOTE as i8);
+            let vbs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+            let vzero: __m128i = _mm_set1_epi8(0);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_ctl: __m128i = _mm_or_si128(
+                    _mm_cmplt_epi8(chunk, vzero),
+                    _mm_or_si128(_mm_cmplt_epi8(chunk, vctl), _mm_cmpeq_epi8(chunk, vdel)),
+                );
+                let is_esc: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vbs));
+                if _mm_movemask_epi8(_mm_or_si128(is_ctl, is_esc)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let r_quote: u64 = u64::from_ne_bytes([BYTE_QUOTE; 8]);
+        let r_bs: u64 = u64::from_ne_bytes([BYTE_BACKSLASH; 8]);
+        let r_del: u64 = u64::from_ne_bytes([BYTE_DEL; 8]);
+        while idx + 8 <= len {
+            let word: u64 = u64::from_le_bytes([
+                bytes[idx],
+                bytes[idx + 1],
+                bytes[idx + 2],
+                bytes[idx + 3],
+                bytes[idx + 4],
+                bytes[idx + 5],
+                bytes[idx + 6],
+                bytes[idx + 7],
+            ]);
+            let xq: u64 = word ^ r_quote;
+            let xb: u64 = word ^ r_bs;
+            let xd: u64 = word ^ r_del;
+            let has_special: u64 = ((xq.wrapping_sub(SWAR_LO_ONES) & !xq)
+                | (xb.wrapping_sub(SWAR_LO_ONES) & !xb)
+                | (xd.wrapping_sub(SWAR_LO_ONES) & !xd))
+                & SWAR_HI_BITS;
+            if has_special != 0 || (word & SWAR_HI_BITS) != 0 {
+                return true;
+            }
+            let sub: u64 = word.wrapping_sub(u64::from_ne_bytes([BYTE_CTL_LIMIT; 8]));
+            if (sub & !word & SWAR_HI_BITS) != 0 {
+                return true;
+            }
+            idx += 8;
+        }
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if byte < BYTE_CTL_LIMIT || byte == BYTE_DEL || byte == BYTE_QUOTE || byte == BYTE_BACKSLASH
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Validates an RFC 8288 URI target string using SIMD scanning.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate URI reference.
+///
+/// # Returns
+///
+/// - `Result<(), LinkPreloadError>` - `Ok(())` when non-empty and safe.
+#[inline(always)]
+pub(crate) fn validate_link_uri(uri: &str) -> Result<(), LinkPreloadError> {
+    if uri.is_empty() || has_unsafe_uri_bytes(uri.as_bytes()) {
+        return Err(LinkPreloadError::InvalidUri(uri.to_owned()));
+    }
+    Ok(())
+}
+
+/// Validates a custom RFC 8288 relation token or extension URI.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate relation string.
+///
+/// # Returns
+///
+/// - `Result<bool, LinkPreloadError>` - `Ok(needs_quotes)` when valid, or an error.
+pub(crate) fn validate_link_relation(rel: &str) -> Result<bool, LinkPreloadError> {
+    if rel.is_empty() || has_unsafe_uri_bytes(rel.as_bytes()) {
+        return Err(LinkPreloadError::InvalidRelation(rel.to_owned()));
+    }
+    let mut needs_quotes: bool = false;
+    for &byte in rel.as_bytes() {
+        let is_reg_char: bool = (BYTE_LOWER_A..=BYTE_LOWER_Z).contains(&byte)
+            || (BYTE_DIGIT_0..=BYTE_DIGIT_9).contains(&byte)
+            || byte == BYTE_HYPHEN
+            || byte == BYTE_DOT;
+        if is_reg_char {
+            continue;
+        }
+        let is_ext_char: bool = (BYTE_UPPER_A..=BYTE_UPPER_Z).contains(&byte)
+            || byte == BYTE_UNDERSCORE
+            || byte == BYTE_COLON
+            || byte == BYTE_SLASH;
+        if is_ext_char {
+            needs_quotes = true;
+            continue;
+        }
+        return Err(LinkPreloadError::InvalidRelation(rel.to_owned()));
+    }
+    Ok(needs_quotes)
+}
+
+/// Validates a quoted Link parameter (`type`, `media`, `integrity`).
+///
+/// # Arguments
+///
+/// - `&str` - Candidate parameter value.
+///
+/// # Returns
+///
+/// - `Result<(), LinkPreloadError>` - `Ok(())` when non-empty and safe.
+#[inline(always)]
+pub(crate) fn validate_quoted_param(value: &str) -> Result<(), LinkPreloadError> {
+    if value.is_empty() || has_unsafe_param_bytes(value.as_bytes()) {
+        return Err(LinkPreloadError::InvalidParameter(value.to_owned()));
+    }
+    Ok(())
+}
+
+/// Validates a BCP 47 `hreflang` token parameter.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate language tag.
+///
+/// # Returns
+///
+/// - `Result<(), LinkPreloadError>` - `Ok(())` when non-empty and strictly alphanumeric/hyphen.
+#[inline(always)]
+pub(crate) fn validate_hreflang(value: &str) -> Result<(), LinkPreloadError> {
+    if value.is_empty() {
+        return Err(LinkPreloadError::InvalidParameter(value.to_owned()));
+    }
+    for &byte in value.as_bytes() {
+        let valid: bool = (BYTE_LOWER_A..=BYTE_LOWER_Z).contains(&byte)
+            || (BYTE_UPPER_A..=BYTE_UPPER_Z).contains(&byte)
+            || (BYTE_DIGIT_0..=BYTE_DIGIT_9).contains(&byte)
+            || byte == BYTE_HYPHEN;
+        if !valid {
+            return Err(LinkPreloadError::InvalidParameter(value.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes a path pattern by validating its leading slash and stripping trailing slashes (except `"/"`).
+///
+/// # Arguments
+///
+/// - `&str` - Raw configured path or prefix pattern.
+///
+/// # Returns
+///
+/// - `Result<Box<str>, LinkPreloadError>` - Normalized path pattern or a validation error.
+pub(crate) fn normalize_path_pattern(raw: &str) -> Result<Box<str>, LinkPreloadError> {
+    if raw.is_empty() || raw.as_bytes()[0] != BYTE_SLASH || has_unsafe_uri_bytes(raw.as_bytes()) {
+        return Err(LinkPreloadError::InvalidPathRule(raw.to_owned()));
+    }
+    let trimmed: &str = raw.trim_end_matches(BYTE_SLASH as char);
+    if trimmed.is_empty() {
+        return Ok(Box::from(&raw[..1]));
+    }
+    Ok(Box::from(trimmed))
+}
+
+/// Checks whether `path` matches a normalized segment-bounded `prefix`.
+///
+/// # Arguments
+///
+/// - `&str` - Request path starting with `/`.
+/// - `&str` - Normalized prefix (without trailing `/` unless `"/"`).
+///
+/// # Returns
+///
+/// - `bool` - `true` when `prefix == "/"` or `path` equals `prefix` or continues with `/`.
+#[inline(always)]
+pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.len() == 1 {
+        return true;
+    }
+    if !path.starts_with(prefix) {
+        return false;
+    }
+    let rest: &[u8] = &path.as_bytes()[prefix.len()..];
+    rest.is_empty() || rest[0] == BYTE_SLASH
+}
+
+/// Checks whether a response `Content-Type` value represents HTML or XHTML.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Content-Type` header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the media type is `text/html` or `application/xhtml+xml`.
+#[inline(always)]
+pub(crate) fn is_html_content_type(content_type: &str) -> bool {
+    let media_type: &str = match content_type.find(BYTE_SEMI as char) {
+        Some(idx) => content_type[..idx].trim(),
+        None => content_type.trim(),
+    };
+    media_type.eq_ignore_ascii_case(MIME_TEXT_HTML)
+        || media_type.eq_ignore_ascii_case(MIME_APPLICATION_XHTML)
+}
+
+/// Parses an incoming RFC 8288 `Link` header value into validated [`ParsedIncomingLink`] entries.
+///
+/// Rejects entries with unsafe URI or control bytes and reports the rejected count.
+///
+/// # Arguments
+///
+/// - `&str` - Raw incoming `Link` header value.
+///
+/// # Returns
+///
+/// - `(Vec<ParsedIncomingLink>, u64)` - Tuple of `(valid_links, rejected_count)`.
+pub(crate) fn parse_incoming_link_header(raw: &str) -> (Vec<ParsedIncomingLink>, u64) {
+    let mut parsed: Vec<ParsedIncomingLink> = Vec::new();
+    let mut rejected: u64 = 0;
+    let bytes: &[u8] = raw.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    while pos < len && parsed.len() < MAX_INCOMING_LINKS {
+        while pos < len && (bytes[pos] == BYTE_SPACE || bytes[pos] == BYTE_COMMA) {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        if bytes[pos] != BYTE_LT {
+            rejected += 1;
+            let mut next_comma: usize = pos;
+            while next_comma < len && bytes[next_comma] != BYTE_COMMA {
+                next_comma += 1;
+            }
+            pos = next_comma + 1;
+            continue;
+        }
+        let uri_start: usize = pos + 1;
+        let mut gt_pos: usize = uri_start;
+        while gt_pos < len && bytes[gt_pos] != BYTE_GT {
+            gt_pos += 1;
+        }
+        if gt_pos >= len {
+            rejected += 1;
+            break;
+        }
+        let uri_str: &str = raw[uri_start..gt_pos].trim();
+        let params_start: usize = gt_pos + 1;
+        let mut cursor: usize = params_start;
+        let mut in_quotes: bool = false;
+        while cursor < len {
+            let b: u8 = bytes[cursor];
+            if b == BYTE_QUOTE {
+                in_quotes = !in_quotes;
+            } else if b == BYTE_COMMA && !in_quotes {
+                break;
+            }
+            cursor += 1;
+        }
+        let params_str: &str = raw[params_start..cursor].trim();
+        pos = cursor + 1;
+        if uri_str.is_empty()
+            || has_unsafe_uri_bytes(uri_str.as_bytes())
+            || params_str
+                .as_bytes()
+                .iter()
+                .any(|b: &u8| *b < BYTE_CTL_LIMIT || *b == BYTE_DEL)
+        {
+            rejected += 1;
+            continue;
+        }
+        let mut rel_val: Option<String> = None;
+        for part in params_str.split(BYTE_SEMI as char) {
+            let trimmed: &str = part.trim();
+            if let Some((key, val)) = trimmed.split_once(BYTE_EQ as char)
+                && key.trim().eq_ignore_ascii_case(KEY_REL)
+            {
+                let unquoted: &str = val.trim().trim_matches(BYTE_QUOTE as char);
+                if !unquoted.is_empty() {
+                    rel_val = Some(unquoted.to_owned());
+                    break;
+                }
+            }
+        }
+        parsed.push(ParsedIncomingLink {
+            uri: uri_str.to_owned(),
+            rel: rel_val,
+            raw_params: params_str.to_owned(),
+        });
+    }
+    (parsed, rejected)
+}
+
+/// Splits an existing RFC 8288 `Link` header value on top-level commas outside `<...>` and `"..."`.
+///
+/// # Arguments
+///
+/// - `&str` - Existing `Link` header string.
+///
+/// # Returns
+///
+/// - `Vec<&str>` - Trimmed non-empty RFC 8288 link entries.
+pub(crate) fn split_link_header_entries(raw: &str) -> Vec<&str> {
+    let mut entries: Vec<&str> = Vec::new();
+    let bytes: &[u8] = raw.as_bytes();
+    let len: usize = bytes.len();
+    let mut start: usize = 0;
+    let mut in_angles: bool = false;
+    let mut in_quotes: bool = false;
+    let mut idx: usize = 0;
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b == BYTE_LT && !in_quotes {
+            in_angles = true;
+        } else if b == BYTE_GT && !in_quotes {
+            in_angles = false;
+        } else if b == BYTE_QUOTE && !in_angles {
+            in_quotes = !in_quotes;
+        } else if b == BYTE_COMMA && !in_angles && !in_quotes {
+            let seg: &str = raw[start..idx].trim();
+            if !seg.is_empty() {
+                entries.push(seg);
+            }
+            start = idx + 1;
+        }
+        idx += 1;
+    }
+    let tail: &str = raw[start..].trim();
+    if !tail.is_empty() {
+        entries.push(tail);
+    }
+    entries
+}
+
+/// Joins `fragments` with `", "` into a 512-byte stack buffer when it fits, or a `String` otherwise, invoking `emit` with the resulting `&str`.
+///
+/// # Arguments
+///
+/// - `&[&str]` - Ordered deduplicated RFC 8288 link fragments.
+/// - `F` - Callback receiving the merged header `&str`.
+#[inline]
+pub(crate) fn join_links_with_stack_buf<F>(fragments: &[&str], emit: F)
+where
+    F: FnOnce(&str),
+{
+    let sep_bytes: &[u8] = LINK_SEPARATOR.as_bytes();
+    let mut total_len: usize = 0;
+    for (idx, frag) in fragments.iter().enumerate() {
+        if idx > 0 {
+            total_len += sep_bytes.len();
+        }
+        total_len += frag.len();
+    }
+    if total_len <= MERGE_STACK_BUF_CAP {
+        let mut stack: [MaybeUninit<u8>; MERGE_STACK_BUF_CAP] =
+            [const { MaybeUninit::uninit() }; MERGE_STACK_BUF_CAP];
+        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        let mut off: usize = 0;
+        // SAFETY: `total_len <= MERGE_STACK_BUF_CAP`; every copied slice is valid UTF-8.
+        let joined: &str = unsafe {
+            for (idx, frag) in fragments.iter().enumerate() {
+                if idx > 0 {
+                    ptr::copy_nonoverlapping(sep_bytes.as_ptr(), base.add(off), sep_bytes.len());
+                    off += sep_bytes.len();
+                }
+                let fb: &[u8] = frag.as_bytes();
+                ptr::copy_nonoverlapping(fb.as_ptr(), base.add(off), fb.len());
+                off += fb.len();
+            }
+            from_utf8_unchecked(slice::from_raw_parts(base, off))
+        };
+        emit(joined);
+        return;
+    }
+    let mut heap: String = String::with_capacity(total_len);
+    for (idx, frag) in fragments.iter().enumerate() {
+        if idx > 0 {
+            heap.push_str(LINK_SEPARATOR);
+        }
+        heap.push_str(frag);
+    }
+    emit(heap.as_str());
+}

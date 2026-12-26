@@ -19,9 +19,6 @@ pub(crate) const POOL_IDLE_TTL_SECS: u64 = 60;
 /// Maximum total idle HTTP/2 senders retained across all origins.
 pub(crate) const POOL_MAX_IDLE_TOTAL: usize = 1024;
 
-/// Size of the uninitialized stack buffer used for single-read async HTTP/1.1 responses.
-pub(crate) const ASYNC_READ_STACK_CAP: usize = 4 * 1024;
-
 /// Number of alternate stripes probed via `try_lock` before blocking on the preferred stripe.
 pub(crate) const H1_POOL_PROBE_ATTEMPTS: usize = 4;
 

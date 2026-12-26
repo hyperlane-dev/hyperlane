@@ -1,10 +1,10 @@
 use super::*;
 
 /// Process-wide striped pool of idle asynchronous HTTP/1.1 keep-alive connections.
-pub(crate) static ASYNC_H1_POOL: OnceLock<StripedH1Pool<AsyncClientTransport>> = OnceLock::new();
+pub(crate) static ASYNC_H1_POOL: OnceLock<StripedH1Pool<AsyncH1Conn>> = OnceLock::new();
 
 /// Process-wide striped pool of idle synchronous HTTP/1.1 keep-alive connections.
-pub(crate) static SYNC_H1_POOL: OnceLock<StripedH1Pool<SyncClientTransport>> = OnceLock::new();
+pub(crate) static SYNC_H1_POOL: OnceLock<StripedH1Pool<SyncH1Conn>> = OnceLock::new();
 
 /// Process-wide 16-shard cache-line-aligned pool of multiplexed asynchronous HTTP/2 connection senders.
 pub(crate) static ASYNC_H2_POOL: OnceLock<ShardedH2Pool> = OnceLock::new();
@@ -19,9 +19,6 @@ thread_local! {
 
     /// Thread-local pool of reusable byte buffers avoiding per-request response allocations.
     pub(crate) static CLIENT_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-
-    /// Pre-zeroed thread-local scratch buffer eliminating per-request zero-fill in synchronous reads.
-    pub(crate) static SYNC_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 
     /// Per-shard generation-stamped worker-local L1 cache of multiplexed HTTP/2 senders.
     pub(crate) static H2_LOCAL_CACHE: RefCell<([u64; H2_POOL_SHARDS], H2PoolList)> =

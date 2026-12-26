@@ -1325,4 +1325,7 @@ fn lowercase_fast_headers_and_pool_key_reuse() {
             .parse_http_head_from_slice(bad_long_line, &cfg, &mut line_buf, &mut local_pool)
             .is_err()
     );
+    assert!(!req_long.has_header(""));
+    assert!(req_long.has_header("Host"));
+    assert!(req_long.has_header("hoSt"));
 }

@@ -2069,10 +2069,22 @@ impl Request {
     /// - `Option<&VecDeque<String>>` - Reference to the stored values, if present.
     #[inline(always)]
     fn get_header_ref(&self, key: &str) -> Option<&VecDeque<String>> {
+        let headers: &RequestHeaders = self.get_headers();
+        if headers.is_empty() {
+            return None;
+        }
         let bytes: &[u8] = key.as_bytes();
         let len: usize = bytes.len();
-        let Some(first_upper) = bytes.iter().position(|byte: &u8| byte.is_ascii_uppercase()) else {
-            return self.get_headers().get(key);
+        if len == 0 {
+            return headers.get(key);
+        }
+        let first_upper: usize = if bytes[0].is_ascii_uppercase() {
+            0
+        } else {
+            let Some(pos) = bytes.iter().position(|byte: &u8| byte.is_ascii_uppercase()) else {
+                return headers.get(key);
+            };
+            pos
         };
         if len <= STACK_HEADER_KEY_LIMIT {
             let mut stack_buf: [MaybeUninit<u8>; STACK_HEADER_KEY_LIMIT] =
@@ -2086,14 +2098,16 @@ impl Request {
                 }
                 let mut idx: usize = first_upper;
                 while idx < len {
-                    dst.add(idx).write(bytes[idx].to_ascii_lowercase());
+                    let b: u8 = bytes[idx];
+                    let is_upper: u8 = u8::from(b.is_ascii_uppercase());
+                    dst.add(idx).write(b | (is_upper << 5));
                     idx += 1;
                 }
                 from_utf8_unchecked(RawCast::uninit_slice_assume_init(&stack_buf, len))
             };
-            return self.get_headers().get(lower);
+            return headers.get(lower);
         }
-        self.get_headers().get(&key.to_ascii_lowercase())
+        headers.get(&key.to_ascii_lowercase())
     }
 
     /// Tries to retrieve the value of a request header by its key.

@@ -468,4 +468,18 @@ fn multipart_and_form_edge_cases_cover_all_branches() {
         Some(&" 123456789abcde%".to_string())
     );
     assert_eq!(simd_form.get("pct_tail"), Some(&"short é".to_string()));
+    let long_boundary: String = "Z".repeat(130);
+    let long_mp: String = format!(
+        "--{long_boundary}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nhelloZworld\r\n--{long_boundary}--\r\n"
+    );
+    let long_parts: Vec<BodyPart> =
+        MultipartFormData::parse(long_mp.as_bytes(), &long_boundary).unwrap();
+    assert_eq!(long_parts.len(), 1);
+    assert_eq!(long_parts[0].try_get_text().as_deref(), Some("helloZworld"));
+    let trailing_last_byte_miss: &[u8] =
+        b"--abcZ\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n123456Z";
+    assert_eq!(
+        MultipartFormData::parse(trailing_last_byte_miss, "abcZ"),
+        None
+    );
 }
