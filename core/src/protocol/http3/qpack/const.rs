@@ -166,6 +166,30 @@ pub(crate) const QPACK_XFO_DENY: &[u8] = b"deny";
 /// QPACK match key for `x-frame-options: sameorigin` static value.
 pub(crate) const QPACK_XFO_SAMEORIGIN: &[u8] = b"sameorigin";
 
+/// Bitmask of RFC 9204 static table indices (`0..99`) that are plain regular headers
+/// (neither pseudo-headers nor special RFC 9114 headers such as `content-length`).
+pub(super) const QPACK_PLAIN_STATIC_MASK: u128 = {
+    let mut mask: u128 = 0;
+    let mut idx: usize = 2;
+    while idx <= 14 {
+        if idx != 4 {
+            mask |= 1u128 << idx;
+        }
+        idx += 1;
+    }
+    let mut mid: usize = 29;
+    while mid <= 62 {
+        mask |= 1u128 << mid;
+        mid += 1;
+    }
+    let mut hi: usize = 72;
+    while hi < 99 {
+        mask |= 1u128 << hi;
+        hi += 1;
+    }
+    mask
+};
+
 /// RFC 9204 Appendix A static table entries `(name, value)`.
 pub(crate) const QPACK_STATIC_TABLE: [(&str, &str); 99] = [
     (":authority", ""),

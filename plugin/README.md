@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**62 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**63 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (62)
+## Official Plugins (63)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                            |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -72,6 +72,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-idempotency`](./idempotency/README.md)                 | `plugin/idempotency`         | `-78` / `-60`           | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint (`422`), 64-shard bounded + async store, `InFlight` guard (`409`), zero-copy replay                 |
 | [`hyperlane-plugin-decompression`](./decompression/README.md)             | `plugin/decompression`       | `-77` / —               | Zero-alloc bypass request decompression & zip-bomb defense (`gzip`/`deflate`/`br`/`zstd`, chained depth cap), streaming byte/ratio caps, SIMD validation & frozen wire  |
 | [`hyperlane-plugin-multipart`](./multipart/README.md)                     | `plugin/multipart`           | `-76` / —               | Bounded RFC 7578 `multipart/form-data` guard, traversal-proof filename sanitization, magic-byte MIME sniffing, prebuilt `400`/`413`/`415`                               |
+| [`hyperlane-plugin-tus`](./tus/README.md)                                 | `plugin/tus`                 | `-75` / —               | Zero-alloc bypass TUS 1.0.0 resumable upload engine (`creation`, `creation-with-upload`, `termination`, `sha256`/`crc32` checksum, `expiration`), 32-shard store & SIMD |
 | [`hyperlane-plugin-validation`](./validation/README.md)                   | `plugin/validation`          | `-74` / —               | Zero-DOM streaming JSON body schema & header/query validator, compiled exact/prefix routes, branchless LUT formats, RFC 9457 `400`/`422`                                |
 | [`hyperlane-plugin-content-negotiation`](./content_negotiation/README.md) | `plugin/content_negotiation` | `-73` / `-57`           | Zero-alloc RFC 9110 proactive negotiation (`Accept`, BCP-47 `Accept-Language`, `Accept-Encoding`, `Accept-Charset`), fixed-point `u16` q-values, SIMD scan, `406`       |
 | [`hyperlane-plugin-etag`](./etag/README.md)                               | `plugin/etag`                | `-72` / `-58`           | Strong/weak `XxHash3_64` ETags, zero-alloc `If-None-Match` (`304`) & `If-Match` (`412`) optimistic concurrency via `EtagValidator`                                      |

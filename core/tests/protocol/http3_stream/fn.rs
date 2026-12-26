@@ -2939,6 +2939,38 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
             Poll::Ready(Ok(3))
         ));
         assert!(reader_part.await.unwrap().ends_with(b"123"));
+        let (ss_head_only, mut cr_head_only): (SendStream, RecvStream) =
+            open_pair(&s_cl_conn, &s_srv_conn).await;
+        let mut tr_head_only: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_head_only),
+                pending_wire: Vec::new(),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: true,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY),
+            },
+        );
+        let wire_head_only: &[u8] = b"HTTP/3 200 OK\r\ncontent-length:5\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\n";
+        let reader_head_only: JoinHandle<Vec<u8>> =
+            spawn(async move { cr_head_only.read_to_end(1024).await.unwrap() });
+        assert!(matches!(
+            Pin::new(&mut tr_head_only).poll_write(&mut cx, wire_head_only),
+            Poll::Ready(Ok(n)) if n == wire_head_only.len()
+        ));
+        assert!(tr_head_only.state.get_finished());
+        assert!(!reader_head_only.await.unwrap().is_empty());
     }
     {
         let waker: &'static Waker = Waker::noop();

@@ -12,6 +12,31 @@ pub(crate) const HPACK_FREE_POOL_CAP: usize = 64;
 /// Maximum dynamic table entries allowed by RFC 7541 static index boundary (`1..=61`).
 pub(crate) const HPACK_STATIC_LEN: usize = 61;
 
+/// Pre-classified HPACK header tag for ordinary non-pseudo, non-special regular headers.
+pub(super) const HPACK_TAG_PLAIN_REGULAR: u8 = 0;
+
+/// Pre-classified HPACK header tag for pseudo-headers (other than `:authority`) and special regular headers.
+pub(super) const HPACK_TAG_SPECIAL: u8 = 1;
+
+/// Pre-classified HPACK header tag for `:authority` pseudo-headers.
+pub(super) const HPACK_TAG_AUTHORITY: u8 = 2;
+
+/// Compile-time classification tags parallel to [`HPACK_STATIC_TABLE`] (`index - 1`).
+pub(super) const HPACK_STATIC_TAGS: [u8; HPACK_STATIC_LEN] = {
+    let mut tags: [u8; HPACK_STATIC_LEN] = [HPACK_TAG_PLAIN_REGULAR; HPACK_STATIC_LEN];
+    tags[0] = HPACK_TAG_AUTHORITY;
+    let mut idx: usize = 1;
+    while idx < 14 {
+        tags[idx] = HPACK_TAG_SPECIAL;
+        idx += 1;
+    }
+    tags[27] = HPACK_TAG_SPECIAL;
+    tags[34] = HPACK_TAG_SPECIAL;
+    tags[37] = HPACK_TAG_SPECIAL;
+    tags[56] = HPACK_TAG_SPECIAL;
+    tags
+};
+
 /// HPACK single-byte indexed representation for `:method GET` (static index 2).
 pub(crate) const HPACK_IDX_METHOD_GET: u8 = 0x82;
 
