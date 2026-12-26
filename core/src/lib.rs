@@ -43,6 +43,7 @@ pub(crate) use {listener::*, protocol::*, route::FastAsciiClass, tls::*};
 
 use std::{
     any::Any,
+    array,
     cell::{RefCell, RefMut, UnsafeCell},
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
@@ -50,7 +51,7 @@ use std::{
     fmt,
     future::{Future, poll_fn},
     hash::{Hash, Hasher},
-    io::{self, ErrorKind, IoSlice, Write, stderr, stdout},
+    io::{self, ErrorKind, IoSlice, IoSliceMut, Write, stderr, stdout},
     marker::{PhantomData, PhantomPinned},
     mem::{self, ManuallyDrop, MaybeUninit},
     net::{self, SocketAddr},
@@ -61,12 +62,12 @@ use std::{
     ptr, slice,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
-        self, Arc, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
+        self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize},
     },
     task::{self, Poll, Waker},
     thread,
-    time::Duration,
+    time::{self, Duration},
 };
 
 use {
@@ -75,11 +76,13 @@ use {
     http::uri::Scheme,
     inventory::collect,
     lombok_macros::*,
-    quinn::{
-        self, Chunk, Connection, Endpoint, EndpointConfig, Incoming, ReadError, RecvStream,
-        SendStream, TokioRuntime, TransportConfig, VarInt, WriteError,
+    quinn_proto::{
+        self, Chunk, Connection, ConnectionEvent, ConnectionHandle, DatagramEvent, Dir,
+        EcnCodepoint, Endpoint, EndpointConfig, EndpointEvent, Event, ReadError, ReadableError,
+        StreamEvent, StreamId, Transmit, TransportConfig, VarInt, WriteError, Written,
         crypto::rustls::{HandshakeData, NoInitialCipherSuite, QuicServerConfig},
     },
+    quinn_udp::{self, RecvMeta, UdpSocketState},
     raw_ptr_cast::{
         InlineDropGuard, InlineStorage, RawAddr, RawCast, RawPtr, StackBuf, VecSpareWriter,
     },
@@ -123,8 +126,8 @@ use {
     serde::{Deserialize, Serialize},
     socket2::{Domain, SockRef, Socket, Type},
     tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-        net::{TcpListener, TcpStream, lookup_host},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf},
+        net::{TcpListener, TcpStream, UdpSocket, lookup_host},
         spawn,
         sync::watch::{
             self, Receiver, Sender, channel,
@@ -150,7 +153,7 @@ use std::arch::x86_64::{
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[cfg(any(target_os = "linux", test))]
-use std::{fs, sync::Mutex};
+use std::fs;
 
 #[cfg(test)]
 use {
@@ -159,17 +162,11 @@ use {
         client::{self, ResponseFuture, SendRequest},
     },
     http::{self, HeaderMap, HeaderName, HeaderValue, Uri, request::Parts, uri::Authority},
-    quinn::{ConnectionError, crypto::rustls::QuicClientConfig},
+    quinn::{self, ClosedStream, ConnectionError, crypto::rustls::QuicClientConfig},
     rustls::{
         ClientConfig, RootCertStore, client::UnbufferedClientConnection, pki_types::ServerName,
     },
-    std::{
-        env::temp_dir,
-        net::{IpAddr, UdpSocket},
-        path::PathBuf,
-        process,
-        sync::MutexGuard,
-    },
+    std::{env::temp_dir, net::IpAddr, path::PathBuf, process},
     tokio::{
         io::{DuplexStream, duplex},
         runtime,

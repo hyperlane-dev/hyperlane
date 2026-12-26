@@ -1,25 +1,53 @@
 use super::*;
 
-/// Aborts the background HTTP/3 unidirectional stream task when the connection exits.
-impl Drop for H3UniTaskGuard {
-    /// Cancels the spawned unidirectional stream driver task.
-    fn drop(&mut self) {
-        let Self { handle } = self;
-        handle.abort();
-    }
-}
-
 /// Inherent implementation of [`H3DirectState`].
 impl H3DirectState {
     /// Reinitializes pooled state for a new QUIC send stream while retaining `pending_wire` capacity.
     ///
     /// # Arguments
     ///
-    /// - `SendStream` - The QUIC send half of the new request stream.
+    /// - `H3QuicSendStream` - The QUIC send half of the new request stream.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(super) fn reinit(&mut self, send_stream: H3QuicSendStream, is_head: bool) {
+        self.set_send_stream(Some(send_stream));
+        self.reset_framing_fields(is_head);
+    }
+
+    /// Reinitializes pooled state in place for a new `StreamId` on `connection` without cloning `Arc`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&H3QuicConn` - Active QUIC connection handle.
+    /// - `StreamId` - Bidirectional request stream identifier.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     #[inline(always)]
-    pub(super) fn reinit(&mut self, send_stream: SendStream, is_head: bool) {
-        self.set_send_stream(Some(send_stream));
+    pub(super) fn reinit_id(&mut self, connection: &H3QuicConn, id: StreamId, is_head: bool) {
+        let reused: bool =
+            self.get_mut_send_stream()
+                .as_mut()
+                .is_some_and(|existing: &mut H3QuicSendStream| {
+                    if existing.same_conn(&connection.cell) {
+                        existing.rebind_same_conn(id);
+                        true
+                    } else {
+                        false
+                    }
+                });
+        if !reused {
+            self.set_send_stream(Some(connection.send_stream(id)));
+        }
+        self.reset_framing_fields(is_head);
+    }
+
+    /// Resets per-request HTTP/3 framing flags and buffers while keeping backing allocations warm.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    #[inline(always)]
+    fn reset_framing_fields(&mut self, is_head: bool) {
         self.get_mut_pending_wire().clear();
         self.set_pending_wire_offset(0);
         self.get_mut_pending_head().clear();
@@ -37,12 +65,18 @@ impl H3DirectState {
     }
 
     /// Cleans up stream handles and trims oversized buffers before returning state to the pool.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - When `true`, keeps the cached `H3QuicSendStream` handle (already finished) for same-connection reuse.
     #[inline(always)]
-    pub(super) fn release(&mut self) {
+    pub(super) fn release_with_retention(&mut self, retain_conn: bool) {
         if !self.get_finished() {
             self.reset();
         }
-        let _: Option<SendStream> = self.get_mut_send_stream().take();
+        if !retain_conn {
+            let _: Option<H3QuicSendStream> = self.get_mut_send_stream().take();
+        }
         if self.get_pending_wire().capacity() > MAX_POOLED_BUFFER_CAPACITY {
             self.set_pending_wire(Vec::new());
         } else {
@@ -60,10 +94,16 @@ impl H3DirectState {
         self.set_pending_chunks_start(H3_PENDING_CHUNKS_EMPTY);
     }
 
+    /// Cleans up stream handles and trims oversized buffers before returning state to the worker pool.
+    #[inline(always)]
+    pub(super) fn release(&mut self) {
+        self.release_with_retention(false);
+    }
+
     /// Resets the underlying QUIC send stream with `H3_INTERNAL_ERROR`.
     pub(super) fn reset(&mut self) {
-        if let Some(mut stream) = self.get_mut_send_stream().take() {
-            let _: Result<(), _> = stream.reset(VarInt::from_u32(H3_INTERNAL_ERROR));
+        if let Some(stream) = self.get_mut_send_stream().as_mut() {
+            stream.reset(VarInt::from_u32(H3_INTERNAL_ERROR));
         }
         self.set_finished(true);
     }
@@ -83,14 +123,13 @@ impl H3DirectState {
         io::Error::other(message.to_owned())
     }
 
-    /// Marks the QUIC send stream finished and releases its handle.
-    ///
-    /// Dropping [`SendStream`] atomically invokes `finish()` and wakes the QUIC
-    /// connection driver in a single connection state lock acquisition.
+    /// Marks the QUIC send stream finished while retaining its `Arc<H3ConnCell>` for same-connection reuse.
     #[inline(always)]
     pub(super) fn mark_finished(&mut self) {
         self.set_finished(true);
-        let _: Option<SendStream> = self.get_mut_send_stream().take();
+        if let Some(stream) = self.get_mut_send_stream().as_mut() {
+            stream.finish();
+        }
     }
 
     /// Drains an in-flight direct response wire buffer and finalizes completion state.
@@ -154,13 +193,12 @@ impl H3DirectState {
                 return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
             };
             let active: &mut [Bytes] = &mut pending_chunks[start..];
-            let poll_res: Poll<Result<usize, WriteError>> = {
-                match pin!(stream.write_chunks(active)).as_mut().poll(context) {
+            let poll_res: Poll<Result<usize, io::Error>> =
+                match stream.poll_write_chunks(context, active) {
                     Poll::Ready(Ok(written)) => Poll::Ready(Ok(written.chunks)),
                     Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
                     Poll::Pending => Poll::Pending,
-                }
-            };
+                };
             match poll_res {
                 Poll::Ready(Ok(chunks)) => {
                     *pending_chunks_start += chunks as u8;
@@ -196,11 +234,8 @@ impl H3DirectState {
         let Some(stream) = send_stream.as_mut() else {
             return Poll::Ready(Err(self.fail(MISSING_SEND_CAPACITY)));
         };
-        let poll_res: Poll<Result<(), WriteError>> = loop {
-            match pin!(stream.write_chunks(&mut single))
-                .as_mut()
-                .poll(context)
-            {
+        let poll_res: Poll<Result<(), io::Error>> = loop {
+            match stream.poll_write_chunks(context, &mut single) {
                 Poll::Ready(Ok(written)) if written.chunks == 1 => break Poll::Ready(Ok(())),
                 Poll::Ready(Ok(_)) => {}
                 Poll::Pending => break Poll::Pending,
@@ -534,17 +569,18 @@ impl H3DirectTransport {
     ///
     /// # Arguments
     ///
-    /// - `SendStream` - The QUIC send half of the new request stream.
+    /// - `H3QuicSendStream` - The QUIC send half of the new request stream.
     /// - `StreamPeers` - Local and remote addresses of the carrying QUIC connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     ///
     /// # Returns
     ///
     /// - `bool` - `true` when socket peer addresses changed and cached `Stream` addresses must be cleared.
+    #[cfg(test)]
     #[inline(always)]
     pub(super) fn reinit(
         &mut self,
-        send_stream: SendStream,
+        send_stream: H3QuicSendStream,
         peers: StreamPeers,
         is_head: bool,
     ) -> bool {
@@ -555,6 +591,36 @@ impl H3DirectTransport {
         let peers_changed: bool = *slot_peers != peers;
         *slot_peers = peers;
         state.reinit(send_stream, is_head);
+        peers_changed
+    }
+
+    /// Reinitializes this transport in place for a new `StreamId` on `connection` without cloning `Arc`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&H3QuicConn` - Active QUIC connection handle.
+    /// - `StreamId` - Bidirectional stream identifier.
+    /// - `StreamPeers` - Local and remote addresses of the carrying QUIC connection.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when socket peer addresses changed and cached `Stream` addresses must be cleared.
+    #[inline(always)]
+    pub(super) fn reinit_id(
+        &mut self,
+        connection: &H3QuicConn,
+        id: StreamId,
+        peers: StreamPeers,
+        is_head: bool,
+    ) -> bool {
+        let Self {
+            peers: slot_peers,
+            state,
+        } = self;
+        let peers_changed: bool = *slot_peers != peers;
+        *slot_peers = peers;
+        state.reinit_id(connection, id, is_head);
         peers_changed
     }
 }
@@ -570,7 +636,7 @@ impl H3StreamGuard {
     ///
     /// # Arguments
     ///
-    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `H3QuicSendStream` - The QUIC send half of the bidirectional request stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `RequestConfig` - The active request limits for the stream.
     /// - `bool` - Whether the incoming request method was `HEAD`.
@@ -580,7 +646,7 @@ impl H3StreamGuard {
     /// - `Stream` - The newly constructed direct HTTP/3 stream wrapper.
     #[inline(always)]
     fn new_stream(
-        send_stream: SendStream,
+        send_stream: H3QuicSendStream,
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
@@ -633,6 +699,7 @@ impl H3StreamGuard {
     /// - `Stream` - The released stream wrapper to recycle.
     #[inline(always)]
     pub(crate) fn recycle_stream(mut stream: Stream) {
+        Self::release_transport(&mut stream);
         stream.set_closed(false);
         let _: Option<()> = H3_STREAM_POOL
             .try_with(|pool: &RefCell<Vec<PooledH3Stream>>| {
@@ -644,19 +711,21 @@ impl H3StreamGuard {
             .ok();
     }
 
-    /// Reinitializes an existing boxed HTTP/3 `Stream` for a new QUIC send stream and swaps in `wire_slab`.
+    /// Reinitializes an existing boxed HTTP/3 `Stream` for a new `StreamId` on `connection` and swaps in `wire_slab`.
     ///
     /// # Arguments
     ///
     /// - `&mut Stream` - Existing HTTP/3 stream wrapper to rebind.
-    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `&H3QuicConn` - Active QUIC connection handle.
+    /// - `StreamId` - Bidirectional stream identifier.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     /// - `&mut BytesMut` - Connection-shared rolling wire slab swapped in place.
     #[inline(always)]
-    fn reinit_stream_with_slab(
+    fn reinit_stream_id_with_slab(
         stream: &mut Stream,
-        send_stream: SendStream,
+        connection: &H3QuicConn,
+        id: StreamId,
         peers: StreamPeers,
         is_head: bool,
         slab: &mut BytesMut,
@@ -666,7 +735,7 @@ impl H3StreamGuard {
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
             .is_some_and(|transport: &mut H3DirectTransport| {
-                let changed: bool = transport.reinit(send_stream, peers, is_head);
+                let changed: bool = transport.reinit_id(connection, id, peers, is_head);
                 mem::swap(transport.state.get_mut_wire_slab(), slab);
                 changed
             });
@@ -676,13 +745,13 @@ impl H3StreamGuard {
         stream.set_closed(false);
     }
 
-    /// Binds an in-place optional HTTP/3 `Stream` slot to a new QUIC send stream and swaps in `wire_slab`
-    /// in a single transport downcast.
+    /// Binds an in-place optional HTTP/3 `Stream` slot to a new `StreamId` on `connection` without cloning `Arc`.
     ///
     /// # Arguments
     ///
     /// - `&'a mut Option<Stream>` - Reusable slot owning the boxed HTTP/3 stream wrapper.
-    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `&H3QuicConn` - Active QUIC connection handle.
+    /// - `StreamId` - Bidirectional stream identifier.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `RequestConfig` - The active request limits for the stream.
     /// - `bool` - Whether the incoming request method was `HEAD`.
@@ -692,9 +761,10 @@ impl H3StreamGuard {
     ///
     /// - `&'a mut Stream` - Mutable reference to the bound stream inside `slot`.
     #[inline(always)]
-    pub(crate) fn bind_slot_with_slab<'a>(
+    pub(crate) fn bind_slot_id_with_slab<'a>(
         slot: &'a mut Option<Stream>,
-        send_stream: SendStream,
+        connection: &H3QuicConn,
+        id: StreamId,
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
@@ -702,7 +772,7 @@ impl H3StreamGuard {
     ) -> &'a mut Stream {
         match slot {
             Some(stream) => {
-                Self::reinit_stream_with_slab(stream, send_stream, peers, is_head, slab);
+                Self::reinit_stream_id_with_slab(stream, connection, id, peers, is_head, slab);
                 stream
             }
             None => {
@@ -710,9 +780,10 @@ impl H3StreamGuard {
                     .with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
                 let stream: Stream = match pooled {
                     Some(mut stream) if *stream.get_request_config() == request_config => {
-                        Self::reinit_stream_with_slab(
+                        Self::reinit_stream_id_with_slab(
                             &mut stream,
-                            send_stream,
+                            connection,
+                            id,
                             peers,
                             is_head,
                             slab,
@@ -720,8 +791,12 @@ impl H3StreamGuard {
                         stream
                     }
                     _ => {
-                        let mut fresh: Stream =
-                            Self::new_stream(send_stream, peers, request_config, is_head);
+                        let mut fresh: Stream = Self::new_stream(
+                            connection.send_stream(id),
+                            peers,
+                            request_config,
+                            is_head,
+                        );
                         Self::swap_wire_slab(&mut fresh, slab);
                         fresh
                     }
@@ -732,11 +807,11 @@ impl H3StreamGuard {
     }
 
     /// Attempts to finalize and release a bound HTTP/3 `Stream` synchronously while reclaiming `wire_slab`
-    /// in a single transport downcast.
+    /// and retaining the connection handle inside `slot` for zero-refcount reuse.
     ///
     /// # Arguments
     ///
-    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot_with_slab`].
+    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot_id_with_slab`].
     /// - `&mut BytesMut` - Connection-shared rolling wire slab reclaimed on synchronous finish.
     ///
     /// # Returns
@@ -750,7 +825,7 @@ impl H3StreamGuard {
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
             .is_some_and(|transport: &mut H3DirectTransport| {
                 if transport.state.finished && !transport.state.failed {
-                    transport.state.release();
+                    transport.state.release_with_retention(true);
                     mem::swap(transport.state.get_mut_wire_slab(), slab);
                     true
                 } else {
@@ -796,7 +871,7 @@ impl H3StreamGuard {
     ///
     /// # Arguments
     ///
-    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `H3QuicSendStream` - The QUIC send half of the bidirectional request stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `RequestConfig` - The active request limits for the stream.
     /// - `bool` - Whether the incoming request method was `HEAD`.
@@ -807,7 +882,7 @@ impl H3StreamGuard {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn take(
-        send_stream: SendStream,
+        send_stream: H3QuicSendStream,
         peers: StreamPeers,
         request_config: RequestConfig,
         is_head: bool,
@@ -1302,8 +1377,7 @@ impl AsyncWrite for H3DirectTransport {
             return Poll::Ready(Err(state.fail(TRUNCATED_RESPONSE_BODY)));
         }
         if !state.finished {
-            state.finished = true;
-            let _: Option<SendStream> = state.send_stream.take();
+            state.mark_finished();
         }
         Poll::Ready(Ok(()))
     }

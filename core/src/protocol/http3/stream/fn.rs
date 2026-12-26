@@ -68,19 +68,14 @@ pub(super) fn is_reserved_h2_frame(id: u64) -> bool {
     low_reserved || high_reserved
 }
 
-/// Accepts and drives all peer unidirectional HTTP/3 streams with an isolated `FuturesUnordered` waker.
-///
-/// Running unidirectional stream acceptance inside a `FuturesUnordered` sub-task keeps
-/// control and QPACK streams completely off the bidirectional request hot path so incoming
-/// requests never lock Quinn's connection mutex to re-poll idle unidirectional streams.
+/// Accepts and drives all peer unidirectional HTTP/3 streams inline inside [`serve_h3_connection`].
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The active QUIC connection.
+/// - `&H3QuicConn` - The active direct `quinn-proto` QUIC connection.
 /// - `&H3ControlState` - Atomic critical-stream tracking flags.
-pub(super) async fn drive_h3_uni_streams(connection: &Connection, control_state: &H3ControlState) {
+pub(super) async fn drive_h3_uni_streams(connection: &H3QuicConn, control_state: &H3ControlState) {
     let mut active: FuturesUnordered<_> = FuturesUnordered::new();
-    let mut accept_uni: Pin<&mut _> = pin!(connection.accept_uni());
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
         loop {
             let mut progressed: bool = false;
@@ -94,9 +89,8 @@ pub(super) async fn drive_h3_uni_streams(connection: &Connection, control_state:
             }
             let mut accepted: usize = 0;
             while accepted < 8 {
-                match Future::poll(accept_uni.as_mut(), cx) {
+                match connection.poll_accept_uni(cx) {
                     Poll::Ready(Ok(recv)) => {
-                        accept_uni.set(connection.accept_uni());
                         active.push(handle_h3_uni_stream(connection, recv, control_state));
                         accepted += 1;
                         progressed = true;
@@ -152,21 +146,31 @@ pub(super) fn recycle_h3_slot(slot: Box<H3ReusableSlot>) {
 
 /// Stores a finished HTTP/3 request slot in the connection-local stack cache and returns its rolling wire slab.
 ///
+/// Swaps to `standby_slab` and reclaims it in place whenever the active slab drops below
+/// [`H3_SLAB_MAX_WRITE`], preventing heap allocations while the most recent response chunk is still
+/// awaiting QUIC acknowledgement.
+///
 /// # Arguments
 ///
 /// - `&mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS]` - Connection-local stack slot cache.
 /// - `&mut usize` - Active count of cached slots.
-/// - `&mut BytesMut` - Connection-shared rolling `64 KiB` wire slab.
+/// - `&mut BytesMut` - Active rolling wire slab.
+/// - `&mut BytesMut` - Standby rolling wire slab swapped in when the active slab nears exhaustion.
 /// - `Box<H3ReusableSlot>` - Clean boxed slot returned by a completed request.
 #[inline(always)]
-fn store_or_recycle_h3_slot(
+pub(super) fn store_or_recycle_h3_slot(
     cached: &mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS],
     cached_len: &mut usize,
     shared_slab: &mut BytesMut,
+    standby_slab: &mut BytesMut,
     mut slot: Box<H3ReusableSlot>,
 ) {
     if slot.wire_slab.capacity() > shared_slab.capacity() {
         mem::swap(&mut slot.wire_slab, shared_slab);
+    }
+    if shared_slab.capacity() < H3_SLAB_MAX_WRITE {
+        mem::swap(shared_slab, standby_slab);
+        let _: bool = shared_slab.try_reclaim(H3_WIRE_SLAB_CAPACITY);
     }
     if *cached_len < H3_CONN_CACHED_SLOTS {
         cached[*cached_len] = Some(slot);
@@ -188,7 +192,7 @@ fn store_or_recycle_h3_slot(
 ///
 /// - `Box<H3ReusableSlot>` - Pointer-sized reusable slot ready for one HTTP/3 request.
 #[inline(always)]
-fn take_h3_slot(
+pub(super) fn take_h3_slot(
     cached: &mut [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS],
     cached_len: &mut usize,
     shared_slab: &mut BytesMut,
@@ -218,24 +222,25 @@ fn take_h3_slot(
     slot
 }
 
-/// Serves one QUIC connection speaking HTTP/3 until it closes.
+/// Serves one direct `quinn-proto` QUIC connection speaking HTTP/3 until it closes.
 ///
 /// Opens the server unidirectional control stream with a pre-encoded empty
 /// `SETTINGS` frame and polls incoming bidirectional request streams,
-/// unidirectional peer streams, and active request futures concurrently within
-/// a single task without per-stream `tokio::spawn` overhead.
+/// unidirectional peer streams (only when unidirectional events arrive), and
+/// active request futures concurrently within a single task without per-stream
+/// or per-connection `tokio::spawn` overhead.
 ///
 /// # Arguments
 ///
 /// - `ConnectionEnv` - The shared server, compiled pipeline, limits and protocol.
 /// - `StreamPeers` - The local and remote addresses of the QUIC connection.
-/// - `Connection` - The established QUIC connection.
+/// - `H3QuicConn` - The established direct `quinn-proto` QUIC connection.
 pub(crate) async fn serve_h3_connection(
     env: ConnectionEnv,
     peers: StreamPeers,
-    connection: Connection,
+    connection: H3QuicConn,
 ) {
-    let mut control_stream: Option<SendStream> = match connection.open_uni().await {
+    let mut control_stream: Option<H3QuicSendStream> = match connection.open_uni() {
         Ok(mut send) => {
             if send.write_all(H3_SERVER_CONTROL_SETTINGS).await.is_err() {
                 return;
@@ -245,13 +250,9 @@ pub(crate) async fn serve_h3_connection(
         Err(_) => return,
     };
     let shared: &ConnectionShared = &env.shared;
-    let uni_connection: Connection = connection.clone();
-    let _uni_guard: H3UniTaskGuard = H3UniTaskGuard {
-        handle: spawn(async move {
-            let control_state: H3ControlState = H3ControlState::default();
-            drive_h3_uni_streams(&uni_connection, &control_state).await;
-        }),
-    };
+    let control_state: H3ControlState = H3ControlState::default();
+    let mut uni_driver: Pin<&mut _> = pin!(drive_h3_uni_streams(&connection, &control_state));
+    let mut uni_primed: bool = false;
     let slot0: Pin<&mut Option<_>> = pin!(None);
     let slot1: Pin<&mut Option<_>> = pin!(None);
     let slot2: Pin<&mut Option<_>> = pin!(None);
@@ -278,8 +279,14 @@ pub(crate) async fn serve_h3_connection(
         [const { None }; H3_CONN_CACHED_SLOTS];
     let mut cached_len: usize = 0;
     let mut shared_wire_slab: BytesMut = BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY);
-    let mut accept_bi: Pin<&mut _> = pin!(connection.accept_bi());
+    let mut standby_wire_slab: BytesMut = BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY);
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
+        if !uni_primed || connection.take_uni_ready() {
+            uni_primed = true;
+            if Future::poll(uni_driver.as_mut(), cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
         loop {
             let pre_existing_active: u16 = active_mask;
             let mut completed_inline: usize = 0;
@@ -302,6 +309,7 @@ pub(crate) async fn serve_h3_connection(
                         &mut cached_slots,
                         &mut cached_len,
                         &mut shared_wire_slab,
+                        &mut standby_wire_slab,
                         returned,
                     );
                     completed_inline += 1;
@@ -316,6 +324,7 @@ pub(crate) async fn serve_h3_connection(
                                 &mut cached_slots,
                                 &mut cached_len,
                                 &mut shared_wire_slab,
+                                &mut standby_wire_slab,
                                 returned,
                             );
                             completed_reqs += 1;
@@ -327,9 +336,8 @@ pub(crate) async fn serve_h3_connection(
             let mut accepted_bi: usize = 0;
             let mut pushed_extra: bool = false;
             while accepted_bi < 64 {
-                match Future::poll(accept_bi.as_mut(), cx) {
-                    Poll::Ready(Ok((send, recv))) => {
-                        accept_bi.set(connection.accept_bi());
+                match connection.poll_accept_bi_id(cx) {
+                    Poll::Ready(Ok(stream_id)) => {
                         let req_slot: Box<H3ReusableSlot> =
                             take_h3_slot(&mut cached_slots, &mut cached_len, &mut shared_wire_slab);
                         if active_mask != u16::MAX {
@@ -339,8 +347,7 @@ pub(crate) async fn serve_h3_connection(
                                 shared,
                                 peers,
                                 &connection,
-                                send,
-                                recv,
+                                stream_id,
                                 req_slot,
                             )));
                             let completed: Option<Box<H3ReusableSlot>> = slot
@@ -356,6 +363,7 @@ pub(crate) async fn serve_h3_connection(
                                     &mut cached_slots,
                                     &mut cached_len,
                                     &mut shared_wire_slab,
+                                    &mut standby_wire_slab,
                                     returned,
                                 );
                             } else {
@@ -367,8 +375,7 @@ pub(crate) async fn serve_h3_connection(
                                     shared,
                                     peers,
                                     &connection,
-                                    send,
-                                    recv,
+                                    stream_id,
                                     req_slot,
                                 ),
                             );
@@ -400,7 +407,7 @@ pub(crate) async fn serve_h3_connection(
     {
         recycle_h3_slot(slot);
     }
-    let _: Option<SendStream> = control_stream.take();
+    let _: Option<H3QuicSendStream> = control_stream.take();
 }
 
 /// Validates an HTTP/3 `SETTINGS` frame payload per RFC 9114 §7.2.4.
@@ -469,9 +476,9 @@ pub(super) fn compact_h3_buffer(buf: &mut Vec<u8>, pos: &mut usize) {
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on any control-stream violation.
-/// - `&mut RecvStream` - The peer's control stream after its stream-type varint.
-async fn drive_h3_control_stream(connection: &Connection, recv: &mut RecvStream) {
+/// - `&H3QuicConn` - The owning QUIC connection closed on any control-stream violation.
+/// - `&mut H3QuicRecvStream` - The peer's control stream after its stream-type varint.
+async fn drive_h3_control_stream(connection: &H3QuicConn, recv: &mut H3QuicRecvStream) {
     let mut buf: Vec<u8> = take_h3_buffer();
     let mut pos: usize = 0;
     let mut settings_seen: bool = false;
@@ -580,12 +587,12 @@ async fn drive_h3_control_stream(connection: &Connection, recv: &mut RecvStream)
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection for closing on fatal stream errors.
-/// - `RecvStream` - The incoming unidirectional stream.
+/// - `&H3QuicConn` - The owning QUIC connection for closing on fatal stream errors.
+/// - `H3QuicRecvStream` - The incoming unidirectional stream.
 /// - `&H3ControlState` - Atomic flags recording peer critical streams immediately.
 pub(super) async fn handle_h3_uni_stream(
-    connection: &Connection,
-    mut recv: RecvStream,
+    connection: &H3QuicConn,
+    mut recv: H3QuicRecvStream,
     state: &H3ControlState,
 ) {
     let mut header_buf: [u8; 8] = [0; 8];
@@ -708,7 +715,7 @@ pub(super) async fn handle_h3_uni_stream(
             );
         }
         _ => {
-            let _: Result<(), _> = recv.stop(VarInt::from_u32(H3_NO_ERROR));
+            recv.stop(VarInt::from_u32(H3_NO_ERROR));
         }
     }
 }
@@ -717,7 +724,7 @@ pub(super) async fn handle_h3_uni_stream(
 ///
 /// # Arguments
 ///
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `&mut Vec<u8>` - The pooled read buffer.
 /// - `usize` - Current unread cursor inside `buf`.
 /// - `usize` - Minimum unread bytes required.
@@ -727,14 +734,14 @@ pub(super) async fn handle_h3_uni_stream(
 /// - `Result<bool, RequestError>` - `Ok(true)` when `needed` bytes are available, `Ok(false)` on clean EOF.
 #[inline(always)]
 async fn ensure_h3_bytes(
-    recv: &mut RecvStream,
+    recv: &mut H3QuicRecvStream,
     buf: &mut Vec<u8>,
     pos: usize,
     needed: usize,
 ) -> Result<bool, RequestError> {
     while buf.len() - pos < needed {
         let grow: usize = H3_READ_CHUNK_SIZE.max(needed - (buf.len() - pos));
-        let chunk_res: Result<Option<Chunk>, ReadError> = recv.read_chunk(grow, true).await;
+        let chunk_res: Result<Option<Chunk>, io::Error> = recv.read_chunk(grow).await;
         match chunk_res {
             Ok(Some(chunk)) => {
                 buf.extend_from_slice(&chunk.bytes);
@@ -754,7 +761,7 @@ async fn ensure_h3_bytes(
 ///
 /// # Arguments
 ///
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `&mut Vec<u8>` - The pooled read buffer.
 /// - `&mut usize` - Read cursor inside `buf`, advanced past the decoded integer.
 ///
@@ -762,7 +769,7 @@ async fn ensure_h3_bytes(
 ///
 /// - `Result<u64, RequestError>` - The decoded varint, or bad request on premature EOF.
 async fn read_h3_varint_required(
-    recv: &mut RecvStream,
+    recv: &mut H3QuicRecvStream,
     buf: &mut Vec<u8>,
     pos: &mut usize,
 ) -> Result<u64, RequestError> {
@@ -782,7 +789,7 @@ async fn read_h3_varint_required(
 ///
 /// # Arguments
 ///
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `&mut Vec<u8>` - The pooled read buffer.
 /// - `&mut usize` - Read cursor inside `buf`, advanced past the frame header.
 ///
@@ -790,7 +797,7 @@ async fn read_h3_varint_required(
 ///
 /// - `Result<Option<(u64, usize)>, RequestError>` - `None` on clean stream EOF before a frame.
 pub(super) async fn read_h3_frame_header(
-    recv: &mut RecvStream,
+    recv: &mut H3QuicRecvStream,
     buf: &mut Vec<u8>,
     pos: &mut usize,
 ) -> Result<Option<(u64, usize)>, RequestError> {
@@ -807,7 +814,7 @@ pub(super) async fn read_h3_frame_header(
 ///
 /// # Arguments
 ///
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `&mut Vec<u8>` - The pooled read buffer.
 /// - `&mut usize` - Read cursor inside `buf`.
 /// - `usize` - Number of bytes to discard.
@@ -817,7 +824,7 @@ pub(super) async fn read_h3_frame_header(
 ///
 /// - `Result<(), RequestError>` - `Ok(())` once discarded, or bad request if the skip budget is exceeded.
 pub(super) async fn skip_h3_payload(
-    recv: &mut RecvStream,
+    recv: &mut H3QuicRecvStream,
     buf: &mut Vec<u8>,
     pos: &mut usize,
     mut remaining: usize,
@@ -850,8 +857,8 @@ pub(super) async fn skip_h3_payload(
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `&mut Vec<u8>` - The pooled read buffer.
 /// - `&mut usize` - Read cursor inside `buf`.
 /// - `&RequestConfig` - Security limits.
@@ -863,8 +870,8 @@ pub(super) async fn skip_h3_payload(
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - `None` if peer closed before sending headers.
 #[cfg(test)]
 pub(super) async fn read_h3_request_headers(
-    connection: &Connection,
-    recv: &mut RecvStream,
+    connection: &H3QuicConn,
+    recv: &mut H3QuicRecvStream,
     buf: &mut Vec<u8>,
     pos: &mut usize,
     config: &RequestConfig,
@@ -891,8 +898,8 @@ pub(super) async fn read_h3_request_headers(
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `(&mut Vec<u8>, &mut usize)` - The pooled read buffer and read cursor inside it.
 /// - `&RequestConfig` - Security limits.
 /// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
@@ -903,8 +910,8 @@ pub(super) async fn read_h3_request_headers(
 ///
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - `None` if peer closed before sending headers.
 pub(super) async fn read_h3_request_headers_with_scratch(
-    connection: &Connection,
-    recv: &mut RecvStream,
+    connection: &H3QuicConn,
+    recv: &mut H3QuicRecvStream,
     buf_cursor: (&mut Vec<u8>, &mut usize),
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
@@ -964,8 +971,8 @@ pub(super) async fn read_h3_request_headers_with_scratch(
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `&mut RecvStream` - The receive stream carrying `DATA` frames.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut H3QuicRecvStream` - The receive stream carrying `DATA` frames.
 /// - `&mut Vec<u8>` - The pooled read buffer containing any bytes already read after `HEADERS`.
 /// - `&mut usize` - Read cursor inside `buf`.
 /// - `usize` - Maximum permitted body length.
@@ -976,8 +983,8 @@ pub(super) async fn read_h3_request_headers_with_scratch(
 ///
 /// - `Result<(), RequestError>` - `Ok(())` when the request stream ends cleanly.
 pub(super) async fn collect_h3_data_frames(
-    connection: &Connection,
-    recv: &mut RecvStream,
+    connection: &H3QuicConn,
+    recv: &mut H3QuicRecvStream,
     buf: &mut Vec<u8>,
     pos: &mut usize,
     max_body_size: usize,
@@ -1003,13 +1010,13 @@ pub(super) async fn collect_h3_data_frames(
                 if let Some(expected) = declared
                     && payload_len > expected.saturating_sub(body.len())
                 {
-                    let _: Result<(), _> = recv.stop(VarInt::from_u32(H3_NO_ERROR));
+                    recv.stop(VarInt::from_u32(H3_NO_ERROR));
                     return Err(RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()));
                 }
                 if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
                     && payload_len > max_body_size.saturating_sub(body.len())
                 {
-                    let _: Result<(), _> = recv.stop(VarInt::from_u32(H3_NO_ERROR));
+                    recv.stop(VarInt::from_u32(H3_NO_ERROR));
                     return Err(RequestError::ContentLengthTooLarge(
                         HttpStatus::PayloadTooLarge,
                     ));
@@ -1025,8 +1032,8 @@ pub(super) async fn collect_h3_data_frames(
                         continue;
                     }
                     let chunk_len: usize = remaining.min(MAX_POOLED_BUFFER_CAPACITY);
-                    let chunk_res: Result<Option<Chunk>, ReadError> =
-                        recv.read_chunk(chunk_len, true).await;
+                    let chunk_res: Result<Option<Chunk>, io::Error> =
+                        recv.read_chunk(chunk_len).await;
                     match chunk_res {
                         Ok(Some(chunk)) => {
                             body.extend_from_slice(&chunk.bytes);
@@ -1084,8 +1091,8 @@ pub(super) async fn collect_h3_data_frames(
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `&mut Option<Vec<u8>>` - Lazily-allocated pooled buffer populated only when trailing bytes or multi-chunk reads occur.
 /// - `&mut usize` - Read cursor inside the optional buffer.
 /// - `&RequestConfig` - Security limits.
@@ -1097,8 +1104,8 @@ pub(super) async fn collect_h3_data_frames(
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - Decoded head metadata, `None` on clean idle EOF, or error.
 #[cfg(test)]
 pub(super) async fn read_h3_request_headers_fast(
-    connection: &Connection,
-    recv: &mut RecvStream,
+    connection: &H3QuicConn,
+    recv: &mut H3QuicRecvStream,
     read_buf: &mut Option<Vec<u8>>,
     read_pos: &mut usize,
     config: &RequestConfig,
@@ -1172,8 +1179,8 @@ fn try_parse_h3_inline_data(
 ///
 /// # Arguments
 ///
-/// - `&mut task::Context<'_>` - Task context for non-blocking stream polling.
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `Poll<Result<(usize, bool), io::Error>>` - Result of polling up to three QUIC chunks and FIN state.
+/// - `&[Bytes; 3]` - Zero-copy received QUIC chunk slices populated by the poll.
 /// - `(&mut Option<Vec<u8>>, &mut usize)` - Lazily-allocated pooled buffer and its read cursor.
 /// - `&RequestConfig` - Security limits.
 /// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
@@ -1184,9 +1191,9 @@ fn try_parse_h3_inline_data(
 ///
 /// - `Poll<H3FastReadResult>` - Fast-path decode result, `Ok(None)` to continue with slow reader, or `Pending`.
 #[inline(always)]
-fn poll_read_h3_head_fast_step(
-    cx: &mut task::Context<'_>,
-    recv: &mut RecvStream,
+fn poll_read_h3_head_fast_step_chunks(
+    chunks_res: Poll<Result<(usize, bool), io::Error>>,
+    chunks: &[Bytes; 3],
     read_state: (&mut Option<Vec<u8>>, &mut usize),
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
@@ -1201,32 +1208,13 @@ fn poll_read_h3_head_fast_step(
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     let max_body_size: usize = config.get_max_body_size();
-    let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
-    let mut chunk_count: usize = 0;
-    let mut fin_seen: bool = false;
-    while chunk_count < chunks.len() {
-        match pin!(recv.read_chunks(&mut chunks[chunk_count..]))
-            .as_mut()
-            .poll(cx)
-        {
-            Poll::Ready(Ok(Some(count))) => {
-                chunk_count += count;
-            }
-            Poll::Ready(Ok(None)) => {
-                fin_seen = true;
-                break;
-            }
-            Poll::Ready(Err(error)) => {
-                return Poll::Ready(Err(RequestError::Request(error.to_string())));
-            }
-            Poll::Pending => {
-                if chunk_count == 0 {
-                    return Poll::Pending;
-                }
-                break;
-            }
+    let (chunk_count, fin_seen): (usize, bool) = match chunks_res {
+        Poll::Ready(Ok(pair)) => pair,
+        Poll::Ready(Err(error)) => {
+            return Poll::Ready(Err(RequestError::Request(error.to_string())));
         }
-    }
+        Poll::Pending => return Poll::Pending,
+    };
     if chunk_count == 0 {
         return Poll::Ready(Ok(Some(None)));
     }
@@ -1291,8 +1279,8 @@ fn poll_read_h3_head_fast_step(
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `(&mut Option<Vec<u8>>, &mut usize)` - Lazily-allocated pooled buffer and its read cursor.
 /// - `&RequestConfig` - Security limits.
 /// - `H3DecodeDest<'_>` - The destination framework request, target buffer, and local header pool.
@@ -1304,8 +1292,8 @@ fn poll_read_h3_head_fast_step(
 /// - `Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>` - `(meta, stream_finished)` on decode, `None` on clean idle EOF, or error.
 #[cfg(test)]
 pub(super) async fn read_h3_request_headers_fast_with_scratch(
-    connection: &Connection,
-    recv: &mut RecvStream,
+    connection: &H3QuicConn,
+    recv: &mut H3QuicRecvStream,
     read_state: (&mut Option<Vec<u8>>, &mut usize),
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
@@ -1321,9 +1309,12 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     let fast_outcome: Option<Option<(H3DecodedRequestMeta, bool)>> =
         poll_fn(|cx: &mut task::Context<'_>| -> Poll<H3FastReadResult> {
-            poll_read_h3_head_fast_step(
-                cx,
-                recv,
+            let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
+            let res: Poll<Result<(usize, bool), io::Error>> =
+                recv.poll_read_chunks_with_fin(cx, &mut chunks);
+            poll_read_h3_head_fast_step_chunks(
+                res,
+                &chunks,
                 (read_buf, read_pos),
                 config,
                 (request, target, local_pool),
@@ -1354,24 +1345,27 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
 ///
 /// - `&ConnectionShared` - Shared server state, compiled pipeline and request limits.
 /// - `StreamPeers` - Local and remote addresses of the QUIC connection.
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `SendStream` - The QUIC send stream for the response.
-/// - `RecvStream` - The QUIC receive stream for the request.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `H3QuicSendStream` - The QUIC send stream for the response.
+/// - `H3QuicRecvStream` - The QUIC receive stream for the request.
 #[cfg(test)]
 pub(crate) async fn h3_request_task(
     shared: &ConnectionShared,
     peers: StreamPeers,
-    connection: &Connection,
-    send_stream: SendStream,
-    recv_stream: RecvStream,
+    connection: &H3QuicConn,
+    mut send_stream: H3QuicSendStream,
+    mut recv_stream: H3QuicRecvStream,
 ) {
+    let stream_id: StreamId = send_stream.id;
+    send_stream.finished = true;
+    recv_stream.finished = true;
     let mut cache: [Option<Box<H3ReusableSlot>>; H3_CONN_CACHED_SLOTS] =
         [const { None }; H3_CONN_CACHED_SLOTS];
     let mut cache_len: usize = 0;
     let mut shared_slab: BytesMut = BytesMut::new();
     let slot: Box<H3ReusableSlot> = take_h3_slot(&mut cache, &mut cache_len, &mut shared_slab);
     let returned: Box<H3ReusableSlot> =
-        h3_request_task_with_slot(shared, peers, connection, send_stream, recv_stream, slot).await;
+        h3_request_task_with_slot(shared, peers, connection, stream_id, slot).await;
     recycle_h3_slot(returned);
 }
 
@@ -1384,9 +1378,8 @@ pub(crate) async fn h3_request_task(
 ///
 /// - `&ConnectionShared` - Shared server state, compiled pipeline and request limits.
 /// - `StreamPeers` - Local and remote addresses of the QUIC connection.
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `SendStream` - The QUIC send stream for the response.
-/// - `RecvStream` - The QUIC receive stream for the request.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `StreamId` - Bidirectional request stream identifier.
 /// - `Box<H3ReusableSlot>` - Pointer-sized reusable slot owning context, target, stream, and QPACK scratch.
 ///
 /// # Returns
@@ -1395,9 +1388,8 @@ pub(crate) async fn h3_request_task(
 pub(crate) async fn h3_request_task_with_slot(
     shared: &ConnectionShared,
     peers: StreamPeers,
-    connection: &Connection,
-    mut send_stream: SendStream,
-    mut recv_stream: RecvStream,
+    connection: &H3QuicConn,
+    stream_id: StreamId,
     mut slot: Box<H3ReusableSlot>,
 ) -> Box<H3ReusableSlot> {
     let server: &Server = &shared.server;
@@ -1415,9 +1407,12 @@ pub(crate) async fn h3_request_task_with_slot(
             ..
         } = &mut *slot;
         poll_fn(|cx: &mut task::Context<'_>| {
-            match poll_read_h3_head_fast_step(
-                cx,
-                &mut recv_stream,
+            let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
+            let res: Poll<Result<(usize, bool), io::Error>> =
+                connection.poll_read_chunks_with_fin_id(stream_id, cx, &mut chunks);
+            match poll_read_h3_head_fast_step_chunks(
+                res,
+                &chunks,
                 (&mut read_buf, &mut read_pos),
                 &request_config,
                 (ctx.get_mut_request(), target, recycled_headers),
@@ -1436,9 +1431,10 @@ pub(crate) async fn h3_request_task_with_slot(
         Some(Ok(None)) => Ok(None),
         Some(Err(error)) => Err(error),
         Some(Ok(Some((meta, false)))) => {
+            let mut recv_stream: H3QuicRecvStream = connection.recv_stream(stream_id);
             Box::pin(read_h3_request_slow(
                 connection,
-                &mut send_stream,
+                stream_id,
                 &mut recv_stream,
                 (&mut read_buf, &mut read_pos),
                 &request_config,
@@ -1448,9 +1444,10 @@ pub(crate) async fn h3_request_task_with_slot(
             .await
         }
         None => {
+            let mut recv_stream: H3QuicRecvStream = connection.recv_stream(stream_id);
             Box::pin(read_h3_request_slow(
                 connection,
-                &mut send_stream,
+                stream_id,
                 &mut recv_stream,
                 (&mut read_buf, &mut read_pos),
                 &request_config,
@@ -1474,13 +1471,13 @@ pub(crate) async fn h3_request_task_with_slot(
             if let Some(declared) = meta.declared_content_length
                 && slot.ctx.get_request().get_body().len() != declared
             {
-                let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
+                connection.stop_recv_id(stream_id, VarInt::from_u32(H3_NO_ERROR));
                 slot.target.clear();
                 Box::pin(h3_fail_request(
-                    server,
-                    request_config,
+                    shared,
                     peers,
-                    send_stream,
+                    connection,
+                    stream_id,
                     &mut slot,
                     HttpVersion::Http3,
                     RequestError::Request(CONTENT_LENGTH_MISMATCH.to_owned()),
@@ -1497,13 +1494,13 @@ pub(crate) async fn h3_request_task_with_slot(
             return slot;
         }
         Err(error) => {
-            let _: Result<(), _> = recv_stream.stop(VarInt::from_u32(H3_NO_ERROR));
+            connection.stop_recv_id(stream_id, VarInt::from_u32(H3_NO_ERROR));
             slot.target.clear();
             Box::pin(h3_fail_request(
-                server,
-                request_config,
+                shared,
                 peers,
-                send_stream,
+                connection,
+                stream_id,
                 &mut slot,
                 HttpVersion::Http3,
                 error,
@@ -1521,9 +1518,10 @@ pub(crate) async fn h3_request_task_with_slot(
         wire_slab,
         ..
     } = &mut *slot;
-    let stream: &mut Stream = H3StreamGuard::bind_slot_with_slab(
+    let stream: &mut Stream = H3StreamGuard::bind_slot_id_with_slab(
         stream_slot,
-        send_stream,
+        connection,
+        stream_id,
         peers,
         request_config,
         meta.is_head,
@@ -1546,9 +1544,9 @@ pub(crate) async fn h3_request_task_with_slot(
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `&mut SendStream` - The QUIC send stream for optional `100 Continue` emission.
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `StreamId` - Bidirectional request stream identifier for optional `100 Continue` emission.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `(&mut Option<Vec<u8>>, &mut usize)` - Optional pooled leftover buffer and its read cursor.
 /// - `&RequestConfig` - Security limits and read timeout configuration.
 /// - `Option<H3DecodedRequestMeta>` - Already-decoded head metadata when only the body remains.
@@ -1559,9 +1557,9 @@ pub(crate) async fn h3_request_task_with_slot(
 /// - `Result<Option<H3DecodedRequestMeta>, RequestError>` - Decoded head metadata, `None` on idle EOF, or error.
 #[cold]
 async fn read_h3_request_slow(
-    connection: &Connection,
-    send_stream: &mut SendStream,
-    recv_stream: &mut RecvStream,
+    connection: &H3QuicConn,
+    stream_id: StreamId,
+    recv_stream: &mut H3QuicRecvStream,
     read_state: (&mut Option<Vec<u8>>, &mut usize),
     request_config: &RequestConfig,
     initial_meta: Option<H3DecodedRequestMeta>,
@@ -1602,7 +1600,7 @@ async fn read_h3_request_slow(
         };
         read_h3_remaining_body(
             connection,
-            send_stream,
+            stream_id,
             recv_stream,
             (read_buf, read_pos),
             max_body_size,
@@ -1632,9 +1630,9 @@ async fn read_h3_request_slow(
 ///
 /// # Arguments
 ///
-/// - `&Connection` - The owning QUIC connection closed on connection-level frame violations.
-/// - `&mut SendStream` - The QUIC send stream for optional `100 Continue` emission.
-/// - `&mut RecvStream` - The QUIC receive stream.
+/// - `&H3QuicConn` - The owning QUIC connection closed on connection-level frame violations.
+/// - `StreamId` - Bidirectional stream identifier for optional `100 Continue` emission.
+/// - `&mut H3QuicRecvStream` - The QUIC receive stream.
 /// - `(&mut Option<Vec<u8>>, &mut usize)` - Optional pooled leftover buffer and its read cursor.
 /// - `usize` - Maximum permitted body length.
 /// - `H3DecodedRequestMeta` - Decoded request framing metadata.
@@ -1645,9 +1643,9 @@ async fn read_h3_request_slow(
 /// - `Result<(), RequestError>` - `Ok(())` once the body completes cleanly.
 #[cold]
 async fn read_h3_remaining_body(
-    connection: &Connection,
-    send_stream: &mut SendStream,
-    recv_stream: &mut RecvStream,
+    connection: &H3QuicConn,
+    stream_id: StreamId,
+    recv_stream: &mut H3QuicRecvStream,
     read_state: (&mut Option<Vec<u8>>, &mut usize),
     max_body_size: usize,
     meta: H3DecodedRequestMeta,
@@ -1661,16 +1659,18 @@ async fn read_h3_remaining_body(
         body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
     }
     if meta.expect_continue {
+        let mut send_stream: H3QuicSendStream = connection.send_stream(stream_id);
+        send_stream.finished = true;
         send_stream
             .write_all(H3_CONTINUE_FRAME)
             .await
-            .map_err(|error: WriteError| RequestError::Request(error.to_string()))?;
+            .map_err(|error: io::Error| RequestError::Request(error.to_string()))?;
     }
     if read_buf.is_none()
         && !meta.expect_continue
         && matches!(meta.declared_content_length, None | Some(0))
     {
-        match recv_stream.read_chunk(H3_READ_CHUNK_SIZE, true).await {
+        match recv_stream.read_chunk(H3_READ_CHUNK_SIZE).await {
             Ok(None) => return Ok(()),
             Ok(Some(chunk)) => {
                 let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
@@ -1697,23 +1697,25 @@ async fn read_h3_remaining_body(
 ///
 /// # Arguments
 ///
-/// - `&Server` - The server owning the request error hooks.
-/// - `RequestConfig` - The parsing limits and read timeout.
+/// - `&ConnectionShared` - Shared server state, compiled pipeline, and request limits.
 /// - `StreamPeers` - The connection's socket addresses.
-/// - `SendStream` - The QUIC send stream for the error response.
+/// - `&H3QuicConn` - The owning QUIC connection.
+/// - `StreamId` - Bidirectional stream identifier for the error response.
 /// - `&mut H3ReusableSlot` - Reusable slot carrying context and stream storage.
 /// - `HttpVersion` - The real protocol version to stamp on the error context.
 /// - `RequestError` - The failure that stopped the request.
 #[cold]
 pub(crate) async fn h3_fail_request(
-    server: &Server,
-    request_config: RequestConfig,
+    shared: &ConnectionShared,
     peers: StreamPeers,
-    send_stream: SendStream,
+    connection: &H3QuicConn,
+    stream_id: StreamId,
     slot: &mut H3ReusableSlot,
     version: HttpVersion,
     error: RequestError,
 ) {
+    let server: &Server = &shared.server;
+    let request_config: RequestConfig = shared.request_config;
     let H3ReusableSlot {
         ctx,
         stream: stream_slot,
@@ -1724,9 +1726,10 @@ pub(crate) async fn h3_fail_request(
     ctx.get_mut_response().reset().set_version(version.clone());
     ctx.clear_route_params();
     ctx.reset_request_attributes();
-    let stream: &mut Stream = H3StreamGuard::bind_slot_with_slab(
+    let stream: &mut Stream = H3StreamGuard::bind_slot_id_with_slab(
         stream_slot,
-        send_stream,
+        connection,
+        stream_id,
         peers,
         request_config,
         false,

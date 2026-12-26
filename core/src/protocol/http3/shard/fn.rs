@@ -22,12 +22,11 @@ fn build_quic_transport_config() -> Arc<TransportConfig> {
     Arc::new(transport)
 }
 
-/// Binds one exclusive OS UDP socket and creates a direct high-throughput QUIC [`Endpoint`].
+/// Binds one exclusive OS UDP socket and creates a direct high-throughput `quinn-proto` [`H3QuicEndpoint`].
 ///
 /// Binding directly to the OS UDP socket preserves exclusive port ownership (never `SO_REUSEPORT`),
-/// enables native OS UDP GRO/GSO batching straight into Quinn's endpoint driver, and avoids
-/// intermediate dispatcher thread hops and double packet copies while per-connection QUIC
-/// drivers execute concurrently across all Tokio worker threads.
+/// enables native OS UDP GRO/GSO batching via `quinn-udp`, and drives `quinn-proto` directly
+/// without intermediate `quinn` task hops, mutex locks, or per-datagram `BytesMut` allocations.
 ///
 /// # Arguments
 ///
@@ -53,21 +52,35 @@ pub(crate) fn create_quic_endpoint_set(
     socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
     socket.set_nonblocking(true).map_err(ServerError::from)?;
     let std_udp: net::UdpSocket = net::UdpSocket::from(socket);
+    let local_addr: SocketAddr = std_udp.local_addr().map_err(ServerError::from)?;
+    let udp_state: UdpSocketState =
+        UdpSocketState::new((&std_udp).into()).map_err(ServerError::from)?;
+    let max_gso: usize = udp_state.max_gso_segments().clamp(1, 10);
+    let allow_mtud: bool = !udp_state.may_fragment();
+    let tokio_udp: UdpSocket = UdpSocket::from_std(std_udp).map_err(ServerError::from)?;
     let mut endpoint_config: EndpointConfig = EndpointConfig::default();
     endpoint_config.grease_quic_bit(false);
+    let _: Result<&mut EndpointConfig, _> =
+        endpoint_config.max_udp_payload_size(H3_ENDPOINT_MAX_UDP_PAYLOAD);
+    let mut server_config: quinn_proto::ServerConfig =
+        quinn_proto::ServerConfig::with_crypto(quic_config);
+    server_config.transport_config(transport_config);
     let endpoint: Endpoint = Endpoint::new(
-        endpoint_config,
-        Some(
-            quinn::ServerConfig::with_crypto(quic_config)
-                .transport_config(transport_config)
-                .clone(),
-        ),
-        std_udp,
-        Arc::new(TokioRuntime),
-    )
-    .map_err(ServerError::from)?;
+        Arc::new(endpoint_config),
+        Some(Arc::new(server_config)),
+        allow_mtud,
+        None,
+    );
     Ok(QuicEndpointSet {
-        endpoints: vec![endpoint],
+        endpoints: vec![H3QuicEndpoint {
+            udp: Arc::new(H3SharedUdp {
+                socket: tokio_udp,
+                udp_state,
+                local_addr,
+                max_gso,
+            }),
+            endpoint,
+        }],
         dispatcher: None,
         dispatcher_stop: None,
     })
