@@ -1725,4 +1725,40 @@ fn qpack_static_root_path_and_cached_authority_fast_paths() {
         )
         .is_ok()
     );
+    let blk_overlong_indexed_and_lit: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's',
+        b't', 0xFF, 0x89, 0x00, 0x5F, 0x8E, 0x00, 0x03, b'*', b'/', b'*',
+    ];
+    assert!(
+        decode_qpack_request_cached(
+            &blk_overlong_indexed_and_lit,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_ok()
+    );
+    let blk_trunc_indexed_prefix: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1, 0xFF];
+    assert!(
+        decode_qpack_request_cached(
+            &blk_trunc_indexed_prefix,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_err()
+    );
+    let blk_trunc_lit_prefix: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x5F];
+    assert!(
+        decode_qpack_request_cached(
+            &blk_trunc_lit_prefix,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+        )
+        .is_err()
+    );
 }

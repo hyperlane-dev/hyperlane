@@ -145,6 +145,11 @@ where
     let name_idx: usize = if low < max_low {
         *pos += 1;
         usize::from(low)
+    } else if let Some(&next) = payload.get(*pos + 1)
+        && next < 0x80
+    {
+        *pos += 2;
+        usize::from(max_low) + usize::from(next)
     } else {
         let (name_idx_u64, name_int_len): (u64, usize) =
             decode_prefix_int(&payload[*pos..], prefix_bits)
