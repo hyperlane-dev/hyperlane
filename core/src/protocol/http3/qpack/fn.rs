@@ -118,7 +118,7 @@ pub(super) fn decode_huffman(input: &[u8], out: &mut Vec<u8>) -> Result<(), Requ
 /// # Returns
 ///
 /// - `Result<(), RequestError>` - `Ok(())` on valid Huffman input, or bad request.
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn decode_huffman_with_tables(
     input: &[u8],
     out: &mut Vec<u8>,
@@ -133,6 +133,7 @@ pub(crate) fn decode_huffman_with_tables(
     if out.capacity() < max_out {
         out.reserve(max_out);
     }
+    let root: &[u16; 256] = &tables[0];
     let dst: *mut u8 = out.as_mut_ptr();
     let mut out_len: usize = 0;
     let mut bits: u64 = 0;
@@ -140,19 +141,23 @@ pub(crate) fn decode_huffman_with_tables(
     let mut pos: usize = 0;
     let mut table_idx: usize = 0;
     loop {
-        if avail == 0 && pos + 8 <= input_len {
-            bits = u64::from_be_bytes([
-                input[pos],
-                input[pos + 1],
-                input[pos + 2],
-                input[pos + 3],
-                input[pos + 4],
-                input[pos + 5],
-                input[pos + 6],
-                input[pos + 7],
-            ]);
-            avail = 64;
-            pos += 8;
+        if avail <= 32 && pos + 4 <= input_len {
+            let word: u32 =
+                u32::from_be_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+            bits |= u64::from(word) << (32 - avail);
+            avail += 32;
+            pos += 4;
+            if avail <= 32 && pos + 4 <= input_len {
+                let word2: u32 = u32::from_be_bytes([
+                    input[pos],
+                    input[pos + 1],
+                    input[pos + 2],
+                    input[pos + 3],
+                ]);
+                bits |= u64::from(word2) << (32 - avail);
+                avail += 32;
+                pos += 4;
+            }
         } else {
             while avail <= 56 && pos < input_len {
                 bits |= (input[pos] as u64) << (56 - avail);
@@ -160,14 +165,42 @@ pub(crate) fn decode_huffman_with_tables(
                 pos += 1;
             }
         }
+        if table_idx == 0 {
+            while avail >= 16 {
+                let e0: u16 = root[(bits >> 56) as usize];
+                if (e0 & HUFFMAN_BRANCH_FLAG) != 0 {
+                    break;
+                }
+                let c0: u32 = (e0 >> 8) as u32;
+                // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len < max_out <= out.capacity()`.
+                unsafe {
+                    ptr::write(dst.add(out_len), e0 as u8);
+                }
+                out_len += 1;
+                bits <<= c0;
+                avail -= c0;
+                let e1: u16 = root[(bits >> 56) as usize];
+                if (e1 & HUFFMAN_BRANCH_FLAG) != 0 {
+                    break;
+                }
+                let c1: u32 = (e1 >> 8) as u32;
+                // SAFETY: Shortest RFC 7541 Huffman code is 5 bits, so `out_len < max_out <= out.capacity()`.
+                unsafe {
+                    ptr::write(dst.add(out_len), e1 as u8);
+                }
+                out_len += 1;
+                bits <<= c1;
+                avail -= c1;
+            }
+            if avail < 16 && pos < input_len {
+                continue;
+            }
+        }
         if avail == 0 {
             break;
         }
         let lookup: usize = (bits >> 56) as usize;
         let entry: u16 = tables[table_idx][lookup];
-        if entry == HUFFMAN_INVALID {
-            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-        }
         if (entry & HUFFMAN_BRANCH_FLAG) == 0 {
             let consumed: u32 = (entry >> 8) as u32;
             if consumed > avail {
@@ -193,6 +226,9 @@ pub(crate) fn decode_huffman_with_tables(
             avail -= consumed;
             table_idx = 0;
         } else {
+            if entry == HUFFMAN_INVALID {
+                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
             if avail < 8 {
                 if table_idx != 0 {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
@@ -634,6 +670,7 @@ pub(crate) fn decode_qpack_request_cached(
     let max_key_size: usize = config.get_max_header_key_size();
     let max_val_size: usize = config.get_max_header_value_size();
     let max_body_size: usize = config.get_max_body_size();
+    let has_header_limits: bool = (max_header_count & max_key_size & max_val_size) != usize::MAX;
     let mut method: Option<Method> = None;
     let mut scheme: Option<&str> = None;
     let mut scheme_owned: Option<String> = None;
@@ -902,26 +939,22 @@ pub(crate) fn decode_qpack_request_cached(
             }
             seen_regular_header = true;
             header_count += 1;
-            if max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
-                && header_count > max_header_count
-            {
-                return Err(RequestError::TooManyHeaders(
-                    HttpStatus::RequestHeaderFieldsTooLarge,
-                ));
-            }
-            if max_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
-                && name_slice.len() > max_key_size
-            {
-                return Err(RequestError::HeaderKeyTooLong(
-                    HttpStatus::RequestHeaderFieldsTooLarge,
-                ));
-            }
-            if max_val_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
-                && val_slice.len() > max_val_size
-            {
-                return Err(RequestError::HeaderValueTooLong(
-                    HttpStatus::RequestHeaderFieldsTooLarge,
-                ));
+            if has_header_limits {
+                if header_count > max_header_count {
+                    return Err(RequestError::TooManyHeaders(
+                        HttpStatus::RequestHeaderFieldsTooLarge,
+                    ));
+                }
+                if name_slice.len() > max_key_size {
+                    return Err(RequestError::HeaderKeyTooLong(
+                        HttpStatus::RequestHeaderFieldsTooLarge,
+                    ));
+                }
+                if val_slice.len() > max_val_size {
+                    return Err(RequestError::HeaderValueTooLong(
+                        HttpStatus::RequestHeaderFieldsTooLarge,
+                    ));
+                }
             }
             if !skip_special_check {
                 match name_slice.len() {

@@ -540,6 +540,20 @@ fn hpack_dynamic_table_and_request_codec_full_coverage() {
             _
         )))
     ));
+    let blk_huf_name_bad_val: Vec<u8> = vec![
+        0x82, 0x87, 0x84, 0x00, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf, 0x05, b'a',
+    ];
+    assert!(matches!(
+        decode_hpack_request(
+            &blk_huf_name_bad_val,
+            &cfg,
+            4096,
+            &mut t_req,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth
+        ),
+        Err(HpackDecodeError::Compression)
+    ));
     let mut blk_big_cl: Vec<u8> = vec![0x82, 0x87, 0x84];
     encode_hpack_lit_raw(&mut blk_big_cl, "content-length", "10", false);
     let mut tight_cl: RequestConfig = RequestConfig::default();

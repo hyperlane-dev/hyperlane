@@ -58,6 +58,8 @@ pub(super) struct HpackFieldAcc<'a, 'b> {
     pub(super) max_val_size: usize,
     /// Maximum allowed request body size.
     pub(super) max_body_size: usize,
+    /// Whether any non-default header count, key size, or value size limit is active.
+    pub(super) has_header_limits: bool,
     /// Running RFC 7541 header list byte total.
     pub(super) total_list_size: usize,
     /// Parsed `:method` pseudo-header.
