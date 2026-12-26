@@ -1,0 +1,22 @@
+[package]
+name = "hyperlane-plugin-surrogate-control"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path W3C Edge Architecture Surrogate-Control, Surrogate-Capability, Fastly/Varnish Surrogate-Key, Cache-Tag, and RFC 9213 CDN-Cache-Control middleware plugin for Hyperlane with precompiled frozen headers, CDN/browser TTL split, 16-byte NEON/SSE2 (+ 8-byte SWAR) token and tag sanitization, longest-prefix segment-bounded path rules, downstream edge stripping, zero-future synchronous fast paths, and 32-stripe atomic telemetry."""
+keywords = ["http", "cdn", "surrogate-control", "surrogate-key", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

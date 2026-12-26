@@ -550,6 +550,7 @@ jobs:
             "hyperlane-plugin-signing"
             "hyperlane-plugin-sse"
             "hyperlane-plugin-static-files"
+            "hyperlane-plugin-surrogate-control"
             "hyperlane-plugin-tenant"
             "hyperlane-plugin-timeout"
             "hyperlane-plugin-tracing"
