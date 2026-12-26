@@ -74,6 +74,7 @@ pub(crate) const HTTP_QUOTED_FIELD_ESCAPE: u8 = b'\\';
 pub(crate) const PSEUDO_HEADER_PREFIX: &str = ":";
 
 /// The character separating the path from the query in a request target.
+#[cfg(test)]
 pub(crate) const QUESTION_MARK: char = '?';
 
 /// The header naming the trailers section of a message.
@@ -107,80 +108,14 @@ pub(crate) const UNSUPPORTED_TRANSFER_ENCODING: &str =
 /// Static `text/html; charset=utf-8` media type for zero-allocation protocol header reuse.
 pub(crate) const STATIC_CT_HTML_UTF8: &str = "text/html; charset=utf-8";
 
-/// Static `text/plain` media type for zero-allocation protocol header reuse.
-pub(crate) const STATIC_CT_PLAIN: &str = "text/plain";
-
-/// Static `text/plain; charset=utf-8` media type for zero-allocation protocol header reuse.
-pub(crate) const STATIC_CT_PLAIN_UTF8: &str = "text/plain; charset=utf-8";
-
-/// Static `application/json` media type for zero-allocation protocol header reuse.
-pub(crate) const STATIC_CT_JSON: &str = "application/json";
-
-/// Static `application/grpc` media type for zero-allocation protocol header reuse.
-pub(crate) const STATIC_CT_GRPC: &str = "application/grpc";
-
-/// Static `application/problem+json; charset=utf-8` media type for zero-allocation protocol header reuse.
-pub(crate) const STATIC_CT_PROBLEM_JSON_UTF8: &str = "application/problem+json; charset=utf-8";
-
-/// Static `grpc-status` header name for zero-allocation gRPC protocol fast path.
-pub(crate) const STATIC_GRPC_STATUS_HEADER: &str = "grpc-status";
-
-/// Static `"0"` gRPC OK status value for zero-allocation gRPC protocol fast path.
-pub(crate) const STATIC_GRPC_STATUS_OK: &str = "0";
-
-/// Static lowercase `x-content-type-options` header name for zero-allocation H2 encoding.
+/// Static lowercase `x-content-type-options` header name for zero-allocation protocol encoding.
 pub(crate) const STATIC_HDR_X_CONTENT_TYPE_OPTIONS: &str = "x-content-type-options";
 
-/// Static lowercase `x-frame-options` header name for zero-allocation H2 encoding.
+/// Static lowercase `x-frame-options` header name for zero-allocation protocol encoding.
 pub(crate) const STATIC_HDR_X_FRAME_OPTIONS: &str = "x-frame-options";
 
-/// Static lowercase `strict-transport-security` header name for zero-allocation H2 encoding.
+/// Static lowercase `strict-transport-security` header name for zero-allocation protocol encoding.
 pub(crate) const STATIC_HDR_HSTS: &str = "strict-transport-security";
-
-/// Static lowercase `x-request-id` header name for zero-allocation H2 encoding.
-pub(crate) const STATIC_HDR_X_REQUEST_ID: &str = "x-request-id";
-
-/// Static lowercase `x-cache` header name for zero-allocation H2 encoding.
-pub(crate) const STATIC_HDR_X_CACHE: &str = "x-cache";
-
-/// Static `nosniff` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_NOSNIFF: &str = "nosniff";
-
-/// Static `*` wildcard header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_WILDCARD: &str = "*";
-
-/// Static `no-cache` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_NO_CACHE: &str = "no-cache";
-
-/// Static `no-store` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_NO_STORE: &str = "no-store";
-
-/// Static `max-age=0` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_MAX_AGE_0: &str = "max-age=0";
-
-/// Static `accept-encoding` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_ACCEPT_ENCODING: &str = "accept-encoding";
-
-/// Static `origin` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_ORIGIN: &str = "origin";
-
-/// Static `bytes` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_BYTES: &str = "bytes";
-
-/// Static `deny` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_DENY: &str = "deny";
-
-/// Static `sameorigin` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_SAMEORIGIN: &str = "sameorigin";
-
-/// Static `br` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_BR: &str = "br";
-
-/// Static `gzip` header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_GZIP: &str = "gzip";
-
-/// Static `hyperlane` server header value for zero-allocation H2 encoding.
-pub(crate) const STATIC_VAL_HYPERLANE: &str = "hyperlane";
 
 /// The reason returned when a status line carries no code the protocol allows.
 pub(crate) const INVALID_RESPONSE_STATUS: &str = "response head has an unusable status code";
@@ -226,29 +161,6 @@ pub(crate) const FAST_PROTOCOL_H2_GRPC_PREFIX: &[u8] =
 /// Double-CRLF terminator closing fast-path gRPC response heads.
 pub(crate) const FAST_PROTOCOL_GRPC_SUFFIX: &[u8] = b"\r\n\r\n";
 
-/// Static decimal strings for small content lengths (`0..=256`) avoiding `HeaderValue` heap allocation.
-pub(crate) const STATIC_CONTENT_LENGTHS: [&str; 257] = [
-    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
-    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
-    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
-    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
-    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
-    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
-    "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110",
-    "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123",
-    "124", "125", "126", "127", "128", "129", "130", "131", "132", "133", "134", "135", "136",
-    "137", "138", "139", "140", "141", "142", "143", "144", "145", "146", "147", "148", "149",
-    "150", "151", "152", "153", "154", "155", "156", "157", "158", "159", "160", "161", "162",
-    "163", "164", "165", "166", "167", "168", "169", "170", "171", "172", "173", "174", "175",
-    "176", "177", "178", "179", "180", "181", "182", "183", "184", "185", "186", "187", "188",
-    "189", "190", "191", "192", "193", "194", "195", "196", "197", "198", "199", "200", "201",
-    "202", "203", "204", "205", "206", "207", "208", "209", "210", "211", "212", "213", "214",
-    "215", "216", "217", "218", "219", "220", "221", "222", "223", "224", "225", "226", "227",
-    "228", "229", "230", "231", "232", "233", "234", "235", "236", "237", "238", "239", "240",
-    "241", "242", "243", "244", "245", "246", "247", "248", "249", "250", "251", "252", "253",
-    "254", "255", "256",
-];
-
 /// The bare line feed byte.
 pub(crate) const LF_U8: u8 = b'\n';
 
@@ -265,6 +177,7 @@ pub(crate) const HTTP_VERSION_PREFIX: &str = "HTTP/";
 pub(crate) const COMMA_STR: &str = ",";
 
 /// The line feed character used when trimming a head line.
+#[cfg(test)]
 pub(crate) const LF_CHAR: char = '\n';
 
 /// The reason returned when a response head carries no version line.

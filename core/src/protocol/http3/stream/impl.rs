@@ -944,54 +944,94 @@ impl Transport for H3DirectTransport {
         }
         let req_is_head: bool = state.is_head;
         let body_slice: &[u8] = response.get_body().as_slice();
-        if response.get_headers().is_empty()
-            && response.get_status_code() == HttpStatus::Ok.code()
+        let fast_ct_byte: Option<u8> = if response.get_status_code() == HttpStatus::Ok.code()
             && !is_head_call
             && body_slice.len() < H3_VECTORED_BODY_THRESHOLD
         {
-            let body_len: usize = body_slice.len();
-            let mut digits_buf: [u8; B_20] = [0; B_20];
-            let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
-            let block_len: usize = if body_len == 0 { 5 } else { 6 + digits.len() };
-            let mut hdr: [u8; 40] = [0; 40];
-            hdr[0] = H3_FRAME_HEADERS as u8;
-            hdr[1] = block_len as u8;
-            hdr[2] = 0x00;
-            hdr[3] = 0x00;
-            hdr[4] = 0xC0 | 25;
-            let mut hdr_len: usize;
-            if body_len == 0 {
-                hdr[5] = 0xC4;
-                hdr[6] = 0xF4;
-                hdr_len = 7;
+            let resp_headers: &ResponseHeaders = response.get_headers();
+            if resp_headers.is_empty() {
+                Some(QPACK_STATIC_CT_HTML)
+            } else if resp_headers.len() == 1 {
+                resp_headers
+                    .iter()
+                    .next()
+                    .and_then(|(name, vals): (&String, &VecDeque<String>)| {
+                        if name.len() == 12
+                            && name.eq_ignore_ascii_case(CONTENT_TYPE)
+                            && vals.len() == 1
+                        {
+                            match vals[0].trim().as_bytes() {
+                                QPACK_CONTENT_TYPE_HTML => Some(QPACK_STATIC_CT_HTML),
+                                QPACK_CONTENT_TYPE_PLAIN => Some(QPACK_STATIC_CT_PLAIN),
+                                QPACK_CONTENT_TYPE_PLAIN_UTF8 => Some(QPACK_STATIC_CT_PLAIN_UTF8),
+                                QPACK_CONTENT_TYPE_JSON => Some(QPACK_STATIC_CT_JSON),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
             } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ct_byte) = fast_ct_byte {
+            let body_len: usize = body_slice.len();
+            let chunk: Bytes = if body_len == 0 {
+                let static_frame: &'static [u8] = match ct_byte {
+                    QPACK_STATIC_CT_HTML => H3_STATIC_200_ZERO_HTML,
+                    QPACK_STATIC_CT_PLAIN => H3_STATIC_200_ZERO_PLAIN,
+                    QPACK_STATIC_CT_JSON => H3_STATIC_200_ZERO_JSON,
+                    _ => &[
+                        0x01,
+                        0x05,
+                        0x00,
+                        0x00,
+                        0xD9,
+                        0xC4,
+                        QPACK_STATIC_CT_PLAIN_UTF8,
+                    ],
+                };
+                Bytes::from_static(static_frame)
+            } else {
+                let mut digits_buf: [u8; B_20] = [0; B_20];
+                let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
+                let block_len: usize = 6 + digits.len();
+                let mut hdr: [u8; 40] = [0; 40];
+                hdr[0] = H3_FRAME_HEADERS as u8;
+                hdr[1] = block_len as u8;
+                hdr[2] = 0x00;
+                hdr[3] = 0x00;
+                hdr[4] = 0xC0 | 25;
                 hdr[5] = 0x50 | 4;
                 hdr[6] = digits.len() as u8;
                 hdr[7..7 + digits.len()].copy_from_slice(digits);
-                hdr_len = 7 + digits.len();
-                hdr[hdr_len] = 0xC0 | 52;
+                let mut hdr_len: usize = 7 + digits.len();
+                hdr[hdr_len] = ct_byte;
                 hdr_len += 1;
-            }
-            let emit_body: bool = !req_is_head && body_len > 0;
-            if emit_body {
-                let mut varint_buf: [u8; 8] = [0; 8];
-                let varint_len: usize = encode_varint_stack(body_len as u64, &mut varint_buf);
-                hdr[hdr_len] = H3_FRAME_DATA as u8;
-                hdr_len += 1;
-                hdr[hdr_len..hdr_len + varint_len].copy_from_slice(&varint_buf[..varint_len]);
-                hdr_len += varint_len;
-            }
-            let total_wire: usize = hdr_len + if emit_body { body_len } else { 0 };
-            let slab: &mut BytesMut = state.get_mut_wire_slab();
-            if slab.capacity() < total_wire {
-                slab.reserve(H3_WIRE_SLAB_CAPACITY);
-            }
-            slab.extend_from_slice(&hdr[..hdr_len]);
-            if emit_body {
-                slab.extend_from_slice(body_slice);
-            }
-            let chunk: Bytes = slab.split().freeze();
-            if emit_body {
+                let emit_body: bool = !req_is_head;
+                if emit_body {
+                    let mut varint_buf: [u8; 8] = [0; 8];
+                    let varint_len: usize = encode_varint_stack(body_len as u64, &mut varint_buf);
+                    hdr[hdr_len] = H3_FRAME_DATA as u8;
+                    hdr_len += 1;
+                    hdr[hdr_len..hdr_len + varint_len].copy_from_slice(&varint_buf[..varint_len]);
+                    hdr_len += varint_len;
+                }
+                let total_wire: usize = hdr_len + if emit_body { body_len } else { 0 };
+                let slab: &mut BytesMut = state.get_mut_wire_slab();
+                if slab.capacity() < total_wire {
+                    slab.reserve(H3_WIRE_SLAB_CAPACITY);
+                }
+                slab.extend_from_slice(&hdr[..hdr_len]);
+                if emit_body {
+                    slab.extend_from_slice(body_slice);
+                }
+                slab.split().freeze()
+            };
+            if !req_is_head && body_len > 0 {
                 state.body_len = body_len;
             }
             state.announced_len = if req_is_head { None } else { Some(body_len) };

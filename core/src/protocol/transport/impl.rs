@@ -481,9 +481,13 @@ where
                         let direct: usize = payload.len().min(buffer.remaining());
                         buffer.put_slice(&payload[..direct]);
                         if direct < payload.len() {
+                            *plain_buf = take_tls_buffer_empty();
                             plain_buf.extend_from_slice(&payload[direct..]);
                         }
                     } else {
+                        if plain_buf.capacity() == 0 {
+                            *plain_buf = take_tls_buffer_empty();
+                        }
                         plain_buf.extend_from_slice(payload);
                     }
                 }
@@ -547,9 +551,13 @@ impl<T> Drop for TlsTransport<T> {
     /// Recycles the incoming and outgoing TLS record buffers.
     fn drop(&mut self) {
         let Self {
-            in_buf, out_buf, ..
+            in_buf,
+            plain_buf,
+            out_buf,
+            ..
         } = self;
         return_tls_buffer(mem::take(in_buf));
+        return_tls_buffer(mem::take(plain_buf));
         return_tls_buffer(mem::take(out_buf));
     }
 }
@@ -624,7 +632,7 @@ where
                 buffer.put_slice(&plain_buf[*plain_pos..*plain_pos + take]);
                 *plain_pos += take;
                 if *plain_pos >= plain_buf.len() {
-                    *plain_buf = Vec::new();
+                    return_tls_buffer(mem::take(plain_buf));
                     *plain_pos = 0;
                 }
                 return Poll::Ready(Ok(()));

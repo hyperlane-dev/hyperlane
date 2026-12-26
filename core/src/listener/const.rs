@@ -51,12 +51,6 @@ pub(crate) const H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 /// Maximum concurrent HTTP/2 streams advertised per connection.
 pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 1024;
 
-/// Maximum concurrent reset streams tracked by the HTTP/2 server (mitigates Rapid Reset).
-pub(crate) const H2_MAX_CONCURRENT_RESET_STREAMS: usize = 64;
-
-/// Maximum pending accept reset streams before HTTP/2 tears down the connection.
-pub(crate) const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 64;
-
 /// Minimum HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE` floor so framework error hooks still fire.
 pub(crate) const H2_MIN_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 

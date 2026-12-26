@@ -3089,6 +3089,155 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
         p_cl_ep.close(VarInt::from_u32(0), b"done");
         p_srv_ep.close(VarInt::from_u32(0), b"done");
     }
+    {
+        let waker: &'static Waker = Waker::noop();
+        let mut cx: task::Context<'_> = task::Context::from_waker(waker);
+        let (f_srv_ep, f_srv_conn, f_cl_ep, f_cl_conn): (
+            Endpoint,
+            Connection,
+            Endpoint,
+            Connection,
+        ) = make_quic_pair(65_536).await;
+        for (ct_opt, body_bytes) in [
+            (None, &b""[..]),
+            (Some("text/html; charset=utf-8"), &b""[..]),
+            (Some("text/plain"), &b""[..]),
+            (Some("text/plain;charset=utf-8"), &b""[..]),
+            (Some("application/json"), &b""[..]),
+            (Some("text/plain"), &b"ok"[..]),
+            (Some("text/plain;charset=utf-8"), &b"ok"[..]),
+            (Some("application/json"), &b"{}"[..]),
+            (Some("application/octet-stream"), &b"x"[..]),
+        ] {
+            let (ss_f, _cr_f): (SendStream, RecvStream) = open_pair(&f_cl_conn, &f_srv_conn).await;
+            let mut tr_f: H3DirectTransport = H3DirectTransport::new(
+                peers,
+                H3DirectState {
+                    send_stream: Some(ss_f),
+                    pending_wire: Vec::new(),
+                    pending_wire_offset: 0,
+                    pending_head: Vec::new(),
+                    head_sent: false,
+                    suppress_body: false,
+                    is_head: false,
+                    announced_len: None,
+                    body_len: 0,
+                    finished: false,
+                    failed: false,
+                    direct_inflight: false,
+                    direct_complete: false,
+                    pending_chunks: [Bytes::new(), Bytes::new()],
+                    pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                    wire_slab: BytesMut::new(),
+                },
+            );
+            let mut resp_f: Response = Response::default();
+            resp_f.set_status_code(HttpStatus::Ok.code());
+            if let Some(ct) = ct_opt {
+                resp_f.set_header(CONTENT_TYPE, ct);
+            }
+            resp_f.set_body(body_bytes);
+            assert!(matches!(
+                Pin::new(&mut tr_f).poll_write_response(&mut cx, &mut resp_f, false),
+                Some(Poll::Ready(Ok(())))
+            ));
+        }
+        let (ss_multi, _cr_multi): (SendStream, RecvStream) =
+            open_pair(&f_cl_conn, &f_srv_conn).await;
+        let mut tr_multi: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_multi),
+                pending_wire: Vec::new(),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_multi_ct: Response = Response::default();
+        resp_multi_ct.set_status_code(HttpStatus::Ok.code());
+        resp_multi_ct.get_mut_headers().insert(
+            CONTENT_TYPE.to_owned(),
+            VecDeque::from(vec!["text/plain".to_owned(), "application/json".to_owned()]),
+        );
+        assert!(matches!(
+            Pin::new(&mut tr_multi).poll_write_response(&mut cx, &mut resp_multi_ct, false),
+            Some(Poll::Ready(Ok(())))
+        ));
+        let (ss_other, _cr_other): (SendStream, RecvStream) =
+            open_pair(&f_cl_conn, &f_srv_conn).await;
+        let mut tr_other: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_other),
+                pending_wire: Vec::new(),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_other: Response = Response::default();
+        resp_other.set_status_code(HttpStatus::Ok.code());
+        resp_other.set_header("x-len-twelve", "v");
+        assert!(matches!(
+            Pin::new(&mut tr_other).poll_write_response(&mut cx, &mut resp_other, false),
+            Some(Poll::Ready(Ok(())))
+        ));
+        let (ss_two, _cr_two): (SendStream, RecvStream) = open_pair(&f_cl_conn, &f_srv_conn).await;
+        let mut tr_two: H3DirectTransport = H3DirectTransport::new(
+            peers,
+            H3DirectState {
+                send_stream: Some(ss_two),
+                pending_wire: Vec::new(),
+                pending_wire_offset: 0,
+                pending_head: Vec::new(),
+                head_sent: false,
+                suppress_body: false,
+                is_head: false,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                direct_complete: false,
+                pending_chunks: [Bytes::new(), Bytes::new()],
+                pending_chunks_start: H3_PENDING_CHUNKS_EMPTY,
+                wire_slab: BytesMut::new(),
+            },
+        );
+        let mut resp_two: Response = Response::default();
+        resp_two.set_status_code(HttpStatus::Ok.code());
+        resp_two.set_header("x-a", "1");
+        resp_two.set_header("x-b", "2");
+        assert!(matches!(
+            Pin::new(&mut tr_two).poll_write_response(&mut cx, &mut resp_two, false),
+            Some(Poll::Ready(Ok(())))
+        ));
+        f_cl_ep.close(VarInt::from_u32(0), b"done");
+        f_srv_ep.close(VarInt::from_u32(0), b"done");
+    }
     s_cl_ep.close(VarInt::from_u32(0), b"done");
     s_srv_ep.close(VarInt::from_u32(0), b"done");
 }

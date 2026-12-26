@@ -169,67 +169,6 @@ fn qpack_rejects_negative_base_and_malformed_request_targets() {
         0xFF, 0x01,
     ];
     assert!(decode_test_request(&lit_ge15_overflow).is_err());
-    let mut h2_parts_1: http::request::Parts = http::Request::builder()
-        .method(http::Method::GET)
-        .uri("https://localhost/")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    let mut h2_parts_2: http::request::Parts = http::Request::builder()
-        .method(http::Method::GET)
-        .uri("https://localhost/")
-        .header("expect", "100-continue")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    let mut h2_parts_3: http::request::Parts = http::Request::builder()
-        .method(http::Method::POST)
-        .uri("https://example.org/")
-        .header("expect", "100-continue")
-        .header("expect", "100-continue")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    let mut h2_auth: String = String::new();
-    assert!(
-        prepare_h2_request_with_pool(
-            &cfg_default,
-            &mut h2_parts_1,
-            false,
-            &mut cached_req,
-            &mut cached_target,
-            &mut cached_pool,
-            &mut h2_auth,
-        )
-        .is_ok()
-    );
-    assert!(
-        prepare_h2_request_with_pool(
-            &cfg_default,
-            &mut h2_parts_2,
-            false,
-            &mut cached_req,
-            &mut cached_target,
-            &mut cached_pool,
-            &mut h2_auth,
-        )
-        .is_ok()
-    );
-    assert!(
-        prepare_h2_request_with_pool(
-            &cfg_default,
-            &mut h2_parts_3,
-            true,
-            &mut cached_req,
-            &mut cached_target,
-            &mut cached_pool,
-            &mut h2_auth,
-        )
-        .is_ok()
-    );
     let invalid: [(usize, &str); 6] = [
         (0, "GE T"),
         (1, "1https"),
@@ -320,149 +259,7 @@ fn literal_block_any(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
 }
 
 #[test]
-fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
-    let mut parts_bad: Parts = http::Request::builder()
-        .uri("https://example.com/a?x=1")
-        .header("connection", "close")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    let mut req: Request = Request::default();
-    let mut target: String = String::new();
-    assert!(
-        prepare_h2_request(
-            &RequestConfig::default(),
-            &mut parts_bad,
-            false,
-            &mut req,
-            &mut target
-        )
-        .is_err()
-    );
-    let mut parts_te: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .header("te", "gzip")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(
-        prepare_h2_request(
-            &RequestConfig::default(),
-            &mut parts_te,
-            false,
-            &mut req,
-            &mut target
-        )
-        .is_err()
-    );
-    let mut parts_dup_cl: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .header("content-length", "5")
-        .header("content-length", "5")
-        .header("content-length", "5")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(
-        prepare_h2_request(
-            &RequestConfig::default(),
-            &mut parts_dup_cl,
-            true,
-            &mut req,
-            &mut target
-        )
-        .is_err()
-    );
-    let mut small_cfg: RequestConfig = RequestConfig::default();
-    small_cfg.set_max_body_size(4);
-    let mut parts_big_cl: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .header("content-length", "10")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(&small_cfg, &mut parts_big_cl, true, &mut req, &mut target),
-        Err(RequestError::ContentLengthTooLarge(_))
-    ));
-    let mut low_cfg: RequestConfig = RequestConfig::default();
-    low_cfg
-        .set_max_body_size(DEFAULT_LOW_SECURITY_MAX_BODY_SIZE)
-        .set_max_header_count(DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT)
-        .set_max_header_key_size(DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE)
-        .set_max_header_value_size(DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE)
-        .set_max_path_size(DEFAULT_LOW_SECURITY_MAX_PATH_SIZE);
-    let mut parts_low: Parts = http::Request::builder()
-        .uri("/only-path")
-        .header("te", "trailers")
-        .header("content-length", "10")
-        .header("host", "example.com")
-        .header("expect", "other-token")
-        .header("expect", "100-continue")
-        .header("expect", "100-continue")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    req.get_mut_querys()
-        .insert("old".to_owned(), VecDeque::from(vec!["1".to_owned()]));
-    let prep_low: H2PreparedRequest =
-        prepare_h2_request(&low_cfg, &mut parts_low, true, &mut req, &mut target).unwrap();
-    assert_eq!(prep_low.declared_content_length, Some(10));
-    assert!(prep_low.expect_continue);
-    assert!(prep_low.deferred_error.is_none());
-    assert_eq!(req.get_host(), "example.com");
-    let mut parts_no_host: Parts = http::Request::builder()
-        .uri("/plain")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    let prep_nh: H2PreparedRequest =
-        prepare_h2_request(&low_cfg, &mut parts_no_host, false, &mut req, &mut target).unwrap();
-    assert!(prep_nh.deferred_error.is_none());
-    assert!(req.get_host().is_empty());
-    let mut parts_bad_cl: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .header("content-length", "abc")
-        .header("content-length", "123")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(
-            &RequestConfig::default(),
-            &mut parts_bad_cl,
-            true,
-            &mut req,
-            &mut target
-        ),
-        Err(RequestError::InvalidContentLength(_))
-    ));
-    let mut parts_non_utf8_cl: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    parts_non_utf8_cl
-        .headers
-        .append(CONTENT_LENGTH, HeaderValue::from_bytes(b"\xff").unwrap());
-    assert!(matches!(
-        prepare_h2_request(
-            &RequestConfig::default(),
-            &mut parts_non_utf8_cl,
-            true,
-            &mut req,
-            &mut target
-        ),
-        Err(RequestError::InvalidContentLength(_))
-    ));
+fn request_codec_helpers_full_coverage() {
     let mut parts_non_utf8_host: Parts = http::Request::builder()
         .uri("/a")
         .body(())
@@ -475,21 +272,6 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
     parts_non_utf8_host
         .headers
         .append(HOST, HeaderValue::from_static("second.example"));
-    parts_non_utf8_host
-        .headers
-        .append("x-bin", HeaderValue::from_bytes(b"\xfe").unwrap());
-    let prep_bad_host: H2PreparedRequest = prepare_h2_request(
-        &RequestConfig::default(),
-        &mut parts_non_utf8_host,
-        false,
-        &mut req,
-        &mut target,
-    )
-    .unwrap();
-    assert!(matches!(
-        prep_bad_host.deferred_error,
-        Some(RequestError::InvalidUrlHost(_))
-    ));
     assert!(
         check_request_authority(&parts_non_utf8_host.headers, &parts_non_utf8_host.uri).is_err()
     );
@@ -498,159 +280,6 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
     let ok_uri: Uri = Uri::from_static("https://example.com/a");
     assert!(check_request_authority(&non_utf8_single_host, &ok_uri).is_err());
     assert!(check_request_authority(&HeaderMap::new(), &Uri::from_static("/rel")).is_ok());
-    let mut parts_single_bad_host: Parts = http::Request::builder()
-        .uri("/a")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    parts_single_bad_host
-        .headers
-        .append(HOST, HeaderValue::from_bytes(b"\xff").unwrap());
-    assert!(matches!(
-        prepare_h2_request(
-            &RequestConfig::default(),
-            &mut parts_single_bad_host,
-            false,
-            &mut req,
-            &mut target
-        )
-        .unwrap()
-        .deferred_error,
-        Some(RequestError::InvalidUrlHost(_))
-    ));
-    let mut tight: RequestConfig = RequestConfig::default();
-    tight
-        .set_max_header_count(1)
-        .set_max_header_key_size(4)
-        .set_max_header_value_size(4)
-        .set_max_path_size(5);
-    let mut parts_long_path: Parts = http::Request::builder()
-        .uri("https://example.com/too-long-path")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(&tight, &mut parts_long_path, false, &mut req, &mut target)
-            .unwrap()
-            .deferred_error,
-        Some(RequestError::PathTooLong(_))
-    ));
-    tight.set_max_path_size(64);
-    let mut parts_too_many: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .header("a", "1")
-        .header("b", "2")
-        .header("c", "3")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(&tight, &mut parts_too_many, false, &mut req, &mut target)
-            .unwrap()
-            .deferred_error,
-        Some(RequestError::TooManyHeaders(_))
-    ));
-    tight.set_max_header_count(10);
-    let mut parts_long_key: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .header("x-long-key-1", "1")
-        .header("x-long-key-2", "2")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(&tight, &mut parts_long_key, false, &mut req, &mut target)
-            .unwrap()
-            .deferred_error,
-        Some(RequestError::HeaderKeyTooLong(_))
-    ));
-    tight.set_max_header_key_size(32);
-    let mut parts_long_val: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .header("x-k1", "123456")
-        .header("x-k2", "123456")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(&tight, &mut parts_long_val, false, &mut req, &mut target)
-            .unwrap()
-            .deferred_error,
-        Some(RequestError::HeaderValueTooLong(_))
-    ));
-    let mut parts_non_utf8_val: Parts = http::Request::builder()
-        .uri("https://example.com/a")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    parts_non_utf8_val
-        .headers
-        .append("x-a", HeaderValue::from_bytes(b"\xff").unwrap());
-    parts_non_utf8_val
-        .headers
-        .append("x-b", HeaderValue::from_bytes(b"\xfe").unwrap());
-    assert!(matches!(
-        prepare_h2_request(
-            &low_cfg,
-            &mut parts_non_utf8_val,
-            false,
-            &mut req,
-            &mut target
-        )
-        .unwrap()
-        .deferred_error,
-        Some(RequestError::HttpRead(_))
-    ));
-    let mut parts_bad_auth: Parts = http::Request::builder()
-        .uri("http://user@example.com/a")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(&low_cfg, &mut parts_bad_auth, false, &mut req, &mut target)
-            .unwrap()
-            .deferred_error,
-        Some(RequestError::InvalidUrlHost(_))
-    ));
-    let mut parts_bad_host_hdr: Parts = http::Request::builder()
-        .uri("/a")
-        .header("host", "bad@host")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(
-            &low_cfg,
-            &mut parts_bad_host_hdr,
-            false,
-            &mut req,
-            &mut target
-        )
-        .unwrap()
-        .deferred_error,
-        Some(RequestError::InvalidUrlHost(_))
-    ));
-    let mut parts_mismatch: Parts = http::Request::builder()
-        .uri("https://a.example/a")
-        .header("host", "b.example")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    assert!(matches!(
-        prepare_h2_request(&low_cfg, &mut parts_mismatch, false, &mut req, &mut target)
-            .unwrap()
-            .deferred_error,
-        Some(RequestError::InvalidUrlHost(_))
-    ));
     let mut map: RequestHeaders = RequestHeaders::default();
     let mut seen_mask: u64 = 0;
     let mut pool: Vec<(String, VecDeque<String>)> = (0..MAX_POOLED_PROTOCOL_HEADERS + 2)
@@ -728,10 +357,6 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
         .collect::<Vec<String>>()
         .join("&");
     fill_request_querys(&big_query, &mut querys);
-    assert_eq!(protocol_method(http::Method::GET), Method::Get);
-    assert_eq!(protocol_method(http::Method::POST), Method::Post);
-    assert_eq!(protocol_method(http::Method::PUT), Method::Put);
-    assert_eq!(protocol_method(http::Method::DELETE), Method::Delete);
     assert_eq!(parse_cgroup_v2_cpu_max("100000 100000\n"), Some(1));
     assert_eq!(parse_cgroup_v2_cpu_max("250000 100000"), Some(3));
     assert_eq!(parse_cgroup_v2_cpu_max("max 100000"), None);
@@ -795,15 +420,6 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
         None
     );
     let _: Result<(), io::Error> = fs::remove_dir_all(&tmp_dir);
-    assert_eq!(protocol_method(http::Method::PATCH), Method::Patch);
-    assert_eq!(protocol_method(http::Method::HEAD), Method::Head);
-    assert_eq!(protocol_method(http::Method::OPTIONS), Method::Options);
-    assert_eq!(protocol_method(http::Method::CONNECT), Method::Connect);
-    assert_eq!(protocol_method(http::Method::TRACE), Method::Trace);
-    assert_eq!(
-        protocol_method(http::Method::from_bytes(b"PURGE").unwrap()),
-        Method::Unknown("PURGE".to_owned())
-    );
     assert!(contains_continue_member(
         b"\"a\\\",100-continue\", 100-continue, other"
     ));
@@ -816,14 +432,6 @@ fn request_codec_helpers_and_prepare_h2_request_full_coverage() {
     assert!(is_bodyless_status(304, false));
     assert!(is_bodyless_status(200, true));
     assert!(!is_bodyless_status(200, false));
-    let mut body_buf: Vec<u8> = Vec::new();
-    push_bounded_body(
-        DEFAULT_LOW_SECURITY_MAX_BODY_SIZE,
-        &mut body_buf,
-        Bytes::from_static(b"ok"),
-    )
-    .unwrap();
-    assert_eq!(body_buf, b"ok");
 }
 
 #[tokio::test]
@@ -878,359 +486,9 @@ async fn response_and_pump_codec_helpers_full_coverage() {
     assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\n\rx\n\r\n"), Some(22));
     assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\na\n\r\n"), Some(21));
     assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\nX: 1\r\n"), None);
-    let mut recycled: HeaderMap = HeaderMap::with_capacity(4);
-    let h11_wire: Vec<u8> = [
-        FAST_PROTOCOL_H11_200_PREFIX,
-        b"999999",
-        FAST_PROTOCOL_DEFAULT_SUFFIX,
-    ]
-    .concat();
-    let (h11_parsed, _): (ParsedProtocolHead, usize) =
-        try_parse_fast_200_wire(&h11_wire, false, &mut recycled).unwrap();
-    assert_eq!(h11_parsed.announced_len, Some(999_999));
-    assert!(
-        try_parse_fast_200_wire(
-            &[FAST_PROTOCOL_H2_200_PREFIX, b"x"].concat(),
-            false,
-            &mut recycled
-        )
-        .is_none()
-    );
-    assert!(
-        try_parse_fast_200_wire(
-            &[FAST_PROTOCOL_H2_200_PREFIX, b"123"].concat(),
-            false,
-            &mut recycled
-        )
-        .is_none()
-    );
-    let grpc_small: Vec<u8> = [
-        FAST_PROTOCOL_H2_GRPC_PREFIX,
-        b"5",
-        FAST_PROTOCOL_GRPC_SUFFIX,
-        b"hello",
-    ]
-    .concat();
-    let mut grpc_rec: HeaderMap = HeaderMap::with_capacity(4);
-    let (gp1, off1): (ParsedProtocolHead, usize) =
-        try_parse_fast_200_wire(&grpc_small, false, &mut grpc_rec).unwrap();
-    assert_eq!(gp1.announced_len, Some(5));
-    assert_eq!(&grpc_small[off1..], b"hello");
-    let grpc_big: Vec<u8> = [
-        FAST_PROTOCOL_H2_GRPC_PREFIX,
-        b"999999",
-        FAST_PROTOCOL_GRPC_SUFFIX,
-    ]
-    .concat();
-    let (gp2, _): (ParsedProtocolHead, usize) =
-        try_parse_fast_200_wire(&grpc_big, true, &mut HeaderMap::new()).unwrap();
-    assert!(gp2.suppress_body);
-    assert!(
-        try_parse_fast_200_wire(
-            &[FAST_PROTOCOL_H2_GRPC_PREFIX, b"x"].concat(),
-            false,
-            &mut HeaderMap::new()
-        )
-        .is_none()
-    );
-    assert!(
-        try_parse_fast_200_wire(
-            &[FAST_PROTOCOL_H2_GRPC_PREFIX, b"123"].concat(),
-            false,
-            &mut HeaderMap::new()
-        )
-        .is_none()
-    );
-    let h2_fast_small: Vec<u8> = [
-        FAST_PROTOCOL_H2_200_PREFIX,
-        b"5",
-        FAST_PROTOCOL_DEFAULT_SUFFIX,
-    ]
-    .concat();
-    let mut rec_head: HeaderMap = HeaderMap::with_capacity(4);
-    assert_eq!(
-        parse_protocol_response_head(&h2_fast_small, false, &mut rec_head)
-            .unwrap()
-            .announced_len,
-        Some(5)
-    );
-    assert_eq!(
-        parse_protocol_response_head(&h11_wire, true, &mut HeaderMap::new())
-            .unwrap()
-            .announced_len,
-        Some(999_999)
-    );
-    assert!(
-        parse_protocol_response_head(
-            &[FAST_PROTOCOL_H2_200_PREFIX, FAST_PROTOCOL_DEFAULT_SUFFIX].concat(),
-            false,
-            &mut HeaderMap::new()
-        )
-        .is_err()
-    );
-    assert!(
-        parse_protocol_response_head(
-            &[
-                FAST_PROTOCOL_H2_200_PREFIX,
-                b"1a",
-                FAST_PROTOCOL_DEFAULT_SUFFIX
-            ]
-            .concat(),
-            false,
-            &mut HeaderMap::new()
-        )
-        .is_err()
-    );
     let mut digits_buf: [u8; B_20] = [0; B_20];
     assert_eq!(format_usize_digits(0, &mut digits_buf), b"0");
     assert_eq!(format_usize_digits(123_456, &mut digits_buf), b"123456");
-    let mut bad_status_resp: Response = Response::default();
-    bad_status_resp.set_status_code(99);
-    assert!(
-        build_h2_direct_head(&bad_status_resp, false, false, &mut HeaderMap::new())
-            .unwrap()
-            .is_err()
-    );
-    for (status, is_head_call, req_is_head, body_len) in [
-        (100usize, false, false, 0usize),
-        (204, false, false, 0),
-        (205, false, false, 0),
-        (304, false, false, 0),
-        (200, false, false, 0),
-        (200, true, false, 0),
-        (200, true, false, 5),
-        (200, false, true, 5),
-        (200, false, false, 999_999),
-    ] {
-        let mut r: Response = Response::default();
-        r.set_status_code(status);
-        r.set_body(vec![b'a'; body_len]);
-        let mut rec: HeaderMap = HeaderMap::with_capacity(4);
-        assert!(
-            build_h2_direct_head(&r, is_head_call, req_is_head, &mut rec)
-                .unwrap()
-                .is_ok()
-        );
-        assert!(
-            build_h2_direct_head(&r, is_head_call, req_is_head, &mut HeaderMap::new())
-                .unwrap()
-                .is_ok()
-        );
-    }
-    let mut r_nom: Response = Response::default();
-    r_nom.set_header(CONNECTION, "keep-alive, close, , x-nom");
-    assert!(build_h2_direct_head(&r_nom, false, false, &mut HeaderMap::new()).is_none());
-    let mut r_ce: Response = Response::default();
-    r_ce.set_header(CONTENT_ENCODING, "gzip");
-    assert!(build_h2_direct_head(&r_ce, false, false, &mut HeaderMap::new()).is_none());
-    let mut r_te: Response = Response::default();
-    r_te.set_header(TRANSFER_ENCODING, "chunked");
-    assert!(build_h2_direct_head(&r_te, false, false, &mut HeaderMap::new()).is_none());
-    let mut r_rich: Response = Response::default();
-    {
-        let hdrs: &mut ResponseHeaders = r_rich.get_mut_headers();
-        hdrs.insert("x-empty".to_owned(), VecDeque::new());
-        hdrs.insert(
-            CONNECTION.to_owned(),
-            VecDeque::from(vec!["keep-alive, close, ".to_owned()]),
-        );
-        hdrs.insert(
-            CONTENT_ENCODING.to_owned(),
-            VecDeque::from(vec!["unknown-codec".to_owned()]),
-        );
-        hdrs.insert(":status".to_owned(), VecDeque::from(vec!["200".to_owned()]));
-        hdrs.insert(
-            KEEP_ALIVE.to_owned(),
-            VecDeque::from(vec!["timeout=5".to_owned()]),
-        );
-        hdrs.insert(
-            CONTENT_LENGTH.to_owned(),
-            VecDeque::from(vec!["10".to_owned()]),
-        );
-        hdrs.insert(
-            "x-len-ten0".to_owned(),
-            VecDeque::from(vec!["v".to_owned()]),
-        );
-        hdrs.insert(
-            "x-len-twelve".to_owned(),
-            VecDeque::from(vec!["v".to_owned()]),
-        );
-        hdrs.insert(
-            "x-len-fourteen".to_owned(),
-            VecDeque::from(vec!["v".to_owned()]),
-        );
-        hdrs.insert(
-            "x-len-sixteen-16".to_owned(),
-            VecDeque::from(vec!["v".to_owned()]),
-        );
-        hdrs.insert(
-            "x-len-seventeen-7".to_owned(),
-            VecDeque::from(vec!["v".to_owned()]),
-        );
-        hdrs.insert(
-            CONTENT_TYPE.to_owned(),
-            VecDeque::from(vec![
-                STATIC_CT_HTML_UTF8.to_owned(),
-                STATIC_CT_PLAIN.to_owned(),
-                STATIC_CT_PLAIN_UTF8.to_owned(),
-                STATIC_CT_JSON.to_owned(),
-                STATIC_CT_GRPC.to_owned(),
-                "application/custom".to_owned(),
-                "\x01bad".to_owned(),
-            ]),
-        );
-        hdrs.insert("bad name".to_owned(), VecDeque::from(vec!["ok".to_owned()]));
-        hdrs.insert(
-            "x-custom".to_owned(),
-            VecDeque::from(vec![
-                "ok".to_owned(),
-                "\x01bad".to_owned(),
-                STATIC_CT_PROBLEM_JSON_UTF8.to_owned(),
-                STATIC_VAL_NOSNIFF.to_owned(),
-                STATIC_VAL_WILDCARD.to_owned(),
-                STATIC_VAL_NO_CACHE.to_owned(),
-                STATIC_VAL_NO_STORE.to_owned(),
-                STATIC_VAL_MAX_AGE_0.to_owned(),
-                STATIC_VAL_ACCEPT_ENCODING.to_owned(),
-                STATIC_VAL_ORIGIN.to_owned(),
-                STATIC_VAL_BYTES.to_owned(),
-                STATIC_VAL_DENY.to_owned(),
-                STATIC_VAL_SAMEORIGIN.to_owned(),
-                STATIC_VAL_BR.to_owned(),
-                STATIC_VAL_GZIP.to_owned(),
-                STATIC_VAL_HYPERLANE.to_owned(),
-                STATIC_GRPC_STATUS_OK.to_owned(),
-            ]),
-        );
-        for static_hdr in [
-            DATE,
-            ETAG,
-            VARY,
-            SERVER,
-            STATIC_HDR_X_CACHE,
-            LOCATION,
-            SET_COOKIE,
-            RETRY_AFTER,
-            STATIC_GRPC_STATUS_HEADER,
-            STATIC_HDR_X_REQUEST_ID,
-            CACHE_CONTROL,
-            ACCEPT_RANGES,
-            STATIC_HDR_X_FRAME_OPTIONS,
-            CONTENT_ENCODING,
-            STATIC_HDR_X_CONTENT_TYPE_OPTIONS,
-            STATIC_HDR_HSTS,
-            ACCESS_CONTROL_ALLOW_ORIGIN,
-            "x-04",
-            "x-0006",
-            "x-00007",
-            "x-000008",
-            "x-00000010",
-            "x-000000011",
-            "x-0000000012",
-            "x-00000000013",
-            "x-0000000000015",
-            "x-00000000000016",
-            "x-00000000000000000022",
-            "x-00000000000000000000025",
-            "x-0000000000000000000000027",
-        ] {
-            if static_hdr != CONTENT_ENCODING {
-                hdrs.insert(static_hdr.to_owned(), VecDeque::from(vec!["v".to_owned()]));
-            }
-        }
-    }
-    let mut r_static_ce: Response = Response::default();
-    r_static_ce.set_header(CONTENT_ENCODING, STATIC_VAL_GZIP);
-    assert!(build_h2_direct_head(&r_static_ce, false, false, &mut HeaderMap::new()).is_none());
-    let ce_wire: &[u8] =
-        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nX-Frame-Options: DENY\r\n\r\n";
-    assert!(parse_protocol_response_head(ce_wire, false, &mut HeaderMap::new()).is_ok());
-    r_rich.set_body(vec![b'x'; 5]);
-    let mut rec_rich: HeaderMap = HeaderMap::with_capacity(4);
-    assert!(
-        build_h2_direct_head(&r_rich, false, false, &mut rec_rich)
-            .unwrap()
-            .is_ok()
-    );
-    assert!(
-        build_h2_direct_head(&r_rich, true, false, &mut HeaderMap::new())
-            .unwrap()
-            .is_ok()
-    );
-    let mut r_sse: Response = Response::default();
-    r_sse.set_header(CONTENT_TYPE, "text/event-stream; charset=utf-8");
-    assert!(
-        build_h2_direct_head(&r_sse, false, false, &mut HeaderMap::new())
-            .unwrap()
-            .is_ok()
-    );
-    let mut r_no_ct: Response = Response::default();
-    r_no_ct.set_header("x-k", "v");
-    r_no_ct.set_body(vec![b'b'; 999_999]);
-    assert!(
-        build_h2_direct_head(&r_no_ct, false, false, &mut HeaderMap::new())
-            .unwrap()
-            .is_ok()
-    );
-    let mut r_head_empty: Response = Response::default();
-    r_head_empty.set_header("x-k", "v");
-    assert!(
-        build_h2_direct_head(&r_head_empty, true, true, &mut HeaderMap::new())
-            .unwrap()
-            .is_ok()
-    );
-    for st in [204usize, 205usize] {
-        let mut r_bl: Response = Response::default();
-        r_bl.set_status_code(st);
-        r_bl.set_header("x-k", "v");
-        assert!(
-            build_h2_direct_head(&r_bl, false, false, &mut HeaderMap::new())
-                .unwrap()
-                .is_ok()
-        );
-    }
-    for bad_head in [
-        &b"NOPE 200 OK\r\n\r\n"[..],
-        &b"HTTP/1.1\r\n\r\n"[..],
-        &b"HTTP/1.1 abc\r\n\r\n"[..],
-        &b"HTTP/1.1 99 Bad\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nNoColon\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\n: val\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nConnection: \x00\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nContent-Type: \x01\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nbad name: x\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nx-k: \x01\r\n\r\n"[..],
-    ] {
-        assert!(parse_protocol_response_head(bad_head, false, &mut HeaderMap::new()).is_err());
-    }
-    let rich_wire: &[u8] = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Connection: keep-alive, close, , x-drop, bad name\r\n",
-        "Keep-Alive: timeout=5\r\n",
-        "x-drop: 1\r\n",
-        "Content-Type: text/plain\r\n",
-        "Content-Type: text/plain; charset=utf-8\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Type: application/grpc\r\n",
-        "Content-Type: application/custom\r\n",
-        "Content-Length: 999999\r\n",
-        "Content-Length: 999999\r\n",
-        "\r\n"
-    )
-    .as_bytes();
-    let rich_head: ParsedProtocolHead =
-        parse_protocol_response_head(rich_wire, false, &mut HeaderMap::new()).unwrap();
-    assert!(rich_head.response.headers().get("x-drop").is_none());
-    assert!(
-        parse_protocol_response_head(
-            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
-            false,
-            &mut HeaderMap::new()
-        )
-        .is_ok()
-    );
     assert!(parse_response_head(b"HTTP/1.1 abc\r\n\r\n").is_err());
     assert!(parse_response_head(b"HTTP/1.1 200 OK\r\n: v\r\n\r\n").is_err());
     let mut bad_cl_map: HeaderMap = HeaderMap::new();
@@ -1907,9 +1165,9 @@ fn qpack_decoder_and_encoder_full_coverage() {
             CONTENT_TYPE.to_owned(),
             VecDeque::from(vec![
                 STATIC_CT_HTML_UTF8.to_owned(),
-                STATIC_CT_PLAIN.to_owned(),
+                "text/plain".to_owned(),
                 "text/plain;charset=utf-8".to_owned(),
-                STATIC_CT_JSON.to_owned(),
+                "application/json".to_owned(),
                 "application/custom".to_owned(),
             ]),
         );
@@ -2003,48 +1261,42 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
     let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
     let mut req: Request = Request::default();
     let mut target: String = String::new();
-    let mut parts_many: Parts = http::Request::builder()
-        .method(http::Method::GET)
-        .uri("https://example.com/many")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
+    let mut hpack_tbl: HpackDynamicTable = HpackDynamicTable::new(4096);
+    let mut block_many: Vec<u8> = vec![0x82, 0x87, 0x44, 0x05, b'/', b'm', b'a', b'n', b'y'];
     for i in 0..18usize {
-        parts_many.headers.insert(
-            HeaderName::from_bytes(format!("x-h{i}").as_bytes()).unwrap(),
-            HeaderValue::from_str(&format!("v{i}")).unwrap(),
-        );
+        let name: String = format!("x-h{i}");
+        let val: String = format!("v{i}");
+        block_many.push(0x00);
+        encode_prefix_int(0x00, 7, name.len() as u64, &mut block_many);
+        block_many.extend_from_slice(name.as_bytes());
+        encode_prefix_int(0x00, 7, val.len() as u64, &mut block_many);
+        block_many.extend_from_slice(val.as_bytes());
     }
     let mut last_valid_authority: String = String::new();
-    let _: H2PreparedRequest = prepare_h2_request_with_pool(
+    let _: H2DecodedRequestMeta = decode_hpack_request(
+        &block_many,
         &low_cfg,
-        &mut parts_many,
-        false,
-        &mut req,
-        &mut target,
-        &mut local_pool,
+        65_536,
+        &mut hpack_tbl,
+        (&mut req, &mut target, &mut local_pool),
         &mut last_valid_authority,
     )
     .unwrap();
     assert!(req.get_headers().len() > MAX_PROTOCOL_REUSED_HEADERS);
-    let mut parts_small: Parts = http::Request::builder()
-        .method(http::Method::GET)
-        .uri("https://example.com/small")
-        .header("x-keep", "v1")
-        .header("x-keep", "v2")
-        .header("x-stale", "old")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    let _: H2PreparedRequest = prepare_h2_request_with_pool(
+    let mut block_small: Vec<u8> = vec![0x82, 0x87, 0x44, 0x06, b'/', b's', b'm', b'a', b'l', b'l'];
+    for (name, val) in [("x-keep", "v1"), ("x-keep", "v2"), ("x-stale", "old")] {
+        block_small.push(0x00);
+        encode_prefix_int(0x00, 7, name.len() as u64, &mut block_small);
+        block_small.extend_from_slice(name.as_bytes());
+        encode_prefix_int(0x00, 7, val.len() as u64, &mut block_small);
+        block_small.extend_from_slice(val.as_bytes());
+    }
+    let _: H2DecodedRequestMeta = decode_hpack_request(
+        &block_small,
         &low_cfg,
-        &mut parts_small,
-        false,
-        &mut req,
-        &mut target,
-        &mut local_pool,
+        65_536,
+        &mut hpack_tbl,
+        (&mut req, &mut target, &mut local_pool),
         &mut last_valid_authority,
     )
     .unwrap();
@@ -2054,29 +1306,30 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
         String::new(),
         VecDeque::from(["a".to_owned(), "b".to_owned()]),
     ));
-    let mut parts_reuse: Parts = http::Request::builder()
-        .method(http::Method::GET)
-        .uri("https://example.com/small")
-        .header("x-keep", "one")
-        .header("x-keep", "two")
-        .header("x-n1", "1")
-        .header("x-n2", "2")
-        .header("x-n3", "3")
-        .header("x-n4", "4")
-        .header("x-n5", "5")
-        .header("x-n1", "1b")
-        .header("x-n5", "5b")
-        .body(())
-        .unwrap()
-        .into_parts()
-        .0;
-    let _: H2PreparedRequest = prepare_h2_request_with_pool(
+    let mut block_reuse: Vec<u8> = vec![0x82, 0x87, 0x44, 0x06, b'/', b's', b'm', b'a', b'l', b'l'];
+    for (name, val) in [
+        ("x-keep", "one"),
+        ("x-keep", "two"),
+        ("x-n1", "1"),
+        ("x-n2", "2"),
+        ("x-n3", "3"),
+        ("x-n4", "4"),
+        ("x-n5", "5"),
+        ("x-n1", "1b"),
+        ("x-n5", "5b"),
+    ] {
+        block_reuse.push(0x00);
+        encode_prefix_int(0x00, 7, name.len() as u64, &mut block_reuse);
+        block_reuse.extend_from_slice(name.as_bytes());
+        encode_prefix_int(0x00, 7, val.len() as u64, &mut block_reuse);
+        block_reuse.extend_from_slice(val.as_bytes());
+    }
+    let _: H2DecodedRequestMeta = decode_hpack_request(
+        &block_reuse,
         &low_cfg,
-        &mut parts_reuse,
-        false,
-        &mut req,
-        &mut target,
-        &mut local_pool,
+        65_536,
+        &mut hpack_tbl,
+        (&mut req, &mut target, &mut local_pool),
         &mut last_valid_authority,
     )
     .unwrap();
@@ -2253,15 +1506,4 @@ fn qpack_response_static_table_shortcuts_full_coverage() {
         assert!(!out.is_empty());
         assert!(!meta.suppress_body);
     }
-    let mut resp_with_hdr: Response = Response::default();
-    resp_with_hdr
-        .set_status_code(HttpStatus::Ok.code())
-        .set_header("x-test", "1")
-        .set_body(b"ok".as_slice());
-    let mut big_recycled: HeaderMap = HeaderMap::with_capacity(8);
-    let parsed_h2: ParsedProtocolHead =
-        build_h2_direct_head(&resp_with_hdr, false, false, &mut big_recycled)
-            .unwrap()
-            .unwrap();
-    assert_eq!(parsed_h2.announced_len, Some(2));
 }

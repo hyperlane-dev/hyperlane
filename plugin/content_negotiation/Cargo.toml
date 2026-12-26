@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-content-negotiation"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9110 proactive content negotiation middleware for Hyperlane supporting Accept media types, BCP-47 Accept-Language, Accept-Encoding, and Accept-Charset with fixed-point u16 quality factors, 16-byte NEON/SSE2/SWAR separator scanning, specificity tie-breaking, bitmask-merged Vary headers, frozen HTTP/1.1 406 wire responses, zero-future synchronous fast path, and 32-stripe atomic telemetry."""
+keywords = ["http", "negotiation", "accept", "rfc9110", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

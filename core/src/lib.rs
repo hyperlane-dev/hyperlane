@@ -60,26 +60,18 @@ use std::{
     ptr,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
-        self, Arc, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
+        self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize},
     },
-    task::{self, Poll},
+    task::{self, Poll, Waker},
     thread,
     time::Duration,
 };
 
 use {
-    bytes::{Buf, Bytes, BytesMut},
+    bytes::{Bytes, BytesMut},
     futures::{FutureExt, StreamExt, stream::FuturesUnordered},
-    h2::{
-        self, Reason,
-        server::{Builder, SendResponse},
-    },
-    http::{
-        self, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri,
-        request::Parts,
-        uri::{Authority, Scheme},
-    },
+    http::uri::Scheme,
     inventory::collect,
     lombok_macros::*,
     quinn::{
@@ -148,11 +140,15 @@ use std::arch::x86_64::{
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[cfg(any(target_os = "linux", test))]
-use std::{fs, sync::Mutex, task::Waker};
+use std::fs;
 
 #[cfg(test)]
 use {
-    h2::client::{self, ResponseFuture, SendRequest},
+    h2::{
+        self,
+        client::{self, ResponseFuture, SendRequest},
+    },
+    http::{self, HeaderMap, HeaderName, HeaderValue, Uri, request::Parts, uri::Authority},
     quinn::{ConnectionError, crypto::rustls::QuicClientConfig},
     rustls::{
         ClientConfig, RootCertStore, client::UnbufferedClientConnection, pki_types::ServerName,
@@ -162,7 +158,6 @@ use {
         net::{IpAddr, UdpSocket},
         path::PathBuf,
         process,
-        sync::MutexGuard,
     },
     tokio::{
         io::{DuplexStream, duplex},

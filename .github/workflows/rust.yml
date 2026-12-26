@@ -493,6 +493,7 @@ jobs:
             "hyperlane-plugin-circuit-breaker"
             "hyperlane-plugin-compression"
             "hyperlane-plugin-concurrency"
+            "hyperlane-plugin-content-negotiation"
             "hyperlane-plugin-cors"
             "hyperlane-plugin-csrf"
             "hyperlane-plugin-dedup"
