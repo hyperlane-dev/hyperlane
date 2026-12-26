@@ -25,7 +25,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     future::Future,
-    str::from_utf8,
+    str::from_utf8_unchecked,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -33,7 +33,7 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Request, RequestHeaders, Response,
-        ServerHook, Status, Stream, tokio::time::timeout,
+        ResponseHeaders, ServerHook, Status, Stream, tokio::time::timeout,
     },
     lombok_macros::*,
 };

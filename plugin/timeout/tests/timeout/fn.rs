@@ -237,6 +237,31 @@ fn test_timeout_config_and_response_variants() {
             .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
             .is_some()
     );
+    expose_plugin.apply_response_hook(&mut ctx_expose);
+    assert!(
+        ctx_expose
+            .get_response()
+            .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
+            .is_some()
+    );
+    let _: Option<VecDeque<String>> = ctx_expose
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(HEADER_TIMEOUT_REMAINING_MS.to_owned(), VecDeque::new());
+    expose_plugin.apply_response_hook(&mut ctx_expose);
+    assert!(
+        ctx_expose
+            .get_response()
+            .try_get_header_back(HEADER_TIMEOUT_REMAINING_MS)
+            .is_some()
+    );
+    assert!(path_matches_prefix("/anything", "/"));
+    assert!(path_matches_prefix("/api", "/api"));
+    assert!(path_matches_prefix("/api/v1", "/api"));
+    assert!(!path_matches_prefix("/a", "/api"));
+    assert!(!path_matches_prefix("/apix", "/api"));
+    assert!(!path_matches_prefix("/apx", "/api"));
+    assert!(!path_matches_prefix("/xpi", "/api"));
     let mut ctx_expired: Context = Context::default();
     ctx_expired.set_attribute(
         ATTR_REQUEST_DEADLINE,

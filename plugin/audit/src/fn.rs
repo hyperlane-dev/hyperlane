@@ -209,7 +209,7 @@ pub(crate) fn sha256_oneshot_aarch64_or_sw(data: &[u8], use_hw: bool) -> [u8; 64
     }
 }
 
-/// Formats eight SHA-256 state words into a 64-byte lowercase ASCII hex array.
+/// Formats eight SHA-256 state words into a 64-byte lowercase ASCII hex array using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -220,17 +220,80 @@ pub(crate) fn sha256_oneshot_aarch64_or_sw(data: &[u8], use_hw: bool) -> [u8; 64
 /// - `[u8; 64]` - 64-byte lowercase hexadecimal digest.
 #[inline(always)]
 pub(crate) fn sha256_state_to_hex(state: [u32; 8]) -> [u8; 64] {
-    let mut out: [u8; 64] = [0u8; 64];
-    let mut pos: usize = 0;
-    for word in state {
-        for byte in word.to_be_bytes() {
-            let pair: usize = (byte as usize) * 2;
-            out[pos] = HEX_PAIR_LUT[pair];
-            out[pos + 1] = HEX_PAIR_LUT[pair + 1];
-            pos += 2;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let mut out: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
+        unsafe {
+            let lut: uint8x16_t = vld1q_u8(HEX_NIBBLE_LUT.as_ptr());
+            let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+            let b0: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(state.as_ptr())));
+            let b1: uint8x16_t = vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(state.as_ptr().add(4))));
+            let hi0: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(b0));
+            let lo0: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(b0, mask_lo));
+            let hi1: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(b1));
+            let lo1: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(b1, mask_lo));
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+            vst1q_u8(dst, vzip1q_u8(hi0, lo0));
+            vst1q_u8(dst.add(16), vzip2q_u8(hi0, lo0));
+            vst1q_u8(dst.add(32), vzip1q_u8(hi1, lo1));
+            vst1q_u8(dst.add(48), vzip2q_u8(hi1, lo1));
+            out.assume_init()
         }
     }
-    out
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut raw: [u8; 32] = [0u8; 32];
+        let mut rpos: usize = 0;
+        for word in state {
+            let be: [u8; 4] = word.to_be_bytes();
+            raw[rpos] = be[0];
+            raw[rpos + 1] = be[1];
+            raw[rpos + 2] = be[2];
+            raw[rpos + 3] = be[3];
+            rpos += 4;
+        }
+        let mut out: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
+        unsafe {
+            let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+            let v_nine: __m128i = _mm_set1_epi8(9);
+            let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+            let v_alpha_delta: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+            let dst: *mut __m128i = out.as_mut_ptr().cast::<__m128i>();
+            for half in 0..2usize {
+                let bytes: __m128i = _mm_loadu_si128(raw.as_ptr().add(half * 16).cast::<__m128i>());
+                let hi_n: __m128i = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask_lo);
+                let lo_n: __m128i = _mm_and_si128(bytes, mask_lo);
+                let hi_hex: __m128i = _mm_add_epi8(
+                    _mm_add_epi8(hi_n, v_zero),
+                    _mm_and_si128(_mm_cmpgt_epi8(hi_n, v_nine), v_alpha_delta),
+                );
+                let lo_hex: __m128i = _mm_add_epi8(
+                    _mm_add_epi8(lo_n, v_zero),
+                    _mm_and_si128(_mm_cmpgt_epi8(lo_n, v_nine), v_alpha_delta),
+                );
+                _mm_storeu_si128(dst.add(half * 2), _mm_unpacklo_epi8(hi_hex, lo_hex));
+                _mm_storeu_si128(dst.add(half * 2 + 1), _mm_unpackhi_epi8(hi_hex, lo_hex));
+            }
+            out.assume_init()
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_endian = "little"),
+        target_arch = "x86_64"
+    )))]
+    {
+        let mut out: [u8; 64] = [0u8; 64];
+        let mut pos: usize = 0;
+        for word in state {
+            for byte in word.to_be_bytes() {
+                let pair: usize = (byte as usize) * 2;
+                out[pos] = HEX_PAIR_LUT[pair];
+                out[pos + 1] = HEX_PAIR_LUT[pair + 1];
+                pos += 2;
+            }
+        }
+        out
+    }
 }
 
 /// Executes one register-rotating SHA-256 compression step without shifting all 8 state words.
@@ -547,6 +610,41 @@ pub(crate) fn format_u64_bytes(mut value: u64, buf: &mut [u8; U64_STACK_BUF_LEN]
     &buf[pos..]
 }
 
+/// Formats `value` as ASCII base-10 digits into an uninitialized stack buffer without zero-filling.
+///
+/// # Arguments
+///
+/// - `u64` - Unsigned integer to format.
+/// - `&mut [MaybeUninit<u8>; U64_STACK_BUF_LEN]` - Uninitialized stack scratch buffer.
+///
+/// # Returns
+///
+/// - `&[u8]` - Borrowed ASCII decimal digit slice.
+#[inline(always)]
+pub(crate) fn format_u64_uninit(
+    mut value: u64,
+    buf: &mut [MaybeUninit<u8>; U64_STACK_BUF_LEN],
+) -> &[u8] {
+    let mut pos: usize = U64_STACK_BUF_LEN;
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos].write(DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    if value < 10 {
+        pos -= 1;
+        buf[pos].write(ASCII_ZERO + (value as u8));
+    } else {
+        let pair: usize = (value as usize) * 2;
+        pos -= 2;
+        buf[pos].write(DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(DEC_DIGITS_LUT[pair + 1]);
+    }
+    unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), U64_STACK_BUF_LEN - pos) }
+}
+
 /// Computes the canonical 64-byte ASCII hex SHA-256 digest from header fields and pre-serialized slices.
 ///
 /// # Arguments
@@ -566,20 +664,35 @@ pub(crate) fn compute_record_hash_with_suffix(
     prev_hash: &[u8; 64],
     suffix: &[u8],
 ) -> [u8; 64] {
-    let mut num_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-    let seq_bytes: &[u8] = format_u64_bytes(sequence, &mut num_buf);
+    let mut num_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+        [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
+    let seq_bytes: &[u8] = format_u64_uninit(sequence, &mut num_buf);
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         let total_len: usize = seq_bytes.len() + 1 + timestamp_bytes.len() + 1 + 64 + suffix.len();
         if total_len <= AUDIT_FAST_MSG_STACK_CAP {
-            let mut msg_stack: StackBuf<u8, AUDIT_FAST_MSG_STACK_CAP> = StackBuf::new();
-            let _: bool = msg_stack.try_extend_from_slice(seq_bytes);
-            let _: Result<(), u8> = msg_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = msg_stack.try_extend_from_slice(timestamp_bytes);
-            let _: Result<(), u8> = msg_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = msg_stack.try_extend_from_slice(prev_hash);
-            let _: bool = msg_stack.try_extend_from_slice(suffix);
-            return sha256_oneshot_aarch64_or_sw(msg_stack.as_slice(), has_aarch64_sha2());
+            let mut msg_stack: MaybeUninit<[u8; AUDIT_FAST_MSG_STACK_CAP]> = MaybeUninit::uninit();
+            let msg_slice: &[u8] = unsafe {
+                let dst: *mut u8 = msg_stack.as_mut_ptr().cast::<u8>();
+                let mut off: usize = 0;
+                dst.add(off)
+                    .copy_from_nonoverlapping(seq_bytes.as_ptr(), seq_bytes.len());
+                off += seq_bytes.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(timestamp_bytes.as_ptr(), timestamp_bytes.len());
+                off += timestamp_bytes.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(prev_hash.as_ptr(), 64);
+                off += 64;
+                dst.add(off)
+                    .copy_from_nonoverlapping(suffix.as_ptr(), suffix.len());
+                from_raw_parts(dst.cast_const(), total_len)
+            };
+            return sha256_oneshot_aarch64_or_sw(msg_slice, has_aarch64_sha2());
         }
     }
     let mut hasher: AuditSha256 = AuditSha256::new();

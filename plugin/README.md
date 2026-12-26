@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**70 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**71 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (70)
+## Official Plugins (71)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                     |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -40,6 +40,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-bot-guard`](./bot_guard/README.md)                     | `plugin/bot_guard`           | `-123` / —              | Zero-alloc case-insensitive Aho-Corasick `User-Agent` DFA, `O(1)` bitmask header/browser fingerprint scoring, 64-shard rate-anomaly tracker, frozen `403`/`429`                  |
 | [`hyperlane-plugin-logger`](./logger/README.md)                           | `plugin/logger`              | `-120` / `100`          | Non-blocking buffered console/file logging, Plain/JSON formats, `LogSink` trait, CRLF/ANSI sanitization                                                                          |
 | [`hyperlane-plugin-audit`](./audit/README.md)                             | `plugin/audit`               | `-118` / `92`           | Tamper-evident SHA-256 hash-chained security audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                                                           |
+| [`hyperlane-plugin-early-data`](./early_data/README.md)                   | `plugin/early_data`          | `-117` / `-47`          | Zero-alloc RFC 8470 TLS 0-RTT Early Data replay guard, SIMD header check, bitmask safe methods, path rules, query guard, frozen `425` wire, `Vary` merge & 32-stripe telemetry   |
 | [`hyperlane-plugin-metrics`](./metrics/README.md)                         | `plugin/metrics`             | `-115` / `95`           | Lock-free atomic counters, gauges, latency histograms, Prometheus OpenMetrics `/metrics` scrape endpoint                                                                         |
 | [`hyperlane-plugin-request-id`](./request_id/README.md)                   | `plugin/request_id`          | `-114` / `-50`          | Monotonic UUIDv7, Crockford Base32 ULID, prefixed Base62/Hex & custom request/correlation ID middleware with 16-byte SIMD ASCII sanitization, frozen `400` & 32-stripe telemetry |
 | [`hyperlane-plugin-hsts`](./hsts/README.md)                               | `plugin/hsts`                | `-113` / `-48`          | Zero-alloc RFC 6797 HSTS & Preload, proxy-aware HTTP-to-HTTPS redirect (`301`/`308`), SIMD CRLF/open-redirect guards, frozen H1.1 wire & RFC 7838 `Alt-Svc` HTTP/3 advertisement |

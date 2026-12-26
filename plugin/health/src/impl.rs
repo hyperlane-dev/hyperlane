@@ -780,7 +780,7 @@ impl ServerHook for HealthHook {
             let body: Vec<u8> = if is_head {
                 Vec::new()
             } else {
-                to_vec(&report).unwrap_or_default()
+                serialize_health_report_json(&report)
             };
             ctx.get_mut_response()
                 .set_status_code(status_code)

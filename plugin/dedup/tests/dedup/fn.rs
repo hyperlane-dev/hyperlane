@@ -484,6 +484,15 @@ async fn test_dedup_plugin_singleton_hooks_poison_and_end_to_end() {
     let global: &'static DedupPlugin = DedupPlugin::init(DedupConfig::default());
     assert!(DedupPlugin::get().is_some());
     assert!(DedupPlugin::metrics().is_some());
+    let mut post_ctx: Context = Context::default();
+    post_ctx
+        .get_mut_request()
+        .set_method(Method::Post)
+        .set_path("/write".to_owned());
+    assert_eq!(
+        DedupRequestHook::try_handle_sync(&mut s0, &mut post_ctx),
+        Some(Status::Continue)
+    );
     assert_eq!(DedupRequestHook::try_handle_sync(&mut s0, &mut ctx0), None);
     let req_hook1: DedupRequestHook = DedupRequestHook::new(&mut s0, &mut ctx0).await;
     assert_eq!(req_hook1.handle(&mut s0, &mut ctx0).await, Status::Continue);
@@ -584,4 +593,109 @@ impl ServerHook for SendRespHook {
         let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
         Status::Continue
     }
+}
+
+#[tokio::test]
+async fn test_dedup_wave6_slot_reuse_query_sort_and_bypass_sync() {
+    let engine: DedupEngine = DedupEngine::new(DedupConfig::default().with_include_query(true));
+    let mut req1: Request = Request::default();
+    req1.set_method(Method::Get).set_path("/q1".to_owned());
+    let _: Option<VecDeque<String>> = req1.get_mut_querys().insert(
+        "k".to_owned(),
+        VecDeque::from(["1".to_owned(), "2".to_owned()]),
+    );
+    assert_eq!(
+        engine.derive_key(&req1).as_deref(),
+        Some("GET\x1f/q1?k=1,2")
+    );
+    let mut req4: Request = Request::default();
+    req4.set_method(Method::Get).set_path("/q4".to_owned());
+    for (k, v) in [
+        ("z", VecDeque::from(["9".to_owned(), "8".to_owned()])),
+        ("a", VecDeque::from(["1".to_owned()])),
+        ("m", VecDeque::from(["5".to_owned()])),
+    ] {
+        let _: Option<VecDeque<String>> = req4.get_mut_querys().insert(k.to_owned(), v);
+    }
+    assert_eq!(
+        engine.derive_key(&req4).as_deref(),
+        Some("GET\x1f/q4?a=1&m=5&z=9,8")
+    );
+    let mut req10: Request = Request::default();
+    req10.set_method(Method::Get).set_path("/q10".to_owned());
+    for idx in (0..10usize).rev() {
+        let _: Option<VecDeque<String>> = req10.get_mut_querys().insert(
+            format!("k{idx}"),
+            VecDeque::from([format!("v{idx}"), format!("w{idx}")]),
+        );
+    }
+    let key10: String = engine.derive_key(&req10).unwrap();
+    assert!(key10.starts_with("GET\x1f/q10?k0=v0,w0&k1=v1,w1"));
+    let mut empty_ctx: Context = Context::default();
+    assert!(take_leader_guard(&mut empty_ctx).is_none());
+    assert!(!take_bypassed(&mut empty_ctx));
+    mark_bypassed(&mut empty_ctx);
+    mark_bypassed(&mut empty_ctx);
+    let shared_bypass: ArcAnySendSync =
+        Arc::clone(empty_ctx.get_attributes().get(ATTR_DEDUP_BYPASSED).unwrap());
+    mark_bypassed(&mut empty_ctx);
+    drop(shared_bypass);
+    let shared_bypass2: ArcAnySendSync =
+        Arc::clone(empty_ctx.get_attributes().get(ATTR_DEDUP_BYPASSED).unwrap());
+    assert!(take_bypassed(&mut empty_ctx));
+    drop(shared_bypass2);
+    mark_bypassed(&mut empty_ctx);
+    assert!(take_bypassed(&mut empty_ctx));
+    assert!(!take_bypassed(&mut empty_ctx));
+    let _: Option<ArcAnySendSync> = empty_ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_BYPASSED.to_owned(), Arc::new(99u32));
+    mark_bypassed(&mut empty_ctx);
+    let _: Option<ArcAnySendSync> = empty_ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_BYPASSED.to_owned(), Arc::new(99u32));
+    assert!(take_bypassed(&mut empty_ctx));
+    let (mut stream, _client): (Stream, TcpStream) = make_test_stream().await;
+    let mut leader_ctx: Context = build_get_context("/reuse-leader", HttpVersion::Http1_1);
+    assert_eq!(
+        engine.handle_request(&mut stream, &mut leader_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(engine.handle_response(&mut leader_ctx), Status::Continue);
+    assert_eq!(
+        engine.handle_request(&mut stream, &mut leader_ctx).await,
+        Status::Continue
+    );
+    let shared_guard: ArcAnySendSync = Arc::clone(
+        leader_ctx
+            .get_attributes()
+            .get(ATTR_DEDUP_LEADER_GUARD)
+            .unwrap(),
+    );
+    assert!(take_leader_guard(&mut leader_ctx).is_some());
+    drop(shared_guard);
+    let shared_guard2: ArcAnySendSync = Arc::clone(
+        leader_ctx
+            .get_attributes()
+            .get(ATTR_DEDUP_LEADER_GUARD)
+            .unwrap(),
+    );
+    assert_eq!(
+        engine.handle_request(&mut stream, &mut leader_ctx).await,
+        Status::Continue
+    );
+    drop(shared_guard2);
+    assert_eq!(engine.handle_response(&mut leader_ctx), Status::Continue);
+    let _: Option<ArcAnySendSync> = leader_ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_LEADER_GUARD.to_owned(), Arc::new(123u32));
+    assert_eq!(
+        engine.handle_request(&mut stream, &mut leader_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(engine.handle_response(&mut leader_ctx), Status::Continue);
+    let _: Option<ArcAnySendSync> = leader_ctx
+        .get_mut_attributes()
+        .insert(ATTR_DEDUP_LEADER_GUARD.to_owned(), Arc::new(123u32));
+    assert!(take_leader_guard(&mut leader_ctx).is_none());
 }

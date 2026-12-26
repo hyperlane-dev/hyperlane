@@ -545,6 +545,82 @@ pub(crate) fn parse_fast_json_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
     Some(text)
 }
 
+/// Extracts a zero-copy GraphQL `query` string from one simple JSON POST object starting at `*pos`.
+///
+/// Advances `*pos` past the closing `}` and trailing RFC 8259 whitespace when matched.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw HTTP POST request body bytes.
+/// - `&mut usize` - Byte cursor positioned at or before the object's opening `{`.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Zero-copy borrowed GraphQL query string when eligible for the fast path.
+#[inline]
+pub(crate) fn try_extract_fast_graphql_post_at<'a>(
+    body: &'a [u8],
+    pos: &mut usize,
+) -> Option<&'a str> {
+    let len: usize = body.len();
+    let mut cur: usize = skip_json_ws(body, *pos);
+    if cur >= len || body[cur] != b'{' {
+        return None;
+    }
+    cur = skip_json_ws(body, cur + 1);
+    let mut query: Option<&'a str> = None;
+    loop {
+        let key: &'a str = parse_fast_json_str(body, &mut cur)?;
+        cur = skip_json_ws(body, cur);
+        if cur >= len || body[cur] != b':' {
+            return None;
+        }
+        cur = skip_json_ws(body, cur + 1);
+        match key.as_bytes() {
+            JSON_KEY_QUERY => {
+                if query.is_some() {
+                    return None;
+                }
+                query = Some(parse_fast_json_str(body, &mut cur)?);
+            }
+            JSON_KEY_OPERATION_NAME => {
+                if body.get(cur..cur + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
+                    cur += JSON_LITERAL_NULL.len();
+                } else {
+                    let _: &'a str = parse_fast_json_str(body, &mut cur)?;
+                }
+            }
+            JSON_KEY_VARIABLES => {
+                if body.get(cur..cur + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
+                    cur += JSON_LITERAL_NULL.len();
+                } else if cur < len && body[cur] == b'{' {
+                    cur = skip_json_ws(body, cur + 1);
+                    if cur >= len || body[cur] != b'}' {
+                        return None;
+                    }
+                    cur += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        cur = skip_json_ws(body, cur);
+        if cur >= len {
+            return None;
+        }
+        if body[cur] == b',' {
+            cur = skip_json_ws(body, cur + 1);
+            continue;
+        }
+        if body[cur] == b'}' {
+            *pos = skip_json_ws(body, cur + 1);
+            return query;
+        }
+        return None;
+    }
+}
+
 /// Extracts a zero-copy GraphQL `query` string from simple JSON POST envelopes without `serde_json`.
 ///
 /// Handles `{"query":"..."}` with optional `"operationName": null|"..."` and optional
@@ -561,50 +637,35 @@ pub(crate) fn parse_fast_json_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
 /// - `Option<&str>` - Zero-copy borrowed GraphQL query string when eligible for the fast path.
 #[inline]
 pub(crate) fn try_extract_fast_graphql_post(body: &[u8]) -> Option<&str> {
+    let mut pos: usize = 0;
+    let query: &str = try_extract_fast_graphql_post_at(body, &mut pos)?;
+    if pos == body.len() { Some(query) } else { None }
+}
+
+/// Extracts zero-copy GraphQL `query` strings from a simple non-empty JSON POST batch array.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw HTTP POST request body bytes starting with optional whitespace and `[`.
+///
+/// # Returns
+///
+/// - `Option<Vec<&'a str>>` - Borrowed query slices when every batch item qualifies for the fast path.
+#[inline]
+pub(crate) fn try_extract_fast_graphql_batch<'a>(body: &'a [u8]) -> Option<Vec<&'a str>> {
     let len: usize = body.len();
     let mut pos: usize = skip_json_ws(body, 0);
-    if pos >= len || body[pos] != b'{' {
+    if pos >= len || body[pos] != b'[' {
         return None;
     }
     pos = skip_json_ws(body, pos + 1);
-    let mut query: Option<&str> = None;
+    if pos >= len || body[pos] == b']' {
+        return None;
+    }
+    let mut queries: Vec<&'a str> = Vec::with_capacity(4);
     loop {
-        let key: &str = parse_fast_json_str(body, &mut pos)?;
-        pos = skip_json_ws(body, pos);
-        if pos >= len || body[pos] != b':' {
-            return None;
-        }
-        pos = skip_json_ws(body, pos + 1);
-        match key.as_bytes() {
-            JSON_KEY_QUERY => {
-                if query.is_some() {
-                    return None;
-                }
-                query = Some(parse_fast_json_str(body, &mut pos)?);
-            }
-            JSON_KEY_OPERATION_NAME => {
-                if body.get(pos..pos + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
-                    pos += JSON_LITERAL_NULL.len();
-                } else {
-                    let _: &str = parse_fast_json_str(body, &mut pos)?;
-                }
-            }
-            JSON_KEY_VARIABLES => {
-                if body.get(pos..pos + JSON_LITERAL_NULL.len()) == Some(JSON_LITERAL_NULL) {
-                    pos += JSON_LITERAL_NULL.len();
-                } else if pos < len && body[pos] == b'{' {
-                    pos = skip_json_ws(body, pos + 1);
-                    if pos >= len || body[pos] != b'}' {
-                        return None;
-                    }
-                    pos += 1;
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-        pos = skip_json_ws(body, pos);
+        let query: &'a str = try_extract_fast_graphql_post_at(body, &mut pos)?;
+        queries.push(query);
         if pos >= len {
             return None;
         }
@@ -612,14 +673,110 @@ pub(crate) fn try_extract_fast_graphql_post(body: &[u8]) -> Option<&str> {
             pos = skip_json_ws(body, pos + 1);
             continue;
         }
-        if body[pos] == b'}' {
+        if body[pos] == b']' {
             pos = skip_json_ws(body, pos + 1);
             if pos == len {
-                return query;
+                return Some(queries);
             }
             return None;
         }
         return None;
+    }
+}
+
+/// Reports whether every [`CachedFieldSelection`] in `fields` has a distinct `response_key`.
+///
+/// # Arguments
+///
+/// - `&[CachedFieldSelection]` - Sibling cached field selections.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all response keys are unique.
+#[inline]
+pub(crate) fn has_unique_response_keys(fields: &[CachedFieldSelection]) -> bool {
+    let len: usize = fields.len();
+    let mut i: usize = 0;
+    while i < len {
+        let key: &str = fields[i].response_key.as_str();
+        let mut j: usize = i + 1;
+        while j < len {
+            if fields[j].response_key.as_str() == key {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Streams a projected GraphQL [`Value`] directly into `out` without allocating intermediate JSON maps.
+///
+/// # Arguments
+///
+/// - `Value` - Value produced by a field resolver.
+/// - `&[CachedFieldSelection]` - Requested sub-field templates.
+/// - `bool` - `true` when sibling sub-fields share the same schema field name.
+/// - `bool` - `true` when sibling sub-fields have distinct response keys.
+/// - `&mut Vec<u8>` - Destination JSON output buffer.
+#[inline]
+pub(crate) fn write_projected_json(
+    value: Value,
+    sub_fields: &[CachedFieldSelection],
+    has_duplicate_names: bool,
+    has_unique_sub_keys: bool,
+    out: &mut Vec<u8>,
+) {
+    if sub_fields.is_empty() {
+        let _: Result<(), Error> = to_writer(&mut *out, &value);
+        return;
+    }
+    match value {
+        Value::Object(mut map) if has_unique_sub_keys => {
+            out.push(b'{');
+            for (idx, sel) in sub_fields.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                out.push(b'"');
+                out.extend_from_slice(sel.response_key.as_bytes());
+                out.extend_from_slice(GRAPHQL_KEY_COLON);
+                let child: Value = if has_duplicate_names {
+                    map.get(sel.name.as_str()).cloned().unwrap_or(Value::Null)
+                } else {
+                    map.remove(sel.name.as_str()).unwrap_or(Value::Null)
+                };
+                write_projected_json(
+                    child,
+                    &sel.sub_fields,
+                    sel.has_duplicate_sub_names,
+                    sel.has_unique_sub_response_keys,
+                    out,
+                );
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_projected_json(
+                    item,
+                    sub_fields,
+                    has_duplicate_names,
+                    has_unique_sub_keys,
+                    out,
+                );
+            }
+            out.push(b']');
+        }
+        other => {
+            let projected: Value = project_cached_selection(other, sub_fields, has_duplicate_names);
+            let _: Result<(), Error> = to_writer(&mut *out, &projected);
+        }
     }
 }
 

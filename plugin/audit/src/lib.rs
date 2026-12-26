@@ -22,14 +22,23 @@ pub(crate) use {r#fn::*, r#static::*};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::{
     aarch64::{
-        uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8,
-        vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        uint8x16_t, uint32x4_t, vaddq_u32, vandq_u8, vdupq_n_u8, vld1q_u8, vld1q_u32, vqtbl1q_u8,
+        vreinterpretq_u8_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32, vsha256hq_u32,
+        vsha256su0q_u32, vsha256su1q_u32, vshrq_n_u8, vst1q_u8, vst1q_u32, vzip1q_u8, vzip2q_u8,
     },
     is_aarch64_feature_detected,
 };
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
+    _mm_srli_epi16, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+};
+
 use std::{
     collections::VecDeque,
+    mem::MaybeUninit,
+    slice::from_raw_parts,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -43,6 +52,5 @@ use {
         OPTIONS, PATCH, POST, PUT, Request, ServerHook, Status, Stream, TRACE,
     },
     lombok_macros::*,
-    raw_ptr_cast::StackBuf,
     serde::{Deserialize, Serialize},
 };

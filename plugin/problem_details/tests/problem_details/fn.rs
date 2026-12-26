@@ -282,4 +282,29 @@ async fn test_problem_details_global_singleton_and_hook() {
     );
     let parsed: ProblemDetails = from_slice(ctx2.get_response().get_body()).unwrap();
     assert_eq!(parsed.get_status(), 503);
+    let mut num_out: Vec<u8> = Vec::new();
+    write_usize_decimal(0, &mut num_out);
+    write_usize_decimal(42, &mut num_out);
+    write_usize_decimal(404, &mut num_out);
+    write_usize_decimal(12345, &mut num_out);
+    assert_eq!(num_out.as_slice(), b"04240412345");
+    assert_eq!(
+        find_json_escape_offset(b"0123456789abcdef0123456789abcdef\"tail"),
+        32usize
+    );
+    assert_eq!(find_json_escape_offset(b"0123456789abcdef\\tail"), 16usize);
+    assert_eq!(
+        find_json_escape_offset(b"0123456789abcdef\x01tail"),
+        16usize
+    );
+    assert_eq!(
+        find_json_escape_offset(b"0123456789abcdef0123456789abcdef"),
+        32usize
+    );
+    let mut esc_out: Vec<u8> = Vec::new();
+    write_json_escaped_inner(b"\"0123456789abcdef\\0123456789abcdef\x01", &mut esc_out);
+    assert_eq!(
+        esc_out.as_slice(),
+        b"\\\"0123456789abcdef\\\\0123456789abcdef\\u0001"
+    );
 }

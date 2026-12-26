@@ -24,6 +24,10 @@ pub const ANONYMOUS_ACTOR: &str = "anonymous";
 pub const DEFAULT_REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// Two-character lowercase hexadecimal lookup table for fast digest formatting.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+)))]
 pub(crate) const HEX_PAIR_LUT: &[u8; 512] = b"\
 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f\
@@ -159,3 +163,7 @@ pub(crate) const U64_STACK_BUF_LEN: usize = 20;
 
 /// ASCII `'0'` byte for fast decimal conversion.
 pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// Lowercase ASCII hexadecimal lookup table for 16-byte SIMD nibble conversion.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const HEX_NIBBLE_LUT: [u8; 16] = *b"0123456789abcdef";

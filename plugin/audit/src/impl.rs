@@ -359,6 +359,7 @@ impl AuditRecord {
     }
 }
 
+/// Inherent implementation of [`AuditPlugin`].
 impl AuditPlugin {
     /// Attaches an authenticated actor identifier to `ctx` for audit trail attribution.
     ///
@@ -702,8 +703,9 @@ impl AuditPlugin {
         let method_ref: &str = method_as_str(request.get_method());
         let path_ref: &str = request.get_path();
         let status_code: usize = ctx.get_response().get_status_code();
-        let mut status_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-        let status_bytes: &[u8] = format_u64_bytes(status_code as u64, &mut status_buf);
+        let mut status_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
+        let status_bytes: &[u8] = format_u64_uninit(status_code as u64, &mut status_buf);
         let suffix_len: usize = 6
             + method_ref.len()
             + path_ref.len()
@@ -711,22 +713,43 @@ impl AuditPlugin {
             + actor_ref.len()
             + action_ref.len()
             + request_id_ref.len();
-        let mut suffix_stack: StackBuf<u8, AUDIT_SUFFIX_STACK_CAP> = StackBuf::new();
+        let mut suffix_stack: MaybeUninit<[u8; AUDIT_SUFFIX_STACK_CAP]> = MaybeUninit::uninit();
         let mut suffix_heap: Vec<u8> = Vec::new();
         let suffix_slice: &[u8] = if suffix_len <= AUDIT_SUFFIX_STACK_CAP {
-            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = suffix_stack.try_extend_from_slice(method_ref.as_bytes());
-            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = suffix_stack.try_extend_from_slice(path_ref.as_bytes());
-            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = suffix_stack.try_extend_from_slice(status_bytes);
-            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = suffix_stack.try_extend_from_slice(actor_ref.as_bytes());
-            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = suffix_stack.try_extend_from_slice(action_ref.as_bytes());
-            let _: Result<(), u8> = suffix_stack.try_push(AUDIT_FIELD_SEP);
-            let _: bool = suffix_stack.try_extend_from_slice(request_id_ref.as_bytes());
-            suffix_stack.as_slice()
+            unsafe {
+                let dst: *mut u8 = suffix_stack.as_mut_ptr().cast::<u8>();
+                let mut off: usize = 0;
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(method_ref.as_ptr(), method_ref.len());
+                off += method_ref.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(path_ref.as_ptr(), path_ref.len());
+                off += path_ref.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(status_bytes.as_ptr(), status_bytes.len());
+                off += status_bytes.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(actor_ref.as_ptr(), actor_ref.len());
+                off += actor_ref.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(action_ref.as_ptr(), action_ref.len());
+                off += action_ref.len();
+                dst.add(off).write(AUDIT_FIELD_SEP);
+                off += 1;
+                dst.add(off)
+                    .copy_from_nonoverlapping(request_id_ref.as_ptr(), request_id_ref.len());
+                from_raw_parts(dst.cast_const(), suffix_len)
+            }
         } else {
             suffix_heap.reserve(suffix_len);
             suffix_heap.push(AUDIT_FIELD_SEP);
@@ -743,8 +766,9 @@ impl AuditPlugin {
             suffix_heap.extend_from_slice(request_id_ref.as_bytes());
             suffix_heap.as_slice()
         };
-        let mut ts_buf: [u8; U64_STACK_BUF_LEN] = [0u8; U64_STACK_BUF_LEN];
-        let ts_bytes: &[u8] = format_u64_bytes(timestamp_ms, &mut ts_buf);
+        let mut ts_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
+            [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
+        let ts_bytes: &[u8] = format_u64_uninit(timestamp_ms, &mut ts_buf);
         let (sequence, prev_bytes, digest_bytes): (u64, [u8; 64], [u8; 64]) =
             if let Ok(mut head) = chain.inner.lock() {
                 let seq_val: u64 = head.seq;

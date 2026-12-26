@@ -489,9 +489,9 @@ impl GraphqlPlugin {
 
     /// Executes a GraphQL query and writes its JSON response directly into `out`.
     ///
-    /// Uses a zero-map fast path for single-field operations that succeed without errors,
-    /// avoiding `serde_json::Map` and `GraphqlResponse` allocations while remaining byte-for-byte
-    /// identical to `serde_json::to_writer`.
+    /// Uses a zero-map direct JSON streaming path for all single-field and multi-field
+    /// operations with distinct response keys, avoiding `serde_json::Map` and `GraphqlResponse`
+    /// allocations across both root fields and projected sub-selections.
     ///
     /// # Arguments
     ///
@@ -517,39 +517,69 @@ impl GraphqlPlugin {
             && let Ok(op) =
                 ast_cache.get_or_parse(query, config.get_max_depth(), config.get_max_fields())
             && (op.kind != OperationKind::Mutation || allow_mutation)
-            && op.selections.len() == 1
+            && !op.selections.is_empty()
+            && op.has_unique_response_keys
         {
-            let sel: &CachedFieldSelection = &op.selections[0];
             let registry: &HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>> = match op.kind {
                 OperationKind::Query => queries,
                 OperationKind::Mutation => mutations,
             };
-            if let Some(resolver) = registry.get(sel.name.as_str()) {
-                let arguments: Arc<BTreeMap<String, Value>> = if sel.dynamic_arguments.is_empty() {
-                    Arc::clone(&sel.static_arguments)
-                } else {
-                    let mut resolved: BTreeMap<String, Value> = BTreeMap::new();
-                    for (arg_k, arg_v) in &sel.dynamic_arguments {
-                        let _: Option<Value> =
-                            resolved.insert(arg_k.clone(), resolve_cached_arg(arg_v, &vars));
+            let mut errors: Vec<GraphqlError> = Vec::new();
+            out.extend_from_slice(GRAPHQL_DATA_OPEN);
+            for (idx, sel) in op.selections.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                out.push(b'"');
+                out.extend_from_slice(sel.response_key.as_bytes());
+                out.extend_from_slice(GRAPHQL_KEY_COLON);
+                if let Some(resolver) = registry.get(sel.name.as_str()) {
+                    let arguments: Arc<BTreeMap<String, Value>> =
+                        if sel.dynamic_arguments.is_empty() {
+                            Arc::clone(&sel.static_arguments)
+                        } else {
+                            let mut resolved: BTreeMap<String, Value> = BTreeMap::new();
+                            for (arg_k, arg_v) in &sel.dynamic_arguments {
+                                let _: Option<Value> = resolved
+                                    .insert(arg_k.clone(), resolve_cached_arg(arg_v, &vars));
+                            }
+                            Arc::new(resolved)
+                        };
+                    let args: GraphqlFieldArgs = GraphqlFieldArgs {
+                        arguments,
+                        variables: Arc::clone(&vars),
+                    };
+                    match resolver.resolve(&args) {
+                        Ok(val) => {
+                            write_projected_json(
+                                val,
+                                &sel.sub_fields,
+                                sel.has_duplicate_sub_names,
+                                sel.has_unique_sub_response_keys,
+                                out,
+                            );
+                        }
+                        Err(msg) => {
+                            out.extend_from_slice(GRAPHQL_VALUE_NULL);
+                            errors.push(GraphqlError { message: msg });
+                        }
                     }
-                    Arc::new(resolved)
-                };
-                let args: GraphqlFieldArgs = GraphqlFieldArgs {
-                    arguments,
-                    variables: Arc::clone(&vars),
-                };
-                if let Ok(val) = resolver.resolve(&args) {
-                    let projected: Value =
-                        project_cached_selection(val, &sel.sub_fields, sel.has_duplicate_sub_names);
-                    out.extend_from_slice(GRAPHQL_SINGLE_DATA_PREFIX);
-                    out.extend_from_slice(sel.response_key.as_bytes());
-                    out.extend_from_slice(GRAPHQL_SINGLE_DATA_COLON);
-                    let _: Result<(), Error> = to_writer(&mut *out, &projected);
-                    out.extend_from_slice(GRAPHQL_SINGLE_DATA_SUFFIX);
-                    return;
+                } else {
+                    out.extend_from_slice(GRAPHQL_VALUE_NULL);
+                    errors.push(GraphqlError {
+                        message: format!("unknown GraphQL field: {}", sel.name),
+                    });
                 }
             }
+            if errors.is_empty() {
+                out.extend_from_slice(GRAPHQL_SINGLE_DATA_SUFFIX);
+            } else {
+                out.push(b'}');
+                out.extend_from_slice(GRAPHQL_ERRORS_KEY);
+                let _: Result<(), Error> = to_writer(&mut *out, &errors);
+                out.push(b'}');
+            }
+            return;
         }
         let resp: GraphqlResponse = self.execute_with_shared_vars(query, vars, allow_mutation);
         let _: Result<(), Error> = to_writer(out, &resp);
@@ -609,6 +639,49 @@ impl GraphqlPlugin {
         let method: &Method = request.get_method();
         if method.is_post() {
             let body: &[u8] = request.get_body();
+            let first_ws: usize = skip_json_ws(body, 0);
+            if first_ws < body.len() && body[first_ws] == b'[' {
+                if let Some(fast_batch) = try_extract_fast_graphql_batch(body) {
+                    let empty_vars: Arc<Map<String, Value>> = empty_graphql_vars();
+                    wire.push(b'[');
+                    for (idx, q) in fast_batch.iter().enumerate() {
+                        if idx > 0 {
+                            wire.push(b',');
+                        }
+                        self.execute_and_write_json(q, Arc::clone(&empty_vars), true, wire);
+                    }
+                    wire.push(b']');
+                    return HttpStatus::Ok;
+                }
+                let batch_reqs: Vec<GraphqlRequest> = match from_slice(body) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        wire.extend_from_slice(JSON_ERR_INVALID_JSON);
+                        return HttpStatus::BadRequest;
+                    }
+                };
+                if batch_reqs.is_empty() {
+                    wire.extend_from_slice(JSON_ERR_INVALID_JSON);
+                    return HttpStatus::BadRequest;
+                }
+                wire.push(b'[');
+                for (idx, gql_req) in batch_reqs.into_iter().enumerate() {
+                    if idx > 0 {
+                        wire.push(b',');
+                    }
+                    let GraphqlRequest {
+                        query, variables, ..
+                    } = gql_req;
+                    let shared_vars: Arc<Map<String, Value>> = if variables.is_empty() {
+                        empty_graphql_vars()
+                    } else {
+                        Arc::new(variables)
+                    };
+                    self.execute_and_write_json(&query, shared_vars, true, wire);
+                }
+                wire.push(b']');
+                return HttpStatus::Ok;
+            }
             if let Some(fast_query) = try_extract_fast_graphql_post(body) {
                 self.execute_and_write_json(fast_query, empty_graphql_vars(), true, wire);
                 return HttpStatus::Ok;
@@ -1152,6 +1225,7 @@ impl GraphqlAstBuilder for CachedGraphqlBuilder {
             Some(a) => a,
             None => name.clone(),
         };
+        let has_unique_sub_response_keys: bool = has_unique_response_keys(&sub_fields);
         CachedFieldSelection {
             name,
             response_key,
@@ -1159,6 +1233,7 @@ impl GraphqlAstBuilder for CachedGraphqlBuilder {
             dynamic_arguments,
             sub_fields,
             has_duplicate_sub_names,
+            has_unique_sub_response_keys,
         }
     }
 
@@ -1180,6 +1255,11 @@ impl GraphqlAstBuilder for CachedGraphqlBuilder {
         _name: Option<String>,
         selections: Vec<Self::Field>,
     ) -> Self::Operation {
-        CachedOperation { kind, selections }
+        let has_unique_response_keys: bool = has_unique_response_keys(&selections);
+        CachedOperation {
+            kind,
+            selections,
+            has_unique_response_keys,
+        }
     }
 }

@@ -533,6 +533,32 @@ impl DedupEngine {
             .any(|prefix: &String| path_matches_prefix(path, prefix))
     }
 
+    /// Reports whether `request` is eligible for singleflight coalescing without allocating a key.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the request must bypass coalescing.
+    #[inline(always)]
+    pub(crate) fn should_bypass_request(&self, request: &Request) -> bool {
+        let method: &Method = request.get_method();
+        if !method.is_get() && !method.is_head() {
+            return true;
+        }
+        let Self { inner } = self;
+        let config: &DedupConfig = &inner.config;
+        if config.get_bypass_authenticated()
+            && !request.get_headers().is_empty()
+            && (request.has_header(AUTHORIZATION) || request.has_header(COOKIE))
+        {
+            return true;
+        }
+        self.is_path_bypassed(request.get_path().as_str())
+    }
+
     /// Derives the canonical singleflight key for `request`, or `None` when the request must bypass.
     ///
     /// # Arguments
@@ -543,45 +569,99 @@ impl DedupEngine {
     ///
     /// - `Option<String>` - Canonical singleflight key, or `None` on bypass.
     pub fn derive_key(&self, request: &Request) -> Option<String> {
-        let method: &Method = request.get_method();
-        if !method.is_get() && !method.is_head() {
+        if self.should_bypass_request(request) {
             return None;
         }
         let Self { inner } = self;
         let config: &DedupConfig = &inner.config;
-        if config.get_bypass_authenticated()
-            && !request.get_headers().is_empty()
-            && (request.has_header(AUTHORIZATION) || request.has_header(COOKIE))
-        {
-            return None;
-        }
         let path: &str = request.get_path().as_str();
-        if self.is_path_bypassed(path) {
-            return None;
-        }
-        let method_str: &str = if method.is_head() { HEAD } else { GET };
-        let mut key: String = String::with_capacity(method_str.len() + 1 + path.len() + 32);
+        let method_str: &str = if request.get_method().is_head() {
+            HEAD
+        } else {
+            GET
+        };
+        let querys: &RequestQuerys = request.get_querys();
+        let include_q: bool = config.get_include_query() && !querys.is_empty();
+        let mut key: String = String::with_capacity(
+            method_str.len()
+                + 1
+                + path.len()
+                + if include_q { 48 } else { 0 }
+                + inner.vary_headers_lower.len() * 32,
+        );
         key.push_str(method_str);
         key.push(KEY_DELIM);
         key.push_str(path);
-        if config.get_include_query() && !request.get_querys().is_empty() {
-            let mut pairs: Vec<(&String, &VecDeque<String>)> =
-                request.get_querys().iter().collect();
-            pairs.sort_unstable_by(
-                |a: &(&String, &VecDeque<String>), b: &(&String, &VecDeque<String>)| a.0.cmp(b.0),
-            );
+        if include_q {
             key.push(QUERY_SEP);
-            for (idx, (qkey, qvals)) in pairs.iter().enumerate() {
-                if idx > 0 {
-                    key.push(QUERY_PAIR_SEP);
-                }
-                key.push_str(qkey);
-                key.push(KEY_KV_SEP);
-                for (v_idx, val) in qvals.iter().enumerate() {
-                    if v_idx > 0 {
-                        key.push(VALUE_JOIN_SEP);
+            let qlen: usize = querys.len();
+            if qlen == 1 {
+                for (qkey, qvals) in querys {
+                    key.push_str(qkey);
+                    key.push(KEY_KV_SEP);
+                    for (v_idx, val) in qvals.iter().enumerate() {
+                        if v_idx > 0 {
+                            key.push(VALUE_JOIN_SEP);
+                        }
+                        key.push_str(val);
                     }
-                    key.push_str(val);
+                }
+            } else if qlen <= DEDUP_QUERY_STACK_SORT_CAP {
+                let mut stack_pairs: [MaybeUninit<(&str, &VecDeque<String>)>;
+                    DEDUP_QUERY_STACK_SORT_CAP] =
+                    [const { MaybeUninit::uninit() }; DEDUP_QUERY_STACK_SORT_CAP];
+                let mut count: usize = 0;
+                for (qk, qvs) in querys {
+                    stack_pairs[count].write((qk.as_str(), qvs));
+                    count += 1;
+                }
+                let pairs_slice: &mut [(&str, &VecDeque<String>)] = unsafe {
+                    from_raw_parts_mut(
+                        stack_pairs.as_mut_ptr().cast::<(&str, &VecDeque<String>)>(),
+                        count,
+                    )
+                };
+                let mut i: usize = 1;
+                while i < count {
+                    let mut j: usize = i;
+                    while j > 0 && pairs_slice[j - 1].0 > pairs_slice[j].0 {
+                        pairs_slice.swap(j - 1, j);
+                        j -= 1;
+                    }
+                    i += 1;
+                }
+                for (idx, &(qkey, qvals)) in pairs_slice.iter().enumerate() {
+                    if idx > 0 {
+                        key.push(QUERY_PAIR_SEP);
+                    }
+                    key.push_str(qkey);
+                    key.push(KEY_KV_SEP);
+                    for (v_idx, val) in qvals.iter().enumerate() {
+                        if v_idx > 0 {
+                            key.push(VALUE_JOIN_SEP);
+                        }
+                        key.push_str(val);
+                    }
+                }
+            } else {
+                let mut pairs: Vec<(&String, &VecDeque<String>)> = querys.iter().collect();
+                pairs.sort_unstable_by(
+                    |a: &(&String, &VecDeque<String>), b: &(&String, &VecDeque<String>)| {
+                        a.0.cmp(b.0)
+                    },
+                );
+                for (idx, (qkey, qvals)) in pairs.iter().enumerate() {
+                    if idx > 0 {
+                        key.push(QUERY_PAIR_SEP);
+                    }
+                    key.push_str(qkey);
+                    key.push(KEY_KV_SEP);
+                    for (v_idx, val) in qvals.iter().enumerate() {
+                        if v_idx > 0 {
+                            key.push(VALUE_JOIN_SEP);
+                        }
+                        key.push_str(val);
+                    }
                 }
             }
         }
@@ -889,7 +969,7 @@ impl ServerHook for DedupRequestHook {
         Self
     }
 
-    /// Zero-overhead synchronous fast path when [`DedupPlugin`] is not initialized.
+    /// Zero-overhead synchronous fast path for unconfigured and bypassed requests.
     ///
     /// # Arguments
     ///
@@ -898,10 +978,21 @@ impl ServerHook for DedupRequestHook {
     ///
     /// # Returns
     ///
-    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured; `None` when active.
+    /// - `Option<Status>` - `Some(Status::Continue)` when unconfigured or bypassed; `None` when eligible for coalescing.
     #[inline(always)]
-    fn try_handle_sync(_: &mut Stream, _: &mut Context) -> Option<Status> {
-        if DedupPlugin::get().is_none() {
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = DedupPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        let engine: &DedupEngine = plugin.get_engine();
+        if engine.should_bypass_request(ctx.get_request()) {
+            engine
+                .inner
+                .metrics
+                .stripe()
+                .bypassed_total
+                .fetch_add(1, Ordering::Relaxed);
+            mark_bypassed(ctx);
             return Some(Status::Continue);
         }
         None

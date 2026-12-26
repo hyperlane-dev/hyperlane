@@ -1113,3 +1113,86 @@ async fn test_cache_inflight_leader_cancel_wakes_follower() {
         .await;
     assert_eq!(fresh.unwrap().body.as_slice(), b"ok");
 }
+
+#[tokio::test]
+async fn test_cache_wave6_head_wire_query_sort_and_long_miss() {
+    let mut q_ctx_small: Context = Context::default();
+    q_ctx_small.get_mut_request().set_path("/items".to_owned());
+    for (k, v) in [
+        ("z", VecDeque::from(["9".to_owned(), "8".to_owned()])),
+        ("a", VecDeque::from(["1".to_owned()])),
+        ("m", VecDeque::from(["5".to_owned()])),
+    ] {
+        let _: Option<VecDeque<String>> = q_ctx_small
+            .get_mut_request()
+            .get_mut_querys()
+            .insert(k.to_owned(), v);
+    }
+    assert_eq!(
+        build_http_cache_key_cow(&q_ctx_small).as_ref(),
+        "/items?a=1&m=5&z=9&z=8"
+    );
+    let mut q_ctx_big: Context = Context::default();
+    q_ctx_big.get_mut_request().set_path("/big".to_owned());
+    for idx in (0..10usize).rev() {
+        let _: Option<VecDeque<String>> = q_ctx_big.get_mut_request().get_mut_querys().insert(
+            format!("k{idx}"),
+            VecDeque::from([format!("v{idx}"), format!("w{idx}")]),
+        );
+    }
+    let big_key: String = build_http_cache_key_cow(&q_ctx_big).into_owned();
+    assert!(big_key.starts_with("/big?k0=v0&k0=w0&k1=v1&k1=w1"));
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let (client_res, accept_res): (io::Result<TcpStream>, io::Result<(TcpStream, SocketAddr)>) =
+        tokio::join!(TcpStream::connect(addr), listener.accept());
+    let _client: TcpStream = client_res.unwrap();
+    let (server_tcp, _): (TcpStream, SocketAddr) = accept_res.unwrap();
+    let mut stream: Stream = Stream::new(server_tcp, RequestConfig::default(), false);
+    let mut cfg_no_diag: CacheConfig = CacheConfig::default();
+    cfg_no_diag.set_emit_diagnostic_headers(false);
+    let plugin_no_diag: CachePlugin = CachePlugin::new_local(cfg_no_diag);
+    plugin_no_diag.get_local_store().unwrap().put_sync(
+        "/h".to_owned(),
+        CachedValue::new(200, Vec::new(), b"hello".to_vec()),
+        60_000,
+    );
+    let mut head_no_diag_ctx: Context = Context::default();
+    head_no_diag_ctx
+        .get_mut_request()
+        .set_method(Method::Head)
+        .set_path("/h".to_owned());
+    assert_eq!(
+        CacheRequestHook::handle_with(&plugin_no_diag, &mut stream, &mut head_no_diag_ctx).await,
+        Status::Reject
+    );
+    let mut head_h2_ctx: Context = Context::default();
+    head_h2_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_method(Method::Head)
+        .set_path("/h".to_owned());
+    assert_eq!(
+        CacheRequestHook::handle_with(&plugin_no_diag, &mut stream, &mut head_h2_ctx).await,
+        Status::Reject
+    );
+    let long_path: String = format!("/{}", "a".repeat(300));
+    let mut long_miss_sync: Context = Context::default();
+    long_miss_sync
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path(long_path.clone());
+    assert_eq!(
+        CacheRequestHook::try_handle_sync_with(&plugin_no_diag, &mut long_miss_sync),
+        Some(Status::Continue)
+    );
+    let mut long_miss_async: Context = Context::default();
+    long_miss_async
+        .get_mut_request()
+        .set_method(Method::Get)
+        .set_path(long_path);
+    assert_eq!(
+        CacheRequestHook::handle_with(&plugin_no_diag, &mut stream, &mut long_miss_async).await,
+        Status::Continue
+    );
+}

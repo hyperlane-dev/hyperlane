@@ -28,6 +28,12 @@ pub(crate) const CACHE_SHARD_COUNT: usize = 64;
 /// Maximum decimal digit buffer capacity for stack formatting a `u64` `Age` header value.
 pub(crate) const AGE_STACK_BUF_LEN: usize = 20;
 
+/// Maximum query parameter count sorted on the stack before falling back to heap `Vec`.
+pub(crate) const CACHE_QUERY_STACK_SORT_CAP: usize = 8;
+
+/// Stack copy capacity in bytes for zero-allocation keep-alive cache key storage on misses.
+pub(crate) const CACHE_KEY_STACK_CAP: usize = 256;
+
 /// Fast-path stack wire assembly capacity for small HTTP/1.1 cache hit responses.
 pub(crate) const CACHE_WIRE_FAST_STACK_CAP: usize = 512;
 

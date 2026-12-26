@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-early-data"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 8470 TLS 0-RTT Early Data replay-protection middleware for Hyperlane with 16-byte NEON/SSE2 SIMD header inspection, bitmask safe-method allowlists, longest-prefix and exact path overrides, optional query-string guard, pre-baked frozen HTTP/1.1 425 Too Early wire responses, Vary: Early-Data merging, zero-future synchronous hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "early-data", "0-rtt", "rfc8470", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

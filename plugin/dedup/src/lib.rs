@@ -25,6 +25,8 @@ use std::{
     array::from_fn,
     collections::VecDeque,
     fmt::{self, Display, Formatter},
+    mem::MaybeUninit,
+    slice::from_raw_parts_mut,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -37,7 +39,7 @@ use {
     hyperlane::{
         AUTHORIZATION, ArcAnySendSync, COOKIE, Context, GET, HEAD, HashMapXxHash3_64,
         HashMapXxHash3_64Factory, HashSetXxHash3_64, HashSetXxHash3_64Factory, Method, Request,
-        Response, ResponseError, ServerHook, Status, Stream,
+        RequestQuerys, Response, ResponseError, ServerHook, Status, Stream,
         tokio::{
             sync::{Notify, futures::Notified},
             time::timeout,

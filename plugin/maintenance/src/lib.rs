@@ -19,18 +19,28 @@ pub use {r#const::*, r#enum::*, r#struct::*};
 
 pub(crate) use {r#fn::*, r#static::*};
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{uint8x16_t, veorq_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_setzero_si128,
+    _mm_xor_si128,
+};
+
 use std::{
     hint::black_box,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus, Method,
-        RETRY_AFTER, Request, Response, ResponseError, ServerHook, Status, Stream,
+        ArcAnySendSync, CONTENT_TYPE, Context, HashSetXxHash3_64, HashSetXxHash3_64Factory,
+        HttpStatus, Method, RETRY_AFTER, Request, Response, ResponseError, ServerHook, Status,
+        Stream,
     },
     lombok_macros::*,
 };

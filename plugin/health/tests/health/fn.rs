@@ -405,6 +405,49 @@ async fn test_health_global_singleton_and_hook() {
             );
         }
     }
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+    assert_eq!(format_u64_uninit(0, &mut digits), b"0");
+    assert_eq!(format_u64_uninit(9, &mut digits), b"9");
+    assert_eq!(format_u64_uninit(10, &mut digits), b"10");
+    assert_eq!(format_u64_uninit(42, &mut digits), b"42");
+    assert_eq!(format_u64_uninit(12345, &mut digits), b"12345");
+    let mut escaped: Vec<u8> = Vec::new();
+    write_json_str("a\"b\\c\x08d\x0ce\nf\rg\th\x01", &mut escaped);
+    assert_eq!(escaped.as_slice(), br#""a\"b\\c\bd\fe\nf\rg\th\u0001""#);
+    let mut escaped_tail: Vec<u8> = Vec::new();
+    write_json_str("\"tail", &mut escaped_tail);
+    assert_eq!(escaped_tail.as_slice(), br#""\"tail""#);
+    for status in [HealthStatus::Up, HealthStatus::Degraded, HealthStatus::Down] {
+        for draining in [false, true] {
+            let report: HealthReport = HealthReport {
+                status,
+                draining,
+                checks: vec![
+                    CheckReport {
+                        name: "db".to_owned(),
+                        status: HealthStatus::Up,
+                        detail: None,
+                        latency_ms: 0,
+                    },
+                    CheckReport {
+                        name: "cache".to_owned(),
+                        status: HealthStatus::Degraded,
+                        detail: Some("slow".to_owned()),
+                        latency_ms: 42,
+                    },
+                    CheckReport {
+                        name: "mq".to_owned(),
+                        status: HealthStatus::Down,
+                        detail: Some("err".to_owned()),
+                        latency_ms: 1234,
+                    },
+                ],
+            };
+            let json_bytes: Vec<u8> = serialize_health_report_json(&report);
+            let parsed: HealthReport = from_slice(&json_bytes).unwrap();
+            assert_eq!(parsed, report);
+        }
+    }
     let exe: PathBuf = env::current_exe().unwrap();
     for (mode, filter) in [
         ("uncached", "test_health_hook_subprocess_child_uncached"),

@@ -457,15 +457,23 @@ impl TimeoutPlugin {
                 ..
             } = self;
             if *expose_remaining_header {
-                let rem_ms: u64 = deadline
-                    .get_deadline()
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .min(u64::MAX as u128) as u64;
+                let rem_dur: Duration = deadline.get_deadline().saturating_duration_since(now);
+                let rem_ms: u64 = rem_dur
+                    .as_secs()
+                    .saturating_mul(1_000)
+                    .saturating_add(u64::from(rem_dur.subsec_millis()));
                 let mut buf: [u8; 20] = [0u8; 20];
                 let rem_str: &str = format_u64_decimal_stack(rem_ms, &mut buf);
-                ctx.get_mut_response()
-                    .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
+                let headers: &mut ResponseHeaders = ctx.get_mut_response().get_mut_headers();
+                if let Some(vals) = headers.get_mut(HEADER_TIMEOUT_REMAINING_MS)
+                    && let Some(existing) = vals.back_mut()
+                {
+                    existing.clear();
+                    existing.push_str(rem_str);
+                } else {
+                    ctx.get_mut_response()
+                        .set_header(HEADER_TIMEOUT_REMAINING_MS, rem_str);
+                }
             }
         }
     }
