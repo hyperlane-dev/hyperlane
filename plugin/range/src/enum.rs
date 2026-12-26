@@ -37,3 +37,15 @@ pub enum ParsedRangeHeader {
     /// One or more satisfiable inclusive byte ranges were resolved (serve `206 Partial Content`).
     Satisfiable(Vec<ByteRange>),
 }
+
+/// Zero-allocation internal result of parsing a `Range` header, avoiding `Vec` heap allocation for single ranges.
+pub(crate) enum ParsedRangeFast {
+    /// Header ignored (serve full `200 OK`).
+    Ignore,
+    /// No range overlapped `0..total_len` (serve `416`).
+    Unsatisfiable,
+    /// Single satisfiable inclusive byte range (zero heap allocation).
+    Single(ByteRange),
+    /// Two or more satisfiable inclusive byte ranges (`multipart/byteranges`).
+    Multi(Vec<ByteRange>),
+}

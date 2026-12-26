@@ -817,7 +817,14 @@ async fn test_csrf_hooks_wire_h1_h2_head_monitor_and_auto_cookie() {
 
     let mut empty_attr_ctx: Context = Context::default();
     assert!(!take_csrf_reject_pending(&mut empty_attr_ctx));
-
+    assert_eq!(
+        find_cookie_value(
+            "a=1; b=2; csrf_token=tok1234567890abcdef",
+            "csrf_token",
+            true
+        ),
+        Some("tok1234567890abcdef")
+    );
     drop(stream);
     drop(client);
 }

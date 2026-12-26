@@ -809,3 +809,68 @@ fn concurrent_multithreaded_verification_and_replay_isolation() {
     assert_eq!(snap.get_verified(), 200);
     assert_eq!(snap.get_rejected_replay(), 200);
 }
+
+#[test]
+fn simd_hex_sha256_dispatch_method_bytes_and_single_query_paths() {
+    let block: [u8; 64] = [0x61; 64];
+    let mut sw_state: [u32; 8] = SHA256_INIT;
+    sha256_compress_sw(&mut sw_state, &block);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let mut sw_dispatch: [u32; 8] = SHA256_INIT;
+        sha256_compress_dispatch(&mut sw_dispatch, &block, false);
+        assert_eq!(sw_dispatch, sw_state);
+        if has_aarch64_sha2() {
+            let mut hw_dispatch: [u32; 8] = SHA256_INIT;
+            sha256_compress_dispatch(&mut hw_dispatch, &block, true);
+            assert_eq!(hw_dispatch, sw_state);
+        }
+    }
+    assert_eq!(method_as_bytes(&Method::Get), b"GET");
+    assert_eq!(method_as_bytes(&Method::Post), b"POST");
+    assert_eq!(method_as_bytes(&Method::Put), b"PUT");
+    assert_eq!(method_as_bytes(&Method::Delete), b"DELETE");
+    assert_eq!(method_as_bytes(&Method::Patch), b"PATCH");
+    assert_eq!(method_as_bytes(&Method::Head), b"HEAD");
+    assert_eq!(method_as_bytes(&Method::Options), b"OPTIONS");
+    assert_eq!(method_as_bytes(&Method::Connect), b"CONNECT");
+    assert_eq!(method_as_bytes(&Method::Trace), b"TRACE");
+    assert_eq!(
+        method_as_bytes(&Method::Unknown("PURGE".to_owned())),
+        b"PURGE"
+    );
+    assert!(constant_time_eq_bytes(b"short", b"short"));
+    assert!(!constant_time_eq_bytes(b"short", b"shorx"));
+    assert!(!constant_time_eq_bytes(b"short", b"longer"));
+    assert!(constant_time_eq_bytes(
+        b"0123456789abcdef",
+        b"0123456789abcdef"
+    ));
+    assert!(!constant_time_eq_bytes(
+        b"0123456789abcdef",
+        b"0123456789abcdeg"
+    ));
+    let long_hdr: String = "X-".to_owned() + &"A".repeat(70);
+    let sig_single: String = SigningPlugin::sign_request(
+        b"sec",
+        &SigningInput::new("GET", "/q", "1700000000", "n1")
+            .with_query(&[("only", "one")])
+            .with_signed_headers(&[(&long_hdr, "val")]),
+    );
+    assert_eq!(sig_single.len(), 64);
+    let mut req: Request = Request::default();
+    let mut vals: VecDeque<String> = VecDeque::new();
+    vals.push_back("one".to_owned());
+    let _: Option<VecDeque<String>> = req.get_mut_querys().insert("only".to_owned(), vals);
+    let mut hasher: Sha256State = Sha256State::new();
+    feed_request_query_sorted(&req, &mut hasher);
+    assert_eq!(hasher.finalize(), sha256_bytes(b"only=one"));
+    let mut req_multi_val: Request = Request::default();
+    let mut mvals: VecDeque<String> = VecDeque::new();
+    mvals.push_back("b".to_owned());
+    mvals.push_back("a".to_owned());
+    let _: Option<VecDeque<String>> = req_multi_val.get_mut_querys().insert("k".to_owned(), mvals);
+    let mut hasher_multi: Sha256State = Sha256State::new();
+    feed_request_query_sorted(&req_multi_val, &mut hasher_multi);
+    assert_eq!(hasher_multi.finalize(), sha256_bytes(b"k=a&k=b"));
+}

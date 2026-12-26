@@ -96,6 +96,150 @@ impl Default for BotGuardConfig {
 
 /// Inherent implementation of [`UaDfa`].
 impl UaDfa {
+    /// Classifies `ua_bytes` using portable 4-byte nibble-LUT root skipping and pre-multiplied DFA transitions.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw `User-Agent` header bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `BotCategory` - Highest-priority matched classification.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline]
+    pub(crate) fn classify_scalar(&self, ua_bytes: &[u8]) -> BotCategory {
+        let Self {
+            class_map,
+            transitions,
+            root_start_lo,
+            root_start_hi,
+        } = self;
+        let t_ptr: *const u32 = transitions.as_ptr();
+        let in_ptr: *const u8 = ua_bytes.as_ptr();
+        let len: usize = ua_bytes.len();
+        let mut idx: usize = 0;
+        let mut state: usize = 0;
+        let mut best: u8 = DFA_CLASS_NONE;
+        while idx < len {
+            if state == 0 && idx + 4 <= len {
+                let b0: u8 = ua_bytes[idx];
+                let b1: u8 = ua_bytes[idx + 1];
+                let b2: u8 = ua_bytes[idx + 2];
+                let b3: u8 = ua_bytes[idx + 3];
+                let h0: u8 =
+                    root_start_lo[(b0 & 0x0F) as usize] & root_start_hi[(b0 >> 4) as usize];
+                let h1: u8 =
+                    root_start_lo[(b1 & 0x0F) as usize] & root_start_hi[(b1 >> 4) as usize];
+                let h2: u8 =
+                    root_start_lo[(b2 & 0x0F) as usize] & root_start_hi[(b2 >> 4) as usize];
+                let h3: u8 =
+                    root_start_lo[(b3 & 0x0F) as usize] & root_start_hi[(b3 >> 4) as usize];
+                let mut any_hit: u8 = h0;
+                any_hit |= h1;
+                any_hit |= h2;
+                any_hit |= h3;
+                if any_hit == 0 {
+                    idx += 4;
+                    continue;
+                }
+            }
+            let byte: u8 = unsafe { *in_ptr.add(idx) };
+            idx += 1;
+            let sym: usize = usize::from(class_map[usize::from(byte)]);
+            let packed: u32 = unsafe { *t_ptr.add(state + sym) };
+            state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+            let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
+            if out > best {
+                best = out;
+                if best == DFA_CLASS_MALICIOUS {
+                    return BotCategory::MaliciousBot;
+                }
+            }
+        }
+        dfa_class_to_category(best)
+    }
+
+    /// Classifies `ua_bytes` using 16-byte `x86_64` SSSE3 `pshufb` nibble-LUT root-state skipping.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw `User-Agent` header bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `BotCategory` - Highest-priority matched classification.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    pub(crate) unsafe fn classify_ssse3(&self, ua_bytes: &[u8]) -> BotCategory {
+        let Self {
+            class_map,
+            transitions,
+            root_start_lo,
+            root_start_hi,
+        } = self;
+        let t_ptr: *const u32 = transitions.as_ptr();
+        let in_ptr: *const u8 = ua_bytes.as_ptr();
+        let len: usize = ua_bytes.len();
+        let mut idx: usize = 0;
+        let mut state: usize = 0;
+        let mut best: u8 = DFA_CLASS_NONE;
+        unsafe {
+            let vlo_tbl: __m128i = _mm_loadu_si128(root_start_lo.as_ptr().cast::<__m128i>());
+            let vhi_tbl: __m128i = _mm_loadu_si128(root_start_hi.as_ptr().cast::<__m128i>());
+            let v0f: __m128i = _mm_set1_epi8(0x0F);
+            let vzero: __m128i = _mm_setzero_si128();
+            while idx < len {
+                if state == 0 && idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(in_ptr.add(idx).cast::<__m128i>());
+                    let lo: __m128i = _mm_and_si128(chunk, v0f);
+                    let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), v0f);
+                    let hits: __m128i =
+                        _mm_and_si128(_mm_shuffle_epi8(vlo_tbl, lo), _mm_shuffle_epi8(vhi_tbl, hi));
+                    let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
+                    let hit_mask: u32 = (!zero_mask as u32) & 0xFFFF;
+                    if hit_mask == 0 {
+                        idx += 16;
+                        continue;
+                    }
+                    idx += hit_mask.trailing_zeros() as usize;
+                }
+                let byte: u8 = *in_ptr.add(idx);
+                idx += 1;
+                let sym: usize = usize::from(class_map[usize::from(byte)]);
+                let packed: u32 = *t_ptr.add(state + sym);
+                state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
+                if out > best {
+                    best = out;
+                    if best == DFA_CLASS_MALICIOUS {
+                        return BotCategory::MaliciousBot;
+                    }
+                }
+            }
+        }
+        dfa_class_to_category(best)
+    }
+
+    /// Dispatches `User-Agent` DFA classification on `x86_64` between SSSE3 `pshufb` and portable scalar kernels.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw `User-Agent` header bytes.
+    /// - `bool` - Whether SSSE3 acceleration should be used.
+    ///
+    /// # Returns
+    ///
+    /// - `BotCategory` - Highest-priority matched classification.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn classify_x86_or_scalar(&self, ua_bytes: &[u8], use_ssse3: bool) -> BotCategory {
+        if use_ssse3 {
+            unsafe { self.classify_ssse3(ua_bytes) }
+        } else {
+            self.classify_scalar(ua_bytes)
+        }
+    }
+
     /// Scans `ua_bytes` in a single `O(n)` pass with zero heap allocations and returns the highest-priority match.
     ///
     /// # Arguments
@@ -107,26 +251,65 @@ impl UaDfa {
     /// - `BotCategory` - Highest-priority matched classification (`MaliciousBot > HeadlessAutomation > VerifiedCrawler > Standard`).
     #[inline(always)]
     pub(crate) fn classify(&self, ua_bytes: &[u8]) -> BotCategory {
-        let Self {
-            class_map,
-            stride,
-            transitions,
-            outputs,
-        } = self;
-        let mut state: usize = 0;
-        let mut best: u8 = DFA_CLASS_NONE;
-        for &byte in ua_bytes {
-            let sym: usize = class_map[byte as usize] as usize;
-            state = transitions[state * *stride + sym] as usize;
-            let out: u8 = outputs[state];
-            if out > best {
-                best = out;
-                if best == DFA_CLASS_MALICIOUS {
-                    return BotCategory::MaliciousBot;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let Self {
+                class_map,
+                transitions,
+                root_start_lo,
+                root_start_hi,
+            } = self;
+            let t_ptr: *const u32 = transitions.as_ptr();
+            let in_ptr: *const u8 = ua_bytes.as_ptr();
+            let len: usize = ua_bytes.len();
+            let mut idx: usize = 0;
+            let mut state: usize = 0;
+            let mut best: u8 = DFA_CLASS_NONE;
+            unsafe {
+                let vlo_tbl: uint8x16_t = vld1q_u8(root_start_lo.as_ptr());
+                let vhi_tbl: uint8x16_t = vld1q_u8(root_start_hi.as_ptr());
+                let v0f: uint8x16_t = vdupq_n_u8(0x0F);
+                while idx < len {
+                    if state == 0 && idx + 16 <= len {
+                        let chunk: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                        let lo: uint8x16_t = vandq_u8(chunk, v0f);
+                        let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
+                        let hits: uint8x16_t =
+                            vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
+                        let nz: uint8x16_t = vtstq_u8(hits, hits);
+                        let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                            vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
+                        ));
+                        if mask64 == 0 {
+                            idx += 16;
+                            continue;
+                        }
+                        idx += (mask64.trailing_zeros() >> 2) as usize;
+                    }
+                    let byte: u8 = *in_ptr.add(idx);
+                    idx += 1;
+                    let sym: usize = usize::from(class_map[usize::from(byte)]);
+                    let packed: u32 = *t_ptr.add(state + sym);
+                    state = (packed & DFA_STATE_OFFSET_MASK) as usize;
+                    let out: u8 = (packed >> DFA_CLASS_SHIFT) as u8;
+                    if out > best {
+                        best = out;
+                        if best == DFA_CLASS_MALICIOUS {
+                            return BotCategory::MaliciousBot;
+                        }
+                    }
                 }
             }
+            dfa_class_to_category(best)
         }
-        dfa_class_to_category(best)
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.classify_x86_or_scalar(ua_bytes, has_x86_ssse3())
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            self.classify_scalar(ua_bytes)
+        }
     }
 }
 

@@ -140,6 +140,15 @@ pub(crate) const BYTE_DOT: u8 = b'.';
 /// ASCII plus byte (`'+'`).
 pub(crate) const BYTE_PLUS: u8 = b'+';
 
+/// ASCII forward slash byte (`'/'`).
+pub(crate) const BYTE_SLASH: u8 = b'/';
+
+/// Stack buffer capacity for formatting `Content-Range` header values without heap allocation.
+pub(crate) const CONTENT_RANGE_STACK_CAP: usize = 80;
+
+/// Two-digit ASCII decimal lookup table for branch-light `usize` serialization.
+pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 /// Single-byte strong ETag quote prefix.
 pub(crate) const BYTE_QUOTE_SLICE: &[u8] = b"\"";
 

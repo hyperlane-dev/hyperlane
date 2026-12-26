@@ -85,12 +85,16 @@ fn test_multipart_helpers_magic_sniffing_bmh_and_errors() {
     assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzwab"), None);
     assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzwabcd"), None);
     assert_eq!(MultipartPlugin::sniff_magic_mime(b"xyzwabcdefgh"), None);
-    let empty_skip: [u8; BMH_TABLE_LEN] = build_bmh_skip_table(b"");
-    assert_eq!(find_bytes_bmh(b"abc", b"", &empty_skip), None);
-    let skip_abx: [u8; BMH_TABLE_LEN] = build_bmh_skip_table(b"abX");
-    assert_eq!(find_bytes_bmh(b"a", b"abX", &skip_abx), None);
-    assert_eq!(find_bytes_bmh(b"zzXacX", b"abX", &skip_abx), None);
-    assert_eq!(find_bytes_bmh(b"zzXacXabX", b"abX", &skip_abx), Some(6));
+    assert_eq!(find_boundary_simd(b"abc", b""), None);
+    assert_eq!(find_boundary_simd(b"a", b"abX"), None);
+    assert_eq!(find_boundary_simd(b"zzXacX", b"abX"), None);
+    assert_eq!(find_boundary_simd(b"zzXacXabX", b"abX"), Some(6));
+    assert_eq!(
+        find_boundary_simd(b"01234567890123456789aZXabX", b"abX"),
+        Some(23)
+    );
+    assert_eq!(find_boundary_simd(b"01234567890123456789aZX", b"abX"), None);
+    assert_eq!(parse_content_disposition("form-data"), ("", None));
     assert_eq!(find_crlf_crlf(b"abc"), None);
     assert_eq!(find_crlf_crlf(b"aaa\n"), None);
     assert_eq!(find_crlf_crlf(b"\raa\n"), None);
@@ -408,5 +412,11 @@ async fn test_multipart_global_singleton_and_hook() {
         read_available(&mut client)
             .await
             .starts_with("HTTP/1.1 415")
+    );
+    let mut fp_haystack: Vec<u8> = b"01234567--XXXXboundary0123456789".to_vec();
+    fp_haystack.extend_from_slice(b"--REALboundary");
+    assert_eq!(
+        find_boundary_simd(&fp_haystack, b"--REALboundary"),
+        Some(32)
     );
 }

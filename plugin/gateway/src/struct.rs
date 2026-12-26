@@ -142,8 +142,8 @@ pub(crate) struct ActiveConnGuard<'a> {
 
 /// Stack-allocated UTF-8 formatter for IPv4/IPv6 peer addresses avoiding heap `String` allocations.
 pub(crate) struct StackIpFmt {
-    /// Fixed stack byte storage holding formatted ASCII IP text.
-    pub(crate) buf: [u8; GATEWAY_PEER_IP_STACK_CAP],
+    /// Uninitialized fixed stack byte storage holding formatted ASCII IP text.
+    pub(crate) buf: MaybeUninit<[u8; GATEWAY_PEER_IP_STACK_CAP]>,
     /// Number of valid UTF-8 bytes written into `buf`.
     pub(crate) len: usize,
 }

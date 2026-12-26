@@ -477,10 +477,13 @@ impl Write for StackIpFmt {
         let Self { buf, len } = self;
         let bytes: &[u8] = s.as_bytes();
         let next: usize = *len + bytes.len();
-        if next > buf.len() {
+        if next > GATEWAY_PEER_IP_STACK_CAP {
             return Err(fmt::Error);
         }
-        buf[*len..next].copy_from_slice(bytes);
+        unsafe {
+            let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>().add(*len);
+            dst.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
         *len = next;
         Ok(())
     }
@@ -500,10 +503,27 @@ impl StackIpFmt {
     #[inline(always)]
     pub(crate) fn from_ip(ip: IpAddr) -> Self {
         let mut out: Self = Self {
-            buf: [0u8; GATEWAY_PEER_IP_STACK_CAP],
+            buf: MaybeUninit::uninit(),
             len: 0,
         };
-        let _: fmt::Result = write!(&mut out, "{ip}");
+        match ip {
+            IpAddr::V4(v4) => {
+                let octets: [u8; 4] = v4.octets();
+                let dst: *mut u8 = out.buf.as_mut_ptr().cast::<u8>();
+                unsafe {
+                    let mut pos: usize = write_ipv4_octet(dst, 0, octets[0]);
+                    dst.add(pos).write(ASCII_DOT);
+                    pos = write_ipv4_octet(dst, pos + 1, octets[1]);
+                    dst.add(pos).write(ASCII_DOT);
+                    pos = write_ipv4_octet(dst, pos + 1, octets[2]);
+                    dst.add(pos).write(ASCII_DOT);
+                    out.len = write_ipv4_octet(dst, pos + 1, octets[3]);
+                }
+            }
+            IpAddr::V6(v6) => {
+                let _: fmt::Result = write!(&mut out, "{v6}");
+            }
+        }
         out
     }
 
@@ -515,7 +535,10 @@ impl StackIpFmt {
     #[inline(always)]
     pub(crate) fn as_str(&self) -> &str {
         let Self { buf, len } = self;
-        from_utf8(&buf[..*len]).unwrap_or("")
+        unsafe {
+            let slice: &[u8] = from_raw_parts(buf.as_ptr().cast::<u8>(), *len);
+            from_utf8_unchecked(slice)
+        }
     }
 }
 
@@ -897,11 +920,17 @@ impl GatewayRuntime {
                 continue;
             }
             if let Some(last) = values.back() {
-                if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_FOR) {
+                if name_len == HEADER_X_FORWARDED_FOR.len()
+                    && name.eq_ignore_ascii_case(HEADER_X_FORWARDED_FOR)
+                {
                     existing_xff = Some(last.as_str());
-                } else if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_HOST) {
+                } else if name_len == HEADER_X_FORWARDED_HOST.len()
+                    && name.eq_ignore_ascii_case(HEADER_X_FORWARDED_HOST)
+                {
                     has_xfh = true;
-                } else if name.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO) {
+                } else if name_len == HEADER_X_FORWARDED_PROTO.len()
+                    && name.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO)
+                {
                     has_xfp = true;
                 }
                 builder.header(name.as_str(), last.as_str());
@@ -1152,16 +1181,22 @@ impl GatewayPlugin {
     /// - `bool` - `true` when the header must be stripped before forwarding.
     #[inline(always)]
     pub fn is_hop_by_hop_header(name: &str, extra_connection_headers: &HashSet<String>) -> bool {
-        let is_standard: bool = match name.len() {
-            2 => name.eq_ignore_ascii_case(TE),
-            7 => name.eq_ignore_ascii_case(UPGRADE) || name.eq_ignore_ascii_case(HEADER_TRAILER),
-            10 => name.eq_ignore_ascii_case(CONNECTION) || name.eq_ignore_ascii_case(KEEP_ALIVE),
-            16 => name.eq_ignore_ascii_case(HEADER_PROXY_CONNECTION),
-            17 => name.eq_ignore_ascii_case(TRANSFER_ENCODING),
-            18 => name.eq_ignore_ascii_case(PROXY_AUTHENTICATE),
-            19 => name.eq_ignore_ascii_case(PROXY_AUTHORIZATION),
-            _ => false,
-        };
+        let name_len: usize = name.len();
+        let is_standard: bool = name_len < 20
+            && ((HOP_BY_HOP_LEN_MASK >> name_len) & 1) != 0
+            && match name_len {
+                2 => name.eq_ignore_ascii_case(TE),
+                7 => {
+                    name.eq_ignore_ascii_case(UPGRADE) || name.eq_ignore_ascii_case(HEADER_TRAILER)
+                }
+                10 => {
+                    name.eq_ignore_ascii_case(CONNECTION) || name.eq_ignore_ascii_case(KEEP_ALIVE)
+                }
+                16 => name.eq_ignore_ascii_case(HEADER_PROXY_CONNECTION),
+                17 => name.eq_ignore_ascii_case(TRANSFER_ENCODING),
+                18 => name.eq_ignore_ascii_case(PROXY_AUTHENTICATE),
+                _ => name.eq_ignore_ascii_case(PROXY_AUTHORIZATION),
+            };
         if is_standard {
             return true;
         }
@@ -1171,17 +1206,21 @@ impl GatewayPlugin {
         if extra_connection_headers.contains(name) {
             return true;
         }
-        if !name.bytes().any(|b: u8| b.is_ascii_uppercase()) {
+        let name_bytes: &[u8] = name.as_bytes();
+        if !name_bytes.iter().any(u8::is_ascii_uppercase) {
             return false;
         }
-        let name_bytes: &[u8] = name.as_bytes();
         if name_bytes.len() <= 64 {
-            let mut stack_buf: [u8; 64] = [0u8; 64];
-            for (dst, &src) in stack_buf.iter_mut().zip(name_bytes.iter()) {
-                *dst = src.to_ascii_lowercase();
+            let mut stack_buf: [MaybeUninit<u8>; 64] = [MaybeUninit::uninit(); 64];
+            for (slot, &src) in stack_buf.iter_mut().zip(name_bytes.iter()) {
+                slot.write(src.to_ascii_lowercase());
             }
-            // SAFETY: `name` is valid UTF-8 and ASCII-lowercasing bytes preserves UTF-8 validity.
-            let lowered: &str = unsafe { from_utf8_unchecked(&stack_buf[..name_bytes.len()]) };
+            let lowered: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    stack_buf.as_ptr().cast::<u8>(),
+                    name_bytes.len(),
+                ))
+            };
             return extra_connection_headers.contains(lowered);
         }
         extra_connection_headers.contains(&name.to_ascii_lowercase())

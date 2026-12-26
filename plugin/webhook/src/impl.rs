@@ -255,15 +255,14 @@ impl HmacSha256Key {
                     let bit_len: u64 = (64u64.wrapping_add(total_len as u64)).wrapping_mul(8);
                     block[56..64].copy_from_slice(&bit_len.to_be_bytes());
                     sha256_compress(&mut state, &block);
-                    let inner_digest: [u8; 32] = sha256_state_to_bytes(&state);
-                    return hmac_finish_outer(*opad_state, &inner_digest);
+                    return hmac_finish_outer_words(*opad_state, &state);
                 }
                 if total_len >= 64 {
                     let fill: usize = 64 - prefix_len;
                     block[prefix_len..64].copy_from_slice(&c[..fill]);
                     sha256_compress(&mut state, &block);
-                    let inner_digest: [u8; 32] = sha256_finish_from(state, 128, &c[fill..]);
-                    return hmac_finish_outer(*opad_state, &inner_digest);
+                    let inner_words: [u32; 8] = sha256_finish_words_from(state, 128, &c[fill..]);
+                    return hmac_finish_outer_words(*opad_state, &inner_words);
                 }
                 block[prefix_len..total_len].copy_from_slice(c);
                 block[total_len] = 0x80;
@@ -272,8 +271,7 @@ impl HmacSha256Key {
                 let bit_len: u64 = (64u64.wrapping_add(total_len as u64)).wrapping_mul(8);
                 tail1[56..64].copy_from_slice(&bit_len.to_be_bytes());
                 sha256_compress(&mut state, &tail1);
-                let inner_digest: [u8; 32] = sha256_state_to_bytes(&state);
-                return hmac_finish_outer(*opad_state, &inner_digest);
+                return hmac_finish_outer_words(*opad_state, &state);
             }
         }
         let mut inner: Sha256State = Sha256State::from_block_midstate(*ipad_state);
@@ -833,32 +831,43 @@ impl CompiledEndpoint {
                 WebhookScheme::StripeTimestamped { version } => {
                     let mut ts_str: Option<&str> = None;
                     let mut parsed_ts: Option<u64> = None;
-                    let mut stack_cands: [[u8; 32]; STRIPE_STACK_CANDIDATES] =
-                        [[0u8; 32]; STRIPE_STACK_CANDIDATES];
+                    let mut stack_cands: [MaybeUninit<[u8; 32]>; STRIPE_STACK_CANDIDATES] =
+                        [MaybeUninit::uninit(); STRIPE_STACK_CANDIDATES];
                     let mut stack_len: usize = 0;
                     let mut extra_cands: Vec<[u8; 32]> = Vec::new();
                     let version_str: &str = version.as_str();
-                    for segment in raw_sig_header.split(',') {
-                        let trimmed: &str = segment.trim();
-                        if let Some((k, v)) = trimmed.split_once('=') {
-                            let key: &str = k.trim();
+                    let mut remaining: &[u8] = raw_sig_header.as_bytes();
+                    loop {
+                        let (seg_bytes, next_rem): (&[u8], &[u8]) =
+                            match find_byte_simd(remaining, b',') {
+                                Some(pos) => (&remaining[..pos], &remaining[pos + 1..]),
+                                None => (remaining, &[]),
+                            };
+                        let trimmed: &str = unsafe { from_utf8_unchecked(seg_bytes) }.trim();
+                        if let Some(eq_pos) = find_byte_simd(trimmed.as_bytes(), BYTE_EQ) {
+                            let key: &str = trimmed[..eq_pos].trim();
+                            let val_raw: &str = &trimmed[eq_pos + 1..];
                             if key == STRIPE_TIME_KEY {
                                 if ts_str.is_none() {
-                                    let val: &str = v.trim();
+                                    let val: &str = val_raw.trim();
                                     ts_str = Some(val);
                                     parsed_ts = val.parse::<u64>().ok();
                                 }
                             } else if key == version_str
-                                && let Some(provided) = WebhookVerifier::decode_hex_32(v)
+                                && let Some(provided) = WebhookVerifier::decode_hex_32(val_raw)
                             {
                                 if stack_len < STRIPE_STACK_CANDIDATES {
-                                    stack_cands[stack_len] = provided;
+                                    stack_cands[stack_len].write(provided);
                                     stack_len += 1;
                                 } else {
                                     extra_cands.push(provided);
                                 }
                             }
                         }
+                        if next_rem.is_empty() {
+                            break;
+                        }
+                        remaining = next_rem;
                     }
                     let (Some(raw_ts), Some(ts_val)) = (ts_str, parsed_ts) else {
                         return Err(WebhookRejectReason::MissingTimestamp);
@@ -877,7 +886,8 @@ impl CompiledEndpoint {
                             secret
                                 .key
                                 .sign_parts(&[raw_ts.as_bytes(), STRIPE_TIMESTAMP_SEP, body]);
-                        for cand in &stack_cands[..stack_len] {
+                        for cand_slot in &stack_cands[..stack_len] {
+                            let cand: &[u8; 32] = unsafe { cand_slot.assume_init_ref() };
                             if WebhookVerifier::constant_time_eq(&expected, cand)
                                 && matched.is_none()
                             {
@@ -1047,16 +1057,77 @@ impl WebhookVerifier {
     /// - `String` - 64-character lowercase hex string.
     #[inline]
     pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
-        let mut buf: Vec<u8> = vec![0u8; 64];
-        for i in 0..32usize {
-            let pair: [u8; 2] = HEX_ENCODE_PAIRS[bytes[i] as usize];
-            buf[i * 2] = pair[0];
-            buf[i * 2 + 1] = pair[1];
+        let mut buf: Vec<u8> = Vec::with_capacity(64);
+        let dst: *mut u8 = buf.as_mut_ptr();
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let lut: uint8x16_t = vld1q_u8(HEX_DIGITS.as_ptr());
+            let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+            let src: *const u8 = bytes.as_ptr();
+            let v0: uint8x16_t = vld1q_u8(src);
+            let hi0: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v0));
+            let lo0: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v0, mask_lo));
+            vst1q_u8(dst, vzip1q_u8(hi0, lo0));
+            vst1q_u8(dst.add(16), vzip2q_u8(hi0, lo0));
+            let v1: uint8x16_t = vld1q_u8(src.add(16));
+            let hi1: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v1));
+            let lo1: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v1, mask_lo));
+            vst1q_u8(dst.add(32), vzip1q_u8(hi1, lo1));
+            vst1q_u8(dst.add(48), vzip2q_u8(hi1, lo1));
+            buf.set_len(64);
+            String::from_utf8_unchecked(buf)
         }
-        String::from_utf8(buf).unwrap_or_default()
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+            let v_nine: __m128i = _mm_set1_epi8(9);
+            let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+            let v_alpha_off: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+            let src: *const u8 = bytes.as_ptr();
+            let mut chunk_idx: usize = 0;
+            while chunk_idx < 2 {
+                let v: __m128i = _mm_loadu_si128(src.add(chunk_idx * 16).cast::<__m128i>());
+                let hi_nib: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+                let lo_nib: __m128i = _mm_and_si128(v, mask_lo);
+                let hi_ascii: __m128i = _mm_add_epi8(
+                    _mm_add_epi8(hi_nib, v_zero),
+                    _mm_and_si128(_mm_cmpgt_epi8(hi_nib, v_nine), v_alpha_off),
+                );
+                let lo_ascii: __m128i = _mm_add_epi8(
+                    _mm_add_epi8(lo_nib, v_zero),
+                    _mm_and_si128(_mm_cmpgt_epi8(lo_nib, v_nine), v_alpha_off),
+                );
+                let dst_off: usize = chunk_idx * 32;
+                _mm_storeu_si128(
+                    dst.add(dst_off).cast::<__m128i>(),
+                    _mm_unpacklo_epi8(hi_ascii, lo_ascii),
+                );
+                _mm_storeu_si128(
+                    dst.add(dst_off + 16).cast::<__m128i>(),
+                    _mm_unpackhi_epi8(hi_ascii, lo_ascii),
+                );
+                chunk_idx += 1;
+            }
+            buf.set_len(64);
+            String::from_utf8_unchecked(buf)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            for i in 0..32usize {
+                let pair: [u8; 2] = HEX_ENCODE_PAIRS[bytes[i] as usize];
+                unsafe {
+                    dst.add(i * 2).write(pair[0]);
+                    dst.add(i * 2 + 1).write(pair[1]);
+                }
+            }
+            unsafe {
+                buf.set_len(64);
+                String::from_utf8_unchecked(buf)
+            }
+        }
     }
 
-    /// Decodes a 64-character ASCII hex digest directly onto the stack using a branchless 256-entry LUT.
+    /// Decodes a 64-character ASCII hex digest directly onto the stack using 16-byte SIMD and `MaybeUninit`.
     ///
     /// # Arguments
     ///
@@ -1068,21 +1139,63 @@ impl WebhookVerifier {
     #[inline]
     pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
         let raw: &[u8; 64] = hex_str.trim().as_bytes().try_into().ok()?;
-        let mut out: [u8; 32] = [0u8; 32];
-        let mut err: u8 = 0;
-        for i in 0..32usize {
-            let hi: u8 = HEX_DECODE_LUT[raw[i * 2] as usize];
-            let lo: u8 = HEX_DECODE_LUT[raw[i * 2 + 1] as usize];
-            err |= hi | lo;
-            out[i] = (hi << 4) | lo;
+        let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let src: *const u8 = raw.as_ptr();
+            let (n0, v0): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src));
+            let (n1, v1): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src.add(16)));
+            let (n2, v2): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src.add(32)));
+            let (n3, v3): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src.add(48)));
+            let all_valid: uint8x16_t = vandq_u8(vandq_u8(v0, v1), vandq_u8(v2, v3));
+            if vminvq_u8(all_valid) == 0 {
+                return None;
+            }
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+            let out0: uint8x16_t = vorrq_u8(vshlq_n_u8::<4>(vuzp1q_u8(n0, n1)), vuzp2q_u8(n0, n1));
+            let out1: uint8x16_t = vorrq_u8(vshlq_n_u8::<4>(vuzp1q_u8(n2, n3)), vuzp2q_u8(n2, n3));
+            vst1q_u8(dst, out0);
+            vst1q_u8(dst.add(16), out1);
+            Some(out.assume_init())
         }
-        if (err & 0xF0) != 0 {
-            return None;
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let src: *const u8 = raw.as_ptr();
+            let (p0, v0): (__m128i, __m128i) =
+                decode_hex_chunk_sse2(_mm_loadu_si128(src.cast::<__m128i>()));
+            let (p1, v1): (__m128i, __m128i) =
+                decode_hex_chunk_sse2(_mm_loadu_si128(src.add(16).cast::<__m128i>()));
+            let (p2, v2): (__m128i, __m128i) =
+                decode_hex_chunk_sse2(_mm_loadu_si128(src.add(32).cast::<__m128i>()));
+            let (p3, v3): (__m128i, __m128i) =
+                decode_hex_chunk_sse2(_mm_loadu_si128(src.add(48).cast::<__m128i>()));
+            let all_valid: __m128i = _mm_and_si128(_mm_and_si128(v0, v1), _mm_and_si128(v2, v3));
+            if _mm_movemask_epi8(all_valid) != 0xFFFF {
+                return None;
+            }
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+            _mm_storeu_si128(dst.cast::<__m128i>(), _mm_packus_epi16(p0, p1));
+            _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm_packus_epi16(p2, p3));
+            Some(out.assume_init())
         }
-        Some(out)
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+            let mut err: u8 = 0;
+            for i in 0..32usize {
+                let hi: u8 = HEX_DECODE_LUT[raw[i * 2] as usize];
+                let lo: u8 = HEX_DECODE_LUT[raw[i * 2 + 1] as usize];
+                err |= hi | lo;
+                unsafe { dst.add(i).write((hi << 4) | lo) };
+            }
+            if (err & 0xF0) != 0 {
+                return None;
+            }
+            Some(unsafe { out.assume_init() })
+        }
     }
 
-    /// Encodes a 32-byte digest into standard padded RFC 4648 base64 (44 characters).
+    /// Encodes a 32-byte digest into standard padded RFC 4648 base64 (44 characters) without zero-init.
     ///
     /// # Arguments
     ///
@@ -1093,29 +1206,40 @@ impl WebhookVerifier {
     /// - `String` - Standard padded base64 string.
     #[inline]
     pub fn encode_base64_32(bytes: &[u8; 32]) -> String {
-        let mut out: Vec<u8> = vec![0u8; 44];
+        let mut out: Vec<u8> = Vec::with_capacity(44);
+        let ptr: *mut u8 = out.as_mut_ptr();
         let mut src: usize = 0;
         let mut dst: usize = 0;
-        while src < 30 {
-            let triple: u32 = ((bytes[src] as u32) << 16)
-                | ((bytes[src + 1] as u32) << 8)
-                | (bytes[src + 2] as u32);
-            out[dst] = BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize];
-            out[dst + 1] = BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize];
-            out[dst + 2] = BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize];
-            out[dst + 3] = BASE64_ALPHABET[(triple & 0x3F) as usize];
-            src += 3;
-            dst += 4;
+        unsafe {
+            while src < 30 {
+                let triple: u32 = ((bytes[src] as u32) << 16)
+                    | ((bytes[src + 1] as u32) << 8)
+                    | (bytes[src + 2] as u32);
+                ptr.add(dst)
+                    .write(BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize]);
+                ptr.add(dst + 1)
+                    .write(BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize]);
+                ptr.add(dst + 2)
+                    .write(BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize]);
+                ptr.add(dst + 3)
+                    .write(BASE64_ALPHABET[(triple & 0x3F) as usize]);
+                src += 3;
+                dst += 4;
+            }
+            let pair: u32 = ((bytes[30] as u32) << 16) | ((bytes[31] as u32) << 8);
+            ptr.add(40)
+                .write(BASE64_ALPHABET[((pair >> 18) & 0x3F) as usize]);
+            ptr.add(41)
+                .write(BASE64_ALPHABET[((pair >> 12) & 0x3F) as usize]);
+            ptr.add(42)
+                .write(BASE64_ALPHABET[((pair >> 6) & 0x3F) as usize]);
+            ptr.add(43).write(BYTE_EQ);
+            out.set_len(44);
+            String::from_utf8_unchecked(out)
         }
-        let pair: u32 = ((bytes[30] as u32) << 16) | ((bytes[31] as u32) << 8);
-        out[40] = BASE64_ALPHABET[((pair >> 18) & 0x3F) as usize];
-        out[41] = BASE64_ALPHABET[((pair >> 12) & 0x3F) as usize];
-        out[42] = BASE64_ALPHABET[((pair >> 6) & 0x3F) as usize];
-        out[43] = BYTE_EQ;
-        String::from_utf8(out).unwrap_or_default()
     }
 
-    /// Decodes a 32-byte RFC 4648 base64 digest (44-char padded or 43-char unpadded) using a branchless LUT.
+    /// Decodes a 32-byte RFC 4648 base64 digest (44-char padded or 43-char unpadded) using a branchless LUT and `MaybeUninit`.
     ///
     /// # Arguments
     ///
@@ -1132,42 +1256,40 @@ impl WebhookVerifier {
             43 => trimmed,
             _ => return None,
         };
-        let mut out: [u8; 32] = [0u8; 32];
+        let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
         let mut err: u8 = 0;
         let mut out_idx: usize = 0;
         let mut i: usize = 0;
-        while i < 40 {
-            let a: u8 = BASE64_DECODE_LUT[unpadded[i] as usize];
-            let b: u8 = BASE64_DECODE_LUT[unpadded[i + 1] as usize];
-            let c: u8 = BASE64_DECODE_LUT[unpadded[i + 2] as usize];
-            let d: u8 = BASE64_DECODE_LUT[unpadded[i + 3] as usize];
-            err |= a;
-            err |= b;
-            err |= c;
-            err |= d;
-            let hi_part: u32 = (u32::from(a) << 18) | (u32::from(b) << 12);
-            let lo_part: u32 = (u32::from(c) << 6) | u32::from(d);
-            let triple: u32 = hi_part | lo_part;
-            out[out_idx] = (triple >> 16) as u8;
-            out[out_idx + 1] = ((triple >> 8) & 0xFF) as u8;
-            out[out_idx + 2] = (triple & 0xFF) as u8;
-            out_idx += 3;
-            i += 4;
+        unsafe {
+            while i < 40 {
+                let a: u8 = BASE64_DECODE_LUT[unpadded[i] as usize];
+                let b: u8 = BASE64_DECODE_LUT[unpadded[i + 1] as usize];
+                let c: u8 = BASE64_DECODE_LUT[unpadded[i + 2] as usize];
+                let d: u8 = BASE64_DECODE_LUT[unpadded[i + 3] as usize];
+                err |= (a | b) | (c | d);
+                let hi_part: u32 = (u32::from(a) << 18) | (u32::from(b) << 12);
+                let lo_part: u32 = (u32::from(c) << 6) | u32::from(d);
+                let triple: u32 = hi_part | lo_part;
+                dst.add(out_idx).write((triple >> 16) as u8);
+                dst.add(out_idx + 1).write(((triple >> 8) & 0xFF) as u8);
+                dst.add(out_idx + 2).write((triple & 0xFF) as u8);
+                out_idx += 3;
+                i += 4;
+            }
+            let a: u8 = BASE64_DECODE_LUT[unpadded[40] as usize];
+            let b: u8 = BASE64_DECODE_LUT[unpadded[41] as usize];
+            let c: u8 = BASE64_DECODE_LUT[unpadded[42] as usize];
+            err |= (a | b) | c;
+            if (err & 0xC0) != 0 || (c & 0x03) != 0 {
+                return None;
+            }
+            let pair_hi: u32 = (u32::from(a) << 18) | (u32::from(b) << 12);
+            let pair: u32 = pair_hi | (u32::from(c) << 6);
+            dst.add(30).write((pair >> 16) as u8);
+            dst.add(31).write(((pair >> 8) & 0xFF) as u8);
+            Some(out.assume_init())
         }
-        let a: u8 = BASE64_DECODE_LUT[unpadded[40] as usize];
-        let b: u8 = BASE64_DECODE_LUT[unpadded[41] as usize];
-        let c: u8 = BASE64_DECODE_LUT[unpadded[42] as usize];
-        err |= a;
-        err |= b;
-        err |= c;
-        if (err & 0xC0) != 0 || (c & 0x03) != 0 {
-            return None;
-        }
-        let pair_hi: u32 = (u32::from(a) << 18) | (u32::from(b) << 12);
-        let pair: u32 = pair_hi | (u32::from(c) << 6);
-        out[30] = (pair >> 16) as u8;
-        out[31] = ((pair >> 8) & 0xFF) as u8;
-        Some(out)
     }
 
     /// Precompiles all endpoints, HMAC-SHA256 midstates, replay cache, and error wire buffers.

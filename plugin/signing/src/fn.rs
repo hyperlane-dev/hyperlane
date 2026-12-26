@@ -117,14 +117,112 @@ pub(crate) fn sha256_rounds_16(regs: &mut [u32; 8], w: &[u32; 16], k: &[u32; 16]
     regs[7] = h;
 }
 
-/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state`.
+/// Reports whether the running `aarch64` CPU supports ARMv8 hardware SHA-256 instructions.
+///
+/// # Returns
+///
+/// - `bool` - `true` when ARMv8 `sha2` instructions are supported.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) fn has_aarch64_sha2() -> bool {
+    is_aarch64_feature_detected!("sha2")
+}
+
+/// Executes 16 ARMv8 `sha2` compression rounds and schedules the next 16 message words.
+///
+/// # Arguments
+///
+/// - `&mut uint32x4_t` - Working state vector `(a, b, c, d)`.
+/// - `&mut uint32x4_t` - Working state vector `(e, f, g, h)`.
+/// - `&mut [uint32x4_t; 4]` - Rolling 16-word message schedule vectors.
+/// - `*const u32` - Pointer to the 16 round constants for this group.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+#[inline]
+pub(crate) unsafe fn sha256_aarch64_rounds_16(
+    abcd: &mut uint32x4_t,
+    efgh: &mut uint32x4_t,
+    msg: &mut [uint32x4_t; 4],
+    k: *const u32,
+) {
+    unsafe {
+        let t0: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k));
+        let prev0: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t0);
+        *efgh = vsha256h2q_u32(*efgh, prev0, t0);
+        msg[0] = vsha256su1q_u32(vsha256su0q_u32(msg[0], msg[1]), msg[2], msg[3]);
+        let t1: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(4)));
+        let prev1: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t1);
+        *efgh = vsha256h2q_u32(*efgh, prev1, t1);
+        msg[1] = vsha256su1q_u32(vsha256su0q_u32(msg[1], msg[2]), msg[3], msg[0]);
+        let t2: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(8)));
+        let prev2: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t2);
+        *efgh = vsha256h2q_u32(*efgh, prev2, t2);
+        msg[2] = vsha256su1q_u32(vsha256su0q_u32(msg[2], msg[3]), msg[0], msg[1]);
+        let t3: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(12)));
+        let prev3: uint32x4_t = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, t3);
+        *efgh = vsha256h2q_u32(*efgh, prev3, t3);
+        msg[3] = vsha256su1q_u32(vsha256su0q_u32(msg[3], msg[0]), msg[1], msg[2]);
+    }
+}
+
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using ARMv8 `sha2` instructions.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+pub(crate) unsafe fn sha256_compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
+    unsafe {
+        let abcd0: uint32x4_t = vld1q_u32(state.as_ptr());
+        let efgh0: uint32x4_t = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd: uint32x4_t = abcd0;
+        let mut efgh: uint32x4_t = efgh0;
+        let ptr: *const u8 = block.as_ptr();
+        let mut msg: [uint32x4_t; 4] = [
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32)))),
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
+        ];
+        let k: *const u32 = SHA256_K_FLAT.as_ptr();
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k);
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(16));
+        sha256_aarch64_rounds_16(&mut abcd, &mut efgh, &mut msg, k.add(32));
+        let t12: uint32x4_t = vaddq_u32(msg[0], vld1q_u32(k.add(48)));
+        let prev12: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t12);
+        efgh = vsha256h2q_u32(efgh, prev12, t12);
+        let t13: uint32x4_t = vaddq_u32(msg[1], vld1q_u32(k.add(52)));
+        let prev13: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t13);
+        efgh = vsha256h2q_u32(efgh, prev13, t13);
+        let t14: uint32x4_t = vaddq_u32(msg[2], vld1q_u32(k.add(56)));
+        let prev14: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t14);
+        efgh = vsha256h2q_u32(efgh, prev14, t14);
+        let t15: uint32x4_t = vaddq_u32(msg[3], vld1q_u32(k.add(60)));
+        let prev15: uint32x4_t = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, t15);
+        efgh = vsha256h2q_u32(efgh, prev15, t15);
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd0));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh0));
+    }
+}
+
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state` using scalar arithmetic.
 ///
 /// # Arguments
 ///
 /// - `&mut [u32; 8]` - Running SHA-256 hash state.
 /// - `&[u8; 64]` - 512-bit input block.
 #[inline]
-pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+pub(crate) fn sha256_compress_sw(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w: [u32; 16] = [
         u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
         u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
@@ -161,7 +259,42 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(regs[7]);
 }
 
-/// Converts eight big-endian SHA-256 state words into a 32-byte digest.
+/// Dispatches one 64-byte SHA-256 block compression between ARMv8 hardware `sha2` and scalar fallback.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block.
+/// - `bool` - Whether ARMv8 hardware SHA-256 instructions should be used.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+pub(crate) fn sha256_compress_dispatch(state: &mut [u32; 8], block: &[u8; 64], use_hw: bool) {
+    if use_hw {
+        unsafe { sha256_compress_aarch64(state, block) };
+    } else {
+        sha256_compress_sw(state, block);
+    }
+}
+
+/// Compresses one 64-byte FIPS 180-4 SHA-256 block into `state`, dispatching to ARMv8 `sha2` when available.
+///
+/// # Arguments
+///
+/// - `&mut [u32; 8]` - Running SHA-256 hash state.
+/// - `&[u8; 64]` - 512-bit input block.
+#[inline]
+pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        sha256_compress_dispatch(state, block, has_aarch64_sha2());
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        sha256_compress_sw(state, block);
+    }
+}
+
+/// Converts eight big-endian SHA-256 state words into a 32-byte digest without zero-initialization.
 ///
 /// # Arguments
 ///
@@ -172,16 +305,19 @@ pub(crate) fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// - `[u8; 32]` - 256-bit digest.
 #[inline(always)]
 pub(crate) fn sha256_state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
-    let mut out: [u8; 32] = [0u8; 32];
-    out[0..4].copy_from_slice(&state[0].to_be_bytes());
-    out[4..8].copy_from_slice(&state[1].to_be_bytes());
-    out[8..12].copy_from_slice(&state[2].to_be_bytes());
-    out[12..16].copy_from_slice(&state[3].to_be_bytes());
-    out[16..20].copy_from_slice(&state[4].to_be_bytes());
-    out[20..24].copy_from_slice(&state[5].to_be_bytes());
-    out[24..28].copy_from_slice(&state[6].to_be_bytes());
-    out[28..32].copy_from_slice(&state[7].to_be_bytes());
-    out
+    let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+    let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    unsafe {
+        ptr.cast::<[u8; 4]>().write(state[0].to_be_bytes());
+        ptr.add(4).cast::<[u8; 4]>().write(state[1].to_be_bytes());
+        ptr.add(8).cast::<[u8; 4]>().write(state[2].to_be_bytes());
+        ptr.add(12).cast::<[u8; 4]>().write(state[3].to_be_bytes());
+        ptr.add(16).cast::<[u8; 4]>().write(state[4].to_be_bytes());
+        ptr.add(20).cast::<[u8; 4]>().write(state[5].to_be_bytes());
+        ptr.add(24).cast::<[u8; 4]>().write(state[6].to_be_bytes());
+        ptr.add(28).cast::<[u8; 4]>().write(state[7].to_be_bytes());
+        out.assume_init()
+    }
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest of `data`.
@@ -257,7 +393,7 @@ pub(crate) fn hmac_finish_outer(mut opad_state: [u32; 8], inner_digest: &[u8; 32
     sha256_state_to_bytes(&opad_state)
 }
 
-/// Encodes a 32-byte digest into 64 lowercase ASCII hexadecimal bytes on the stack.
+/// Encodes a 32-byte digest into 64 lowercase ASCII hexadecimal bytes using 16-byte SIMD and `MaybeUninit`.
 ///
 /// # Arguments
 ///
@@ -268,18 +404,142 @@ pub(crate) fn hmac_finish_outer(mut opad_state: [u32; 8], inner_digest: &[u8; 32
 /// - `[u8; 64]` - Lowercase ASCII hexadecimal encoding.
 #[inline(always)]
 pub(crate) fn encode_hex_32(digest: &[u8; 32]) -> [u8; 64] {
-    let mut out: [u8; 64] = [0u8; 64];
-    let mut i: usize = 0;
-    while i < 32 {
-        let pair: [u8; 2] = HEX_LOWER_PAIRS[digest[i] as usize];
-        out[i * 2] = pair[0];
-        out[i * 2 + 1] = pair[1];
-        i += 1;
+    let mut out: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let lut: uint8x16_t = vld1q_u8(HEX_LOWER_ALPHABET.as_ptr());
+        let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+        let src: *const u8 = digest.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let v0: uint8x16_t = vld1q_u8(src);
+        let hi0: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v0));
+        let lo0: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v0, mask_lo));
+        vst1q_u8(dst, vzip1q_u8(hi0, lo0));
+        vst1q_u8(dst.add(16), vzip2q_u8(hi0, lo0));
+        let v1: uint8x16_t = vld1q_u8(src.add(16));
+        let hi1: uint8x16_t = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v1));
+        let lo1: uint8x16_t = vqtbl1q_u8(lut, vandq_u8(v1, mask_lo));
+        vst1q_u8(dst.add(32), vzip1q_u8(hi1, lo1));
+        vst1q_u8(dst.add(48), vzip2q_u8(hi1, lo1));
+        out.assume_init()
     }
-    out
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mask_lo: __m128i = _mm_set1_epi8(0x0F);
+        let v_nine: __m128i = _mm_set1_epi8(9);
+        let v_zero: __m128i = _mm_set1_epi8(b'0' as i8);
+        let v_alpha_off: __m128i = _mm_set1_epi8((b'a' - b'0' - 10) as i8);
+        let src: *const u8 = digest.as_ptr();
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut chunk_idx: usize = 0;
+        while chunk_idx < 2 {
+            let v: __m128i = _mm_loadu_si128(src.add(chunk_idx * 16).cast::<__m128i>());
+            let hi_nib: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+            let lo_nib: __m128i = _mm_and_si128(v, mask_lo);
+            let hi_ascii: __m128i = _mm_add_epi8(
+                _mm_add_epi8(hi_nib, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(hi_nib, v_nine), v_alpha_off),
+            );
+            let lo_ascii: __m128i = _mm_add_epi8(
+                _mm_add_epi8(lo_nib, v_zero),
+                _mm_and_si128(_mm_cmpgt_epi8(lo_nib, v_nine), v_alpha_off),
+            );
+            let dst_off: usize = chunk_idx * 32;
+            _mm_storeu_si128(
+                dst.add(dst_off).cast::<__m128i>(),
+                _mm_unpacklo_epi8(hi_ascii, lo_ascii),
+            );
+            _mm_storeu_si128(
+                dst.add(dst_off + 16).cast::<__m128i>(),
+                _mm_unpackhi_epi8(hi_ascii, lo_ascii),
+            );
+            chunk_idx += 1;
+        }
+        out.assume_init()
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut i: usize = 0;
+        while i < 32 {
+            let pair: [u8; 2] = HEX_LOWER_PAIRS[digest[i] as usize];
+            unsafe {
+                ptr.add(i * 2).write(pair[0]);
+                ptr.add(i * 2 + 1).write(pair[1]);
+            }
+            i += 1;
+        }
+        unsafe { out.assume_init() }
+    }
 }
 
-/// Decodes a 64-character hex signature (optionally prefixed with `sha256=`) into a 32-byte array.
+/// Decodes one 16-byte ASCII hex chunk into 16 nibble values (`0..=15`) and a validity mask on ARM64 NEON.
+///
+/// # Arguments
+///
+/// - `uint8x16_t` - 16 ASCII hex candidate bytes.
+///
+/// # Returns
+///
+/// - `(uint8x16_t, uint8x16_t)` - `(nibbles, per_lane_valid_mask)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn decode_hex_chunk_neon(v: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
+    unsafe {
+        let v_zero: uint8x16_t = vdupq_n_u8(b'0');
+        let v_nine: uint8x16_t = vdupq_n_u8(b'9');
+        let v_a: uint8x16_t = vdupq_n_u8(b'a');
+        let v_f: uint8x16_t = vdupq_n_u8(b'f');
+        let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(v, v_zero), vcleq_u8(v, v_nine));
+        let lower: uint8x16_t = vorrq_u8(v, vdupq_n_u8(0x20));
+        let is_alpha: uint8x16_t = vandq_u8(vcgeq_u8(lower, v_a), vcleq_u8(lower, v_f));
+        let valid: uint8x16_t = vorrq_u8(is_digit, is_alpha);
+        let nib: uint8x16_t = vbslq_u8(
+            is_digit,
+            vsubq_u8(v, v_zero),
+            vsubq_u8(lower, vdupq_n_u8(b'a' - 10)),
+        );
+        (nib, valid)
+    }
+}
+
+/// Decodes one 16-byte ASCII hex chunk into 8 packed byte lanes (in `u16` low bytes) and validity mask on x86_64 SSE2.
+///
+/// # Arguments
+///
+/// - `__m128i` - 16 ASCII hex candidate bytes.
+///
+/// # Returns
+///
+/// - `(__m128i, __m128i)` - `(packed_8_bytes_in_u16_lanes, per_lane_valid_mask)`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn decode_hex_chunk_sse2(v: __m128i) -> (__m128i, __m128i) {
+    unsafe {
+        let is_digit: __m128i = _mm_and_si128(
+            _mm_cmpgt_epi8(v, _mm_set1_epi8((b'0' - 1) as i8)),
+            _mm_cmplt_epi8(v, _mm_set1_epi8((b'9' + 1) as i8)),
+        );
+        let lower: __m128i = _mm_or_si128(v, _mm_set1_epi8(0x20));
+        let is_alpha: __m128i = _mm_and_si128(
+            _mm_cmpgt_epi8(lower, _mm_set1_epi8((b'a' - 1) as i8)),
+            _mm_cmplt_epi8(lower, _mm_set1_epi8((b'f' + 1) as i8)),
+        );
+        let valid: __m128i = _mm_or_si128(is_digit, is_alpha);
+        let digit_val: __m128i = _mm_sub_epi8(v, _mm_set1_epi8(b'0' as i8));
+        let alpha_val: __m128i = _mm_sub_epi8(lower, _mm_set1_epi8((b'a' - 10) as i8));
+        let nib: __m128i = _mm_or_si128(
+            _mm_and_si128(is_digit, digit_val),
+            _mm_andnot_si128(is_digit, alpha_val),
+        );
+        let hi: __m128i = _mm_and_si128(nib, _mm_set1_epi16(0x00FF));
+        let lo: __m128i = _mm_srli_epi16(nib, 8);
+        let packed16: __m128i = _mm_or_si128(_mm_slli_epi16(hi, 4), lo);
+        (packed16, valid)
+    }
+}
+
+/// Decodes a 64-character hex signature (optionally prefixed with `sha256=`) into a 32-byte array using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -296,21 +556,63 @@ pub(crate) fn decode_signature_hex(raw: &str) -> Option<[u8; 32]> {
     if bytes.len() != 64 {
         return None;
     }
-    let mut out: [u8; 32] = [0u8; 32];
-    let mut i: usize = 0;
-    while i < 32 {
-        let hi: u8 = HEX_DECODE_LUT[bytes[i * 2] as usize];
-        let lo: u8 = HEX_DECODE_LUT[bytes[i * 2 + 1] as usize];
-        if (hi | lo) >= 16 {
+    let mut out: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let src: *const u8 = bytes.as_ptr();
+        let (n0, v0): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src));
+        let (n1, v1): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src.add(16)));
+        let (n2, v2): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src.add(32)));
+        let (n3, v3): (uint8x16_t, uint8x16_t) = decode_hex_chunk_neon(vld1q_u8(src.add(48)));
+        let all_valid: uint8x16_t = vandq_u8(vandq_u8(v0, v1), vandq_u8(v2, v3));
+        if vminvq_u8(all_valid) == 0 {
             return None;
         }
-        out[i] = (hi << 4) | lo;
-        i += 1;
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let out0: uint8x16_t = vorrq_u8(vshlq_n_u8::<4>(vuzp1q_u8(n0, n1)), vuzp2q_u8(n0, n1));
+        let out1: uint8x16_t = vorrq_u8(vshlq_n_u8::<4>(vuzp1q_u8(n2, n3)), vuzp2q_u8(n2, n3));
+        vst1q_u8(dst, out0);
+        vst1q_u8(dst.add(16), out1);
+        Some(out.assume_init())
     }
-    Some(out)
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let src: *const u8 = bytes.as_ptr();
+        let (p0, v0): (__m128i, __m128i) =
+            decode_hex_chunk_sse2(_mm_loadu_si128(src.cast::<__m128i>()));
+        let (p1, v1): (__m128i, __m128i) =
+            decode_hex_chunk_sse2(_mm_loadu_si128(src.add(16).cast::<__m128i>()));
+        let (p2, v2): (__m128i, __m128i) =
+            decode_hex_chunk_sse2(_mm_loadu_si128(src.add(32).cast::<__m128i>()));
+        let (p3, v3): (__m128i, __m128i) =
+            decode_hex_chunk_sse2(_mm_loadu_si128(src.add(48).cast::<__m128i>()));
+        let all_valid: __m128i = _mm_and_si128(_mm_and_si128(v0, v1), _mm_and_si128(v2, v3));
+        if _mm_movemask_epi8(all_valid) != 0xFFFF {
+            return None;
+        }
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        _mm_storeu_si128(dst.cast::<__m128i>(), _mm_packus_epi16(p0, p1));
+        _mm_storeu_si128(dst.add(16).cast::<__m128i>(), _mm_packus_epi16(p2, p3));
+        Some(out.assume_init())
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut i: usize = 0;
+        while i < 32 {
+            let hi: u8 = HEX_DECODE_LUT[bytes[i * 2] as usize];
+            let lo: u8 = HEX_DECODE_LUT[bytes[i * 2 + 1] as usize];
+            if (hi | lo) >= 16 {
+                return None;
+            }
+            unsafe { ptr.add(i).write((hi << 4) | lo) };
+            i += 1;
+        }
+        Some(unsafe { out.assume_init() })
+    }
 }
 
-/// Compares two byte slices in constant time without early exit on differing bytes.
+/// Compares two byte slices in constant time using 8-byte word XOR accumulation without early exit.
 ///
 /// # Arguments
 ///
@@ -325,13 +627,42 @@ pub(crate) fn constant_time_eq_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut diff: u8 = 0;
-    let mut i: usize = 0;
-    while i < left.len() {
-        diff |= left[i] ^ right[i];
-        i += 1;
+    let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
+    let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
+    let mut diff64: u64 = 0;
+    for i in 0..l_chunks.len() {
+        diff64 |= u64::from_ne_bytes(l_chunks[i]) ^ u64::from_ne_bytes(r_chunks[i]);
     }
-    diff == 0
+    let mut diff8: u8 = 0;
+    for i in 0..l_rem.len() {
+        diff8 |= l_rem[i] ^ r_rem[i];
+    }
+    diff64 == 0 && diff8 == 0
+}
+
+/// Feeds an ASCII-lowercased slice into `hasher` using a `MaybeUninit` stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed header name slice to lowercase and hash.
+/// - `&mut Sha256State` - Active streaming SHA-256 hasher.
+#[inline]
+pub(crate) fn feed_lowercased_ascii(text: &str, hasher: &mut Sha256State) {
+    let bytes: &[u8] = text.as_bytes();
+    let mut stack: [MaybeUninit<u8>; STACK_HEADER_NAME_CAP] =
+        [MaybeUninit::uninit(); STACK_HEADER_NAME_CAP];
+    let mut offset: usize = 0;
+    while offset < bytes.len() {
+        let chunk_len: usize = (bytes.len() - offset).min(STACK_HEADER_NAME_CAP);
+        let mut idx: usize = 0;
+        while idx < chunk_len {
+            stack[idx].write(bytes[offset + idx].to_ascii_lowercase());
+            idx += 1;
+        }
+        let lowered: &[u8] = unsafe { from_raw_parts(stack.as_ptr().cast::<u8>(), chunk_len) };
+        hasher.update(lowered);
+        offset += chunk_len;
+    }
 }
 
 /// Returns current Unix epoch seconds using a process-wide monotonic anchor.
@@ -354,6 +685,31 @@ pub(crate) fn current_unix_secs() -> u64 {
     anchor
         .unix_secs
         .saturating_add(anchor.instant.elapsed().as_secs())
+}
+
+/// Maps an HTTP [`Method`] to its canonical ASCII bytes without heap allocation.
+///
+/// # Arguments
+///
+/// - `&Method` - Request HTTP method.
+///
+/// # Returns
+///
+/// - `&[u8]` - Borrowed uppercase ASCII method bytes.
+#[inline(always)]
+pub(crate) fn method_as_bytes(method: &Method) -> &[u8] {
+    match method {
+        Method::Get => METHOD_BYTES_GET,
+        Method::Post => METHOD_BYTES_POST,
+        Method::Put => METHOD_BYTES_PUT,
+        Method::Delete => METHOD_BYTES_DELETE,
+        Method::Patch => METHOD_BYTES_PATCH,
+        Method::Head => METHOD_BYTES_HEAD,
+        Method::Options => METHOD_BYTES_OPTIONS,
+        Method::Connect => METHOD_BYTES_CONNECT,
+        Method::Trace => METHOD_BYTES_TRACE,
+        Method::Unknown(name) => name.as_bytes(),
+    }
 }
 
 /// Maps an HTTP [`Method`] to its bitmask flag in `SIGNING_METHOD_*`.
@@ -485,7 +841,7 @@ pub(crate) fn build_reject_wire(body: &[u8]) -> Vec<u8> {
     resp.build()
 }
 
-/// Feeds sorted query entries from `request` directly into `hasher` without building a canonical string.
+/// Feeds sorted query entries from `request` directly into `hasher` without heap allocation on single-entry maps.
 ///
 /// # Arguments
 ///
@@ -495,6 +851,18 @@ pub(crate) fn feed_request_query_sorted(request: &Request, hasher: &mut Sha256St
     let querys: &HashMapXxHash3_64<String, VecDeque<String>> = request.get_querys();
     if querys.is_empty() {
         return;
+    }
+    if querys.len() == 1 {
+        for (k, vals) in querys {
+            if vals.len() == 1 {
+                for v in vals {
+                    hasher.update(k.as_bytes());
+                    hasher.update(BYTE_EQ);
+                    hasher.update(v.as_bytes());
+                }
+                return;
+            }
+        }
     }
     let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(querys.len());
     for (k, vals) in querys {

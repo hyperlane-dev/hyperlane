@@ -130,6 +130,7 @@ pub(crate) const SHA256_K_BLOCKS: [[u32; 16]; 4] = {
 };
 
 /// Lowercase hexadecimal encoding table.
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Standard RFC 4648 base64 encoding alphabet.
@@ -177,6 +178,7 @@ pub(crate) const STRIPE_STACK_CANDIDATES: usize = 8;
 pub(crate) const HMAC_OUTER_BIT_LEN_BE: [u8; 8] = 768u64.to_be_bytes();
 
 /// Two-character lowercase hexadecimal lookup table for every byte `0x00..=0xFF`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
     let mut i: usize = 0;
@@ -188,6 +190,7 @@ pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
 };
 
 /// 256-entry ASCII hex nibble decode table (`0..=15` valid, `0xFF` invalid).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_DECODE_LUT: [u8; 256] = {
     let mut table: [u8; 256] = [0xFFu8; 256];
     let mut c: usize = b'0' as usize;

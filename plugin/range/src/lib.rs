@@ -41,6 +41,9 @@ use std::{
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter, Write as _},
+    mem::MaybeUninit,
+    slice::from_raw_parts,
+    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},

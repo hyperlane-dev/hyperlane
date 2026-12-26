@@ -142,6 +142,12 @@ pub(crate) const DFA_CLASS_HEADLESS: u8 = 2;
 /// DFA output code for a malicious scanner or abusive scraper signature.
 pub(crate) const DFA_CLASS_MALICIOUS: u8 = 3;
 
+/// Bit shift packing the 2-bit [`DFA_CLASS_*`](crate) output code into the top bits of each pre-multiplied DFA transition entry.
+pub(crate) const DFA_CLASS_SHIFT: u32 = 30;
+
+/// Bitmask extracting the pre-multiplied state row offset from a packed DFA transition entry.
+pub(crate) const DFA_STATE_OFFSET_MASK: u32 = (1u32 << DFA_CLASS_SHIFT) - 1;
+
 /// Maximum risk score cap (`100`).
 pub(crate) const MAX_RISK_SCORE: u16 = 100;
 

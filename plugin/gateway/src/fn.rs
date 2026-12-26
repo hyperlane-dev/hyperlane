@@ -155,7 +155,14 @@ pub(crate) fn build_upstream_url_from_request(
 /// - `&mut HashSet<String>` - Destination set receiving custom nominated header names.
 #[inline]
 pub(crate) fn collect_custom_connection_tokens(val: &str, tokens: &mut HashSet<String>) {
-    for part in val.split(',') {
+    let whole: &str = val.trim();
+    if whole.is_empty()
+        || whole.eq_ignore_ascii_case(KEEP_ALIVE)
+        || whole.eq_ignore_ascii_case(HEADER_VALUE_CLOSE)
+    {
+        return;
+    }
+    for part in whole.split(',') {
         let trimmed: &str = part.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case(KEEP_ALIVE)
@@ -165,6 +172,37 @@ pub(crate) fn collect_custom_connection_tokens(val: &str, tokens: &mut HashSet<S
         }
         tokens.insert(trimmed.to_ascii_lowercase());
     }
+}
+
+/// Appends one IPv4 octet (`0..=255`) as ASCII decimal digits into `dst`, returning the updated cursor.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination stack buffer pointer with at least 3 writable bytes from `pos`.
+/// - `usize` - Current write offset.
+/// - `u8` - Octet value.
+///
+/// # Returns
+///
+/// - `usize` - Updated write offset.
+#[inline(always)]
+pub(crate) unsafe fn write_ipv4_octet(dst: *mut u8, mut pos: usize, octet: u8) -> usize {
+    unsafe {
+        if octet >= 100 {
+            dst.add(pos).write(ASCII_ZERO + (octet / 100));
+            dst.add(pos + 1).write(ASCII_ZERO + ((octet / 10) % 10));
+            dst.add(pos + 2).write(ASCII_ZERO + (octet % 10));
+            pos += 3;
+        } else if octet >= 10 {
+            dst.add(pos).write(ASCII_ZERO + (octet / 10));
+            dst.add(pos + 1).write(ASCII_ZERO + (octet % 10));
+            pos += 2;
+        } else {
+            dst.add(pos).write(ASCII_ZERO + octet);
+            pos += 1;
+        }
+    }
+    pos
 }
 
 /// Extracts custom lowercased header names listed in incoming request `Connection` headers.

@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-i18n"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 4647 / BCP 47 locale negotiation and internationalization middleware for Hyperlane with 16-byte NEON/SSE2/SWAR Accept-Language and Cookie scanning, fixed-point u16 quality factors, configurable multi-source precedence (Query -> Cookie -> Header -> Accept-Language -> Default), pre-compiled HashMapXxHash3_64 locale indexes, automatic RTL/LTR direction detection, frozen Content-Language and Vary headers, zero-copy I18nCatalog message lookup with fallback chains, zero-future synchronous fast paths, Enforce/Monitor modes, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "i18n", "locale", "bcp47", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

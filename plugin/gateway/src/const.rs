@@ -60,3 +60,13 @@ pub(crate) const GATEWAY_PEER_IP_STACK_CAP: usize = 48;
 
 /// Separator used when appending a peer IP onto an existing `X-Forwarded-For` header.
 pub(crate) const XFF_SEPARATOR: &str = ", ";
+
+/// Bitmask of byte lengths matching standard RFC 9110 hop-by-hop header names (`2, 7, 10, 16, 17, 18, 19`).
+pub(crate) const HOP_BY_HOP_LEN_MASK: u32 =
+    (1 << 2) | (1 << 7) | (1 << 10) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19);
+
+/// ASCII digit zero byte (`0`) used by stack IPv4 formatting.
+pub(crate) const ASCII_ZERO: u8 = b'0';
+
+/// ASCII dot separator byte (`.`) used by stack IPv4 formatting.
+pub(crate) const ASCII_DOT: u8 = b'.';

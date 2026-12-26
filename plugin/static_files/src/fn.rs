@@ -190,7 +190,73 @@ pub(crate) fn scan_decoded_segments(bytes: &[u8], allow_dotfiles: bool) -> Optio
     Some(has_special)
 }
 
-/// Validates and percent-decodes `relative_url` in a single scan pass, returning `(path, has_special)`.
+/// Scans `bytes` starting at `0` for the first occurrence of `0x00`, `'\\'`, `'%'`, or `'/'` using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw relative URL path bytes.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte index of the first special path delimiter or forbidden byte, or `None`.
+#[inline(always)]
+pub(crate) fn find_path_special_simd(bytes: &[u8]) -> Option<usize> {
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_nul: uint8x16_t = vdupq_n_u8(0);
+        let v_bs: uint8x16_t = vdupq_n_u8(BYTE_BACKSLASH);
+        let v_pct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
+        let v_slash: uint8x16_t = vdupq_n_u8(BYTE_SLASH);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let hit: uint8x16_t = vorrq_u8(
+                vorrq_u8(vceqq_u8(chunk, v_nul), vceqq_u8(chunk, v_bs)),
+                vorrq_u8(vceqq_u8(chunk, v_pct), vceqq_u8(chunk, v_slash)),
+            );
+            if vmaxvq_u8(hit) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                    0,
+                );
+                return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_nul: __m128i = _mm_set1_epi8(0);
+        let v_bs: __m128i = _mm_set1_epi8(BYTE_BACKSLASH as i8);
+        let v_pct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
+        let v_slash: __m128i = _mm_set1_epi8(BYTE_SLASH as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let hit: __m128i = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_nul), _mm_cmpeq_epi8(chunk, v_bs)),
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_pct), _mm_cmpeq_epi8(chunk, v_slash)),
+            );
+            let mask: i32 = _mm_movemask_epi8(hit);
+            if mask != 0 {
+                return Some(idx + (mask.trailing_zeros() as usize));
+            }
+            idx += 16;
+        }
+    }
+    while idx < len {
+        let b: u8 = bytes[idx];
+        if b == 0 || b == BYTE_BACKSLASH || b == BYTE_PERCENT || b == BYTE_SLASH {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Validates and percent-decodes `relative_url` in a single SIMD-accelerated pass, returning `(path, has_special)`.
 ///
 /// # Arguments
 ///
@@ -217,25 +283,27 @@ pub(crate) fn validate_and_decode_relative_with_special<'a>(
     }
     let mut has_special: bool = false;
     let mut seg_start: usize = 0;
-    for i in 0..=len {
-        if i < len {
-            let b: u8 = trimmed_bytes[i];
-            if b == 0 || b == BYTE_BACKSLASH {
-                return None;
+    loop {
+        let seg_end: usize = match find_path_special_simd(&trimmed_bytes[seg_start..]) {
+            Some(rel) => {
+                let pos: usize = seg_start + rel;
+                let b: u8 = trimmed_bytes[pos];
+                if b == 0 || b == BYTE_BACKSLASH {
+                    return None;
+                }
+                if b == BYTE_PERCENT {
+                    let decoded: String = percent_decode_path(relative_url)?;
+                    let trimmed: &str = decoded.trim_start_matches('/');
+                    let special: bool = scan_decoded_segments(trimmed.as_bytes(), allow_dotfiles)?;
+                    return Some((Cow::Owned(trimmed.to_owned()), special));
+                }
+                pos
             }
-            if b == BYTE_PERCENT {
-                let decoded: String = percent_decode_path(relative_url)?;
-                let trimmed: &str = decoded.trim_start_matches('/');
-                let special: bool = scan_decoded_segments(trimmed.as_bytes(), allow_dotfiles)?;
-                return Some((Cow::Owned(trimmed.to_owned()), special));
-            }
-            if b != BYTE_SLASH {
-                continue;
-            }
-        }
-        let seg: &[u8] = &trimmed_bytes[seg_start..i];
+            None => len,
+        };
+        let seg: &[u8] = &trimmed_bytes[seg_start..seg_end];
         if seg.is_empty() {
-            if i < len {
+            if seg_end < len {
                 has_special = true;
             }
         } else if seg.len() == 1 && seg[0] == BYTE_DOT {
@@ -245,7 +313,10 @@ pub(crate) fn validate_and_decode_relative_with_special<'a>(
         {
             return None;
         }
-        seg_start = i + 1;
+        if seg_end == len {
+            break;
+        }
+        seg_start = seg_end + 1;
     }
     Some((Cow::Borrowed(&relative_url[start..]), has_special))
 }
@@ -286,16 +357,17 @@ pub(crate) fn write_hex_u64_compact(mut value: u64, buf: &mut [u8], pos: usize) 
         buf[pos] = BYTE_ZERO;
         return pos + 1;
     }
-    let mut tmp: [u8; 16] = [0u8; 16];
+    let mut tmp: [MaybeUninit<u8>; 16] = [MaybeUninit::uninit(); 16];
     let mut idx: usize = 16;
     while value > 0 {
         idx -= 1;
-        tmp[idx] = HEX_DIGITS[(value & 0x0F) as usize];
+        tmp[idx].write(HEX_DIGITS[(value & 0x0F) as usize]);
         value >>= 4;
     }
-    let slice: &[u8] = &tmp[idx..];
-    buf[pos..pos + slice.len()].copy_from_slice(slice);
-    pos + slice.len()
+    let len: usize = 16 - idx;
+    let slice: &[u8] = unsafe { from_raw_parts(tmp.as_ptr().add(idx).cast::<u8>(), len) };
+    buf[pos..pos + len].copy_from_slice(slice);
+    pos + len
 }
 
 /// Computes a deterministic strong `ETag` from file byte length and modification timestamp.
@@ -317,7 +389,7 @@ pub(crate) fn compute_file_etag(size: u64, modified_ms: u64) -> String {
     pos = write_hex_u64_compact(modified_ms, &mut buf, pos + 1);
     buf[pos] = BYTE_QUOTE;
     pos += 1;
-    from_utf8(&buf[..pos]).unwrap_or_default().to_owned()
+    unsafe { from_utf8_unchecked(&buf[..pos]) }.to_owned()
 }
 
 /// Extracts modification time in milliseconds since Unix epoch from filesystem [`Metadata`].
@@ -355,27 +427,28 @@ pub(crate) fn write_usize_decimal(mut value: usize, buf: &mut [u8], pos: usize) 
         buf[pos] = BYTE_ZERO + value as u8;
         return pos + 1;
     }
-    let mut digits: [u8; 20] = [0u8; 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut idx: usize = 20;
     while value >= 100 {
         let pair: usize = (value % 100) * 2;
         value /= 100;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     if value >= 10 {
         let pair: usize = value * 2;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         idx -= 1;
-        digits[idx] = BYTE_ZERO + value as u8;
+        digits[idx].write(BYTE_ZERO + value as u8);
     }
-    let slice: &[u8] = &digits[idx..];
-    buf[pos..pos + slice.len()].copy_from_slice(slice);
-    pos + slice.len()
+    let len: usize = 20 - idx;
+    let slice: &[u8] = unsafe { from_raw_parts(digits.as_ptr().add(idx).cast::<u8>(), len) };
+    buf[pos..pos + len].copy_from_slice(slice);
+    pos + len
 }
 
 /// Formats `bytes <start>-<end>/<total>` into a stack buffer without heap allocation.
@@ -404,7 +477,7 @@ pub(crate) fn format_content_range_stack(
     pos = write_usize_decimal(end, buf, pos + 1);
     buf[pos] = BYTE_SLASH;
     pos = write_usize_decimal(total, buf, pos + 1);
-    from_utf8(&buf[..pos]).unwrap_or_default()
+    unsafe { from_utf8_unchecked(&buf[..pos]) }
 }
 
 /// Formats `bytes */<total>` into a stack buffer without heap allocation.
@@ -425,7 +498,7 @@ pub(crate) fn format_unsatisfiable_range_stack(
     let prefix: &[u8] = CONTENT_RANGE_UNSAT_PREFIX.as_bytes();
     buf[..prefix.len()].copy_from_slice(prefix);
     let pos: usize = write_usize_decimal(total, buf, prefix.len());
-    from_utf8(&buf[..pos]).unwrap_or_default()
+    unsafe { from_utf8_unchecked(&buf[..pos]) }
 }
 
 /// Parses `Accept-Encoding` into a two-bit sidecar acceptance mask (`ENCODING_MASK_BR | ENCODING_MASK_GZIP`) in one pass.

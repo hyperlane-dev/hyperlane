@@ -81,7 +81,7 @@ pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
 }
 
-/// Validates a 36-byte RFC 4122 UUID (`8-4-4-4-12`) using a branchless hex LUT.
+/// Validates a 36-byte RFC 4122 UUID (`8-4-4-4-12`) using 16-byte SIMD hex validation and dash position checks.
 ///
 /// # Arguments
 ///
@@ -92,20 +92,114 @@ pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
 /// - `bool` - `true` when `bytes` is a valid canonical UUID.
 #[inline]
 pub(crate) fn is_valid_uuid(bytes: &[u8]) -> bool {
-    if bytes.len() != UUID_LEN {
+    if bytes.len() != UUID_LEN
+        || bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+    {
         return false;
     }
-    for (idx, &b) in bytes.iter().enumerate() {
-        let is_dash_pos: bool = idx == 8 || idx == 13 || idx == 18 || idx == 23;
-        if is_dash_pos {
-            if b != b'-' {
-                return false;
-            }
-        } else if HEX_LUT[b as usize] == 0xFF {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_zero: uint8x16_t = vdupq_n_u8(b'0');
+        let v_nine: uint8x16_t = vdupq_n_u8(b'9');
+        let v_a: uint8x16_t = vdupq_n_u8(b'a');
+        let v_f: uint8x16_t = vdupq_n_u8(b'f');
+        let v_dash: uint8x16_t = vdupq_n_u8(b'-');
+        let v_case: uint8x16_t = vdupq_n_u8(0x20);
+        let c0: uint8x16_t = vld1q_u8(ptr);
+        let l0: uint8x16_t = vorrq_u8(c0, v_case);
+        let ok0: uint8x16_t = vorrq_u8(
+            vorrq_u8(
+                vandq_u8(vcgeq_u8(c0, v_zero), vcleq_u8(c0, v_nine)),
+                vandq_u8(vcgeq_u8(l0, v_a), vcleq_u8(l0, v_f)),
+            ),
+            vceqq_u8(c0, v_dash),
+        );
+        let c1: uint8x16_t = vld1q_u8(ptr.add(16));
+        let l1: uint8x16_t = vorrq_u8(c1, v_case);
+        let ok1: uint8x16_t = vorrq_u8(
+            vorrq_u8(
+                vandq_u8(vcgeq_u8(c1, v_zero), vcleq_u8(c1, v_nine)),
+                vandq_u8(vcgeq_u8(l1, v_a), vcleq_u8(l1, v_f)),
+            ),
+            vceqq_u8(c1, v_dash),
+        );
+        if vminvq_u8(vandq_u8(ok0, ok1)) == 0 {
             return false;
         }
+        let dash0: uint8x16_t = vceqq_u8(c0, v_dash);
+        let dash1: uint8x16_t = vceqq_u8(c1, v_dash);
+        let m0: u64 = vget_lane_u64(
+            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(dash0), 4)),
+            0,
+        );
+        let m1: u64 = vget_lane_u64(
+            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(dash1), 4)),
+            0,
+        );
+        if m0 != ((0xFu64 << (8 * 4)) | (0xFu64 << (13 * 4)))
+            || m1 != ((0xFu64 << (2 * 4)) | (0xFu64 << (7 * 4)))
+        {
+            return false;
+        }
+        HEX_LUT[bytes[32] as usize] != 0xFF
+            && HEX_LUT[bytes[33] as usize] != 0xFF
+            && HEX_LUT[bytes[34] as usize] != 0xFF
+            && HEX_LUT[bytes[35] as usize] != 0xFF
     }
-    true
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_b0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+        let v_a9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+        let v_ba: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+        let v_af: __m128i = _mm_set1_epi8((b'f' + 1) as i8);
+        let v_dash: __m128i = _mm_set1_epi8(b'-' as i8);
+        let v_case: __m128i = _mm_set1_epi8(0x20);
+        let c0: __m128i = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let l0: __m128i = _mm_or_si128(c0, v_case);
+        let ok0: __m128i = _mm_or_si128(
+            _mm_or_si128(
+                _mm_and_si128(_mm_cmpgt_epi8(c0, v_b0), _mm_cmplt_epi8(c0, v_a9)),
+                _mm_and_si128(_mm_cmpgt_epi8(l0, v_ba), _mm_cmplt_epi8(l0, v_af)),
+            ),
+            _mm_cmpeq_epi8(c0, v_dash),
+        );
+        let c1: __m128i = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+        let l1: __m128i = _mm_or_si128(c1, v_case);
+        let ok1: __m128i = _mm_or_si128(
+            _mm_or_si128(
+                _mm_and_si128(_mm_cmpgt_epi8(c1, v_b0), _mm_cmplt_epi8(c1, v_a9)),
+                _mm_and_si128(_mm_cmpgt_epi8(l1, v_ba), _mm_cmplt_epi8(l1, v_af)),
+            ),
+            _mm_cmpeq_epi8(c1, v_dash),
+        );
+        if _mm_movemask_epi8(_mm_and_si128(ok0, ok1)) != 0xFFFF {
+            return false;
+        }
+        let d0: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(c0, v_dash));
+        let d1: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(c1, v_dash));
+        if d0 != ((1 << 8) | (1 << 13)) || d1 != ((1 << 2) | (1 << 7)) {
+            return false;
+        }
+        HEX_LUT[bytes[32] as usize] != 0xFF
+            && HEX_LUT[bytes[33] as usize] != 0xFF
+            && HEX_LUT[bytes[34] as usize] != 0xFF
+            && HEX_LUT[bytes[35] as usize] != 0xFF
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        for (idx, &b) in bytes.iter().enumerate() {
+            let is_dash_pos: bool = idx == 8 || idx == 13 || idx == 18 || idx == 23;
+            if !is_dash_pos && HEX_LUT[b as usize] == 0xFF {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Validates a practical RFC-safe email address (`local@domain.tld`) using LUT checks.
@@ -213,7 +307,7 @@ pub(crate) fn is_valid_iso_date(bytes: &[u8]) -> bool {
     day >= 1 && day <= max_day
 }
 
-/// Validates that `bytes` is non-empty and consists strictly of ASCII alphanumeric bytes.
+/// Validates that `bytes` is non-empty and consists strictly of ASCII alphanumeric bytes using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -224,7 +318,54 @@ pub(crate) fn is_valid_iso_date(bytes: &[u8]) -> bool {
 /// - `bool` - `true` when every byte is in `[A-Za-z0-9]` and length is positive.
 #[inline(always)]
 pub(crate) fn is_valid_alphanum(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.iter().all(|b: &u8| ALNUM_LUT[*b as usize])
+    if bytes.is_empty() {
+        return false;
+    }
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_zero: uint8x16_t = vdupq_n_u8(b'0');
+        let v_nine: uint8x16_t = vdupq_n_u8(b'9');
+        let v_a: uint8x16_t = vdupq_n_u8(b'a');
+        let v_z: uint8x16_t = vdupq_n_u8(b'z');
+        let v_case: uint8x16_t = vdupq_n_u8(0x20);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let lower: uint8x16_t = vorrq_u8(chunk, v_case);
+            let ok: uint8x16_t = vorrq_u8(
+                vandq_u8(vcgeq_u8(chunk, v_zero), vcleq_u8(chunk, v_nine)),
+                vandq_u8(vcgeq_u8(lower, v_a), vcleq_u8(lower, v_z)),
+            );
+            if vminvq_u8(ok) == 0 {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_b0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+        let v_a9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+        let v_ba: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+        let v_az: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+        let v_case: __m128i = _mm_set1_epi8(0x20);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let lower: __m128i = _mm_or_si128(chunk, v_case);
+            let ok: __m128i = _mm_or_si128(
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, v_b0), _mm_cmplt_epi8(chunk, v_a9)),
+                _mm_and_si128(_mm_cmpgt_epi8(lower, v_ba), _mm_cmplt_epi8(lower, v_az)),
+            );
+            if _mm_movemask_epi8(ok) != 0xFFFF {
+                return false;
+            }
+            idx += 16;
+        }
+    }
+    bytes[idx..].iter().all(|b: &u8| ALNUM_LUT[*b as usize])
 }
 
 /// Evaluates a built-in [`StringFormat`] validator against `value`.
@@ -399,7 +540,7 @@ pub(crate) fn make_failure(
     }
 }
 
-/// Appends a JSON-escaped quoted string directly into `out`.
+/// Appends a JSON-escaped quoted string directly into `out` using 16-byte SIMD clean-span scanning.
 ///
 /// # Arguments
 ///
@@ -408,8 +549,60 @@ pub(crate) fn make_failure(
 pub(crate) fn push_json_escaped_str(out: &mut Vec<u8>, text: &str) {
     out.push(b'"');
     let bytes: &[u8] = text.as_bytes();
+    let len: usize = bytes.len();
     let mut flush_from: usize = 0;
-    for (idx, &b) in bytes.iter().enumerate() {
+    let mut idx: usize = 0;
+    while idx < len {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let ptr: *const u8 = bytes.as_ptr();
+            let v_quote: uint8x16_t = vdupq_n_u8(b'"');
+            let v_bs: uint8x16_t = vdupq_n_u8(b'\\');
+            let v_space: uint8x16_t = vdupq_n_u8(0x20);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let esc: uint8x16_t = vorrq_u8(
+                    vcltq_u8(chunk, v_space),
+                    vorrq_u8(vceqq_u8(chunk, v_quote), vceqq_u8(chunk, v_bs)),
+                );
+                if vmaxvq_u8(esc) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(esc), 4)),
+                        0,
+                    );
+                    idx += (nibbles.trailing_zeros() as usize) >> 2;
+                    break;
+                }
+                idx += 16;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let ptr: *const u8 = bytes.as_ptr();
+            let v_zero: __m128i = _mm_set1_epi8(0);
+            let v_quote: __m128i = _mm_set1_epi8(b'"' as i8);
+            let v_bs: __m128i = _mm_set1_epi8(b'\\' as i8);
+            let v_space: __m128i = _mm_set1_epi8(0x20);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let low_mask: i32 = _mm_movemask_epi8(_mm_cmplt_epi8(chunk, v_space))
+                    & !_mm_movemask_epi8(_mm_cmplt_epi8(chunk, v_zero));
+                let punct_mask: i32 = _mm_movemask_epi8(_mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, v_quote),
+                    _mm_cmpeq_epi8(chunk, v_bs),
+                ));
+                let mask: i32 = low_mask | punct_mask;
+                if mask != 0 {
+                    idx += mask.trailing_zeros() as usize;
+                    break;
+                }
+                idx += 16;
+            }
+        }
+        if idx >= len {
+            break;
+        }
+        let b: u8 = bytes[idx];
         let esc: Option<&[u8]> = match b {
             b'"' => Some(ESC_QUOTE),
             b'\\' => Some(ESC_BACKSLASH),
@@ -419,7 +612,10 @@ pub(crate) fn push_json_escaped_str(out: &mut Vec<u8>, text: &str) {
             b'\r' => Some(ESC_CR),
             b'\t' => Some(ESC_TAB),
             _ if b < 0x20 => None,
-            _ => continue,
+            _ => {
+                idx += 1;
+                continue;
+            }
         };
         if flush_from < idx {
             out.extend_from_slice(&bytes[flush_from..idx]);
@@ -431,9 +627,10 @@ pub(crate) fn push_json_escaped_str(out: &mut Vec<u8>, text: &str) {
             out.push(HEX_DIGITS[(b >> 4) as usize]);
             out.push(HEX_DIGITS[(b & 0x0f) as usize]);
         }
-        flush_from = idx + 1;
+        idx += 1;
+        flush_from = idx;
     }
-    if flush_from < bytes.len() {
+    if flush_from < len {
         out.extend_from_slice(&bytes[flush_from..]);
     }
     out.push(b'"');
@@ -463,8 +660,20 @@ pub(crate) fn build_problem_json(type_uri: &str, failure: &ValidationFailure) ->
     out.extend_from_slice(JSON_TITLE_KEY);
     push_json_escaped_str(&mut out, title);
     out.extend_from_slice(JSON_STATUS_KEY);
-    let status_text: String = status.to_string();
-    out.extend_from_slice(status_text.as_bytes());
+    let mut status_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let mut s_val: usize = status;
+    let mut s_pos: usize = 20;
+    loop {
+        s_pos -= 1;
+        status_buf[s_pos].write(b'0' + (s_val % 10) as u8);
+        s_val /= 10;
+        if s_val == 0 {
+            break;
+        }
+    }
+    let status_slice: &[u8] =
+        unsafe { from_raw_parts(status_buf.as_ptr().add(s_pos).cast::<u8>(), 20 - s_pos) };
+    out.extend_from_slice(status_slice);
     out.extend_from_slice(JSON_DETAIL_KEY);
     push_json_escaped_str(&mut out, failure.get_message());
     out.extend_from_slice(JSON_FIELD_KEY);

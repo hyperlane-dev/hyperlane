@@ -1,0 +1,1108 @@
+use super::*;
+
+/// Returns the current worker thread's telemetry stripe index in `0..TELEMETRY_STRIPE_COUNT`.
+///
+/// # Returns
+///
+/// - `usize` - Worker-local stripe index.
+#[inline(always)]
+pub(crate) fn current_stripe_idx() -> usize {
+    TELEMETRY_STRIPE_IDX.with(|idx: &usize| *idx)
+}
+
+/// Maps an HTTP [`Method`] to its single-bit exclusion flag (`METHOD_BIT_*`).
+///
+/// # Arguments
+///
+/// - `&Method` - Incoming HTTP request method.
+///
+/// # Returns
+///
+/// - `u16` - Single-bit method flag.
+#[inline(always)]
+pub(crate) fn method_to_bit(method: &Method) -> u16 {
+    match method {
+        Method::Get => METHOD_BIT_GET,
+        Method::Head => METHOD_BIT_HEAD,
+        Method::Post => METHOD_BIT_POST,
+        Method::Put => METHOD_BIT_PUT,
+        Method::Patch => METHOD_BIT_PATCH,
+        Method::Delete => METHOD_BIT_DELETE,
+        Method::Options => METHOD_BIT_OPTIONS,
+        _ => METHOD_BIT_OTHER,
+    }
+}
+
+/// Trims leading and trailing HTTP optional whitespace (`' '` and `'\t'`) from `bytes`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+///
+/// # Returns
+///
+/// - `&[u8]` - Trimmed byte slice.
+#[inline(always)]
+pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == BYTE_SPACE || first == BYTE_TAB {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == BYTE_SPACE || last == BYTE_TAB {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Finds the first index of `needle` inside `bytes` using 16-byte NEON/SSE2 or 8-byte SWAR scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Byte slice to scan.
+/// - `u8` - Target delimiter byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte offset of first match, or `None`.
+#[inline(always)]
+pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: uint8x16_t = vdupq_n_u8(needle);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let eq: uint8x16_t = vceqq_u8(chunk, vneedle);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
+        }
+        for (offset, &byte) in bytes[idx..].iter().enumerate() {
+            if byte == needle {
+                return Some(idx + offset);
+            }
+        }
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        unsafe {
+            let vneedle: __m128i = _mm_set1_epi8(needle as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vneedle));
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+        }
+        for (offset, &byte) in bytes[idx..].iter().enumerate() {
+            if byte == needle {
+                return Some(idx + offset);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut idx: usize = 0;
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let xored: u64 = word ^ spread;
+            let has_match: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            if has_match != 0 {
+                return Some(idx + ((has_match.trailing_zeros() as usize) >> 3));
+            }
+            idx += 8;
+        }
+        for (offset, &byte) in tail.iter().enumerate() {
+            if byte == needle {
+                return Some(idx + offset);
+            }
+        }
+        None
+    }
+}
+
+/// Reports whether `bytes` contains any HTTP control byte (`< 0x20` except `HTAB`, or `0x7F`) using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate HTTP header or directive byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when an illegal control byte is present.
+#[inline(always)]
+pub(crate) fn has_invalid_header_byte_simd(bytes: &[u8]) -> bool {
+    let mut idx: usize = 0;
+    let len: usize = bytes.len();
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vspace: uint8x16_t = vdupq_n_u8(BYTE_SPACE);
+        let vtab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
+        let vdel: uint8x16_t = vdupq_n_u8(BYTE_DEL);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(chunk, vdel));
+            if vmaxvq_u8(bad) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vzero: __m128i = _mm_set1_epi8(0);
+        let vspace: __m128i = _mm_set1_epi8(BYTE_SPACE as i8);
+        let vtab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
+        let vdel: __m128i = _mm_set1_epi8(BYTE_DEL as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let is_low: __m128i =
+                _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+            let bad_low: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(chunk, vtab), is_low);
+            let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+            if _mm_movemask_epi8(_mm_or_si128(bad_low, is_del)) != 0 {
+                return true;
+            }
+            idx += 16;
+        }
+    }
+    for &b in &bytes[idx..] {
+        if b != BYTE_TAB && (b < BYTE_SPACE || b == BYTE_DEL) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Performs 16-byte NEON/SSE2 (or 8-byte SWAR) ASCII case-insensitive substring matching for crawler `User-Agent` tokens.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw incoming `User-Agent` header bytes.
+/// - `&[u8]` - Non-empty pre-lowercased ASCII crawler token bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `haystack` contains `lower_needle` ignoring ASCII case.
+#[inline]
+pub(crate) fn contains_ascii_icase_simd(haystack: &[u8], lower_needle: &[u8]) -> bool {
+    let nlen: usize = lower_needle.len();
+    let hlen: usize = haystack.len();
+    if nlen == 0 || nlen > hlen {
+        return false;
+    }
+    let first: u8 = lower_needle[0];
+    let first_is_alpha: bool = first.is_ascii_lowercase();
+    let first_folded: u8 = if first_is_alpha {
+        first | ASCII_CASE_BIT
+    } else {
+        first
+    };
+    let limit: usize = hlen - nlen;
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let vtarget: uint8x16_t = vdupq_n_u8(first_folded);
+        let vmask: uint8x16_t = vdupq_n_u8(if first_is_alpha { ASCII_CASE_BIT } else { 0 });
+        while idx + 16 <= limit + 1 {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let folded: uint8x16_t = vorrq_u8(chunk, vmask);
+            let eq: uint8x16_t = vceqq_u8(folded, vtarget);
+            if vmaxvq_u8(eq) != 0 {
+                let mut nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                while nibbles != 0 {
+                    let off: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                    let cand: usize = idx + off;
+                    if haystack[cand..cand + nlen].eq_ignore_ascii_case(lower_needle) {
+                        return true;
+                    }
+                    nibbles &= !(0xFu64 << (off * 4));
+                }
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = haystack.as_ptr();
+        let vtarget: __m128i = _mm_set1_epi8(first_folded as i8);
+        let vmask: __m128i = _mm_set1_epi8(if first_is_alpha {
+            ASCII_CASE_BIT as i8
+        } else {
+            0
+        });
+        while idx + 16 <= limit + 1 {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let folded: __m128i = _mm_or_si128(chunk, vmask);
+            let mut mask: u32 = _mm_movemask_epi8(_mm_cmpeq_epi8(folded, vtarget)) as u32;
+            while mask != 0 {
+                let off: usize = mask.trailing_zeros() as usize;
+                let cand: usize = idx + off;
+                if haystack[cand..cand + nlen].eq_ignore_ascii_case(lower_needle) {
+                    return true;
+                }
+                mask &= mask - 1;
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let fold_mask: u64 = if first_is_alpha {
+            SWAR_LO_ONES * u64::from(ASCII_CASE_BIT)
+        } else {
+            0
+        };
+        let spread: u64 = SWAR_LO_ONES * u64::from(first_folded);
+        while idx + 8 <= limit + 1 {
+            let block: [u8; 8] = [
+                haystack[idx],
+                haystack[idx + 1],
+                haystack[idx + 2],
+                haystack[idx + 3],
+                haystack[idx + 4],
+                haystack[idx + 5],
+                haystack[idx + 6],
+                haystack[idx + 7],
+            ];
+            let word: u64 = u64::from_le_bytes(block) | fold_mask;
+            let xored: u64 = word ^ spread;
+            let mut hits: u64 = xored.wrapping_sub(SWAR_LO_ONES) & !xored & SWAR_HI_BITS;
+            while hits != 0 {
+                let off: usize = (hits.trailing_zeros() as usize) >> 3;
+                let cand: usize = idx + off;
+                if haystack[cand..cand + nlen].eq_ignore_ascii_case(lower_needle) {
+                    return true;
+                }
+                hits &= hits - 1;
+            }
+            idx += 8;
+        }
+    }
+    while idx <= limit {
+        let byte: u8 = haystack[idx];
+        let folded: u8 = if first_is_alpha {
+            byte | ASCII_CASE_BIT
+        } else {
+            byte
+        };
+        if folded == first_folded && haystack[idx..idx + nlen].eq_ignore_ascii_case(lower_needle) {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Formats a 64-bit digest into a strong RFC 9110 quoted ETag (`"<16 hex>"`) using `MaybeUninit`.
+///
+/// # Arguments
+///
+/// - `u64` - 64-bit `XxHash3_64` digest.
+///
+/// # Returns
+///
+/// - `String` - 18-byte quoted strong ETag string.
+#[inline]
+pub(crate) fn format_strong_etag(digest: u64) -> String {
+    let mut out: MaybeUninit<[u8; 18]> = MaybeUninit::uninit();
+    let ptr: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    let bytes: [u8; 8] = digest.to_be_bytes();
+    unsafe {
+        ptr.write(BYTE_QUOTE);
+        for (i, &byte) in bytes.iter().enumerate() {
+            let pair: usize = (byte as usize) * 2;
+            ptr.add(1 + i * 2).write(HEX_PAIR_LUT[pair]);
+            ptr.add(2 + i * 2).write(HEX_PAIR_LUT[pair + 1]);
+        }
+        ptr.add(17).write(BYTE_QUOTE);
+        let arr: [u8; 18] = out.assume_init();
+        from_utf8_unchecked(&arr).to_owned()
+    }
+}
+
+/// Computes the strong quoted `XxHash3_64` ETag for a pre-serialized `/robots.txt` document.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Serialized `/robots.txt` UTF-8 bytes.
+///
+/// # Returns
+///
+/// - `String` - Strong quoted ETag string.
+#[inline]
+pub(crate) fn compute_robots_etag(body: &[u8]) -> String {
+    let mut hasher: XxHash3_64 = XxHash3_64::with_seed(0);
+    hasher.write(body);
+    format_strong_etag(hasher.finish())
+}
+
+/// Evaluates an incoming `If-None-Match` header against `expected_etag` using SIMD comma scanning.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `If-None-Match` header value.
+/// - `&str` - Expected strong quoted ETag (`"..."`).
+///
+/// # Returns
+///
+/// - `bool` - `true` when `If-None-Match` contains `*` or matches `expected_etag` (strong or weak).
+#[inline]
+pub(crate) fn if_none_match_matches(header_value: &str, expected_etag: &str) -> bool {
+    let expected: &[u8] = expected_etag.as_bytes();
+    let mut rest: &[u8] = header_value.as_bytes();
+    loop {
+        let (part, next_rest): (&[u8], &[u8]) = match find_byte_simd(rest, BYTE_COMMA) {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[]),
+        };
+        let token: &[u8] = trim_ows(part);
+        if token == WILDCARD_TOKEN.as_bytes() {
+            return true;
+        }
+        let unweak: &[u8] = if token.len() >= 2 && token[0] == b'W' && token[1] == BYTE_SLASH {
+            &token[2..]
+        } else {
+            token
+        };
+        if unweak == expected {
+            return true;
+        }
+        if next_rest.is_empty() {
+            break;
+        }
+        rest = next_rest;
+    }
+    false
+}
+
+/// Normalizes a configured HTTP path, enforcing a leading `/` and zero control bytes.
+///
+/// # Arguments
+///
+/// - `&str` - Raw path string.
+///
+/// # Returns
+///
+/// - `Result<String, RobotsError>` - Normalized path (trailing slashes stripped except for `"/"`).
+pub(crate) fn normalize_path(raw: &str) -> Result<String, RobotsError> {
+    if has_invalid_header_byte_simd(raw.as_bytes()) {
+        return Err(RobotsError::InvalidPath(raw.to_owned()));
+    }
+    let trimmed: &str = raw.trim();
+    if !trimmed.starts_with(ROOT_PATH) {
+        return Err(RobotsError::InvalidPath(raw.to_owned()));
+    }
+    let without_trailing: &str = trimmed.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        Ok(ROOT_PATH.to_owned())
+    } else {
+        Ok(without_trailing.to_owned())
+    }
+}
+
+/// Checks whether `path` matches `normalized_prefix` on a clean `/` segment boundary.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&str` - Prefix previously normalized with [`normalize_path`].
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `normalized_prefix` or is nested beneath it.
+#[inline(always)]
+pub(crate) fn path_matches_prefix(path: &str, normalized_prefix: &str) -> bool {
+    if normalized_prefix == ROOT_PATH {
+        return path.starts_with(ROOT_PATH);
+    }
+    let Some(rest) = path.strip_prefix(normalized_prefix) else {
+        return false;
+    };
+    rest.is_empty() || rest.as_bytes()[0] == BYTE_SLASH
+}
+
+/// Normalizes a configured hostname to lowercase without whitespace, port, or control bytes.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate hostname string.
+///
+/// # Returns
+///
+/// - `Result<String, RobotsError>` - Normalized lowercase hostname or validation error.
+pub(crate) fn normalize_host(raw: &str) -> Result<String, RobotsError> {
+    if has_invalid_header_byte_simd(raw.as_bytes()) {
+        return Err(RobotsError::InvalidHost(raw.to_owned()));
+    }
+    let trimmed: &str = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(' ') {
+        return Err(RobotsError::InvalidHost(raw.to_owned()));
+    }
+    Ok(strip_host_port(trimmed).to_ascii_lowercase())
+}
+
+/// Extracts the bare hostname portion from an HTTP `Host` header value, stripping any `:port` suffix.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Host` header value (for example `"api.example.com:8080"` or `"[::1]:8080"`).
+///
+/// # Returns
+///
+/// - `&str` - Host slice without optional `:port`.
+#[inline(always)]
+pub(crate) fn strip_host_port(raw_host: &str) -> &str {
+    let trimmed: &str = raw_host.trim();
+    if trimmed.starts_with('[') {
+        match trimmed.find(']') {
+            Some(end) => &trimmed[..=end],
+            None => trimmed,
+        }
+    } else {
+        match trimmed.find(':') {
+            Some(colon) => &trimmed[..colon],
+            None => trimmed,
+        }
+    }
+}
+
+/// Borrows the last value of a lowercased request header in `O(1)` time without allocating.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last value slice, if present.
+#[inline(always)]
+pub(crate) fn request_header_back<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    headers
+        .get(lower_name)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
+
+/// Compiles one RFC 9309 `Allow` or `Disallow` pattern into a fast matcher structure.
+///
+/// # Arguments
+///
+/// - `bool` - `true` for `Allow`, `false` for `Disallow`.
+/// - `&str` - Raw rule pattern string.
+///
+/// # Returns
+///
+/// - `Result<CompiledRulePattern, RobotsError>` - Compiled non-empty rule pattern, or validation error.
+pub(crate) fn compile_rule_pattern(
+    allow: bool,
+    raw: &str,
+) -> Result<CompiledRulePattern, RobotsError> {
+    if has_invalid_header_byte_simd(raw.as_bytes()) {
+        return Err(RobotsError::InvalidRulePattern(raw.to_owned()));
+    }
+    let trimmed: &str = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RobotsError::InvalidRulePattern(raw.to_owned()));
+    }
+    if !trimmed.starts_with(ROOT_PATH) && !trimmed.starts_with(WILDCARD_TOKEN) {
+        return Err(RobotsError::InvalidRulePattern(raw.to_owned()));
+    }
+    let bytes: &[u8] = trimmed.as_bytes();
+    let anchored_end: bool = bytes.last() == Some(&BYTE_DOLLAR);
+    let core: &[u8] = if anchored_end {
+        &bytes[..bytes.len() - 1]
+    } else {
+        bytes
+    };
+    let has_wildcard: bool = find_byte_simd(core, BYTE_ASTERISK).is_some();
+    let simple_prefix: bool = !has_wildcard && !anchored_end;
+    let segments: Box<[Box<[u8]>]> = core
+        .split(|&b: &u8| b == BYTE_ASTERISK)
+        .map(|seg: &[u8]| seg.to_vec().into_boxed_slice())
+        .collect::<Vec<Box<[u8]>>>()
+        .into_boxed_slice();
+    Ok(CompiledRulePattern {
+        allow,
+        raw: trimmed.to_owned(),
+        segments,
+        anchored_end,
+        simple_prefix,
+        specificity: trimmed.len(),
+    })
+}
+
+/// Evaluates whether `path` satisfies a compiled RFC 9309 rule pattern (`*` wildcards and `$` anchor).
+///
+/// # Arguments
+///
+/// - `&CompiledRulePattern` - Pre-compiled RFC 9309 rule pattern.
+/// - `&[u8]` - Incoming request path bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` matches the rule.
+#[inline]
+pub(crate) fn matches_rfc9309_pattern(rule: &CompiledRulePattern, path: &[u8]) -> bool {
+    if rule.simple_prefix {
+        return path.starts_with(&rule.segments[0]);
+    }
+    let first: &[u8] = &rule.segments[0];
+    if !path.starts_with(first) {
+        return false;
+    }
+    if rule.segments.len() == 1 {
+        return path.len() == first.len();
+    }
+    let mut pos: usize = first.len();
+    let last_idx: usize = rule.segments.len() - 1;
+    for seg in &rule.segments[1..last_idx] {
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(found) = find_subslice(&path[pos..], seg) else {
+            return false;
+        };
+        pos += found + seg.len();
+    }
+    let tail: &[u8] = &rule.segments[last_idx];
+    if rule.anchored_end {
+        return path.len() >= pos + tail.len() && path[path.len() - tail.len()..] == *tail;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    find_subslice(&path[pos..], tail).is_some()
+}
+
+/// Locates the first occurrence of non-empty `needle` inside `haystack` using SIMD first-byte scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Remaining path slice.
+/// - `&[u8]` - Non-empty literal segment to locate.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Start offset of first match inside `haystack`.
+#[inline]
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen: usize = needle.len();
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first: u8 = needle[0];
+    let limit: usize = haystack.len() - nlen;
+    let mut pos: usize = 0;
+    while pos <= limit {
+        let rel: usize = find_byte_simd(&haystack[pos..=limit], first)?;
+        let cand: usize = pos + rel;
+        if haystack[cand..cand + nlen] == *needle {
+            return Some(cand);
+        }
+        pos = cand + 1;
+    }
+    None
+}
+
+/// Formats an ordered slice of [`RobotsDirective`] values with optional bot targeting into an `X-Robots-Tag` header string.
+///
+/// # Arguments
+///
+/// - `Option<&str>` - Optional crawler product token scoping the header.
+/// - `&[RobotsDirective]` - Ordered non-empty directives.
+///
+/// # Returns
+///
+/// - `Result<String, RobotsError>` - Pre-formatted `X-Robots-Tag` header value or validation error.
+pub(crate) fn format_directives(
+    bot_name: Option<&str>,
+    directives: &[RobotsDirective],
+) -> Result<String, RobotsError> {
+    if directives.is_empty() {
+        return Err(RobotsError::EmptyTagDirectives);
+    }
+    let mut out: String = String::with_capacity(64);
+    if let Some(bot) = bot_name {
+        if has_invalid_header_byte_simd(bot.as_bytes()) {
+            return Err(RobotsError::InvalidHeaderValue(bot.to_owned()));
+        }
+        let trimmed: &str = bot.trim();
+        if trimmed.is_empty() || trimmed.contains(':') || trimmed.contains(' ') {
+            return Err(RobotsError::InvalidHeaderValue(bot.to_owned()));
+        }
+        out.push_str(trimmed);
+        out.push_str(BOT_SCOPE_SEP);
+    }
+    for (idx, directive) in directives.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(DIRECTIVE_SEP);
+        }
+        match directive {
+            RobotsDirective::NoIndex => out.push_str(DIRECTIVE_NOINDEX),
+            RobotsDirective::NoFollow => out.push_str(DIRECTIVE_NOFOLLOW),
+            RobotsDirective::NoArchive => out.push_str(DIRECTIVE_NOARCHIVE),
+            RobotsDirective::NoSnippet => out.push_str(DIRECTIVE_NOSNIPPET),
+            RobotsDirective::NoImageIndex => out.push_str(DIRECTIVE_NOIMAGEINDEX),
+            RobotsDirective::NoAi => out.push_str(DIRECTIVE_NOAI),
+            RobotsDirective::NoImageAi => out.push_str(DIRECTIVE_NOIMAGEAI),
+            RobotsDirective::None => out.push_str(DIRECTIVE_NONE),
+            RobotsDirective::All => out.push_str(DIRECTIVE_ALL),
+            RobotsDirective::MaxSnippet(limit) => {
+                out.push_str(DIRECTIVE_MAX_SNIPPET_PREFIX);
+                out.push_str(&limit.to_string());
+            }
+            RobotsDirective::UnavailableAfter(date) => {
+                if has_invalid_header_byte_simd(date.as_bytes()) || date.trim().is_empty() {
+                    return Err(RobotsError::InvalidHeaderValue(date.clone()));
+                }
+                out.push_str(DIRECTIVE_UNAVAILABLE_AFTER_PREFIX);
+                out.push_str(date.trim());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Pre-serializes a complete `/robots.txt` policy into frozen HTTP/1.1 `200`/`HEAD`/`304` wire buffers and compiled rules.
+///
+/// # Arguments
+///
+/// - `&[RobotsGroup]` - Ordered RFC 9309 rule groups.
+/// - `&[String]` - Sitemap URLs.
+/// - `Option<&str>` - Optional canonical `Host:` directive.
+/// - `&str` - Validated `Cache-Control` header value.
+/// - `bool` - Whether strong `ETag` emission is enabled.
+///
+/// # Returns
+///
+/// - `Result<CompiledPolicyDoc, RobotsError>` - Compiled policy document and frozen wire buffers.
+pub(crate) fn compile_policy_doc(
+    groups: &[RobotsGroup],
+    sitemaps: &[String],
+    canonical_host: Option<&str>,
+    cache_control: &str,
+    emit_etag: bool,
+) -> Result<CompiledPolicyDoc, RobotsError> {
+    let mut text: String = String::with_capacity(256);
+    let mut compiled_groups: Vec<CompiledGroup> = Vec::with_capacity(groups.len());
+    let mut has_disallow_rules: bool = false;
+    for group in groups {
+        if group.get_user_agents().is_empty() {
+            return Err(RobotsError::EmptyUserAgent);
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let mut agents_lower: Vec<Box<[u8]>> = Vec::with_capacity(group.get_user_agents().len());
+        let mut agents_str: Vec<String> = Vec::with_capacity(group.get_user_agents().len());
+        let mut is_wildcard: bool = false;
+        for ua in group.get_user_agents() {
+            if has_invalid_header_byte_simd(ua.as_bytes()) {
+                return Err(RobotsError::EmptyUserAgent);
+            }
+            let trimmed: &str = ua.trim();
+            if trimmed.is_empty() {
+                return Err(RobotsError::EmptyUserAgent);
+            }
+            text.push_str(FIELD_USER_AGENT);
+            text.push_str(trimmed);
+            text.push('\n');
+            if trimmed == WILDCARD_TOKEN {
+                is_wildcard = true;
+            } else {
+                let lower: String = trimmed.to_ascii_lowercase();
+                agents_lower.push(lower.as_bytes().to_vec().into_boxed_slice());
+                agents_str.push(lower);
+            }
+        }
+        let mut rules: Vec<CompiledRulePattern> =
+            Vec::with_capacity(group.get_allows().len() + group.get_disallows().len());
+        for allow in group.get_allows() {
+            let compiled: CompiledRulePattern = compile_rule_pattern(true, allow)?;
+            text.push_str(FIELD_ALLOW);
+            text.push_str(&compiled.raw);
+            text.push('\n');
+            rules.push(compiled);
+        }
+        for disallow in group.get_disallows() {
+            if has_invalid_header_byte_simd(disallow.as_bytes()) {
+                return Err(RobotsError::InvalidRulePattern(disallow.clone()));
+            }
+            let trimmed: &str = disallow.trim();
+            text.push_str(FIELD_DISALLOW);
+            text.push_str(trimmed);
+            text.push('\n');
+            if !trimmed.is_empty() {
+                let compiled: CompiledRulePattern = compile_rule_pattern(false, trimmed)?;
+                has_disallow_rules = true;
+                rules.push(compiled);
+            }
+        }
+        if let Some(delay) = group.get_crawl_delay() {
+            text.push_str(FIELD_CRAWL_DELAY);
+            text.push_str(&delay.to_string());
+            text.push('\n');
+        }
+        rules.sort_by(|a: &CompiledRulePattern, b: &CompiledRulePattern| {
+            b.specificity
+                .cmp(&a.specificity)
+                .then_with(|| b.allow.cmp(&a.allow))
+        });
+        compiled_groups.push(CompiledGroup {
+            agents_lower: agents_lower.into_boxed_slice(),
+            agents_str: agents_str.into_boxed_slice(),
+            is_wildcard,
+            rules: rules.into_boxed_slice(),
+        });
+    }
+    if !sitemaps.is_empty() && !text.is_empty() {
+        text.push('\n');
+    }
+    for sitemap in sitemaps {
+        if has_invalid_header_byte_simd(sitemap.as_bytes()) || sitemap.trim().is_empty() {
+            return Err(RobotsError::InvalidSitemap(sitemap.clone()));
+        }
+        text.push_str(FIELD_SITEMAP);
+        text.push_str(sitemap.trim());
+        text.push('\n');
+    }
+    if let Some(host) = canonical_host {
+        let norm_host: String = normalize_host(host)?;
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(FIELD_HOST);
+        text.push_str(&norm_host);
+        text.push('\n');
+    }
+    let body: Box<[u8]> = text.into_bytes().into_boxed_slice();
+    let etag: String = compute_robots_etag(&body);
+    let (wire_200_get, wire_200_head): (Box<[u8]>, Box<[u8]>) =
+        build_200_wire(&body, cache_control, emit_etag.then_some(etag.as_str()));
+    let wire_304: Box<[u8]> = build_304_wire(cache_control, emit_etag.then_some(etag.as_str()));
+    Ok(CompiledPolicyDoc {
+        body,
+        etag,
+        wire_200_get,
+        wire_200_head,
+        wire_304,
+        groups: compiled_groups.into_boxed_slice(),
+        has_disallow_rules,
+    })
+}
+
+/// Pre-serializes frozen HTTP/1.1 `200 OK` full (`GET`) and header-only (`HEAD`) wire buffers for `/robots.txt`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Serialized `/robots.txt` UTF-8 bytes.
+/// - `&str` - `Cache-Control` header value.
+/// - `Option<&str>` - Optional strong quoted `ETag` value.
+///
+/// # Returns
+///
+/// - `(Box<[u8]>, Box<[u8]>)` - `(wire_200_get, wire_200_head)`.
+pub(crate) fn build_200_wire(
+    body: &[u8],
+    cache_control: &str,
+    etag: Option<&str>,
+) -> (Box<[u8]>, Box<[u8]>) {
+    let mut head: Vec<u8> = Vec::with_capacity(224 + body.len());
+    head.extend_from_slice(WIRE_STATUS_200.as_bytes());
+    head.extend_from_slice(WIRE_CONTENT_TYPE_PREFIX.as_bytes());
+    head.extend_from_slice(ROBOTS_CONTENT_TYPE.as_bytes());
+    head.extend_from_slice(WIRE_CRLF.as_bytes());
+    if !cache_control.is_empty() {
+        head.extend_from_slice(WIRE_CACHE_CONTROL_PREFIX.as_bytes());
+        head.extend_from_slice(cache_control.as_bytes());
+        head.extend_from_slice(WIRE_CRLF.as_bytes());
+    }
+    if let Some(etag_val) = etag {
+        head.extend_from_slice(WIRE_ETAG_PREFIX.as_bytes());
+        head.extend_from_slice(etag_val.as_bytes());
+        head.extend_from_slice(WIRE_CRLF.as_bytes());
+    }
+    head.extend_from_slice(WIRE_CONTENT_LENGTH_PREFIX.as_bytes());
+    head.extend_from_slice(body.len().to_string().as_bytes());
+    head.extend_from_slice(WIRE_CRLF.as_bytes());
+    head.extend_from_slice(WIRE_CONNECTION_KEEP_ALIVE.as_bytes());
+    head.extend_from_slice(WIRE_CRLF.as_bytes());
+    let head_only: Box<[u8]> = head.clone().into_boxed_slice();
+    head.extend_from_slice(body);
+    (head.into_boxed_slice(), head_only)
+}
+
+/// Pre-serializes a frozen HTTP/1.1 `304 Not Modified` wire buffer for conditional `/robots.txt` requests.
+///
+/// # Arguments
+///
+/// - `&str` - `Cache-Control` header value.
+/// - `Option<&str>` - Optional strong quoted `ETag` value.
+///
+/// # Returns
+///
+/// - `Box<[u8]>` - Frozen HTTP/1.1 `304 Not Modified` wire bytes.
+pub(crate) fn build_304_wire(cache_control: &str, etag: Option<&str>) -> Box<[u8]> {
+    let mut out: Vec<u8> = Vec::with_capacity(192);
+    out.extend_from_slice(WIRE_STATUS_304.as_bytes());
+    if !cache_control.is_empty() {
+        out.extend_from_slice(WIRE_CACHE_CONTROL_PREFIX.as_bytes());
+        out.extend_from_slice(cache_control.as_bytes());
+        out.extend_from_slice(WIRE_CRLF.as_bytes());
+    }
+    if let Some(etag_val) = etag {
+        out.extend_from_slice(WIRE_ETAG_PREFIX.as_bytes());
+        out.extend_from_slice(etag_val.as_bytes());
+        out.extend_from_slice(WIRE_CRLF.as_bytes());
+    }
+    out.extend_from_slice(WIRE_CONNECTION_KEEP_ALIVE.as_bytes());
+    out.extend_from_slice(WIRE_CRLF.as_bytes());
+    out.into_boxed_slice()
+}
+
+/// Pre-serializes a frozen HTTP/1.1 `403 Forbidden` wire buffer for disallowed automated crawlers.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Plain-text rejection body bytes.
+///
+/// # Returns
+///
+/// - `Box<[u8]>` - Frozen HTTP/1.1 `403 Forbidden` wire bytes.
+pub(crate) fn build_403_wire(body: &[u8]) -> Box<[u8]> {
+    let mut out: Vec<u8> = Vec::with_capacity(160 + body.len());
+    out.extend_from_slice(WIRE_STATUS_403.as_bytes());
+    out.extend_from_slice(WIRE_CONTENT_TYPE_PREFIX.as_bytes());
+    out.extend_from_slice(BLOCKED_CONTENT_TYPE.as_bytes());
+    out.extend_from_slice(WIRE_CRLF.as_bytes());
+    out.extend_from_slice(WIRE_CONTENT_LENGTH_PREFIX.as_bytes());
+    out.extend_from_slice(body.len().to_string().as_bytes());
+    out.extend_from_slice(WIRE_CRLF.as_bytes());
+    out.extend_from_slice(WIRE_CONNECTION_KEEP_ALIVE.as_bytes());
+    out.extend_from_slice(WIRE_CRLF.as_bytes());
+    out.extend_from_slice(body);
+    out.into_boxed_slice()
+}
+
+/// Evaluates `user_agent` and `path` against a compiled [`CompiledPolicyDoc`] following RFC 9309 precedence.
+///
+/// # Arguments
+///
+/// - `&CompiledPolicyDoc` - Active compiled policy document.
+/// - `&str` - Raw incoming `User-Agent` header value.
+/// - `&str` - Incoming request path.
+///
+/// # Returns
+///
+/// - `RobotsEvaluation` - Permission decision plus matched user-agent group and winning rule pattern.
+#[inline]
+pub(crate) fn evaluate_policy_doc(
+    policy: &CompiledPolicyDoc,
+    user_agent: &str,
+    path: &str,
+) -> RobotsEvaluation {
+    let ua_bytes: &[u8] = user_agent.as_bytes();
+    let mut best_agent_len: usize = 0;
+    let mut best_agent_name: Option<&str> = None;
+    if !ua_bytes.is_empty() {
+        for group in policy.groups.iter() {
+            for (agent_idx, agent_bytes) in group.agents_lower.iter().enumerate() {
+                if agent_bytes.len() > best_agent_len
+                    && contains_ascii_icase_simd(ua_bytes, agent_bytes)
+                {
+                    best_agent_len = agent_bytes.len();
+                    best_agent_name = Some(group.agents_str[agent_idx].as_str());
+                }
+            }
+        }
+    }
+    let path_bytes: &[u8] = path.as_bytes();
+    let mut matched_any_group: bool = false;
+    let mut winning_rule: Option<&CompiledRulePattern> = None;
+    for group in policy.groups.iter() {
+        let group_matches: bool = if best_agent_len > 0 {
+            group
+                .agents_lower
+                .iter()
+                .map(Box::as_ref)
+                .any(|agent_bytes: &[u8]| {
+                    agent_bytes.len() == best_agent_len
+                        && contains_ascii_icase_simd(ua_bytes, agent_bytes)
+                })
+        } else {
+            group.is_wildcard
+        };
+        if !group_matches {
+            continue;
+        }
+        matched_any_group = true;
+        for rule in group.rules.iter() {
+            if matches_rfc9309_pattern(rule, path_bytes) {
+                let replace: bool = match winning_rule {
+                    None => true,
+                    Some(prev) => {
+                        rule.specificity > prev.specificity
+                            || (rule.specificity == prev.specificity && rule.allow && !prev.allow)
+                    }
+                };
+                if replace {
+                    winning_rule = Some(rule);
+                }
+                break;
+            }
+        }
+    }
+    if !matched_any_group {
+        return RobotsEvaluation {
+            allowed: true,
+            matched_group_agent: None,
+            matched_rule: None,
+        };
+    }
+    let agent_label: String = best_agent_name.unwrap_or(WILDCARD_TOKEN).to_owned();
+    match winning_rule {
+        Some(rule) => RobotsEvaluation {
+            allowed: rule.allow,
+            matched_group_agent: Some(agent_label),
+            matched_rule: Some(rule.raw.clone()),
+        },
+        None => RobotsEvaluation {
+            allowed: true,
+            matched_group_agent: Some(agent_label),
+            matched_rule: None,
+        },
+    }
+}
+
+/// Evaluates whether a compiled [`CompiledTagRule`] matches `path`.
+///
+/// # Arguments
+///
+/// - `&CompiledTagRule` - Pre-compiled `X-Robots-Tag` rule.
+/// - `&str` - Incoming request path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the rule applies to `path`.
+#[inline(always)]
+pub(crate) fn matches_tag_rule(rule: &CompiledTagRule, path: &str) -> bool {
+    match rule.match_kind {
+        RobotsPathMatchKind::Exact => {
+            let normalized: &str = if path.len() > 1 {
+                path.trim_end_matches('/')
+            } else {
+                path
+            };
+            normalized == rule.pattern
+        }
+        RobotsPathMatchKind::Prefix => path_matches_prefix(path, &rule.pattern),
+        RobotsPathMatchKind::Suffix => path.ends_with(&rule.pattern),
+    }
+}
+
+/// Stashes a pending HTTP/1.1 wire action inside `ctx` for async [`RobotsRequestHook::handle`].
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `PendingWireAction` - Wire action to flush asynchronously.
+#[inline(always)]
+pub(crate) fn stash_pending_action(ctx: &mut Context, action: PendingWireAction) {
+    ctx.set_attribute(PENDING_ACTION_ATTR_KEY, action);
+}
+
+/// Extracts and removes any pending HTTP/1.1 wire action stashed inside `ctx`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<PendingWireAction>` - Stashed action if present.
+#[inline(always)]
+pub(crate) fn take_pending_action(ctx: &mut Context) -> Option<PendingWireAction> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    let raw: ArcAnySendSync = ctx.get_mut_attributes().remove(PENDING_ACTION_MAP_KEY)?;
+    raw.downcast_ref::<PendingWireAction>().copied()
+}
+
+/// Builds a [`RobotsGroup`] for a curated [`RobotsAiPreset`].
+///
+/// # Arguments
+///
+/// - `RobotsAiPreset` - Selected AI crawler governance preset.
+///
+/// # Returns
+///
+/// - `RobotsGroup` - Expanded RFC 9309 rule group.
+pub(crate) fn group_for_ai_preset(preset: RobotsAiPreset) -> RobotsGroup {
+    match preset {
+        RobotsAiPreset::BlockAllAiCrawlers => RobotsGroup {
+            user_agents: AI_ALL_CRAWLER_AGENTS
+                .iter()
+                .map(|&ua: &&str| ua.to_owned())
+                .collect(),
+            allows: Vec::new(),
+            disallows: vec![ROOT_PATH.to_owned()],
+            crawl_delay: None,
+        },
+        RobotsAiPreset::BlockTrainingCrawlers => RobotsGroup {
+            user_agents: AI_TRAINING_CRAWLER_AGENTS
+                .iter()
+                .map(|&ua: &&str| ua.to_owned())
+                .collect(),
+            allows: Vec::new(),
+            disallows: vec![ROOT_PATH.to_owned()],
+            crawl_delay: None,
+        },
+        RobotsAiPreset::AllowAll => RobotsGroup {
+            user_agents: vec![WILDCARD_TOKEN.to_owned()],
+            allows: vec![ROOT_PATH.to_owned()],
+            disallows: Vec::new(),
+            crawl_delay: None,
+        },
+    }
+}

@@ -758,3 +758,35 @@ fn test_validation_edge_branches_full_coverage() {
             .is_ok()
     );
 }
+
+#[test]
+fn simd_uuid_alphanum_and_json_escape_full_branch_coverage() {
+    for bad_uuid in [
+        "550e8400xe29b-41d4-a716-446655440000",
+        "550e8400-e29bx41d4-a716-446655440000",
+        "550e8400-e29b-41d4xa716-446655440000",
+        "550e8400-e29b-41d4-a716x446655440000",
+        "550e840g-e29b-41d4-a716-446655440000",
+        "550e8400-e29b-41d4-a71g-446655440000",
+        "550e-400-e29b-41d4-a716-446655440000",
+        "550e8400-e29b-41-4-a716-446655440000",
+        "550e8400-e29b-41d4-a716-44665544g000",
+        "550e8400-e29b-41d4-a716-446655440g00",
+        "550e8400-e29b-41d4-a716-4466554400g0",
+        "550e8400-e29b-41d4-a716-44665544000g",
+    ] {
+        assert!(!is_valid_uuid(bad_uuid.as_bytes()));
+    }
+    assert!(is_valid_alphanum(b"Abcdef0123456789XYZ"));
+    assert!(!is_valid_alphanum(b"Abcdef012345678-XYZ"));
+    assert!(!is_valid_alphanum(b"Abcdef0123456789XY-"));
+    let mut json_buf: Vec<u8> = Vec::new();
+    push_json_escaped_str(&mut json_buf, "0123456789abcdef");
+    assert_eq!(json_buf, b"\"0123456789abcdef\"");
+    json_buf.clear();
+    push_json_escaped_str(&mut json_buf, "abcdefghijklmnopqrstuvwxyz0123456789");
+    assert_eq!(json_buf, b"\"abcdefghijklmnopqrstuvwxyz0123456789\"");
+    json_buf.clear();
+    push_json_escaped_str(&mut json_buf, "0123456789abcdef\"tail\\end");
+    assert_eq!(json_buf, b"\"0123456789abcdef\\\"tail\\\\end\"");
+}

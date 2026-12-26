@@ -1,0 +1,20 @@
+[package]
+name = "hyperlane-plugin-robots"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9309 Robots Exclusion Protocol, AI crawler governance, and X-Robots-Tag middleware for Hyperlane with frozen pre-serialized HTTP/1.1 /robots.txt wire buffers, ETag/304 conditional serving, host-specific policy overrides, built-in AI crawler presets, compiled X-Robots-Tag response policies, 16-byte NEON/SSE2/SWAR case-insensitive User-Agent matching, RFC 9309 wildcard/anchor longest-match crawler enforcement, zero-future synchronous fast paths, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "robots", "crawler", "seo", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }

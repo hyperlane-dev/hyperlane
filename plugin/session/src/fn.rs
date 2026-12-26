@@ -628,12 +628,63 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 /// - `[u8; 64]` - Lowercase ASCII hexadecimal bytes.
 #[inline]
 pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
-    let mut out: [u8; 64] = [0u8; 64];
-    let (pairs, _): (&mut [[u8; 2]], &mut [u8]) = out.as_chunks_mut::<2>();
-    for (slot, &byte) in pairs.iter_mut().zip(bytes.iter()) {
-        *slot = HEX_ENCODE_PAIRS[byte as usize];
+    let mut out: MaybeUninit<[u8; 64]> = MaybeUninit::uninit();
+    let dst: *mut [u8; 2] = out.as_mut_ptr().cast::<[u8; 2]>();
+    unsafe {
+        for (idx, &byte) in bytes.iter().enumerate() {
+            dst.add(idx).write(HEX_ENCODE_PAIRS[byte as usize]);
+        }
+        out.assume_init()
     }
-    out
+}
+
+/// Finds the first occurrence of `BYTE_SEMICOLON` inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Cookie header byte slice.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first `;`, or `bytes.len()` when absent.
+#[inline(always)]
+pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vsemi: uint8x16_t = vdupq_n_u8(BYTE_SEMICOLON);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vsemi);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vsemi: __m128i = _mm_set1_epi8(BYTE_SEMICOLON as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vsemi));
+            if mask != 0 {
+                return idx + (mask.trailing_zeros() as usize);
+            }
+            idx += 16;
+        }
+    }
+    while idx < len && bytes[idx] != BYTE_SEMICOLON {
+        idx += 1;
+    }
+    idx
 }
 
 /// Compares two byte slices in constant time using 8-byte `u64` chunks.
@@ -711,10 +762,7 @@ pub(crate) fn find_cookie_value_trusted<'a>(
                 break;
             }
             let pair_start: usize = pos;
-            let mut pair_end: usize = pos;
-            while pair_end < len && bytes[pair_end] != BYTE_SEMICOLON {
-                pair_end += 1;
-            }
+            let pair_end: usize = pos + find_semicolon_simd(&bytes[pos..]);
             if pair_end - pair_start > target_len
                 && &bytes[pair_start..pair_start + target_len] == target
             {

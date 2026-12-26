@@ -239,10 +239,114 @@ pub(crate) const SHA256_K_BLOCKS: [[u32; 16]; 4] = [
     ],
 ];
 
+/// Flat 64-entry FIPS 180-4 SHA-256 round constants for ARMv8 hardware SHA-256 rounds.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) const SHA256_K_FLAT: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
 /// Big-endian bit length `768` (`(64 + 32) * 8`) for the outer HMAC-SHA256 block.
 pub(crate) const HMAC_OUTER_BIT_LEN_BE: [u8; 8] = (768u64).to_be_bytes();
 
+/// 16-byte lowercase ASCII hex alphabet loaded directly into NEON table registers.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const HEX_LOWER_ALPHABET: [u8; 16] = *b"0123456789abcdef";
+
+/// Stack scratch capacity for lowercasing outbound signed header names without heap allocation.
+pub(crate) const STACK_HEADER_NAME_CAP: usize = 64;
+
+/// Canonical uppercase ASCII bytes for HTTP `GET`.
+pub(crate) const METHOD_BYTES_GET: &[u8] = b"GET";
+
+/// Canonical uppercase ASCII bytes for HTTP `POST`.
+pub(crate) const METHOD_BYTES_POST: &[u8] = b"POST";
+
+/// Canonical uppercase ASCII bytes for HTTP `PUT`.
+pub(crate) const METHOD_BYTES_PUT: &[u8] = b"PUT";
+
+/// Canonical uppercase ASCII bytes for HTTP `DELETE`.
+pub(crate) const METHOD_BYTES_DELETE: &[u8] = b"DELETE";
+
+/// Canonical uppercase ASCII bytes for HTTP `PATCH`.
+pub(crate) const METHOD_BYTES_PATCH: &[u8] = b"PATCH";
+
+/// Canonical uppercase ASCII bytes for HTTP `HEAD`.
+pub(crate) const METHOD_BYTES_HEAD: &[u8] = b"HEAD";
+
+/// Canonical uppercase ASCII bytes for HTTP `OPTIONS`.
+pub(crate) const METHOD_BYTES_OPTIONS: &[u8] = b"OPTIONS";
+
+/// Canonical uppercase ASCII bytes for HTTP `CONNECT`.
+pub(crate) const METHOD_BYTES_CONNECT: &[u8] = b"CONNECT";
+
+/// Canonical uppercase ASCII bytes for HTTP `TRACE`.
+pub(crate) const METHOD_BYTES_TRACE: &[u8] = b"TRACE";
+
 /// Lowercase ASCII hexadecimal lookup pairs for every byte `0x00..=0xFF`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];
@@ -255,6 +359,7 @@ pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
 };
 
 /// Compile-time ASCII hex nibble decode table (`0xFF` = invalid).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const HEX_DECODE_LUT: [u8; 256] = {
     let mut table: [u8; 256] = [0xFF; 256];
     let mut i: usize = 0;

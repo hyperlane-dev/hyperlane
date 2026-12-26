@@ -670,7 +670,7 @@ impl SigningEngineInner {
         let body_digest: [u8; 32] = sha256_bytes(request.get_body().as_slice());
         let body_hex: [u8; 64] = encode_hex_32(&body_digest);
         let mut inner: Sha256State = Sha256State::from_midstate(key.ipad_state, 64);
-        inner.update(request.get_method().to_string().as_bytes());
+        inner.update(method_as_bytes(request.get_method()));
         inner.update(BYTE_LF);
         inner.update(request.get_path().as_bytes());
         inner.update(BYTE_LF);
@@ -1225,7 +1225,12 @@ impl SigningPlugin {
         inner.update(input.get_path().as_bytes());
         inner.update(BYTE_LF);
         let query: &[(&str, &str)] = input.get_query();
-        if !query.is_empty() {
+        if query.len() == 1 {
+            let (k, v): (&str, &str) = query[0];
+            inner.update(k.as_bytes());
+            inner.update(BYTE_EQ);
+            inner.update(v.as_bytes());
+        } else if !query.is_empty() {
             let mut sorted: Vec<(&str, &str)> = query.to_vec();
             sorted.sort_unstable();
             let mut first: bool = true;
@@ -1245,7 +1250,7 @@ impl SigningPlugin {
         inner.update(input.get_nonce().as_bytes());
         inner.update(BYTE_LF);
         for (name, val) in input.get_signed_headers() {
-            inner.update(name.trim().to_ascii_lowercase().as_bytes());
+            feed_lowercased_ascii(name.trim(), &mut inner);
             inner.update(BYTE_COLON);
             inner.update(val.trim().as_bytes());
             inner.update(BYTE_LF);
@@ -1254,7 +1259,7 @@ impl SigningPlugin {
         let inner_digest: [u8; 32] = inner.finalize();
         let mac: [u8; 32] = hmac_finish_outer(compiled.opad_state, &inner_digest);
         let mac_hex: [u8; 64] = encode_hex_32(&mac);
-        String::from_utf8(mac_hex.to_vec()).unwrap_or_default()
+        unsafe { String::from_utf8_unchecked(mac_hex.to_vec()) }
     }
 }
 

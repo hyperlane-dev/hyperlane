@@ -25,9 +25,10 @@ use std::{
     borrow::Cow,
     collections::VecDeque,
     future::Future,
-    mem::take,
+    mem::{MaybeUninit, take},
     pin::Pin,
-    str::from_utf8,
+    slice::from_raw_parts,
+    str::from_utf8_unchecked,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering},

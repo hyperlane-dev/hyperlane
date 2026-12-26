@@ -10,7 +10,7 @@ pub(crate) fn current_quota_stripe() -> usize {
     QUOTA_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
 
-/// Hashes a partition key onto one of 64 cache-line-isolated quota shards.
+/// Hashes a partition key onto one of 64 cache-line-isolated quota shards using 8-byte word mixing.
 ///
 /// # Arguments
 ///
@@ -21,10 +21,18 @@ pub(crate) fn current_quota_stripe() -> usize {
 /// - `usize` - Shard index in `0..QUOTA_SHARD_COUNT`.
 #[inline(always)]
 pub(crate) fn quota_shard_idx(key: &str) -> usize {
-    let mut hash: u64 = QUOTA_FNV_OFFSET;
-    for &byte in key.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(QUOTA_FNV_PRIME);
+    let bytes: &[u8] = key.as_bytes();
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+    let mut hash: u64 = QUOTA_FNV_OFFSET ^ (bytes.len() as u64);
+    for chunk in chunks {
+        hash = (hash ^ u64::from_ne_bytes(*chunk)).wrapping_mul(QUOTA_FNV_PRIME);
+    }
+    if !rem.is_empty() {
+        let mut tail: u64 = 0;
+        for &byte in rem {
+            tail = (tail << 8) | u64::from(byte);
+        }
+        hash = (hash ^ tail).wrapping_mul(QUOTA_FNV_PRIME);
     }
     ((hash ^ (hash >> 32)) as usize) & (QUOTA_SHARD_COUNT - 1)
 }
@@ -114,7 +122,7 @@ pub(crate) fn request_header_trimmed<'a>(req: &'a Request, lower_key: &str) -> O
     if first.is_empty() { None } else { Some(first) }
 }
 
-/// Formats an unsigned 64-bit integer into ASCII decimal digits inside a stack buffer.
+/// Formats an unsigned 64-bit integer into ASCII decimal digits inside a stack buffer using a 2-digit LUT.
 ///
 /// # Arguments
 ///
@@ -127,13 +135,21 @@ pub(crate) fn request_header_trimmed<'a>(req: &'a Request, lower_key: &str) -> O
 #[inline(always)]
 pub(crate) fn format_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &str {
     let mut pos: usize = buf.len();
-    loop {
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = QUOTA_DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = QUOTA_DEC_DIGITS_LUT[pair + 1];
+    }
+    if value < 10 {
         pos -= 1;
-        buf[pos] = QUOTA_BYTE_ZERO + ((value % 10) as u8);
-        value /= 10;
-        if value == 0 {
-            break;
-        }
+        buf[pos] = QUOTA_BYTE_ZERO + (value as u8);
+    } else {
+        let pair: usize = (value as usize) * 2;
+        pos -= 2;
+        buf[pos] = QUOTA_DEC_DIGITS_LUT[pair];
+        buf[pos + 1] = QUOTA_DEC_DIGITS_LUT[pair + 1];
     }
     // SAFETY: Every byte written in `pos..20` is an ASCII decimal digit.
     unsafe { from_utf8_unchecked(&buf[pos..]) }
