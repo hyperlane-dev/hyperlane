@@ -18,11 +18,7 @@ fn build_quic_transport_config() -> Arc<TransportConfig> {
     transport.allow_spin(false);
     transport.datagram_receive_buffer_size(None);
     transport.datagram_send_buffer_size(0);
-    let mut ack_cfg: AckFrequencyConfig = AckFrequencyConfig::default();
-    ack_cfg
-        .ack_eliciting_threshold(VarInt::from_u32(16))
-        .max_ack_delay(Some(Duration::from_millis(10)));
-    transport.ack_frequency_config(Some(ack_cfg));
+    transport.ack_frequency_config(None);
     Arc::new(transport)
 }
 
@@ -57,8 +53,10 @@ pub(crate) fn create_quic_endpoint_set(
     socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
     socket.set_nonblocking(true).map_err(ServerError::from)?;
     let std_udp: net::UdpSocket = net::UdpSocket::from(socket);
+    let mut endpoint_config: EndpointConfig = EndpointConfig::default();
+    endpoint_config.grease_quic_bit(false);
     let endpoint: Endpoint = Endpoint::new(
-        EndpointConfig::default(),
+        endpoint_config,
         Some(
             quinn::ServerConfig::with_crypto(quic_config)
                 .transport_config(transport_config)

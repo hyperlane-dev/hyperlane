@@ -139,9 +139,9 @@ dependencies = [
 
 [[package]]
 name = "color-output"
-version = "17.28.0"
+version = "17.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a4d98eb11fc2efebcd356cbf56ff378cae624d2868b1d7222bb30760584f4a4"
+checksum = "307bbbac94ce62aa5b51cdcb98dd9b56b95c10ea48e80f7fd05922c71d2c63c6"
 dependencies = [
  "lombok-macros",
  "system-time",
@@ -177,9 +177,9 @@ dependencies = [
 
 [[package]]
 name = "crate-cli"
-version = "17.28.0"
+version = "17.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "243e69f1d40d0667363b54e1df3170876e0aef423de3c672866181f330dac688"
+checksum = "8aee6b75ddb75c72b58836e96d8e4cb52cd115bfac03555dd405ce08e04c2f9d"
 dependencies = [
  "color-output",
  "log",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "http-compress"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "brotli",
  "flate2",
@@ -496,11 +496,11 @@ dependencies = [
 
 [[package]]
 name = "http-constant"
-version = "24.35.0"
+version = "24.36.0"
 
 [[package]]
 name = "http-request"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "bytes",
  "h2",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "http-type"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hex",
  "http-compress",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane-core",
  "hyperlane-macros",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-cli"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "color-output",
  "crate-cli",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-core"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "bytes",
  "futures",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-macros"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "proc-macro2",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-performance"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "bytes",
  "futures",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-api-version"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-audit"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-auth"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-body-limit"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-bot-guard"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-bulkhead"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-cache"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-canary"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-chaos"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-circuit-breaker"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-compression"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "http-compress",
  "hyperlane",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-concurrency"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-content-negotiation"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-cors"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-csp"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-csrf"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-decompression"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "brotli",
  "flate2",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-dedup"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-early-data"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-early-hints"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -790,14 +790,14 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-env"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
 ]
 
 [[package]]
 name = "hyperlane-plugin-etag"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-feature-flags"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-forwarded"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-gateway"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "http-request",
  "hyperlane",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-geoip"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-graphql"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-grpc"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "http-compress",
  "hyperlane",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-header-transform"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-health"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-hsts"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-http-digest"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-i18n"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-idempotency"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-ip-filter"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-load-shed"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-logger"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "log",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-maintenance"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-mcp"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-metrics"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-mq"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "lombok-macros",
  "tokio",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-multipart"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-negotiate"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "http-compress",
  "hyperlane",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-oauth2"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-openapi"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-permissions-policy"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-problem-details"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-proxy-protocol"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-quota"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-range"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-rate-limit"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-rbac"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-redirect"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-request-id"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-rewrite"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-robots"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-rpc"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-scheduler"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-security"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-session"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-shadow"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-shutdown"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-signed-cookies"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-signing"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-sse"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1171,15 +1171,24 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-static-files"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
 ]
 
 [[package]]
+name = "hyperlane-plugin-surrogate-control"
+version = "24.36.0"
+dependencies = [
+ "hyperlane",
+ "lombok-macros",
+ "tokio",
+]
+
+[[package]]
 name = "hyperlane-plugin-tenant"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1187,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-timeout"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1195,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-tracing"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1203,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-tus"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1213,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-validation"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1221,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-waf"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1229,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-webhook"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1237,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlane-plugin-websocket"
-version = "24.35.0"
+version = "24.36.0"
 dependencies = [
  "hyperlane",
  "lombok-macros",
@@ -1519,9 +1528,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lombok-macros"
-version = "17.28.0"
+version = "17.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54f5007fae9a2c9fd425e1f713af4b7ae2c4517ee4aad16cb2f9da2069af4419"
+checksum = "67214a265e1651579182bd047d03484e8260fc2cc65fa264183741022bee66f4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2071,9 +2080,9 @@ dependencies = [
 
 [[package]]
 name = "raw-ptr-cast"
-version = "17.28.0"
+version = "17.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5be9bd3f4dcff604295ce349504e6e305ab98a4ac3cabf0025e8a646fee86b0c"
+checksum = "825724dd9e2eac2342a34254ddccb196303f6fe13f48d469d3251e374bbbcfb6"
 
 [[package]]
 name = "redox_syscall"
@@ -2398,9 +2407,9 @@ dependencies = [
 
 [[package]]
 name = "system-time"
-version = "17.28.0"
+version = "17.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1d9876aadfce4a73191a9a95db6e980bc4b51aed1a82b709f6c3b7c14331602"
+checksum = "edc9d2d7fbccf409304e3cb85cf749751f9bd5a33d115b9e2379fd66661fd7e2"
 
 [[package]]
 name = "textwrap"
@@ -2496,9 +2505,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-broadcast"
-version = "17.28.0"
+version = "17.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a76d1104b281b9aee962b755a05163518296f532b9484fa91f392bd9d6e5be01"
+checksum = "14b1bf99f3b8f725f90a991ba643462d7216d213532445ddaf86354a28d99645"
 dependencies = [
  "dashmap",
  "tokio",

@@ -1,0 +1,598 @@
+use super::*;
+
+/// Scans `bytes` for ASCII control characters (`<= 0x20`, including `\r`, `\n`, `\0`, `\t`, and space)
+/// or `DEL` (`0x7F`) using 16-byte NEON/SSE2 SIMD (or 8-byte SWAR fallback).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate prefix, capability token, or surrogate key byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any control or whitespace byte is present.
+#[inline(always)]
+pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
+            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        bytes[idx..]
+            .iter()
+            .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+            let vzero: __m128i = _mm_setzero_si128();
+            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                if _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        bytes[idx..]
+            .iter()
+            .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let low: u64 = word.wrapping_sub(SWAR_LOW_BOUND) & !word & SWAR_HI_BITS;
+            let del_xored: u64 = word ^ SWAR_DEL_MASK;
+            let del: u64 = del_xored.wrapping_sub(SWAR_LO_ONES) & !del_xored & SWAR_HI_BITS;
+            if (low | del) != 0 {
+                return true;
+            }
+        }
+        tail.iter()
+            .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+    }
+}
+
+/// Scans `bytes` for ASCII control characters strictly below space (`< 0x20`) or `DEL` (`0x7F`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate header value byte slice where ASCII spaces are allowed.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any control byte is present.
+#[inline(always)]
+pub(crate) fn has_control_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b: &u8| b < ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
+}
+
+/// Validates a single `Surrogate-Key` or `Cache-Tag` token.
+///
+/// Rejects empty, oversized, non-ASCII, control, whitespace, comma, quote, and backslash bytes.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate invalidation tag.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the tag is safe for `Surrogate-Key` and `Cache-Tag` headers.
+#[inline(always)]
+pub(crate) fn is_valid_surrogate_key(key: &str) -> bool {
+    let bytes: &[u8] = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SURROGATE_KEY_LEN {
+        return false;
+    }
+    if has_control_or_whitespace_bytes(bytes) {
+        return false;
+    }
+    !bytes.iter().any(|&b: &u8| {
+        b >= ASCII_DEL_BYTE
+            || b == ASCII_COMMA_BYTE
+            || b == ASCII_QUOTE_BYTE
+            || b == ASCII_BACKSLASH_BYTE
+    })
+}
+
+/// Validates a single W3C capability token (for example `Surrogate/1.0` or `ESI/1.0`).
+///
+/// # Arguments
+///
+/// - `&str` - Candidate capability token.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the token is safe inside quoted `Surrogate-Control` / `Surrogate-Capability` values.
+#[inline(always)]
+pub(crate) fn is_valid_capability_token(token: &str) -> bool {
+    let bytes: &[u8] = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CAPABILITY_TOKEN_LEN {
+        return false;
+    }
+    if has_control_or_whitespace_bytes(bytes) {
+        return false;
+    }
+    !bytes
+        .iter()
+        .any(|&b: &u8| b >= ASCII_DEL_BYTE || b == ASCII_QUOTE_BYTE || b == ASCII_BACKSLASH_BYTE)
+}
+
+/// Normalizes and validates a segment-bounded path rule prefix starting with `/`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw configured prefix.
+///
+/// # Returns
+///
+/// - `Result<String, SurrogateConfigError>` - Normalized prefix without redundant trailing slashes.
+pub(crate) fn normalize_prefix(raw: &str) -> Result<String, SurrogateConfigError> {
+    if raw.is_empty()
+        || raw.len() > MAX_PREFIX_LEN
+        || !raw.starts_with(SLASH_STR)
+        || has_control_or_whitespace_bytes(raw.as_bytes())
+    {
+        return Err(SurrogateConfigError::InvalidPrefix);
+    }
+    let trimmed: &str = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(SLASH_STR.to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates and trims an explicit `CDN-Cache-Control` or browser `Cache-Control` header value.
+///
+/// # Arguments
+///
+/// - `&str` - Raw configured header value.
+///
+/// # Returns
+///
+/// - `Result<String, SurrogateConfigError>` - Validated header value free of control bytes.
+pub(crate) fn validate_header_value(raw: &str) -> Result<String, SurrogateConfigError> {
+    let trimmed: &str = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_HEADER_VALUE_LEN
+        || has_control_bytes(trimmed.as_bytes())
+    {
+        return Err(SurrogateConfigError::InvalidHeaderValue);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Sanitizes and deduplicates a list of `Surrogate-Key` / `Cache-Tag` tokens preserving wire order.
+///
+/// Switches from linear scanning to an `XxHash3_64` set once input length exceeds [`DEDUP_SET_THRESHOLD`].
+///
+/// # Arguments
+///
+/// - `&[String]` - Raw configured invalidation keys.
+///
+/// # Returns
+///
+/// - `Result<Vec<String>, SurrogateConfigError>` - Validated, deduplicated keys bounded by [`MAX_SURROGATE_KEYS_HEADER_LEN`].
+pub(crate) fn sanitize_and_dedup_keys(
+    keys: &[String],
+) -> Result<Vec<String>, SurrogateConfigError> {
+    let mut deduped: Vec<String> = Vec::with_capacity(keys.len());
+    if keys.len() > DEDUP_SET_THRESHOLD {
+        let mut total_bytes: usize = 0;
+        let mut seen: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+        for raw in keys {
+            let trimmed: &str = raw.trim();
+            if !is_valid_surrogate_key(trimmed) {
+                return Err(SurrogateConfigError::InvalidSurrogateKey);
+            }
+            if seen.insert(trimmed.to_owned()) {
+                let extra: usize = if deduped.is_empty() {
+                    trimmed.len()
+                } else {
+                    trimmed.len() + 1
+                };
+                total_bytes += extra;
+                if total_bytes > MAX_SURROGATE_KEYS_HEADER_LEN {
+                    return Err(SurrogateConfigError::InvalidSurrogateKey);
+                }
+                deduped.push(trimmed.to_owned());
+            }
+        }
+    } else {
+        for raw in keys {
+            let trimmed: &str = raw.trim();
+            if !is_valid_surrogate_key(trimmed) {
+                return Err(SurrogateConfigError::InvalidSurrogateKey);
+            }
+            if !deduped.iter().any(|existing: &String| existing == trimmed) {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(deduped)
+}
+
+/// Joins sanitized keys into a space-separated `Surrogate-Key` header value and optional comma-separated `Cache-Tag` value.
+///
+/// # Arguments
+///
+/// - `&[String]` - Validated deduplicated keys.
+/// - `bool` - Whether to also compile a comma-separated `Cache-Tag` value.
+///
+/// # Returns
+///
+/// - `(Option<String>, Option<String>)` - `(surrogate_key, cache_tag)` header values.
+pub(crate) fn join_surrogate_key_headers(
+    keys: &[String],
+    emit_cache_tag: bool,
+) -> (Option<String>, Option<String>) {
+    if keys.is_empty() {
+        return (None, None);
+    }
+    let total_len: usize = keys.iter().map(String::len).sum::<usize>() + keys.len() - 1;
+    let mut space_joined: String = String::with_capacity(total_len);
+    for (idx, key) in keys.iter().enumerate() {
+        if idx > 0 {
+            space_joined.push(' ');
+        }
+        space_joined.push_str(key);
+    }
+    let cache_tag: Option<String> = if emit_cache_tag {
+        let mut comma_joined: String = String::with_capacity(total_len);
+        for (idx, key) in keys.iter().enumerate() {
+            if idx > 0 {
+                comma_joined.push(',');
+            }
+            comma_joined.push_str(key);
+        }
+        Some(comma_joined)
+    } else {
+        None
+    };
+    (Some(space_joined), cache_tag)
+}
+
+/// Merges handler-supplied dynamic keys with static rule keys, sanitizing and deduplicating in wire order.
+///
+/// Invalid dynamic keys and entries exceeding [`MAX_SURROGATE_KEYS_HEADER_LEN`] are ignored without failing the response.
+///
+/// # Arguments
+///
+/// - `&[String]` - Precompiled static keys for the matched rule.
+/// - `&[String]` - Handler-injected dynamic keys from request attributes.
+/// - `bool` - Whether to also build a comma-separated `Cache-Tag` value.
+///
+/// # Returns
+///
+/// - `(Option<String>, Option<String>)` - Merged `(surrogate_key, cache_tag)` values.
+pub(crate) fn merge_dynamic_keys(
+    static_keys: &[String],
+    dynamic_keys: &[String],
+    emit_cache_tag: bool,
+) -> (Option<String>, Option<String>) {
+    let mut merged: Vec<String> = static_keys.to_vec();
+    let mut total_bytes: usize = if merged.is_empty() {
+        0
+    } else {
+        merged.iter().map(String::len).sum::<usize>() + merged.len() - 1
+    };
+    for raw in dynamic_keys {
+        let trimmed: &str = raw.trim();
+        if !is_valid_surrogate_key(trimmed) {
+            continue;
+        }
+        if merged.iter().any(|existing: &String| existing == trimmed) {
+            continue;
+        }
+        let extra: usize = if merged.is_empty() {
+            trimmed.len()
+        } else {
+            trimmed.len() + 1
+        };
+        if total_bytes + extra > MAX_SURROGATE_KEYS_HEADER_LEN {
+            break;
+        }
+        total_bytes += extra;
+        merged.push(trimmed.to_owned());
+    }
+    join_surrogate_key_headers(&merged, emit_cache_tag)
+}
+
+/// Compiles a [`SurrogatePolicy`] into a precompiled frozen `Surrogate-Control` header value.
+///
+/// # Arguments
+///
+/// - `&SurrogatePolicy` - Declarative surrogate policy directives.
+///
+/// # Returns
+///
+/// - `Result<Option<String>, SurrogateConfigError>` - Frozen header string, or `None` when no directives are set.
+pub(crate) fn compile_surrogate_control(
+    policy: &SurrogatePolicy,
+) -> Result<Option<String>, SurrogateConfigError> {
+    let mut parts: Vec<String> = Vec::with_capacity(6);
+    if policy.get_no_store() {
+        parts.push(DIR_NO_STORE.to_owned());
+    } else if let Some(max_age) = policy.get_max_age_secs() {
+        parts.push(format!("{DIR_MAX_AGE_PREFIX}{max_age}"));
+    }
+    if policy.get_no_store_remote() {
+        parts.push(DIR_NO_STORE_REMOTE.to_owned());
+    }
+    if let Some(swr) = policy.get_stale_while_revalidate_secs() {
+        parts.push(format!("{DIR_SWR_PREFIX}{swr}"));
+    }
+    if let Some(sie) = policy.get_stale_if_error_secs() {
+        parts.push(format!("{DIR_SIE_PREFIX}{sie}"));
+    }
+    let content_caps: &Vec<String> = policy.get_content_capabilities();
+    if !content_caps.is_empty() {
+        let mut unique_caps: Vec<String> = Vec::with_capacity(content_caps.len());
+        for raw in content_caps {
+            let trimmed: &str = raw.trim();
+            if !is_valid_capability_token(trimmed) {
+                return Err(SurrogateConfigError::InvalidCapabilityToken);
+            }
+            if !unique_caps
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+            {
+                unique_caps.push(trimmed.to_owned());
+            }
+        }
+        let mut content_dir: String = String::from(DIR_CONTENT_PREFIX);
+        for (idx, cap) in unique_caps.iter().enumerate() {
+            if idx > 0 {
+                content_dir.push(' ');
+            }
+            content_dir.push_str(cap);
+        }
+        content_dir.push('"');
+        parts.push(content_dir);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parts.join(DIRECTIVE_SEP)))
+}
+
+/// Checks whether `path` matches `prefix` on an exact path-segment boundary.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&str` - Normalized rule prefix starting with `/`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `prefix` or begins with `prefix` followed by `/`.
+#[inline(always)]
+pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == SLASH_STR {
+        return path.starts_with(SLASH_STR);
+    }
+    let path_bytes: &[u8] = path.as_bytes();
+    let prefix_bytes: &[u8] = prefix.as_bytes();
+    if path_bytes.len() < prefix_bytes.len() || &path_bytes[..prefix_bytes.len()] != prefix_bytes {
+        return false;
+    }
+    path_bytes.len() == prefix_bytes.len() || path_bytes[prefix_bytes.len()] == b'/'
+}
+
+/// Checks whether an HTTP status code is in the default RFC 9110 cacheable status set.
+///
+/// # Arguments
+///
+/// - `usize` - Response HTTP status code.
+///
+/// # Returns
+///
+/// - `bool` - `true` for `200`, `203`, `204`, `206`, `300`, `301`, `404`, and `410`.
+#[inline(always)]
+pub(crate) fn is_cacheable_status(status_code: usize) -> bool {
+    CACHEABLE_STATUS_CODES.contains(&status_code)
+}
+
+/// Checks whether `headers` already contains a header matching `target` (ASCII case-insensitive).
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing response header map.
+/// - `&str` - Canonical lowercase header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any key matches `target` case-insensitively with at least one value.
+#[inline(always)]
+pub(crate) fn has_response_header_ci(headers: &ResponseHeaders, target: &str) -> bool {
+    let target_len: usize = target.len();
+    headers
+        .iter()
+        .any(|(name, vals): (&String, &VecDeque<String>)| {
+            name.len() == target_len && name.eq_ignore_ascii_case(target) && !vals.is_empty()
+        })
+}
+
+/// Removes every header entry in `headers` matching `target` (ASCII case-insensitive).
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Outgoing response header map.
+/// - `&str` - Canonical lowercase header name to remove.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one header entry was removed.
+#[inline(always)]
+pub(crate) fn remove_response_header_ci(headers: &mut ResponseHeaders, target: &str) -> bool {
+    let before: usize = headers.len();
+    let target_len: usize = target.len();
+    headers.retain(|name: &String, _: &mut VecDeque<String>| {
+        !(name.len() == target_len && name.eq_ignore_ascii_case(target))
+    });
+    headers.len() < before
+}
+
+/// Sets a single response header, replacing any existing case-insensitive duplicates cleanly.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Canonical lowercase header name.
+/// - `&str` - Validated header value.
+#[inline(always)]
+pub(crate) fn set_response_header_single(response: &mut Response, name: &str, value: &str) {
+    let _: bool = remove_response_header_ci(response.get_mut_headers(), name);
+    response.set_header(name, value);
+}
+
+/// Strips all internal surrogate response headers (`Surrogate-Control`, `Surrogate-Key`,
+/// `CDN-Cache-Control`, `Cache-Tag`) from `response`.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+///
+/// # Returns
+///
+/// - `bool` - `true` when at least one surrogate header was stripped.
+#[inline(always)]
+pub(crate) fn strip_surrogate_response_headers(response: &mut Response) -> bool {
+    let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        return false;
+    }
+    let mut stripped_any: bool = false;
+    for target in STRIPPABLE_SURROGATE_HEADERS {
+        if remove_response_header_ci(headers, target) {
+            stripped_any = true;
+        }
+    }
+    stripped_any
+}
+
+/// Parses one W3C `Surrogate-Capability` member (`device="tok1 tok2"`) into a [`SurrogateCapabilityEntry`].
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed comma-separated member string.
+///
+/// # Returns
+///
+/// - `Option<SurrogateCapabilityEntry>` - Parsed entry when device and at least one capability token are valid.
+fn parse_capability_member(member: &str) -> Option<SurrogateCapabilityEntry> {
+    let (raw_device, raw_value): (&str, &str) = member.split_once('=')?;
+    let device: &str = raw_device.trim();
+    if !is_valid_capability_token(device) {
+        return None;
+    }
+    let value: &str = raw_value.trim();
+    let inner: &str = value.strip_prefix('"')?.strip_suffix('"')?;
+    let mut tokens: Vec<String> = Vec::new();
+    for raw_token in inner.split_ascii_whitespace() {
+        if is_valid_capability_token(raw_token) {
+            tokens.push(raw_token.to_owned());
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(SurrogateCapabilityEntry {
+        device: device.to_owned(),
+        tokens,
+    })
+}
+
+/// Parses all incoming `Surrogate-Capability` request header values into [`SurrogateCapabilities`].
+///
+/// Supports multiple comma-separated device entries per header and multiple header values while
+/// bounding total scanned bytes by [`MAX_CAPABILITY_HEADER_LEN`] and entry count by [`MAX_CAPABILITY_ENTRIES`].
+///
+/// # Arguments
+///
+/// - `&VecDeque<String>` - Incoming `Surrogate-Capability` request header values.
+///
+/// # Returns
+///
+/// - `Option<SurrogateCapabilities>` - Parsed capabilities when at least one valid device entry was found.
+pub(crate) fn parse_surrogate_capability_values(
+    values: &VecDeque<String>,
+) -> Option<SurrogateCapabilities> {
+    let mut entries: Vec<SurrogateCapabilityEntry> = Vec::new();
+    let mut supports_surrogate_1_0: bool = false;
+    let mut supports_esi: bool = false;
+    for raw_header in values {
+        let bounded: &str = if raw_header.len() > MAX_CAPABILITY_HEADER_LEN {
+            &raw_header[..MAX_CAPABILITY_HEADER_LEN]
+        } else {
+            raw_header.as_str()
+        };
+        if has_control_bytes(bounded.as_bytes()) {
+            continue;
+        }
+        for member in bounded.split(',') {
+            if entries.len() >= MAX_CAPABILITY_ENTRIES {
+                break;
+            }
+            let trimmed: &str = member.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(entry) = parse_capability_member(trimmed) {
+                for tok in entry.get_tokens() {
+                    if tok.eq_ignore_ascii_case(CAPABILITY_SURROGATE_1_0) {
+                        supports_surrogate_1_0 = true;
+                    } else if tok.eq_ignore_ascii_case(CAPABILITY_ESI_1_0) {
+                        supports_esi = true;
+                    }
+                }
+                entries.push(entry);
+            }
+        }
+        if entries.len() >= MAX_CAPABILITY_ENTRIES {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(SurrogateCapabilities {
+        entries,
+        supports_surrogate_1_0,
+        supports_esi,
+    })
+}
+
+/// Resolves the current worker thread's telemetry stripe index in `0..TELEMETRY_STRIPE_COUNT`.
+///
+/// # Returns
+///
+/// - `usize` - Thread-local stripe slot index.
+#[inline(always)]
+pub(crate) fn current_stripe_index() -> usize {
+    TELEMETRY_STRIPE_INDEX.with(|idx: &usize| *idx)
+}
