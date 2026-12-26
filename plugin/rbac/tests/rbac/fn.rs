@@ -482,6 +482,52 @@ fn default_deny_and_monitor_mode_and_unknown_methods() {
         q_plugin.evaluate(&mut ctx_missing_query),
         RbacDecision::DeniedForbidden
     );
+    assert_eq!(find_comma_simd(b"role_alpha_0123456789,role_beta"), 21);
+    assert_eq!(find_comma_simd(b"role_without_any_comma_0123456789"), 33);
+    let mut ka_ctx: Context = make_ctx(
+        Method::Get,
+        "/q",
+        &[("x-roles", "role_a_0123456789, user, role_b_0123456789")],
+        &[],
+    );
+    assert!(take_rbac_reject(&mut ka_ctx).is_none());
+    let _: RbacDecision = q_plugin.evaluate(&mut ka_ctx);
+    let _: RbacDecision = q_plugin.evaluate(&mut ka_ctx);
+    let shared_d: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_RBAC_DECISION_MAP_KEY)
+            .unwrap(),
+    );
+    let _: RbacDecision = q_plugin.evaluate(&mut ka_ctx);
+    drop(shared_d);
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_RBAC_DECISION_MAP_KEY.to_owned(), Arc::new(1u8));
+    let _: RbacDecision = q_plugin.evaluate(&mut ka_ctx);
+    store_rbac_reject(&mut ka_ctx, REJECT_CODE_FORBIDDEN);
+    store_rbac_reject(&mut ka_ctx, REJECT_CODE_EXPLICIT);
+    assert_eq!(take_rbac_reject(&mut ka_ctx), Some(REJECT_CODE_EXPLICIT));
+    assert!(take_rbac_reject(&mut ka_ctx).is_none());
+    let shared_r: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_RBAC_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(take_rbac_reject(&mut ka_ctx).is_none());
+    store_rbac_reject(&mut ka_ctx, REJECT_CODE_UNAUTHENTICATED);
+    drop(shared_r);
+    assert_eq!(
+        take_rbac_reject(&mut ka_ctx),
+        Some(REJECT_CODE_UNAUTHENTICATED)
+    );
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_RBAC_REJECT_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(take_rbac_reject(&mut ka_ctx).is_none());
+    store_rbac_reject(&mut ka_ctx, REJECT_CODE_FORBIDDEN);
+    assert_eq!(take_rbac_reject(&mut ka_ctx), Some(REJECT_CODE_FORBIDDEN));
 }
 
 #[test]

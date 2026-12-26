@@ -1,0 +1,20 @@
+[package]
+name = "hyperlane-plugin-reporting-api"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path W3C Reporting API v1 (Reporting-Endpoints), Network Error Logging (NEL), and browser violation report collector middleware for Hyperlane with RFC 8941 Structured Field SIMD/SWAR validation, precompiled frozen response headers, optional application/reports+json and application/csp-report ingestion endpoint with bounded ring buffer and ReportSink callbacks, frozen HTTP/1.1 204/400/405/413/415 wire frames, HTTPS secure-context guard, longest-prefix path overrides, zero-future synchronous hooks, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "reporting-api", "nel", "csp-report", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+serde_json = { workspace = true }
+lombok-macros = { workspace = true }

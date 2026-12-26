@@ -621,6 +621,15 @@ async fn test_session_hooks_uninitialized_and_initialized() {
         resp_hook.handle(&mut stream, &mut cookie_ctx).await,
         Status::Continue
     );
+    assert!(constant_time_eq(b"0123456789abcdef", b"0123456789abcdef"));
+    assert!(constant_time_eq(
+        b"0123456789abcdefghij",
+        b"0123456789abcdefghij"
+    ));
+    assert!(!constant_time_eq(
+        b"0123456789abcdefghij",
+        b"0123456789abcdefghiX"
+    ));
     drop(stream);
     drop(client);
     let mac_a: [u8; 32] = hmac_sha256(b"cache-key-1", b"msg");

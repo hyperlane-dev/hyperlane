@@ -2,7 +2,7 @@ mod oauth2;
 
 use super::*;
 use hyperlane::{
-    HttpVersion, RequestConfig,
+    ArcAnySendSync, HttpVersion, RequestConfig,
     tokio::{
         io::AsyncReadExt,
         net::{TcpListener, TcpStream},

@@ -47,8 +47,14 @@ pub const METHOD_BIT_OTHER: u16 = 1 << 7;
 /// Default HTTP method bitmask matching `GET` and `HEAD` per RFC 9110 §14.2.
 pub const METHOD_MASK_GET_HEAD: u16 = METHOD_BIT_GET | METHOD_BIT_HEAD;
 
-/// Internal `Context` attribute key passing prebuilt HTTP/1.1 `416` wire bytes from `try_handle_sync` to `new`.
+/// Internal `Context` attribute key passing pending HTTP/1.1 `416` framing metadata from `try_handle_sync` to `new`.
 pub(crate) const PENDING_416_ATTR_KEY: &str = "hyperlane_range_pending_416";
+
+/// Preformatted internal attribute map key for [`PENDING_416_ATTR_KEY`].
+pub(crate) const PENDING_416_ATTR_MAP_KEY: &str = "External(\"hyperlane_range_pending_416\")";
+
+/// Stack buffer capacity for zero-allocation HTTP/1.1 `416 Range Not Satisfiable` wire framing.
+pub(crate) const WIRE_416_STACK_CAP: usize = 512;
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

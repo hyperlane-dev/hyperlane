@@ -42,6 +42,7 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter, Write as _},
     mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{
@@ -52,7 +53,7 @@ use std::{
 
 use {
     hyperlane::{
-        ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, Context, ETAG,
+        ACCEPT_RANGES, ArcAnySendSync, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, Context, ETAG,
         HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpStatus, IF_RANGE, LAST_MODIFIED, Method,
         RANGE, Request, Response, ResponseError, ServerHook, Status, Stream, response_middleware,
     },

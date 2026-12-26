@@ -520,8 +520,12 @@ fn engine_scoping_slicing_multipart_monitor_and_416_work_end_to_end() {
         "/exact",
         HttpVersion::Http2,
         b"0123456789",
-        None,
+        Some("application/octet-stream"),
     );
+    ctx_416_h2
+        .get_mut_response()
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), VecDeque::from(["10".to_owned()]));
     set_req_header(&mut ctx_416_h2, RANGE, "bytes=50-60");
     assert_eq!(
         scoped.evaluate_context(&mut ctx_416_h2),
@@ -653,6 +657,13 @@ fn plugin_lifecycle_and_response_hook_integration_cover_all_paths() {
             RangeResponseHook::try_handle_sync(&mut stream0, &mut ctx0),
             Some(Status::Continue)
         );
+        let uninit_reject: RangeResponseHook = RangeResponseHook {
+            reject_416: Some((10, false)),
+        };
+        assert_eq!(
+            uninit_reject.handle(&mut stream0, &mut ctx0).await,
+            Status::Reject
+        );
         let hook0: RangeResponseHook = RangeResponseHook::new(&mut stream0, &mut ctx0).await;
         assert_eq!(
             hook0.handle(&mut stream0, &mut ctx0).await,
@@ -738,6 +749,74 @@ fn plugin_lifecycle_and_response_hook_integration_cover_all_paths() {
                 .await,
             Status::Continue
         );
+        assert!(validate_range_spec_bytes_simd(b"0123456789-12345"));
+        assert!(validate_range_spec_bytes_simd(
+            b"0-1, 2-3, 4-5, 6-7, 8-9, 10-11, 12-13"
+        ));
+        let mut mixed_resp: Response = Response::default();
+        mixed_resp
+            .set_header("Content-Range", "bytes 0-1/10")
+            .set_header("Content-Length", "10")
+            .set_header("Content-Type", "text/plain")
+            .set_header("X-Keep", "1");
+        remove_two_response_headers_ci(&mut mixed_resp, CONTENT_RANGE, CONTENT_LENGTH);
+        assert!(!mixed_resp.get_headers().contains_key("Content-Range"));
+        assert!(!mixed_resp.get_headers().contains_key("Content-Length"));
+        mixed_resp
+            .set_header("Content-Range", "bytes 0-1/10")
+            .set_header("Content-Length", "10");
+        remove_three_response_headers_ci(
+            &mut mixed_resp,
+            CONTENT_RANGE,
+            CONTENT_LENGTH,
+            CONTENT_TYPE,
+        );
+        assert!(!mixed_resp.get_headers().contains_key("Content-Type"));
+        let mut stack416: [MaybeUninit<u8>; WIRE_416_STACK_CAP] =
+            [MaybeUninit::uninit(); WIRE_416_STACK_CAP];
+        assert!(format_416_wire_stack(b"HTTP/1.1 416\r\n", 10, None, &mut stack416).is_some());
+        let big_body: Vec<u8> = vec![b'x'; WIRE_416_STACK_CAP + 16];
+        assert!(
+            format_416_wire_stack(b"HTTP/1.1 416\r\n", 10, Some(&big_body), &mut stack416)
+                .is_none()
+        );
+        let mut ka_ctx: Context = Context::default();
+        assert!(take_pending_416(&mut ka_ctx).is_none());
+        store_pending_416(&mut ka_ctx, 10, false);
+        store_pending_416(&mut ka_ctx, 20, true);
+        assert_eq!(take_pending_416(&mut ka_ctx), Some((20, true)));
+        assert!(take_pending_416(&mut ka_ctx).is_none());
+        let shared_416: ArcAnySendSync = Arc::clone(
+            ka_ctx
+                .get_attributes()
+                .get(PENDING_416_ATTR_MAP_KEY)
+                .unwrap(),
+        );
+        assert!(take_pending_416(&mut ka_ctx).is_none());
+        store_pending_416(&mut ka_ctx, 30, false);
+        drop(shared_416);
+        assert_eq!(take_pending_416(&mut ka_ctx), Some((30, false)));
+        ka_ctx
+            .get_mut_attributes()
+            .insert(PENDING_416_ATTR_MAP_KEY.to_owned(), Arc::new(1u8));
+        assert!(take_pending_416(&mut ka_ctx).is_none());
+        store_pending_416(&mut ka_ctx, 40, true);
+        assert_eq!(take_pending_416(&mut ka_ctx), Some((40, true)));
+        let mut big_cfg: RangeConfig = RangeConfig::default();
+        big_cfg.set_reject_body("x".repeat(WIRE_416_STACK_CAP + 32));
+        let big_eng: RangeEngine = RangeEngine::compile(big_cfg).unwrap();
+        let (mut s_head, mut c_head): (Stream, TcpStream) = make_connected_streams().await;
+        big_eng.send_http11_416_stack(&mut s_head, 10, true).await;
+        drop(s_head);
+        let mut h_buf: Vec<u8> = Vec::new();
+        let _: usize = c_head.read_to_end(&mut h_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&h_buf).contains("bytes */10"));
+        let (mut s_big, mut c_big): (Stream, TcpStream) = make_connected_streams().await;
+        big_eng.send_http11_416_stack(&mut s_big, 10, false).await;
+        drop(s_big);
+        let mut b_buf: Vec<u8> = Vec::new();
+        let _: usize = c_big.read_to_end(&mut b_buf).await.unwrap();
+        assert!(b_buf.len() > WIRE_416_STACK_CAP);
         assert!(RangePlugin::metrics().get_requests_total() >= 4);
         RangePlugin::reset_metrics();
         assert_eq!(RangePlugin::metrics().get_requests_total(), 0);

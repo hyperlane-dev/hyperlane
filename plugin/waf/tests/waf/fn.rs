@@ -398,6 +398,72 @@ async fn test_waf_hook_lifecycle_and_end_to_end_server() {
     assert!(exempt_resp.starts_with("HTTP/1.1 200 OK"));
     control.shutdown().await;
     control.wait().await;
+    assert!(!needs_url_decode_simd(b"0123456789abcdef", true));
+    assert!(!needs_url_decode_simd(b"0123456789abcdefghij", true));
+    assert!(!needs_url_decode_simd(
+        b"0123456789abcdef0123456789abcdef",
+        true
+    ));
+    assert!(needs_url_decode_simd(b"0123456789abcdef0123+5678", true));
+    assert!(!needs_url_decode_simd(b"0123456789abcdefghij", false));
+    assert!(!needs_url_decode_simd(
+        b"0123456789abcdef0123456789abcdef",
+        false
+    ));
+    assert!(needs_url_decode_simd(b"0123456789abcdef0123%2067", false));
+    assert!(!needs_url_decode_simd(b"01234567", true));
+    assert!(needs_url_decode_simd(b"0123456+", true));
+    assert!(needs_url_decode_simd(b"0123456%", false));
+    let no_ua_eng: WafEngine = WafEngine::new(WafConfig::default().with_scanner_ua(false));
+    let mut no_ua_req: Request = Request::default();
+    no_ua_req.get_mut_headers().insert(
+        "user-agent".to_owned(),
+        VecDeque::from(["sqlmap/1.0".to_owned()]),
+    );
+    assert_eq!(
+        no_ua_eng.evaluate(&no_ua_req).get_action(),
+        WafAction::Allow
+    );
+    let mut ka_ctx: Context = Context::default();
+    assert!(!take_waf_rejected(&mut ka_ctx));
+    ka_ctx
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1u8));
+    assert!(!take_waf_rejected(&mut ka_ctx));
+    mark_waf_rejected(&mut ka_ctx);
+    mark_waf_rejected(&mut ka_ctx);
+    assert!(take_waf_rejected(&mut ka_ctx));
+    assert!(!take_waf_rejected(&mut ka_ctx));
+    let shared_rej: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_WAF_REJECTED_MARKER)
+            .unwrap(),
+    );
+    assert!(!take_waf_rejected(&mut ka_ctx));
+    mark_waf_rejected(&mut ka_ctx);
+    drop(shared_rej);
+    assert!(take_waf_rejected(&mut ka_ctx));
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_WAF_REJECTED_MARKER.to_owned(), Arc::new(1u8));
+    assert!(!take_waf_rejected(&mut ka_ctx));
+    mark_waf_rejected(&mut ka_ctx);
+    assert!(take_waf_rejected(&mut ka_ctx));
+    let m1: WafMatch = WafMatch {
+        rule_id: "r1".to_owned(),
+        category: WafCategory::SqlInjection,
+        location: WafLocation::Path,
+    };
+    WafEngine::put_match(&mut ka_ctx, m1.clone());
+    WafEngine::put_match(&mut ka_ctx, m1.clone());
+    let shared_m: ArcAnySendSync = Arc::clone(ka_ctx.get_attributes().get(ATTR_WAF_MATCH).unwrap());
+    WafEngine::put_match(&mut ka_ctx, m1.clone());
+    drop(shared_m);
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_WAF_MATCH.to_owned(), Arc::new(1u8));
+    WafEngine::put_match(&mut ka_ctx, m1);
 }
 
 #[cfg(target_arch = "x86_64")]

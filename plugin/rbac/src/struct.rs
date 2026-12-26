@@ -179,3 +179,12 @@ pub(crate) struct CompiledRbac {
     /// 32-stripe atomic telemetry table.
     pub(crate) metrics: RbacMetrics,
 }
+
+/// Keep-alive reusable attribute slot carrying a staged synchronous RBAC rejection code.
+#[derive(Clone)]
+pub(crate) struct RbacRejectSlot {
+    /// Whether an RBAC rejection is pending async wire flush in [`RbacHook::handle`].
+    pub(crate) pending: bool,
+    /// Compact rejection code (`1`, `2`, or `3`).
+    pub(crate) code: u8,
+}

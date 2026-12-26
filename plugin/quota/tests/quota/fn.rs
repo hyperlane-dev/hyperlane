@@ -553,10 +553,59 @@ fn quota_shard_word_and_u64_stack_formatting_edges() {
     assert!(quota_shard_idx("1234567890abcdef") < QUOTA_SHARD_COUNT);
     assert!(quota_shard_idx("short") < QUOTA_SHARD_COUNT);
     assert!(quota_shard_idx("1234567890") < QUOTA_SHARD_COUNT);
-    let mut buf: [u8; 20] = [0u8; 20];
-    assert_eq!(format_u64_stack(0, &mut buf), "0");
-    assert_eq!(format_u64_stack(9, &mut buf), "9");
-    assert_eq!(format_u64_stack(42, &mut buf), "42");
-    assert_eq!(format_u64_stack(100, &mut buf), "100");
-    assert_eq!(format_u64_stack(123_456_789, &mut buf), "123456789");
+    let mut buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    assert_eq!(format_u64_uninit(0, &mut buf), "0");
+    assert_eq!(format_u64_uninit(9, &mut buf), "9");
+    assert_eq!(format_u64_uninit(42, &mut buf), "42");
+    assert_eq!(format_u64_uninit(100, &mut buf), "100");
+    assert_eq!(format_u64_uninit(123_456_789, &mut buf), "123456789");
+    let mut wire_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+    let wire: &[u8] = build_429_wire_uninit(42, &mut wire_buf);
+    assert!(String::from_utf8_lossy(wire).contains("retry-after:42\r\n\r\n"));
+    let mut ka_ctx: Context = Context::default();
+    assert!(take_quota_reject(&mut ka_ctx).is_none());
+    store_quota_reject(&mut ka_ctx, 5);
+    store_quota_reject(&mut ka_ctx, 9);
+    assert_eq!(take_quota_reject(&mut ka_ctx), Some(9));
+    assert!(take_quota_reject(&mut ka_ctx).is_none());
+    let shared_q: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_QUOTA_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(take_quota_reject(&mut ka_ctx).is_none());
+    store_quota_reject(&mut ka_ctx, 11);
+    drop(shared_q);
+    assert_eq!(take_quota_reject(&mut ka_ctx), Some(11));
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_REJECT_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(take_quota_reject(&mut ka_ctx).is_none());
+    store_quota_reject(&mut ka_ctx, 3);
+    assert_eq!(take_quota_reject(&mut ka_ctx), Some(3));
+    let dec: QuotaDecision = QuotaDecision {
+        outcome: QuotaOutcome::Allowed,
+        plan: "p".to_owned(),
+        cost: 1,
+        limit: 10,
+        used: 1,
+        remaining: 9,
+        reset_after_secs: 60,
+        retry_after_secs: 0,
+    };
+    store_quota_decision(&mut ka_ctx, dec.clone());
+    store_quota_decision(&mut ka_ctx, dec.clone());
+    let shared_d: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_QUOTA_DECISION_MAP_KEY)
+            .unwrap(),
+    );
+    store_quota_decision(&mut ka_ctx, dec.clone());
+    drop(shared_d);
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_QUOTA_DECISION_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_quota_decision(&mut ka_ctx, dec);
 }

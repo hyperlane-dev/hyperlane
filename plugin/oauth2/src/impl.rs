@@ -120,8 +120,10 @@ impl PkceVerifier {
                 if challenge.len() != PKCE_S256_CHALLENGE_LEN {
                     return false;
                 }
-                let derived: String = Self::derive_s256_challenge(verifier);
-                constant_time_eq(derived.as_bytes(), challenge.as_bytes())
+                let hash: Digest = digest(&SHA256, verifier.as_bytes());
+                let derived: [u8; PKCE_S256_CHALLENGE_LEN] =
+                    base64url_encode_sha256_stack(hash.as_ref());
+                constant_time_eq(&derived, challenge.as_bytes())
             }
             PkceMethod::Plain => constant_time_eq(verifier.as_bytes(), challenge.as_bytes()),
         }
@@ -1273,10 +1275,10 @@ impl OAuth2Engine {
         if inner.mode == OAuth2Mode::Monitor {
             return self.try_authorize_sync(ctx).map(|_| Status::Continue);
         }
-        let (token, source): (String, TokenSource) = self.extract_token_from_context(ctx).ok()?;
+        let (token, source): (&str, TokenSource) = self.extract_token_ref_from_context(ctx).ok()?;
         let now: u64 = current_unix_secs();
-        let shard_idx: usize = (token_hash_u64(&token) as usize) & (SHARD_COUNT - 1);
-        let Ok(mut principal) = inner.shards[shard_idx].get_valid(&token, now)? else {
+        let shard_idx: usize = (token_hash_u64(token) as usize) & (SHARD_COUNT - 1);
+        let Ok(mut principal) = inner.shards[shard_idx].get_valid(token, now)? else {
             return None;
         };
         principal.set_source(source);
@@ -1398,27 +1400,37 @@ impl OAuth2Engine {
             .any(|prefix: &String| segment_prefix_matches(path, prefix))
     }
 
-    /// Extracts and validates an RFC 6750 access token from header, or opt-in query/form sources.
+    /// Extracts and validates an RFC 6750 access token by borrowing directly from `ctx` with zero heap allocation.
     ///
     /// # Arguments
     ///
-    /// - `&Context` - Incoming Hyperlane request context.
+    /// - `&'a Context` - Incoming Hyperlane request context.
     ///
     /// # Returns
     ///
-    /// - `Result<(String, TokenSource), OAuth2RejectReason>` - Validated token and transport source, or rejection reason.
-    fn extract_token_from_context(
+    /// - `Result<(&'a str, TokenSource), OAuth2RejectReason>` - Borrowed token and transport source, or rejection reason.
+    #[inline]
+    fn extract_token_ref_from_context<'a>(
         &self,
-        ctx: &Context,
-    ) -> Result<(String, TokenSource), OAuth2RejectReason> {
+        ctx: &'a Context,
+    ) -> Result<(&'a str, TokenSource), OAuth2RejectReason> {
         let Self { inner } = self;
-        if let Some(auth_header) = ctx.get_request().try_get_header_front(AUTHORIZATION)
-            && let Some(extracted) = extract_bearer_from_header(&auth_header)
+        let req_headers: &'a RequestHeaders = ctx.get_request().get_headers();
+        if let Some(auth_header) = req_headers
+            .get(AUTHORIZATION)
+            .and_then(|vals: &VecDeque<String>| vals.front())
+            .map(String::as_str)
+            && let Some(extracted) = extract_bearer_from_header(auth_header)
         {
-            return extracted.map(|tok: &str| (tok.to_owned(), TokenSource::Header));
+            return extracted.map(|tok: &'a str| (tok, TokenSource::Header));
         }
         if inner.allow_query_token
-            && let Some(query_tok) = ctx.get_request().try_get_query_front(ACCESS_TOKEN_PARAM)
+            && let Some(query_tok) = ctx
+                .get_request()
+                .get_querys()
+                .get(ACCESS_TOKEN_PARAM)
+                .and_then(|vals: &VecDeque<String>| vals.front())
+                .map(String::as_str)
         {
             if !is_valid_bearer_token(query_tok.as_bytes()) {
                 return Err(OAuth2RejectReason::InvalidTokenFormat);
@@ -1426,13 +1438,16 @@ impl OAuth2Engine {
             return Ok((query_tok, TokenSource::Query));
         }
         if inner.allow_form_token
-            && let Some(ct) = ctx.get_request().try_get_header_front(CONTENT_TYPE)
+            && let Some(ct) = req_headers
+                .get(CONTENT_TYPE)
+                .and_then(|vals: &VecDeque<String>| vals.front())
+                .map(String::as_str)
             && ct.trim_ascii().len() >= FORM_URLENCODED_PREFIX.len()
             && ct.trim_ascii()[..FORM_URLENCODED_PREFIX.len()]
                 .eq_ignore_ascii_case(FORM_URLENCODED_PREFIX)
             && let Some(extracted) = extract_token_from_form(ctx.get_request().get_body())
         {
-            return extracted.map(|tok: &str| (tok.to_owned(), TokenSource::Form));
+            return extracted.map(|tok: &'a str| (tok, TokenSource::Form));
         }
         Err(OAuth2RejectReason::MissingToken)
     }
@@ -1462,44 +1477,53 @@ impl OAuth2Engine {
                 principal: None,
             }));
         }
-        let (token, source): (String, TokenSource) = match self.extract_token_from_context(ctx) {
-            Ok(pair) => pair,
-            Err(reason) => return SyncEval::Done(Box::new(self.finish_rejection(reason, false))),
-        };
         let now: u64 = current_unix_secs();
-        let shard_idx: usize = (token_hash_u64(&token) as usize) & (SHARD_COUNT - 1);
-        if let Some(cached) = inner.shards[shard_idx].get_valid(&token, now) {
-            let stripe: usize = current_telemetry_stripe();
-            let _: u64 = inner.telemetry[stripe]
-                .cache_hits
-                .fetch_add(1, Ordering::Relaxed);
-            match cached {
-                Ok(mut principal) => {
-                    principal.set_source(source);
-                    if let Some(reason) = self.check_scope_rules(ctx, &principal) {
-                        return SyncEval::Done(Box::new(self.finish_rejection_with_principal(
-                            reason,
-                            true,
-                            Some(principal),
-                        )));
-                    }
-                    let _: u64 = inner.telemetry[stripe]
-                        .allowed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.attach_principal(ctx, &principal);
-                    return SyncEval::Done(Box::new(OAuth2Outcome {
-                        allowed: true,
-                        bypassed: false,
-                        cache_hit: true,
-                        reject_reason: None,
-                        principal: Some(principal),
-                    }));
-                }
-                Err(reason) => {
-                    return SyncEval::Done(Box::new(self.finish_rejection(reason, true)));
+        let lookup: Result<
+            (Result<OAuth2Principal, OAuth2RejectReason>, TokenSource),
+            (String, TokenSource),
+        > = match self.extract_token_ref_from_context(ctx) {
+            Err(reason) => return SyncEval::Done(Box::new(self.finish_rejection(reason, false))),
+            Ok((token_ref, source)) => {
+                let shard_idx: usize = (token_hash_u64(token_ref) as usize) & (SHARD_COUNT - 1);
+                match inner.shards[shard_idx].get_valid(token_ref, now) {
+                    Some(cached) => Ok((cached, source)),
+                    None => Err((token_ref.to_owned(), source)),
                 }
             }
-        }
+        };
+        let (token, source): (String, TokenSource) = match lookup {
+            Ok((cached, source)) => {
+                let stripe: usize = current_telemetry_stripe();
+                let _: u64 = inner.telemetry[stripe]
+                    .cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return match cached {
+                    Ok(mut principal) => {
+                        principal.set_source(source);
+                        if let Some(reason) = self.check_scope_rules(ctx, &principal) {
+                            return SyncEval::Done(Box::new(self.finish_rejection_with_principal(
+                                reason,
+                                true,
+                                Some(principal),
+                            )));
+                        }
+                        let _: u64 = inner.telemetry[stripe]
+                            .allowed
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.attach_principal(ctx, &principal);
+                        SyncEval::Done(Box::new(OAuth2Outcome {
+                            allowed: true,
+                            bypassed: false,
+                            cache_hit: true,
+                            reject_reason: None,
+                            principal: Some(principal),
+                        }))
+                    }
+                    Err(reason) => SyncEval::Done(Box::new(self.finish_rejection(reason, true))),
+                };
+            }
+            Err(pair) => pair,
+        };
         let Some(sync_result) = inner.introspector.introspect_sync(&token) else {
             return SyncEval::NeedsAsync(token, source);
         };
@@ -1745,6 +1769,15 @@ impl OAuth2Engine {
                 let _: Option<VecDeque<String>> =
                     req_headers.insert(HEADER_OAUTH2_TENANT.to_owned(), VecDeque::from([tenant]));
             }
+        }
+        if let Some(slot) = ctx
+            .get_mut_attributes()
+            .get_mut(ATTR_OAUTH2_PRINCIPAL_MAP_KEY)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<OAuth2Principal>()
+        {
+            *existing = principal.clone();
+            return;
         }
         let _: &mut Context = ctx.set_attribute(ATTR_OAUTH2_PRINCIPAL, principal.clone());
     }

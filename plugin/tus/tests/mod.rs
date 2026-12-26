@@ -3,6 +3,7 @@ mod tus;
 use std::{
     collections::VecDeque,
     io::Error,
+    mem::MaybeUninit,
     net::SocketAddr,
     sync::{
         Arc, Mutex, RwLockWriteGuard,
@@ -12,7 +13,8 @@ use std::{
 
 use {
     hyperlane::{
-        Context, HttpVersion, Method, Request, RequestConfig, ServerHook, Status, Stream,
+        ArcAnySendSync, Context, HttpVersion, Method, Request, RequestConfig, ServerHook, Status,
+        Stream,
         tokio::{
             self,
             io::AsyncReadExt,

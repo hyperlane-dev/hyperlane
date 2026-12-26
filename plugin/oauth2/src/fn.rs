@@ -181,11 +181,9 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
     if len == 0 || len > MAX_BEARER_TOKEN_LEN {
         return false;
     }
-    let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
     if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
             let vla: uint8x16_t = vdupq_n_u8(b'a');
             let vlz: uint8x16_t = vdupq_n_u8(b'z');
@@ -200,7 +198,8 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
             let vplus: uint8x16_t = vdupq_n_u8(b'+');
             let vslash: uint8x16_t = vdupq_n_u8(b'/');
             let veq: uint8x16_t = vdupq_n_u8(b'=');
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
                 let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
@@ -220,14 +219,19 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
                 if vminvq_u8(ok) == 0 {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
     if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
             let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
             let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
@@ -242,7 +246,8 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
             let vplus: __m128i = _mm_set1_epi8(b'+' as i8);
             let vslash: __m128i = _mm_set1_epi8(b'/' as i8);
             let veq: __m128i = _mm_set1_epi8(b'=' as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let is_lower: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
@@ -265,10 +270,17 @@ pub(crate) fn is_valid_bearer_token(bytes: &[u8]) -> bool {
                 if _mm_movemask_epi8(ok) != 0xFFFF {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
     }
+    let mut idx: usize = 0;
     while idx < len {
         if !BEARER_TOKEN_CHAR_TABLE[usize::from(bytes[idx])] {
             return false;
@@ -330,7 +342,7 @@ pub(crate) fn extract_token_from_form(body: &[u8]) -> Option<Result<&str, OAuth2
     None
 }
 
-/// Constant-time byte-slice comparison preventing timing side channels on PKCE challenge verification.
+/// Constant-time byte-slice comparison using 16-byte NEON/SSE2 SIMD chunks.
 ///
 /// # Arguments
 ///
@@ -342,14 +354,99 @@ pub(crate) fn extract_token_from_form(body: &[u8]) -> Option<Result<&str, OAuth2
 /// - `bool` - `true` when both slices have equal length and identical contents.
 #[inline(always)]
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
+    let len: usize = left.len();
+    if len != right.len() {
         return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let pl: *const u8 = left.as_ptr();
+        let pr: *const u8 = right.as_ptr();
+        unsafe {
+            let mut acc: uint8x16_t = vdupq_n_u8(0);
+            let mut idx: usize = 0;
+            while idx + 16 <= len {
+                let vl: uint8x16_t = vld1q_u8(pl.add(idx));
+                let vr: uint8x16_t = vld1q_u8(pr.add(idx));
+                acc = vorrq_u8(acc, veorq_u8(vl, vr));
+                idx += 16;
+            }
+            if idx < len {
+                let tail_off: usize = len - 16;
+                let vl: uint8x16_t = vld1q_u8(pl.add(tail_off));
+                let vr: uint8x16_t = vld1q_u8(pr.add(tail_off));
+                acc = vorrq_u8(acc, veorq_u8(vl, vr));
+            }
+            return vmaxvq_u8(acc) == 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let pl: *const u8 = left.as_ptr();
+        let pr: *const u8 = right.as_ptr();
+        unsafe {
+            let zero: __m128i = _mm_setzero_si128();
+            let mut acc: __m128i = zero;
+            let mut idx: usize = 0;
+            while idx + 16 <= len {
+                let vl: __m128i = _mm_loadu_si128(pl.add(idx).cast::<__m128i>());
+                let vr: __m128i = _mm_loadu_si128(pr.add(idx).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(vl, vr));
+                idx += 16;
+            }
+            if idx < len {
+                let tail_off: usize = len - 16;
+                let vl: __m128i = _mm_loadu_si128(pl.add(tail_off).cast::<__m128i>());
+                let vr: __m128i = _mm_loadu_si128(pr.add(tail_off).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(vl, vr));
+            }
+            return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) == 0xFFFF;
+        }
     }
     let mut diff: u8 = 0;
     for (&a, &b) in left.iter().zip(right.iter()) {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+/// Encodes a 32-byte SHA-256 digest into a 43-byte stack Base64URL array without heap allocation.
+///
+/// # Arguments
+///
+/// - `&[u8]` - 32-byte SHA-256 digest bytes.
+///
+/// # Returns
+///
+/// - `[u8; PKCE_S256_CHALLENGE_LEN]` - 43-byte unpadded Base64URL ASCII bytes.
+#[inline(always)]
+pub(crate) fn base64url_encode_sha256_stack(digest_bytes: &[u8]) -> [u8; PKCE_S256_CHALLENGE_LEN] {
+    let mut out: MaybeUninit<[u8; PKCE_S256_CHALLENGE_LEN]> = MaybeUninit::uninit();
+    let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    let mut idx: usize = 0;
+    let mut w: usize = 0;
+    unsafe {
+        while idx < 30 {
+            let b0: usize = usize::from(digest_bytes[idx]);
+            let b1: usize = usize::from(digest_bytes[idx + 1]);
+            let b2: usize = usize::from(digest_bytes[idx + 2]);
+            dst.add(w).write(BASE64URL_ALPHABET[b0 >> 2]);
+            dst.add(w + 1)
+                .write(BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]);
+            dst.add(w + 2)
+                .write(BASE64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)]);
+            dst.add(w + 3).write(BASE64URL_ALPHABET[b2 & 0x3F]);
+            idx += 3;
+            w += 4;
+        }
+        let b0: usize = usize::from(digest_bytes[30]);
+        let b1: usize = usize::from(digest_bytes[31]);
+        dst.add(40).write(BASE64URL_ALPHABET[b0 >> 2]);
+        dst.add(41)
+            .write(BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]);
+        dst.add(42).write(BASE64URL_ALPHABET[(b1 & 0x0F) << 2]);
+        out.assume_init()
+    }
 }
 
 /// Encodes a 32-byte SHA-256 digest into a 43-byte unpadded Base64URL ASCII string.
@@ -362,25 +459,8 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 ///
 /// - `String` - 43-character unpadded Base64URL string.
 pub(crate) fn base64url_encode_sha256(digest_bytes: &[u8]) -> String {
-    let mut out: Vec<u8> = Vec::with_capacity(PKCE_S256_CHALLENGE_LEN);
-    let mut idx: usize = 0;
-    while idx + 3 <= digest_bytes.len() {
-        let b0: usize = usize::from(digest_bytes[idx]);
-        let b1: usize = usize::from(digest_bytes[idx + 1]);
-        let b2: usize = usize::from(digest_bytes[idx + 2]);
-        out.push(BASE64URL_ALPHABET[b0 >> 2]);
-        out.push(BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]);
-        out.push(BASE64URL_ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)]);
-        out.push(BASE64URL_ALPHABET[b2 & 0x3F]);
-        idx += 3;
-    }
-    let b0: usize = usize::from(digest_bytes[30]);
-    let b1: usize = usize::from(digest_bytes[31]);
-    out.push(BASE64URL_ALPHABET[b0 >> 2]);
-    out.push(BASE64URL_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]);
-    out.push(BASE64URL_ALPHABET[(b1 & 0x0F) << 2]);
-    // SAFETY: Every byte pushed came from `BASE64URL_ALPHABET` (pure ASCII).
-    unsafe { String::from_utf8_unchecked(out) }
+    let encoded: [u8; PKCE_S256_CHALLENGE_LEN] = base64url_encode_sha256_stack(digest_bytes);
+    unsafe { String::from_utf8_unchecked(encoded.to_vec()) }
 }
 
 /// Builds an RFC 6750 `WWW-Authenticate: Bearer ...` challenge header value.

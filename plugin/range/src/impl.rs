@@ -417,11 +417,7 @@ impl RangeEngine {
         )
     }
 
-    /// Applies RFC 9110 range processing to `ctx`, mutating `ctx.response` in place for `206` or structured `416`.
-    ///
-    /// Returns `Ok(Status::Continue)` when response middleware should continue (including `206`,
-    /// `If-Range` fallback, skipped responses, `Monitor` mode, or structured H2/H3 `416`), or
-    /// `Err(wire_bytes)` when HTTP/1.1 should flush a prebuilt frozen `416` wire response and reject.
+    /// Internal zero-allocation range evaluation returning `Err((total_len, is_head))` for HTTP/1.1 `416` responses.
     ///
     /// # Arguments
     ///
@@ -429,8 +425,8 @@ impl RangeEngine {
     ///
     /// # Returns
     ///
-    /// - `Result<Status, Vec<u8>>` - `Ok(Status::Continue)` or `Err(frozen_http11_416_wire)`.
-    pub fn evaluate_context(&self, ctx: &mut Context) -> Result<Status, Vec<u8>> {
+    /// - `Result<Status, (usize, bool)>` - `Ok(Status::Continue)` or `Err((total_len, is_head))` for stack HTTP/1.1 `416` framing.
+    pub(crate) fn evaluate_context_fast(&self, ctx: &mut Context) -> Result<Status, (usize, bool)> {
         let Self { inner } = self;
         let stripe: &RangeTelemetryStripe = inner.stripe();
         stripe.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -488,30 +484,20 @@ impl RangeEngine {
                     return Ok(Status::Continue);
                 }
                 let is_head: bool = ctx.get_request().get_method().is_head();
-                let is_http11: bool = ctx.get_request().get_version().is_http1_1();
-                if is_http11 {
-                    let wire: Vec<u8> = if is_head {
-                        build_416_wire_response(&inner.wire_416_head_prefix, total_len, None)
-                    } else {
-                        build_416_wire_response(
-                            &inner.wire_416_full_prefix,
-                            total_len,
-                            Some(&inner.reject_body),
-                        )
-                    };
-                    return Err(wire);
+                if ctx.get_request().get_version().is_http1_1() {
+                    return Err((total_len, is_head));
                 }
                 let mut cr_buf: [MaybeUninit<u8>; CONTENT_RANGE_STACK_CAP] =
                     [MaybeUninit::uninit(); CONTENT_RANGE_STACK_CAP];
                 let cr_val: &str = format_unsatisfiable_range_stack(total_len, &mut cr_buf);
                 let resp: &mut Response = ctx.get_mut_response();
-                remove_response_header_ci(resp, CONTENT_RANGE);
-                remove_response_header_ci(resp, CONTENT_LENGTH);
-                remove_response_header_ci(resp, CONTENT_TYPE);
+                remove_three_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH, CONTENT_TYPE);
                 resp.set_status_code(HttpStatus::RangeNotSatisfiable.code())
                     .set_reason_phrase(HttpStatus::phrase(HttpStatus::RangeNotSatisfiable.code()))
-                    .set_header(CONTENT_TYPE, &inner.reject_content_type)
-                    .set_header(CONTENT_RANGE, cr_val);
+                    .set_headers_batch(&[
+                        (CONTENT_TYPE, inner.reject_content_type.as_str()),
+                        (CONTENT_RANGE, cr_val),
+                    ]);
                 if is_head {
                     resp.set_body(Vec::new());
                 } else {
@@ -538,12 +524,10 @@ impl RangeEngine {
                     body.copy_within(start..=end, 0);
                 }
                 body.truncate(slice_len);
-                remove_response_header_ci(resp, CONTENT_RANGE);
-                remove_response_header_ci(resp, CONTENT_LENGTH);
+                remove_two_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH);
                 resp.set_status_code(HttpStatus::PartialContent.code())
                     .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
-                    .set_header(CONTENT_RANGE, cr_val)
-                    .set_header(CONTENT_LENGTH, cl_val);
+                    .set_headers_batch(&[(CONTENT_RANGE, cr_val), (CONTENT_LENGTH, cl_val)]);
                 Ok(Status::Continue)
             }
             ParsedRangeFast::Multi(ranges) => {
@@ -564,15 +548,78 @@ impl RangeEngine {
                 let mut cl_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
                 let cl_val: &str = format_usize_stack(multipart_len, &mut cl_buf);
                 let resp: &mut Response = ctx.get_mut_response();
-                remove_response_header_ci(resp, CONTENT_RANGE);
-                remove_response_header_ci(resp, CONTENT_LENGTH);
-                remove_response_header_ci(resp, CONTENT_TYPE);
+                remove_three_response_headers_ci(resp, CONTENT_RANGE, CONTENT_LENGTH, CONTENT_TYPE);
                 resp.set_status_code(HttpStatus::PartialContent.code())
                     .set_reason_phrase(HttpStatus::phrase(HttpStatus::PartialContent.code()))
-                    .set_header(CONTENT_TYPE, &inner.multipart_content_type)
-                    .set_header(CONTENT_LENGTH, cl_val)
+                    .set_headers_batch(&[
+                        (CONTENT_TYPE, inner.multipart_content_type.as_str()),
+                        (CONTENT_LENGTH, cl_val),
+                    ])
                     .set_body(multipart_body);
                 Ok(Status::Continue)
+            }
+        }
+    }
+
+    /// Sends an HTTP/1.1 `416 Range Not Satisfiable` wire response using a stack buffer when it fits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `usize` - Total representation length.
+    /// - `bool` - Whether the request method is `HEAD`.
+    pub(crate) async fn send_http11_416_stack(
+        &self,
+        stream: &mut Stream,
+        total_len: usize,
+        is_head: bool,
+    ) {
+        let Self { inner } = self;
+        let (prefix, body): (&[u8], Option<&[u8]>) = if is_head {
+            (&inner.wire_416_head_prefix, None)
+        } else {
+            (&inner.wire_416_full_prefix, Some(&inner.reject_body))
+        };
+        let mut stack_buf: [MaybeUninit<u8>; WIRE_416_STACK_CAP] =
+            [MaybeUninit::uninit(); WIRE_416_STACK_CAP];
+        if let Some(wire) = format_416_wire_stack(prefix, total_len, body, &mut stack_buf) {
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            let _: Result<(), ResponseError> = stream.try_flush().await;
+            return;
+        }
+        let wire: Vec<u8> = build_416_wire_response(prefix, total_len, body);
+        let _: Result<(), ResponseError> = stream.try_send(wire).await;
+        let _: Result<(), ResponseError> = stream.try_flush().await;
+    }
+
+    /// Applies RFC 9110 range processing to `ctx`, mutating `ctx.response` in place for `206` or structured `416`.
+    ///
+    /// Returns `Ok(Status::Continue)` when response middleware should continue (including `206`,
+    /// `If-Range` fallback, skipped responses, `Monitor` mode, or structured H2/H3 `416`), or
+    /// `Err(wire_bytes)` when HTTP/1.1 should flush a prebuilt frozen `416` wire response and reject.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Status, Vec<u8>>` - `Ok(Status::Continue)` or `Err(frozen_http11_416_wire)`.
+    pub fn evaluate_context(&self, ctx: &mut Context) -> Result<Status, Vec<u8>> {
+        let Self { inner } = self;
+        match self.evaluate_context_fast(ctx) {
+            Ok(status) => Ok(status),
+            Err((total_len, is_head)) => {
+                let wire: Vec<u8> = if is_head {
+                    build_416_wire_response(&inner.wire_416_head_prefix, total_len, None)
+                } else {
+                    build_416_wire_response(
+                        &inner.wire_416_full_prefix,
+                        total_len,
+                        Some(&inner.reject_body),
+                    )
+                };
+                Err(wire)
             }
         }
     }
@@ -684,16 +731,16 @@ impl ServerHook for RangeResponseHook {
         let Some(engine) = RANGE_ENGINE.get() else {
             return Some(Status::Continue);
         };
-        match engine.evaluate_context(ctx) {
+        match engine.evaluate_context_fast(ctx) {
             Ok(status) => Some(status),
-            Err(wire) => {
-                ctx.set_attribute(PENDING_416_ATTR_KEY, wire);
+            Err((total_len, is_head)) => {
+                store_pending_416(ctx, total_len, is_head);
                 None
             }
         }
     }
 
-    /// Constructs the response hook, consuming any pending HTTP/1.1 `416` wire bytes staged by `try_handle_sync`.
+    /// Constructs the response hook, consuming any pending HTTP/1.1 `416` parameters staged by `try_handle_sync`.
     ///
     /// # Arguments
     ///
@@ -704,24 +751,23 @@ impl ServerHook for RangeResponseHook {
     ///
     /// - `Self` - Constructed response hook.
     async fn new(_stream: &mut Stream, ctx: &mut Context) -> Self {
-        if let Some(wire) = ctx.try_get_attribute::<Vec<u8>, _>(PENDING_416_ATTR_KEY) {
-            ctx.remove_attribute(PENDING_416_ATTR_KEY);
+        if let Some(params) = take_pending_416(ctx) {
             return Self {
-                reject_wire: Some(wire),
+                reject_416: Some(params),
             };
         }
         let Some(engine) = RANGE_ENGINE.get() else {
-            return Self { reject_wire: None };
+            return Self { reject_416: None };
         };
-        match engine.evaluate_context(ctx) {
-            Err(wire) => Self {
-                reject_wire: Some(wire),
+        match engine.evaluate_context_fast(ctx) {
+            Err(params) => Self {
+                reject_416: Some(params),
             },
-            Ok(_) => Self { reject_wire: None },
+            Ok(_) => Self { reject_416: None },
         }
     }
 
-    /// Writes a prebuilt frozen HTTP/1.1 `416 Range Not Satisfiable` wire response and rejects further response hooks.
+    /// Writes a prebuilt frozen HTTP/1.1 `416 Range Not Satisfiable` wire response from a stack buffer and rejects further response hooks.
     ///
     /// # Arguments
     ///
@@ -733,12 +779,15 @@ impl ServerHook for RangeResponseHook {
     ///
     /// - `Status` - `Status::Reject` when `416` wire bytes were emitted, otherwise `Status::Continue`.
     async fn handle(self, stream: &mut Stream, _ctx: &mut Context) -> Status {
-        let Self { reject_wire } = self;
-        let Some(wire) = reject_wire else {
+        let Self { reject_416 } = self;
+        let Some((total_len, is_head)) = reject_416 else {
             return Status::Continue;
         };
-        let _: Result<(), ResponseError> = stream.try_send(wire).await;
-        let _: Result<(), ResponseError> = stream.try_flush().await;
+        if let Some(engine) = RANGE_ENGINE.get() {
+            engine
+                .send_http11_416_stack(stream, total_len, is_head)
+                .await;
+        }
         Status::Reject
     }
 }

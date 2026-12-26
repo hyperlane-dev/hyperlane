@@ -1,0 +1,1010 @@
+use super::*;
+
+struct CollectorSink {
+    captured: Mutex<Vec<BrowserReport>>,
+}
+
+impl CollectorSink {
+    fn new() -> Self {
+        Self {
+            captured: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn count(&self) -> usize {
+        let Self { captured } = self;
+        captured.lock().unwrap().len()
+    }
+}
+
+impl ReportSink for CollectorSink {
+    fn on_reports(&self, reports: &[BrowserReport]) {
+        let Self { captured } = self;
+        captured.lock().unwrap().extend_from_slice(reports);
+    }
+}
+
+async fn make_tcp_pair() -> (Stream, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let client: TcpStream = TcpStream::connect(addr).await.unwrap();
+    let (server_sock, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+    let stream: Stream = Stream::new(server_sock, RequestConfig::default(), false);
+    (stream, client)
+}
+
+fn make_request_ctx(
+    version: HttpVersion,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Context {
+    let mut ctx: Context = Context::default();
+    let req: &mut Request = ctx.get_mut_request();
+    req.set_version(version)
+        .set_method(method)
+        .set_path(path.to_owned())
+        .set_body(body.to_vec());
+    for &(name, value) in headers {
+        req.get_mut_headers()
+            .insert(name.to_owned(), VecDeque::from([value.to_owned()]));
+    }
+    ctx
+}
+
+#[test]
+fn test_validation_simd_swar_and_errors() {
+    assert!(!is_valid_sf_key(""));
+    assert!(!is_valid_sf_key("1abc"));
+    assert!(!is_valid_sf_key("Upper"));
+    assert!(is_valid_sf_key("*"));
+    assert!(is_valid_sf_key("default"));
+    assert!(is_valid_sf_key("csp-endpoint_1.2*"));
+    assert!(!is_valid_sf_key("bad!key"));
+    assert!(is_valid_sf_key("exact16_chars_ok"));
+    assert!(!is_valid_sf_key("exact16_chars!no"));
+    assert!(is_valid_sf_key("twenty_four_char_key_123"));
+    assert!(!is_valid_sf_key("twenty_four_char_key_!23"));
+    assert!(is_valid_sf_key("very_long_thirty_five_char_key_0123"));
+    assert!(!is_valid_sf_key("very_long_thirty_five_char_key_012!"));
+    assert!(is_safe_url_bytes_swar(b"https://a.co/r"));
+    assert!(is_safe_url_bytes_swar(b"short"));
+    assert!(!is_safe_url_bytes_swar(b"https://a.co/r\r\n"));
+    assert!(!is_safe_url_bytes_swar(b"https://a.co/\"x"));
+    assert!(!is_safe_url_bytes_swar(b"https://a.co/\\x"));
+    assert!(!is_safe_url_bytes_swar(b"https://a.co/\x7fx"));
+    assert!(!is_safe_url_bytes_swar(b"https://a.co/\x80x"));
+    assert!(!is_safe_url_bytes_swar(b"bad\x01"));
+    assert!(!is_safe_url_bytes_swar(b"bad\""));
+    assert!(!is_safe_url_bytes_swar(b"bad\\"));
+    assert!(!is_safe_url_bytes_swar(b"bad\x7f"));
+    assert!(is_valid_https_endpoint_url("https://a.co"));
+    assert!(is_valid_https_endpoint_url("https://a.co/123"));
+    assert!(is_valid_https_endpoint_url(
+        "https://reports.example.com/v1/collect"
+    ));
+    assert!(is_valid_https_endpoint_url(
+        "https://reports.example.com/v1/collect/longer/path/segment"
+    ));
+    assert!(!is_valid_https_endpoint_url("http://reports.example.com"));
+    assert!(!is_valid_https_endpoint_url("https://"));
+    assert!(!is_valid_https_endpoint_url("https:///path"));
+    assert!(!is_valid_https_endpoint_url("https://:443"));
+    assert!(!is_valid_https_endpoint_url(
+        "https://reports.example.com/bad\r\n"
+    ));
+    assert!(!is_valid_https_endpoint_url(
+        "https://reports.example.com/\"quoted\""
+    ));
+    assert!(!is_valid_https_endpoint_url(
+        "https://reports.example.com/\\slash"
+    ));
+    assert!(!is_valid_https_endpoint_url(
+        "https://reports.example.com/has space"
+    ));
+    assert!(!is_valid_https_endpoint_url(
+        "https://reports.example.com/\x7fdel"
+    ));
+    assert!(!is_valid_https_endpoint_url(
+        "https://reports.example.com/utf8-\u{00e9}-end"
+    ));
+    assert!(!is_valid_http_token(""));
+    assert!(is_valid_http_token("X-Request-Id"));
+    assert!(!is_valid_http_token("Bad Header"));
+    assert!(normalize_path_prefix("/").unwrap().as_ref() == "/");
+    assert!(normalize_path_prefix("/api/v1/").unwrap().as_ref() == "/api/v1");
+    assert!(normalize_path_prefix("").is_err());
+    assert!(normalize_path_prefix("no-slash").is_err());
+    assert!(normalize_path_prefix("/bad\x01path").is_err());
+    assert!(normalize_path_prefix("/bad\x7fpath").is_err());
+    assert!(normalize_ingest_path("/_reports/").unwrap().as_ref() == "/_reports");
+    assert!(normalize_ingest_path("/").is_err());
+    assert!(normalize_ingest_path("reports").is_err());
+    assert!(normalize_ingest_path("/bad path").is_err());
+    assert!(normalize_ingest_path("/bad\x7fpath").is_err());
+    assert!(normalize_ingest_path("///").is_err());
+    assert!(path_matches_prefix("/anything", "/"));
+    assert!(path_matches_prefix("/api", "/api"));
+    assert!(path_matches_prefix("/api/v1", "/api"));
+    assert!(!path_matches_prefix("/apiv2", "/api"));
+    assert!(!path_matches_prefix("/a", "/api"));
+    assert!(!path_matches_prefix("/other", "/api"));
+    let errs: Vec<ReportingApiError> = vec![
+        ReportingApiError::InvalidEndpointName("BAD".to_owned()),
+        ReportingApiError::InvalidEndpointUrl("http://x".to_owned()),
+        ReportingApiError::DuplicateEndpointName("default".to_owned()),
+        ReportingApiError::InvalidNelReportTo("BAD".to_owned()),
+        ReportingApiError::InvalidNelFraction("success_fraction".to_owned()),
+        ReportingApiError::InvalidNelHeaderName("bad hdr".to_owned()),
+        ReportingApiError::InvalidPathPrefix("bad".to_owned()),
+        ReportingApiError::InvalidIngestPath("/".to_owned()),
+        ReportingApiError::InvalidMaxBodyBytes,
+        ReportingApiError::AlreadyInitialized,
+    ];
+    for err in errs {
+        let msg: String = err.to_string();
+        assert!(!msg.is_empty());
+    }
+}
+
+#[test]
+fn test_presets_nel_compilation_and_config_errors() {
+    let std_cfg: ReportingApiConfig = ReportingApiConfig::from_preset(
+        ReportingApiPreset::Standard,
+        "https://reports.example.com/ingest",
+    );
+    let std_eng: ReportingApiEngine = ReportingApiEngine::compile(std_cfg).unwrap();
+    assert_eq!(
+        std_eng.reporting_endpoints_header(),
+        Some("default=\"https://reports.example.com/ingest\"")
+    );
+    assert_eq!(
+        std_eng.nel_header(),
+        Some("{\"report_to\":\"default\",\"max_age\":86400}")
+    );
+    assert_eq!(std_eng.ingest_path(), None);
+
+    let strict_cfg: ReportingApiConfig = ReportingApiConfig::from_preset(
+        ReportingApiPreset::StrictSecurity,
+        "https://sec.example.com/reports",
+    );
+    let strict_eng: ReportingApiEngine = ReportingApiEngine::compile(strict_cfg).unwrap();
+    assert_eq!(
+        strict_eng.reporting_endpoints_header(),
+        Some(
+            "default=\"https://sec.example.com/reports\", csp-endpoint=\"https://sec.example.com/reports\", nel-endpoint=\"https://sec.example.com/reports\""
+        )
+    );
+    assert_eq!(
+        strict_eng.nel_header(),
+        Some(
+            "{\"report_to\":\"nel-endpoint\",\"max_age\":2592000,\"include_subdomains\":true,\"success_fraction\":0.01}"
+        )
+    );
+
+    let disabled_cfg: ReportingApiConfig = ReportingApiConfig::from_preset(
+        ReportingApiPreset::Disabled,
+        "https://ignored.example.com",
+    );
+    let disabled_eng: ReportingApiEngine = ReportingApiEngine::compile(disabled_cfg).unwrap();
+    assert_eq!(disabled_eng.reporting_endpoints_header(), None);
+    assert_eq!(disabled_eng.nel_header(), Some("{\"max_age\":0}"));
+    let mut dis_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        "/clear",
+        &[("x-forwarded-proto", "https")],
+        b"",
+    );
+    disabled_eng.apply_response(&mut dis_ctx);
+    assert!(
+        !dis_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(HEADER_REPORTING_ENDPOINTS)
+    );
+    assert!(
+        dis_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(HEADER_NEL)
+    );
+
+    let full_nel: NelConfig = NelConfig::default()
+        .with_include_subdomains(true)
+        .with_success_fraction(0.25)
+        .with_failure_fraction(0.5)
+        .with_request_header("X-Req-1")
+        .with_request_header("X-Req-2")
+        .with_response_header("X-Resp-1")
+        .with_response_header("X-Resp-2");
+    let full_cfg: ReportingApiConfig = ReportingApiConfig::default().with_nel(full_nel);
+    let full_eng: ReportingApiEngine = ReportingApiEngine::compile(full_cfg).unwrap();
+    assert_eq!(
+        full_eng.nel_header(),
+        Some(
+            "{\"report_to\":\"default\",\"max_age\":86400,\"include_subdomains\":true,\"success_fraction\":0.25,\"failure_fraction\":0.5,\"request_headers\":[\"X-Req-1\",\"X-Req-2\"],\"response_headers\":[\"X-Resp-1\",\"X-Resp-2\"]}"
+        )
+    );
+
+    let zero_with_group: NelConfig = NelConfig::new("default", 0);
+    let zero_eng: ReportingApiEngine =
+        ReportingApiEngine::compile(ReportingApiConfig::default().with_nel(zero_with_group))
+            .unwrap();
+    assert_eq!(
+        zero_eng.nel_header(),
+        Some("{\"report_to\":\"default\",\"max_age\":0}")
+    );
+
+    assert_eq!(
+        ReportingApiEngine::compile(ReportingApiConfig::default().with_max_body_bytes(0)).err(),
+        Some(ReportingApiError::InvalidMaxBodyBytes)
+    );
+    assert!(
+        ReportingApiEngine::compile(ReportingApiConfig::default().with_ingest_path("bad")).is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_endpoint(ReportingEndpoint::new("BAD", "https://a.co/r"))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_endpoint(ReportingEndpoint::new("ok", "http://a.co/r"))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_endpoint(ReportingEndpoint::new("dup", "https://a.co/1"))
+                .with_endpoint(ReportingEndpoint::new("dup", "https://a.co/2"))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default().with_nel(NelConfig::new("BAD", 60))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default().with_nel(NelConfig::new("BAD", 0))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_nel(NelConfig::default().with_success_fraction(-0.1))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_nel(NelConfig::default().with_success_fraction(f64::NAN))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default().with_nel(NelConfig::default().with_failure_fraction(1.5))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_nel(NelConfig::default().with_failure_fraction(f64::INFINITY))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_nel(NelConfig::default().with_request_header("bad "))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default()
+                .with_nel(NelConfig::default().with_response_header("bad "))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default().with_path_rule(ReportingPathRule::new("invalid"))
+        )
+        .is_err()
+    );
+    assert!(
+        ReportingApiEngine::compile(
+            ReportingApiConfig::default().with_path_rule(
+                ReportingPathRule::new("/bad-ep")
+                    .with_endpoint(ReportingEndpoint::new("BAD", "https://a.co/r"))
+            )
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn test_https_detection_path_rules_and_skip_if_present() {
+    let cfg: ReportingApiConfig =
+        ReportingApiConfig::from_preset(
+            ReportingApiPreset::Standard,
+            "https://reports.example.com/default",
+        )
+        .with_path_rule(ReportingPathRule::bypass("/healthz"))
+        .with_path_rule(
+            ReportingPathRule::new("/checkout")
+                .with_endpoint(ReportingEndpoint::new(
+                    "pay",
+                    "https://pay.example.com/reports",
+                ))
+                .with_nel(NelConfig::new("pay", 300)),
+        )
+        .with_path_rule(ReportingPathRule::new("/checkout/vip").with_endpoint(
+            ReportingEndpoint::new("vip", "https://vip.example.com/reports"),
+        ));
+    let eng: ReportingApiEngine = ReportingApiEngine::compile(cfg).unwrap();
+
+    let mut plain_ctx: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/page", &[], b"");
+    eng.apply_response(&mut plain_ctx);
+    assert!(
+        !plain_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(HEADER_REPORTING_ENDPOINTS)
+    );
+    assert_eq!(eng.metrics().get_skipped_insecure(), 1);
+
+    let mut h3_ctx: Context = make_request_ctx(HttpVersion::Http3, Method::Get, "/page", &[], b"");
+    eng.apply_response(&mut h3_ctx);
+    assert_eq!(
+        h3_ctx
+            .get_response()
+            .get_headers()
+            .get(HEADER_REPORTING_ENDPOINTS)
+            .and_then(|v: &VecDeque<String>| v.front())
+            .map(String::as_str),
+        Some("default=\"https://reports.example.com/default\"")
+    );
+
+    let mut xfp_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        "/checkout",
+        &[("x-forwarded-proto", "https, http")],
+        b"",
+    );
+    eng.apply_response(&mut xfp_ctx);
+    assert_eq!(
+        xfp_ctx
+            .get_response()
+            .get_headers()
+            .get(HEADER_REPORTING_ENDPOINTS)
+            .and_then(|v: &VecDeque<String>| v.front())
+            .map(String::as_str),
+        Some("pay=\"https://pay.example.com/reports\"")
+    );
+
+    let mut vip_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        "/checkout/vip/cart",
+        &[("forwarded", "for=1.2.3.4;proto=\"https\"")],
+        b"",
+    );
+    eng.apply_response(&mut vip_ctx);
+    assert_eq!(
+        vip_ctx
+            .get_response()
+            .get_headers()
+            .get(HEADER_REPORTING_ENDPOINTS)
+            .and_then(|v: &VecDeque<String>| v.front())
+            .map(String::as_str),
+        Some("vip=\"https://vip.example.com/reports\"")
+    );
+    assert!(
+        !vip_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(HEADER_NEL)
+    );
+
+    let mut fe_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        "/healthz",
+        &[("front-end-https", "on")],
+        b"",
+    );
+    eng.apply_response(&mut fe_ctx);
+    assert!(
+        !fe_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(HEADER_REPORTING_ENDPOINTS)
+    );
+
+    let mut scheme_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        "/page",
+        &[("x-url-scheme", "https")],
+        b"",
+    );
+    scheme_ctx
+        .get_mut_response()
+        .set_header(HEADER_REPORTING_ENDPOINTS, "custom=\"https://c.co\"");
+    scheme_ctx
+        .get_mut_response()
+        .set_header(HEADER_NEL, "{\"max_age\":0}");
+    eng.apply_response(&mut scheme_ctx);
+    assert_eq!(
+        scheme_ctx
+            .get_response()
+            .get_headers()
+            .get(HEADER_REPORTING_ENDPOINTS)
+            .and_then(|v: &VecDeque<String>| v.front())
+            .map(String::as_str),
+        Some("custom=\"https://c.co\"")
+    );
+
+    let mut bad_headers_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        "/page",
+        &[
+            ("x-forwarded-proto", "http"),
+            ("forwarded", "for=1.2.3.4;proto=http"),
+            ("front-end-https", "off"),
+            ("x-url-scheme", "http"),
+        ],
+        b"",
+    );
+    assert!(!is_https_request(bad_headers_ctx.get_request(), true));
+    assert!(!is_https_request(bad_headers_ctx.get_request(), false));
+    bad_headers_ctx.get_mut_request().get_mut_headers().insert(
+        "forwarded".to_owned(),
+        VecDeque::from(["a=1;for=1.2.3.4".to_owned()]),
+    );
+    assert!(!is_https_request(bad_headers_ctx.get_request(), true));
+
+    let no_https_cfg: ReportingApiConfig = ReportingApiConfig::from_preset(
+        ReportingApiPreset::Standard,
+        "https://reports.example.com/default",
+    )
+    .with_only_on_https(false)
+    .with_trust_forwarded_proto(false)
+    .with_skip_if_present(false);
+    let no_https_eng: ReportingApiEngine = ReportingApiEngine::compile(no_https_cfg).unwrap();
+    let mut overwrite_ctx: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/page", &[], b"");
+    overwrite_ctx
+        .get_mut_response()
+        .set_header(HEADER_REPORTING_ENDPOINTS, "old=\"https://old.co\"")
+        .set_header(HEADER_NEL, "{\"max_age\":0}");
+    no_https_eng.apply_response(&mut overwrite_ctx);
+    assert_eq!(
+        overwrite_ctx
+            .get_response()
+            .get_headers()
+            .get(HEADER_REPORTING_ENDPOINTS)
+            .and_then(|v: &VecDeque<String>| v.front())
+            .map(String::as_str),
+        Some("default=\"https://reports.example.com/default\"")
+    );
+    no_https_eng.reset_metrics();
+    assert_eq!(no_https_eng.metrics().get_endpoints_injected(), 0);
+}
+
+#[test]
+fn test_report_parsing_kinds_truncation_and_ring_buffer() {
+    let all_types: Vec<(&str, BrowserReportKind)> = vec![
+        ("csp-violation", BrowserReportKind::CspViolation),
+        ("network-error", BrowserReportKind::Nel),
+        ("deprecation", BrowserReportKind::Deprecation),
+        ("intervention", BrowserReportKind::Intervention),
+        ("crash", BrowserReportKind::Crash),
+        ("coop", BrowserReportKind::Coop),
+        ("coep", BrowserReportKind::Coep),
+        (
+            "permissions-policy-violation",
+            BrowserReportKind::PermissionsPolicyViolation,
+        ),
+        (
+            "document-policy-violation",
+            BrowserReportKind::DocumentPolicyViolation,
+        ),
+        ("integrity-violation", BrowserReportKind::IntegrityViolation),
+        (
+            "custom-kind",
+            BrowserReportKind::Custom("custom-kind".to_owned()),
+        ),
+    ];
+    for (raw, expected) in all_types {
+        let parsed: BrowserReportKind = BrowserReportKind::from_report_type(raw);
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.as_str(), raw);
+    }
+
+    let mut long_utf8: String = "a".repeat(511);
+    long_utf8.push('\u{00e9}');
+    long_utf8.push_str("tail");
+    let truncated: String = truncate_summary(long_utf8);
+    assert!(truncated.len() <= 512);
+    assert_eq!(truncated.len(), 511);
+
+    assert_eq!(
+        media_type_essence("application/reports+json; charset=utf-8"),
+        CONTENT_TYPE_REPORTS_JSON
+    );
+    assert_eq!(
+        media_type_essence("application/csp-report"),
+        CONTENT_TYPE_CSP_REPORT
+    );
+
+    assert!(parse_reports_json_batch(b"not-json", 1).is_none());
+    assert!(parse_reports_json_batch(b"{}", 1).is_none());
+    assert!(parse_reports_json_batch(b"[]", 1).is_none());
+    assert!(parse_reports_json_batch(b"[123]", 1).is_none());
+    assert!(parse_reports_json_batch(b"[{}]", 1).is_none());
+    assert!(parse_reports_json_batch(b"[{\"type\":123}]", 1).is_none());
+    assert!(parse_reports_json_batch(b"[{\"type\":\"\"}]", 1).is_none());
+    let minimal: Vec<BrowserReport> =
+        parse_reports_json_batch(b"[{\"type\":\"crash\"}]", 42).unwrap();
+    assert_eq!(minimal.len(), 1);
+    assert_eq!(minimal[0].get_age_ms(), 0);
+    assert_eq!(minimal[0].get_body_summary(), "");
+    assert_eq!(minimal[0].get_received_at_unix_ms(), 42);
+
+    assert!(parse_legacy_csp_report(b"not-json", 1).is_none());
+    assert!(parse_legacy_csp_report(b"[]", 1).is_none());
+    assert!(parse_legacy_csp_report(b"{}", 1).is_none());
+    assert!(parse_legacy_csp_report(b"{\"csp-report\":123}", 1).is_none());
+
+    let sink: Arc<CollectorSink> = Arc::new(CollectorSink::new());
+    let cfg: ReportingApiConfig = ReportingApiConfig::default()
+        .with_ingest_path(DEFAULT_INGEST_PATH)
+        .with_max_body_bytes(256)
+        .with_max_stored_reports(2);
+    let eng: ReportingApiEngine =
+        ReportingApiEngine::compile_with_sink(cfg, Some(sink.clone())).unwrap();
+    assert_eq!(eng.ingest_path(), Some(DEFAULT_INGEST_PATH));
+
+    let mut non_match: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/other", &[], b"");
+    assert_eq!(
+        eng.evaluate_request_sync(&mut non_match),
+        Some(Status::Continue)
+    );
+
+    let no_ingest_eng: ReportingApiEngine =
+        ReportingApiEngine::compile(ReportingApiConfig::default()).unwrap();
+    assert_eq!(
+        no_ingest_eng.evaluate_request_sync(&mut non_match),
+        Some(Status::Continue)
+    );
+
+    let batch_payload: String = concat!(
+        "[{\"age\":12,\"type\":\"csp-violation\",\"url\":\"https:",
+        "/",
+        "/app.example.com/\",\"user_agent\":\"TestBot\",\"body\":{\"blockedURL\":\"https:",
+        "/",
+        "/evil.test\"}},{\"age\":5,\"type\":\"network-error\",\"url\":\"https:",
+        "/",
+        "/app.example.com/api\",\"body\":{\"type\":\"dns.unreachable\"}}]"
+    )
+    .to_owned();
+    let mut batch_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[
+            (CONTENT_TYPE, "application/reports+json; charset=utf-8"),
+            (CONTENT_LENGTH, "120"),
+        ],
+        batch_payload.as_bytes(),
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut batch_ctx), None);
+    assert_eq!(
+        take_pending_ingest(&mut batch_ctx),
+        Some(IngestResponseKind::Accepted204)
+    );
+    assert_eq!(take_pending_ingest(&mut batch_ctx), None);
+
+    let csp_payload: String = concat!(
+        "{\"csp-report\":{\"document-uri\":\"https:",
+        "/",
+        "/app.example.com/login\",\"violated-directive\":\"script-src\"}}"
+    )
+    .to_owned();
+    let mut csp_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[
+            (CONTENT_TYPE, CONTENT_TYPE_CSP_REPORT),
+            (CONTENT_LENGTH, "not-a-number"),
+        ],
+        csp_payload.as_bytes(),
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut csp_ctx), None);
+    assert_eq!(
+        take_pending_ingest(&mut csp_ctx),
+        Some(IngestResponseKind::Accepted204)
+    );
+
+    assert_eq!(sink.count(), 3);
+    let stored: Vec<BrowserReport> = eng.recent_reports();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].get_kind(), &BrowserReportKind::Nel);
+    assert_eq!(stored[1].get_kind(), &BrowserReportKind::CspViolation);
+    assert_eq!(
+        stored[1].get_url(),
+        concat!("https:", "/", "/app.example.com/login")
+    );
+    eng.clear_reports();
+    assert!(eng.recent_reports().is_empty());
+
+    let no_store_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_ingest_path(DEFAULT_INGEST_PATH)
+            .with_max_stored_reports(0),
+    )
+    .unwrap();
+    let mut ns_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[(CONTENT_TYPE, CONTENT_TYPE_CSP_REPORT)],
+        csp_payload.as_bytes(),
+    );
+    assert_eq!(no_store_eng.evaluate_request_sync(&mut ns_ctx), None);
+    assert!(no_store_eng.recent_reports().is_empty());
+
+    let mut wrong_method: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        DEFAULT_INGEST_PATH,
+        &[],
+        b"",
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut wrong_method), None);
+    assert_eq!(
+        take_pending_ingest(&mut wrong_method),
+        Some(IngestResponseKind::MethodNotAllowed405)
+    );
+
+    let big_body: Vec<u8> = vec![b'a'; 300];
+    let mut big_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[(CONTENT_TYPE, CONTENT_TYPE_REPORTS_JSON)],
+        &big_body,
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut big_ctx), None);
+    assert_eq!(
+        take_pending_ingest(&mut big_ctx),
+        Some(IngestResponseKind::PayloadTooLarge413)
+    );
+
+    let mut big_cl_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[
+            (CONTENT_TYPE, CONTENT_TYPE_REPORTS_JSON),
+            (CONTENT_LENGTH, "1024"),
+        ],
+        b"[]",
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut big_cl_ctx), None);
+    assert_eq!(
+        take_pending_ingest(&mut big_cl_ctx),
+        Some(IngestResponseKind::PayloadTooLarge413)
+    );
+
+    let mut no_ct_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[],
+        b"[]",
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut no_ct_ctx), None);
+    assert_eq!(
+        take_pending_ingest(&mut no_ct_ctx),
+        Some(IngestResponseKind::UnsupportedMediaType415)
+    );
+
+    let mut bad_ct_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[(CONTENT_TYPE, "text/plain")],
+        b"[]",
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut bad_ct_ctx), None);
+    assert_eq!(
+        take_pending_ingest(&mut bad_ct_ctx),
+        Some(IngestResponseKind::UnsupportedMediaType415)
+    );
+
+    let mut bad_json_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[(CONTENT_TYPE, CONTENT_TYPE_REPORTS_JSON)],
+        b"bad",
+    );
+    assert_eq!(eng.evaluate_request_sync(&mut bad_json_ctx), None);
+    assert_eq!(
+        take_pending_ingest(&mut bad_json_ctx),
+        Some(IngestResponseKind::BadRequest400)
+    );
+
+    let mut reuse_ctx: Context = Context::default();
+    assert_eq!(take_pending_ingest(&mut reuse_ctx), None);
+    store_pending_ingest(&mut reuse_ctx, IngestResponseKind::Accepted204);
+    store_pending_ingest(&mut reuse_ctx, IngestResponseKind::BadRequest400);
+    assert_eq!(
+        take_pending_ingest(&mut reuse_ctx),
+        Some(IngestResponseKind::BadRequest400)
+    );
+    let shared_clone: ArcAnySendSync = Arc::clone(
+        reuse_ctx
+            .get_attributes()
+            .get(ATTR_PENDING_INGEST_KEY)
+            .unwrap(),
+    );
+    assert_eq!(take_pending_ingest(&mut reuse_ctx), None);
+    store_pending_ingest(&mut reuse_ctx, IngestResponseKind::PayloadTooLarge413);
+    drop(shared_clone);
+    assert_eq!(
+        take_pending_ingest(&mut reuse_ctx),
+        Some(IngestResponseKind::PayloadTooLarge413)
+    );
+    reuse_ctx
+        .get_mut_attributes()
+        .insert(ATTR_PENDING_INGEST_KEY.to_owned(), Arc::new(123u32));
+    assert_eq!(take_pending_ingest(&mut reuse_ctx), None);
+    store_pending_ingest(&mut reuse_ctx, IngestResponseKind::Accepted204);
+    assert_eq!(
+        take_pending_ingest(&mut reuse_ctx),
+        Some(IngestResponseKind::Accepted204)
+    );
+
+    let snap: ReportingApiMetricsSnapshot = eng.metrics();
+    assert_eq!(snap.get_reports_ingested(), 3);
+    assert_eq!(snap.get_reports_rejected_size(), 2);
+    assert_eq!(snap.get_reports_rejected_type(), 2);
+    assert_eq!(snap.get_reports_rejected_parse(), 1);
+}
+
+#[tokio::test]
+async fn test_global_plugin_hooks_h11_and_h2_wire_delivery() {
+    assert!(!ReportingApiPlugin::is_initialized());
+    assert!(ReportingApiPlugin::engine().is_none());
+    assert!(ReportingApiPlugin::recent_reports().is_empty());
+    assert_eq!(ReportingApiPlugin::metrics().get_total_requests(), 0);
+    ReportingApiPlugin::reset_metrics();
+
+    let (mut stream0, _client0): (Stream, TcpStream) = make_tcp_pair().await;
+    let mut uninit_ctx: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/home", &[], b"");
+    assert_eq!(
+        ReportingApiRequestHook::try_handle_sync(&mut stream0, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let req_hook0: ReportingApiRequestHook =
+        ReportingApiRequestHook::new(&mut stream0, &mut uninit_ctx).await;
+    assert_eq!(
+        req_hook0.handle(&mut stream0, &mut uninit_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        ReportingApiResponseHook::try_handle_sync(&mut stream0, &mut uninit_ctx),
+        Some(Status::Continue)
+    );
+    let resp_hook0: ReportingApiResponseHook =
+        ReportingApiResponseHook::new(&mut stream0, &mut uninit_ctx).await;
+    assert_eq!(
+        resp_hook0.handle(&mut stream0, &mut uninit_ctx).await,
+        Status::Continue
+    );
+
+    let cfg: ReportingApiConfig = ReportingApiConfig::from_preset(
+        ReportingApiPreset::Standard,
+        "https://reports.example.com/ingest",
+    )
+    .with_ingest_path(DEFAULT_INGEST_PATH)
+    .with_max_body_bytes(256);
+    let _eng: ReportingApiEngine = ReportingApiPlugin::init(cfg.clone()).unwrap();
+    assert_eq!(
+        ReportingApiPlugin::init(cfg).err(),
+        Some(ReportingApiError::AlreadyInitialized)
+    );
+    assert!(ReportingApiPlugin::is_initialized());
+    assert!(ReportingApiPlugin::engine().is_some());
+
+    let (mut s_norm, _c_norm): (Stream, TcpStream) = make_tcp_pair().await;
+    let mut norm_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Get,
+        "/dashboard",
+        &[("x-forwarded-proto", "https")],
+        b"",
+    );
+    assert_eq!(
+        ReportingApiRequestHook::try_handle_sync(&mut s_norm, &mut norm_ctx),
+        Some(Status::Continue)
+    );
+    let direct_norm: ReportingApiRequestHook =
+        ReportingApiRequestHook::new(&mut s_norm, &mut norm_ctx).await;
+    assert_eq!(
+        direct_norm.handle(&mut s_norm, &mut norm_ctx).await,
+        Status::Continue
+    );
+    assert_eq!(
+        ReportingApiResponseHook::try_handle_sync(&mut s_norm, &mut norm_ctx),
+        Some(Status::Continue)
+    );
+    assert!(
+        norm_ctx
+            .get_response()
+            .get_headers()
+            .contains_key(HEADER_REPORTING_ENDPOINTS)
+    );
+    let resp_hook1: ReportingApiResponseHook =
+        ReportingApiResponseHook::new(&mut s_norm, &mut norm_ctx).await;
+    assert_eq!(
+        resp_hook1.handle(&mut s_norm, &mut norm_ctx).await,
+        Status::Continue
+    );
+
+    struct H11Case {
+        method: Method,
+        hdrs: Vec<(&'static str, &'static str)>,
+        body: Vec<u8>,
+        expected_prefix: &'static str,
+    }
+
+    let h11_cases: Vec<H11Case> = vec![
+        H11Case {
+            method: Method::Post,
+            hdrs: vec![(CONTENT_TYPE, CONTENT_TYPE_REPORTS_JSON)],
+            body: concat!(
+                "[{\"type\":\"deprecation\",\"url\":\"https:",
+                "/",
+                "/app.example.com\"}]"
+            )
+            .as_bytes()
+            .to_vec(),
+            expected_prefix: "HTTP/1.1 204 No Content",
+        },
+        H11Case {
+            method: Method::Post,
+            hdrs: vec![(CONTENT_TYPE, CONTENT_TYPE_REPORTS_JSON)],
+            body: b"bad".to_vec(),
+            expected_prefix: "HTTP/1.1 400 Bad Request",
+        },
+        H11Case {
+            method: Method::Get,
+            hdrs: vec![],
+            body: Vec::new(),
+            expected_prefix: "HTTP/1.1 405 Method Not Allowed",
+        },
+        H11Case {
+            method: Method::Post,
+            hdrs: vec![(CONTENT_TYPE, CONTENT_TYPE_REPORTS_JSON)],
+            body: vec![b'x'; 300],
+            expected_prefix: "HTTP/1.1 413 Payload Too Large",
+        },
+        H11Case {
+            method: Method::Post,
+            hdrs: vec![(CONTENT_TYPE, "text/plain")],
+            body: b"[]".to_vec(),
+            expected_prefix: "HTTP/1.1 415 Unsupported Media Type",
+        },
+    ];
+
+    for case in h11_cases {
+        let (mut srv, mut cli): (Stream, TcpStream) = make_tcp_pair().await;
+        let mut ctx: Context = make_request_ctx(
+            HttpVersion::Http1_1,
+            case.method,
+            DEFAULT_INGEST_PATH,
+            &case.hdrs,
+            &case.body,
+        );
+        assert_eq!(
+            ReportingApiRequestHook::try_handle_sync(&mut srv, &mut ctx),
+            None
+        );
+        let hook: ReportingApiRequestHook = ReportingApiRequestHook::new(&mut srv, &mut ctx).await;
+        assert_eq!(hook.handle(&mut srv, &mut ctx).await, Status::Reject);
+        drop(srv);
+        let mut wire: Vec<u8> = Vec::new();
+        let _: usize = cli.read_to_end(&mut wire).await.unwrap();
+        let text: String = String::from_utf8_lossy(&wire).into_owned();
+        assert!(text.starts_with(case.expected_prefix));
+    }
+
+    let (mut srv_direct, mut cli_direct): (Stream, TcpStream) = make_tcp_pair().await;
+    let direct_payload: String = concat!(
+        "[{\"type\":\"intervention\",\"url\":\"https:",
+        "/",
+        "/app.example.com\"}]"
+    )
+    .to_owned();
+    let mut direct_ctx: Context = make_request_ctx(
+        HttpVersion::Http1_1,
+        Method::Post,
+        DEFAULT_INGEST_PATH,
+        &[(CONTENT_TYPE, CONTENT_TYPE_REPORTS_JSON)],
+        direct_payload.as_bytes(),
+    );
+    let hook_direct: ReportingApiRequestHook =
+        ReportingApiRequestHook::new(&mut srv_direct, &mut direct_ctx).await;
+    assert_eq!(
+        hook_direct.handle(&mut srv_direct, &mut direct_ctx).await,
+        Status::Reject
+    );
+    drop(srv_direct);
+    let mut direct_wire: Vec<u8> = Vec::new();
+    let _: usize = cli_direct.read_to_end(&mut direct_wire).await.unwrap();
+    assert!(String::from_utf8_lossy(&direct_wire).starts_with("HTTP/1.1 204 No Content"));
+
+    let h2_kinds: Vec<(IngestResponseKind, usize)> = vec![
+        (
+            IngestResponseKind::Accepted204,
+            HttpStatus::NoContent.code(),
+        ),
+        (
+            IngestResponseKind::BadRequest400,
+            HttpStatus::BadRequest.code(),
+        ),
+        (
+            IngestResponseKind::MethodNotAllowed405,
+            HttpStatus::MethodNotAllowed.code(),
+        ),
+        (
+            IngestResponseKind::PayloadTooLarge413,
+            HttpStatus::PayloadTooLarge.code(),
+        ),
+        (
+            IngestResponseKind::UnsupportedMediaType415,
+            HttpStatus::UnsupportedMediaType.code(),
+        ),
+    ];
+    for (kind, expected_code) in h2_kinds {
+        let (mut srv_h2, _cli_h2): (Stream, TcpStream) = make_tcp_pair().await;
+        let mut h2_ctx: Context = make_request_ctx(
+            HttpVersion::Http2,
+            Method::Post,
+            DEFAULT_INGEST_PATH,
+            &[],
+            b"",
+        );
+        ReportingApiEngine::emit_ingest_response(&mut srv_h2, &mut h2_ctx, kind).await;
+        assert_eq!(h2_ctx.get_response().get_status_code(), expected_code);
+    }
+
+    assert!(!ReportingApiPlugin::recent_reports().is_empty());
+    assert!(ReportingApiPlugin::metrics().get_reports_ingested() >= 2);
+    ReportingApiPlugin::reset_metrics();
+    assert_eq!(ReportingApiPlugin::metrics().get_total_requests(), 0);
+}

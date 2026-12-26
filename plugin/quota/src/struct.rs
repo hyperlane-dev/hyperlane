@@ -230,6 +230,15 @@ pub(crate) struct QuotaMetrics {
     pub(crate) stripes: Box<[QuotaMetricStripe; QUOTA_METRIC_STRIPES]>,
 }
 
+/// Keep-alive reusable attribute slot staging a synchronous quota `429` rejection.
+#[derive(Clone)]
+pub(crate) struct QuotaRejectSlot {
+    /// Whether a `429` rejection is pending flush in [`QuotaRequestHook::handle`].
+    pub(crate) pending: bool,
+    /// `Retry-After` seconds for the pending rejection.
+    pub(crate) retry_after_secs: u64,
+}
+
 /// Shared compiled state of [`QuotaPlugin`].
 pub(crate) struct CompiledQuota {
     /// Monotonic startup instant for zero-syscall millisecond timestamps.

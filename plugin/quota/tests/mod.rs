@@ -3,6 +3,7 @@ mod quota;
 use std::{
     collections::VecDeque,
     io,
+    mem::MaybeUninit,
     net::SocketAddr,
     sync::Arc,
     thread::{Scope, ScopedJoinHandle, scope},

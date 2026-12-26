@@ -228,6 +228,13 @@ pub(crate) struct TusPendingResponse {
     pub(crate) frozen_wire: Option<Arc<[u8]>>,
 }
 
+/// Keep-alive reusable attribute slot carrying a pending [`TusPendingResponse`] without cloning on consume.
+#[derive(Clone)]
+pub(crate) struct TusPendingSlot {
+    /// Queued response taken in-place by [`TusEngine::emit_pending_response`].
+    pub(crate) pending: Option<TusPendingResponse>,
+}
+
 /// Shared compiled state backing [`TusEngine`].
 pub(crate) struct TusEngineInner {
     /// Operating mode (`Enforce` or `Monitor`).

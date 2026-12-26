@@ -874,12 +874,12 @@ impl SessionPlugin {
         find_session_handle_ref(ctx).cloned()
     }
 
-    /// Formats a `Set-Cookie` header value into a stack buffer when it fits, avoiding heap allocation.
+    /// Formats a `Set-Cookie` header value into an uninitialized stack buffer when it fits, avoiding zero-init and heap allocation.
     ///
     /// # Arguments
     ///
     /// - `&str` - Session identifier.
-    /// - `&'a mut [u8; SET_COOKIE_STACK_CAP]` - Stack destination buffer.
+    /// - `&'a mut [MaybeUninit<u8>; SET_COOKIE_STACK_CAP]` - Uninitialized stack destination buffer.
     ///
     /// # Returns
     ///
@@ -888,7 +888,7 @@ impl SessionPlugin {
     fn format_live_set_cookie_stack<'a>(
         &self,
         session_id: &str,
-        buf: &'a mut [u8; SET_COOKIE_STACK_CAP],
+        buf: &'a mut [MaybeUninit<u8>; SET_COOKIE_STACK_CAP],
     ) -> Option<&'a str> {
         let Self { compiled, .. } = self;
         if !compiled.valid_cookie_config || !is_valid_set_cookie_value(session_id) {
@@ -902,25 +902,28 @@ impl SessionPlugin {
         if total > SET_COOKIE_STACK_CAP {
             return None;
         }
+        let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
         let mut pos: usize = 0;
         let prefix: &[u8] = compiled.cookie_prefix.as_bytes();
-        buf[pos..pos + prefix.len()].copy_from_slice(prefix);
-        pos += prefix.len();
         let sid_bytes: &[u8] = session_id.as_bytes();
-        buf[pos..pos + sid_bytes.len()].copy_from_slice(sid_bytes);
-        pos += sid_bytes.len();
-        if let Some(key) = &compiled.hmac_key {
-            buf[pos] = BYTE_DOT;
-            pos += 1;
-            let mac: [u8; 32] = hmac_sha256_with_key(key, sid_bytes);
-            let hex: [u8; 64] = encode_hex_32_stack(&mac);
-            buf[pos..pos + hex.len()].copy_from_slice(&hex);
-            pos += hex.len();
-        }
         let suffix: &[u8] = compiled.cookie_suffix.as_bytes();
-        buf[pos..pos + suffix.len()].copy_from_slice(suffix);
-        pos += suffix.len();
-        from_utf8(&buf[..pos]).ok()
+        unsafe {
+            copy_nonoverlapping(prefix.as_ptr(), dst.add(pos), prefix.len());
+            pos += prefix.len();
+            copy_nonoverlapping(sid_bytes.as_ptr(), dst.add(pos), sid_bytes.len());
+            pos += sid_bytes.len();
+            if let Some(key) = &compiled.hmac_key {
+                dst.add(pos).write(BYTE_DOT);
+                pos += 1;
+                let mac: [u8; 32] = hmac_sha256_with_key(key, sid_bytes);
+                let hex: [u8; 64] = encode_hex_32_stack(&mac);
+                copy_nonoverlapping(hex.as_ptr(), dst.add(pos), hex.len());
+                pos += hex.len();
+            }
+            copy_nonoverlapping(suffix.as_ptr(), dst.add(pos), suffix.len());
+            pos += suffix.len();
+            Some(from_utf8_unchecked(from_raw_parts(dst.cast_const(), pos)))
+        }
     }
 
     /// Formats a `Set-Cookie` header value for `session_id` (or an expiration cookie when `clear` is `true`).
@@ -957,7 +960,7 @@ impl SessionPlugin {
             let mac: [u8; 32] = hmac_sha256_with_key(key, session_id.as_bytes());
             let hex: [u8; 64] = encode_hex_32_stack(&mac);
             out.push(COOKIE_SIG_DELIMITER);
-            out.push_str(from_utf8(&hex).unwrap_or_default());
+            out.push_str(unsafe { from_utf8_unchecked(&hex) });
         }
         out.push_str(&compiled.cookie_suffix);
         out
@@ -1080,7 +1083,8 @@ impl SessionPlugin {
         ctx: &mut Context,
         mem_store: &InMemorySessionStore,
     ) -> SessionHandle {
-        let mut sid_stack: [u8; SID_STACK_CAP] = [0u8; SID_STACK_CAP];
+        let mut sid_stack: [MaybeUninit<u8>; SID_STACK_CAP] =
+            [MaybeUninit::uninit(); SID_STACK_CAP];
         let mut sid_len: usize = 0;
         let mut owned_sid: Option<String> = None;
         let mut loaded_values: Option<Arc<HashMap<String, String>>> = None;
@@ -1089,7 +1093,13 @@ impl SessionPlugin {
         {
             let sid_bytes: &[u8] = sid.as_bytes();
             if sid_bytes.len() <= SID_STACK_CAP {
-                sid_stack[..sid_bytes.len()].copy_from_slice(sid_bytes);
+                unsafe {
+                    copy_nonoverlapping(
+                        sid_bytes.as_ptr(),
+                        sid_stack.as_mut_ptr().cast::<u8>(),
+                        sid_bytes.len(),
+                    );
+                }
                 sid_len = sid_bytes.len();
             } else {
                 owned_sid = Some(sid.to_owned());
@@ -1097,7 +1107,9 @@ impl SessionPlugin {
             loaded_values = Some(values);
         }
         if let Some(values) = loaded_values {
-            let sid_ref: &str = from_utf8(&sid_stack[..sid_len]).unwrap_or_default();
+            let sid_ref: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(sid_stack.as_ptr().cast::<u8>(), sid_len))
+            };
             return Self::install_handle(ctx, sid_ref, owned_sid, values, true);
         }
         Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false)
@@ -1183,7 +1195,8 @@ impl SessionPlugin {
         if let Some(mem_store) = fast_store {
             return self.load_into_context_sync(ctx, mem_store);
         }
-        let mut sid_stack: [u8; SID_STACK_CAP] = [0u8; SID_STACK_CAP];
+        let mut sid_stack: [MaybeUninit<u8>; SID_STACK_CAP] =
+            [MaybeUninit::uninit(); SID_STACK_CAP];
         let mut sid_len: usize = 0;
         let mut owned_sid: Option<String> = None;
         let mut loaded_values: Option<Arc<HashMap<String, String>>> = None;
@@ -1192,7 +1205,13 @@ impl SessionPlugin {
         {
             let sid_bytes: &[u8] = sid.as_bytes();
             if sid_bytes.len() <= SID_STACK_CAP {
-                sid_stack[..sid_bytes.len()].copy_from_slice(sid_bytes);
+                unsafe {
+                    copy_nonoverlapping(
+                        sid_bytes.as_ptr(),
+                        sid_stack.as_mut_ptr().cast::<u8>(),
+                        sid_bytes.len(),
+                    );
+                }
                 sid_len = sid_bytes.len();
             } else {
                 owned_sid = Some(sid.to_owned());
@@ -1200,7 +1219,9 @@ impl SessionPlugin {
             loaded_values = Some(values);
         }
         if let Some(values) = loaded_values {
-            let sid_ref: &str = from_utf8(&sid_stack[..sid_len]).unwrap_or_default();
+            let sid_ref: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(sid_stack.as_ptr().cast::<u8>(), sid_len))
+            };
             return Self::install_handle(ctx, sid_ref, owned_sid, values, true);
         }
         Self::install_handle(ctx, "", None, Arc::clone(empty_session_values()), false)
@@ -1223,7 +1244,8 @@ impl SessionPlugin {
         if !handle.inner.dirty.load(Ordering::Acquire) {
             return;
         }
-        let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
+        let mut cookie_buf: [MaybeUninit<u8>; SET_COOKIE_STACK_CAP] =
+            [MaybeUninit::uninit(); SET_COOKIE_STACK_CAP];
         let mut cookie_len: Option<usize> = None;
         let mut cookie_fallback: Option<String> = None;
         let mut emit_clear: bool = false;
@@ -1264,10 +1286,10 @@ impl SessionPlugin {
             ctx.get_mut_response()
                 .add_header(SET_COOKIE, &compiled.clear_cookie);
         } else if let Some(len) = cookie_len {
-            ctx.get_mut_response().add_header(
-                SET_COOKIE,
-                from_utf8(&cookie_buf[..len]).unwrap_or_default(),
-            );
+            let cookie_str: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(cookie_buf.as_ptr().cast::<u8>(), len))
+            };
+            ctx.get_mut_response().add_header(SET_COOKIE, cookie_str);
         } else if let Some(set_cookie) = cookie_fallback {
             ctx.get_mut_response().add_header(SET_COOKIE, set_cookie);
         }
@@ -1329,7 +1351,8 @@ impl SessionPlugin {
         if state.id.is_empty() {
             state.id = SessionPlugin::generate_session_id();
         }
-        let mut cookie_buf: [u8; SET_COOKIE_STACK_CAP] = [0u8; SET_COOKIE_STACK_CAP];
+        let mut cookie_buf: [MaybeUninit<u8>; SET_COOKIE_STACK_CAP] =
+            [MaybeUninit::uninit(); SET_COOKIE_STACK_CAP];
         let stack_len: Option<usize> = self
             .format_live_set_cookie_stack(&state.id, &mut cookie_buf)
             .map(str::len);
@@ -1347,10 +1370,10 @@ impl SessionPlugin {
             ctx.get_mut_response().add_header(SET_COOKIE, set_cookie);
         } else {
             let len: usize = stack_len.unwrap_or(0);
-            ctx.get_mut_response().add_header(
-                SET_COOKIE,
-                from_utf8(&cookie_buf[..len]).unwrap_or_default(),
-            );
+            let cookie_str: &str = unsafe {
+                from_utf8_unchecked(from_raw_parts(cookie_buf.as_ptr().cast::<u8>(), len))
+            };
+            ctx.get_mut_response().add_header(SET_COOKIE, cookie_str);
         }
     }
 }

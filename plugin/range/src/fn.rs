@@ -116,12 +116,10 @@ pub(crate) fn is_range_spec_byte(byte: u8) -> bool {
 /// - `bool` - `true` when all bytes are digits, `'-'`, `','`, `' '`, or `'\t'`.
 #[inline(always)]
 pub(crate) fn validate_range_spec_bytes_simd(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
     #[cfg(target_arch = "aarch64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
             let v_zero: uint8x16_t = vdupq_n_u8(b'0');
             let v_nine: uint8x16_t = vdupq_n_u8(b'9');
@@ -129,7 +127,8 @@ pub(crate) fn validate_range_spec_bytes_simd(bytes: &[u8]) -> bool {
             let v_comma: uint8x16_t = vdupq_n_u8(b',');
             let v_space: uint8x16_t = vdupq_n_u8(b' ');
             let v_tab: uint8x16_t = vdupq_n_u8(b'\t');
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let is_digit: uint8x16_t =
                     vandq_u8(vcgeq_u8(chunk, v_zero), vcleq_u8(chunk, v_nine));
@@ -140,17 +139,19 @@ pub(crate) fn validate_range_spec_bytes_simd(bytes: &[u8]) -> bool {
                 if vminvq_u8(ok) == 0 {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
-        bytes[idx..].iter().copied().all(is_range_spec_byte)
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = bytes.len();
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
             let v_before_zero: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
             let v_after_nine: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
@@ -158,7 +159,8 @@ pub(crate) fn validate_range_spec_bytes_simd(bytes: &[u8]) -> bool {
             let v_comma: __m128i = _mm_set1_epi8(b',' as i8);
             let v_space: __m128i = _mm_set1_epi8(b' ' as i8);
             let v_tab: __m128i = _mm_set1_epi8(b'\t' as i8);
-            while idx + 16 <= len {
+            let mut idx: usize = 0;
+            loop {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let is_digit: __m128i = _mm_and_si128(
                     _mm_cmpgt_epi8(chunk, v_before_zero),
@@ -174,15 +176,17 @@ pub(crate) fn validate_range_spec_bytes_simd(bytes: &[u8]) -> bool {
                 if _mm_movemask_epi8(ok) != 0xFFFF {
                     return false;
                 }
+                if idx + 16 >= len {
+                    return true;
+                }
                 idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
+                }
             }
         }
-        bytes[idx..].iter().copied().all(is_range_spec_byte)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        bytes.iter().copied().all(is_range_spec_byte)
-    }
+    bytes.iter().copied().all(is_range_spec_byte)
 }
 
 /// Trims leading and trailing ASCII OWS (`' '` and `'\t'`) from a byte slice.
@@ -603,22 +607,63 @@ pub(crate) fn find_request_header_ci<'a>(request: &'a Request, name: &str) -> Op
     None
 }
 
-/// Removes any response headers matching `name` case-insensitively.
+/// Removes response headers matching `name_a` or `name_b` case-insensitively in one pass.
 ///
 /// # Arguments
 ///
 /// - `&mut Response` - Response whose headers are updated.
-/// - `&str` - Canonical lowercase header name to remove.
+/// - `&str` - First lowercase header name to remove.
+/// - `&str` - Second lowercase header name to remove.
 #[inline(always)]
-pub(crate) fn remove_response_header_ci(response: &mut Response, name: &str) {
+pub(crate) fn remove_two_response_headers_ci(response: &mut Response, name_a: &str, name_b: &str) {
     response
         .get_mut_headers()
         .retain(|key: &String, _: &mut VecDeque<String>| {
-            !(key.len() == name.len() && key.eq_ignore_ascii_case(name))
+            !(key.eq_ignore_ascii_case(name_a) || key.eq_ignore_ascii_case(name_b))
         });
 }
 
-/// Formats an RFC 9110 §14.6 `multipart/byteranges` payload in one pre-sized buffer.
+/// Removes response headers matching any of three lowercase names case-insensitively in one pass.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Response whose headers are updated.
+/// - `&str` - First lowercase header name to remove.
+/// - `&str` - Second lowercase header name to remove.
+/// - `&str` - Third lowercase header name to remove.
+#[inline(always)]
+pub(crate) fn remove_three_response_headers_ci(
+    response: &mut Response,
+    name_a: &str,
+    name_b: &str,
+    name_c: &str,
+) {
+    response
+        .get_mut_headers()
+        .retain(|key: &String, _: &mut VecDeque<String>| {
+            !(key.eq_ignore_ascii_case(name_a)
+                || key.eq_ignore_ascii_case(name_b)
+                || key.eq_ignore_ascii_case(name_c))
+        });
+}
+
+/// Copies `src` bytes into raw pointer `dst` at `*off` and advances `*off`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination base pointer.
+/// - `&mut usize` - Running write cursor.
+/// - `&[u8]` - Source byte slice.
+#[inline(always)]
+pub(crate) unsafe fn write_slice_ptr(dst: *mut u8, off: &mut usize, src: &[u8]) {
+    let len: usize = src.len();
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), dst.add(*off), len);
+    }
+    *off += len;
+}
+
+/// Formats an RFC 9110 §14.6 `multipart/byteranges` payload in one pre-sized buffer via unchecked pointer writes.
 ///
 /// # Arguments
 ///
@@ -655,34 +700,141 @@ pub(crate) fn build_multipart_byteranges(
         + boundary.len()
         + MULTIPART_DASH_PREFIX.len()
         + WIRE_CRLF.len();
-    let mut out: Vec<u8> =
-        Vec::with_capacity(payload_bytes + ranges.len() * per_part_overhead + closing_len);
+    let total_cap: usize = payload_bytes + ranges.len() * per_part_overhead + closing_len;
+    let mut out: Vec<u8> = Vec::with_capacity(total_cap);
     let mut num_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let total_str: &[u8] = format_usize_stack(total_len, &mut num_buf).as_bytes();
     let mut start_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut end_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
-    for range in ranges {
-        out.extend_from_slice(MULTIPART_DASH_PREFIX.as_bytes());
-        out.extend_from_slice(boundary.as_bytes());
-        out.extend_from_slice(WIRE_CRLF.as_bytes());
-        out.extend_from_slice(MULTIPART_CONTENT_TYPE_HEADER.as_bytes());
-        out.extend_from_slice(part_content_type.as_bytes());
-        out.extend_from_slice(WIRE_CRLF.as_bytes());
-        out.extend_from_slice(MULTIPART_CONTENT_RANGE_HEADER.as_bytes());
-        out.extend_from_slice(format_usize_stack(range.get_start(), &mut start_buf).as_bytes());
-        out.push(BYTE_DASH);
-        out.extend_from_slice(format_usize_stack(range.get_end(), &mut end_buf).as_bytes());
-        out.push(BYTE_SLASH);
-        out.extend_from_slice(total_str);
-        out.extend_from_slice(WIRE_DOUBLE_CRLF.as_bytes());
-        out.extend_from_slice(&body[range.get_start()..=range.get_end()]);
-        out.extend_from_slice(WIRE_CRLF.as_bytes());
+    let dst: *mut u8 = out.as_mut_ptr();
+    let mut off: usize = 0;
+    unsafe {
+        for range in ranges {
+            write_slice_ptr(dst, &mut off, MULTIPART_DASH_PREFIX.as_bytes());
+            write_slice_ptr(dst, &mut off, boundary.as_bytes());
+            write_slice_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+            write_slice_ptr(dst, &mut off, MULTIPART_CONTENT_TYPE_HEADER.as_bytes());
+            write_slice_ptr(dst, &mut off, part_content_type.as_bytes());
+            write_slice_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+            write_slice_ptr(dst, &mut off, MULTIPART_CONTENT_RANGE_HEADER.as_bytes());
+            write_slice_ptr(
+                dst,
+                &mut off,
+                format_usize_stack(range.get_start(), &mut start_buf).as_bytes(),
+            );
+            dst.add(off).write(BYTE_DASH);
+            off += 1;
+            write_slice_ptr(
+                dst,
+                &mut off,
+                format_usize_stack(range.get_end(), &mut end_buf).as_bytes(),
+            );
+            dst.add(off).write(BYTE_SLASH);
+            off += 1;
+            write_slice_ptr(dst, &mut off, total_str);
+            write_slice_ptr(dst, &mut off, WIRE_DOUBLE_CRLF.as_bytes());
+            write_slice_ptr(dst, &mut off, &body[range.get_start()..=range.get_end()]);
+            write_slice_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+        }
+        write_slice_ptr(dst, &mut off, MULTIPART_DASH_PREFIX.as_bytes());
+        write_slice_ptr(dst, &mut off, boundary.as_bytes());
+        write_slice_ptr(dst, &mut off, MULTIPART_DASH_PREFIX.as_bytes());
+        write_slice_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+        out.set_len(off);
     }
-    out.extend_from_slice(MULTIPART_DASH_PREFIX.as_bytes());
-    out.extend_from_slice(boundary.as_bytes());
-    out.extend_from_slice(MULTIPART_DASH_PREFIX.as_bytes());
-    out.extend_from_slice(WIRE_CRLF.as_bytes());
     out
+}
+
+/// Formats an HTTP/1.1 `416 Range Not Satisfiable` wire response directly onto an uninitialized stack buffer when it fits.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Frozen HTTP/1.1 `416` header prefix ending at `content-range: bytes */`.
+/// - `usize` - Representation total length.
+/// - `Option<&[u8]>` - Optional response body bytes (`None` for `HEAD`).
+/// - `&'a mut [MaybeUninit<u8>; WIRE_416_STACK_CAP]` - Uninitialized stack output buffer.
+///
+/// # Returns
+///
+/// - `Option<&'a [u8]>` - Initialized wire slice when it fits within [`WIRE_416_STACK_CAP`].
+#[inline]
+pub(crate) fn format_416_wire_stack<'a>(
+    prefix: &[u8],
+    total_len: usize,
+    body: Option<&[u8]>,
+    buf: &'a mut [MaybeUninit<u8>; WIRE_416_STACK_CAP],
+) -> Option<&'a [u8]> {
+    let mut num_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let total_bytes: &[u8] = format_usize_stack(total_len, &mut num_buf).as_bytes();
+    let body_len: usize = body.map_or(0, <[u8]>::len);
+    let needed: usize = prefix.len() + total_bytes.len() + WIRE_DOUBLE_CRLF.len() + body_len;
+    if needed > WIRE_416_STACK_CAP {
+        return None;
+    }
+    let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    let mut off: usize = 0;
+    unsafe {
+        write_slice_ptr(dst, &mut off, prefix);
+        write_slice_ptr(dst, &mut off, total_bytes);
+        write_slice_ptr(dst, &mut off, WIRE_DOUBLE_CRLF.as_bytes());
+        if let Some(body_bytes) = body {
+            write_slice_ptr(dst, &mut off, body_bytes);
+        }
+        Some(from_raw_parts(dst.cast_const(), off))
+    }
+}
+
+/// Stashes HTTP/1.1 `416` framing parameters in `ctx`, reusing any existing unique slot in place on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request/response context.
+/// - `usize` - Total representation length.
+/// - `bool` - Whether the request method is `HEAD`.
+#[inline(always)]
+pub(crate) fn store_pending_416(ctx: &mut Context, total_len: usize, is_head: bool) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(PENDING_416_ATTR_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<RangePending416Slot>()
+    {
+        existing.pending = true;
+        existing.total_len = total_len;
+        existing.is_head = is_head;
+        return;
+    }
+    ctx.set_attribute(
+        PENDING_416_ATTR_KEY,
+        RangePending416Slot {
+            pending: true,
+            total_len,
+            is_head,
+        },
+    );
+}
+
+/// Consumes any staged HTTP/1.1 `416` parameters from `ctx`, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request/response context.
+///
+/// # Returns
+///
+/// - `Option<(usize, bool)>` - Staged `(total_len, is_head)` pair when pending, or `None`.
+#[inline(always)]
+pub(crate) fn take_pending_416(ctx: &mut Context) -> Option<(usize, bool)> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(PENDING_416_ATTR_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<RangePending416Slot>()
+        && existing.pending
+    {
+        existing.pending = false;
+        return Some((existing.total_len, existing.is_head));
+    }
+    None
 }
 
 /// Builds a frozen HTTP/1.1 `416 Range Not Satisfiable` wire prefix ending at `content-range: bytes */`.

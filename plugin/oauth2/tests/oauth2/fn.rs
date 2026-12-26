@@ -1123,5 +1123,28 @@ fn test_plugin_lifecycle_and_server_hook() {
             OAuth2Hook::try_handle_sync(&mut stream_ok, &mut ctx_neg),
             None
         );
+        assert!(constant_time_eq(b"0123456789abcdef", b"0123456789abcdef"));
+        assert!(!constant_time_eq(b"0123456789abcdef", b"0123456789abcdeX"));
+        let eng: OAuth2Engine = OAuth2Plugin::engine().unwrap();
+        let mut ka_ctx: Context = make_ctx(Method::Get, "/api/items");
+        put_header(
+            &mut ka_ctx,
+            AUTHORIZATION,
+            "Bearer live_hook_token_0123456789",
+        );
+        let _: Option<OAuth2Outcome> = eng.try_authorize_sync(&mut ka_ctx);
+        let _: Option<OAuth2Outcome> = eng.try_authorize_sync(&mut ka_ctx);
+        let shared_p: ArcAnySendSync = Arc::clone(
+            ka_ctx
+                .get_attributes()
+                .get(ATTR_OAUTH2_PRINCIPAL_MAP_KEY)
+                .unwrap(),
+        );
+        let _: Option<OAuth2Outcome> = eng.try_authorize_sync(&mut ka_ctx);
+        drop(shared_p);
+        ka_ctx
+            .get_mut_attributes()
+            .insert(ATTR_OAUTH2_PRINCIPAL_MAP_KEY.to_owned(), Arc::new(1u8));
+        let _: Option<OAuth2Outcome> = eng.try_authorize_sync(&mut ka_ctx);
     });
 }

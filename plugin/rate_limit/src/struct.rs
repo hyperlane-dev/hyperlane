@@ -168,12 +168,22 @@ pub struct RateLimitPlugin {
     pub(crate) fast_store: Option<ShardedRateLimiter>,
     /// Preformatted default `RateLimit-Limit` header value.
     pub(crate) preformatted_limit: String,
+    /// Pre-baked HTTP/1.1 `429 Too Many Requests` wire header prefix through the first dynamic field.
+    pub(crate) prebuilt_429_prefix: Box<[u8]>,
     /// Expected limit value matching `preformatted_limit`.
     pub(crate) expected_limit: u64,
     /// Partition key extractor.
     pub(crate) key_extractor: Arc<dyn KeyExtractor>,
     /// Optional O(1) lookup set for exempt paths when `policy.exempt_paths.len() > EXEMPT_PATH_SET_THRESHOLD`.
     pub(crate) exempt_path_set: Option<HashSet<String>>,
+}
+
+/// Keep-alive reusable attribute slot carrying a staged synchronous rate-limit rejection.
+pub(crate) struct RateLimitStagedSlot {
+    /// Whether a rejection is pending async flush in [`RateLimitHook::handle`].
+    pub(crate) pending: bool,
+    /// Optional HTTP/1.1 decision formatted directly onto a stack wire buffer (`None` for H2/H3).
+    pub(crate) decision: Option<RateLimitDecision>,
 }
 
 /// Opt-in [`ServerHook`] enforcing configured rate limits and attaching RFC `RateLimit-*` headers.
