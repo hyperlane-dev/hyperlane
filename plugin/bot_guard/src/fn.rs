@@ -1,0 +1,489 @@
+use super::*;
+
+/// Returns monotonic milliseconds elapsed since the process-wide [`CLOCK_ANCHOR`].
+///
+/// # Returns
+///
+/// - `u64` - Monotonic elapsed milliseconds (never calls `SystemTime::now()`).
+#[inline(always)]
+pub(crate) fn monotonic_millis() -> u64 {
+    let anchor: &Instant = CLOCK_ANCHOR.get_or_init(Instant::now);
+    anchor.elapsed().as_millis() as u64
+}
+
+/// Returns the worker-local cache-line-aligned telemetry stripe.
+///
+/// # Arguments
+///
+/// - `&[BotTelemetryStripe; TELEMETRY_STRIPE_COUNT]` - Engine telemetry stripes.
+///
+/// # Returns
+///
+/// - `&BotTelemetryStripe` - Active worker telemetry stripe.
+#[inline(always)]
+pub(crate) fn current_telemetry_stripe(
+    stripes: &[BotTelemetryStripe; TELEMETRY_STRIPE_COUNT],
+) -> &BotTelemetryStripe {
+    let idx: usize = TELEMETRY_STRIPE_IDX.with(|slot: &usize| *slot);
+    &stripes[idx]
+}
+
+/// Validates an RFC 9110 HTTP header token name (non-empty, printable token characters only).
+///
+/// # Arguments
+///
+/// - `&str` - Candidate HTTP header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when every byte is a valid RFC 9110 token byte.
+pub(crate) fn is_valid_header_name(name: &str) -> bool {
+    let bytes: &[u8] = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b: &u8| b.is_ascii_alphanumeric() || HTTP_TOKEN_EXTRA_BYTES.contains(&b))
+}
+
+/// Validates an HTTP header value slice, rejecting empty values and control characters (`CR`/`LF`/`NUL`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate HTTP header value bytes.
+///
+/// # Returns
+///
+/// - `bool` - `true` when non-empty and free of control bytes.
+pub(crate) fn is_valid_header_value_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b: &u8| b == BYTE_TAB || (0x20..=0x7e).contains(&b))
+}
+
+/// Validates and normalizes a configured route path or prefix (strips trailing `/` except root).
+///
+/// # Arguments
+///
+/// - `&str` - Raw path or prefix string.
+///
+/// # Returns
+///
+/// - `Result<String, BotGuardError>` - Normalized path, or [`BotGuardError::InvalidPath`].
+pub(crate) fn normalize_route_path(raw: &str) -> Result<String, BotGuardError> {
+    let bytes: &[u8] = raw.as_bytes();
+    let has_ctl: bool = bytes.iter().any(|&b: &u8| b < 0x20 || b == 0x7f);
+    if bytes.is_empty() || bytes[0] != BYTE_SLASH || has_ctl {
+        return Err(BotGuardError::InvalidPath(raw.to_owned()));
+    }
+    let trimmed: &str = raw.trim_end_matches(ROOT_PATH);
+    if trimmed.is_empty() {
+        Ok(ROOT_PATH.to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+/// Reports whether `path` matches `prefix` on a path-segment boundary.
+///
+/// # Arguments
+///
+/// - `&str` - Normalized incoming request path.
+/// - `&str` - Normalized prefix (without trailing `/` except `"/"`).
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `prefix` or begins with `prefix/` (or `prefix == "/"`).
+#[inline(always)]
+pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT_PATH {
+        return true;
+    }
+    if !path.starts_with(prefix) {
+        return false;
+    }
+    let rem: &[u8] = &path.as_bytes()[prefix.len()..];
+    rem.is_empty() || rem[0] == BYTE_SLASH
+}
+
+/// Maps an HTTP [`Method`] to its [`METHOD_MASK_*`](crate) bit.
+///
+/// # Arguments
+///
+/// - `&Method` - Incoming HTTP request method.
+///
+/// # Returns
+///
+/// - `u16` - Single-bit method mask.
+#[inline(always)]
+pub(crate) fn method_to_mask(method: &Method) -> u16 {
+    match method {
+        Method::Get => METHOD_MASK_GET,
+        Method::Post => METHOD_MASK_POST,
+        Method::Put => METHOD_MASK_PUT,
+        Method::Delete => METHOD_MASK_DELETE,
+        Method::Patch => METHOD_MASK_PATCH,
+        Method::Head => METHOD_MASK_HEAD,
+        Method::Options => METHOD_MASK_OPTIONS,
+        Method::Connect => METHOD_MASK_CONNECT,
+        Method::Trace => METHOD_MASK_TRACE,
+        Method::Unknown(_) => METHOD_MASK_OTHER,
+    }
+}
+
+/// Maps a [`DFA_CLASS_*`](crate) byte code to its public [`BotCategory`].
+///
+/// # Arguments
+///
+/// - `u8` - Priority-ordered DFA classification code.
+///
+/// # Returns
+///
+/// - `BotCategory` - Corresponding public bot classification.
+#[inline(always)]
+pub(crate) fn dfa_class_to_category(code: u8) -> BotCategory {
+    match code {
+        DFA_CLASS_HEADLESS => BotCategory::HeadlessAutomation,
+        DFA_CLASS_VERIFIED => BotCategory::VerifiedCrawler,
+        _ => BotCategory::Standard,
+    }
+}
+
+/// Compiles case-insensitive `(pattern, dfa_class)` pairs into an alphabet-compressed flat-table Aho-Corasick DFA.
+///
+/// # Arguments
+///
+/// - `&[(String, u8)]` - Non-empty ASCII-lowercased patterns paired with priority [`DFA_CLASS_*`](crate) codes.
+///
+/// # Returns
+///
+/// - `UaDfa` - Immutable flat-table DFA executing `O(n)` scans with zero heap allocation.
+pub(crate) fn compile_ua_dfa(patterns: &[(String, u8)]) -> UaDfa {
+    let mut class_map: [u8; 256] = [0; 256];
+    let mut next_class: u8 = 1;
+    for (pat, _) in patterns {
+        for &raw in pat.as_bytes() {
+            let lower: u8 = raw.to_ascii_lowercase();
+            if class_map[lower as usize] == 0 {
+                class_map[lower as usize] = next_class;
+                class_map[lower.to_ascii_uppercase() as usize] = next_class;
+                next_class += 1;
+            }
+        }
+    }
+    let stride: usize = next_class as usize;
+    let mut trie_next: Vec<Vec<u32>> = vec![vec![0; stride]];
+    let mut outputs: Vec<u8> = vec![DFA_CLASS_NONE];
+    for (pat, class_code) in patterns {
+        let mut state: usize = 0;
+        for &raw in pat.as_bytes() {
+            let sym: usize = class_map[raw as usize] as usize;
+            let existing: u32 = trie_next[state][sym];
+            if existing == 0 {
+                let new_state: u32 = trie_next.len() as u32;
+                trie_next.push(vec![0; stride]);
+                outputs.push(DFA_CLASS_NONE);
+                trie_next[state][sym] = new_state;
+                state = new_state as usize;
+            } else {
+                state = existing as usize;
+            }
+        }
+        if *class_code > outputs[state] {
+            outputs[state] = *class_code;
+        }
+    }
+    let state_count: usize = trie_next.len();
+    let mut fail: Vec<usize> = vec![0; state_count];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for &child_raw in trie_next[0].iter().take(stride).skip(1) {
+        let child: usize = child_raw as usize;
+        if child != 0 {
+            queue.push_back(child);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        let curr_fail: usize = fail[curr];
+        if outputs[curr_fail] > outputs[curr] {
+            outputs[curr] = outputs[curr_fail];
+        }
+        let mut sym: usize = 0;
+        while sym < stride {
+            let target: u32 = trie_next[curr][sym];
+            if target != 0 {
+                let child: usize = target as usize;
+                fail[child] = trie_next[curr_fail][sym] as usize;
+                queue.push_back(child);
+            } else {
+                trie_next[curr][sym] = trie_next[curr_fail][sym];
+            }
+            sym += 1;
+        }
+    }
+    let mut transitions: Vec<u32> = Vec::with_capacity(state_count * stride);
+    for row in trie_next {
+        transitions.extend_from_slice(&row);
+    }
+    UaDfa {
+        class_map,
+        stride,
+        transitions: transitions.into_boxed_slice(),
+        outputs: outputs.into_boxed_slice(),
+    }
+}
+
+/// Checks whether `haystack` contains ASCII-lowercase `needle` ignoring ASCII case without allocating.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw header byte slice.
+/// - `&[u8]` - Lowercase ASCII needle slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `needle` occurs inside `haystack` case-insensitively.
+#[inline(always)]
+pub(crate) fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    let n_len: usize = needle.len();
+    if haystack.len() < n_len {
+        return false;
+    }
+    let first: u8 = needle[0];
+    let limit: usize = haystack.len() - n_len;
+    let mut idx: usize = 0;
+    while idx <= limit {
+        if haystack[idx].to_ascii_lowercase() == first {
+            let mut matched: bool = true;
+            let mut off: usize = 1;
+            while off < n_len {
+                if haystack[idx + off].to_ascii_lowercase() != needle[off] {
+                    matched = false;
+                    break;
+                }
+                off += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Looks up the first value of lowercase header `name` inside `headers` without allocating.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Parsed request header map (lowercase keys).
+/// - `&str` - Lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - First value slice, if present.
+#[inline(always)]
+pub(crate) fn first_header_value<'a>(headers: &'a RequestHeaders, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|values: &VecDeque<String>| values.front())
+        .map(String::as_str)
+}
+
+/// Evaluates header-anomaly and browser-fingerprint signals in `O(1)` without heap allocation.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `Option<&str>` - Extracted `User-Agent` value slice, if present.
+/// - `usize` - Maximum accepted `User-Agent` byte length.
+///
+/// # Returns
+///
+/// - `u16` - Bitmask of triggered [`ANOMALY_*`](crate) flags.
+#[inline(always)]
+pub(crate) fn compute_header_anomalies(
+    request: &Request,
+    ua: Option<&str>,
+    max_ua_len: usize,
+) -> u16 {
+    let headers: &RequestHeaders = request.get_headers();
+    let mut mask: u16 = ANOMALY_NONE;
+    let ua_bytes: &[u8] = match ua {
+        Some(value) if !value.trim().is_empty() => {
+            if value.len() > max_ua_len {
+                mask |= ANOMALY_OVERSIZED_UA;
+            }
+            value.as_bytes()
+        }
+        _ => {
+            mask |= ANOMALY_MISSING_UA;
+            &[]
+        }
+    };
+    if first_header_value(headers, ACCEPT).is_none() {
+        mask |= ANOMALY_MISSING_ACCEPT;
+    }
+    if first_header_value(headers, ACCEPT_LANGUAGE).is_none() {
+        mask |= ANOMALY_MISSING_ACCEPT_LANGUAGE;
+    }
+    if !ua_bytes.is_empty() && contains_ascii_case_insensitive(ua_bytes, TOKEN_MOZILLA5) {
+        let is_chrome_like: bool = contains_ascii_case_insensitive(ua_bytes, TOKEN_CHROME)
+            || contains_ascii_case_insensitive(ua_bytes, TOKEN_EDGE);
+        let is_modern_browser: bool =
+            is_chrome_like || contains_ascii_case_insensitive(ua_bytes, TOKEN_FIREFOX);
+        if is_modern_browser {
+            let has_sec_fetch: bool = first_header_value(headers, HEADER_SEC_FETCH_MODE).is_some()
+                || first_header_value(headers, HEADER_SEC_FETCH_SITE).is_some();
+            if !has_sec_fetch {
+                mask |= ANOMALY_MISSING_SEC_FETCH;
+            }
+            if is_chrome_like && first_header_value(headers, HEADER_SEC_CH_UA).is_none() {
+                mask |= ANOMALY_MISSING_SEC_CH_UA;
+            }
+            if request.get_version().is_http1_0() {
+                mask |= ANOMALY_HTTP10_MODERN_BROWSER;
+            }
+        }
+    }
+    mask
+}
+
+/// Computes a non-zero 64-bit `XxHash3_64` behavioral rate key from proxy headers or peer IP.
+///
+/// # Arguments
+///
+/// - `Option<SocketAddr>` - Direct TCP/QUIC peer socket address, if available.
+/// - `&RequestHeaders` - Request headers inspected when `trust_proxy_headers` is `true`.
+/// - `bool` - Whether `X-Forwarded-For` and `X-Real-IP` may override the peer IP.
+///
+/// # Returns
+///
+/// - `u64` - Non-zero 64-bit key digest identifying the client for rate-anomaly tracking.
+#[inline(always)]
+pub(crate) fn compute_client_key_hash(
+    peer_addr: Option<SocketAddr>,
+    headers: &RequestHeaders,
+    trust_proxy_headers: bool,
+) -> u64 {
+    if trust_proxy_headers {
+        if let Some(xff) = first_header_value(headers, X_FORWARDED_FOR) {
+            let first: &str = match xff.find(BYTE_COMMA as char) {
+                Some(idx) => xff[..idx].trim(),
+                None => xff.trim(),
+            };
+            if !first.is_empty() {
+                return XxHash3_64::oneshot(first.as_bytes()).max(1);
+            }
+        }
+        if let Some(real_ip) = first_header_value(headers, X_REAL_IP) {
+            let trimmed: &str = real_ip.trim();
+            if !trimmed.is_empty() {
+                return XxHash3_64::oneshot(trimmed.as_bytes()).max(1);
+            }
+        }
+    }
+    match peer_addr.map(|addr: SocketAddr| addr.ip()) {
+        Some(IpAddr::V4(v4)) => XxHash3_64::oneshot(&v4.octets()).max(1),
+        Some(IpAddr::V6(v6)) => XxHash3_64::oneshot(&v6.octets()).max(1),
+        None => 1,
+    }
+}
+
+/// Writes a single header value into `request` under lowercase `name`.
+///
+/// # Arguments
+///
+/// - `&mut Request` - Mutable Hyperlane request.
+/// - `&str` - Header name (lowercased in place).
+/// - `&str` - Header value.
+pub(crate) fn set_request_header(request: &mut Request, name: &str, value: &str) {
+    let mut values: VecDeque<String> = VecDeque::with_capacity(1);
+    values.push_back(value.to_owned());
+    request
+        .get_mut_headers()
+        .insert(name.to_ascii_lowercase(), values);
+}
+
+/// Formats a `u16` score (`0..=100`) into a caller stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `u16` - Risk score value.
+/// - `&mut [u8; 8]` - Destination stack byte buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed decimal ASCII slice.
+#[inline(always)]
+pub(crate) fn format_score_stack(mut value: u16, buf: &mut [u8; 8]) -> &str {
+    if value == 0 {
+        buf[0] = BYTE_ZERO;
+        // SAFETY: `BYTE_ZERO` is valid ASCII UTF-8.
+        return unsafe { from_utf8_unchecked(&buf[..1]) };
+    }
+    let mut pos: usize = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = BYTE_ZERO + (value % 10) as u8;
+        value /= 10;
+    }
+    // SAFETY: Every written byte in `pos..buf.len()` is an ASCII digit (`'0'..='9'`).
+    unsafe { from_utf8_unchecked(&buf[pos..]) }
+}
+
+/// Formats a `u16` anomaly bitmask as `0xNN` into a caller stack buffer without heap allocation.
+///
+/// # Arguments
+///
+/// - `u16` - Anomaly bitmask value.
+/// - `&mut [u8; 6]` - Destination stack byte buffer.
+///
+/// # Returns
+///
+/// - `&str` - Borrowed `0xNNNN` lowercase hexadecimal ASCII slice.
+#[inline(always)]
+pub(crate) fn format_anomalies_stack(mask: u16, buf: &mut [u8; 6]) -> &str {
+    buf[0] = HEX_PREFIX_BYTES[0];
+    buf[1] = HEX_PREFIX_BYTES[1];
+    buf[2] = HEX_DIGITS[((mask >> 12) & 0x0f) as usize];
+    buf[3] = HEX_DIGITS[((mask >> 8) & 0x0f) as usize];
+    buf[4] = HEX_DIGITS[((mask >> 4) & 0x0f) as usize];
+    buf[5] = HEX_DIGITS[(mask & 0x0f) as usize];
+    // SAFETY: Prefix `"0x"` and all entries of `HEX_DIGITS` are valid ASCII UTF-8.
+    unsafe { from_utf8_unchecked(&buf[..6]) }
+}
+
+/// Pre-builds frozen HTTP/1.1 full and `HEAD`-only wire buffers for a rejection response.
+///
+/// # Arguments
+///
+/// - `HttpStatus` - Rejection HTTP status code (`403 Forbidden` or `429 Too Many Requests`).
+/// - `&str` - Validated `Content-Type` header value.
+/// - `&[u8]` - Rejection response body bytes.
+/// - `Option<&str>` - Optional `Retry-After` seconds value (emitted on `429`).
+///
+/// # Returns
+///
+/// - `FrozenWirePair` - `(full_wire, head_wire)` pre-serialized HTTP/1.1 responses.
+pub(crate) fn build_frozen_reject_wires(
+    status: HttpStatus,
+    content_type: &str,
+    body: &[u8],
+    retry_after: Option<&str>,
+) -> FrozenWirePair {
+    let mut full_resp: Response = Response::default();
+    full_resp
+        .set_status_code(status.code())
+        .set_header(CONTENT_TYPE, content_type)
+        .set_body(body);
+    if let Some(retry) = retry_after {
+        full_resp.set_header(RETRY_AFTER, retry);
+    }
+    let full_wire: Vec<u8> = full_resp.build();
+    let head_wire: Vec<u8> = full_resp.build_head();
+    (full_wire, head_wire)
+}

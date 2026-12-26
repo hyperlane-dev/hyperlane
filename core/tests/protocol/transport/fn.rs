@@ -6,6 +6,27 @@ fn tls_fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn build_unbuffered_test_server_tls(alpn: Vec<Vec<u8>>) -> Arc<rustls::ServerConfig> {
+    let base: Arc<rustls::ServerConfig> = build_test_server_tls(alpn, 0);
+    let mut cfg: rustls::ServerConfig = (*base).clone();
+    cfg.enable_secret_extraction = false;
+    Arc::new(cfg)
+}
+
+fn unbuffered_conn_mut(tr: &mut TlsTransport<MockIo>) -> &mut UnbufferedServerConnection {
+    match &mut tr.session {
+        TlsSession::Unbuffered(conn) => conn,
+        TlsSession::Direct(_) => panic!("expected unbuffered session"),
+    }
+}
+
+fn direct_session_mut(tr: &mut TlsTransport<MockIo>) -> &mut Tls13Direct {
+    match &mut tr.session {
+        TlsSession::Direct(direct) => direct,
+        TlsSession::Unbuffered(_) => panic!("expected direct tls 1.3 session"),
+    }
+}
+
 fn build_test_server_tls(alpn: Vec<Vec<u8>>, max_early_data: u32) -> Arc<rustls::ServerConfig> {
     if max_early_data > 0 {
         let chain: Vec<CertificateDer<'static>> =
@@ -241,9 +262,12 @@ fn transport_pool_and_helpers_full_coverage() {
     let mut capped_out: Vec<u8> = vec![0u8; 4];
     let mut out_len3: usize = 0;
     assert!(encode_tls_data_into(enc3, &mut capped_out, &mut out_len3, 8).is_err());
+    let unbuf_server_cfg: Arc<rustls::ServerConfig> =
+        build_unbuffered_test_server_tls(vec![b"http/1.1".to_vec()]);
     let (mut tr, _cl): (TlsTransport<MockIo>, UnbufferedClientConnection) =
-        handshake_via_duplex(server_cfg, client_cfg, None, &[]);
-    let UnbufferedStatus { state: wst, .. } = tr.conn.process_tls_records(&mut []);
+        handshake_via_duplex(unbuf_server_cfg, client_cfg, None, &[]);
+    let UnbufferedStatus { state: wst, .. } =
+        unbuffered_conn_mut(&mut tr).process_tls_records(&mut []);
     let Ok(ConnectionState::WriteTraffic(mut wt)) = wst else {
         panic!("expected WriteTraffic");
     };
@@ -319,15 +343,10 @@ async fn accept_unbuffered_tls_edge_cases_full_coverage() {
             .await
             .is_err()
     );
+    let unbuf_cfg_cn: Arc<rustls::ServerConfig> =
+        build_unbuffered_test_server_tls(vec![b"http/1.1".to_vec()]);
     assert!(
-        try_handshake_via_duplex(
-            Arc::clone(&server_cfg),
-            Arc::clone(&client_cfg),
-            None,
-            true,
-            &[]
-        )
-        .is_err()
+        try_handshake_via_duplex(unbuf_cfg_cn, Arc::clone(&client_cfg), None, true, &[]).is_err()
     );
     let name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
     let mut cl_werr: UnbufferedClientConnection =
@@ -388,9 +407,11 @@ async fn accept_unbuffered_tls_edge_cases_full_coverage() {
         acc_split.as_mut().poll(&mut cx_split),
         Poll::Ready(Ok(_))
     ));
+    let unbuf_cfg_app: Arc<rustls::ServerConfig> =
+        build_unbuffered_test_server_tls(vec![b"http/1.1".to_vec()]);
     let (mut tr_app, _cl_app): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(
-            Arc::clone(&server_cfg),
+            unbuf_cfg_app,
             Arc::clone(&client_cfg),
             Some(b"early-app"),
             &[0x17, 0x03, 0x03],
@@ -527,7 +548,7 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     let waker: &'static Waker = Waker::noop();
     let mut cx: task::Context<'_> = task::Context::from_waker(waker);
     let server_cfg: Arc<rustls::ServerConfig> =
-        build_test_server_tls(vec![b"http/1.1".to_vec()], 0);
+        build_unbuffered_test_server_tls(vec![b"http/1.1".to_vec()]);
     let client_cfg: Arc<ClientConfig> = build_test_client_tls(vec![b"http/1.1".to_vec()], false);
     let (mut tr, mut cl): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
@@ -847,7 +868,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     assert_eq!(rb_z2.filled(), b"z");
     let mut b_ku: [u8; 8] = [0; 8];
     let mut rb_ku: ReadBuf<'_> = ReadBuf::new(&mut b_ku);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr.needs_process = false;
@@ -866,7 +890,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     assert_eq!(rb_ku.filled(), b"s1");
     let mut ku_reply1: Vec<u8> = tr.tcp.take_written();
     let _: Vec<u8> = drive_client_records(&mut cl, &mut ku_reply1);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr.needs_process = false;
@@ -888,7 +915,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     assert_eq!(rb_ku2.filled(), b"s2");
     let mut ku_reply2: Vec<u8> = tr.tcp.take_written();
     let _: Vec<u8> = drive_client_records(&mut cl, &mut ku_reply2);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr.needs_process = false;
@@ -904,7 +934,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     assert_eq!(rb_ku3.filled(), b"s3");
     let mut ku_reply3: Vec<u8> = tr.tcp.take_written();
     let _: Vec<u8> = drive_client_records(&mut cl, &mut ku_reply3);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr.needs_process = true;
@@ -921,7 +954,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     ));
     let mut ku_reply4: Vec<u8> = tr.tcp.take_written();
     let _: Vec<u8> = drive_client_records(&mut cl, &mut ku_reply4);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr.needs_process = true;
@@ -937,7 +973,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     ));
     let mut ku_reply5: Vec<u8> = tr.tcp.take_written();
     let _: Vec<u8> = drive_client_records(&mut cl, &mut ku_reply5);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr.needs_process = true;
@@ -979,7 +1018,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     tr.in_len = 0;
     let (mut tr_kw1, _cl_kw1): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr_kw1.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr_kw1)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr_kw1.tcp.push_write_step(WriteStep::Pending);
@@ -989,7 +1031,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     ));
     let (mut tr_kw1b, _cl_kw1b): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr_kw1b.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr_kw1b)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr_kw1b.tcp.push_write_step(WriteStep::Allow(2));
@@ -1000,7 +1045,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     ));
     let (mut tr_kw2, _cl_kw2): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr_kw2.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr_kw2)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr_kw2
@@ -1012,7 +1060,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     ));
     let (mut tr_kw3, mut cl_kw3): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr_kw3.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr_kw3)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     assert!(matches!(
@@ -1104,7 +1155,10 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     ));
     let (mut tr_sh, _cl_sh): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
-    if let Ok(ConnectionState::WriteTraffic(wt)) = tr_sh.conn.process_tls_records(&mut []).state {
+    if let Ok(ConnectionState::WriteTraffic(wt)) = unbuffered_conn_mut(&mut tr_sh)
+        .process_tls_records(&mut [])
+        .state
+    {
         wt.refresh_traffic_keys().unwrap();
     }
     tr_sh.tcp.push_write_step(WriteStep::Pending);
@@ -1124,7 +1178,9 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     ));
     let mut unready: TlsTransport<MockIo> = TlsTransport {
         tcp: MockIo::new(),
-        conn: UnbufferedServerConnection::new(Arc::clone(&server_cfg)).unwrap(),
+        session: TlsSession::Unbuffered(Box::new(
+            UnbufferedServerConnection::new(Arc::clone(&server_cfg)).unwrap(),
+        )),
         in_buf: Vec::new(),
         in_pos: 0,
         in_len: 0,
@@ -1162,7 +1218,9 @@ fn tls_transport_read_write_shutdown_full_coverage() {
     max_hs_buf.truncate(TLS_MAX_INCOMING_BUFFER);
     let mut unready_max: TlsTransport<MockIo> = TlsTransport {
         tcp: MockIo::new(),
-        conn: UnbufferedServerConnection::new(server_cfg).unwrap(),
+        session: TlsSession::Unbuffered(Box::new(
+            UnbufferedServerConnection::new(server_cfg).unwrap(),
+        )),
         in_buf: max_hs_buf,
         in_pos: 0,
         in_len: TLS_MAX_INCOMING_BUFFER,
@@ -1515,4 +1573,678 @@ async fn listener_paths_full_coverage() {
     let reused_empty: Vec<u8> = take_tls_buffer_empty();
     assert!(reused_empty.is_empty());
     drop(sh_tx);
+}
+
+#[test]
+fn tls13_direct_engine_full_coverage() {
+    let waker: &'static Waker = Waker::noop();
+    let mut cx: task::Context<'_> = task::Context::from_waker(waker);
+    assert!(build_tls13_cipher_raw(&AES_128_GCM, &[0u8; 3], &[0u8; 12], 0).is_err());
+    assert!(build_tls13_cipher_raw(&AES_128_GCM, &[0u8; 16], &[0u8; 4], 0).is_err());
+    let mut provider256: CryptoProvider =
+        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    provider256.cipher_suites = vec![TLS13_AES_256_GCM_SHA384];
+    let chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(tls_fixture("leaf-chain.pem"))
+            .unwrap()
+            .collect::<Result<Vec<CertificateDer<'static>>, pem::Error>>()
+            .unwrap();
+    let key: PrivateKeyDer<'static> =
+        PrivateKeyDer::from_pem_file(tls_fixture("leaf.key")).unwrap();
+    let mut cfg256: rustls::ServerConfig =
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider256))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain.clone(), key.clone_key())
+            .unwrap();
+    cfg256.alpn_protocols = vec![b"h2".to_vec()];
+    cfg256.enable_secret_extraction = true;
+    let client_cfg_h2: Arc<ClientConfig> = build_test_client_tls(vec![b"h2".to_vec()], false);
+    let (mut tr256, mut cl256): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(Arc::new(cfg256), Arc::clone(&client_cfg_h2), None, &[]);
+    assert_eq!(tr256.alpn_protocol(), Some(b"h2".as_slice()));
+    assert!(matches!(tr256.session, TlsSession::Direct(_)));
+    let rec256: Vec<u8> = client_encrypt_record(&mut cl256, b"aes256-ok");
+    tr256.tcp.push_read(rec256);
+    let mut b256: [u8; 16] = [0; 16];
+    let mut rb256: ReadBuf<'_> = ReadBuf::new(&mut b256);
+    assert!(matches!(
+        Pin::new(&mut tr256).poll_read(&mut cx, &mut rb256),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rb256.filled(), b"aes256-ok");
+    let mut provider_cc: CryptoProvider =
+        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    provider_cc.cipher_suites = vec![TLS13_CHACHA20_POLY1305_SHA256];
+    let mut cfg_cc: rustls::ServerConfig =
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider_cc))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+    cfg_cc.alpn_protocols = vec![b"h2".to_vec()];
+    cfg_cc.enable_secret_extraction = true;
+    let (mut tr_cc, _cl_cc): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(Arc::new(cfg_cc), client_cfg_h2, None, &[]);
+    assert!(matches!(tr_cc.session, TlsSession::Unbuffered(_)));
+    if let TlsSession::Unbuffered(conn) = mem::replace(
+        &mut tr_cc.session,
+        TlsSession::Unbuffered(Box::new(
+            UnbufferedServerConnection::new(build_unbuffered_test_server_tls(vec![
+                b"http/1.1".to_vec(),
+            ]))
+            .unwrap(),
+        )),
+    ) {
+        let (secrets, _): (ExtractedSecrets, KernelConnection<ServerConnectionData>) =
+            conn.dangerous_into_kernel_connection().unwrap();
+        assert!(build_tls13_cipher(secrets.tx.0, secrets.tx.1).is_err());
+    }
+    let server_cfg: Arc<rustls::ServerConfig> =
+        build_test_server_tls(vec![b"http/1.1".to_vec()], 0);
+    let client_cfg: Arc<ClientConfig> = build_test_client_tls(vec![b"http/1.1".to_vec()], false);
+    let unbuf_acn_cfg: Arc<rustls::ServerConfig> =
+        build_unbuffered_test_server_tls(vec![b"http/1.1".to_vec()]);
+    let (mut tr_acn, _cl_acn): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        try_handshake_via_duplex(
+            unbuf_acn_cfg,
+            Arc::clone(&client_cfg),
+            Some(b"early-bye"),
+            true,
+            &[],
+        )
+        .unwrap();
+    let mut b_acn: [u8; 16] = [0; 16];
+    let mut rb_acn: ReadBuf<'_> = ReadBuf::new(&mut b_acn);
+    assert!(matches!(
+        Pin::new(&mut tr_acn).poll_read(&mut cx, &mut rb_acn),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rb_acn.filled(), b"early-bye");
+    let (mut tr, mut cl): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
+    assert!(matches!(tr.session, TlsSession::Direct(_)));
+    assert_eq!(tr.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    let io_slices: [IoSlice<'_>; 2] = [IoSlice::new(b"head-"), IoSlice::new(b"body")];
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write_vectored(&mut cx, &io_slices),
+        Poll::Ready(Ok(9))
+    ));
+    let mut srv_out: Vec<u8> = tr.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl, &mut srv_out);
+    let med_payload: Vec<u8> = vec![b'm'; TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP + 32];
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write(&mut cx, &med_payload),
+        Poll::Ready(Ok(n)) if n == med_payload.len()
+    ));
+    let mut med_out: Vec<u8> = tr.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl, &mut med_out);
+    let big_payload: Vec<u8> = vec![b'b'; TLS_STACK_WRITE_PLAINTEXT_CAP + 64];
+    tr.tcp.push_write_step(WriteStep::Allow(16));
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write(&mut cx, &big_payload),
+        Poll::Ready(Ok(n)) if n == big_payload.len()
+    ));
+    assert!(matches!(
+        Pin::new(&mut tr).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let mut big_out: Vec<u8> = tr.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl, &mut big_out);
+    tr.tcp.push_write_step(WriteStep::Pending);
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write(&mut cx, &big_payload),
+        Poll::Ready(Ok(n)) if n == big_payload.len()
+    ));
+    assert!(matches!(
+        Pin::new(&mut tr).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let mut big_out2: Vec<u8> = tr.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl, &mut big_out2);
+    let (mut tr_werr, _cl_werr): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
+    tr_werr.tcp.push_write_step(WriteStep::Zero);
+    assert!(matches!(
+        Pin::new(&mut tr_werr).poll_write(&mut cx, &big_payload),
+        Poll::Ready(Err(_))
+    ));
+    let (mut tr_werr2, _cl_werr2): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(Arc::clone(&server_cfg), Arc::clone(&client_cfg), None, &[]);
+    tr_werr2
+        .tcp
+        .push_write_step(WriteStep::Err(ErrorKind::BrokenPipe));
+    assert!(matches!(
+        Pin::new(&mut tr_werr2).poll_write(&mut cx, &big_payload),
+        Poll::Ready(Err(_))
+    ));
+    let mut ccs_and_data: Vec<u8> =
+        vec![TLS_CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01];
+    ccs_and_data.extend_from_slice(&client_encrypt_record(&mut cl, b"hello-direct-overflow"));
+    tr.tcp.push_read(ccs_and_data[..5].to_vec());
+    tr.tcp.push_read(ccs_and_data[5..].to_vec());
+    let mut small_b: [u8; 5] = [0; 5];
+    let mut small_rb: ReadBuf<'_> = ReadBuf::new(&mut small_b);
+    assert!(matches!(
+        Pin::new(&mut tr).poll_read(&mut cx, &mut small_rb),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(small_rb.filled(), b"hello");
+    let mut rest_b: [u8; 32] = [0; 32];
+    let mut rest_rb: ReadBuf<'_> = ReadBuf::new(&mut rest_b);
+    assert!(matches!(
+        Pin::new(&mut tr).poll_read(&mut cx, &mut rest_rb),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rest_rb.filled(), b"-direct-overflow");
+    let mut two_recs: Vec<u8> = client_encrypt_record(&mut cl, b"aa");
+    two_recs.extend_from_slice(&client_encrypt_record(&mut cl, b"bb"));
+    tr.tcp.push_read(two_recs);
+    let mut tiny_b: [u8; 1] = [0; 1];
+    let mut tiny_rb: ReadBuf<'_> = ReadBuf::new(&mut tiny_b);
+    assert!(matches!(
+        Pin::new(&mut tr).poll_read(&mut cx, &mut tiny_rb),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(tiny_rb.filled(), b"a");
+    let mut drain_b: [u8; 8] = [0; 8];
+    let mut drain_rb: ReadBuf<'_> = ReadBuf::new(&mut drain_b);
+    assert!(matches!(
+        Pin::new(&mut tr).poll_read(&mut cx, &mut drain_rb),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(drain_rb.filled(), b"abb");
+    let tx_seq_now: u64 = direct_session_mut(&mut tr).tx.seq;
+    direct_session_mut(&mut tr).tx_limit = tx_seq_now;
+    assert!(matches!(
+        Pin::new(&mut tr).poll_write(&mut cx, b"after-auto-ku"),
+        Poll::Ready(Ok(13))
+    ));
+    let mut ku_out: Vec<u8> = tr.tcp.take_written();
+    let _: Vec<u8> = drive_client_records(&mut cl, &mut ku_out);
+    if let Ok(ConnectionState::WriteTraffic(wt)) = cl.process_tls_records(&mut []).state {
+        wt.refresh_traffic_keys().unwrap();
+    }
+    let mut cl_ku_wire: Vec<u8> = drive_client_records(&mut cl, &mut Vec::new());
+    cl_ku_wire.extend_from_slice(&client_encrypt_record(&mut cl, b"post-cl-ku"));
+    tr.tcp.push_read(cl_ku_wire);
+    let mut ku_b: [u8; 16] = [0; 16];
+    let mut ku_rb: ReadBuf<'_> = ReadBuf::new(&mut ku_b);
+    assert!(matches!(
+        Pin::new(&mut tr).poll_read(&mut cx, &mut ku_rb),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(ku_rb.filled(), b"post-cl-ku");
+    let mut direct_ku_test_buf: Vec<u8> = Vec::new();
+    let mut direct_ku_test_len: usize = 0;
+    let ku_req_rec: Vec<u8> = {
+        let d: &mut Tls13Direct = direct_session_mut(&mut tr);
+        let mut fake_rx: Tls13Cipher = Tls13Cipher {
+            key: LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &[7u8; 16]).unwrap()),
+            iv: [3u8; 12],
+            seq: 0,
+        };
+        let header: [u8; 5] = [TLS_CONTENT_APPLICATION_DATA, 0x03, 0x03, 0x00, 22];
+        let mut payload_vec: Vec<u8> =
+            vec![TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 1, TLS_CONTENT_HANDSHAKE];
+        let tag: Tag = fake_rx
+            .key
+            .seal_in_place_separate_tag(
+                make_tls13_nonce(&fake_rx.iv, 0),
+                Aad::from(header),
+                &mut payload_vec,
+            )
+            .unwrap();
+        let mut wire: Vec<u8> = Vec::new();
+        wire.extend_from_slice(&header);
+        wire.extend_from_slice(&payload_vec);
+        wire.extend_from_slice(tag.as_ref());
+        fake_rx.seq = 0;
+        d.rx = fake_rx;
+        wire
+    };
+    let mut ku_req_in: Vec<u8> = ku_req_rec;
+    let mut tmp_plain: Vec<u8> = Vec::new();
+    let mut tmp_closed: bool = false;
+    let mut tmp_b: [u8; 16] = [0; 16];
+    let mut tmp_rb: ReadBuf<'_> = ReadBuf::new(&mut tmp_b);
+    let (_, ku_step): (usize, io::Result<u8>) = direct_session_mut(&mut tr).decrypt_in_place(
+        &mut ku_req_in,
+        &mut tmp_plain,
+        &mut direct_ku_test_buf,
+        &mut direct_ku_test_len,
+        &mut tmp_closed,
+        &mut tmp_rb,
+    );
+    assert!(matches!(ku_step, Ok(3)));
+    assert!(direct_ku_test_len > 0);
+    let mut huge_out: Vec<u8> = vec![0u8; 16];
+    let mut huge_len: usize = TLS_MAX_OUTGOING_BUFFER;
+    assert!(
+        direct_session_mut(&mut tr)
+            .append_encrypted_record(
+                TLS_CONTENT_APPLICATION_DATA,
+                (b"x", &[]),
+                &mut huge_out,
+                &mut huge_len,
+            )
+            .is_err()
+    );
+    let mut grow_out: Vec<u8> = vec![0u8; 8];
+    let mut grow_len: usize = 0;
+    direct_session_mut(&mut tr)
+        .append_encrypted_record(
+            TLS_CONTENT_APPLICATION_DATA,
+            (b"grow-out", &[]),
+            &mut grow_out,
+            &mut grow_len,
+        )
+        .unwrap();
+    assert!(grow_len > 8);
+    let saved_tx_seq: u64 = direct_session_mut(&mut tr).tx.seq;
+    direct_session_mut(&mut tr).tx.seq = u64::MAX;
+    let mut seq_buf: [MaybeUninit<u8>; 64] = [const { MaybeUninit::uninit() }; 64];
+    assert!(
+        direct_session_mut(&mut tr)
+            .encrypt_record_uninit(TLS_CONTENT_APPLICATION_DATA, (b"x", &[]), &mut seq_buf)
+            .is_err()
+    );
+    direct_session_mut(&mut tr).tx.seq = saved_tx_seq;
+    fn seal_fake(content: &[u8], inner_type: u8, pad: usize, seq: u64) -> Vec<u8> {
+        let key: LessSafeKey = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &[9u8; 16]).unwrap());
+        let iv: [u8; 12] = [5u8; 12];
+        let mut inner: Vec<u8> = content.to_vec();
+        if inner_type != 0 {
+            inner.push(inner_type);
+        }
+        inner.resize(inner.len() + pad, 0);
+        let ct_len: usize = inner.len() + TLS13_TAG_LEN;
+        let header: [u8; 5] = [
+            TLS_CONTENT_APPLICATION_DATA,
+            0x03,
+            0x03,
+            (ct_len >> 8) as u8,
+            (ct_len & 0xff) as u8,
+        ];
+        let tag: Tag = key
+            .seal_in_place_separate_tag(make_tls13_nonce(&iv, seq), Aad::from(header), &mut inner)
+            .unwrap();
+        let mut wire: Vec<u8> = Vec::new();
+        wire.extend_from_slice(&header);
+        wire.extend_from_slice(&inner);
+        wire.extend_from_slice(tag.as_ref());
+        wire
+    }
+    fn reset_fake_rx(tr: &mut TlsTransport<MockIo>, seq: u64) {
+        direct_session_mut(tr).rx = Tls13Cipher {
+            key: LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &[9u8; 16]).unwrap()),
+            iv: [5u8; 12],
+            seq,
+        };
+    }
+    let mut bad_ccs: Vec<u8> = vec![TLS_CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x02];
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut bad_ccs,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    let mut bad_ccs2: Vec<u8> = vec![
+        TLS_CONTENT_CHANGE_CIPHER_SPEC,
+        0x03,
+        0x03,
+        0x00,
+        0x02,
+        0x01,
+        0x01,
+    ];
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut bad_ccs2,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    let mut bad_outer: Vec<u8> = vec![0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x0a];
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut bad_outer,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    let mut short_rec: Vec<u8> = vec![TLS_CONTENT_APPLICATION_DATA, 0x03, 0x03, 0x00, 0x04];
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut short_rec,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    let mut huge_rec: Vec<u8> = vec![TLS_CONTENT_APPLICATION_DATA, 0x03, 0x03, 0x50, 0x00];
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut huge_rec,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, u64::MAX);
+    let mut seq_max_wire: Vec<u8> = seal_fake(b"a", TLS_CONTENT_APPLICATION_DATA, 0, 0);
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut seq_max_wire,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, 0);
+    let mut bad_tag_wire: Vec<u8> = seal_fake(b"a", TLS_CONTENT_APPLICATION_DATA, 0, 0);
+    let last_idx: usize = bad_tag_wire.len() - 1;
+    bad_tag_wire[last_idx] ^= 0xff;
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut bad_tag_wire,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, 0);
+    let mut all_zero_wire: Vec<u8> = seal_fake(&[], 0, 4, 0);
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut all_zero_wire,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, 0);
+    let mut empty_app_and_pad: Vec<u8> = seal_fake(&[], TLS_CONTENT_APPLICATION_DATA, 2, 0);
+    assert!(matches!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut empty_app_and_pad,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1,
+        Ok(0)
+    ));
+    reset_fake_rx(&mut tr, 0);
+    let mut fatal_alert: Vec<u8> = seal_fake(&[2, 10], TLS_CONTENT_ALERT, 0, 0);
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut fatal_alert,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, 0);
+    let mut bad_hs: Vec<u8> = seal_fake(&[1, 0, 0, 1, 0], TLS_CONTENT_HANDSHAKE, 0, 0);
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut bad_hs,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, 0);
+    let mut bad_inner_type: Vec<u8> = seal_fake(b"x", 99, 0, 0);
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut bad_inner_type,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut tmp_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, 0);
+    let mut data_then_cn: Vec<u8> = seal_fake(b"fin", TLS_CONTENT_APPLICATION_DATA, 0, 0);
+    data_then_cn.extend_from_slice(&seal_fake(&[1, 0], TLS_CONTENT_ALERT, 0, 1));
+    tmp_closed = false;
+    let mut fin_b: [u8; 8] = [0; 8];
+    let mut fin_rb: ReadBuf<'_> = ReadBuf::new(&mut fin_b);
+    assert!(matches!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut data_then_cn,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut fin_rb,
+            )
+            .1,
+        Ok(1)
+    ));
+    assert!(tmp_closed);
+    assert_eq!(fin_rb.filled(), b"fin");
+    reset_fake_rx(&mut tr, 0);
+    let mut only_cn: Vec<u8> = seal_fake(&[1, 0], TLS_CONTENT_ALERT, 0, 0);
+    tmp_closed = false;
+    assert!(matches!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut only_cn,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut fin_rb,
+            )
+            .1,
+        Ok(4)
+    ));
+    assert!(tmp_closed);
+    let mut second_only_out: [MaybeUninit<u8>; 64] = [const { MaybeUninit::uninit() }; 64];
+    let second_only_rec: &[u8] = direct_session_mut(&mut tr)
+        .encrypt_record_uninit(
+            TLS_CONTENT_APPLICATION_DATA,
+            (&[], b"second"),
+            &mut second_only_out,
+        )
+        .unwrap();
+    assert_eq!(second_only_rec.len(), 6 + TLS13_RECORD_OVERHEAD);
+    for bad_ku in [
+        &[TLS_HANDSHAKE_KEY_UPDATE, 0, 0][..],
+        &[TLS_HANDSHAKE_KEY_UPDATE, 1, 0, 1, 0][..],
+        &[TLS_HANDSHAKE_KEY_UPDATE, 0, 1, 1, 0][..],
+        &[TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 2, 0][..],
+        &[TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 2][..],
+    ] {
+        reset_fake_rx(&mut tr, 0);
+        let mut wire_bad_ku: Vec<u8> = seal_fake(bad_ku, TLS_CONTENT_HANDSHAKE, 0, 0);
+        assert!(
+            direct_session_mut(&mut tr)
+                .decrypt_in_place(
+                    &mut wire_bad_ku,
+                    &mut tmp_plain,
+                    &mut direct_ku_test_buf,
+                    &mut direct_ku_test_len,
+                    &mut tmp_closed,
+                    &mut fin_rb,
+                )
+                .1
+                .is_err()
+        );
+    }
+    reset_fake_rx(&mut tr, 0);
+    let mut ku_no_reply: Vec<u8> =
+        seal_fake(&TLS_KEY_UPDATE_NOT_REQUESTED, TLS_CONTENT_HANDSHAKE, 0, 0);
+    assert!(matches!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut ku_no_reply,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut fin_rb,
+            )
+            .1,
+        Ok(0)
+    ));
+    reset_fake_rx(&mut tr, 0);
+    let mut short_alert: Vec<u8> = seal_fake(&[2], TLS_CONTENT_ALERT, 0, 0);
+    assert!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut short_alert,
+                &mut tmp_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut fin_rb,
+            )
+            .1
+            .is_err()
+    );
+    reset_fake_rx(&mut tr, 0);
+    let mut zero_cap_wire: Vec<u8> = seal_fake(b"overflow", TLS_CONTENT_APPLICATION_DATA, 0, 0);
+    let mut zero_plain: Vec<u8> = Vec::new();
+    let mut empty_slice: [u8; 0] = [];
+    let mut zero_rb: ReadBuf<'_> = ReadBuf::new(&mut empty_slice);
+    assert!(matches!(
+        direct_session_mut(&mut tr)
+            .decrypt_in_place(
+                &mut zero_cap_wire,
+                &mut zero_plain,
+                &mut direct_ku_test_buf,
+                &mut direct_ku_test_len,
+                &mut tmp_closed,
+                &mut zero_rb,
+            )
+            .1,
+        Ok(1)
+    ));
+    assert_eq!(zero_plain, b"overflow");
+    assert!(matches!(
+        Pin::new(&mut tr).poll_shutdown(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let tls_cfg: TlsConfig = TlsConfig::new(
+        tls_fixture("leaf-chain.pem").to_string_lossy().to_string(),
+        tls_fixture("leaf.key").to_string_lossy().to_string(),
+    );
+    let tls12_srv: Arc<rustls::ServerConfig> =
+        build_server_tls_config(&tls_cfg, b"http/1.1", &[&TLS12]).unwrap();
+    let mut tls12_roots: RootCertStore = RootCertStore::empty();
+    let tls12_ca: CertificateDer<'static> =
+        CertificateDer::from_pem_file(tls_fixture("ca.pem")).unwrap();
+    tls12_roots.add(tls12_ca).unwrap();
+    let tls12_cl: Arc<ClientConfig> = Arc::new(
+        rustls::ClientConfig::builder_with_protocol_versions(&[&TLS12])
+            .with_root_certificates(tls12_roots)
+            .with_no_client_auth(),
+    );
+    let (mut tr_tls12, _cl_tls12): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(tls12_srv, tls12_cl, None, &[]);
+    assert!(matches!(tr_tls12.session, TlsSession::Unbuffered(_)));
+    assert!(matches!(
+        Pin::new(&mut tr_tls12).poll_write(&mut cx, &[b'm'; 256]),
+        Poll::Ready(Ok(256))
+    ));
+    let chain_chacha: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(tls_fixture("leaf-chain.pem"))
+            .unwrap()
+            .collect::<Result<Vec<CertificateDer<'static>>, pem::Error>>()
+            .unwrap();
+    let key_chacha: PrivateKeyDer<'static> =
+        PrivateKeyDer::from_pem_file(tls_fixture("leaf.key")).unwrap();
+    let mut chacha_provider: CryptoProvider =
+        (**rustls::ServerConfig::builder().crypto_provider()).clone();
+    chacha_provider.cipher_suites = vec![TLS13_CHACHA20_POLY1305_SHA256];
+    let mut chacha_srv: rustls::ServerConfig =
+        rustls::ServerConfig::builder_with_provider(Arc::new(chacha_provider.clone()))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain_chacha, key_chacha)
+            .unwrap();
+    chacha_srv.enable_secret_extraction = true;
+    let mut chacha_roots: RootCertStore = RootCertStore::empty();
+    let chacha_ca: CertificateDer<'static> =
+        CertificateDer::from_pem_file(tls_fixture("ca.pem")).unwrap();
+    chacha_roots.add(chacha_ca).unwrap();
+    let chacha_cl: Arc<ClientConfig> = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(chacha_provider))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_root_certificates(chacha_roots)
+            .with_no_client_auth(),
+    );
+    let (tr_chacha, _cl_chacha): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+        handshake_via_duplex(Arc::new(chacha_srv), chacha_cl, None, &[]);
+    assert!(matches!(tr_chacha.session, TlsSession::Unbuffered(_)));
 }

@@ -55,3 +55,63 @@ pub(crate) const TLS_WRITE_SIDE_CLOSED: &str = "tls write side closed";
 
 /// Failure reported when rustls enters an unexpected state during a TLS write.
 pub(crate) const TLS_UNEXPECTED_WRITE_STATE: &str = "unexpected tls state on write";
+
+/// TLS record header length in bytes (content type, legacy version, and 16-bit payload length).
+pub(crate) const TLS_RECORD_HEADER_LEN: usize = 5;
+
+/// AEAD authentication tag length in bytes for TLS 1.3 GCM and ChaCha20-Poly1305 suites.
+pub(crate) const TLS13_TAG_LEN: usize = 16;
+
+/// Total TLS 1.3 record framing overhead in bytes (5-byte header + 1-byte inner content type + 16-byte tag).
+pub(crate) const TLS13_RECORD_OVERHEAD: usize = TLS_RECORD_HEADER_LEN + 1 + TLS13_TAG_LEN;
+
+/// Maximum TLS 1.3 encrypted record payload length per RFC 8446 §5.2 (`2^14 + 256`).
+pub(crate) const TLS13_MAX_CIPHERTEXT_LEN: usize = TLS_MAX_PLAINTEXT_CHUNK + 256;
+
+/// TLS outer record legacy version major byte (`0x03`).
+pub(crate) const TLS_LEGACY_VERSION_MAJOR: u8 = 0x03;
+
+/// TLS outer record legacy version minor byte (`0x03` for TLS 1.2 compatibility).
+pub(crate) const TLS_LEGACY_VERSION_MINOR: u8 = 0x03;
+
+/// TLS `ChangeCipherSpec` record content type (`20`).
+pub(crate) const TLS_CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
+
+/// TLS `Alert` record content type (`21`).
+pub(crate) const TLS_CONTENT_ALERT: u8 = 21;
+
+/// TLS `Handshake` record content type (`22`).
+pub(crate) const TLS_CONTENT_HANDSHAKE: u8 = 22;
+
+/// TLS `ApplicationData` record content type (`23`).
+pub(crate) const TLS_CONTENT_APPLICATION_DATA: u8 = 23;
+
+/// TLS `close_notify` alert description code (`0`).
+pub(crate) const TLS_ALERT_CLOSE_NOTIFY: u8 = 0;
+
+/// TLS 1.3 `KeyUpdate` handshake message type (`24`).
+pub(crate) const TLS_HANDSHAKE_KEY_UPDATE: u8 = 24;
+
+/// Two-byte TLS `close_notify` alert payload (warning level `1`, description `0`).
+pub(crate) const TLS_CLOSE_NOTIFY_PAYLOAD: [u8; 2] = [1, TLS_ALERT_CLOSE_NOTIFY];
+
+/// Five-byte TLS 1.3 `KeyUpdate(update_not_requested)` handshake message payload.
+pub(crate) const TLS_KEY_UPDATE_NOT_REQUESTED: [u8; 5] = [TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0];
+
+/// RFC 8446 §5.5 AES-GCM per-key record limit (`2^24 - 1`) before automatic TLS 1.3 `KeyUpdate`.
+pub(crate) const TLS13_AES_GCM_TX_LIMIT: u64 = (1u64 << 24) - 1;
+
+/// Failure reported when in-place TLS 1.3 AEAD encryption or decryption fails.
+pub(crate) const TLS_DECRYPT_FAILED: &str = "tls 1.3 record aead failed";
+
+/// Failure reported when an incoming TLS 1.3 record violates framing or inner content rules.
+pub(crate) const TLS_INVALID_RECORD: &str = "invalid tls 1.3 record framing";
+
+/// Failure reported when the peer sends a non-close-notify TLS 1.3 alert.
+pub(crate) const TLS_PEER_ALERT: &str = "tls 1.3 peer sent fatal alert";
+
+/// Failure reported when extracted TLS 1.3 traffic secrets use an unsupported cipher variant.
+pub(crate) const TLS_UNSUPPORTED_SECRET: &str = "unsupported tls 1.3 traffic secret";
+
+/// Failure reported when a TLS 1.3 traffic key sequence number reaches `u64::MAX`.
+pub(crate) const TLS_SEQ_EXHAUSTED: &str = "tls 1.3 sequence number exhausted";

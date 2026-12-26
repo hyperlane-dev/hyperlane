@@ -4,21 +4,22 @@ use super::*;
 ///
 /// # Returns
 ///
-/// - `&'static sync::RwLock<HashMap<usize, InlineStartFn>>` - The registry lock.
-fn registry() -> &'static sync::RwLock<HashMap<usize, InlineStartFn>> {
+/// - `&'static sync::RwLock<HashMap<usize, InlineHookEntry>>` - The registry lock.
+fn registry() -> &'static sync::RwLock<HashMap<usize, InlineHookEntry>> {
     INLINE_HOOK_REGISTRY.get_or_init(|| sync::RwLock::new(HashMap::new()))
 }
 
-/// Registers an inline start function for a [`Hook::factory`] handler address.
+/// Registers an inline start function and synchronous fast path for a [`Hook::factory`] handler address.
 ///
 /// # Arguments
 ///
 /// - `usize` - The raw `Arc` pointer address of the handler.
 /// - `InlineStartFn` - The monomorphized inline starter.
-pub(crate) fn register_inline_hook(key: usize, start: InlineStartFn) {
-    let mut map: RwLockWriteGuard<'_, HashMap<usize, InlineStartFn>> =
+/// - `InlineSyncFn` - The zero-future synchronous fast path.
+pub(crate) fn register_inline_hook(key: usize, start: InlineStartFn, try_sync: InlineSyncFn) {
+    let mut map: RwLockWriteGuard<'_, HashMap<usize, InlineHookEntry>> =
         registry().write().unwrap_or_else(PoisonError::into_inner);
-    map.insert(key, start);
+    map.insert(key, (start, try_sync));
 }
 
 /// Removes an inline initializer when its handler `Arc` is dropped.
@@ -30,7 +31,7 @@ pub(crate) fn unregister_inline_hook(key: usize) {
     if key == 0 {
         return;
     }
-    let mut map: RwLockWriteGuard<'_, HashMap<usize, InlineStartFn>> =
+    let mut map: RwLockWriteGuard<'_, HashMap<usize, InlineHookEntry>> =
         registry().write().unwrap_or_else(PoisonError::into_inner);
     map.remove(&key);
 }
@@ -46,10 +47,10 @@ pub(crate) fn unregister_inline_hook(key: usize) {
 /// - `CompiledHook` - An inline hook when registered by [`Hook::factory`], or dynamic fallback.
 pub(crate) fn lookup_inline_hook(handler: &ServerHookHandler) -> CompiledHook {
     let key: usize = RawAddr::addr_from_arc(handler);
-    let map: RwLockReadGuard<'_, HashMap<usize, InlineStartFn>> =
+    let map: RwLockReadGuard<'_, HashMap<usize, InlineHookEntry>> =
         registry().read().unwrap_or_else(PoisonError::into_inner);
-    if let Some(&init) = map.get(&key) {
-        return CompiledHook::Inline(init);
+    if let Some(&(start, try_sync)) = map.get(&key) {
+        return CompiledHook::Inline { start, try_sync };
     }
     CompiledHook::Dynamic(Arc::clone(handler))
 }

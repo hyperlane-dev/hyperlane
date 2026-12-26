@@ -813,6 +813,7 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
             recycled_headers: Vec::new(),
             read_timer: None,
             last_valid_authority: String::new(),
+            wire_slab: BytesMut::new(),
         });
         oversized_slot =
             h3_request_task_with_slot(&env_low.shared, peers, &srv_conn, ss, sr, oversized_slot)
@@ -2426,7 +2427,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
             },
         );
         let mut resp: Response = Response::default();
-        resp.set_body(vec![b'P'; H3_WIRE_SLAB_CAPACITY + 64]);
+        resp.set_body(vec![b'P'; H3_SINGLE_CHUNK_COALESCE_MAX + 64]);
         assert!(matches!(
             Pin::new(&mut tr).poll_write_response(&mut cx, &mut resp, false),
             Some(Poll::Pending)
@@ -3000,10 +3001,10 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
         );
         let mut big_fast_wire: Vec<u8> = format!(
             "HTTP/3 200 OK\r\ncontent-length:{}\r\nconnection:keep-alive\r\ncontent-type:text/html; charset=utf-8\r\n\r\n",
-            H3_WIRE_SLAB_CAPACITY + 64
+            H3_SINGLE_CHUNK_COALESCE_MAX + 64
         )
         .into_bytes();
-        big_fast_wire.extend_from_slice(&vec![b'B'; H3_WIRE_SLAB_CAPACITY + 64]);
+        big_fast_wire.extend_from_slice(&vec![b'B'; H3_SINGLE_CHUNK_COALESCE_MAX + 64]);
         let reader_bigw: JoinHandle<Vec<u8>> =
             spawn(async move { cr_bigw.read_to_end(32_768).await.unwrap() });
         poll_fn(|pcx: &mut task::Context<'_>| -> Poll<io::Result<usize>> {
@@ -3016,7 +3017,7 @@ async fn h3_vectored_write_chunks_avoids_copying_medium_body_into_pending_wire()
         })
         .await
         .unwrap();
-        assert!(reader_bigw.await.unwrap().len() >= H3_WIRE_SLAB_CAPACITY + 64);
+        assert!(reader_bigw.await.unwrap().len() >= H3_SINGLE_CHUNK_COALESCE_MAX + 64);
     }
     {
         let waker: &'static Waker = Waker::noop();

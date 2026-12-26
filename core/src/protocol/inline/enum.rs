@@ -46,8 +46,13 @@ pub(crate) enum InlinePipelinePhase {
 /// Dispatch representation of a registered hook resolved once at server startup.
 #[derive(Clone)]
 pub(crate) enum CompiledHook {
-    /// Hook created via [`Hook::factory`] that can be started inline without `Box::pin`.
-    Inline(InlineStartFn),
+    /// Hook created via [`Hook::factory`] that supports zero-future sync dispatch and inline polling.
+    Inline {
+        /// Monomorphized fused inline future starter.
+        start: InlineStartFn,
+        /// Zero-future synchronous fast path (`ServerHook::try_handle_sync`).
+        try_sync: InlineSyncFn,
+    },
     /// Arbitrary user-supplied [`ServerHookHandler`] closure.
     Dynamic(ServerHookHandler),
 }

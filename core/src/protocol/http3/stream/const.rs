@@ -153,11 +153,14 @@ pub(crate) const H3_READ_CHUNK_SIZE: usize = 4 * 1024;
 #[cfg(test)]
 pub(crate) const H3_VECTORED_BODY_THRESHOLD: usize = 4 * 1024;
 
-/// Capacity of the per-stream reusable `BytesMut` slab supplying zero-alloc `Bytes` chunks to Quinn.
-pub(crate) const H3_WIRE_SLAB_CAPACITY: usize = 16 * 1024;
+/// Capacity of the connection-shared rolling `BytesMut` slab supplying zero-alloc `Bytes` chunks to Quinn.
+pub(crate) const H3_WIRE_SLAB_CAPACITY: usize = 64 * 1024;
+
+/// Maximum combined `HEADERS` + `DATA` payload coalesced into a single rolling `wire_slab` chunk.
+pub(crate) const H3_SINGLE_CHUNK_COALESCE_MAX: usize = 16 * 1024;
 
 /// Maximum fast-path response body length packed with `HEADERS` + `DATA` header into one `wire_slab` chunk.
-pub(crate) const H3_FAST_SINGLE_CHUNK_BODY_MAX: usize = H3_WIRE_SLAB_CAPACITY - 64;
+pub(crate) const H3_FAST_SINGLE_CHUNK_BODY_MAX: usize = H3_SINGLE_CHUNK_COALESCE_MAX - 64;
 
 /// Maximum single HTTP/3 wire write sliced from `wire_slab` before falling back to `poll_write`.
 pub(crate) const H3_SLAB_MAX_WRITE: usize = 4 * 1024;

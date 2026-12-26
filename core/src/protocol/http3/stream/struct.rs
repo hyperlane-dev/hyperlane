@@ -112,6 +112,8 @@ pub(crate) struct H3ReusableSlot {
     pub(super) read_timer: Option<Pin<Box<Sleep>>>,
     /// Last validated `:authority` string on this connection, skipping repeated syntax validation.
     pub(super) last_valid_authority: String,
+    /// Connection-shared rolling `64 KiB` wire slab lent to this stream during response framing.
+    pub(super) wire_slab: BytesMut,
 }
 
 /// RAII guard aborting the background HTTP/3 unidirectional stream task when the connection exits.

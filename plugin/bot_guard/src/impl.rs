@@ -1,0 +1,835 @@
+use super::*;
+
+/// Formats [`BotGuardError`] into a human-readable diagnostic message.
+impl Display for BotGuardError {
+    /// Writes the formatted error message into `formatter`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath(path) => write!(formatter, "{ERR_INVALID_PATH_PREFIX}{path}"),
+            Self::InvalidHeaderName(name) => {
+                write!(formatter, "{ERR_INVALID_HEADER_NAME_PREFIX}{name}")
+            }
+            Self::InvalidHeaderValue(val) => {
+                write!(formatter, "{ERR_INVALID_HEADER_VALUE_PREFIX}{val}")
+            }
+            Self::InvalidThreshold => formatter.write_str(ERR_INVALID_THRESHOLD),
+            Self::AlreadyInitialized => formatter.write_str(ERR_ALREADY_INITIALIZED),
+        }
+    }
+}
+
+/// Marks [`BotGuardError`] as a standard error type.
+impl Error for BotGuardError {}
+
+/// Inherent implementation of [`BotCategory`].
+impl BotCategory {
+    /// Returns the canonical lowercase header label for this bot category.
+    ///
+    /// # Returns
+    ///
+    /// - `&'static str` - Static ASCII label (`standard`, `verified-crawler`, `headless-automation`, or `malicious-bot`).
+    #[inline(always)]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Standard => LABEL_CATEGORY_STANDARD,
+            Self::VerifiedCrawler => LABEL_CATEGORY_VERIFIED,
+            Self::HeadlessAutomation => LABEL_CATEGORY_HEADLESS,
+            Self::MaliciousBot => LABEL_CATEGORY_MALICIOUS,
+        }
+    }
+}
+
+/// Default enterprise-safe configuration for [`BotGuardConfig`].
+impl Default for BotGuardConfig {
+    /// Constructs a default [`BotGuardConfig`] in [`BotGuardMode::Block`] with built-in signatures and anomaly weights.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default bot-guard configuration.
+    fn default() -> Self {
+        Self {
+            mode: BotGuardMode::Block,
+            enable_builtin_crawlers: true,
+            enable_builtin_malicious: true,
+            enable_builtin_headless: true,
+            trust_verified_crawlers: true,
+            custom_allow_crawlers: Vec::new(),
+            custom_deny_bots: Vec::new(),
+            custom_headless_bots: Vec::new(),
+            max_ua_len: DEFAULT_MAX_UA_LEN,
+            risk_threshold: DEFAULT_RISK_THRESHOLD,
+            weight_headless: DEFAULT_WEIGHT_HEADLESS,
+            weight_missing_ua: DEFAULT_WEIGHT_MISSING_UA,
+            weight_oversized_ua: DEFAULT_WEIGHT_OVERSIZED_UA,
+            weight_missing_accept: DEFAULT_WEIGHT_MISSING_ACCEPT,
+            weight_missing_accept_language: DEFAULT_WEIGHT_MISSING_ACCEPT_LANGUAGE,
+            weight_missing_sec_fetch: DEFAULT_WEIGHT_MISSING_SEC_FETCH,
+            weight_missing_sec_ch_ua: DEFAULT_WEIGHT_MISSING_SEC_CH_UA,
+            weight_http10_browser: DEFAULT_WEIGHT_HTTP10_BROWSER,
+            rate_window_ms: DEFAULT_RATE_WINDOW_MS,
+            rate_max_requests: DEFAULT_RATE_MAX_REQUESTS,
+            max_tracked_clients: DEFAULT_MAX_TRACKED_CLIENTS,
+            trust_proxy_headers: false,
+            tag_request_headers: true,
+            tag_response_headers: true,
+            category_header: DEFAULT_BOT_HEADER_CATEGORY.to_owned(),
+            score_header: DEFAULT_BOT_HEADER_SCORE.to_owned(),
+            anomalies_header: DEFAULT_BOT_HEADER_ANOMALIES.to_owned(),
+            exempt_paths: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            include_prefixes: Vec::new(),
+            allowed_methods: METHOD_MASK_ALL,
+            reject_content_type: DEFAULT_BOT_REJECT_CONTENT_TYPE.to_owned(),
+            block_body: DEFAULT_BOT_BLOCK_BODY.as_bytes().to_vec(),
+            rate_limit_body: DEFAULT_BOT_RATE_LIMIT_BODY.as_bytes().to_vec(),
+        }
+    }
+}
+
+/// Inherent implementation of [`UaDfa`].
+impl UaDfa {
+    /// Scans `ua_bytes` in a single `O(n)` pass with zero heap allocations and returns the highest-priority match.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw `User-Agent` header bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `BotCategory` - Highest-priority matched classification (`MaliciousBot > HeadlessAutomation > VerifiedCrawler > Standard`).
+    #[inline(always)]
+    pub(crate) fn classify(&self, ua_bytes: &[u8]) -> BotCategory {
+        let Self {
+            class_map,
+            stride,
+            transitions,
+            outputs,
+        } = self;
+        let mut state: usize = 0;
+        let mut best: u8 = DFA_CLASS_NONE;
+        for &byte in ua_bytes {
+            let sym: usize = class_map[byte as usize] as usize;
+            state = transitions[state * *stride + sym] as usize;
+            let out: u8 = outputs[state];
+            if out > best {
+                best = out;
+                if best == DFA_CLASS_MALICIOUS {
+                    return BotCategory::MaliciousBot;
+                }
+            }
+        }
+        dfa_class_to_category(best)
+    }
+}
+
+/// Inherent implementation of [`BotRateShard`].
+impl BotRateShard {
+    /// Records one hit for `key_hash` at monotonic timestamp `now_ms`, reporting whether `max_requests` was exceeded.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Non-zero 64-bit client digest.
+    /// - `u64` - Current monotonic millisecond timestamp.
+    /// - `u64` - Rate window duration in milliseconds.
+    /// - `u32` - Maximum permitted requests per window.
+    /// - `usize` - Maximum tracked client slots in this shard.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the client exceeded `max_requests` inside the active window.
+    #[inline(always)]
+    pub(crate) fn record_hit(
+        &self,
+        key_hash: u64,
+        now_ms: u64,
+        window_ms: u64,
+        max_requests: u32,
+        per_shard_cap: usize,
+    ) -> bool {
+        let Self { entries } = self;
+        let mut guard: MutexGuard<'_, Vec<BotRateEntry>> =
+            entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut expired_slot: Option<usize> = None;
+        let mut oldest_idx: usize = 0;
+        let mut oldest_ts: u64 = u64::MAX;
+        for (idx, entry) in guard.iter_mut().enumerate() {
+            if entry.key_hash == key_hash {
+                if now_ms.saturating_sub(entry.window_start_ms) >= window_ms {
+                    entry.window_start_ms = now_ms;
+                    entry.count = 1;
+                    return false;
+                }
+                entry.count = entry.count.saturating_add(1);
+                return entry.count > max_requests;
+            }
+            if expired_slot.is_none() && now_ms.saturating_sub(entry.window_start_ms) >= window_ms {
+                expired_slot = Some(idx);
+            }
+            if entry.window_start_ms < oldest_ts {
+                oldest_ts = entry.window_start_ms;
+                oldest_idx = idx;
+            }
+        }
+        let fresh: BotRateEntry = BotRateEntry {
+            key_hash,
+            window_start_ms: now_ms,
+            count: 1,
+        };
+        if let Some(slot) = expired_slot {
+            guard[slot] = fresh;
+        } else if guard.len() < per_shard_cap {
+            guard.push(fresh);
+        } else {
+            guard[oldest_idx] = fresh;
+        }
+        false
+    }
+}
+
+/// Inherent implementation of [`BotGuardEngineInner`].
+impl BotGuardEngineInner {
+    /// Checks whether `(path, method)` is excluded from bot-guard evaluation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    /// - `&Method` - Incoming HTTP method.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the request must be bypassed as [`BotGuardDecision::Exempted`].
+    #[inline(always)]
+    pub(crate) fn is_exempt(&self, path: &str, method: &Method) -> bool {
+        let Self {
+            allowed_methods,
+            exempt_small,
+            exempt_set,
+            exempt_prefixes,
+            include_prefixes,
+            ..
+        } = self;
+        if (*allowed_methods & method_to_mask(method)) == 0 {
+            return true;
+        }
+        if !include_prefixes.is_empty()
+            && !include_prefixes
+                .iter()
+                .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+        {
+            return true;
+        }
+        if let Some(set) = exempt_set {
+            if set.contains(path) {
+                return true;
+            }
+        } else if exempt_small
+            .iter()
+            .any(|exact: &String| exact.as_str() == path)
+        {
+            return true;
+        }
+        exempt_prefixes
+            .iter()
+            .any(|prefix: &String| matches_segment_prefix(path, prefix.as_str()))
+    }
+
+    /// Computes composite bot risk score (`0..=100`) from category and header-anomaly bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// - `BotCategory` - Classified `User-Agent` category.
+    /// - `u16` - Triggered header-anomaly bitmask.
+    ///
+    /// # Returns
+    ///
+    /// - `u16` - Composite risk score clamped to `0..=100`.
+    #[inline(always)]
+    pub(crate) fn compute_risk_score(&self, category: BotCategory, anomaly_mask: u16) -> u16 {
+        let Self {
+            trust_verified_crawlers,
+            weight_headless,
+            weight_missing_ua,
+            weight_oversized_ua,
+            weight_missing_accept,
+            weight_missing_accept_language,
+            weight_missing_sec_fetch,
+            weight_missing_sec_ch_ua,
+            weight_http10_browser,
+            ..
+        } = self;
+        if category == BotCategory::MaliciousBot {
+            return MAX_RISK_SCORE;
+        }
+        if category == BotCategory::VerifiedCrawler && *trust_verified_crawlers {
+            return 0;
+        }
+        let mut score: u16 = if category == BotCategory::HeadlessAutomation {
+            *weight_headless
+        } else {
+            0
+        };
+        if (anomaly_mask & ANOMALY_MISSING_UA) != 0 {
+            score = score.saturating_add(*weight_missing_ua);
+        }
+        if (anomaly_mask & ANOMALY_OVERSIZED_UA) != 0 {
+            score = score.saturating_add(*weight_oversized_ua);
+        }
+        if (anomaly_mask & ANOMALY_MISSING_ACCEPT) != 0 {
+            score = score.saturating_add(*weight_missing_accept);
+        }
+        if (anomaly_mask & ANOMALY_MISSING_ACCEPT_LANGUAGE) != 0 {
+            score = score.saturating_add(*weight_missing_accept_language);
+        }
+        if (anomaly_mask & ANOMALY_MISSING_SEC_FETCH) != 0 {
+            score = score.saturating_add(*weight_missing_sec_fetch);
+        }
+        if (anomaly_mask & ANOMALY_MISSING_SEC_CH_UA) != 0 {
+            score = score.saturating_add(*weight_missing_sec_ch_ua);
+        }
+        if (anomaly_mask & ANOMALY_HTTP10_MODERN_BROWSER) != 0 {
+            score = score.saturating_add(*weight_http10_browser);
+        }
+        score.min(MAX_RISK_SCORE)
+    }
+
+    /// Stamps bot classification, risk score, and anomaly mask onto configured request/response headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active Hyperlane request context.
+    /// - `BotAssessment` - Evaluated bot assessment.
+    pub(crate) fn apply_tag_headers(&self, ctx: &mut Context, assessment: BotAssessment) {
+        let Self {
+            tag_request_headers,
+            tag_response_headers,
+            category_header,
+            score_header,
+            anomalies_header,
+            ..
+        } = self;
+        if !*tag_request_headers && !*tag_response_headers {
+            return;
+        }
+        let cat_label: &str = assessment.get_category().as_label();
+        let mut score_buf: [u8; 8] = [0; 8];
+        let score_str: &str = format_score_stack(assessment.get_risk_score(), &mut score_buf);
+        let mut mask_buf: [u8; 6] = [0; 6];
+        let mask_str: &str = format_anomalies_stack(assessment.get_anomaly_mask(), &mut mask_buf);
+        if *tag_request_headers {
+            let req: &mut Request = ctx.get_mut_request();
+            set_request_header(req, category_header.as_str(), cat_label);
+            set_request_header(req, score_header.as_str(), score_str);
+            set_request_header(req, anomalies_header.as_str(), mask_str);
+        }
+        if *tag_response_headers {
+            let resp: &mut Response = ctx.get_mut_response();
+            resp.set_header(category_header.as_str(), cat_label)
+                .set_header(score_header.as_str(), score_str)
+                .set_header(anomalies_header.as_str(), mask_str);
+        }
+    }
+}
+
+/// Inherent implementation of [`BotGuardEngine`].
+impl BotGuardEngine {
+    /// Validates and compiles `config` into an immutable zero-allocation-hot-path [`BotGuardEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// - `BotGuardConfig` - Bot mitigation, signature, scoring, rate-tracking, and scoping configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, BotGuardError>` - Compiled engine handle or validation error.
+    pub fn compile(config: BotGuardConfig) -> Result<Self, BotGuardError> {
+        let threshold: u16 = config.get_risk_threshold();
+        let rate_max: u32 = config.get_rate_max_requests();
+        let rate_window: u64 = config.get_rate_window_ms();
+        let max_clients: usize = config.get_max_tracked_clients();
+        if threshold == 0
+            || threshold > MAX_RISK_SCORE
+            || (rate_max > 0 && (rate_window == 0 || max_clients == 0))
+        {
+            return Err(BotGuardError::InvalidThreshold);
+        }
+        for name in [
+            config.get_category_header().as_str(),
+            config.get_score_header().as_str(),
+            config.get_anomalies_header().as_str(),
+        ] {
+            if !is_valid_header_name(name) {
+                return Err(BotGuardError::InvalidHeaderName(name.to_owned()));
+            }
+        }
+        let reject_ct: &str = config.get_reject_content_type().as_str();
+        if !is_valid_header_value_bytes(reject_ct.as_bytes()) {
+            return Err(BotGuardError::InvalidHeaderValue(reject_ct.to_owned()));
+        }
+        let mut normalized_exempt_paths: Vec<String> =
+            Vec::with_capacity(config.get_exempt_paths().len());
+        for raw in config.get_exempt_paths() {
+            normalized_exempt_paths.push(normalize_route_path(raw)?);
+        }
+        let mut normalized_exempt_prefixes: Vec<String> =
+            Vec::with_capacity(config.get_exempt_prefixes().len());
+        for raw in config.get_exempt_prefixes() {
+            normalized_exempt_prefixes.push(normalize_route_path(raw)?);
+        }
+        let mut normalized_include_prefixes: Vec<String> =
+            Vec::with_capacity(config.get_include_prefixes().len());
+        for raw in config.get_include_prefixes() {
+            normalized_include_prefixes.push(normalize_route_path(raw)?);
+        }
+        let mut patterns: Vec<(String, u8)> = Vec::new();
+        if config.get_enable_builtin_crawlers() {
+            for pat in BUILTIN_VERIFIED_CRAWLERS {
+                patterns.push((pat.to_owned(), DFA_CLASS_VERIFIED));
+            }
+        }
+        for pat in config.get_custom_allow_crawlers() {
+            if !pat.is_empty() {
+                patterns.push((pat.to_ascii_lowercase(), DFA_CLASS_VERIFIED));
+            }
+        }
+        if config.get_enable_builtin_headless() {
+            for pat in BUILTIN_HEADLESS_AUTOMATION {
+                patterns.push((pat.to_owned(), DFA_CLASS_HEADLESS));
+            }
+        }
+        for pat in config.get_custom_headless_bots() {
+            if !pat.is_empty() {
+                patterns.push((pat.to_ascii_lowercase(), DFA_CLASS_HEADLESS));
+            }
+        }
+        if config.get_enable_builtin_malicious() {
+            for pat in BUILTIN_MALICIOUS_BOTS {
+                patterns.push((pat.to_owned(), DFA_CLASS_MALICIOUS));
+            }
+        }
+        for pat in config.get_custom_deny_bots() {
+            if !pat.is_empty() {
+                patterns.push((pat.to_ascii_lowercase(), DFA_CLASS_MALICIOUS));
+            }
+        }
+        let ua_dfa: UaDfa = compile_ua_dfa(&patterns);
+        let (exempt_small, exempt_set): CompiledExemptPaths =
+            if normalized_exempt_paths.len() > EXEMPT_SET_THRESHOLD {
+                let mut set: HashSetXxHash3_64<String> =
+                    HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+                for path in normalized_exempt_paths {
+                    set.insert(path);
+                }
+                (Box::new([]), Some(set))
+            } else {
+                (normalized_exempt_paths.into_boxed_slice(), None)
+            };
+        let retry_secs: u64 = rate_window.div_ceil(1000).max(1);
+        let retry_after_secs: String = retry_secs.to_string();
+        let (prebuilt_block_wire, prebuilt_block_head_wire): FrozenWirePair =
+            build_frozen_reject_wires(
+                HttpStatus::Forbidden,
+                reject_ct,
+                config.get_block_body(),
+                None,
+            );
+        let (prebuilt_rate_wire, prebuilt_rate_head_wire): FrozenWirePair =
+            build_frozen_reject_wires(
+                HttpStatus::TooManyRequests,
+                reject_ct,
+                config.get_rate_limit_body(),
+                Some(retry_after_secs.as_str()),
+            );
+        let per_shard_cap: usize = max_clients.div_ceil(RATE_SHARD_COUNT).max(1);
+        let rate_shards: Box<[BotRateShard; RATE_SHARD_COUNT]> =
+            Box::new(from_fn(|_: usize| BotRateShard {
+                entries: Mutex::new(Vec::new()),
+            }));
+        let telemetry: Box<[BotTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
+            Box::new(from_fn(|_: usize| BotTelemetryStripe::default()));
+        Ok(Self {
+            inner: Arc::new(BotGuardEngineInner {
+                mode: config.get_mode(),
+                trust_verified_crawlers: config.get_trust_verified_crawlers(),
+                ua_dfa,
+                max_ua_len: config.get_max_ua_len(),
+                risk_threshold: threshold,
+                weight_headless: config.get_weight_headless(),
+                weight_missing_ua: config.get_weight_missing_ua(),
+                weight_oversized_ua: config.get_weight_oversized_ua(),
+                weight_missing_accept: config.get_weight_missing_accept(),
+                weight_missing_accept_language: config.get_weight_missing_accept_language(),
+                weight_missing_sec_fetch: config.get_weight_missing_sec_fetch(),
+                weight_missing_sec_ch_ua: config.get_weight_missing_sec_ch_ua(),
+                weight_http10_browser: config.get_weight_http10_browser(),
+                rate_window_ms: rate_window,
+                rate_max_requests: rate_max,
+                per_shard_cap,
+                trust_proxy_headers: config.get_trust_proxy_headers(),
+                rate_shards,
+                tag_request_headers: config.get_tag_request_headers(),
+                tag_response_headers: config.get_tag_response_headers(),
+                category_header: config.get_category_header().clone(),
+                score_header: config.get_score_header().clone(),
+                anomalies_header: config.get_anomalies_header().clone(),
+                exempt_small,
+                exempt_set,
+                exempt_prefixes: normalized_exempt_prefixes.into_boxed_slice(),
+                include_prefixes: normalized_include_prefixes.into_boxed_slice(),
+                allowed_methods: config.get_allowed_methods(),
+                reject_content_type: reject_ct.to_owned(),
+                block_body: config.get_block_body().clone(),
+                rate_limit_body: config.get_rate_limit_body().clone(),
+                retry_after_secs,
+                prebuilt_block_wire,
+                prebuilt_block_head_wire,
+                prebuilt_rate_wire,
+                prebuilt_rate_head_wire,
+                telemetry,
+            }),
+        })
+    }
+
+    /// Directly classifies a `User-Agent` byte slice through the compiled Aho-Corasick DFA.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw `User-Agent` bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `BotCategory` - Zero-allocation `O(n)` classification result.
+    #[inline(always)]
+    pub fn classify_user_agent(&self, user_agent: &[u8]) -> BotCategory {
+        let Self { inner } = self;
+        inner.ua_dfa.classify(user_agent)
+    }
+
+    /// Evaluates `User-Agent` DFA, header anomalies, behavioral rate tracking, and enforcement policy.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `BotAssessment` - Computed category, risk score, anomaly mask, and decision.
+    pub fn evaluate(&self, stream: &mut Stream, ctx: &mut Context) -> BotAssessment {
+        let Self { inner } = self;
+        let stripe: &BotTelemetryStripe = current_telemetry_stripe(&inner.telemetry);
+        stripe.evaluated.fetch_add(1, Ordering::Relaxed);
+        let path: &str = ctx.get_request().get_path().as_str();
+        let method: &Method = ctx.get_request().get_method();
+        if inner.is_exempt(path, method) {
+            stripe.exempted.fetch_add(1, Ordering::Relaxed);
+            return BotAssessment {
+                category: BotCategory::Standard,
+                risk_score: 0,
+                anomaly_mask: ANOMALY_NONE,
+                decision: BotGuardDecision::Exempted,
+            };
+        }
+        let ua_opt: Option<&str> = first_header_value(ctx.get_request().get_headers(), USER_AGENT);
+        let category: BotCategory = match ua_opt {
+            Some(ua) => inner.ua_dfa.classify(ua.as_bytes()),
+            None => BotCategory::Standard,
+        };
+        match category {
+            BotCategory::VerifiedCrawler => {
+                stripe.verified_crawlers.fetch_add(1, Ordering::Relaxed);
+            }
+            BotCategory::MaliciousBot => {
+                stripe.malicious_bots.fetch_add(1, Ordering::Relaxed);
+            }
+            BotCategory::HeadlessAutomation => {
+                stripe.headless_bots.fetch_add(1, Ordering::Relaxed);
+            }
+            BotCategory::Standard => {}
+        }
+        let mut anomaly_mask: u16 =
+            compute_header_anomalies(ctx.get_request(), ua_opt, inner.max_ua_len);
+        if anomaly_mask != ANOMALY_NONE {
+            stripe.header_anomalies.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut risk_score: u16 = inner.compute_risk_score(category, anomaly_mask);
+        let mut rate_exceeded: bool = false;
+        let bypass_rate: bool =
+            category == BotCategory::VerifiedCrawler && inner.trust_verified_crawlers;
+        if inner.rate_max_requests > 0 && !bypass_rate {
+            let peer_addr: Option<SocketAddr> = stream.get_peer_addr().ok();
+            let key_hash: u64 = compute_client_key_hash(
+                peer_addr,
+                ctx.get_request().get_headers(),
+                inner.trust_proxy_headers,
+            );
+            let shard_idx: usize = (key_hash as usize) & RATE_SHARD_MASK;
+            let now_ms: u64 = monotonic_millis();
+            if inner.rate_shards[shard_idx].record_hit(
+                key_hash,
+                now_ms,
+                inner.rate_window_ms,
+                inner.rate_max_requests,
+                inner.per_shard_cap,
+            ) {
+                rate_exceeded = true;
+                anomaly_mask |= ANOMALY_RATE_EXCEEDED;
+                risk_score = MAX_RISK_SCORE;
+            }
+        }
+        let is_violation: bool = rate_exceeded || risk_score >= inner.risk_threshold;
+        let decision: BotGuardDecision = match inner.mode {
+            BotGuardMode::Block => {
+                if rate_exceeded {
+                    stripe.rate_limited.fetch_add(1, Ordering::Relaxed);
+                    BotGuardDecision::RateLimited
+                } else if is_violation {
+                    stripe.blocked.fetch_add(1, Ordering::Relaxed);
+                    BotGuardDecision::Blocked
+                } else {
+                    stripe.allowed.fetch_add(1, Ordering::Relaxed);
+                    BotGuardDecision::Allowed
+                }
+            }
+            BotGuardMode::TagHeader => {
+                stripe.tagged.fetch_add(1, Ordering::Relaxed);
+                stripe.allowed.fetch_add(1, Ordering::Relaxed);
+                BotGuardDecision::Tagged
+            }
+            BotGuardMode::Monitor => {
+                if is_violation {
+                    stripe.monitored.fetch_add(1, Ordering::Relaxed);
+                    BotGuardDecision::Monitored
+                } else {
+                    stripe.allowed.fetch_add(1, Ordering::Relaxed);
+                    BotGuardDecision::Allowed
+                }
+            }
+        };
+        let assessment: BotAssessment = BotAssessment {
+            category,
+            risk_score,
+            anomaly_mask,
+            decision,
+        };
+        if inner.mode == BotGuardMode::TagHeader {
+            inner.apply_tag_headers(ctx, assessment);
+        }
+        ctx.set_attribute(ATTR_BOT_GUARD_ASSESSMENT, assessment);
+        assessment
+    }
+
+    /// Sends the prebuilt `403 Forbidden` or `429 Too Many Requests` rejection wire response onto `stream`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    /// - `BotGuardDecision` - Blocking decision (`Blocked` or `RateLimited`).
+    pub async fn send_reject_response(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        decision: BotGuardDecision,
+    ) {
+        let Self { inner } = self;
+        let is_head: bool = ctx.get_request().get_method().is_head();
+        let is_rate_limit: bool = decision == BotGuardDecision::RateLimited;
+        if ctx.get_request().get_version().is_http1_1() {
+            let wire: &[u8] = if is_rate_limit {
+                if is_head {
+                    inner.prebuilt_rate_head_wire.as_slice()
+                } else {
+                    inner.prebuilt_rate_wire.as_slice()
+                }
+            } else if is_head {
+                inner.prebuilt_block_head_wire.as_slice()
+            } else {
+                inner.prebuilt_block_wire.as_slice()
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            return;
+        }
+        let status: HttpStatus = if is_rate_limit {
+            HttpStatus::TooManyRequests
+        } else {
+            HttpStatus::Forbidden
+        };
+        let body: &[u8] = if is_rate_limit {
+            inner.rate_limit_body.as_slice()
+        } else {
+            inner.block_body.as_slice()
+        };
+        let resp: &mut Response = ctx.get_mut_response();
+        resp.set_status_code(status.code())
+            .set_header(CONTENT_TYPE, inner.reject_content_type.as_str())
+            .set_body(body);
+        if is_rate_limit {
+            resp.set_header(RETRY_AFTER, inner.retry_after_secs.as_str());
+        }
+        let _: Result<(), ResponseError> = ctx.try_send_response(stream).await;
+    }
+
+    /// Aggregates a point-in-time telemetry snapshot across all 32 cache-line-aligned atomic stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `BotGuardMetricsSnapshot` - Aggregated request, classification, and mitigation counters.
+    pub fn metrics(&self) -> BotGuardMetricsSnapshot {
+        let Self { inner } = self;
+        let mut snap: BotGuardMetricsSnapshot = BotGuardMetricsSnapshot::default();
+        for stripe in inner.telemetry.iter() {
+            snap.evaluated += stripe.evaluated.load(Ordering::Relaxed);
+            snap.allowed += stripe.allowed.load(Ordering::Relaxed);
+            snap.blocked += stripe.blocked.load(Ordering::Relaxed);
+            snap.rate_limited += stripe.rate_limited.load(Ordering::Relaxed);
+            snap.monitored += stripe.monitored.load(Ordering::Relaxed);
+            snap.tagged += stripe.tagged.load(Ordering::Relaxed);
+            snap.exempted += stripe.exempted.load(Ordering::Relaxed);
+            snap.verified_crawlers += stripe.verified_crawlers.load(Ordering::Relaxed);
+            snap.malicious_bots += stripe.malicious_bots.load(Ordering::Relaxed);
+            snap.headless_bots += stripe.headless_bots.load(Ordering::Relaxed);
+            snap.header_anomalies += stripe.header_anomalies.load(Ordering::Relaxed);
+        }
+        snap
+    }
+}
+
+/// Inherent implementation of [`BotGuardPlugin`].
+impl BotGuardPlugin {
+    /// Compiles `config` and installs the process-wide [`BotGuardEngine`] once for [`BotGuardHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `BotGuardConfig` - Bot mitigation configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<BotGuardEngine, BotGuardError>` - Installed engine handle, or validation/duplicate error.
+    pub fn init(config: BotGuardConfig) -> Result<BotGuardEngine, BotGuardError> {
+        let engine: BotGuardEngine = BotGuardEngine::compile(config)?;
+        BOT_GUARD_ENGINE
+            .set(engine.clone())
+            .map_err(|_| BotGuardError::AlreadyInitialized)?;
+        Ok(engine)
+    }
+
+    /// Returns a cloned handle to the globally installed [`BotGuardEngine`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BotGuardEngine>` - Global engine handle, or `None`.
+    #[inline(always)]
+    pub fn engine() -> Option<BotGuardEngine> {
+        BOT_GUARD_ENGINE.get().cloned()
+    }
+
+    /// Returns the aggregated metrics snapshot of the globally installed [`BotGuardEngine`], if initialized.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BotGuardMetricsSnapshot>` - Global telemetry snapshot, or `None`.
+    pub fn metrics() -> Option<BotGuardMetricsSnapshot> {
+        BOT_GUARD_ENGINE.get().map(BotGuardEngine::metrics)
+    }
+
+    /// Reads the [`BotAssessment`] stored in `ctx` under [`ATTR_BOT_GUARD_ASSESSMENT`], if present.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<BotAssessment>` - Stored bot assessment, or `None`.
+    pub fn get_assessment(ctx: &Context) -> Option<BotAssessment> {
+        ctx.try_get_attribute(ATTR_BOT_GUARD_ASSESSMENT)
+    }
+}
+
+/// Implements [`ServerHook`] for [`BotGuardHook`] with a zero-future synchronous fast path.
+impl ServerHook for BotGuardHook {
+    /// Evaluates bot policy synchronously without allocating a future whenever the plugin is
+    /// uninitialized, exempted, allowed, tagged, or monitored.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when permitted, or `None` to asynchronously emit `403`/`429`.
+    #[inline(always)]
+    fn try_handle_sync(stream: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(engine) = BOT_GUARD_ENGINE.get() else {
+            return Some(Status::Continue);
+        };
+        let assessment: BotAssessment = engine.evaluate(stream, ctx);
+        if matches!(
+            assessment.get_decision(),
+            BotGuardDecision::Blocked | BotGuardDecision::RateLimited
+        ) {
+            None
+        } else {
+            Some(Status::Continue)
+        }
+    }
+
+    /// Constructs [`BotGuardHook`] for async rejection delivery.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Sends the frozen `403`/`429` or structured HTTP/2/HTTP/3 rejection response and terminates the pipeline.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Active Hyperlane stream.
+    /// - `&mut Context` - Active Hyperlane request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Reject` after sending rejection bytes, or `Status::Continue` when permitted.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(engine) = BOT_GUARD_ENGINE.get() else {
+            return Status::Continue;
+        };
+        let decision: BotGuardDecision = match BotGuardPlugin::get_assessment(ctx) {
+            Some(existing)
+                if matches!(
+                    existing.get_decision(),
+                    BotGuardDecision::Blocked | BotGuardDecision::RateLimited
+                ) =>
+            {
+                existing.get_decision()
+            }
+            _ => engine.evaluate(stream, ctx).get_decision(),
+        };
+        if matches!(
+            decision,
+            BotGuardDecision::Blocked | BotGuardDecision::RateLimited
+        ) {
+            engine.send_reject_response(stream, ctx, decision).await;
+            return Status::Reject;
+        }
+        Status::Continue
+    }
+}

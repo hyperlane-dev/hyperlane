@@ -58,7 +58,7 @@ use std::{
     ops::{Deref, DerefMut},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
-    ptr,
+    ptr, slice,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
         self, Arc, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
@@ -84,8 +84,13 @@ use {
         InlineDropGuard, InlineStorage, RawAddr, RawCast, RawPtr, StackBuf, VecSpareWriter,
     },
     regex::Regex,
+    ring::{
+        aead::{AES_128_GCM, AES_256_GCM, Aad, Algorithm, LessSafeKey, Nonce, Tag, UnboundKey},
+        error::Unspecified,
+    },
     rustls::{
-        self, SupportedCipherSuite, SupportedProtocolVersion,
+        self, CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVersion,
+        SupportedCipherSuite, SupportedProtocolVersion,
         crypto::{
             CryptoProvider,
             ring::{
@@ -100,6 +105,7 @@ use {
                 },
             },
         },
+        kernel::KernelConnection,
         pki_types::{
             CertificateDer, PrivateKeyDer,
             pem::{self, PemObject},
@@ -181,7 +187,6 @@ use {
     std::{
         net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
         os::fd::{AsRawFd, RawFd},
-        slice,
         sync::mpsc::{SyncSender, sync_channel},
         task::Wake,
     },

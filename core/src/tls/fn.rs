@@ -52,6 +52,7 @@ pub(crate) fn build_server_tls_config(
             .with_single_cert(certificate_chain, private_key)
             .map_err(|error: rustls::Error| Box::new(ServerError::Tls(error.to_string())))?;
     server_config.alpn_protocols = vec![alpn.to_vec()];
+    server_config.enable_secret_extraction = true;
     server_config.ignore_client_order = true;
     server_config.send_tls13_tickets = 1;
     server_config.session_storage = ServerSessionMemoryCache::new(8192);

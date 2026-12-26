@@ -139,7 +139,7 @@ impl Hook {
         );
         let key: usize = RawAddr::addr_from_arc(&handler);
         key_slot.store(key, sync::atomic::Ordering::Relaxed);
-        register_inline_hook(key, inline_start_hook::<R>);
+        register_inline_hook(key, inline_start_hook::<R>, R::try_handle_sync);
         handler
     }
 }
