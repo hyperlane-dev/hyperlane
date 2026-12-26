@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-range"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9110 HTTP Range Requests and Partial Content middleware for Hyperlane supporting Accept-Ranges advertisement, strict bytes Range parsing (start-end, suffix -N, open-ended start-), deterministic multipart/byteranges framing with Range-DoS max-range guards, strong ETag and HTTP-date If-Range validation, prebuilt frozen HTTP/1.1 416 wire responses, 16-byte NEON/SSE2/SWAR ASCII validation, zero-future synchronous fast path, and 32-stripe atomic telemetry."""
+keywords = ["http", "range", "partial-content", "rfc9110", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

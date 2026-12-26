@@ -880,10 +880,10 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         local: peers.local,
         remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50001),
     };
-    let conn_arc: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
-    let conn_arc2: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
+    let conn_arc: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    let conn_arc2: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = conn_arc.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = conn_arc.lock();
         g.write_ping_ack(&[1, 2, 3, 4, 5, 6, 7, 8]);
         g.peer_max_frame_size = 4;
         g.write_headers_block(1, b"0123456789ab", true);
@@ -977,7 +977,7 @@ async fn h2_shared_and_direct_transport_full_coverage() {
             Poll::Ready(Err(_))
         ));
     }
-    let open_conn: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
+    let open_conn: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
     let mut tr: H2DirectTransport = H2DirectTransport::new(
         peers,
         H2DirectState {
@@ -1066,7 +1066,7 @@ async fn h2_shared_and_direct_transport_full_coverage() {
             .is_none()
     );
     tr.reinit(&open_conn, 11, peers, false);
-    open_conn.lock().unwrap().peer_initial_window_size = 2;
+    open_conn.lock().peer_initial_window_size = 2;
     let mut resp_bp: Response = Response::default();
     resp_bp.set_body(b"abcdef".as_slice());
     assert!(matches!(
@@ -1085,12 +1085,12 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         Pin::new(&mut tr).poll_shutdown(&mut cx),
         Poll::Pending
     ));
-    open_conn.lock().unwrap().send_streams[0].send_window = 10;
+    open_conn.lock().send_streams[0].send_window = 10;
     assert!(matches!(
         Pin::new(&mut tr).poll_write_response(&mut cx, &mut resp_bp, false),
         Some(Poll::Ready(Ok(())))
     ));
-    open_conn.lock().unwrap().peer_initial_window_size = H2_DEFAULT_WINDOW_SIZE;
+    open_conn.lock().peer_initial_window_size = H2_DEFAULT_WINDOW_SIZE;
     tr.reinit(&conn_arc, 13, peers, false);
     assert!(matches!(
         Pin::new(&mut tr).poll_write_response(&mut cx, &mut resp_ok, false),
@@ -1165,7 +1165,7 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         Pin::new(&mut tr).poll_write(&mut cx, b"X-A: 1\r\n"),
         Poll::Ready(Ok(8))
     ));
-    open_conn.lock().unwrap().peer_initial_window_size = 2;
+    open_conn.lock().peer_initial_window_size = 2;
     assert!(matches!(
         Pin::new(&mut tr).poll_write(&mut cx, b"Content-Length: 5\r\n\r\nhello"),
         Poll::Ready(Ok(26))
@@ -1174,12 +1174,12 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         Pin::new(&mut tr).poll_write(&mut cx, b"x"),
         Poll::Pending
     ));
-    open_conn.lock().unwrap().mark_stream_reset(27);
+    open_conn.lock().mark_stream_reset(27);
     assert!(matches!(
         Pin::new(&mut tr).poll_write(&mut cx, b"x"),
         Poll::Ready(Err(_))
     ));
-    open_conn.lock().unwrap().peer_initial_window_size = H2_DEFAULT_WINDOW_SIZE;
+    open_conn.lock().peer_initial_window_size = H2_DEFAULT_WINDOW_SIZE;
     tr.reinit(&open_conn, 29, peers, false);
     assert!(matches!(
         Pin::new(&mut tr).poll_write(&mut cx, &vec![b'x'; RESPONSE_HEAD_MAX]),
@@ -1227,7 +1227,7 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         Poll::Ready(Ok(25))
     ));
     tr.reinit(&open_conn, 34, peers, false);
-    open_conn.lock().unwrap().peer_max_frame_size = 2;
+    open_conn.lock().peer_max_frame_size = 2;
     assert_eq!(
         tr.state
             .emit_encoded_head_and_inline_body(
@@ -1242,10 +1242,10 @@ async fn h2_shared_and_direct_transport_full_coverage() {
             .unwrap(),
         4
     );
-    open_conn.lock().unwrap().peer_max_frame_size = H2_MIN_MAX_FRAME_SIZE;
+    open_conn.lock().peer_max_frame_size = H2_MIN_MAX_FRAME_SIZE;
     tr.reinit(&open_conn, 34, peers, false);
-    let saved_cwin: i64 = open_conn.lock().unwrap().conn_send_window;
-    open_conn.lock().unwrap().conn_send_window = 2;
+    let saved_cwin: i64 = open_conn.lock().conn_send_window;
+    open_conn.lock().conn_send_window = 2;
     assert_eq!(
         tr.state
             .emit_encoded_head_and_inline_body(
@@ -1261,10 +1261,10 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         2
     );
     tr.state.reset();
-    open_conn.lock().unwrap().conn_send_window = saved_cwin;
+    open_conn.lock().conn_send_window = saved_cwin;
     tr.reinit(&open_conn, 34, peers, false);
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = open_conn.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = open_conn.lock();
         g.out_buf.resize(H2_MAX_SEND_BUFFER_SIZE, 0);
         g.out_pos = 0;
     }
@@ -1283,7 +1283,7 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         0
     );
     tr.state.reset();
-    open_conn.lock().unwrap().out_buf.clear();
+    open_conn.lock().out_buf.clear();
     tr.reinit(&conn_arc, 34, peers, false);
     tr.state.reset();
     tr.reinit(&open_conn, 35, peers, false);
@@ -1313,14 +1313,13 @@ async fn h2_shared_and_direct_transport_full_coverage() {
         Pin::new(&mut tr).poll_shutdown(&mut cx),
         Poll::Ready(Ok(()))
     ));
-    let closed_after_head: Arc<Mutex<H2ConnShared>> =
-        Arc::new(Mutex::new(H2ConnShared::new(65_536)));
+    let closed_after_head: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
     tr.reinit(&closed_after_head, 41, peers, false);
     assert!(matches!(
         Pin::new(&mut tr).poll_write(&mut cx, b"HTTP/1.1 200 OK\r\n\r\n"),
         Poll::Ready(Ok(19))
     ));
-    closed_after_head.lock().unwrap().mark_closed();
+    closed_after_head.lock().mark_closed();
     assert!(matches!(
         Pin::new(&mut tr).poll_shutdown(&mut cx),
         Poll::Ready(Err(_))
@@ -1355,7 +1354,7 @@ async fn h2_shared_and_direct_transport_full_coverage() {
             .is_err()
     );
     tr.reinit(&open_conn, 47, peers, false);
-    open_conn.lock().unwrap().peer_initial_window_size = 0;
+    open_conn.lock().peer_initial_window_size = 0;
     assert_eq!(
         tr.state
             .emit_encoded_head_and_inline_body(
@@ -1370,19 +1369,19 @@ async fn h2_shared_and_direct_transport_full_coverage() {
             .unwrap(),
         0
     );
-    open_conn.lock().unwrap().peer_initial_window_size = H2_DEFAULT_WINDOW_SIZE;
+    open_conn.lock().peer_initial_window_size = H2_DEFAULT_WINDOW_SIZE;
     tr.reinit(&open_conn, 49, peers, false);
     tr.state.set_pending_body(b"ab".to_vec());
     tr.state.set_pending_body_offset(0);
-    open_conn.lock().unwrap().register_send_stream(49);
+    open_conn.lock().register_send_stream(49);
     tr.state.set_head_sent(true);
     assert!(matches!(
         Pin::new(&mut tr).poll_write(&mut cx, b"cd"),
         Poll::Ready(Ok(2))
     ));
     tr.reinit(&open_conn, 51, peers, false);
-    open_conn.lock().unwrap().register_send_stream(51);
-    open_conn.lock().unwrap().mark_stream_reset(51);
+    open_conn.lock().register_send_stream(51);
+    open_conn.lock().mark_stream_reset(51);
     tr.state.set_pending_body(b"ab".to_vec());
     tr.state.set_pending_body_offset(0);
     tr.state.set_head_sent(true);
@@ -1455,9 +1454,9 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
         vec![Poll::Ready(Ok(5)), Poll::Pending, Poll::Ready(Ok(100))],
     );
     assert!(handshake_h2(io_split_ok, &cfg).await.is_ok());
-    let flush_shared: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
+    let flush_shared: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = flush_shared.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = flush_shared.lock();
         g.out_buf.clear();
         g.out_pos = 0;
     }
@@ -1467,7 +1466,7 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
         (false, false, true)
     );
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = flush_shared.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = flush_shared.lock();
         g.out_buf.extend_from_slice(b"hello world");
         g.conn_send_waiters.push(waker.clone());
     }
@@ -1483,7 +1482,7 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
         (false, false, false)
     );
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = flush_shared.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = flush_shared.lock();
         g.out_buf.resize(H2_MAX_SEND_BUFFER_SIZE, 0);
         g.out_pos = 0;
         g.conn_send_waiters.push(waker.clone());
@@ -1494,7 +1493,7 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
         (false, false, false)
     );
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = flush_shared.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = flush_shared.lock();
         g.out_buf.truncate(10);
         g.out_pos = 0;
     }
@@ -1504,18 +1503,14 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
         (false, false, false)
     );
     {
-        flush_shared
-            .lock()
-            .unwrap()
-            .conn_send_waiters
-            .push(waker.clone());
+        flush_shared.lock().conn_send_waiters.push(waker.clone());
     }
     let mut mio_done: MockH2Io = MockH2Io::new(vec![], vec![Poll::Ready(Ok(100))]);
     assert_eq!(
         poll_flush_h2_out(&mut mio_done, &flush_shared, &mut cx),
         (false, true, true)
     );
-    flush_shared.lock().unwrap().out_buf.extend_from_slice(b"x");
+    flush_shared.lock().out_buf.extend_from_slice(b"x");
     let mut mio_zero: MockH2Io = MockH2Io::new(vec![], vec![Poll::Ready(Ok(0))]);
     assert_eq!(
         poll_flush_h2_out(&mut mio_zero, &flush_shared, &mut cx),
@@ -1527,17 +1522,17 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
         poll_flush_h2_out(&mut mio_err, &flush_shared, &mut cx),
         (true, false, false)
     );
-    let sh: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
+    let sh: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
     assert!(handle_h2_settings_frame(&[0], H2_FLAG_ACK, &sh).is_err());
     assert!(handle_h2_settings_frame(&[], H2_FLAG_ACK, &sh).is_ok());
     assert!(handle_h2_settings_frame(&[0, 1], 0, &sh).is_err());
     assert!(handle_h2_settings_frame(&[0, 2, 0, 0, 0, 2], 0, &sh).is_err());
     assert!(handle_h2_settings_frame(&[0, 2, 0, 0, 0, 0], 0, &sh).is_ok());
     assert!(handle_h2_settings_frame(&[0, 4, 0x80, 0, 0, 0], 0, &sh).is_err());
-    sh.lock().unwrap().register_send_stream(1);
-    sh.lock().unwrap().send_streams[0].send_window = H2_MAX_WINDOW_SIZE;
+    sh.lock().register_send_stream(1);
+    sh.lock().send_streams[0].send_window = H2_MAX_WINDOW_SIZE;
     assert!(handle_h2_settings_frame(&[0, 4, 0, 1, 0, 0], 0, &sh).is_err());
-    sh.lock().unwrap().send_streams.clear();
+    sh.lock().send_streams.clear();
     assert!(handle_h2_settings_frame(&[0, 5, 0, 0, 0, 1], 0, &sh).is_err());
     assert!(handle_h2_settings_frame(&[0, 5, 0, 0x40, 0, 0], 0, &sh).is_ok());
     assert!(handle_h2_settings_frame(&[0, 9, 0, 0, 0, 1], 0, &sh).is_ok());
@@ -1547,12 +1542,12 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     assert!(handle_h2_window_update(0, &[0, 0, 0, 10], 1, &sh).is_ok());
     assert!(handle_h2_window_update(5, &[0, 0, 0, 10], 1, &sh).is_err());
     assert!(handle_h2_window_update(1, &[0, 0, 0, 0], 1, &sh).is_ok());
-    sh.lock().unwrap().register_send_stream(1);
+    sh.lock().register_send_stream(1);
     assert!(handle_h2_window_update(1, &[0, 0, 0, 5], 1, &sh).is_ok());
-    sh.lock().unwrap().send_streams[0].waker = Some(waker.clone());
+    sh.lock().send_streams[0].waker = Some(waker.clone());
     assert!(handle_h2_window_update(1, &[0, 0, 0, 10], 1, &sh).is_ok());
     assert!(handle_h2_window_update(1, &[0x7F, 0xFF, 0xFF, 0xFF], 1, &sh).is_ok());
-    sh.lock().unwrap().remove_send_stream(1);
+    sh.lock().remove_send_stream(1);
     assert!(handle_h2_window_update(1, &[0, 0, 0, 1], 1, &sh).is_ok());
     assert!(handle_h2_data_frame(0, 0, b"a", 1, &sh).is_err());
     assert!(handle_h2_data_frame(3, 0, b"a", 1, &sh).is_err());
@@ -1560,12 +1555,12 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     assert!(handle_h2_data_frame(1, H2_FLAG_PADDED, &[2, b'a'], 1, &sh).is_err());
     assert!(handle_h2_data_frame(1, H2_FLAG_PADDED, &[1, b'a', 0], 1, &sh).is_ok());
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = sh.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = sh.lock();
         g.conn_recv_window = 1;
     }
     assert!(handle_h2_data_frame(1, 0, b"ab", 1, &sh).is_err());
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = sh.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = sh.lock();
         g.conn_recv_window = H2_INITIAL_CONNECTION_WINDOW_SIZE as usize;
         g.conn_recv_consumed = (H2_INITIAL_CONNECTION_WINDOW_SIZE as usize) / 2;
         g.recv_streams.push(H2RecvStreamEntry {
@@ -1580,7 +1575,7 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     }
     assert!(handle_h2_data_frame(1, 0, b"ab", 1, &sh).is_ok());
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = sh.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = sh.lock();
         g.recv_streams.clear();
         g.recv_streams.push(H2RecvStreamEntry {
             stream_id: 1,
@@ -1661,7 +1656,7 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     );
     assert!(try_collect_h2_body_fast(&sh, 99, &cfg, None, true, &mut body).is_none());
     {
-        let mut g: MutexGuard<'_, H2ConnShared> = sh.lock().unwrap();
+        let mut g: H2ConnLockGuard<'_> = sh.lock();
         g.recv_streams.clear();
         g.recv_streams.push(H2RecvStreamEntry {
             stream_id: 77,
@@ -1700,45 +1695,37 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
             .await
             .is_ok()
     );
-    let closed_sh: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
-    closed_sh.lock().unwrap().mark_closed();
+    let closed_sh: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    closed_sh.lock().mark_closed();
     assert!(
         collect_h2_body_with_timer(&closed_sh, 1, &cfg, Some(5), true, &mut body, &mut timer)
             .await
             .is_err()
     );
-    closed_sh
-        .lock()
-        .unwrap()
-        .recv_streams
-        .push(H2RecvStreamEntry {
-            stream_id: 11,
-            body: Vec::new(),
-            end_stream: false,
-            reset: false,
-            recv_window: 1024,
-            recv_consumed: 0,
-            waker: None,
-        });
+    closed_sh.lock().recv_streams.push(H2RecvStreamEntry {
+        stream_id: 11,
+        body: Vec::new(),
+        end_stream: false,
+        reset: false,
+        recv_window: 1024,
+        recv_consumed: 0,
+        waker: None,
+    });
     assert!(
         collect_h2_body_with_timer(&closed_sh, 11, &cfg, None, false, &mut body, &mut timer)
             .await
             .is_err()
     );
-    let drain_err_sh: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
-    drain_err_sh
-        .lock()
-        .unwrap()
-        .recv_streams
-        .push(H2RecvStreamEntry {
-            stream_id: 13,
-            body: b"123456".to_vec(),
-            end_stream: false,
-            reset: false,
-            recv_window: 1024,
-            recv_consumed: 0,
-            waker: None,
-        });
+    let drain_err_sh: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    drain_err_sh.lock().recv_streams.push(H2RecvStreamEntry {
+        stream_id: 13,
+        body: b"123456".to_vec(),
+        end_stream: false,
+        reset: false,
+        recv_window: 1024,
+        recv_consumed: 0,
+        waker: None,
+    });
     assert!(
         collect_h2_body_with_timer(
             &drain_err_sh,
@@ -1752,20 +1739,16 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
         .await
         .is_err()
     );
-    let reset_sh: Arc<Mutex<H2ConnShared>> = Arc::new(Mutex::new(H2ConnShared::new(65_536)));
-    reset_sh
-        .lock()
-        .unwrap()
-        .recv_streams
-        .push(H2RecvStreamEntry {
-            stream_id: 3,
-            body: Vec::new(),
-            end_stream: false,
-            reset: true,
-            recv_window: 1024,
-            recv_consumed: 0,
-            waker: None,
-        });
+    let reset_sh: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    reset_sh.lock().recv_streams.push(H2RecvStreamEntry {
+        stream_id: 3,
+        body: Vec::new(),
+        end_stream: false,
+        reset: true,
+        recv_window: 1024,
+        recv_consumed: 0,
+        waker: None,
+    });
     assert!(
         collect_h2_body_with_timer(&reset_sh, 3, &cfg, None, false, &mut body, &mut timer)
             .await
@@ -2155,12 +2138,7 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     );
     let (_sh_tx_wk, sh_rx_wk): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
     let conn_wk: H2Connection<MockH2Io> = handshake_h2(mio_woke, &cfg).await.unwrap();
-    conn_wk
-        .shared
-        .lock()
-        .unwrap()
-        .conn_send_waiters
-        .push(waker.clone());
+    conn_wk.shared.lock().conn_send_waiters.push(waker.clone());
     serve_h2_connection(
         build_env(srv.clone(), cfg),
         dummy_peers(),
@@ -2183,26 +2161,16 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     );
     let (_sh_tx_wp, sh_rx_wp): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
     let conn_wp: H2Connection<MockH2Io> = handshake_h2(mio_woke_post, &cfg).await.unwrap();
-    conn_wp
-        .shared
-        .lock()
-        .unwrap()
-        .conn_send_waiters
-        .push(waker.clone());
-    conn_wp
-        .shared
-        .lock()
-        .unwrap()
-        .recv_streams
-        .push(H2RecvStreamEntry {
-            stream_id: 99,
-            body: Vec::new(),
-            end_stream: false,
-            reset: false,
-            recv_window: 1024,
-            recv_consumed: 0,
-            waker: None,
-        });
+    conn_wp.shared.lock().conn_send_waiters.push(waker.clone());
+    conn_wp.shared.lock().recv_streams.push(H2RecvStreamEntry {
+        stream_id: 99,
+        body: Vec::new(),
+        end_stream: false,
+        reset: false,
+        recv_window: 1024,
+        recv_consumed: 0,
+        waker: None,
+    });
     serve_h2_connection(
         build_env(srv.clone(), cfg),
         dummy_peers(),
@@ -2452,4 +2420,293 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     let mut drain_go: Vec<u8> = Vec::new();
     let _: Result<usize, io::Error> = cl_go.read_to_end(&mut drain_go).await;
     let _: bool = go_srv.await.is_ok();
+}
+
+#[test]
+fn h2_conn_cell_ownership_and_fast_templates_cover_all_paths() {
+    let cell: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    {
+        let mut owner: H2ConnOwnerGuard<'_> = cell.acquire_owner();
+        owner.get_mut().out_buf.clear();
+        {
+            let guard: H2ConnLockGuard<'_> = cell.lock();
+            assert!(!guard.closed);
+        }
+        let cell_bg: Arc<H2ConnCell> = Arc::clone(&cell);
+        let started: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let started_bg: Arc<AtomicBool> = Arc::clone(&started);
+        let handle: thread::JoinHandle<()> = thread::spawn(move || {
+            started_bg.store(true, sync::atomic::Ordering::Release);
+            let _bg_owner: H2ConnOwnerGuard<'_> = cell_bg.acquire_owner();
+        });
+        while !started.load(sync::atomic::Ordering::Acquire) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(5));
+        drop(owner);
+        handle.join().unwrap();
+    }
+    {
+        let _owner2: H2ConnOwnerGuard<'_> = cell.acquire_owner();
+        let cell_bg2: Arc<H2ConnCell> = Arc::clone(&cell);
+        let started2: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let started_bg2: Arc<AtomicBool> = Arc::clone(&started2);
+        let handle2: thread::JoinHandle<()> = thread::spawn(move || {
+            started_bg2.store(true, sync::atomic::Ordering::Release);
+            let mut g: H2ConnLockGuard<'_> = cell_bg2.lock();
+            g.out_buf.push(0xAA);
+        });
+        while !started2.load(sync::atomic::Ordering::Acquire) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(5));
+        drop(_owner2);
+        handle2.join().unwrap();
+        assert_eq!(cell.lock().out_buf.last().copied(), Some(0xAA));
+    }
+    let mut r_empty: Response = Response::default();
+    assert_eq!(
+        match_fast_h2_200_ct(&r_empty, false),
+        Some((HPACK_FIELD_CT_HTML_UTF8, H2_STATIC_200_ZERO_HTML))
+    );
+    assert!(match_fast_h2_200_ct(&r_empty, true).is_none());
+    r_empty.set_status_code(404);
+    assert!(match_fast_h2_200_ct(&r_empty, false).is_none());
+    for (ct, expected) in [
+        (
+            "text/html; charset=utf-8",
+            (HPACK_FIELD_CT_HTML_UTF8, H2_STATIC_200_ZERO_HTML),
+        ),
+        (
+            "text/plain",
+            (HPACK_FIELD_CT_PLAIN, H2_STATIC_200_ZERO_PLAIN),
+        ),
+        (
+            "text/plain;charset=utf-8",
+            (HPACK_FIELD_CT_PLAIN_UTF8, H2_STATIC_200_ZERO_PLAIN_UTF8),
+        ),
+        (
+            "application/json",
+            (HPACK_FIELD_CT_JSON, H2_STATIC_200_ZERO_JSON),
+        ),
+    ] {
+        let mut resp: Response = Response::default();
+        resp.set_header(CONTENT_TYPE, ct);
+        assert_eq!(match_fast_h2_200_ct(&resp, false), Some(expected));
+    }
+    let mut resp_other_ct: Response = Response::default();
+    resp_other_ct.set_header(CONTENT_TYPE, "application/xml");
+    assert!(match_fast_h2_200_ct(&resp_other_ct, false).is_none());
+    let mut resp_other_hdr: Response = Response::default();
+    resp_other_hdr.set_header("x-other-hdr", "1");
+    assert!(match_fast_h2_200_ct(&resp_other_hdr, false).is_none());
+    let mut resp_two_hdr: Response = Response::default();
+    resp_two_hdr.set_header(CONTENT_TYPE, "text/plain");
+    resp_two_hdr.set_header("x-second", "2");
+    assert!(match_fast_h2_200_ct(&resp_two_hdr, false).is_none());
+    let mut resp_multi_ct: Response = Response::default();
+    resp_multi_ct.add_header(CONTENT_TYPE, "text/plain");
+    resp_multi_ct.add_header(CONTENT_TYPE, "application/json");
+    assert!(match_fast_h2_200_ct(&resp_multi_ct, false).is_none());
+    let mut resp_bad_len: Response = Response::default();
+    resp_bad_len.set_header("x-12-char-nm", "val");
+    assert!(match_fast_h2_200_ct(&resp_bad_len, false).is_none());
+    let fast_cell: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    fn make_state(cell: &Arc<H2ConnCell>, is_head: bool) -> H2DirectState {
+        H2DirectState {
+            conn: Arc::clone(cell),
+            stream_id: 1,
+            pending_head: Vec::new(),
+            pending_body: Vec::new(),
+            pending_body_offset: 0,
+            hpack_scratch: Vec::new(),
+            head_sent: false,
+            suppress_body: is_head,
+            is_head,
+            announced_len: None,
+            body_len: 0,
+            finished: false,
+            failed: false,
+            direct_inflight: false,
+            registered_send: false,
+        }
+    }
+    let mut st_zero: H2DirectState = make_state(&fast_cell, false);
+    assert_eq!(
+        st_zero.try_emit_fast_200_frames(
+            0,
+            &[],
+            HPACK_FIELD_CT_JSON,
+            Some(H2_STATIC_200_ZERO_JSON),
+            &[],
+        ),
+        Some(0)
+    );
+    let mut st_head: H2DirectState = make_state(&fast_cell, true);
+    assert_eq!(
+        st_head.try_emit_fast_200_frames(4, b"4", HPACK_FIELD_CT_PLAIN, None, b"abcd"),
+        Some(4)
+    );
+    let mut st_partial: H2DirectState = make_state(&fast_cell, false);
+    assert!(
+        st_partial
+            .try_emit_fast_200_frames(5, b"5", HPACK_FIELD_CT_HTML_UTF8, None, b"hi")
+            .is_none()
+    );
+    fast_cell.lock().peer_max_frame_size = 2;
+    let mut st_big: H2DirectState = make_state(&fast_cell, false);
+    assert!(
+        st_big
+            .try_emit_fast_200_frames(4, b"4", HPACK_FIELD_CT_HTML_UTF8, None, b"abcd")
+            .is_none()
+    );
+    fast_cell.lock().peer_max_frame_size = 16_384;
+    fast_cell.lock().conn_send_window = 2;
+    assert!(
+        st_big
+            .try_emit_fast_200_frames(4, b"4", HPACK_FIELD_CT_HTML_UTF8, None, b"abcd")
+            .is_none()
+    );
+    fast_cell.lock().conn_send_window = 65_535;
+    fast_cell.lock().peer_initial_window_size = 2;
+    assert!(
+        st_big
+            .try_emit_fast_200_frames(4, b"4", HPACK_FIELD_CT_HTML_UTF8, None, b"abcd")
+            .is_none()
+    );
+    fast_cell.lock().peer_initial_window_size = 65_535;
+    {
+        let mut g: H2ConnLockGuard<'_> = fast_cell.lock();
+        g.out_buf = vec![0u8; H2_MAX_SEND_BUFFER_SIZE];
+        g.out_pos = 0;
+    }
+    assert!(
+        st_big
+            .try_emit_fast_200_frames(4, b"4", HPACK_FIELD_CT_HTML_UTF8, None, b"abcd")
+            .is_none()
+    );
+    fast_cell.lock().out_buf.clear();
+    fast_cell.lock().closed = true;
+    assert!(
+        st_big
+            .try_emit_fast_200_frames(0, b"0", HPACK_FIELD_CT_HTML_UTF8, None, b"")
+            .is_none()
+    );
+    let mut body_nonempty: Vec<u8> = b"ab".to_vec();
+    let mut src_extra: Vec<u8> = b"cd".to_vec();
+    assert!(drain_h2_body_bytes(1024, Some(4), &mut body_nonempty, &mut src_extra).is_ok());
+    assert_eq!(body_nonempty, b"abcd");
+    assert!(src_extra.is_empty());
+    let mut st_reinit: H2DirectState = make_state(&fast_cell, false);
+    st_reinit.pending_head.push(1);
+    st_reinit.pending_body.push(2);
+    st_reinit.hpack_scratch.push(3);
+    st_reinit.reinit(&fast_cell, 3, false);
+    assert!(st_reinit.pending_head.is_empty());
+    assert!(st_reinit.pending_body.is_empty());
+    assert!(st_reinit.hpack_scratch.is_empty());
+    st_reinit.pending_head.push(1);
+    st_reinit.pending_body.push(2);
+    st_reinit.hpack_scratch.push(3);
+    st_reinit.finished = true;
+    st_reinit.release();
+    assert!(st_reinit.pending_head.is_empty());
+    assert!(st_reinit.pending_body.is_empty());
+    assert!(st_reinit.hpack_scratch.is_empty());
+    let waker: Waker = Waker::noop().clone();
+    let mut cx: task::Context<'_> = task::Context::from_waker(&waker);
+    let peers: StreamPeers = dummy_peers();
+    let open_cell: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    fn make_tr(
+        peers: StreamPeers,
+        cell: &Arc<H2ConnCell>,
+        sid: u32,
+        is_head: bool,
+    ) -> H2DirectTransport {
+        H2DirectTransport::new(
+            peers,
+            H2DirectState {
+                conn: Arc::clone(cell),
+                stream_id: sid,
+                pending_head: Vec::new(),
+                pending_body: Vec::new(),
+                pending_body_offset: 0,
+                hpack_scratch: Vec::new(),
+                head_sent: false,
+                suppress_body: is_head,
+                is_head,
+                announced_len: None,
+                body_len: 0,
+                finished: false,
+                failed: false,
+                direct_inflight: false,
+                registered_send: false,
+            },
+        )
+    }
+    let mut tr_zero: H2DirectTransport = make_tr(peers, &open_cell, 1, false);
+    let mut resp_zero: Response = Response::default();
+    assert!(matches!(
+        Pin::new(&mut tr_zero).poll_write_response(&mut cx, &mut resp_zero, false),
+        Some(Poll::Ready(Ok(())))
+    ));
+    let mut tr_head_call: H2DirectTransport = make_tr(peers, &open_cell, 3, true);
+    let mut resp_head_call: Response = Response::default();
+    resp_head_call.set_body(b"ignored".as_slice());
+    assert!(matches!(
+        Pin::new(&mut tr_head_call).poll_write_response(&mut cx, &mut resp_head_call, true),
+        Some(Poll::Ready(Ok(())))
+    ));
+    let mut tr_grpc_wire: H2DirectTransport = make_tr(peers, &open_cell, 5, false);
+    let grpc_wire: Vec<u8> = [
+        FAST_PROTOCOL_H2_GRPC_PREFIX,
+        b"0",
+        FAST_PROTOCOL_GRPC_SUFFIX,
+    ]
+    .concat();
+    assert!(try_parse_fast_h2_200_wire(&grpc_wire).is_some());
+    assert!(matches!(
+        Pin::new(&mut tr_grpc_wire).poll_write(&mut cx, &grpc_wire),
+        Poll::Ready(Ok(n)) if n == grpc_wire.len()
+    ));
+    let mut tr_html_zero_wire: H2DirectTransport = make_tr(peers, &open_cell, 7, false);
+    let html_zero_wire: Vec<u8> = [
+        FAST_PROTOCOL_H2_200_PREFIX,
+        b"0",
+        FAST_PROTOCOL_DEFAULT_SUFFIX,
+    ]
+    .concat();
+    assert!(try_parse_fast_h2_200_wire(&html_zero_wire).is_some());
+    assert!(matches!(
+        Pin::new(&mut tr_html_zero_wire).poll_write(&mut cx, &html_zero_wire),
+        Poll::Ready(Ok(n)) if n == html_zero_wire.len()
+    ));
+    let mut tr_partial_wire: H2DirectTransport = make_tr(peers, &open_cell, 11, false);
+    let partial_wire: Vec<u8> = [
+        FAST_PROTOCOL_H2_200_PREFIX,
+        b"5",
+        FAST_PROTOCOL_DEFAULT_SUFFIX,
+        b"hi",
+    ]
+    .concat();
+    assert!(try_parse_fast_h2_200_wire(&partial_wire).is_some());
+    assert!(matches!(
+        Pin::new(&mut tr_partial_wire).poll_write(&mut cx, &partial_wire),
+        Poll::Ready(Ok(n)) if n == partial_wire.len()
+    ));
+    let closed_cell: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    closed_cell.lock().closed = true;
+    let mut tr_closed_wire: H2DirectTransport = make_tr(peers, &closed_cell, 9, false);
+    let html_wire: Vec<u8> = [
+        FAST_PROTOCOL_H2_200_PREFIX,
+        b"2",
+        FAST_PROTOCOL_DEFAULT_SUFFIX,
+        b"ok",
+    ]
+    .concat();
+    assert!(try_parse_fast_h2_200_wire(&html_wire).is_some());
+    assert!(matches!(
+        Pin::new(&mut tr_closed_wire).poll_write(&mut cx, &html_wire),
+        Poll::Ready(Err(_))
+    ));
 }

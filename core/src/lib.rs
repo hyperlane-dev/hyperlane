@@ -43,7 +43,7 @@ pub(crate) use {listener::*, protocol::*, route::FastAsciiClass, tls::*};
 
 use std::{
     any::Any,
-    cell::{RefCell, RefMut},
+    cell::{RefCell, RefMut, UnsafeCell},
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     error::Error,
@@ -55,12 +55,13 @@ use std::{
     mem::{self, ManuallyDrop, MaybeUninit},
     net::{self, SocketAddr},
     num::ParseIntError,
+    ops::{Deref, DerefMut},
     panic::AssertUnwindSafe,
     pin::{Pin, pin},
     ptr,
     str::{Split, SplitWhitespace, Utf8Error, from_utf8, from_utf8_unchecked},
     sync::{
-        self, Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
+        self, Arc, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize},
     },
     task::{self, Poll, Waker},
@@ -158,6 +159,7 @@ use {
         net::{IpAddr, UdpSocket},
         path::PathBuf,
         process,
+        sync::{Mutex, MutexGuard},
     },
     tokio::{
         io::{DuplexStream, duplex},

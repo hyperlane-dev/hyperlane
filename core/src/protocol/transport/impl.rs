@@ -193,6 +193,83 @@ where
         }
     }
 
+    /// Outlined slow path for TLS writes exceeding [`TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP`] or `close_notify`.
+    ///
+    /// Keeping the larger 576-byte stack buffer and pool fallback out of [`Self::poll_encrypt_and_write_inner`]
+    /// shrinks the hot `<= 192 B` TLS write stack frame to 256 bytes for better L1 cache residency.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut T` - Underlying async stream.
+    /// - `&mut task::Context<'_>` - Current task context.
+    /// - `&mut WriteTraffic<'_, ServerConnectionData>` - Active rustls encryption state.
+    /// - `&[u8]` - Plaintext chunk (`<= TLS_MAX_PLAINTEXT_CHUNK`).
+    /// - `bool` - Whether to emit close notification instead of application data.
+    /// - `(&mut Vec<u8>, &mut usize, &mut usize, &mut bool)` - Outgoing ciphertext buffer, read cursor, valid length, and write-closed flag.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<Poll<usize>>` - Accepted plaintext byte count, or I/O error.
+    #[inline(never)]
+    fn encrypt_and_write_large_or_close(
+        tcp: &mut T,
+        context: &mut task::Context<'_>,
+        wt: &mut WriteTraffic<'_, ServerConnectionData>,
+        chunk: &[u8],
+        close_notify: bool,
+        out_state: (&mut Vec<u8>, &mut usize, &mut usize, &mut bool),
+    ) -> io::Result<Poll<usize>> {
+        let (out_buf, out_pos, out_len, write_closed): (
+            &mut Vec<u8>,
+            &mut usize,
+            &mut usize,
+            &mut bool,
+        ) = out_state;
+        if !close_notify && chunk.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP {
+            let mut stack_out: [u8; TLS_STACK_WRITE_BUF_SIZE] = [0; TLS_STACK_WRITE_BUF_SIZE];
+            let encrypted_len: usize = wt
+                .encrypt(chunk, &mut stack_out)
+                .map_err(io::Error::other)?;
+            return Self::write_encrypted_stack_slice(
+                tcp,
+                context,
+                out_buf,
+                out_pos,
+                out_len,
+                &stack_out[..encrypted_len],
+                chunk.len(),
+            );
+        }
+        *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
+        let encrypted_len: usize = Self::encrypt_tls_record_into(
+            wt,
+            chunk,
+            close_notify,
+            out_buf,
+            *out_len,
+            TLS_MAX_OUTGOING_BUFFER,
+        )?;
+        *out_len += encrypted_len;
+        *write_closed = close_notify;
+        match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
+            Poll::Ready(Ok(0)) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                TLS_TRANSMIT_WRITE_ZERO,
+            )),
+            Poll::Ready(Ok(written)) => {
+                *out_pos += written;
+                if *out_pos >= *out_len {
+                    *out_pos = 0;
+                    *out_len = 0;
+                    return_tls_buffer(mem::take(out_buf));
+                }
+                Ok(Poll::Ready(chunk.len()))
+            }
+            Poll::Pending => Ok(Poll::Ready(chunk.len())),
+            Poll::Ready(Err(error)) => Err(error),
+        }
+    }
+
     /// Inner error-propagating implementation of [`Self::poll_encrypt_and_write`].
     ///
     /// # Arguments
@@ -258,52 +335,14 @@ where
                             chunk.len(),
                         );
                     }
-                    if !close_notify && chunk.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP {
-                        let mut stack_out: [u8; TLS_STACK_WRITE_BUF_SIZE] =
-                            [0; TLS_STACK_WRITE_BUF_SIZE];
-                        let encrypted_len: usize = wt
-                            .encrypt(chunk, &mut stack_out)
-                            .map_err(io::Error::other)?;
-                        return Self::write_encrypted_stack_slice(
-                            tcp,
-                            context,
-                            out_buf,
-                            out_pos,
-                            out_len,
-                            &stack_out[..encrypted_len],
-                            chunk.len(),
-                        );
-                    }
-                    *out_buf = take_tls_buffer(TLS_RECORD_BUFFER_SIZE);
-                    let encrypted_len: usize = Self::encrypt_tls_record_into(
+                    return Self::encrypt_and_write_large_or_close(
+                        tcp,
+                        context,
                         &mut wt,
                         chunk,
                         close_notify,
-                        out_buf,
-                        *out_len,
-                        TLS_MAX_OUTGOING_BUFFER,
-                    )?;
-                    *out_len += encrypted_len;
-                    *write_closed = close_notify;
-                    match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
-                        Poll::Ready(Ok(0)) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                TLS_TRANSMIT_WRITE_ZERO,
-                            ));
-                        }
-                        Poll::Ready(Ok(written)) => {
-                            *out_pos += written;
-                            if *out_pos >= *out_len {
-                                *out_pos = 0;
-                                *out_len = 0;
-                                return_tls_buffer(mem::take(out_buf));
-                            }
-                            return Ok(Poll::Ready(chunk.len()));
-                        }
-                        Poll::Pending => return Ok(Poll::Ready(chunk.len())),
-                        Poll::Ready(Err(error)) => return Err(error),
-                    }
+                        (out_buf, out_pos, out_len, write_closed),
+                    );
                 }
                 ConnectionState::EncodeTlsData(enc) => {
                     encode_tls_data_into(enc, out_buf, out_len, TLS_MAX_OUTGOING_BUFFER)?;

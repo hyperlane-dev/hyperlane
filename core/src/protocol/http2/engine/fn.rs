@@ -1,5 +1,15 @@
 use super::*;
 
+/// Returns a unique non-zero identifier for the current OS thread using its TLS address.
+///
+/// # Returns
+///
+/// - `usize` - Non-zero per-thread tag used by [`H2ConnCell`] fast-path ownership checks.
+#[inline(always)]
+pub(crate) fn current_h2_thread_tag() -> usize {
+    H2_THREAD_TAG.with(|tag: &u8| RawAddr::addr_from_ref(tag))
+}
+
 /// Computes the advertised `SETTINGS_MAX_HEADER_LIST_SIZE` from [`RequestConfig`].
 ///
 /// # Arguments
@@ -53,14 +63,13 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let max_header_list_size: u32 = compute_max_header_list_size(request_config);
-    let shared: Arc<Mutex<H2ConnShared>> =
-        Arc::new(Mutex::new(H2ConnShared::new(max_header_list_size)));
+    let shared: Arc<H2ConnCell> =
+        Arc::new(H2ConnCell::new(H2ConnShared::new(max_header_list_size)));
     let mut read_buf: Vec<u8> = vec![0u8; H2_READ_BUF_CAP];
     let mut read_len: usize = 0;
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<Result<(), String>> {
         {
-            let mut guard: MutexGuard<'_, H2ConnShared> =
-                shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard: H2ConnLockGuard<'_> = shared.lock();
             while guard.out_pos < guard.out_buf.len() {
                 let start: usize = guard.out_pos;
                 match Pin::new(&mut io).poll_write(cx, &guard.out_buf[start..]) {
@@ -209,28 +218,26 @@ pub(crate) fn take_h2_slot(
     })
 }
 
-/// Flushes coalesced outbound frames in `shared.out_buf` to `io`, returning `(had_error, woke_waiters, out_empty)`.
+/// Flushes coalesced outbound frames in `shared.out_buf` to `io` with an already-exclusive reference.
 ///
 /// # Arguments
 ///
 /// - `&mut T` - Underlying async stream.
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared connection outbound buffer state.
+/// - `&mut H2ConnShared` - Exclusive mutable connection outbound buffer state.
 /// - `&mut task::Context<'_>` - Current poll task context.
 ///
 /// # Returns
 ///
 /// - `(bool, bool, bool)` - `(io_error_occurred, waiters_were_woken, out_buf_is_empty)`.
 #[inline(always)]
-pub(crate) fn poll_flush_h2_out<T>(
+pub(crate) fn poll_flush_h2_out_mut<T>(
     io: &mut T,
-    shared: &Arc<Mutex<H2ConnShared>>,
+    guard: &mut H2ConnShared,
     cx: &mut task::Context<'_>,
 ) -> (bool, bool, bool)
 where
     T: AsyncWrite + Unpin,
 {
-    let mut guard: MutexGuard<'_, H2ConnShared> =
-        shared.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.out_pos >= guard.out_buf.len() {
         return (false, false, true);
     }
@@ -271,21 +278,46 @@ where
     (false, false, false)
 }
 
-/// Applies a validated client `SETTINGS` frame payload to `shared` and queues `SETTINGS ACK`.
+/// Flushes coalesced outbound frames in `shared.out_buf` to `io`, returning `(had_error, woke_waiters, out_empty)`.
+///
+/// # Arguments
+///
+/// - `&mut T` - Underlying async stream.
+/// - `&Arc<H2ConnCell>` - Shared connection outbound buffer state.
+/// - `&mut task::Context<'_>` - Current poll task context.
+///
+/// # Returns
+///
+/// - `(bool, bool, bool)` - `(io_error_occurred, waiters_were_woken, out_buf_is_empty)`.
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn poll_flush_h2_out<T>(
+    io: &mut T,
+    shared: &Arc<H2ConnCell>,
+    cx: &mut task::Context<'_>,
+) -> (bool, bool, bool)
+where
+    T: AsyncWrite + Unpin,
+{
+    let mut guard: H2ConnLockGuard<'_> = shared.lock();
+    poll_flush_h2_out_mut(io, &mut guard, cx)
+}
+
+/// Applies a validated client `SETTINGS` frame payload to `guard` and queues `SETTINGS ACK`.
 ///
 /// # Arguments
 ///
 /// - `&[u8]` - `SETTINGS` payload bytes.
 /// - `u8` - Frame flags byte.
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+/// - `&mut H2ConnShared` - Exclusive mutable shared connection state.
 ///
 /// # Returns
 ///
 /// - `Result<(), u32>` - `Ok(())` on success, or RFC 9113 connection error code.
-pub(crate) fn handle_h2_settings_frame(
+pub(crate) fn handle_h2_settings_frame_mut(
     payload: &[u8],
     flags: u8,
-    shared: &Arc<Mutex<H2ConnShared>>,
+    guard: &mut H2ConnShared,
 ) -> Result<(), u32> {
     if (flags & H2_FLAG_ACK) != 0 {
         if !payload.is_empty() {
@@ -296,8 +328,6 @@ pub(crate) fn handle_h2_settings_frame(
     if !payload.len().is_multiple_of(6) {
         return Err(H2_ERR_FRAME_SIZE_ERROR);
     }
-    let mut guard: MutexGuard<'_, H2ConnShared> =
-        shared.lock().unwrap_or_else(PoisonError::into_inner);
     let mut idx: usize = 0;
     while idx + 6 <= payload.len() {
         let id: u16 = u16::from_be_bytes([payload[idx], payload[idx + 1]]);
@@ -340,6 +370,27 @@ pub(crate) fn handle_h2_settings_frame(
     Ok(())
 }
 
+/// Applies a validated client `SETTINGS` frame payload to `shared` and queues `SETTINGS ACK`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - `SETTINGS` payload bytes.
+/// - `u8` - Frame flags byte.
+/// - `&Arc<H2ConnCell>` - Shared connection state.
+///
+/// # Returns
+///
+/// - `Result<(), u32>` - `Ok(())` on success, or RFC 9113 connection error code.
+#[cfg(test)]
+pub(crate) fn handle_h2_settings_frame(
+    payload: &[u8],
+    flags: u8,
+    shared: &Arc<H2ConnCell>,
+) -> Result<(), u32> {
+    let mut guard: H2ConnLockGuard<'_> = shared.lock();
+    handle_h2_settings_frame_mut(payload, flags, &mut guard)
+}
+
 /// Applies a `WINDOW_UPDATE` frame to connection or stream send flow control.
 ///
 /// # Arguments
@@ -347,24 +398,22 @@ pub(crate) fn handle_h2_settings_frame(
 /// - `u32` - Target stream identifier (`0` for connection level).
 /// - `&[u8]` - 4-byte `WINDOW_UPDATE` payload.
 /// - `u32` - Highest client stream identifier opened so far.
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+/// - `&mut H2ConnShared` - Exclusive mutable shared connection state.
 ///
 /// # Returns
 ///
 /// - `Result<(), u32>` - `Ok(())` on success, or RFC 9113 connection error code.
-pub(crate) fn handle_h2_window_update(
+pub(crate) fn handle_h2_window_update_mut(
     stream_id: u32,
     payload: &[u8],
     last_peer_stream_id: u32,
-    shared: &Arc<Mutex<H2ConnShared>>,
+    guard: &mut H2ConnShared,
 ) -> Result<(), u32> {
     if payload.len() != 4 {
         return Err(H2_ERR_FRAME_SIZE_ERROR);
     }
     let inc: u32 =
         u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7FFF_FFFF;
-    let mut guard: MutexGuard<'_, H2ConnShared> =
-        shared.lock().unwrap_or_else(PoisonError::into_inner);
     if stream_id == 0 {
         if inc == 0 {
             return Err(H2_ERR_PROTOCOL_ERROR);
@@ -404,6 +453,29 @@ pub(crate) fn handle_h2_window_update(
     Ok(())
 }
 
+/// Applies a `WINDOW_UPDATE` frame to connection or stream send flow control.
+///
+/// # Arguments
+///
+/// - `u32` - Target stream identifier (`0` for connection level).
+/// - `&[u8]` - 4-byte `WINDOW_UPDATE` payload.
+/// - `u32` - Highest client stream identifier opened so far.
+/// - `&Arc<H2ConnCell>` - Shared connection state.
+///
+/// # Returns
+///
+/// - `Result<(), u32>` - `Ok(())` on success, or RFC 9113 connection error code.
+#[cfg(test)]
+pub(crate) fn handle_h2_window_update(
+    stream_id: u32,
+    payload: &[u8],
+    last_peer_stream_id: u32,
+    shared: &Arc<H2ConnCell>,
+) -> Result<(), u32> {
+    let mut guard: H2ConnLockGuard<'_> = shared.lock();
+    handle_h2_window_update_mut(stream_id, payload, last_peer_stream_id, &mut guard)
+}
+
 /// Processes an incoming `DATA` frame, updating connection/stream receive windows and buffering body bytes.
 ///
 /// # Arguments
@@ -412,17 +484,17 @@ pub(crate) fn handle_h2_window_update(
 /// - `u8` - Frame flags byte.
 /// - `&[u8]` - Raw frame payload bytes (including optional padding).
 /// - `u32` - Highest opened client stream identifier.
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+/// - `&mut H2ConnShared` - Exclusive mutable shared connection state.
 ///
 /// # Returns
 ///
 /// - `Result<(), u32>` - `Ok(())` on success, or RFC 9113 connection error code.
-pub(crate) fn handle_h2_data_frame(
+pub(crate) fn handle_h2_data_frame_mut(
     stream_id: u32,
     flags: u8,
     payload: &[u8],
     last_peer_stream_id: u32,
-    shared: &Arc<Mutex<H2ConnShared>>,
+    guard: &mut H2ConnShared,
 ) -> Result<(), u32> {
     if stream_id == 0 || stream_id > last_peer_stream_id {
         return Err(H2_ERR_PROTOCOL_ERROR);
@@ -441,8 +513,6 @@ pub(crate) fn handle_h2_data_frame(
     };
     let wire_len: usize = payload.len();
     let end_stream: bool = (flags & H2_FLAG_END_STREAM) != 0;
-    let mut guard: MutexGuard<'_, H2ConnShared> =
-        shared.lock().unwrap_or_else(PoisonError::into_inner);
     if wire_len > guard.conn_recv_window {
         return Err(H2_ERR_FLOW_CONTROL_ERROR);
     }
@@ -487,6 +557,31 @@ pub(crate) fn handle_h2_data_frame(
         guard.write_window_update(stream_id, inc);
     }
     Ok(())
+}
+
+/// Processes an incoming `DATA` frame, updating connection/stream receive windows and buffering body bytes.
+///
+/// # Arguments
+///
+/// - `u32` - Stream identifier.
+/// - `u8` - Frame flags byte.
+/// - `&[u8]` - Raw frame payload bytes (including optional padding).
+/// - `u32` - Highest opened client stream identifier.
+/// - `&Arc<H2ConnCell>` - Shared connection state.
+///
+/// # Returns
+///
+/// - `Result<(), u32>` - `Ok(())` on success, or RFC 9113 connection error code.
+#[cfg(test)]
+pub(crate) fn handle_h2_data_frame(
+    stream_id: u32,
+    flags: u8,
+    payload: &[u8],
+    last_peer_stream_id: u32,
+    shared: &Arc<H2ConnCell>,
+) -> Result<(), u32> {
+    let mut guard: H2ConnLockGuard<'_> = shared.lock();
+    handle_h2_data_frame_mut(stream_id, flags, payload, last_peer_stream_id, &mut guard)
 }
 
 /// Extracts the HPACK header fragment slice from a `HEADERS` frame payload, stripping padding and priority.
@@ -588,13 +683,13 @@ pub(crate) async fn serve_h2_connection<T>(
         [const { None }; H2_CONN_CACHED_SLOTS];
     let mut cached_len: usize = 0;
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
-    let conn_shared: &Arc<Mutex<H2ConnShared>> = &conn.shared;
+    let conn_shared: &Arc<H2ConnCell> = &conn.shared;
     let mut out_empty: bool = {
-        let guard: MutexGuard<'_, H2ConnShared> =
-            conn_shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard: H2ConnLockGuard<'_> = conn_shared.lock();
         guard.out_pos >= guard.out_buf.len()
     };
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
+        let mut owner_guard: H2ConnOwnerGuard<'_> = conn_shared.acquire_owner();
         let mut shutdown_checked: bool = false;
         let mut ticks: usize = 0;
         loop {
@@ -603,15 +698,15 @@ pub(crate) async fn serve_h2_connection<T>(
                 shutdown_checked = true;
                 if shutdown_fut.as_mut().poll(cx).is_ready() {
                     conn.goaway_sent = true;
-                    let mut guard: MutexGuard<'_, H2ConnShared> =
-                        conn_shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.write_goaway(conn.last_peer_stream_id, H2_ERR_NO_ERROR);
+                    owner_guard
+                        .get_mut()
+                        .write_goaway(conn.last_peer_stream_id, H2_ERR_NO_ERROR);
                     out_empty = false;
                 }
             }
             if !out_empty {
                 let (write_err, woke_pre, now_empty): (bool, bool, bool) =
-                    poll_flush_h2_out(&mut conn.io, conn_shared, cx);
+                    poll_flush_h2_out_mut(&mut conn.io, owner_guard.get_mut(), cx);
                 if write_err {
                     return Poll::Ready(());
                 }
@@ -635,9 +730,7 @@ pub(crate) async fn serve_h2_connection<T>(
                         let n: usize = buf.filled().len();
                         if n == 0 {
                             conn.peer_eof = true;
-                            let mut guard: MutexGuard<'_, H2ConnShared> =
-                                conn.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            for recv in guard.recv_streams.iter_mut() {
+                            for recv in owner_guard.get_mut().recv_streams.iter_mut() {
                                 recv.reset = true;
                                 if let Some(waker) = recv.waker.take() {
                                     waker.wake();
@@ -649,10 +742,7 @@ pub(crate) async fn serve_h2_connection<T>(
                         }
                     }
                     Poll::Ready(Err(_)) => {
-                        conn.shared
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .mark_closed();
+                        owner_guard.get_mut().mark_closed();
                         return Poll::Ready(());
                     }
                     Poll::Pending => {}
@@ -676,9 +766,8 @@ pub(crate) async fn serve_h2_connection<T>(
                     conn.read_buf[hdr_pos + 8],
                 ]) & 0x7FFF_FFFF;
                 if frame_len > H2_MAX_FRAME_SIZE as usize {
-                    conn.shared
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    owner_guard
+                        .get_mut()
                         .write_goaway(conn.last_peer_stream_id, H2_ERR_FRAME_SIZE_ERROR);
                     conn.goaway_sent = true;
                     conn.fatal_close = true;
@@ -697,9 +786,8 @@ pub(crate) async fn serve_h2_connection<T>(
                         || stream_id != 0
                         || (flags & H2_FLAG_ACK) != 0
                     {
-                        conn.shared
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
+                        owner_guard
+                            .get_mut()
                             .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                         conn.goaway_sent = true;
                         conn.fatal_close = true;
@@ -711,9 +799,8 @@ pub(crate) async fn serve_h2_connection<T>(
                     && (frame_type != H2_FRAME_CONTINUATION
                         || stream_id != conn.expecting_continuation_stream)
                 {
-                    conn.shared
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    owner_guard
+                        .get_mut()
                         .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                     conn.goaway_sent = true;
                     conn.fatal_close = true;
@@ -722,16 +809,15 @@ pub(crate) async fn serve_h2_connection<T>(
                 let mut completed_header_block: Option<H2CompletedHeaderBlock> = None;
                 match frame_type {
                     H2_FRAME_DATA => {
-                        if let Err(err_code) = handle_h2_data_frame(
+                        if let Err(err_code) = handle_h2_data_frame_mut(
                             stream_id,
                             flags,
                             &conn.read_buf[payload_start..payload_end],
                             conn.last_peer_stream_id,
-                            &conn.shared,
+                            owner_guard.get_mut(),
                         ) {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, err_code);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
@@ -740,26 +826,22 @@ pub(crate) async fn serve_h2_connection<T>(
                     }
                     H2_FRAME_HEADERS => {
                         if stream_id == 0 || (stream_id & 1) == 0 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
                         let is_trailer: bool = if stream_id <= conn.last_peer_stream_id {
-                            let open_recv: bool = {
-                                let guard: MutexGuard<'_, H2ConnShared> =
-                                    conn.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                                guard.recv_streams.iter().any(|entry: &H2RecvStreamEntry| {
+                            let open_recv: bool = owner_guard.get_mut().recv_streams.iter().any(
+                                |entry: &H2RecvStreamEntry| {
                                     entry.stream_id == stream_id && !entry.end_stream
-                                })
-                            };
+                                },
+                            );
                             if !open_recv || (flags & H2_FLAG_END_STREAM) == 0 {
-                                conn.shared
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
+                                owner_guard
+                                    .get_mut()
                                     .write_goaway(conn.last_peer_stream_id, H2_ERR_STREAM_CLOSED);
                                 conn.goaway_sent = true;
                                 conn.fatal_close = true;
@@ -776,9 +858,8 @@ pub(crate) async fn serve_h2_connection<T>(
                         ) {
                             Ok(frag) => frag,
                             Err(err_code) => {
-                                conn.shared
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
+                                owner_guard
+                                    .get_mut()
                                     .write_goaway(conn.last_peer_stream_id, err_code);
                                 conn.goaway_sent = true;
                                 conn.fatal_close = true;
@@ -806,18 +887,16 @@ pub(crate) async fn serve_h2_connection<T>(
                     }
                     H2_FRAME_CONTINUATION => {
                         if conn.expecting_continuation_stream == 0 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
                         if conn.continuation_buf.len() + frame_len > conn.max_header_list_size {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_COMPRESSION_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
@@ -835,18 +914,16 @@ pub(crate) async fn serve_h2_connection<T>(
                     }
                     H2_FRAME_PRIORITY => {
                         if stream_id == 0 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
                         if frame_len != 5 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_FRAME_SIZE_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
@@ -859,54 +936,46 @@ pub(crate) async fn serve_h2_connection<T>(
                             conn.read_buf[payload_start + 3],
                         ]) & 0x7FFF_FFFF;
                         if dep == stream_id {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_rst_stream(stream_id, H2_ERR_PROTOCOL_ERROR);
                         }
                     }
                     H2_FRAME_RST_STREAM => {
                         if stream_id == 0 || stream_id > conn.last_peer_stream_id {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
                         if frame_len != 4 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_FRAME_SIZE_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
-                        conn.shared
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .mark_stream_reset(stream_id);
+                        owner_guard.get_mut().mark_stream_reset(stream_id);
                     }
                     H2_FRAME_SETTINGS => {
                         if stream_id != 0 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
-                        if let Err(err_code) = handle_h2_settings_frame(
+                        if let Err(err_code) = handle_h2_settings_frame_mut(
                             &conn.read_buf[payload_start..payload_end],
                             flags,
-                            &conn.shared,
+                            owner_guard.get_mut(),
                         ) {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, err_code);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
@@ -914,9 +983,8 @@ pub(crate) async fn serve_h2_connection<T>(
                         }
                     }
                     H2_FRAME_PUSH_PROMISE => {
-                        conn.shared
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
+                        owner_guard
+                            .get_mut()
                             .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                         conn.goaway_sent = true;
                         conn.fatal_close = true;
@@ -924,18 +992,16 @@ pub(crate) async fn serve_h2_connection<T>(
                     }
                     H2_FRAME_PING => {
                         if stream_id != 0 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
                         if frame_len != 8 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_FRAME_SIZE_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
@@ -952,26 +1018,21 @@ pub(crate) async fn serve_h2_connection<T>(
                                 conn.read_buf[payload_start + 6],
                                 conn.read_buf[payload_start + 7],
                             ];
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .write_ping_ack(&opaque);
+                            owner_guard.get_mut().write_ping_ack(&opaque);
                         }
                     }
                     H2_FRAME_GOAWAY => {
                         if stream_id != 0 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_PROTOCOL_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
                             break;
                         }
                         if frame_len < 8 {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, H2_ERR_FRAME_SIZE_ERROR);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
@@ -980,15 +1041,14 @@ pub(crate) async fn serve_h2_connection<T>(
                         conn.peer_goaway = true;
                     }
                     H2_FRAME_WINDOW_UPDATE => {
-                        if let Err(err_code) = handle_h2_window_update(
+                        if let Err(err_code) = handle_h2_window_update_mut(
                             stream_id,
                             &conn.read_buf[payload_start..payload_end],
                             conn.last_peer_stream_id,
-                            &conn.shared,
+                            owner_guard.get_mut(),
                         ) {
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_goaway(conn.last_peer_stream_id, err_code);
                             conn.goaway_sent = true;
                             conn.fatal_close = true;
@@ -1005,11 +1065,11 @@ pub(crate) async fn serve_h2_connection<T>(
                     if hdr_trailer {
                         match decode_hpack_trailers(block_slice, &mut conn.hpack) {
                             Ok(()) => {
-                                let mut guard: MutexGuard<'_, H2ConnShared> =
-                                    conn.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                                if let Some(entry) = guard.recv_streams.iter_mut().find(
-                                    |entry: &&mut H2RecvStreamEntry| entry.stream_id == hdr_sid,
-                                ) {
+                                if let Some(entry) =
+                                    owner_guard.get_mut().recv_streams.iter_mut().find(
+                                        |entry: &&mut H2RecvStreamEntry| entry.stream_id == hdr_sid,
+                                    )
+                                {
                                     entry.end_stream = true;
                                     if let Some(waker) = entry.waker.take() {
                                         waker.wake();
@@ -1017,20 +1077,16 @@ pub(crate) async fn serve_h2_connection<T>(
                                 }
                             }
                             Err(HpackDecodeError::Compression) => {
-                                conn.shared
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .write_goaway(
-                                        conn.last_peer_stream_id,
-                                        H2_ERR_COMPRESSION_ERROR,
-                                    );
+                                owner_guard.get_mut().write_goaway(
+                                    conn.last_peer_stream_id,
+                                    H2_ERR_COMPRESSION_ERROR,
+                                );
                                 conn.goaway_sent = true;
                                 conn.fatal_close = true;
                                 break;
                             }
                             Err(HpackDecodeError::Request(_)) => {
-                                let mut guard: MutexGuard<'_, H2ConnShared> =
-                                    conn.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                                let guard: &mut H2ConnShared = owner_guard.get_mut();
                                 guard.write_rst_stream(hdr_sid, H2_ERR_PROTOCOL_ERROR);
                                 guard.mark_stream_reset(hdr_sid);
                             }
@@ -1041,9 +1097,8 @@ pub(crate) async fn serve_h2_connection<T>(
                         if conn.goaway_sent || active_count >= H2_MAX_CONCURRENT_STREAMS as usize {
                             let _: Result<(), HpackDecodeError> =
                                 decode_hpack_trailers(block_slice, &mut conn.hpack);
-                            conn.shared
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
+                            owner_guard
+                                .get_mut()
                                 .write_rst_stream(hdr_sid, H2_ERR_REFUSED_STREAM);
                         } else {
                             conn.last_peer_stream_id = hdr_sid;
@@ -1069,23 +1124,17 @@ pub(crate) async fn serve_h2_connection<T>(
                                         &mut cached_len,
                                         req_slot,
                                     );
-                                    conn.shared
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .write_goaway(
-                                            conn.last_peer_stream_id,
-                                            H2_ERR_COMPRESSION_ERROR,
-                                        );
+                                    owner_guard.get_mut().write_goaway(
+                                        conn.last_peer_stream_id,
+                                        H2_ERR_COMPRESSION_ERROR,
+                                    );
                                     conn.goaway_sent = true;
                                     conn.fatal_close = true;
                                     break;
                                 }
                                 Ok(meta) => {
                                     if !hdr_end {
-                                        let mut guard: MutexGuard<'_, H2ConnShared> = conn
-                                            .shared
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner);
+                                        let guard: &mut H2ConnShared = owner_guard.get_mut();
                                         let body_buf: Vec<u8> = guard.take_body_buf();
                                         guard.recv_streams.push(H2RecvStreamEntry {
                                             stream_id: hdr_sid,
@@ -1224,7 +1273,7 @@ pub(crate) async fn serve_h2_connection<T>(
             let needs_flush: bool = !out_empty || polled_tasks;
             if needs_flush || conn.fatal_close {
                 let (write_err_post, woke_post, now_empty): (bool, bool, bool) =
-                    poll_flush_h2_out(&mut conn.io, conn_shared, cx);
+                    poll_flush_h2_out_mut(&mut conn.io, owner_guard.get_mut(), cx);
                 if write_err_post {
                     return Poll::Ready(());
                 }
@@ -1235,10 +1284,7 @@ pub(crate) async fn serve_h2_connection<T>(
             }
             if conn.fatal_close {
                 if out_empty {
-                    conn_shared
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .mark_closed();
+                    owner_guard.get_mut().mark_closed();
                     return Poll::Ready(());
                 }
                 return Poll::Pending;
@@ -1275,7 +1321,7 @@ pub(crate) async fn serve_h2_connection<T>(
 ///
 /// - `&ConnectionShared` - Shared server, compiled pipeline, and request limits.
 /// - `StreamPeers` - Connection socket addresses.
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared coalesced outbound buffer and flow-control state.
+/// - `&Arc<H2ConnCell>` - Shared coalesced outbound buffer and flow-control state.
 /// - `u32` - HTTP/2 stream identifier.
 /// - `bool` - Whether the client has not yet sent `END_STREAM` and body `DATA` frames follow.
 /// - `Result<H2DecodedRequestMeta, RequestError>` - Decoded request metadata or header error.
@@ -1287,7 +1333,7 @@ pub(crate) async fn serve_h2_connection<T>(
 pub(crate) async fn h2_request_task(
     shared: &ConnectionShared,
     peers: StreamPeers,
-    conn: &Arc<Mutex<H2ConnShared>>,
+    conn: &Arc<H2ConnCell>,
     stream_id: u32,
     has_body_stream: bool,
     decoded: Result<H2DecodedRequestMeta, RequestError>,
@@ -1339,9 +1385,7 @@ pub(crate) async fn h2_request_task(
             }
         };
         if let Err(error) = body_res {
-            conn.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove_recv_stream(stream_id);
+            conn.lock().remove_recv_stream(stream_id);
             slot.target.clear();
             Box::pin(h2_fail_request(
                 shared,
@@ -1390,7 +1434,7 @@ pub(crate) async fn h2_request_task(
 ///
 /// - `&ConnectionShared` - Shared server and request limits.
 /// - `StreamPeers` - Connection socket addresses.
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared HTTP/2 connection state.
+/// - `&Arc<H2ConnCell>` - Shared HTTP/2 connection state.
 /// - `u32` - HTTP/2 stream identifier.
 /// - `&mut H2ReusableSlot` - Reusable slot carrying context and stream storage.
 /// - `HttpVersion` - Real protocol version to stamp on the error context.
@@ -1399,7 +1443,7 @@ pub(crate) async fn h2_request_task(
 pub(crate) async fn h2_fail_request(
     shared: &ConnectionShared,
     peers: StreamPeers,
-    conn: &Arc<Mutex<H2ConnShared>>,
+    conn: &Arc<H2ConnCell>,
     stream_id: u32,
     slot: &mut H2ReusableSlot,
     version: HttpVersion,
@@ -1489,8 +1533,12 @@ pub(crate) fn drain_h2_body_bytes(
             HttpStatus::PayloadTooLarge,
         ));
     }
-    body.extend_from_slice(src);
-    src.clear();
+    if body.is_empty() {
+        mem::swap(body, src);
+    } else {
+        body.extend_from_slice(src);
+        src.clear();
+    }
     Ok(())
 }
 
@@ -1498,7 +1546,7 @@ pub(crate) fn drain_h2_body_bytes(
 ///
 /// # Arguments
 ///
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared HTTP/2 connection state.
+/// - `&Arc<H2ConnCell>` - Shared HTTP/2 connection state.
 /// - `u32` - HTTP/2 stream identifier.
 /// - `&RequestConfig` - Parsing limits to enforce.
 /// - `Option<usize>` - Declared `content-length`, if present.
@@ -1510,7 +1558,7 @@ pub(crate) fn drain_h2_body_bytes(
 /// - `Option<Result<(), RequestError>>` - Completed result, or `None` to fall back to async waiting.
 #[inline(always)]
 pub(crate) fn try_collect_h2_body_fast(
-    conn: &Arc<Mutex<H2ConnShared>>,
+    conn: &Arc<H2ConnCell>,
     stream_id: u32,
     request_config: &RequestConfig,
     declared: Option<usize>,
@@ -1521,8 +1569,7 @@ pub(crate) fn try_collect_h2_body_fast(
         return None;
     }
     let max_body_size: usize = request_config.get_max_body_size();
-    let mut guard: MutexGuard<'_, H2ConnShared> =
-        conn.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard: H2ConnLockGuard<'_> = conn.lock();
     let Some(pos) = guard
         .recv_streams
         .iter()
@@ -1548,7 +1595,7 @@ pub(crate) fn try_collect_h2_body_fast(
 ///
 /// # Arguments
 ///
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared HTTP/2 connection state.
+/// - `&Arc<H2ConnCell>` - Shared HTTP/2 connection state.
 /// - `u32` - HTTP/2 stream identifier.
 /// - `&RequestConfig` - Parsing limits and read timeout.
 /// - `Option<usize>` - Declared `content-length`, if present.
@@ -1560,7 +1607,7 @@ pub(crate) fn try_collect_h2_body_fast(
 ///
 /// - `Result<(), RequestError>` - `Ok(())` once the body completes, or the request failure.
 pub(crate) async fn collect_h2_body_with_timer(
-    conn: &Arc<Mutex<H2ConnShared>>,
+    conn: &Arc<H2ConnCell>,
     stream_id: u32,
     request_config: &RequestConfig,
     declared: Option<usize>,
@@ -1575,8 +1622,7 @@ pub(crate) async fn collect_h2_body_with_timer(
         body.reserve(expected.min(MAX_POOLED_BUFFER_CAPACITY));
     }
     if expect_continue {
-        let mut guard: MutexGuard<'_, H2ConnShared> =
-            conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard: H2ConnLockGuard<'_> = conn.lock();
         if guard.closed {
             return Err(RequestError::Request(H2_STREAM_RESET_BY_PEER.to_owned()));
         }
@@ -1606,7 +1652,7 @@ pub(crate) async fn collect_h2_body_with_timer(
 ///
 /// # Arguments
 ///
-/// - `&Arc<Mutex<H2ConnShared>>` - Shared HTTP/2 connection state.
+/// - `&Arc<H2ConnCell>` - Shared HTTP/2 connection state.
 /// - `u32` - HTTP/2 stream identifier.
 /// - `usize` - Maximum allowed body byte length.
 /// - `Option<usize>` - Declared `content-length`, if present.
@@ -1616,7 +1662,7 @@ pub(crate) async fn collect_h2_body_with_timer(
 ///
 /// - `Result<(), RequestError>` - `Ok(())` on `END_STREAM`, or a request error.
 async fn collect_h2_body_until_end(
-    conn: &Arc<Mutex<H2ConnShared>>,
+    conn: &Arc<H2ConnCell>,
     stream_id: u32,
     max_body_size: usize,
     declared: Option<usize>,
@@ -1624,8 +1670,7 @@ async fn collect_h2_body_until_end(
 ) -> Result<(), RequestError> {
     poll_fn(
         |cx: &mut task::Context<'_>| -> Poll<Result<(), RequestError>> {
-            let mut guard: MutexGuard<'_, H2ConnShared> =
-                conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard: H2ConnLockGuard<'_> = conn.lock();
             let Some(pos) = guard
                 .recv_streams
                 .iter()

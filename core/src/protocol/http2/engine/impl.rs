@@ -1,5 +1,186 @@
 use super::*;
 
+/// Inherent implementation of [`H2ConnCell`].
+impl H2ConnCell {
+    /// Creates a new unowned lock-free cell wrapping `shared`.
+    ///
+    /// # Arguments
+    ///
+    /// - `H2ConnShared` - Initial HTTP/2 connection shared state.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Ready lock-free HTTP/2 connection cell.
+    pub(crate) fn new(shared: H2ConnShared) -> Self {
+        Self {
+            owner_thread: AtomicUsize::new(0),
+            borrowed: UnsafeCell::new(false),
+            inner: UnsafeCell::new(shared),
+        }
+    }
+
+    /// Cold contention fallback spinning until `owner_thread` transitions from `0` to `tid`.
+    ///
+    /// Outlined so hot `acquire_owner` and `lock` call sites stay compact in L1 instruction cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Current thread tag attempting to claim ownership.
+    #[cold]
+    #[inline(never)]
+    fn acquire_owner_slow(&self, tid: usize) {
+        let Self { owner_thread, .. } = self;
+        while owner_thread
+            .compare_exchange_weak(
+                0,
+                tid,
+                sync::atomic::Ordering::Acquire,
+                sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            thread::yield_now();
+        }
+    }
+
+    /// Acquires exclusive thread ownership for the duration of one `serve_h2_connection` poll.
+    ///
+    /// # Returns
+    ///
+    /// - `H2ConnOwnerGuard<'_>` - RAII guard clearing `owner_thread` on drop.
+    #[inline(always)]
+    pub(crate) fn acquire_owner(&self) -> H2ConnOwnerGuard<'_> {
+        let Self { owner_thread, .. } = self;
+        let tid: usize = current_h2_thread_tag();
+        if owner_thread
+            .compare_exchange(
+                0,
+                tid,
+                sync::atomic::Ordering::Acquire,
+                sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            self.acquire_owner_slow(tid);
+        }
+        H2ConnOwnerGuard { cell: self }
+    }
+
+    /// Acquires mutable access to [`H2ConnShared`], bypassing atomic RMWs when already owned by this thread.
+    ///
+    /// # Returns
+    ///
+    /// - `H2ConnLockGuard<'_>` - Mutable guard over the underlying [`H2ConnShared`].
+    #[inline(always)]
+    pub(crate) fn lock(&self) -> H2ConnLockGuard<'_> {
+        let Self {
+            owner_thread,
+            borrowed,
+            ..
+        } = self;
+        let tid: usize = current_h2_thread_tag();
+        let acquired_owner: bool = if owner_thread.load(sync::atomic::Ordering::Relaxed) == tid {
+            false
+        } else {
+            self.acquire_owner_slow(tid);
+            true
+        };
+        // SAFETY: `owner_thread == tid` guarantees exclusive access by this thread; no nested
+        // guards are held across polls or user callbacks.
+        unsafe {
+            *borrowed.get() = true;
+        }
+        H2ConnLockGuard {
+            cell: self,
+            acquired_owner,
+        }
+    }
+}
+
+// SAFETY: `H2ConnCell` synchronizes exclusive thread access through `owner_thread` (`Acquire`/`Release`)
+// before any dereference of `borrowed` or `inner`.
+unsafe impl Send for H2ConnCell {}
+// SAFETY: `H2ConnCell` synchronizes exclusive thread access through `owner_thread` (`Acquire`/`Release`)
+// before any dereference of `borrowed` or `inner`.
+unsafe impl Sync for H2ConnCell {}
+
+/// Inherent implementation of [`H2ConnOwnerGuard`].
+impl H2ConnOwnerGuard<'_> {
+    /// Returns direct mutable access to [`H2ConnShared`] while no stream futures are being polled.
+    ///
+    /// # Returns
+    ///
+    /// - `&mut H2ConnShared` - Exclusive mutable reference to the shared connection state.
+    #[inline(always)]
+    pub(crate) fn get_mut(&mut self) -> &mut H2ConnShared {
+        let Self { cell } = self;
+        // SAFETY: `H2ConnOwnerGuard` holds exclusive thread ownership of `cell`, and `&mut self`
+        // prevents any overlapping borrow inside `serve_h2_connection`.
+        unsafe { &mut *cell.inner.get() }
+    }
+}
+
+/// Releases thread ownership of [`H2ConnCell`] when exiting a `serve_h2_connection` poll.
+impl Drop for H2ConnOwnerGuard<'_> {
+    /// Clears `owner_thread` with `Release` ordering.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { cell } = self;
+        cell.owner_thread.store(0, sync::atomic::Ordering::Release);
+    }
+}
+
+/// Implements [`Deref`] for [`H2ConnLockGuard`].
+impl Deref for H2ConnLockGuard<'_> {
+    type Target = H2ConnShared;
+
+    /// Returns a shared reference to the protected [`H2ConnShared`].
+    ///
+    /// # Returns
+    ///
+    /// - `&Self::Target` - Shared reference to connection state.
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        let Self { cell, .. } = self;
+        // SAFETY: This guard exclusively owns mutable access while live.
+        unsafe { &*cell.inner.get() }
+    }
+}
+
+/// Implements [`DerefMut`] for [`H2ConnLockGuard`].
+impl DerefMut for H2ConnLockGuard<'_> {
+    /// Returns a mutable reference to the protected [`H2ConnShared`].
+    ///
+    /// # Returns
+    ///
+    /// - `&mut Self::Target` - Mutable reference to connection state.
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let Self { cell, .. } = self;
+        // SAFETY: This guard exclusively owns mutable access while live.
+        unsafe { &mut *cell.inner.get() }
+    }
+}
+
+/// Releases the mutable borrow (and thread ownership if acquired by this guard).
+impl Drop for H2ConnLockGuard<'_> {
+    /// Clears the borrow flag and releases `owner_thread` when this guard acquired it.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self {
+            cell,
+            acquired_owner,
+        } = self;
+        // SAFETY: This thread exclusively owns `owner_thread`.
+        unsafe {
+            *cell.borrowed.get() = false;
+        }
+        if *acquired_owner {
+            cell.owner_thread.store(0, sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Inherent implementation of [`H2ConnShared`].
 impl H2ConnShared {
     /// Creates a new shared HTTP/2 connection state pre-loaded with the server `SETTINGS`
@@ -501,16 +682,11 @@ impl H2DirectState {
     ///
     /// # Arguments
     ///
-    /// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state for the active TCP/TLS session.
+    /// - `&Arc<H2ConnCell>` - Shared connection state for the active TCP/TLS session.
     /// - `u32` - Newly accepted HTTP/2 stream identifier.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     #[inline(always)]
-    pub(crate) fn reinit(
-        &mut self,
-        conn: &Arc<Mutex<H2ConnShared>>,
-        stream_id: u32,
-        is_head: bool,
-    ) {
+    pub(crate) fn reinit(&mut self, conn: &Arc<H2ConnCell>, stream_id: u32, is_head: bool) {
         let same_conn: bool = {
             let Self {
                 conn: current_conn, ..
@@ -521,10 +697,16 @@ impl H2DirectState {
             self.set_conn(Arc::clone(conn));
         }
         self.set_stream_id(stream_id);
-        self.get_mut_pending_head().clear();
-        self.get_mut_pending_body().clear();
+        if !self.get_pending_head().is_empty() {
+            self.get_mut_pending_head().clear();
+        }
+        if !self.get_pending_body().is_empty() {
+            self.get_mut_pending_body().clear();
+        }
         self.set_pending_body_offset(0);
-        self.get_mut_hpack_scratch().clear();
+        if !self.get_mut_hpack_scratch().is_empty() {
+            self.get_mut_hpack_scratch().clear();
+        }
         self.set_head_sent(false);
         self.set_suppress_body(is_head);
         self.set_is_head(is_head);
@@ -544,17 +726,17 @@ impl H2DirectState {
         }
         if self.get_pending_head().capacity() > MAX_POOLED_BUFFER_CAPACITY {
             self.set_pending_head(Vec::new());
-        } else {
+        } else if !self.get_pending_head().is_empty() {
             self.get_mut_pending_head().clear();
         }
         if self.get_pending_body().capacity() > MAX_POOLED_BUFFER_CAPACITY {
             self.set_pending_body(Vec::new());
-        } else {
+        } else if !self.get_pending_body().is_empty() {
             self.get_mut_pending_body().clear();
         }
         if self.get_mut_hpack_scratch().capacity() > H2_HPACK_SCRATCH_MAX_CAP {
             self.set_hpack_scratch(Vec::new());
-        } else {
+        } else if !self.get_mut_hpack_scratch().is_empty() {
             self.get_mut_hpack_scratch().clear();
         }
         self.set_pending_body_offset(0);
@@ -568,8 +750,7 @@ impl H2DirectState {
         let registered: bool = self.get_registered_send();
         {
             let Self { conn, .. } = self;
-            let mut guard: MutexGuard<'_, H2ConnShared> =
-                conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard: H2ConnLockGuard<'_> = conn.lock();
             if registered {
                 guard.remove_send_stream(stream_id);
             }
@@ -618,8 +799,7 @@ impl H2DirectState {
         let is_final: bool = announced_len == Some(body_len + bytes.len());
         let write_res: Poll<io::Result<usize>> = {
             let Self { conn, .. } = self;
-            let mut guard: MutexGuard<'_, H2ConnShared> =
-                conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard: H2ConnLockGuard<'_> = conn.lock();
             guard.poll_write_data(context, stream_id, bytes, is_final)
         };
         match write_res {
@@ -709,6 +889,157 @@ impl H2DirectState {
         Poll::Ready(Ok(()))
     }
 
+    /// Fused zero-copy fast path emitting a canonical `200 OK` `HEADERS` + optional `DATA` frame
+    /// straight into `H2ConnShared::out_buf` via one contiguous reservation without intermediate copies.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Announced response body length.
+    /// - `&[u8]` - ASCII decimal digits of `length` (empty when `static_zero_block` is used).
+    /// - `&[u8]` - Pre-encoded HPACK tail fields (`content-type` or gRPC headers).
+    /// - `Option<&[u8]>` - Optional pre-encoded zero-body HPACK block when `length == 0`.
+    /// - `&[u8]` - Inline body bytes to transmit (ignored when `is_head`).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Consumed body byte count when emitted immediately, or `None` to fall back.
+    #[inline]
+    pub(crate) fn try_emit_fast_200_frames(
+        &mut self,
+        length: usize,
+        digits: &[u8],
+        tail_fields: &[u8],
+        static_zero_block: Option<&[u8]>,
+        body_bytes: &[u8],
+    ) -> Option<usize> {
+        let is_head: bool = self.get_is_head();
+        let stream_id: u32 = self.get_stream_id();
+        let sid: u32 = stream_id & 0x7FFF_FFFF;
+        let emit_body: bool = !is_head && length > 0;
+        if emit_body && body_bytes.len() != length {
+            return None;
+        }
+        let emitted: bool = {
+            let Self { conn, .. } = self;
+            let mut guard: H2ConnLockGuard<'_> = conn.lock();
+            if guard.closed
+                || guard.out_buf.len().saturating_sub(guard.out_pos) >= H2_MAX_SEND_BUFFER_SIZE
+            {
+                false
+            } else if !emit_body {
+                if let Some(zero_block) = static_zero_block {
+                    let hpack_len: usize = zero_block.len();
+                    let hdr: [u8; H2_FRAME_HEADER_LEN] = [
+                        ((hpack_len >> 16) & 0xFF) as u8,
+                        ((hpack_len >> 8) & 0xFF) as u8,
+                        (hpack_len & 0xFF) as u8,
+                        H2_FRAME_HEADERS,
+                        H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM,
+                        ((sid >> 24) & 0xFF) as u8,
+                        ((sid >> 16) & 0xFF) as u8,
+                        ((sid >> 8) & 0xFF) as u8,
+                        (sid & 0xFF) as u8,
+                    ];
+                    let total: usize = H2_FRAME_HEADER_LEN + hpack_len;
+                    let mut writer: VecSpareWriter<'_> =
+                        VecSpareWriter::with_reserved(&mut guard.out_buf, total);
+                    // SAFETY: `writer` reserved exact `total` bytes matching all writes below.
+                    unsafe {
+                        writer.write_bytes_unchecked(&hdr);
+                        writer.write_bytes_unchecked(zero_block);
+                    }
+                    let _: usize = writer.finish();
+                } else {
+                    let hpack_len: usize = 4 + digits.len() + tail_fields.len();
+                    let hdr: [u8; H2_FRAME_HEADER_LEN + 4] = [
+                        ((hpack_len >> 16) & 0xFF) as u8,
+                        ((hpack_len >> 8) & 0xFF) as u8,
+                        (hpack_len & 0xFF) as u8,
+                        H2_FRAME_HEADERS,
+                        H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM,
+                        ((sid >> 24) & 0xFF) as u8,
+                        ((sid >> 16) & 0xFF) as u8,
+                        ((sid >> 8) & 0xFF) as u8,
+                        (sid & 0xFF) as u8,
+                        HPACK_IDX_STATUS_200,
+                        HPACK_LIT_CONTENT_LENGTH_NAME[0],
+                        HPACK_LIT_CONTENT_LENGTH_NAME[1],
+                        digits.len() as u8,
+                    ];
+                    let total: usize = H2_FRAME_HEADER_LEN + hpack_len;
+                    let mut writer: VecSpareWriter<'_> =
+                        VecSpareWriter::with_reserved(&mut guard.out_buf, total);
+                    // SAFETY: `writer` reserved exact `total` bytes matching all writes below.
+                    unsafe {
+                        writer.write_bytes_unchecked(&hdr);
+                        writer.write_bytes_unchecked(digits);
+                        writer.write_bytes_unchecked(tail_fields);
+                    }
+                    let _: usize = writer.finish();
+                }
+                true
+            } else if length <= guard.peer_max_frame_size
+                && (length as i64) <= guard.conn_send_window
+                && (length as i64) <= i64::from(guard.peer_initial_window_size)
+            {
+                let hpack_len: usize = 4 + digits.len() + tail_fields.len();
+                let hdr_prefix: [u8; H2_FRAME_HEADER_LEN + 4] = [
+                    ((hpack_len >> 16) & 0xFF) as u8,
+                    ((hpack_len >> 8) & 0xFF) as u8,
+                    (hpack_len & 0xFF) as u8,
+                    H2_FRAME_HEADERS,
+                    H2_FLAG_END_HEADERS,
+                    ((sid >> 24) & 0xFF) as u8,
+                    ((sid >> 16) & 0xFF) as u8,
+                    ((sid >> 8) & 0xFF) as u8,
+                    (sid & 0xFF) as u8,
+                    HPACK_IDX_STATUS_200,
+                    HPACK_LIT_CONTENT_LENGTH_NAME[0],
+                    HPACK_LIT_CONTENT_LENGTH_NAME[1],
+                    digits.len() as u8,
+                ];
+                let data_hdr: [u8; H2_FRAME_HEADER_LEN] = [
+                    ((length >> 16) & 0xFF) as u8,
+                    ((length >> 8) & 0xFF) as u8,
+                    (length & 0xFF) as u8,
+                    H2_FRAME_DATA,
+                    H2_FLAG_END_STREAM,
+                    ((sid >> 24) & 0xFF) as u8,
+                    ((sid >> 16) & 0xFF) as u8,
+                    ((sid >> 8) & 0xFF) as u8,
+                    (sid & 0xFF) as u8,
+                ];
+                let total: usize = H2_FRAME_HEADER_LEN + hpack_len + H2_FRAME_HEADER_LEN + length;
+                let mut writer: VecSpareWriter<'_> =
+                    VecSpareWriter::with_reserved(&mut guard.out_buf, total);
+                // SAFETY: `writer` reserved exact `total` bytes matching all writes below.
+                unsafe {
+                    writer.write_bytes_unchecked(&hdr_prefix);
+                    writer.write_bytes_unchecked(digits);
+                    writer.write_bytes_unchecked(tail_fields);
+                    writer.write_bytes_unchecked(&data_hdr);
+                    writer.write_bytes_unchecked(body_bytes);
+                }
+                let _: usize = writer.finish();
+                guard.conn_send_window -= length as i64;
+                true
+            } else {
+                false
+            }
+        };
+        if !emitted {
+            return None;
+        }
+        self.set_announced_len(if is_head { None } else { Some(length) });
+        self.set_suppress_body(is_head);
+        self.set_head_sent(true);
+        if emit_body {
+            self.set_body_len(length);
+        }
+        self.set_finished(true);
+        Some(if is_head { body_bytes.len() } else { length })
+    }
+
     /// Emits an encoded HPACK header block plus optional inline body straight into `H2ConnShared::out_buf`.
     ///
     /// Uses a single-lock zero-registration fast path for complete responses that fit within
@@ -743,8 +1074,7 @@ impl H2DirectState {
         }
         let immediate_outcome: Result<Option<usize>, ()> = {
             let Self { conn, .. } = self;
-            let mut guard: MutexGuard<'_, H2ConnShared> =
-                conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard: H2ConnLockGuard<'_> = conn.lock();
             if guard.closed {
                 Err(())
             } else if meta.suppress_body {
@@ -861,7 +1191,7 @@ impl H2DirectTransport {
     ///
     /// # Arguments
     ///
-    /// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+    /// - `&Arc<H2ConnCell>` - Shared connection state.
     /// - `u32` - Active stream identifier.
     /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
@@ -872,7 +1202,7 @@ impl H2DirectTransport {
     #[inline(always)]
     pub(crate) fn reinit(
         &mut self,
-        conn: &Arc<Mutex<H2ConnShared>>,
+        conn: &Arc<H2ConnCell>,
         stream_id: u32,
         peers: StreamPeers,
         is_head: bool,
@@ -945,7 +1275,7 @@ impl H2StreamGuard {
     ///
     /// # Arguments
     ///
-    /// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+    /// - `&Arc<H2ConnCell>` - Shared connection state.
     /// - `u32` - Active stream identifier.
     /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
     /// - `RequestConfig` - Active request limits for the stream.
@@ -956,7 +1286,7 @@ impl H2StreamGuard {
     /// - `Stream` - Newly constructed direct HTTP/2 stream wrapper.
     #[inline(always)]
     fn new_stream(
-        conn: &Arc<Mutex<H2ConnShared>>,
+        conn: &Arc<H2ConnCell>,
         stream_id: u32,
         peers: StreamPeers,
         request_config: RequestConfig,
@@ -993,14 +1323,14 @@ impl H2StreamGuard {
     /// # Arguments
     ///
     /// - `&mut Stream` - Existing HTTP/2 stream wrapper to rebind.
-    /// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+    /// - `&Arc<H2ConnCell>` - Shared connection state.
     /// - `u32` - Active stream identifier.
     /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
     #[inline(always)]
     fn reinit_stream(
         stream: &mut Stream,
-        conn: &Arc<Mutex<H2ConnShared>>,
+        conn: &Arc<H2ConnCell>,
         stream_id: u32,
         peers: StreamPeers,
         is_head: bool,
@@ -1022,7 +1352,7 @@ impl H2StreamGuard {
     ///
     /// # Arguments
     ///
-    /// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+    /// - `&Arc<H2ConnCell>` - Shared connection state.
     /// - `u32` - Active stream identifier.
     /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
     /// - `RequestConfig` - Active request limits for the stream.
@@ -1033,7 +1363,7 @@ impl H2StreamGuard {
     /// - `Stream` - Bound HTTP/2 stream wrapper ready for handling.
     #[inline(always)]
     fn take_stream(
-        conn: &Arc<Mutex<H2ConnShared>>,
+        conn: &Arc<H2ConnCell>,
         stream_id: u32,
         peers: StreamPeers,
         request_config: RequestConfig,
@@ -1055,7 +1385,7 @@ impl H2StreamGuard {
     /// # Arguments
     ///
     /// - `&'a mut Option<Stream>` - Reusable slot owning the boxed HTTP/2 stream wrapper.
-    /// - `&Arc<Mutex<H2ConnShared>>` - Shared connection state.
+    /// - `&Arc<H2ConnCell>` - Shared connection state.
     /// - `u32` - Active stream identifier.
     /// - `StreamPeers` - Local and remote addresses of the carrying TCP connection.
     /// - `RequestConfig` - Active request limits for the stream.
@@ -1067,7 +1397,7 @@ impl H2StreamGuard {
     #[inline(always)]
     pub(crate) fn bind_slot<'a>(
         slot: &'a mut Option<Stream>,
-        conn: &Arc<Mutex<H2ConnShared>>,
+        conn: &Arc<H2ConnCell>,
         stream_id: u32,
         peers: StreamPeers,
         request_config: RequestConfig,
@@ -1220,6 +1550,22 @@ impl Transport for H2DirectTransport {
         if state.head_sent || !state.pending_head.is_empty() {
             return None;
         }
+        if let Some((ct_field, zero_block)) = match_fast_h2_200_ct(response, is_head_call) {
+            let body: &[u8] = response.get_body().as_slice();
+            let body_len: usize = body.len();
+            let mut digits_buf: [u8; B_20] = [0; B_20];
+            let (digits, zero_opt): (&[u8], Option<&[u8]>) = if body_len == 0 {
+                (&[], Some(zero_block))
+            } else {
+                (format_usize_digits(body_len, &mut digits_buf), None)
+            };
+            if state
+                .try_emit_fast_200_frames(body_len, digits, ct_field, zero_opt, body)
+                .is_some()
+            {
+                return Some(Poll::Ready(Ok(())));
+            }
+        }
         let req_is_head: bool = state.is_head;
         let mut scratch: Vec<u8> = mem::take(state.get_mut_hpack_scratch());
         scratch.clear();
@@ -1310,6 +1656,29 @@ impl AsyncWrite for H2DirectTransport {
                 return Poll::Ready(Ok(0));
             }
             if state.pending_head.is_empty() {
+                if let Some((length, digits, body_start, is_grpc)) =
+                    try_parse_fast_h2_200_wire(bytes)
+                {
+                    let tail_fields: &[u8] = if is_grpc {
+                        HPACK_FIELDS_GRPC_OK
+                    } else {
+                        HPACK_FIELD_CT_HTML_UTF8
+                    };
+                    let zero_opt: Option<&[u8]> = if !is_grpc && length == 0 {
+                        Some(H2_STATIC_200_ZERO_HTML)
+                    } else {
+                        None
+                    };
+                    if let Some(consumed_body) = state.try_emit_fast_200_frames(
+                        length,
+                        digits,
+                        tail_fields,
+                        zero_opt,
+                        &bytes[body_start..],
+                    ) {
+                        return Poll::Ready(Ok(body_start + consumed_body));
+                    }
+                }
                 let is_head: bool = state.is_head;
                 let mut stack_hpack: [u8; 80] = [0; 80];
                 if let Some((meta, hpack_len, body_start)) =
@@ -1445,8 +1814,7 @@ impl AsyncWrite for H2DirectTransport {
         }
         if !state.finished {
             let stream_id: u32 = state.get_stream_id();
-            let mut guard: MutexGuard<'_, H2ConnShared> =
-                state.conn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard: H2ConnLockGuard<'_> = state.conn.lock();
             if guard.closed {
                 state.failed = true;
                 state.finished = true;

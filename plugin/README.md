@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**53 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**54 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (53)
+## Official Plugins (54)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                      |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -77,6 +77,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-mcp`](./mcp/README.md)                                 | `plugin/mcp`                 | `-60` / —               | Model Context Protocol Streamable HTTP server, `XxHash3_64` registries, 16-shard TTL sessions, `Origin` guard, `McpHook`                                          |
 | [`hyperlane-plugin-webhook`](./webhook/README.md)                         | `plugin/webhook`             | `-58` / —               | Inbound HTTP webhook verifier, precomputed-midstate pure-Rust HMAC-SHA256 (Hex/Base64/Stripe), skew guard, 64-shard TTL replay cache                              |
 | [`hyperlane-plugin-static-files`](./static_files/README.md)               | `plugin/static_files`        | `-55` / —               | Traversal-proof static server, `FileExtension` MIME table, 64-shard hot-file cache, `.br`/`.gz` sidecars, `ETag`/`304`, `Range` `206`/`416`, SPA fallback         |
+| [`hyperlane-plugin-range`](./range/README.md)                             | `plugin/range`               | — / `-54`               | Zero-alloc RFC 9110 `Range` (`206` single/`multipart/byteranges`), `Accept-Ranges`, strong ETag/date `If-Range`, Range-DoS cap, SIMD check, frozen `416` wire     |
 | [`hyperlane-plugin-openapi`](./openapi/README.md)                         | `plugin/openapi`             | `-52` / —               | OpenAPI 3.1.0 builder, pre-serialized ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` HTML API explorer                                     |
 | [`hyperlane-plugin-gateway`](./gateway/README.md)                         | `plugin/gateway`             | `-50` / —               | Reverse proxy & API gateway with pooled H1/H2 `http-request`, RR/Weighted/LC/P2C balancing, circuit breaker, lock-free GCRA limiter, `GatewayInterceptor`         |
 | [`hyperlane-plugin-negotiate`](./negotiate/README.md)                     | `plugin/negotiate`           | Explicit                | `Accept-Encoding` compression negotiation and conditional `304 Not Modified` strong/weak ETag validation                                                          |

@@ -36,6 +36,29 @@ pub(crate) const HPACK_LIT_CONTENT_LENGTH_NAME: [u8; 2] = [0x0F, 0x0D];
 /// Pre-encoded HPACK literal field `content-type: text/html; charset=utf-8` (static name index 31 = `15 + 16`).
 pub(crate) const HPACK_FIELD_CT_HTML_UTF8: &[u8] = b"\x0f\x10\x18text/html; charset=utf-8";
 
+/// Pre-encoded HPACK literal field `content-type: text/plain` (static name index 31 = `15 + 16`).
+pub(crate) const HPACK_FIELD_CT_PLAIN: &[u8] = b"\x0f\x10\x0atext/plain";
+
+/// Pre-encoded HPACK literal field `content-type: text/plain;charset=utf-8` (static name index 31 = `15 + 16`).
+pub(crate) const HPACK_FIELD_CT_PLAIN_UTF8: &[u8] = b"\x0f\x10\x18text/plain;charset=utf-8";
+
+/// Pre-encoded HPACK literal field `content-type: application/json` (static name index 31 = `15 + 16`).
+pub(crate) const HPACK_FIELD_CT_JSON: &[u8] = b"\x0f\x10\x10application/json";
+
+/// Pre-encoded HPACK block for `200 OK`, `content-length: 0`, `content-type: text/html; charset=utf-8`.
+pub(crate) const H2_STATIC_200_ZERO_HTML: &[u8] =
+    b"\x88\x0f\x0d\x010\x0f\x10\x18text/html; charset=utf-8";
+
+/// Pre-encoded HPACK block for `200 OK`, `content-length: 0`, `content-type: text/plain`.
+pub(crate) const H2_STATIC_200_ZERO_PLAIN: &[u8] = b"\x88\x0f\x0d\x010\x0f\x10\x0atext/plain";
+
+/// Pre-encoded HPACK block for `200 OK`, `content-length: 0`, `content-type: text/plain;charset=utf-8`.
+pub(crate) const H2_STATIC_200_ZERO_PLAIN_UTF8: &[u8] =
+    b"\x88\x0f\x0d\x010\x0f\x10\x18text/plain;charset=utf-8";
+
+/// Pre-encoded HPACK block for `200 OK`, `content-length: 0`, `content-type: application/json`.
+pub(crate) const H2_STATIC_200_ZERO_JSON: &[u8] = b"\x88\x0f\x0d\x010\x0f\x10\x10application/json";
+
 /// Pre-encoded HPACK fields `content-type: application/grpc` + `grpc-status: 0`.
 pub(crate) const HPACK_FIELDS_GRPC_OK: &[u8] =
     b"\x0f\x10\x10application/grpc\x00\x0bgrpc-status\x010";

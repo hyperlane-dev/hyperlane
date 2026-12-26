@@ -1634,10 +1634,19 @@ impl Response {
         HEADER_ENTRY_POOL.with(|pool: &RefCell<Vec<(String, VecDeque<String>)>>| {
             let mut pool: RefMut<'_, Vec<(String, VecDeque<String>)>> = pool.borrow_mut();
             for (key, value) in pairs {
-                let (mut name, mut values): (String, VecDeque<String>) = pool
-                    .pop()
-                    .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-                if name.as_str() != key {
+                let key_bytes: &[u8] = key.as_bytes();
+                let mut matched_key: bool = false;
+                let (mut name, mut values): (String, VecDeque<String>) = if let Some(pos) = pool
+                    .iter()
+                    .rposition(|entry: &(String, VecDeque<String>)| entry.0.as_bytes() == key_bytes)
+                {
+                    matched_key = true;
+                    pool.swap_remove(pos)
+                } else {
+                    pool.pop()
+                        .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)))
+                };
+                if !matched_key {
                     name.clear();
                     name.push_str(key);
                 }

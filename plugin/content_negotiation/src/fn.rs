@@ -128,25 +128,25 @@ pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
 pub(crate) fn parse_qvalue(raw: &[u8]) -> Option<u16> {
     let bytes: &[u8] = trim_ows(raw);
     match bytes.first().copied()? {
-        b'1' => {
+        BYTE_ASCII_ONE => {
             if bytes.len() == 1 {
                 return Some(MAX_QUALITY_VALUE);
             }
-            if bytes[1] != b'.' || bytes.len() > 5 {
+            if bytes[1] != BYTE_ASCII_DOT || bytes.len() > 5 {
                 return None;
             }
             for &digit in &bytes[2..] {
-                if digit != b'0' {
+                if digit != BYTE_ASCII_ZERO {
                     return None;
                 }
             }
             Some(MAX_QUALITY_VALUE)
         }
-        b'0' => {
+        BYTE_ASCII_ZERO => {
             if bytes.len() == 1 {
                 return Some(ZERO_QUALITY_VALUE);
             }
-            if bytes[1] != b'.' || bytes.len() > 5 {
+            if bytes[1] != BYTE_ASCII_DOT || bytes.len() > 5 {
                 return None;
             }
             let frac: &[u8] = &bytes[2..];
@@ -156,7 +156,7 @@ pub(crate) fn parse_qvalue(raw: &[u8]) -> Option<u16> {
                 if !digit.is_ascii_digit() {
                     return None;
                 }
-                score += u16::from(digit - b'0') * scale;
+                score += u16::from(digit - BYTE_ASCII_ZERO) * scale;
                 scale /= 10;
             }
             Some(score)
@@ -189,9 +189,9 @@ pub(crate) fn parse_weighted_token(item: &[u8]) -> Result<(&[u8], u16), ()> {
             None => (rest, &[]),
         };
         let param: &[u8] = trim_ows(param);
-        if let Some(eq) = find_byte_simd(param, b'=') {
+        if let Some(eq) = find_byte_simd(param, BYTE_ASCII_EQ) {
             let key: &[u8] = trim_ows(&param[..eq]);
-            if key.len() == 1 && (key[0] == b'q' || key[0] == b'Q') {
+            if key.len() == 1 && (key[0] == BYTE_ASCII_Q_LOWER || key[0] == BYTE_ASCII_Q_UPPER) {
                 q_val = parse_qvalue(&param[eq + 1..]).ok_or(())?;
                 break;
             }
@@ -260,27 +260,7 @@ pub(crate) fn normalize_route_path(raw: &str) -> Result<String, NegotiationError
 /// - `bool` - `true` when every byte is a legal HTTP token character.
 #[inline(always)]
 pub(crate) fn is_valid_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|b: u8| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
+    !value.is_empty() && value.bytes().all(|b: u8| HTTP_TOKEN_TABLE[usize::from(b)])
 }
 
 /// Validates and parses an offered media type (`type/subtype`).
@@ -535,21 +515,33 @@ fn match_language_specificity(range: &[u8], offer: &[u8]) -> u8 {
         return 1;
     }
     if range.eq_ignore_ascii_case(offer) {
-        let subtags: usize = offer.iter().filter(|b: &&u8| **b == b'-').count() + 1;
+        let subtags: usize = offer
+            .iter()
+            .filter(|b: &&u8| **b == BYTE_ASCII_DASH)
+            .count()
+            + 1;
         return (subtags.min(120) as u8) * 2 + 2;
     }
     if offer.len() > range.len()
-        && offer[range.len()] == b'-'
+        && offer[range.len()] == BYTE_ASCII_DASH
         && offer[..range.len()].eq_ignore_ascii_case(range)
     {
-        let subtags: usize = range.iter().filter(|b: &&u8| **b == b'-').count() + 1;
+        let subtags: usize = range
+            .iter()
+            .filter(|b: &&u8| **b == BYTE_ASCII_DASH)
+            .count()
+            + 1;
         return (subtags.min(120) as u8) * 2;
     }
     if range.len() > offer.len()
-        && range[offer.len()] == b'-'
+        && range[offer.len()] == BYTE_ASCII_DASH
         && range[..offer.len()].eq_ignore_ascii_case(offer)
     {
-        let subtags: usize = offer.iter().filter(|b: &&u8| **b == b'-').count() + 1;
+        let subtags: usize = offer
+            .iter()
+            .filter(|b: &&u8| **b == BYTE_ASCII_DASH)
+            .count()
+            + 1;
         return (subtags.min(120) as u8) * 2;
     }
     0

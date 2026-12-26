@@ -519,6 +519,7 @@ jobs:
             "hyperlane-plugin-problem-details"
             "hyperlane-plugin-proxy-protocol"
             "hyperlane-plugin-quota"
+            "hyperlane-plugin-range"
             "hyperlane-plugin-rate-limit"
             "hyperlane-plugin-rbac"
             "hyperlane-plugin-rewrite"
