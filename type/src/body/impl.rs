@@ -497,6 +497,69 @@ impl MultipartFormData {
         form
     }
 
+    /// Finds the first `+` or `%` byte in `bytes` using 16-byte SIMD (NEON/SSE2) when available.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw URL-encoded form component bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<usize>` - Byte offset of the first `+` or `%`, or `None` if clean.
+    #[inline(always)]
+    fn find_form_escape_offset(bytes: &[u8]) -> Option<usize> {
+        let len: usize = bytes.len();
+        let mut index: usize = 0;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vplus: uint8x16_t = vdupq_n_u8(URL_ENCODED_PLUS);
+                let vpct: uint8x16_t = vdupq_n_u8(URL_ENCODED_PERCENT);
+                while index + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(index));
+                    let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vplus), vceqq_u8(chunk, vpct));
+                    if vmaxvq_u8(hit) != 0 {
+                        let nibbles: u64 = vget_lane_u64(
+                            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                            0,
+                        );
+                        return Some(index + ((nibbles.trailing_zeros() as usize) >> 2));
+                    }
+                    index += 16;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vplus: __m128i = _mm_set1_epi8(URL_ENCODED_PLUS as i8);
+                let vpct: __m128i = _mm_set1_epi8(URL_ENCODED_PERCENT as i8);
+                while index + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(index).cast::<__m128i>());
+                    let hit: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vplus), _mm_cmpeq_epi8(chunk, vpct));
+                    let mask: i32 = _mm_movemask_epi8(hit);
+                    if mask != 0 {
+                        return Some(index + (mask.trailing_zeros() as usize));
+                    }
+                    index += 16;
+                }
+            }
+        }
+        while index < len {
+            let byte: u8 = bytes[index];
+            if byte == URL_ENCODED_PLUS || byte == URL_ENCODED_PERCENT {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
     /// Decodes one percent-encoded form component.
     ///
     /// `+` is decoded as a space, `%XX` as the matching byte, and an invalid
@@ -511,36 +574,42 @@ impl MultipartFormData {
     /// - `String` - The decoded component.
     fn decode_form_component(component: &str) -> String {
         let bytes: &[u8] = component.as_bytes();
-        if !bytes
-            .iter()
-            .any(|byte: &u8| *byte == URL_ENCODED_PLUS || *byte == URL_ENCODED_PERCENT)
-        {
+        let Some(first_escape) = Self::find_form_escape_offset(bytes) else {
             return component.to_owned();
-        }
+        };
         let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
-        let mut index: usize = 0;
+        decoded.extend_from_slice(&bytes[..first_escape]);
+        let mut index: usize = first_escape;
         while index < bytes.len() {
             let byte: u8 = bytes[index];
-            match byte {
-                URL_ENCODED_PLUS => {
-                    decoded.push(URL_ENCODED_SPACE);
-                    index += 1;
-                }
-                byte if byte == URL_ENCODED_PERCENT && index + 2 < bytes.len() => {
-                    match Self::parse_hex_pair(&bytes[index + 1], &bytes[index + 2]) {
-                        Some(value) => {
-                            decoded.push(value);
-                            index += 3;
-                        }
-                        None => {
-                            decoded.push(byte);
-                            index += 1;
-                        }
+            if byte == URL_ENCODED_PLUS {
+                decoded.push(URL_ENCODED_SPACE);
+                index += 1;
+            } else if index + 2 < bytes.len() {
+                match Self::parse_hex_pair(&bytes[index + 1], &bytes[index + 2]) {
+                    Some(value) => {
+                        decoded.push(value);
+                        index += 3;
+                    }
+                    None => {
+                        decoded.push(byte);
+                        index += 1;
                     }
                 }
-                _ => {
-                    decoded.push(byte);
-                    index += 1;
+            } else {
+                decoded.push(byte);
+                index += 1;
+            }
+            if index < bytes.len() {
+                match Self::find_form_escape_offset(&bytes[index..]) {
+                    Some(rel) => {
+                        decoded.extend_from_slice(&bytes[index..index + rel]);
+                        index += rel;
+                    }
+                    None => {
+                        decoded.extend_from_slice(&bytes[index..]);
+                        break;
+                    }
                 }
             }
         }

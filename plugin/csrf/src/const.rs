@@ -186,6 +186,30 @@ pub(crate) const COOKIE_TOKEN_LUT: [bool; 256] = {
 /// Lowercase ASCII hexadecimal digits.
 pub(crate) const HEX_DIGITS_LOWER: &[u8; 16] = b"0123456789abcdef";
 
+/// ASCII `'0'` byte boundary for hex decoding.
+pub(crate) const BYTE_ASCII_ZERO: u8 = b'0';
+
+/// ASCII `'9'` byte boundary for hex decoding.
+pub(crate) const BYTE_ASCII_NINE: u8 = b'9';
+
+/// ASCII `'a'` byte boundary for lowercase hex decoding.
+pub(crate) const BYTE_ASCII_LOWER_A: u8 = b'a';
+
+/// ASCII `'f'` byte boundary for lowercase hex decoding.
+pub(crate) const BYTE_ASCII_LOWER_F: u8 = b'f';
+
+/// ASCII `'A'` byte boundary for uppercase hex decoding.
+pub(crate) const BYTE_ASCII_UPPER_A: u8 = b'A';
+
+/// ASCII `'F'` byte boundary for uppercase hex decoding.
+pub(crate) const BYTE_ASCII_UPPER_F: u8 = b'F';
+
+/// ASCII `'?'` query delimiter byte.
+pub(crate) const BYTE_QUERY_MARK: u8 = b'?';
+
+/// ASCII `'#'` fragment delimiter byte.
+pub(crate) const BYTE_FRAGMENT_HASH: u8 = b'#';
+
 /// Precomputed 2-byte lowercase ASCII hex pairs for every byte `0x00..=0xFF`.
 pub(crate) const HEX_ENCODE_PAIRS: [[u8; 2]; 256] = {
     let mut table: [[u8; 2]; 256] = [[0u8; 2]; 256];

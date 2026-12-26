@@ -68,6 +68,21 @@ pub(crate) struct H3DirectState {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) direct_complete: bool,
+    /// Vectored HTTP/3 frame chunks queued for zero-copy `quinn::SendStream::write_chunks`.
+    #[get(skip)]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) pending_chunks: [Bytes; 2],
+    /// Index of the first unwritten chunk in `pending_chunks` (`H3_PENDING_CHUNKS_EMPTY` when empty).
+    #[get(pub(super), type(copy))]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) pending_chunks_start: u8,
+    /// Per-stream reusable `BytesMut` slab supplying zero-alloc `Bytes` chunks directly to Quinn.
+    #[get(skip)]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) wire_slab: BytesMut,
 }
 
 /// Direct `Transport` implementation that encodes responses straight into

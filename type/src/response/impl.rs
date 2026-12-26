@@ -153,13 +153,17 @@ impl Response {
     #[inline(always)]
     fn write_single_header_value(values: &mut VecDeque<String>, value: &str) {
         if values.len() == 1 {
-            values[0].clear();
-            values[0].push_str(value);
+            if values[0].as_str() != value {
+                values[0].clear();
+                values[0].push_str(value);
+            }
         } else {
             values.truncate(1);
             if let Some(slot) = values.front_mut() {
-                slot.clear();
-                slot.push_str(value);
+                if slot.as_str() != value {
+                    slot.clear();
+                    slot.push_str(value);
+                }
             } else {
                 values.push_back(value.to_owned());
             }
@@ -1633,22 +1637,11 @@ impl Response {
                 let (mut name, mut values): (String, VecDeque<String>) = pool
                     .pop()
                     .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-                name.clear();
-                name.push_str(key);
-                if values.len() == 1 {
-                    values[0].clear();
-                    values[0].push_str(value);
-                } else {
-                    while values.len() > 1 {
-                        values.pop_back();
-                    }
-                    if let Some(slot) = values.front_mut() {
-                        slot.clear();
-                        slot.push_str(value);
-                    } else {
-                        values.push_back(value.to_owned());
-                    }
+                if name.as_str() != key {
+                    name.clear();
+                    name.push_str(key);
                 }
+                Self::write_single_header_value(&mut values, value);
                 headers.insert(name, values);
             }
         });

@@ -449,3 +449,20 @@ impl<T> StripedH1Pool<T> {
         non_empty_mask.fetch_or(1u64, Ordering::Release);
     }
 }
+
+/// Inherent implementation of [`ShardedH2Pool`].
+impl ShardedH2Pool {
+    /// Creates an empty 16-shard cache-line-aligned HTTP/2 connection pool.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized sharded HTTP/2 pool.
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: array::from_fn(|_: usize| H2PoolShard {
+                lock: RwLock::new(Vec::new()),
+                generation: AtomicU64::new(0),
+            }),
+        }
+    }
+}

@@ -1237,17 +1237,27 @@ impl Request {
             header_count += 1;
             Self::check_http_header_count(header_count, max_header_count)?;
             let fast_header: Option<(&'static str, usize)> = match first_byte {
-                b'H' if raw_line.starts_with(WIRE_HDR_HOST) => Some((HOST, 4)),
-                b'A' if raw_line.starts_with(WIRE_HDR_ACCEPT) => Some((ACCEPT, 6)),
-                b'A' if raw_line.starts_with(WIRE_HDR_ACCEPT_ENCODING) => {
+                WIRE_HDR_FIRST_H if raw_line.starts_with(WIRE_HDR_HOST) => Some((HOST, 4)),
+                WIRE_HDR_FIRST_A if raw_line.starts_with(WIRE_HDR_ACCEPT) => Some((ACCEPT, 6)),
+                WIRE_HDR_FIRST_A if raw_line.starts_with(WIRE_HDR_ACCEPT_ENCODING) => {
                     Some((ACCEPT_ENCODING, 15))
                 }
-                b'A' if raw_line.starts_with(WIRE_HDR_AUTHORIZATION) => Some((AUTHORIZATION, 13)),
-                b'U' if raw_line.starts_with(WIRE_HDR_USER_AGENT) => Some((USER_AGENT, 10)),
-                b'C' if raw_line.starts_with(WIRE_HDR_CONTENT_LENGTH) => Some((CONTENT_LENGTH, 14)),
-                b'C' if raw_line.starts_with(WIRE_HDR_CONTENT_TYPE) => Some((CONTENT_TYPE, 12)),
-                b'C' if raw_line.starts_with(WIRE_HDR_CONNECTION) => Some((CONNECTION, 10)),
-                b'C' if raw_line.starts_with(WIRE_HDR_COOKIE) => Some((COOKIE, 6)),
+                WIRE_HDR_FIRST_A if raw_line.starts_with(WIRE_HDR_AUTHORIZATION) => {
+                    Some((AUTHORIZATION, 13))
+                }
+                WIRE_HDR_FIRST_U if raw_line.starts_with(WIRE_HDR_USER_AGENT) => {
+                    Some((USER_AGENT, 10))
+                }
+                WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_CONTENT_LENGTH) => {
+                    Some((CONTENT_LENGTH, 14))
+                }
+                WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_CONTENT_TYPE) => {
+                    Some((CONTENT_TYPE, 12))
+                }
+                WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_CONNECTION) => {
+                    Some((CONNECTION, 10))
+                }
+                WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_COOKIE) => Some((COOKIE, 6)),
                 _ => None,
             };
             let (colon_pos, has_upper, fast_lower_key): (usize, bool, Option<&'static str>) =
@@ -1681,8 +1691,10 @@ impl Request {
                 .pop()
                 .or_else(take_header_entry)
                 .unwrap_or_else(|| (String::new(), VecDeque::with_capacity(1)));
-            name.clear();
-            name.push_str(key);
+            if name.as_str() != key {
+                name.clear();
+                name.push_str(key);
+            }
             Self::write_pooled_header_value(&mut values, value);
             let _: Option<VecDeque<String>> = headers.insert(name, values);
             return;

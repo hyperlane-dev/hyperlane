@@ -194,6 +194,14 @@ pub struct WebhookPlugin {
     pub(crate) verifier: WebhookVerifier,
 }
 
+/// Monotonic wall-clock anchor avoiding per-verification `SystemTime::now()` syscalls.
+pub(crate) struct WebhookClockAnchor {
+    /// Monotonic baseline captured at first webhook timestamp query.
+    pub(crate) instant: Instant,
+    /// Unix epoch timestamp in whole seconds captured at `instant`.
+    pub(crate) unix_secs: u64,
+}
+
 /// Opt-in request middleware verifying inbound webhook signatures and injecting [`WebhookEvent`].
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-58)]

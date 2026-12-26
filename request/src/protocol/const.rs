@@ -127,3 +127,18 @@ pub(crate) const REQ_HDR_ORIGIN: &str = "origin";
 
 /// Lowercase `upgrade` hop-by-hop header name stripped on HTTP/2 requests.
 pub(crate) const REQ_HDR_UPGRADE: &str = "upgrade";
+
+/// Unreserved RFC 3986 punctuation bytes exempt from percent-encoding.
+pub(crate) const UNRESERVED_PUNCT_BYTES: &[u8] = b"-_.~";
+
+/// Lowercase `'x'` byte marking potential punycode labels.
+pub(crate) const LOWER_X_U8: u8 = b'x';
+
+/// Opening bracket byte for IPv6 host literals.
+pub(crate) const LBRACKET_U8: u8 = b'[';
+
+/// Closing bracket byte for IPv6 host literals.
+pub(crate) const RBRACKET_U8: u8 = b']';
+
+/// URI scheme separator byte slice (`"://"`).
+pub(crate) const SCHEME_SEPARATOR_BYTES: &[u8] = b"://";

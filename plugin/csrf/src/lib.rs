@@ -37,7 +37,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread_local,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use {

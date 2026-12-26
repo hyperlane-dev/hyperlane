@@ -149,6 +149,18 @@ pub(crate) const MAX_POOLED_H3_BUFFERS: usize = 64;
 /// Initial read chunk size for HTTP/3 request streams.
 pub(crate) const H3_READ_CHUNK_SIZE: usize = 4 * 1024;
 
+/// Minimum response body byte length routed through zero-copy vectored `SendStream::write_chunks`.
+pub(crate) const H3_VECTORED_BODY_THRESHOLD: usize = 4 * 1024;
+
+/// Capacity of the per-stream reusable `BytesMut` slab supplying zero-alloc `Bytes` chunks to Quinn.
+pub(crate) const H3_WIRE_SLAB_CAPACITY: usize = 16 * 1024;
+
+/// Maximum single HTTP/3 wire write sliced from `wire_slab` before falling back to `poll_write`.
+pub(crate) const H3_SLAB_MAX_WRITE: usize = 4 * 1024;
+
+/// Sentinel `pending_chunks_start` index indicating no vectored HTTP/3 chunks are pending.
+pub(crate) const H3_PENDING_CHUNKS_EMPTY: u8 = 2;
+
 /// Maximum serialized HTTP/3 request HEADERS frame payload size accepted before rejecting.
 pub(crate) const H3_MAX_HEADERS_FRAME_LEN: usize = 256 * 1024;
 

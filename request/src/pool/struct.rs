@@ -79,3 +79,18 @@ pub(crate) struct StripedH1Pool<T> {
     /// Bit `i` is set while stripe `i` contains at least one idle connection.
     pub(crate) non_empty_mask: AtomicU64,
 }
+
+/// Cache-line-aligned HTTP/2 connection pool shard preventing cross-origin lock contention and false sharing.
+#[repr(align(128))]
+pub(crate) struct H2PoolShard {
+    /// Read-mostly lock guarding multiplexed HTTP/2 senders hashed to this shard.
+    pub(crate) lock: RwLock<H2PoolList>,
+    /// Per-shard generation bumped only when this shard mutates, preserving unrelated L1 cache shards.
+    pub(crate) generation: AtomicU64,
+}
+
+/// 16-shard cache-line-isolated HTTP/2 connection pool partitioned by `(is_https, host, port)`.
+pub(crate) struct ShardedH2Pool {
+    /// Independent cache-line-padded HTTP/2 connection shards.
+    pub(crate) shards: [H2PoolShard; H2_POOL_SHARDS],
+}

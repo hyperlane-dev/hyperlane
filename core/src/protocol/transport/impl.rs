@@ -365,6 +365,53 @@ where
         }
     }
 
+    /// Coalesces multi-slice writes larger than [`TLS_STACK_WRITE_PLAINTEXT_CAP`] in an outlined
+    /// cold frame so small vectored writes avoid a 16 KiB stack probe.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The current task context.
+    /// - `&[IoSlice<'_>]` - Ordered plaintext slices to coalesce.
+    /// - `usize` - Byte cap (`<= TLS_MAX_PLAINTEXT_CHUNK`).
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - Total plaintext bytes accepted.
+    #[inline(never)]
+    fn poll_write_vectored_large(
+        &mut self,
+        context: &mut task::Context<'_>,
+        buffers: &[IoSlice<'_>],
+        cap: usize,
+    ) -> Poll<io::Result<usize>> {
+        let mut scratch: [MaybeUninit<u8>; TLS_MAX_PLAINTEXT_CHUNK] =
+            [const { MaybeUninit::uninit() }; TLS_MAX_PLAINTEXT_CHUNK];
+        let mut filled: usize = 0;
+        for slice_item in buffers {
+            let bytes: &[u8] = slice_item.as_ref();
+            if bytes.is_empty() {
+                continue;
+            }
+            let take: usize = bytes.len().min(cap - filled);
+            // SAFETY: `filled + take <= cap <= TLS_MAX_PLAINTEXT_CHUNK` and `MaybeUninit<u8>`
+            // has the exact layout of `u8`.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    scratch.as_mut_ptr().add(filled).cast::<u8>(),
+                    take,
+                );
+            }
+            filled += take;
+            if filled == cap {
+                break;
+            }
+        }
+        // SAFETY: Exactly `0..filled` bytes were initialized in `scratch` above.
+        let coalesced: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&scratch, filled) };
+        self.poll_encrypt_and_write(context, coalesced, false)
+    }
+
     /// Processes one slice of incoming ciphertext through rustls and advances read/control state.
     ///
     /// # Arguments
@@ -852,32 +899,33 @@ where
             return this.poll_encrypt_and_write(context, first, false);
         }
         let cap: usize = total_len.min(TLS_MAX_PLAINTEXT_CHUNK);
-        let mut scratch: [MaybeUninit<u8>; TLS_MAX_PLAINTEXT_CHUNK] =
-            [const { MaybeUninit::uninit() }; TLS_MAX_PLAINTEXT_CHUNK];
-        let mut filled: usize = 0;
-        for slice_item in buffers {
-            let bytes: &[u8] = slice_item.as_ref();
-            if bytes.is_empty() {
-                continue;
+        if cap <= TLS_STACK_WRITE_PLAINTEXT_CAP {
+            let mut small_scratch: [MaybeUninit<u8>; TLS_STACK_WRITE_PLAINTEXT_CAP] =
+                [const { MaybeUninit::uninit() }; TLS_STACK_WRITE_PLAINTEXT_CAP];
+            let mut filled: usize = 0;
+            for slice_item in buffers {
+                let bytes: &[u8] = slice_item.as_ref();
+                if bytes.is_empty() {
+                    continue;
+                }
+                let take: usize = bytes.len();
+                // SAFETY: `filled + take <= cap <= TLS_STACK_WRITE_PLAINTEXT_CAP` and `MaybeUninit<u8>`
+                // has the exact layout of `u8`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        small_scratch.as_mut_ptr().add(filled).cast::<u8>(),
+                        take,
+                    );
+                }
+                filled += take;
             }
-            let take: usize = bytes.len().min(cap - filled);
-            // SAFETY: `filled + take <= cap <= TLS_MAX_PLAINTEXT_CHUNK` and `MaybeUninit<u8>`
-            // has the exact layout of `u8`.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    scratch.as_mut_ptr().add(filled).cast::<u8>(),
-                    take,
-                );
-            }
-            filled += take;
-            if filled == cap {
-                break;
-            }
+            // SAFETY: Exactly `0..filled` bytes were initialized in `small_scratch` above.
+            let coalesced: &[u8] =
+                unsafe { RawCast::uninit_slice_assume_init(&small_scratch, filled) };
+            return this.poll_encrypt_and_write(context, coalesced, false);
         }
-        // SAFETY: Exactly `0..filled` bytes were initialized in `scratch` above.
-        let coalesced: &[u8] = unsafe { RawCast::uninit_slice_assume_init(&scratch, filled) };
-        this.poll_encrypt_and_write(context, coalesced, false)
+        this.poll_write_vectored_large(context, buffers, cap)
     }
 
     /// Advertises vectored write coalescing support so HTTP/2 batches HEADERS + DATA.

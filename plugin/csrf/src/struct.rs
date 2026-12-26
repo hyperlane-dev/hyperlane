@@ -149,6 +149,14 @@ pub struct CsrfPlugin {
     pub(crate) metrics: Arc<CsrfMetrics>,
 }
 
+/// Monotonic nanosecond anchor avoiding per-token `SystemTime::now()` syscalls.
+pub(crate) struct CsrfClockAnchor {
+    /// Monotonic baseline captured at first token generation.
+    pub(crate) instant: Instant,
+    /// Unix epoch timestamp in nanoseconds captured at `instant`.
+    pub(crate) unix_nanos: u128,
+}
+
 /// Opt-in request middleware enforcing Fetch Metadata, Origin, and constant-time CSRF token checks.
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-99)]

@@ -337,9 +337,9 @@ pub(crate) fn encode_hex_32_stack(bytes: &[u8; 32]) -> [u8; 64] {
 #[inline(always)]
 pub(crate) fn decode_hex_nibble(byte: u8) -> Option<u8> {
     match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
+        BYTE_ASCII_ZERO..=BYTE_ASCII_NINE => Some(byte - BYTE_ASCII_ZERO),
+        BYTE_ASCII_LOWER_A..=BYTE_ASCII_LOWER_F => Some(byte - BYTE_ASCII_LOWER_A + 10),
+        BYTE_ASCII_UPPER_A..=BYTE_ASCII_UPPER_F => Some(byte - BYTE_ASCII_UPPER_A + 10),
         _ => None,
     }
 }
@@ -588,7 +588,7 @@ pub(crate) fn extract_origin_from_referer(referer: &str) -> Option<&str> {
     let rest: &str = &trimmed[after_scheme..];
     let end_rel: usize = rest
         .bytes()
-        .position(|b: u8| b == BYTE_SLASH || b == b'?' || b == b'#')
+        .position(|b: u8| b == BYTE_SLASH || b == BYTE_QUERY_MARK || b == BYTE_FRAGMENT_HASH)
         .unwrap_or(rest.len());
     if end_rel == 0 {
         return None;
@@ -776,10 +776,19 @@ pub(crate) fn build_prebuilt_reject_wire(
 /// - `String` - 32-character hexadecimal nonce string.
 pub(crate) fn generate_nonce_hex(key: &HmacSha256Key) -> String {
     let seq: u64 = CSRF_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos: u128 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d: Duration| d.as_nanos())
-        .unwrap_or(0);
+    let anchor: &CsrfClockAnchor = CSRF_CLOCK_ANCHOR.get_or_init(|| {
+        let unix_nanos: u128 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d: Duration| d.as_nanos())
+            .unwrap_or(0);
+        CsrfClockAnchor {
+            instant: Instant::now(),
+            unix_nanos,
+        }
+    });
+    let nanos: u128 = anchor
+        .unix_nanos
+        .wrapping_add(anchor.instant.elapsed().as_nanos());
     let mut seed: [u8; 24] = [0u8; 24];
     seed[0..8].copy_from_slice(&seq.to_le_bytes());
     seed[8..24].copy_from_slice(&nanos.to_le_bytes());

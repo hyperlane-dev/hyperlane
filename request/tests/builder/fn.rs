@@ -283,8 +283,14 @@ fn test_builder_query_cookie_and_json_edge_branches() {
         .get("http://a.test/p")
         .query("k1", "v1")
         .query("k2", "v2")
+        .query("long_unreserved_key_0123456789", "Az09-_.~0123456789abcdef")
+        .query("long_escaped", "0123456789abcdef hello!0123456789abcdef")
+        .query("lead_space", "  hi")
         .build();
-    assert_eq!(r1.get_url(), "http://a.test/p?k1=v1&k2=v2");
+    assert_eq!(
+        r1.get_url(),
+        "http://a.test/p?k1=v1&k2=v2&long_unreserved_key_0123456789=Az09-_.~0123456789abcdef&long_escaped=0123456789abcdef%20hello%210123456789abcdef&lead_space=%20%20hi"
+    );
     let mut b_q_end: RequestBuilder = RequestBuilder::new();
     let r2: HttpRequest = b_q_end.get("http://a.test/p?").query("k1", "v1").build();
     assert_eq!(r2.get_url(), "http://a.test/p?k1=v1");

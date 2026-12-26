@@ -1,0 +1,1396 @@
+use super::*;
+
+/// Formats [`QuotaError`] for diagnostics.
+impl Display for QuotaError {
+    /// Renders a human-readable quota compilation error.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Formatter<'_>` - Output formatter.
+    ///
+    /// # Returns
+    ///
+    /// - `fmt::Result` - Formatting outcome.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyPlanName => f.write_str(ERR_EMPTY_PLAN_NAME),
+            Self::InvalidWindowSecs => f.write_str(ERR_INVALID_WINDOW_SECS),
+            Self::InvalidBudget => f.write_str(ERR_INVALID_BUDGET),
+            Self::InvalidSoftWarnBps => f.write_str(ERR_INVALID_SOFT_WARN_BPS),
+            Self::NoPlansConfigured => f.write_str(ERR_NO_PLANS),
+            Self::UnknownDefaultPlan => f.write_str(ERR_UNKNOWN_DEFAULT_PLAN),
+            Self::EmptyRoutePath => f.write_str(ERR_EMPTY_ROUTE_PATH),
+            Self::InvalidRouteCost => f.write_str(ERR_INVALID_ROUTE_COST),
+        }
+    }
+}
+
+/// Marks [`QuotaError`] as a standard error type.
+impl Error for QuotaError {}
+
+/// Inherent builders for [`QuotaPlan`].
+impl QuotaPlan {
+    /// Creates a new [`QuotaPlan`] with `name`, `window_secs`, and `budget`.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Unique plan name.
+    /// - `u64` - Sliding window length in seconds.
+    /// - `u64` - Nominal budget in cost units per window.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Plan ready for optional soft-warning and overage configuration.
+    pub fn new<S>(name: S, window_secs: u64, budget: u64) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            name: name.into(),
+            window_secs,
+            budget,
+            soft_warn_bps: 0,
+            overage_limit: 0,
+        }
+    }
+
+    /// Sets the soft-warning threshold in basis points (`0..=10_000`).
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Threshold basis points (`8000` = `80%`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated plan.
+    pub fn with_soft_warn_bps(mut self, bps: u16) -> Self {
+        self.set_soft_warn_bps(bps);
+        self
+    }
+
+    /// Sets additional overage headroom admitted beyond `budget`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Extra cost units admitted as overage.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated plan.
+    pub fn with_overage_limit(mut self, overage_limit: u64) -> Self {
+        self.set_overage_limit(overage_limit);
+        self
+    }
+}
+
+/// Inherent builders for [`RouteCost`].
+impl RouteCost {
+    /// Creates an exact-path [`RouteCost`] rule matched across all HTTP methods.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Exact request path.
+    /// - `u64` - Request cost units (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Route cost rule.
+    pub fn exact<S>(path: S, cost: u64) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            path: path.into(),
+            is_prefix: false,
+            method_mask: QUOTA_METHOD_ANY,
+            cost,
+        }
+    }
+
+    /// Creates a segment-bounded prefix [`RouteCost`] rule matched across all HTTP methods.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Path prefix.
+    /// - `u64` - Request cost units (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Route cost rule.
+    pub fn prefix<S>(path: S, cost: u64) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            path: path.into(),
+            is_prefix: true,
+            method_mask: QUOTA_METHOD_ANY,
+            cost,
+        }
+    }
+
+    /// Restricts this route cost rule to the specified HTTP method bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// - `u16` - Bitwise OR of `QUOTA_METHOD_*` constants.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated route cost rule.
+    pub fn with_methods(mut self, method_mask: u16) -> Self {
+        self.set_method_mask(method_mask);
+        self
+    }
+}
+
+/// Inherent builders for [`QuotaSubject`].
+impl QuotaSubject {
+    /// Creates a [`QuotaSubject`] with partition key `key` and no explicit tier override.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Caller partition key.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Quota subject.
+    pub fn new<S>(key: S) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            key: key.into(),
+            tier: None,
+        }
+    }
+
+    /// Attaches an explicit plan/tier override to this subject.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Plan name.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated subject.
+    pub fn with_tier<S>(mut self, tier: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_tier(Some(tier.into()));
+        self
+    }
+}
+
+/// Default construction for [`QuotaConfig`].
+impl Default for QuotaConfig {
+    /// Builds a default [`QuotaConfig`] with one `"default"` plan (`60s`, `1000` budget) in `Block` mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Default configuration.
+    fn default() -> Self {
+        Self {
+            plans: vec![QuotaPlan::new(DEFAULT_QUOTA_PLAN_NAME, 60, 1_000)],
+            default_plan: DEFAULT_QUOTA_PLAN_NAME.to_owned(),
+            routes: Vec::new(),
+            exempt_prefixes: Vec::new(),
+            mode: QuotaMode::Block,
+            key_header: DEFAULT_QUOTA_KEY_HEADER.to_owned(),
+            tier_header: DEFAULT_QUOTA_TIER_HEADER.to_owned(),
+            default_cost: 1,
+            max_keys: DEFAULT_QUOTA_MAX_KEYS,
+            include_headers: true,
+            response_bytes_per_unit: 0,
+        }
+    }
+}
+
+/// Inherent builders for [`QuotaConfig`].
+impl QuotaConfig {
+    /// Creates an empty [`QuotaConfig`] with no pre-populated plans for custom multi-tier setups.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Fallback default plan name.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Empty configuration targeting `default_plan`.
+    pub fn with_default_plan_name<S>(default_plan: S) -> Self
+    where
+        S: Into<String>,
+    {
+        Self {
+            plans: Vec::new(),
+            default_plan: default_plan.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Appends a [`QuotaPlan`] tier definition.
+    ///
+    /// # Arguments
+    ///
+    /// - `QuotaPlan` - Plan definition.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_plan(mut self, plan: QuotaPlan) -> Self {
+        self.get_mut_plans().push(plan);
+        self
+    }
+
+    /// Appends a weighted [`RouteCost`] rule.
+    ///
+    /// # Arguments
+    ///
+    /// - `RouteCost` - Route cost rule.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_route(mut self, route: RouteCost) -> Self {
+        self.get_mut_routes().push(route);
+        self
+    }
+
+    /// Adds a segment-bounded path prefix exempt from quota accounting.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Exempt path prefix.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_exempt_prefix<S>(mut self, prefix: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.get_mut_exempt_prefixes().push(prefix.into());
+        self
+    }
+
+    /// Sets the enforcement mode (`Block` or `Monitor`).
+    ///
+    /// # Arguments
+    ///
+    /// - `QuotaMode` - Enforcement mode.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_mode(mut self, mode: QuotaMode) -> Self {
+        self.set_mode(mode);
+        self
+    }
+
+    /// Sets the request header carrying the caller partition key.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Header name.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_key_header<S>(mut self, header: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_key_header(header.into());
+        self
+    }
+
+    /// Sets the request header carrying the caller tier/plan name.
+    ///
+    /// # Arguments
+    ///
+    /// - `S` - Header name.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_tier_header<S>(mut self, header: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.set_tier_header(header.into());
+        self
+    }
+
+    /// Sets the default cost applied when no route rule matches.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Default cost units (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_default_cost(mut self, cost: u64) -> Self {
+        self.set_default_cost(cost);
+        self
+    }
+
+    /// Sets the maximum distinct tracked keys across all 64 shards.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Capacity cap (`>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_max_keys(mut self, max_keys: usize) -> Self {
+        self.set_max_keys(max_keys.max(1));
+        self
+    }
+
+    /// Configures whether `X-Quota-*` headers are emitted on responses.
+    ///
+    /// # Arguments
+    ///
+    /// - `bool` - Enable header emission.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_include_headers(mut self, include: bool) -> Self {
+        self.set_include_headers(include);
+        self
+    }
+
+    /// Enables response payload-byte cost metering (`bytes_per_unit > 0` charges `body.len().div_ceil(bytes_per_unit)`).
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Bytes per extra quota unit (`0` disables response metering).
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Updated configuration.
+    pub fn with_response_bytes_per_unit(mut self, bytes_per_unit: usize) -> Self {
+        self.set_response_bytes_per_unit(bytes_per_unit);
+        self
+    }
+}
+
+/// Inherent lock-free sliding-window helpers for [`QuotaSlot`].
+impl QuotaSlot {
+    /// Creates an empty [`QuotaSlot`] initialized at `now_ms`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Initial monotonic timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Zeroed atomic slot.
+    pub(crate) fn new(now_ms: u64) -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            prev_used: AtomicU64::new(0),
+            last_seen_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    /// Resolves effective `(prev_used, curr_used, rotated)` for target window `win_idx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `u64` - Packed `(stored_win << 32) | stored_curr` atomic state.
+    /// - `&AtomicU64` - Previous window usage atomic counter.
+    /// - `u32` - Active target window index.
+    ///
+    /// # Returns
+    ///
+    /// - `(u64, u64, bool)` - `(effective_prev, effective_curr, window_rotated)`.
+    #[inline(always)]
+    fn resolve_window_counts(packed: u64, prev_used: &AtomicU64, win_idx: u32) -> (u64, u64, bool) {
+        let stored_win: u32 = (packed >> 32) as u32;
+        let stored_curr: u64 = packed & u64::from(u32::MAX);
+        if stored_win == win_idx {
+            (prev_used.load(Ordering::Relaxed), stored_curr, false)
+        } else if stored_win != 0 && win_idx == stored_win.wrapping_add(1) {
+            (stored_curr, 0, true)
+        } else {
+            (0, 0, true)
+        }
+    }
+
+    /// Atomically evaluates and consumes `cost` units using weighted dual-window estimation.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledPlan` - Resolved plan parameters.
+    /// - `u64` - Cost units to charge.
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `(QuotaOutcome, u64, u64, u64, u64)` - `(outcome, used, remaining, reset_secs, retry_secs)`.
+    #[inline]
+    pub(crate) fn evaluate_and_charge(
+        &self,
+        plan: &CompiledPlan,
+        cost: u64,
+        now_ms: u64,
+    ) -> (QuotaOutcome, u64, u64, u64, u64) {
+        let Self {
+            state,
+            prev_used,
+            last_seen_ms,
+        } = self;
+        let window_ms: u64 = plan.window_ms;
+        let win_idx: u32 = ((now_ms / window_ms).saturating_add(1)) as u32;
+        let elapsed_in_win: u64 = now_ms % window_ms;
+        let remaining_ms: u64 = window_ms - elapsed_in_win;
+        let reset_after_secs: u64 = remaining_ms.div_ceil(QUOTA_MS_PER_SEC);
+        let hard_ceiling: u64 = plan.budget.saturating_add(plan.overage_limit);
+        let mut observed_prev: u64 = 0;
+        let mut observed_estimated_before: u64 = 0;
+        let mut observed_estimated_after: u64 = 0;
+        let mut window_rotated: bool = false;
+        let update_res: Result<u64, u64> =
+            state.try_update(Ordering::AcqRel, Ordering::Acquire, |packed: u64| {
+                let (eff_prev, eff_curr, rotated): (u64, u64, bool) =
+                    Self::resolve_window_counts(packed, prev_used, win_idx);
+                let weighted_prev: u64 = ((u128::from(eff_prev) * u128::from(remaining_ms))
+                    / u128::from(window_ms)) as u64;
+                let est_before: u64 = weighted_prev.saturating_add(eff_curr);
+                let est_after: u64 = est_before.saturating_add(cost);
+                observed_prev = eff_prev;
+                observed_estimated_before = est_before;
+                observed_estimated_after = est_after;
+                window_rotated = rotated;
+                if est_after > hard_ceiling {
+                    return None;
+                }
+                let next_curr: u64 = eff_curr.saturating_add(cost).min(u64::from(u32::MAX));
+                Some((u64::from(win_idx) << 32) | next_curr)
+            });
+        let prev_seen: u64 = last_seen_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev_seen) >= (window_ms >> 2) {
+            last_seen_ms.store(now_ms, Ordering::Relaxed);
+        }
+        if update_res.is_err() {
+            return (
+                QuotaOutcome::Rejected,
+                observed_estimated_before,
+                0,
+                reset_after_secs,
+                reset_after_secs,
+            );
+        }
+        if window_rotated {
+            prev_used.store(observed_prev, Ordering::Release);
+        }
+        let remaining: u64 = plan.budget.saturating_sub(observed_estimated_after);
+        let outcome: QuotaOutcome = if observed_estimated_after > plan.budget {
+            QuotaOutcome::OverageAllowed
+        } else if plan.soft_warn_bps > 0
+            && observed_estimated_after.saturating_mul(u64::from(QUOTA_BPS_MAX))
+                >= plan.budget.saturating_mul(u64::from(plan.soft_warn_bps))
+        {
+            QuotaOutcome::Warned
+        } else {
+            QuotaOutcome::Allowed
+        };
+        (
+            outcome,
+            observed_estimated_after,
+            remaining,
+            reset_after_secs,
+            0,
+        )
+    }
+
+    /// Unconditionally adds extra post-response payload cost units into the active window.
+    ///
+    /// # Arguments
+    ///
+    /// - `&CompiledPlan` - Resolved plan parameters.
+    /// - `u64` - Additional cost units derived from response payload bytes.
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    #[inline]
+    pub(crate) fn charge_unconditional(&self, plan: &CompiledPlan, extra_cost: u64, now_ms: u64) {
+        let Self {
+            state,
+            prev_used,
+            last_seen_ms,
+        } = self;
+        let window_ms: u64 = plan.window_ms;
+        let win_idx: u32 = ((now_ms / window_ms).saturating_add(1)) as u32;
+        let mut observed_prev: u64 = 0;
+        let mut window_rotated: bool = false;
+        let _: Result<u64, u64> =
+            state.try_update(Ordering::AcqRel, Ordering::Acquire, |packed: u64| {
+                let (eff_prev, eff_curr, rotated): (u64, u64, bool) =
+                    Self::resolve_window_counts(packed, prev_used, win_idx);
+                observed_prev = eff_prev;
+                window_rotated = rotated;
+                let next_curr: u64 = eff_curr.saturating_add(extra_cost).min(u64::from(u32::MAX));
+                Some((u64::from(win_idx) << 32) | next_curr)
+            });
+        if window_rotated {
+            prev_used.store(observed_prev, Ordering::Release);
+        }
+        last_seen_ms.store(now_ms, Ordering::Relaxed);
+    }
+}
+
+/// Inherent 64-way sharded bounded lookup and eviction for [`ShardedQuotaStore`].
+impl ShardedQuotaStore {
+    /// Creates a new 64-way cache-line-isolated quota store bounded to `max_keys`.
+    ///
+    /// # Arguments
+    ///
+    /// - `usize` - Maximum total tracked keys across all 64 shards.
+    /// - `u64` - Staleness horizon in milliseconds for expired-key eviction.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Initialized sharded store.
+    pub(crate) fn new(max_keys: usize, stale_after_ms: u64) -> Self {
+        let cap: usize = max_keys.max(1);
+        let max_per_shard: usize = cap.div_ceil(QUOTA_SHARD_COUNT).max(1);
+        Self {
+            max_keys: cap,
+            max_per_shard,
+            stale_after_ms: stale_after_ms.max(QUOTA_MS_PER_SEC),
+            key_count: PaddedAtomicUsize {
+                value: AtomicUsize::new(0),
+            },
+            shards: Box::new(from_fn(|_: usize| QuotaShard {
+                map: RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64()),
+            })),
+        }
+    }
+
+    /// Retrieves an existing [`Arc<QuotaSlot>`] under a shared read lock or inserts a bounded slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Caller partition key.
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Arc<QuotaSlot>` - Shared lock-free atomic quota slot for `key`.
+    #[inline]
+    pub(crate) fn get_or_insert(&self, key: &str, now_ms: u64) -> Arc<QuotaSlot> {
+        let Self { shards, .. } = self;
+        let shard_idx: usize = quota_shard_idx(key);
+        let shard: &QuotaShard = &shards[shard_idx];
+        {
+            let read_guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<QuotaSlot>>> =
+                shard.map.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = read_guard.get(key) {
+                return Arc::clone(slot);
+            }
+        }
+        self.get_or_insert_slow(key, shard_idx, now_ms)
+    }
+
+    /// Acquires the shard write lock to fetch an already-inserted slot or insert a bounded slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Caller partition key.
+    /// - `usize` - Target shard index (`0..QUOTA_SHARD_COUNT`).
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `Arc<QuotaSlot>` - Shared lock-free atomic quota slot for `key`.
+    pub(crate) fn get_or_insert_slow(
+        &self,
+        key: &str,
+        shard_idx: usize,
+        now_ms: u64,
+    ) -> Arc<QuotaSlot> {
+        let Self {
+            max_keys,
+            max_per_shard,
+            stale_after_ms,
+            key_count,
+            shards,
+        } = self;
+        let shard: &QuotaShard = &shards[shard_idx];
+        let mut write_guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, Arc<QuotaSlot>>> =
+            shard.map.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = write_guard.get(key) {
+            return Arc::clone(slot);
+        }
+        let at_cap: bool = write_guard.len() >= *max_per_shard
+            || key_count.value.load(Ordering::Relaxed) >= *max_keys;
+        if at_cap {
+            let before_len: usize = write_guard.len();
+            write_guard.retain(|_: &String, slot: &mut Arc<QuotaSlot>| {
+                now_ms.saturating_sub(slot.last_seen_ms.load(Ordering::Relaxed)) < *stale_after_ms
+            });
+            let mut evicted: usize = before_len - write_guard.len();
+            if write_guard.len() >= *max_per_shard {
+                let victim: String = write_guard
+                    .iter()
+                    .min_by_key(|(_, slot): &(&String, &Arc<QuotaSlot>)| {
+                        slot.last_seen_ms.load(Ordering::Relaxed)
+                    })
+                    .map(|(k, _): (&String, &Arc<QuotaSlot>)| k.clone())
+                    .unwrap_or_default();
+                let _: Option<Arc<QuotaSlot>> = write_guard.remove(&victim);
+                evicted += 1;
+            }
+            key_count.value.fetch_sub(evicted, Ordering::Relaxed);
+        }
+        let fresh: Arc<QuotaSlot> = Arc::new(QuotaSlot::new(now_ms));
+        write_guard.insert(key.to_owned(), Arc::clone(&fresh));
+        key_count.value.fetch_add(1, Ordering::Relaxed);
+        fresh
+    }
+}
+
+/// Inherent telemetry helpers for [`QuotaMetrics`].
+impl QuotaMetrics {
+    /// Creates a zero-initialized 32-stripe cache-line-isolated telemetry table.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - New telemetry store.
+    pub(crate) fn new() -> Self {
+        Self {
+            stripes: Box::new(from_fn(|_: usize| QuotaMetricStripe::default())),
+        }
+    }
+
+    /// Records one [`QuotaOutcome`] into the calling thread's isolated telemetry stripe.
+    ///
+    /// # Arguments
+    ///
+    /// - `QuotaOutcome` - Evaluated quota outcome.
+    #[inline(always)]
+    pub(crate) fn record(&self, outcome: QuotaOutcome) {
+        let Self { stripes } = self;
+        let stripe: &QuotaMetricStripe = &stripes[current_quota_stripe()];
+        match outcome {
+            QuotaOutcome::Allowed => {
+                stripe.allowed.fetch_add(1, Ordering::Relaxed);
+            }
+            QuotaOutcome::Warned => {
+                stripe.warned.fetch_add(1, Ordering::Relaxed);
+            }
+            QuotaOutcome::OverageAllowed => {
+                stripe.overage_allowed.fetch_add(1, Ordering::Relaxed);
+            }
+            QuotaOutcome::Rejected => {
+                stripe.rejected_quota.fetch_add(1, Ordering::Relaxed);
+            }
+            QuotaOutcome::Bypassed => {
+                stripe.bypassed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Sums all 32 stripes into a point-in-time [`QuotaMetricsSnapshot`].
+    ///
+    /// # Returns
+    ///
+    /// - `QuotaMetricsSnapshot` - Aggregated counts across all stripes.
+    pub(crate) fn snapshot(&self) -> QuotaMetricsSnapshot {
+        let Self { stripes } = self;
+        let mut snap: QuotaMetricsSnapshot = QuotaMetricsSnapshot::default();
+        for stripe in stripes.iter() {
+            snap.allowed += stripe.allowed.load(Ordering::Relaxed);
+            snap.warned += stripe.warned.load(Ordering::Relaxed);
+            snap.overage_allowed += stripe.overage_allowed.load(Ordering::Relaxed);
+            snap.rejected_quota += stripe.rejected_quota.load(Ordering::Relaxed);
+            snap.bypassed += stripe.bypassed.load(Ordering::Relaxed);
+        }
+        snap
+    }
+}
+
+/// Inherent compilation, routing, accounting, and wire rejection helpers for [`CompiledQuota`].
+impl CompiledQuota {
+    /// Validates and compiles a [`QuotaConfig`] into immutable lookup tables and sharded atomic state.
+    ///
+    /// # Arguments
+    ///
+    /// - `QuotaConfig` - Source configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, QuotaError>` - Compiled quota runtime or validation error.
+    pub(crate) fn compile(config: QuotaConfig) -> Result<Self, QuotaError> {
+        if config.get_plans().is_empty() {
+            return Err(QuotaError::NoPlansConfigured);
+        }
+        if config.get_default_cost() == 0 {
+            return Err(QuotaError::InvalidRouteCost);
+        }
+        let mut plans_vec: Vec<CompiledPlan> = Vec::with_capacity(config.get_plans().len());
+        let mut plan_index: HashMapXxHash3_64<String, usize> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut max_window_ms: u64 = QUOTA_MS_PER_SEC;
+        for plan in config.get_plans() {
+            let trimmed_name: &str = plan.get_name().trim();
+            if trimmed_name.is_empty() {
+                return Err(QuotaError::EmptyPlanName);
+            }
+            if plan.get_window_secs() == 0 {
+                return Err(QuotaError::InvalidWindowSecs);
+            }
+            if plan.get_budget() == 0 {
+                return Err(QuotaError::InvalidBudget);
+            }
+            if plan.get_soft_warn_bps() > QUOTA_BPS_MAX {
+                return Err(QuotaError::InvalidSoftWarnBps);
+            }
+            let window_ms: u64 = plan.get_window_secs().saturating_mul(QUOTA_MS_PER_SEC);
+            max_window_ms = max_window_ms.max(window_ms);
+            let idx: usize = plans_vec.len();
+            plan_index.insert(trimmed_name.to_ascii_lowercase(), idx);
+            plans_vec.push(CompiledPlan {
+                name: trimmed_name.to_owned(),
+                window_ms,
+                budget: plan.get_budget(),
+                soft_warn_bps: plan.get_soft_warn_bps(),
+                overage_limit: plan.get_overage_limit(),
+                limit_str: plan.get_budget().to_string(),
+            });
+        }
+        let default_lower: String = config.get_default_plan().trim().to_ascii_lowercase();
+        let default_plan_idx: usize = *plan_index
+            .get(&default_lower)
+            .ok_or(QuotaError::UnknownDefaultPlan)?;
+        let mut exact_buckets: HashMapXxHash3_64<String, Vec<CompiledRouteCost>> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        let mut prefix_list: Vec<CompiledRouteCost> = Vec::new();
+        for route in config.get_routes() {
+            let raw_path: &str = route.get_path().trim();
+            if raw_path.is_empty() {
+                return Err(QuotaError::EmptyRoutePath);
+            }
+            if route.get_cost() == 0 {
+                return Err(QuotaError::InvalidRouteCost);
+            }
+            if route.get_is_prefix() {
+                prefix_list.push(CompiledRouteCost {
+                    prefix: normalize_prefix(raw_path),
+                    method_mask: route.get_method_mask(),
+                    cost: route.get_cost(),
+                });
+            } else {
+                exact_buckets
+                    .entry(raw_path.to_owned())
+                    .or_default()
+                    .push(CompiledRouteCost {
+                        prefix: String::new(),
+                        method_mask: route.get_method_mask(),
+                        cost: route.get_cost(),
+                    });
+            }
+        }
+        prefix_list.sort_by_key(|rule: &CompiledRouteCost| Reverse(rule.prefix.len()));
+        let mut exact_routes: HashMapXxHash3_64<String, Box<[CompiledRouteCost]>> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
+        for (path, rules) in exact_buckets {
+            exact_routes.insert(path, rules.into_boxed_slice());
+        }
+        let exempt_prefixes: Box<[String]> = config
+            .get_exempt_prefixes()
+            .iter()
+            .filter(|p: &&String| !p.trim().is_empty())
+            .map(|p: &String| normalize_prefix(p))
+            .collect::<Vec<String>>()
+            .into_boxed_slice();
+        let key_header_lower: String = config.get_key_header().trim().to_ascii_lowercase();
+        let tier_header_lower: String = config.get_tier_header().trim().to_ascii_lowercase();
+        let stale_after_ms: u64 = max_window_ms.saturating_mul(2);
+        Ok(Self {
+            epoch: Instant::now(),
+            plans: plans_vec.into_boxed_slice(),
+            plan_index,
+            default_plan_idx,
+            exact_routes,
+            prefix_routes: prefix_list.into_boxed_slice(),
+            exempt_prefixes,
+            mode: config.get_mode(),
+            key_header_lower,
+            tier_header_lower,
+            default_cost: config.get_default_cost(),
+            include_headers: config.get_include_headers(),
+            response_bytes_per_unit: config.get_response_bytes_per_unit(),
+            store: ShardedQuotaStore::new(config.get_max_keys(), stale_after_ms),
+            metrics: QuotaMetrics::new(),
+        })
+    }
+
+    /// Returns monotonic elapsed milliseconds since plugin compilation.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Milliseconds since startup epoch.
+    #[inline(always)]
+    pub(crate) fn now_ms(&self) -> u64 {
+        let Self { epoch, .. } = self;
+        epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Resolves the weighted route cost for `path` and `method_bit`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Incoming request path.
+    /// - `u16` - Method bit from [`method_to_bit`].
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Weighted cost units (`>= 1`).
+    #[inline]
+    fn route_cost(&self, path: &str, method_bit: u16) -> u64 {
+        let Self {
+            exact_routes,
+            prefix_routes,
+            default_cost,
+            ..
+        } = self;
+        if let Some(bucket) = exact_routes.get(path) {
+            for rule in bucket.iter() {
+                if rule.method_mask == QUOTA_METHOD_ANY || (rule.method_mask & method_bit) != 0 {
+                    return rule.cost;
+                }
+            }
+        }
+        if let Some(rule) = prefix_routes.iter().find(|rule: &&CompiledRouteCost| {
+            (rule.method_mask == QUOTA_METHOD_ANY || (rule.method_mask & method_bit) != 0)
+                && path_matches_prefix(path, &rule.prefix)
+        }) {
+            return rule.cost;
+        }
+        *default_cost
+    }
+
+    /// Resolves `(partition_key, plan_idx)` from [`QuotaSubject`] or configured request headers.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `(&'a str, usize)` - Borrowed partition key and dense compiled plan index.
+    #[inline]
+    fn resolve_key_and_plan<'a>(&self, ctx: &'a Context) -> (&'a str, usize) {
+        let Self {
+            plan_index,
+            default_plan_idx,
+            key_header_lower,
+            tier_header_lower,
+            ..
+        } = self;
+        let subject_opt: Option<&QuotaSubject> = ctx
+            .get_attributes()
+            .get(ATTR_QUOTA_SUBJECT_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<QuotaSubject>());
+        let key: &str = match subject_opt {
+            Some(subject) if !subject.get_key().trim().is_empty() => subject.get_key().trim(),
+            _ => request_header_trimmed(ctx.get_request(), key_header_lower)
+                .unwrap_or(QUOTA_ANONYMOUS_KEY),
+        };
+        let tier_raw: Option<&str> = subject_opt
+            .and_then(|subject: &QuotaSubject| subject.tier.as_deref())
+            .map(str::trim)
+            .filter(|t: &&str| !t.is_empty())
+            .or_else(|| request_header_trimmed(ctx.get_request(), tier_header_lower));
+        let plan_idx: usize = match tier_raw {
+            Some(tier) => plan_index
+                .get(tier)
+                .copied()
+                .or_else(|| plan_index.get(&tier.to_ascii_lowercase()).copied())
+                .unwrap_or(*default_plan_idx),
+            None => *default_plan_idx,
+        };
+        (key, plan_idx)
+    }
+
+    /// Evaluates quota accounting at `now_ms`, attaches headers/attributes, and updates 32-stripe telemetry.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `u64` - Monotonic timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `QuotaDecision` - Evaluated quota decision.
+    #[inline]
+    pub(crate) fn evaluate_at_ms(&self, ctx: &mut Context, now_ms: u64) -> QuotaDecision {
+        let Self {
+            plans,
+            default_plan_idx,
+            exempt_prefixes,
+            include_headers,
+            response_bytes_per_unit,
+            store,
+            metrics,
+            ..
+        } = self;
+        let is_exempt: bool = {
+            let path: &str = ctx.get_request().get_path();
+            exempt_prefixes
+                .iter()
+                .any(|prefix: &String| path_matches_prefix(path, prefix))
+        };
+        if is_exempt {
+            let default_plan: &CompiledPlan = &plans[*default_plan_idx];
+            let decision: QuotaDecision = QuotaDecision {
+                outcome: QuotaOutcome::Bypassed,
+                plan: default_plan.name.clone(),
+                cost: 0,
+                limit: default_plan.budget,
+                used: 0,
+                remaining: default_plan.budget,
+                reset_after_secs: 0,
+                retry_after_secs: 0,
+            };
+            metrics.record(QuotaOutcome::Bypassed);
+            ctx.set_attribute(ATTR_QUOTA_DECISION, decision.clone());
+            return decision;
+        }
+        let (slot, plan_idx, cost, resolved_key_for_meter): (
+            Arc<QuotaSlot>,
+            usize,
+            u64,
+            Option<String>,
+        ) = {
+            let (key, plan_idx): (&str, usize) = self.resolve_key_and_plan(ctx);
+            let req: &Request = ctx.get_request();
+            let cost: u64 = self.route_cost(req.get_path(), method_to_bit(req.get_method()));
+            let slot: Arc<QuotaSlot> = store.get_or_insert(key, now_ms);
+            let meter_key: Option<String> = (*response_bytes_per_unit > 0).then(|| key.to_owned());
+            (slot, plan_idx, cost, meter_key)
+        };
+        let plan: &CompiledPlan = &plans[plan_idx];
+        let (outcome, used, remaining, reset_after_secs, retry_after_secs): (
+            QuotaOutcome,
+            u64,
+            u64,
+            u64,
+            u64,
+        ) = slot.evaluate_and_charge(plan, cost, now_ms);
+        metrics.record(outcome);
+        if *include_headers {
+            let mut rem_buf: [u8; 20] = [0u8; 20];
+            let mut reset_buf: [u8; 20] = [0u8; 20];
+            let rem_str: &str = format_u64_stack(remaining, &mut rem_buf);
+            let reset_str: &str = format_u64_stack(reset_after_secs, &mut reset_buf);
+            let resp: &mut Response = ctx.get_mut_response();
+            resp.set_header(HEADER_X_QUOTA_LIMIT, &plan.limit_str);
+            resp.set_header(HEADER_X_QUOTA_REMAINING, rem_str);
+            resp.set_header(HEADER_X_QUOTA_RESET, reset_str);
+            match outcome {
+                QuotaOutcome::Warned => {
+                    resp.set_header(HEADER_X_QUOTA_WARNING, QUOTA_WARNING_SOFT);
+                }
+                QuotaOutcome::OverageAllowed => {
+                    resp.set_header(HEADER_X_QUOTA_WARNING, QUOTA_WARNING_OVERAGE);
+                }
+                _ => {}
+            }
+        }
+        if let Some(meter_key) = resolved_key_for_meter {
+            ctx.set_attribute(ATTR_QUOTA_RESOLVED_KEY, meter_key);
+            ctx.set_attribute(ATTR_QUOTA_PLAN_IDX, plan_idx);
+        }
+        let decision: QuotaDecision = QuotaDecision {
+            outcome,
+            plan: plan.name.clone(),
+            cost,
+            limit: plan.budget,
+            used,
+            remaining,
+            reset_after_secs,
+            retry_after_secs,
+        };
+        ctx.set_attribute(ATTR_QUOTA_DECISION, decision.clone());
+        decision
+    }
+
+    /// Charges optional post-response payload byte cost units into the caller's quota slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Completed request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Extra quota units charged (`0` when disabled or empty body).
+    #[inline]
+    pub(crate) fn meter_response_bytes(&self, ctx: &Context) -> u64 {
+        let Self {
+            plans,
+            response_bytes_per_unit,
+            store,
+            ..
+        } = self;
+        if *response_bytes_per_unit == 0 {
+            return 0;
+        }
+        let body_len: usize = ctx.get_response().get_body().len();
+        if body_len == 0 {
+            return 0;
+        }
+        let Some(key) = ctx
+            .get_attributes()
+            .get(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
+        else {
+            return 0;
+        };
+        let plan_idx: usize = ctx
+            .try_get_attribute::<usize, &str>(ATTR_QUOTA_PLAN_IDX)
+            .unwrap_or(0);
+        let plan: &CompiledPlan = &plans[plan_idx];
+        let extra_units: u64 = body_len.div_ceil(*response_bytes_per_unit) as u64;
+        let now_ms: u64 = self.now_ms();
+        let slot: Arc<QuotaSlot> = store.get_or_insert(key.as_str(), now_ms);
+        slot.charge_unconditional(plan, extra_units, now_ms);
+        extra_units
+    }
+
+    /// Emits a `429 Too Many Requests` + `Retry-After` response using a prebuilt H1.1 stack buffer or H2/H3/HEAD fallback.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    /// - `u64` - `Retry-After` seconds.
+    pub(crate) async fn send_rejection(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        retry_after_secs: u64,
+    ) {
+        let is_h11_non_head: bool = ctx.get_request().get_version().is_http1_1()
+            && !ctx.get_request().get_method().is_head();
+        if is_h11_non_head {
+            let mut wire_buf: [u8; 256] = [0u8; 256];
+            let wire: &[u8] = build_429_wire_stack(retry_after_secs, &mut wire_buf);
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
+            let _: Result<(), ResponseError> = stream.try_flush().await;
+            return;
+        }
+        let mut retry_buf: [u8; 20] = [0u8; 20];
+        let retry_str: &str = format_u64_stack(retry_after_secs, &mut retry_buf);
+        ctx.get_mut_response()
+            .set_status_code(HttpStatus::TooManyRequests.code())
+            .set_header(CONTENT_TYPE, QUOTA_JSON_CONTENT_TYPE)
+            .set_header(HEADER_RETRY_AFTER, retry_str)
+            .set_body(QUOTA_429_BODY);
+        let data: Vec<u8> = ctx.build_response();
+        let _: Result<(), ResponseError> = stream.try_send(data).await;
+        let _: Result<(), ResponseError> = stream.try_flush().await;
+    }
+}
+
+/// Inherent public API of [`QuotaPlugin`].
+impl QuotaPlugin {
+    /// Compiles a [`QuotaConfig`] into a sharded lock-free sliding-quota engine.
+    ///
+    /// # Arguments
+    ///
+    /// - `QuotaConfig` - Source configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<Self, QuotaError>` - Compiled plugin or validation error.
+    pub fn compile(config: QuotaConfig) -> Result<Self, QuotaError> {
+        let compiled: CompiledQuota = CompiledQuota::compile(config)?;
+        Ok(Self {
+            inner: Arc::new(compiled),
+        })
+    }
+
+    /// Initializes the global [`QuotaPlugin`] singleton once.
+    ///
+    /// # Arguments
+    ///
+    /// - `QuotaConfig` - Source configuration.
+    ///
+    /// # Returns
+    ///
+    /// - `Result<&'static Self, QuotaError>` - Global plugin handle or compile error.
+    pub fn init(config: QuotaConfig) -> Result<&'static Self, QuotaError> {
+        let compiled: Self = Self::compile(config)?;
+        Ok(QUOTA_PLUGIN.get_or_init(|| compiled))
+    }
+
+    /// Returns the initialized global [`QuotaPlugin`], if configured.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'static Self>` - Global plugin handle, or `None`.
+    #[inline(always)]
+    pub fn get() -> Option<&'static Self> {
+        QUOTA_PLUGIN.get()
+    }
+
+    /// Attaches a [`QuotaSubject`] to `ctx`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `QuotaSubject` - Caller key and optional tier override.
+    pub fn attach_subject(ctx: &mut Context, subject: QuotaSubject) {
+        ctx.set_attribute(ATTR_QUOTA_SUBJECT, subject);
+    }
+
+    /// Reads the [`QuotaDecision`] recorded on `ctx`, if evaluated.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<QuotaDecision>` - Recorded quota decision.
+    pub fn decision(ctx: &Context) -> Option<QuotaDecision> {
+        ctx.try_get_attribute::<QuotaDecision, &str>(ATTR_QUOTA_DECISION)
+    }
+
+    /// Evaluates quota for `ctx` using the current monotonic clock.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `QuotaDecision` - Evaluation result.
+    #[inline]
+    pub fn evaluate(&self, ctx: &mut Context) -> QuotaDecision {
+        let Self { inner } = self;
+        let now_ms: u64 = inner.now_ms();
+        inner.evaluate_at_ms(ctx, now_ms)
+    }
+
+    /// Evaluates quota for `ctx` at an explicit monotonic millisecond timestamp `now_ms`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `u64` - Explicit monotonic millisecond timestamp.
+    ///
+    /// # Returns
+    ///
+    /// - `QuotaDecision` - Evaluation result.
+    #[inline]
+    pub fn evaluate_at_ms(&self, ctx: &mut Context, now_ms: u64) -> QuotaDecision {
+        let Self { inner } = self;
+        inner.evaluate_at_ms(ctx, now_ms)
+    }
+
+    /// Meters response payload bytes against the caller's active quota slot.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `u64` - Extra quota units charged (`0` when disabled or empty body).
+    #[inline]
+    pub fn meter_response_bytes(&self, ctx: &Context) -> u64 {
+        let Self { inner } = self;
+        inner.meter_response_bytes(ctx)
+    }
+
+    /// Captures a point-in-time snapshot of all 32 telemetry stripes.
+    ///
+    /// # Returns
+    ///
+    /// - `QuotaMetricsSnapshot` - Aggregated counts across all stripes.
+    #[inline]
+    pub fn stats(&self) -> QuotaMetricsSnapshot {
+        let Self { inner } = self;
+        inner.metrics.snapshot()
+    }
+
+    /// Returns the number of distinct partition keys currently tracked across all 64 shards.
+    ///
+    /// # Returns
+    ///
+    /// - `usize` - Live tracked key count.
+    #[inline]
+    pub fn tracked_keys(&self) -> usize {
+        let Self { inner } = self;
+        inner.store.key_count.value.load(Ordering::Relaxed)
+    }
+
+    /// Synchronously enforces quota on `ctx`, stashing `Retry-After` only when blocking.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when permitted (or in `Monitor` mode); `false` when blocking.
+    #[inline(always)]
+    pub(crate) fn try_enforce_sync(&self, ctx: &mut Context) -> bool {
+        let Self { inner } = self;
+        let decision: QuotaDecision = inner.evaluate_at_ms(ctx, inner.now_ms());
+        if decision.get_outcome() != QuotaOutcome::Rejected || inner.mode == QuotaMode::Monitor {
+            return true;
+        }
+        ctx.set_attribute(
+            ATTR_QUOTA_REJECT_RETRY_AFTER,
+            decision.get_retry_after_secs(),
+        );
+        false
+    }
+
+    /// Emits a `429 Too Many Requests` rejection response onto `stream`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active client stream.
+    /// - `&mut Context` - Active request/response context.
+    /// - `u64` - `Retry-After` seconds.
+    pub(crate) async fn send_rejection(
+        &self,
+        stream: &mut Stream,
+        ctx: &mut Context,
+        retry_after_secs: u64,
+    ) {
+        let Self { inner } = self;
+        inner.send_rejection(stream, ctx, retry_after_secs).await;
+    }
+}
+
+/// Implements [`ServerHook`] for [`QuotaRequestHook`].
+impl ServerHook for QuotaRequestHook {
+    /// Constructs a per-request [`QuotaRequestHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Synchronously evaluates multi-tier sliding quotas with zero future allocation on permitted traffic.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when permitted; `None` when rejecting in `Block` mode.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        let Some(plugin) = QuotaPlugin::get() else {
+            return Some(Status::Continue);
+        };
+        if plugin.try_enforce_sync(ctx) {
+            Some(Status::Continue)
+        } else {
+            None
+        }
+    }
+
+    /// Emits a prebuilt `429 Too Many Requests` + `Retry-After` response when quota is exhausted.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - `Status::Continue` when permitted, `Status::Reject` when quota is exhausted.
+    async fn handle(self, stream: &mut Stream, ctx: &mut Context) -> Status {
+        let Some(plugin) = QuotaPlugin::get() else {
+            return Status::Continue;
+        };
+        if let Some(retry_after) = ctx.try_get_attribute::<u64, &str>(ATTR_QUOTA_REJECT_RETRY_AFTER)
+        {
+            plugin.send_rejection(stream, ctx, retry_after).await;
+            return Status::Reject;
+        }
+        if plugin.try_enforce_sync(ctx) {
+            return Status::Continue;
+        }
+        let retry_after: u64 = ctx
+            .try_get_attribute::<u64, &str>(ATTR_QUOTA_REJECT_RETRY_AFTER)
+            .unwrap_or(1);
+        plugin.send_rejection(stream, ctx, retry_after).await;
+        Status::Reject
+    }
+}
+
+/// Implements [`ServerHook`] for [`QuotaResponseHook`].
+impl ServerHook for QuotaResponseHook {
+    /// Constructs a per-response [`QuotaResponseHook`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Hook instance.
+    async fn new(_: &mut Stream, _: &mut Context) -> Self {
+        Self
+    }
+
+    /// Synchronously meters response payload bytes without allocating a future.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - Always `Some(Status::Continue)`.
+    #[inline(always)]
+    fn try_handle_sync(_: &mut Stream, ctx: &mut Context) -> Option<Status> {
+        if let Some(plugin) = QuotaPlugin::get() {
+            let _: u64 = plugin.meter_response_bytes(ctx);
+        }
+        Some(Status::Continue)
+    }
+
+    /// Fallback async hook handler for response payload-byte metering.
+    ///
+    /// # Arguments
+    ///
+    /// - `Self` - Hook instance.
+    /// - `&mut Stream` - Connection stream.
+    /// - `&mut Context` - Request context.
+    ///
+    /// # Returns
+    ///
+    /// - `Status` - Always `Status::Continue`.
+    async fn handle(self, _: &mut Stream, ctx: &mut Context) -> Status {
+        if let Some(plugin) = QuotaPlugin::get() {
+            let _: u64 = plugin.meter_response_bytes(ctx);
+        }
+        Status::Continue
+    }
+}

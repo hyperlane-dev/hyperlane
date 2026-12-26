@@ -2167,6 +2167,11 @@ async fn request_fast_header_user_agent_and_upgrade_paths() {
     stream.try_fill_http_request(&mut req).await.unwrap();
     assert_eq!(*req.get_version(), HttpVersion::Http1_0);
     assert_eq!(req.get_path(), "/v10");
+    let mut resp_not_found: Response = Response::default();
+    resp_not_found
+        .set_status_code(HttpStatus::NotFound.code())
+        .set_body(b"no");
+    stream.try_send_response(&mut resp_not_found).await.unwrap();
     let mut resp_reason: Response = Response::default();
     resp_reason
         .set_status_code(HttpStatus::Ok.code())

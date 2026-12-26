@@ -97,13 +97,39 @@ pub(crate) const RESPONSE_TOO_LARGE: &str = "HTTP response exceeds maximum allow
 /// The error for an excessive sequence of 1xx interim responses.
 pub(crate) const TOO_MANY_INTERIM_RESPONSES: &str = "Too many interim HTTP responses";
 
+/// ASCII `'0'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_ZERO: u8 = b'0';
+
+/// ASCII `'9'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_NINE: u8 = b'9';
+
+/// ASCII `'a'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_LOWER_A: u8 = b'a';
+
+/// ASCII `'f'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_LOWER_F: u8 = b'f';
+
+/// ASCII `'A'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_UPPER_A: u8 = b'A';
+
+/// ASCII `'F'` byte boundary for chunk-size hex parsing.
+pub(crate) const PARSER_HEX_UPPER_F: u8 = b'F';
+
+/// Canonical ASCII reason phrase bytes for HTTP `200 OK`.
+pub(crate) const REASON_OK_BYTES: &[u8] = b"OK";
+
+/// Canonical reason phrase string for HTTP `200 OK`.
+pub(crate) const REASON_OK_STR: &str = "OK";
+
 /// The separator before a chunk extension.
 pub(crate) const CHUNK_EXTENSION_SEPARATOR: u8 = b';';
 
 /// SWAR constant with the lowest bit set in every byte lane of a `u64`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const REQ_SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
 
 /// SWAR constant with the highest bit set in every byte lane of a `u64`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) const REQ_SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
 
 /// SWAR constant repeating `\n` across all 8 lanes of a `u64`.

@@ -101,3 +101,11 @@ pub struct SchedulerHandle {
     /// Per-job named metric handles.
     pub(crate) metrics: Vec<(String, Arc<JobMetrics>)>,
 }
+
+/// Monotonic wall-clock anchor avoiding repeated `SystemTime::now()` syscalls.
+pub(crate) struct SchedulerClockAnchor {
+    /// Monotonic instant captured once at initialization.
+    pub(crate) instant: Instant,
+    /// Unix epoch seconds captured once at initialization.
+    pub(crate) unix_secs: i64,
+}

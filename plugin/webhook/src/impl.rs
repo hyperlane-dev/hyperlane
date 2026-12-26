@@ -948,12 +948,21 @@ impl WebhookVerifier {
     /// # Returns
     ///
     /// - `u64` - Seconds since Unix epoch.
-    #[inline]
+    #[inline(always)]
     pub fn webhook_now_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|dur: Duration| dur.as_secs())
-            .unwrap_or(0)
+        let anchor: &WebhookClockAnchor = WEBHOOK_CLOCK_ANCHOR.get_or_init(|| {
+            let unix_secs: u64 = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|dur: Duration| dur.as_secs())
+                .unwrap_or(0);
+            WebhookClockAnchor {
+                instant: Instant::now(),
+                unix_secs,
+            }
+        });
+        anchor
+            .unix_secs
+            .wrapping_add(anchor.instant.elapsed().as_secs())
     }
 
     /// Computes the FIPS 180-4 SHA-256 digest of `data` with zero heap allocations.

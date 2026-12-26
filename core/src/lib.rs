@@ -69,7 +69,7 @@ use std::{
 };
 
 use {
-    bytes::{Buf, Bytes},
+    bytes::{Buf, Bytes, BytesMut},
     futures::{FutureExt, StreamExt, stream::FuturesUnordered},
     h2::{
         self, Reason,

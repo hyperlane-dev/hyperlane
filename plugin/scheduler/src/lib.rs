@@ -8,6 +8,7 @@ mod r#const;
 mod r#enum;
 mod r#fn;
 mod r#impl;
+mod r#static;
 mod r#struct;
 mod r#trait;
 
@@ -17,7 +18,7 @@ mod tests;
 
 pub use {r#const::*, r#enum::*, r#struct::*, r#trait::*};
 
-pub(crate) use r#fn::*;
+pub(crate) use {r#fn::*, r#static::*};
 
 use std::{
     cmp::Reverse,
@@ -29,7 +30,7 @@ use std::{
     pin::{Pin, pin},
     str::SplitAsciiWhitespace,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},

@@ -298,6 +298,7 @@ pub(crate) async fn serve_h3_connection(
                 }
             }
             let mut accepted_bi: usize = 0;
+            let mut pushed_extra: bool = false;
             while accepted_bi < 64 {
                 match Future::poll(accept_bi.as_mut(), cx) {
                     Poll::Ready(Ok((send, recv))) => {
@@ -343,6 +344,7 @@ pub(crate) async fn serve_h3_connection(
                                     req_slot,
                                 ),
                             );
+                            pushed_extra = true;
                         }
                         accepted_bi += 1;
                     }
@@ -354,7 +356,7 @@ pub(crate) async fn serve_h3_connection(
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let need_loop: bool = completed_reqs > 0 || (accepted_bi > 0 && active_mask != 0);
+            let need_loop: bool = completed_reqs > 0 || pushed_extra;
             if !need_loop {
                 return Poll::Pending;
             }

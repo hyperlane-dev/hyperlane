@@ -253,6 +253,33 @@ pub(crate) fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
+/// Encodes a QUIC variable-length integer (RFC 9000 §16) into a stack array.
+///
+/// # Arguments
+///
+/// - `u64` - The integer value (must be `< 2^62`).
+/// - `&mut [u8; 8]` - Destination stack byte array.
+///
+/// # Returns
+///
+/// - `usize` - Number of encoded bytes written into `out` (`1`, `2`, `4`, or `8`).
+#[inline(always)]
+pub(crate) fn encode_varint_stack(val: u64, out: &mut [u8; 8]) -> usize {
+    if val < 64 {
+        out[0] = val as u8;
+        1
+    } else if val < 16_384 {
+        out[..2].copy_from_slice(&((val as u16) | 0x4000).to_be_bytes());
+        2
+    } else if val < 1_073_741_824 {
+        out[..4].copy_from_slice(&((val as u32) | 0x8000_0000).to_be_bytes());
+        4
+    } else {
+        out.copy_from_slice(&(val | 0xC000_0000_0000_0000).to_be_bytes());
+        8
+    }
+}
+
 /// Encodes a QUIC variable-length integer (RFC 9000 §16) into `out`.
 ///
 /// # Arguments
@@ -261,18 +288,9 @@ pub(crate) fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 /// - `&mut Vec<u8>` - The destination byte buffer.
 #[inline(always)]
 pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) {
-    if val < 64 {
-        out.push(val as u8);
-    } else if val < 16_384 {
-        let bytes: [u8; 2] = ((val as u16) | 0x4000).to_be_bytes();
-        out.extend_from_slice(&bytes);
-    } else if val < 1_073_741_824 {
-        let bytes: [u8; 4] = ((val as u32) | 0x8000_0000).to_be_bytes();
-        out.extend_from_slice(&bytes);
-    } else {
-        let bytes: [u8; 8] = (val | 0xC000_0000_0000_0000).to_be_bytes();
-        out.extend_from_slice(&bytes);
-    }
+    let mut buf: [u8; 8] = [0; 8];
+    let len: usize = encode_varint_stack(val, &mut buf);
+    out.extend_from_slice(&buf[..len]);
 }
 
 /// Decodes a QPACK/HPACK prefix integer (RFC 7541 §5.1).
@@ -1388,6 +1406,29 @@ fn try_encode_fast_h3_200_head(
     })
 }
 
+/// Patches the HTTP/3 frame length varint at `frame_start + 1` in place using a stack buffer.
+///
+/// # Arguments
+///
+/// - `&mut Vec<u8>` - Wire buffer holding the frame type, 1-byte placeholder, and encoded payload.
+/// - `usize` - Offset of the frame type byte inside `out`.
+/// - `usize` - Offset of the first payload byte inside `out`.
+#[inline(always)]
+fn patch_h3_frame_len(out: &mut Vec<u8>, frame_start: usize, payload_start: usize) {
+    let block_len: usize = out.len() - payload_start;
+    if block_len < 64 {
+        out[frame_start + 1] = block_len as u8;
+        return;
+    }
+    let mut len_buf: [u8; 8] = [0; 8];
+    let varint_len: usize = encode_varint_stack(block_len as u64, &mut len_buf);
+    let extra: usize = varint_len - 1;
+    let old_len: usize = out.len();
+    out.resize(old_len + extra, 0);
+    out.copy_within(payload_start..old_len, payload_start + extra);
+    out[frame_start + 1..frame_start + 1 + varint_len].copy_from_slice(&len_buf[..varint_len]);
+}
+
 /// Encodes an HTTP/3 `HEADERS` frame directly from a framework [`Response`] without HTTP/1.1 serialization.
 ///
 /// Returns `None` when active compression, `Transfer-Encoding`, or `Connection`-nominated headers
@@ -1572,18 +1613,7 @@ pub(crate) fn encode_h3_response_direct(
             out.extend_from_slice(digits);
         }
     }
-    let block_len: usize = out.len() - payload_start;
-    if block_len < 64 {
-        out[frame_start + 1] = block_len as u8;
-    } else {
-        let mut len_buf: Vec<u8> = Vec::with_capacity(8);
-        encode_varint(block_len as u64, &mut len_buf);
-        let extra: usize = len_buf.len() - 1;
-        let old_len: usize = out.len();
-        out.resize(old_len + extra, 0);
-        out.copy_within(payload_start..old_len, payload_start + extra);
-        out[frame_start + 1..frame_start + 1 + len_buf.len()].copy_from_slice(&len_buf);
-    }
+    patch_h3_frame_len(out, frame_start, payload_start);
     Some(Ok(H3EncodedResponseMeta {
         announced_len: if suppress_body { None } else { emit_cl },
         suppress_body,
@@ -1731,18 +1761,7 @@ pub(crate) fn encode_h3_response_head(
             encode_qpack_header(lowered.as_bytes(), value.as_bytes(), out);
         }
     }
-    let block_len: usize = out.len() - payload_start;
-    if block_len < 64 {
-        out[frame_start + 1] = block_len as u8;
-    } else {
-        let mut len_buf: Vec<u8> = Vec::with_capacity(8);
-        encode_varint(block_len as u64, &mut len_buf);
-        let extra: usize = len_buf.len() - 1;
-        let old_len: usize = out.len();
-        out.resize(old_len + extra, 0);
-        out.copy_within(payload_start..old_len, payload_start + extra);
-        out[frame_start + 1..frame_start + 1 + len_buf.len()].copy_from_slice(&len_buf);
-    }
+    patch_h3_frame_len(out, frame_start, payload_start);
     Ok(H3EncodedResponseMeta {
         announced_len: if suppress_body { None } else { announced_len },
         suppress_body,

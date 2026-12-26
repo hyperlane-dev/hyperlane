@@ -226,7 +226,28 @@ pub(crate) fn put_sync_h1_conn(
         .put(lookup, stream);
 }
 
-/// Retrieves a cloned multiplexed HTTP/2 sender matching `lookup` under a shared read lock without allocating.
+/// Maps an origin tuple `(is_https, host, port)` deterministically onto one of 16 HTTP/2 pool shards.
+///
+/// # Arguments
+///
+/// - `bool` - Whether the target uses TLS.
+/// - `&str` - Target hostname or IP literal (case-insensitive).
+/// - `u16` - Target TCP port.
+///
+/// # Returns
+///
+/// - `usize` - Shard index in `0..H2_POOL_SHARDS`.
+#[inline(always)]
+pub(crate) fn h2_pool_shard_idx(is_https: bool, host: &str, port: u16) -> usize {
+    let mut hash: u64 = H2_POOL_HASH_OFFSET ^ (u64::from(port) << 1) ^ u64::from(is_https);
+    for &byte in host.as_bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(H2_POOL_HASH_PRIME);
+    }
+    ((hash ^ (hash >> 32)) as usize) & (H2_POOL_SHARDS - 1)
+}
+
+/// Retrieves a cloned multiplexed HTTP/2 sender matching `lookup` from its cache-aligned shard without allocating.
 ///
 /// # Arguments
 ///
@@ -237,13 +258,18 @@ pub(crate) fn put_sync_h1_conn(
 /// - `Option<SendRequest<Bytes>>` - Cloned HTTP/2 request sender, or `None`.
 #[inline(always)]
 pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>> {
-    let generation: u64 = H2_POOL_GEN.load(Ordering::Acquire);
+    let pool: &ShardedH2Pool = ASYNC_H2_POOL.get_or_init(ShardedH2Pool::new);
+    let shard_idx: usize = h2_pool_shard_idx(lookup.is_https, lookup.host, lookup.port);
+    let shard: &H2PoolShard = &pool.shards[shard_idx];
+    let generation: u64 = shard.generation.load(Ordering::Acquire);
     let local_hit: Option<SendRequest<Bytes>> =
-        H2_LOCAL_CACHE.with(|cache: &RefCell<(u64, H2PoolList)>| {
-            let mut guard: RefMut<'_, (u64, H2PoolList)> = cache.borrow_mut();
-            if guard.0 != generation {
-                guard.0 = generation;
-                guard.1.clear();
+        H2_LOCAL_CACHE.with(|cache: &RefCell<([u64; H2_POOL_SHARDS], H2PoolList)>| {
+            let mut guard: RefMut<'_, ([u64; H2_POOL_SHARDS], H2PoolList)> = cache.borrow_mut();
+            if guard.0[shard_idx] != generation {
+                guard.0[shard_idx] = generation;
+                guard.1.retain(|(k, _): &(PoolKey, SendRequest<Bytes>)| {
+                    h2_pool_shard_idx(k.is_https, &k.host, k.port) != shard_idx
+                });
                 return None;
             }
             guard
@@ -265,9 +291,8 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
     if local_hit.is_some() {
         return local_hit;
     }
-    let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
     let entries: RwLockReadGuard<'_, H2PoolList> =
-        lock.read().unwrap_or_else(PoisonError::into_inner);
+        shard.lock.read().unwrap_or_else(PoisonError::into_inner);
     let found: Option<(PoolKey, SendRequest<Bytes>)> = entries
         .iter()
         .find(|(k, _): &&(PoolKey, SendRequest<Bytes>)| {
@@ -284,8 +309,8 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
         .map(|(k, sender): &(PoolKey, SendRequest<Bytes>)| (k.clone(), sender.clone()));
     drop(entries);
     if let Some((key, sender)) = found {
-        H2_LOCAL_CACHE.with(|cache: &RefCell<(u64, H2PoolList)>| {
-            let mut guard: RefMut<'_, (u64, H2PoolList)> = cache.borrow_mut();
+        H2_LOCAL_CACHE.with(|cache: &RefCell<([u64; H2_POOL_SHARDS], H2PoolList)>| {
+            let mut guard: RefMut<'_, ([u64; H2_POOL_SHARDS], H2PoolList)> = cache.borrow_mut();
             if guard.1.len() >= H2_LOCAL_CACHE_MAX_ENTRIES {
                 guard.1.clear();
             }
@@ -296,16 +321,18 @@ pub(crate) fn get_h2_sender(lookup: PoolLookup<'_>) -> Option<SendRequest<Bytes>
     None
 }
 
-/// Stores or replaces an active multiplexed HTTP/2 sender in the pool.
+/// Stores or replaces an active multiplexed HTTP/2 sender in its target shard.
 ///
 /// # Arguments
 ///
 /// - `PoolLookup<'_>` - Borrowed origin, proxy, and TLS trust store lookup parameters.
 /// - `SendRequest<Bytes>` - Active HTTP/2 sender handle.
 pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) {
-    let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
+    let pool: &ShardedH2Pool = ASYNC_H2_POOL.get_or_init(ShardedH2Pool::new);
+    let shard_idx: usize = h2_pool_shard_idx(lookup.is_https, lookup.host, lookup.port);
+    let shard: &H2PoolShard = &pool.shards[shard_idx];
     let mut entries: RwLockWriteGuard<'_, H2PoolList> =
-        lock.write().unwrap_or_else(PoisonError::into_inner);
+        shard.lock.write().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, existing)) =
         entries
             .iter_mut()
@@ -322,11 +349,11 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
             })
     {
         *existing = sender;
-        H2_POOL_GEN.fetch_add(1, Ordering::Release);
+        shard.generation.fetch_add(1, Ordering::Release);
         return;
     }
     let mut evicted: bool = false;
-    if entries.len() >= POOL_MAX_IDLE_TOTAL {
+    if entries.len() >= H2_POOL_MAX_PER_SHARD {
         let _: (PoolKey, SendRequest<Bytes>) = entries.remove(0);
         evicted = true;
     }
@@ -340,19 +367,21 @@ pub(crate) fn put_h2_sender(lookup: PoolLookup<'_>, sender: SendRequest<Bytes>) 
     );
     entries.push((key, sender));
     if evicted {
-        H2_POOL_GEN.fetch_add(1, Ordering::Release);
+        shard.generation.fetch_add(1, Ordering::Release);
     }
 }
 
-/// Removes a closed or broken HTTP/2 sender matching `lookup` from the pool.
+/// Removes a closed or broken HTTP/2 sender matching `lookup` from its target shard.
 ///
 /// # Arguments
 ///
 /// - `PoolLookup<'_>` - Borrowed origin, proxy, and TLS trust store lookup parameters.
 pub(crate) fn remove_h2_sender(lookup: PoolLookup<'_>) {
-    let lock: &RwLock<H2PoolList> = ASYNC_H2_POOL.get_or_init(|| RwLock::new(Vec::new()));
+    let pool: &ShardedH2Pool = ASYNC_H2_POOL.get_or_init(ShardedH2Pool::new);
+    let shard_idx: usize = h2_pool_shard_idx(lookup.is_https, lookup.host, lookup.port);
+    let shard: &H2PoolShard = &pool.shards[shard_idx];
     let mut entries: RwLockWriteGuard<'_, H2PoolList> =
-        lock.write().unwrap_or_else(PoisonError::into_inner);
+        shard.lock.write().unwrap_or_else(PoisonError::into_inner);
     if let Some(pos) = entries
         .iter()
         .position(|(k, _): &(PoolKey, SendRequest<Bytes>)| {
@@ -368,7 +397,7 @@ pub(crate) fn remove_h2_sender(lookup: PoolLookup<'_>) {
         })
     {
         let _: (PoolKey, SendRequest<Bytes>) = entries.swap_remove(pos);
-        H2_POOL_GEN.fetch_add(1, Ordering::Release);
+        shard.generation.fetch_add(1, Ordering::Release);
     }
 }
 
