@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn chunked_decoder_handles_multiple_chunks() {
+    let mut decoder: ChunkedDecoder = ChunkedDecoder::new();
+    assert!(
+        decoder
+            .advance(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+            .unwrap()
+    );
+    assert_eq!(decoder.into_decoded().unwrap(), b"hello world");
+}
+
+#[test]
 fn split_multi_byte_preserves_non_overlapping_segments() {
     assert_eq!(
         split_multi_byte(b"left::middle::right", b"::"),

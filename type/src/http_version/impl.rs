@@ -24,6 +24,7 @@ impl fmt::Display for HttpVersion {
     }
 }
 
+/// Inherent implementation of [`HttpVersion`].
 impl HttpVersion {
     /// Returns the version's text without copying it.
     ///
@@ -33,6 +34,7 @@ impl HttpVersion {
     /// # Returns
     ///
     /// - `&str` - The version's text.
+    #[inline(always)]
     pub fn as_str(&self) -> &str {
         match self {
             Self::Http0_9 => HTTP_VERSION_0_9,
@@ -63,18 +65,20 @@ impl FromStr for HttpVersion {
     /// # Returns
     ///
     /// A `Result` containing the `HttpVersion` variant if successful, or `Self::Err` on failure.
+    #[inline(always)]
     fn from_str(version_str: &str) -> Result<Self, Self::Err> {
         match version_str {
-            HTTP_VERSION_0_9 => Ok(Self::Http0_9),
-            HTTP_VERSION_1_0 => Ok(Self::Http1_0),
             HTTP_VERSION_1_1 => Ok(Self::Http1_1),
             HTTP_VERSION_2 => Ok(Self::Http2),
             HTTP_VERSION_3 => Ok(Self::Http3),
+            HTTP_VERSION_1_0 => Ok(Self::Http1_0),
+            HTTP_VERSION_0_9 => Ok(Self::Http0_9),
             _ => Ok(Self::Unknown(version_str.to_string())),
         }
     }
 }
 
+/// Inherent implementation of [`HttpVersion`].
 impl HttpVersion {
     /// Checks if the current version is HTTP/0.9.
     ///

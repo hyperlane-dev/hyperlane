@@ -125,6 +125,23 @@ pub(crate) const HYPERLANE_ATTR_NAMES: &[&str] = &[
     "ws",
 ];
 
+/// 64-entry bitmask table (`256 B`, L1-resident) encoding valid `(b0, b1)` two-byte prefixes inside `#[...]` for Hyperlane attributes, whitespace, and `::` paths.
+pub(crate) const HYPERLANE_ATTR_PAIR_MASK: [u32; 64] = {
+    let mut table: [u32; 64] = [0u32; 64];
+    table[(b' ' & 63) as usize] = u32::MAX;
+    table[(b'\t' & 63) as usize] = u32::MAX;
+    table[(b':' & 63) as usize] = u32::MAX;
+    let mut idx: usize = 0;
+    while idx < HYPERLANE_ATTR_NAMES.len() {
+        let bytes: &[u8] = HYPERLANE_ATTR_NAMES[idx].as_bytes();
+        let b0: usize = (bytes[0] & 63) as usize;
+        let b1_bit: u32 = 1u32 << (bytes[1] & 31);
+        table[b0] |= b1_bit;
+        idx += 1;
+    }
+    table
+};
+
 /// Error prefix returned when `hyperlane fmt --check` detects unformatted Hyperlane attributes.
 pub(crate) const ERR_HYPERLANE_ATTR_CHECK_FAILED: &str =
     "unformatted Hyperlane attributes found in";
