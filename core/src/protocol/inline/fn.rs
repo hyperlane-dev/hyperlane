@@ -50,7 +50,12 @@ pub(crate) fn lookup_inline_hook(handler: &ServerHookHandler) -> CompiledHook {
     let map: RwLockReadGuard<'_, HashMap<usize, InlineHookEntry>> =
         registry().read().unwrap_or_else(PoisonError::into_inner);
     if let Some(&(start, try_sync)) = map.get(&key) {
-        return CompiledHook::Inline { start, try_sync };
+        let _: InlineSyncFn = try_sync;
+        return CompiledHook::Inline {
+            start,
+            #[cfg(test)]
+            try_sync,
+        };
     }
     CompiledHook::Dynamic(Arc::clone(handler))
 }

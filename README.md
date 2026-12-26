@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 56 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 57 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 56 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 56 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 57 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["56 Opt-In Plugins\nAuth · Bot Guard · Bulkhead · Cache · Content Negotiation · CORS · CSRF · Dedup · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Load Shed · OpenAPI · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Signing · Validation · WAF ..."]
+    App --> Plugins["57 Opt-In Plugins\nAuth · Bot Guard · Bulkhead · Cache · Content Negotiation · CORS · CSRF · Dedup · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Load Shed · OpenAPI · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Shadow · Signing · Validation · WAF ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -155,7 +155,7 @@ All 65 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (56)
+### Opt-In Plugin Ecosystem (57)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -206,6 +206,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-scheduler`](./plugin/scheduler/README.md)                     | `plugin/scheduler/`           | Background async interval & 5-field UTC cron job scheduler with overlap guard, panic isolation & atomic metrics            |
 | [`hyperlane-plugin-security`](./plugin/security/README.md)                       | `plugin/security/`            | Prebuilt HSTS/CSP/COOP/COEP/CORP headers, stateless HMAC-SHA256 CSRF, host/URI/traversal guards                            |
 | [`hyperlane-plugin-session`](./plugin/session/README.md)                         | `plugin/session/`             | 64-shard bounded session store, HMAC-SHA256 signed cookies, dirty-tracked zero-write reads                                 |
+| [`hyperlane-plugin-shadow`](./plugin/shadow/README.md)                           | `plugin/shadow/`              | Zero-alloc traffic shadowing & dark-launch mirroring, `XxHash3_64`/`xoroshiro128++` bps sampling & lock-free bounded queue |
 | [`hyperlane-plugin-shutdown`](./plugin/shutdown/README.md)                       | `plugin/shutdown/`            | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII drain guards, LIFO callbacks                            |
 | [`hyperlane-plugin-signing`](./plugin/signing/README.md)                         | `plugin/signing/`             | Pure-Rust HMAC-SHA256 request signing, precomputed midstates, `O(1)` key rotation, streaming base & 64-shard replay        |
 | [`hyperlane-plugin-sse`](./plugin/sse/README.md)                                 | `plugin/sse/`                 | WHATWG SSE framing, CRLF sanitization, 64-way sharded topic pub/sub, `Last-Event-ID` replay                                |
@@ -229,7 +230,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 56 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 57 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

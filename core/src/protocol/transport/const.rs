@@ -101,6 +101,9 @@ pub(crate) const TLS_KEY_UPDATE_NOT_REQUESTED: [u8; 5] = [TLS_HANDSHAKE_KEY_UPDA
 /// RFC 8446 §5.5 AES-GCM per-key record limit (`2^24 - 1`) before automatic TLS 1.3 `KeyUpdate`.
 pub(crate) const TLS13_AES_GCM_TX_LIMIT: u64 = (1u64 << 24) - 1;
 
+/// RFC 8446 §5.5 ChaCha20-Poly1305 per-key record limit before automatic TLS 1.3 `KeyUpdate`.
+pub(crate) const TLS13_CHACHA20_TX_LIMIT: u64 = u64::MAX - 1;
+
 /// Failure reported when in-place TLS 1.3 AEAD encryption or decryption fails.
 pub(crate) const TLS_DECRYPT_FAILED: &str = "tls 1.3 record aead failed";
 

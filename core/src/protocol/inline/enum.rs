@@ -51,6 +51,7 @@ pub(crate) enum CompiledHook {
         /// Monomorphized fused inline future starter.
         start: InlineStartFn,
         /// Zero-future synchronous fast path (`ServerHook::try_handle_sync`).
+        #[cfg(test)]
         try_sync: InlineSyncFn,
     },
     /// Arbitrary user-supplied [`ServerHookHandler`] closure.

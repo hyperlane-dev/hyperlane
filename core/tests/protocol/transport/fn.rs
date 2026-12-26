@@ -1626,22 +1626,67 @@ fn tls13_direct_engine_full_coverage() {
             .unwrap();
     cfg_cc.alpn_protocols = vec![b"h2".to_vec()];
     cfg_cc.enable_secret_extraction = true;
-    let (mut tr_cc, _cl_cc): (TlsTransport<MockIo>, UnbufferedClientConnection) =
+    let (mut tr_cc, mut cl_cc): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::new(cfg_cc), client_cfg_h2, None, &[]);
-    assert!(matches!(tr_cc.session, TlsSession::Unbuffered(_)));
-    if let TlsSession::Unbuffered(conn) = mem::replace(
-        &mut tr_cc.session,
-        TlsSession::Unbuffered(Box::new(
-            UnbufferedServerConnection::new(build_unbuffered_test_server_tls(vec![
-                b"http/1.1".to_vec(),
-            ]))
-            .unwrap(),
-        )),
-    ) {
-        let (secrets, _): (ExtractedSecrets, KernelConnection<ServerConnectionData>) =
-            conn.dangerous_into_kernel_connection().unwrap();
-        assert!(build_tls13_cipher(secrets.tx.0, secrets.tx.1).is_err());
+    assert!(matches!(tr_cc.session, TlsSession::Direct(_)));
+    let rec_cc: Vec<u8> = client_encrypt_record(&mut cl_cc, b"chacha20-ok");
+    tr_cc.tcp.push_read(rec_cc);
+    let mut b_cc: [u8; 16] = [0; 16];
+    let mut rb_cc: ReadBuf<'_> = ReadBuf::new(&mut b_cc);
+    assert!(matches!(
+        Pin::new(&mut tr_cc).poll_read(&mut cx, &mut rb_cc),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rb_cc.filled(), b"chacha20-ok");
+    let cc_slices: [IoSlice<'_>; 3] = [
+        IoSlice::new(b"cha"),
+        IoSlice::new(b"cha"),
+        IoSlice::new(b"20-vec"),
+    ];
+    assert!(matches!(
+        Pin::new(&mut tr_cc).poll_write_vectored(&mut cx, &cc_slices),
+        Poll::Ready(Ok(12))
+    ));
+    let mut cc_written: Vec<u8> = tr_cc.tcp.take_written();
+    let mut cc_plain: Vec<u8> = Vec::new();
+    while !cc_written.is_empty() {
+        let UnbufferedStatus { discard, state } = cl_cc.process_tls_records(&mut cc_written);
+        if let Ok(ConnectionState::ReadTraffic(mut rt)) = state {
+            while let Some(rec) = rt.next_record() {
+                cc_plain.extend_from_slice(rec.unwrap().payload);
+            }
+        }
+        if discard == 0 {
+            break;
+        }
+        cc_written.drain(..discard);
     }
+    assert_eq!(cc_plain, b"chacha20-vec");
+    tr_cc.tcp.push_write_step(WriteStep::Zero);
+    assert!(matches!(
+        Pin::new(&mut tr_cc).poll_write_vectored(&mut cx, &cc_slices),
+        Poll::Ready(Err(_))
+    ));
+    tr_cc.out_buf = vec![1, 2, 3];
+    tr_cc.out_pos = 0;
+    tr_cc.out_len = 3;
+    assert!(matches!(
+        Pin::new(&mut tr_cc).poll_write_vectored(&mut cx, &cc_slices),
+        Poll::Ready(Ok(12))
+    ));
+    let _: Vec<u8> = tr_cc.tcp.take_written();
+    let saved_cc_limit: u64 = direct_session_mut(&mut tr_cc).tx_limit;
+    direct_session_mut(&mut tr_cc).tx_limit = 0;
+    assert!(matches!(
+        Pin::new(&mut tr_cc).poll_write_vectored(&mut cx, &cc_slices),
+        Poll::Ready(Ok(12))
+    ));
+    direct_session_mut(&mut tr_cc).tx_limit = saved_cc_limit;
+    tr_cc.write_closed = true;
+    assert!(matches!(
+        Pin::new(&mut tr_cc).poll_write_vectored(&mut cx, &cc_slices),
+        Poll::Ready(Err(_))
+    ));
     let server_cfg: Arc<rustls::ServerConfig> =
         build_test_server_tls(vec![b"http/1.1".to_vec()], 0);
     let client_cfg: Arc<ClientConfig> = build_test_client_tls(vec![b"http/1.1".to_vec()], false);
@@ -1846,9 +1891,15 @@ fn tls13_direct_engine_full_coverage() {
     let saved_tx_seq: u64 = direct_session_mut(&mut tr).tx.seq;
     direct_session_mut(&mut tr).tx.seq = u64::MAX;
     let mut seq_buf: [MaybeUninit<u8>; 64] = [const { MaybeUninit::uninit() }; 64];
+    let one_x: [IoSlice<'_>; 1] = [IoSlice::new(b"x")];
     assert!(
         direct_session_mut(&mut tr)
             .encrypt_record_uninit(TLS_CONTENT_APPLICATION_DATA, (b"x", &[]), &mut seq_buf)
+            .is_err()
+    );
+    assert!(
+        direct_session_mut(&mut tr)
+            .encrypt_slices_record_uninit(TLS_CONTENT_APPLICATION_DATA, &one_x, 1, &mut seq_buf)
             .is_err()
     );
     direct_session_mut(&mut tr).tx.seq = saved_tx_seq;
@@ -2116,6 +2167,20 @@ fn tls13_direct_engine_full_coverage() {
         )
         .unwrap();
     assert_eq!(second_only_rec.len(), 6 + TLS13_RECORD_OVERHEAD);
+    let multi_slices: [IoSlice<'_>; 3] = [
+        IoSlice::new(&[]),
+        IoSlice::new(b"second"),
+        IoSlice::new(b"ignored-tail"),
+    ];
+    let multi_rec: &[u8] = direct_session_mut(&mut tr)
+        .encrypt_slices_record_uninit(
+            TLS_CONTENT_APPLICATION_DATA,
+            &multi_slices,
+            6,
+            &mut second_only_out,
+        )
+        .unwrap();
+    assert_eq!(multi_rec.len(), 6 + TLS13_RECORD_OVERHEAD);
     for bad_ku in [
         &[TLS_HANDSHAKE_KEY_UPDATE, 0, 0][..],
         &[TLS_HANDSHAKE_KEY_UPDATE, 1, 0, 1, 0][..],
@@ -2246,5 +2311,5 @@ fn tls13_direct_engine_full_coverage() {
     );
     let (tr_chacha, _cl_chacha): (TlsTransport<MockIo>, UnbufferedClientConnection) =
         handshake_via_duplex(Arc::new(chacha_srv), chacha_cl, None, &[]);
-    assert!(matches!(tr_chacha.session, TlsSession::Unbuffered(_)));
+    assert!(matches!(tr_chacha.session, TlsSession::Direct(_)));
 }

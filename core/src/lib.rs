@@ -85,12 +85,15 @@ use {
     },
     regex::Regex,
     ring::{
-        aead::{AES_128_GCM, AES_256_GCM, Aad, Algorithm, LessSafeKey, Nonce, Tag, UnboundKey},
+        aead::{
+            AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag,
+            UnboundKey,
+        },
         error::Unspecified,
     },
     rustls::{
-        self, CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVersion,
-        SupportedCipherSuite, SupportedProtocolVersion,
+        self, CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, SupportedCipherSuite,
+        SupportedProtocolVersion,
         crypto::{
             CryptoProvider,
             ring::{

@@ -1490,21 +1490,21 @@ pub(crate) async fn h3_request_task_with_slot(
         wire_slab,
         ..
     } = &mut *slot;
-    let stream: &mut Stream = H3StreamGuard::bind_slot(
+    let stream: &mut Stream = H3StreamGuard::bind_slot_with_slab(
         stream_slot,
         send_stream,
         peers,
         request_config,
         meta.is_head,
+        wire_slab,
     );
-    H3StreamGuard::swap_wire_slab(stream, wire_slab);
     server
         .run_protocol_lifecycle_in_place(&shared.pipeline, stream, ctx, target)
         .await;
-    if !H3StreamGuard::finish_bound_sync(stream) {
+    if !H3StreamGuard::finish_bound_sync_with_slab(stream, wire_slab) {
         Box::pin(H3StreamGuard::finish_bound_slow(stream)).await;
+        H3StreamGuard::swap_wire_slab(stream, wire_slab);
     }
-    H3StreamGuard::swap_wire_slab(stream, wire_slab);
     slot.target = reset_protocol_slot_context(ctx, slot_header_pool)
         .filter(|buf: &String| buf.capacity() <= MAX_POOLED_STRING_CAPACITY)
         .unwrap_or_default();
@@ -1686,14 +1686,21 @@ pub(crate) async fn h3_fail_request(
     let H3ReusableSlot {
         ctx,
         stream: stream_slot,
+        wire_slab,
         ..
     } = slot;
     ctx.get_mut_request().reset().set_version(version.clone());
     ctx.get_mut_response().reset().set_version(version.clone());
     ctx.clear_route_params();
     ctx.reset_request_attributes();
-    let stream: &mut Stream =
-        H3StreamGuard::bind_slot(stream_slot, send_stream, peers, request_config, false);
+    let stream: &mut Stream = H3StreamGuard::bind_slot_with_slab(
+        stream_slot,
+        send_stream,
+        peers,
+        request_config,
+        false,
+        wire_slab,
+    );
     let _: Option<PanicData> = catch_connection_panic(reply_to_request_error(
         server,
         stream,
@@ -1703,5 +1710,8 @@ pub(crate) async fn h3_fail_request(
     ))
     .await;
     let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
-    H3StreamGuard::finish_bound(stream).await;
+    if !H3StreamGuard::finish_bound_sync_with_slab(stream, wire_slab) {
+        H3StreamGuard::finish_bound_slow(stream).await;
+        H3StreamGuard::swap_wire_slab(stream, wire_slab);
+    }
 }

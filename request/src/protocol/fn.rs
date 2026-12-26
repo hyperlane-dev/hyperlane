@@ -424,10 +424,54 @@ pub(crate) fn parse_url_fast(url: &str) -> Option<FastUrlParts<'_>> {
     })
 }
 
+/// Copies `src` into uninitialized destination memory at `base + *offset` and advances `*offset`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Base pointer of the caller-reserved destination buffer.
+/// - `&mut usize` - Current byte write offset inside the destination buffer.
+/// - `&[u8]` - Source byte slice to copy.
+///
+/// # Safety
+///
+/// Caller must guarantee `*offset + src.len()` does not exceed the destination allocation capacity
+/// and `src` does not overlap the destination range.
+#[inline(always)]
+unsafe fn write_uninit_bytes(base: *mut u8, offset: &mut usize, src: &[u8]) {
+    let len: usize = src.len();
+    if len > 0 {
+        // SAFETY: Preconditions guarantee non-overlapping in-bounds write.
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), base.add(*offset), len);
+        }
+        *offset += len;
+    }
+}
+
+/// Writes one byte into uninitialized destination memory at `base + *offset` and advances `*offset`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Base pointer of the caller-reserved destination buffer.
+/// - `&mut usize` - Current byte write offset inside the destination buffer.
+/// - `u8` - Byte value to write.
+///
+/// # Safety
+///
+/// Caller must guarantee `*offset < capacity` of the destination buffer.
+#[inline(always)]
+unsafe fn write_uninit_byte(base: *mut u8, offset: &mut usize, byte: u8) {
+    // SAFETY: Precondition guarantees `*offset` is strictly within capacity.
+    unsafe {
+        base.add(*offset).write(byte);
+    }
+    *offset += 1;
+}
+
 /// Serializes an HTTP/1 request directly into `out` from borrowed URL slices without extra allocations.
 ///
-/// Uses a single-tail fast path when no custom request headers are set, avoiding header map iteration
-/// and per-header branching.
+/// Uses a single-reserve unchecked write pass over `out`'s uninitialized spare capacity and a
+/// single-tail fast path when no custom request headers are set.
 ///
 /// # Arguments
 ///
@@ -454,6 +498,16 @@ pub(crate) fn build_wire_request_parts_into(
     } else {
         request.get_body().as_slice()
     };
+    let mut cl_digits_buf: [u8; 20] = [0u8; 20];
+    let cl_digits: &[u8] = format_req_usize(body_slice.len(), &mut cl_digits_buf);
+    let mut port_digits_buf: [u8; 20] = [0u8; 20];
+    let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
+        || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
+    let port_digits: &[u8] = if is_default_port {
+        &[]
+    } else {
+        format_req_usize(usize::from(target.port), &mut port_digits_buf)
+    };
     if headers.is_empty() {
         let tail: &[u8] = if request.get_config().get_keep_alive() {
             DEFAULT_WIRE_TAIL_KEEP_ALIVE
@@ -461,53 +515,69 @@ pub(crate) fn build_wire_request_parts_into(
             DEFAULT_WIRE_TAIL_CLOSE
         };
         let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
-        let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
-            || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
         let query_extra: usize = if query.is_empty() { 0 } else { 1 + query.len() };
-        let total_cap: usize = method_token.len()
+        let port_extra: usize = if port_digits.is_empty() {
+            0
+        } else {
+            1 + port_digits.len()
+        };
+        let bracket_extra: usize = if needs_brackets { 2 } else { 0 };
+        let total_len: usize = method_token.len()
+            + 1
             + path.len()
             + query_extra
+            + 1
             + version.len()
+            + HTTP_BR_BYTES.len()
+            + HOST.len()
+            + HEADER_VALUE_SEPARATOR.len()
+            + bracket_extra
             + host_value.len()
+            + port_extra
+            + HTTP_BR_BYTES.len()
+            + CONTENT_LENGTH.len()
+            + HEADER_VALUE_SEPARATOR.len()
+            + cl_digits.len()
             + tail.len()
-            + body_slice.len()
-            + 64;
+            + body_slice.len();
         out.clear();
-        if out.capacity() < total_cap {
-            out.reserve(total_cap);
+        if out.capacity() < total_len {
+            out.reserve(total_len);
         }
-        out.extend_from_slice(method_token.as_bytes());
-        out.push(SPACE_U8);
-        out.extend_from_slice(path.as_bytes());
-        if !query.is_empty() {
-            out.push(QUERY_U8);
-            out.extend_from_slice(query.as_bytes());
-        }
-        out.push(SPACE_U8);
-        out.extend_from_slice(version.as_bytes());
-        out.extend_from_slice(HTTP_BR_BYTES);
-        out.extend_from_slice(HOST.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        if needs_brackets {
-            out.push(LBRACKET_U8);
-            out.extend_from_slice(host_value.as_bytes());
-            out.push(RBRACKET_U8);
-        } else {
-            out.extend_from_slice(host_value.as_bytes());
-        }
-        if !is_default_port {
-            out.push(COLON_U8);
-            let mut port_digits: [u8; 20] = [0u8; 20];
-            out.extend_from_slice(format_req_usize(usize::from(target.port), &mut port_digits));
-        }
-        out.extend_from_slice(HTTP_BR_BYTES);
-        out.extend_from_slice(CONTENT_LENGTH.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        let mut digits: [u8; 20] = [0u8; 20];
-        out.extend_from_slice(format_req_usize(body_slice.len(), &mut digits));
-        out.extend_from_slice(tail);
-        if !body_slice.is_empty() {
-            out.extend_from_slice(body_slice);
+        let base: *mut u8 = out.as_mut_ptr();
+        let mut off: usize = 0;
+        // SAFETY: `out.capacity() >= total_len`, which equals the exact sum of every write below.
+        unsafe {
+            write_uninit_bytes(base, &mut off, method_token.as_bytes());
+            write_uninit_byte(base, &mut off, SPACE_U8);
+            write_uninit_bytes(base, &mut off, path.as_bytes());
+            if !query.is_empty() {
+                write_uninit_byte(base, &mut off, QUERY_U8);
+                write_uninit_bytes(base, &mut off, query.as_bytes());
+            }
+            write_uninit_byte(base, &mut off, SPACE_U8);
+            write_uninit_bytes(base, &mut off, version.as_bytes());
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+            write_uninit_bytes(base, &mut off, HOST.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            if needs_brackets {
+                write_uninit_byte(base, &mut off, LBRACKET_U8);
+                write_uninit_bytes(base, &mut off, host_value.as_bytes());
+                write_uninit_byte(base, &mut off, RBRACKET_U8);
+            } else {
+                write_uninit_bytes(base, &mut off, host_value.as_bytes());
+            }
+            if !port_digits.is_empty() {
+                write_uninit_byte(base, &mut off, COLON_U8);
+                write_uninit_bytes(base, &mut off, port_digits);
+            }
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+            write_uninit_bytes(base, &mut off, CONTENT_LENGTH.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            write_uninit_bytes(base, &mut off, cl_digits);
+            write_uninit_bytes(base, &mut off, tail);
+            write_uninit_bytes(base, &mut off, body_slice);
+            out.set_len(off);
         }
         return;
     }
@@ -516,7 +586,7 @@ pub(crate) fn build_wire_request_parts_into(
     let mut has_accept: bool = false;
     let mut has_user_agent: bool = false;
     let mut has_connection: bool = false;
-    let mut header_cap: usize = 96;
+    let mut custom_headers_len: usize = 0;
     for (name, value) in headers {
         match name.len() {
             4 if name.eq_ignore_ascii_case(HOST) => has_host = true,
@@ -526,92 +596,123 @@ pub(crate) fn build_wire_request_parts_into(
             14 if name.eq_ignore_ascii_case(CONTENT_LENGTH) => has_content_length = true,
             _ => {}
         }
-        header_cap += name.len() + value.len() + 4;
+        custom_headers_len +=
+            name.len() + HEADER_VALUE_SEPARATOR.len() + value.len() + HTTP_BR_BYTES.len();
     }
+    let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
     let query_extra: usize = if query.is_empty() { 0 } else { 1 + query.len() };
-    let total_cap: usize = method_token.len()
+    let conn_val: &[u8] = if request.get_config().get_keep_alive() {
+        KEEP_ALIVE.as_bytes()
+    } else {
+        CLOSE.as_bytes()
+    };
+    let mut total_len: usize = method_token.len()
         + 1
         + path.len()
         + query_extra
         + 1
         + version.len()
-        + 2
-        + header_cap
-        + host_value.len()
-        + 10
+        + HTTP_BR_BYTES.len()
+        + custom_headers_len
+        + HTTP_BR_BYTES.len()
         + body_slice.len();
-    out.clear();
-    if out.capacity() < total_cap {
-        out.reserve(total_cap);
-    }
-    out.extend_from_slice(method_token.as_bytes());
-    out.push(SPACE_U8);
-    out.extend_from_slice(path.as_bytes());
-    if !query.is_empty() {
-        out.push(QUERY_U8);
-        out.extend_from_slice(query.as_bytes());
-    }
-    out.push(SPACE_U8);
-    out.extend_from_slice(version.as_bytes());
-    out.extend_from_slice(HTTP_BR_BYTES);
-    for (name, value) in headers {
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(HTTP_BR_BYTES);
-    }
     if !has_host {
-        let needs_brackets: bool = host_value.contains(':') && !host_value.starts_with('[');
-        let is_default_port: bool = (target.is_https && target.port == HTTPS_DEFAULT_PORT)
-            || (!target.is_https && target.port == HTTP_DEFAULT_PORT);
-        out.extend_from_slice(HOST.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        if needs_brackets {
-            out.push(LBRACKET_U8);
-            out.extend_from_slice(host_value.as_bytes());
-            out.push(RBRACKET_U8);
-        } else {
-            out.extend_from_slice(host_value.as_bytes());
-        }
-        if !is_default_port {
-            out.push(COLON_U8);
-            let mut port_digits: [u8; 20] = [0u8; 20];
-            out.extend_from_slice(format_req_usize(usize::from(target.port), &mut port_digits));
-        }
-        out.extend_from_slice(HTTP_BR_BYTES);
+        total_len += HOST.len()
+            + HEADER_VALUE_SEPARATOR.len()
+            + host_value.len()
+            + if needs_brackets { 2 } else { 0 }
+            + if port_digits.is_empty() {
+                0
+            } else {
+                1 + port_digits.len()
+            }
+            + HTTP_BR_BYTES.len();
     }
     if !has_content_length {
-        out.extend_from_slice(CONTENT_LENGTH.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        let mut digits: [u8; 20] = [0u8; 20];
-        out.extend_from_slice(format_req_usize(body_slice.len(), &mut digits));
-        out.extend_from_slice(HTTP_BR_BYTES);
+        total_len += CONTENT_LENGTH.len()
+            + HEADER_VALUE_SEPARATOR.len()
+            + cl_digits.len()
+            + HTTP_BR_BYTES.len();
     }
     if !has_accept {
-        out.extend_from_slice(ACCEPT.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        out.extend_from_slice(ACCEPT_ANY.as_bytes());
-        out.extend_from_slice(HTTP_BR_BYTES);
+        total_len +=
+            ACCEPT.len() + HEADER_VALUE_SEPARATOR.len() + ACCEPT_ANY.len() + HTTP_BR_BYTES.len();
     }
     if !has_user_agent {
-        out.extend_from_slice(USER_AGENT.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        out.extend_from_slice(APP_NAME.as_bytes());
-        out.extend_from_slice(HTTP_BR_BYTES);
+        total_len +=
+            USER_AGENT.len() + HEADER_VALUE_SEPARATOR.len() + APP_NAME.len() + HTTP_BR_BYTES.len();
     }
     if !has_connection {
-        out.extend_from_slice(CONNECTION.as_bytes());
-        out.extend_from_slice(HEADER_VALUE_SEPARATOR);
-        if request.get_config().get_keep_alive() {
-            out.extend_from_slice(KEEP_ALIVE.as_bytes());
-        } else {
-            out.extend_from_slice(CLOSE.as_bytes());
-        }
-        out.extend_from_slice(HTTP_BR_BYTES);
+        total_len +=
+            CONNECTION.len() + HEADER_VALUE_SEPARATOR.len() + conn_val.len() + HTTP_BR_BYTES.len();
     }
-    out.extend_from_slice(HTTP_BR_BYTES);
-    if !body_slice.is_empty() {
-        out.extend_from_slice(body_slice);
+    out.clear();
+    if out.capacity() < total_len {
+        out.reserve(total_len);
+    }
+    let base: *mut u8 = out.as_mut_ptr();
+    let mut off: usize = 0;
+    // SAFETY: `out.capacity() >= total_len`, which equals the exact sum of every write below.
+    unsafe {
+        write_uninit_bytes(base, &mut off, method_token.as_bytes());
+        write_uninit_byte(base, &mut off, SPACE_U8);
+        write_uninit_bytes(base, &mut off, path.as_bytes());
+        if !query.is_empty() {
+            write_uninit_byte(base, &mut off, QUERY_U8);
+            write_uninit_bytes(base, &mut off, query.as_bytes());
+        }
+        write_uninit_byte(base, &mut off, SPACE_U8);
+        write_uninit_bytes(base, &mut off, version.as_bytes());
+        write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        for (name, value) in headers {
+            write_uninit_bytes(base, &mut off, name.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            write_uninit_bytes(base, &mut off, value.as_bytes());
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        }
+        if !has_host {
+            write_uninit_bytes(base, &mut off, HOST.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            if needs_brackets {
+                write_uninit_byte(base, &mut off, LBRACKET_U8);
+                write_uninit_bytes(base, &mut off, host_value.as_bytes());
+                write_uninit_byte(base, &mut off, RBRACKET_U8);
+            } else {
+                write_uninit_bytes(base, &mut off, host_value.as_bytes());
+            }
+            if !port_digits.is_empty() {
+                write_uninit_byte(base, &mut off, COLON_U8);
+                write_uninit_bytes(base, &mut off, port_digits);
+            }
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        }
+        if !has_content_length {
+            write_uninit_bytes(base, &mut off, CONTENT_LENGTH.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            write_uninit_bytes(base, &mut off, cl_digits);
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        }
+        if !has_accept {
+            write_uninit_bytes(base, &mut off, ACCEPT.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            write_uninit_bytes(base, &mut off, ACCEPT_ANY.as_bytes());
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        }
+        if !has_user_agent {
+            write_uninit_bytes(base, &mut off, USER_AGENT.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            write_uninit_bytes(base, &mut off, APP_NAME.as_bytes());
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        }
+        if !has_connection {
+            write_uninit_bytes(base, &mut off, CONNECTION.as_bytes());
+            write_uninit_bytes(base, &mut off, HEADER_VALUE_SEPARATOR);
+            write_uninit_bytes(base, &mut off, conn_val);
+            write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        }
+        write_uninit_bytes(base, &mut off, HTTP_BR_BYTES);
+        write_uninit_bytes(base, &mut off, body_slice);
+        out.set_len(off);
     }
 }
 
@@ -895,37 +996,33 @@ fn build_h2_uri(url: &FastUrlParts<'_>) -> Result<Uri, RequestError> {
             1 + query_bytes.len()
         };
     if total_len <= H2_URI_STACK_CAP {
-        let mut stack: [u8; H2_URI_STACK_CAP] = [0u8; H2_URI_STACK_CAP];
+        let mut stack: [MaybeUninit<u8>; H2_URI_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; H2_URI_STACK_CAP];
+        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
         let mut off: usize = 0;
-        stack[off..off + scheme.len()].copy_from_slice(scheme);
-        off += scheme.len();
-        stack[off..off + 3].copy_from_slice(SCHEME_SEPARATOR_BYTES);
-        off += 3;
-        if needs_brackets {
-            stack[off] = LBRACKET_U8;
-            off += 1;
-        }
-        stack[off..off + host_bytes.len()].copy_from_slice(host_bytes);
-        off += host_bytes.len();
-        if needs_brackets {
-            stack[off] = RBRACKET_U8;
-            off += 1;
-        }
-        if !port_slice.is_empty() {
-            stack[off] = COLON_U8;
-            off += 1;
-            stack[off..off + port_slice.len()].copy_from_slice(port_slice);
-            off += port_slice.len();
-        }
-        stack[off..off + path_bytes.len()].copy_from_slice(path_bytes);
-        off += path_bytes.len();
-        if !query_bytes.is_empty() {
-            stack[off] = QUERY_U8;
-            off += 1;
-            stack[off..off + query_bytes.len()].copy_from_slice(query_bytes);
-            off += query_bytes.len();
-        }
-        return Uri::try_from(&stack[..off])
+        // SAFETY: `total_len <= H2_URI_STACK_CAP` equals the exact sum of every write below.
+        let uri_bytes: &[u8] = unsafe {
+            write_uninit_bytes(base, &mut off, scheme);
+            write_uninit_bytes(base, &mut off, SCHEME_SEPARATOR_BYTES);
+            if needs_brackets {
+                write_uninit_byte(base, &mut off, LBRACKET_U8);
+            }
+            write_uninit_bytes(base, &mut off, host_bytes);
+            if needs_brackets {
+                write_uninit_byte(base, &mut off, RBRACKET_U8);
+            }
+            if !port_slice.is_empty() {
+                write_uninit_byte(base, &mut off, COLON_U8);
+                write_uninit_bytes(base, &mut off, port_slice);
+            }
+            write_uninit_bytes(base, &mut off, path_bytes);
+            if !query_bytes.is_empty() {
+                write_uninit_byte(base, &mut off, QUERY_U8);
+                write_uninit_bytes(base, &mut off, query_bytes);
+            }
+            slice::from_raw_parts(base, off)
+        };
+        return Uri::try_from(uri_bytes)
             .map_err(|_| RequestError::InvalidUrl(HttpStatus::BadRequest));
     }
     let mut owned: Vec<u8> = take_client_buffer(total_len);

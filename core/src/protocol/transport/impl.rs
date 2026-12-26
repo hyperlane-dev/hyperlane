@@ -2,31 +2,31 @@ use super::*;
 
 /// Inherent implementation of [`Tls13Direct`].
 impl Tls13Direct {
-    /// Encrypts one TLS 1.3 record from up to two plaintext slices directly into uninitialized memory.
+    /// Writes the TLS 1.3 record header, inner content type, AEAD encryption, and authentication tag
+    /// after the caller has copied `plain_len` plaintext bytes into `out[TLS_RECORD_HEADER_LEN..]`.
     ///
     /// # Arguments
     ///
     /// - `u8` - Inner TLS 1.3 record content type (`ApplicationData`, `Alert`, or `Handshake`).
-    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices (`len0 + len1 <= TLS_MAX_PLAINTEXT_CHUNK`).
-    /// - `&'a mut [MaybeUninit<u8>]` - Destination buffer with capacity `>= len0 + len1 + TLS13_RECORD_OVERHEAD`.
+    /// - `usize` - Number of plaintext bytes already written at `out[TLS_RECORD_HEADER_LEN..]`.
+    /// - `&'a mut [MaybeUninit<u8>]` - Destination buffer with capacity `>= plain_len + TLS13_RECORD_OVERHEAD`.
     ///
     /// # Returns
     ///
     /// - `io::Result<&'a [u8]>` - Initialized slice containing the complete encrypted TLS 1.3 record.
+    ///
+    /// # Safety
+    ///
+    /// Caller must have initialized `out[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + plain_len]`
+    /// and ensured `out.len() >= plain_len + TLS13_RECORD_OVERHEAD`.
     #[inline(always)]
-    pub(super) fn encrypt_record_uninit<'a>(
+    unsafe fn seal_prepared_record_uninit<'a>(
         &mut self,
         content_type: u8,
-        chunks: (&[u8], &[u8]),
+        plain_len: usize,
         out: &'a mut [MaybeUninit<u8>],
     ) -> io::Result<&'a [u8]> {
         let Self { tx, .. } = self;
-        if tx.seq == u64::MAX {
-            return Err(io::Error::other(TLS_SEQ_EXHAUSTED));
-        }
-        let len0: usize = chunks.0.len();
-        let len1: usize = chunks.1.len();
-        let plain_len: usize = len0 + len1;
         let inner_len: usize = plain_len + 1;
         let ct_len: usize = inner_len + TLS13_TAG_LEN;
         let total_len: usize = TLS_RECORD_HEADER_LEN + ct_len;
@@ -38,20 +38,9 @@ impl Tls13Direct {
             (ct_len & 0xff) as u8,
         ];
         let base: *mut u8 = out.as_mut_ptr().cast::<u8>();
-        // SAFETY: Caller guarantees `out.len() >= total_len`, `MaybeUninit<u8>` matches `u8` layout,
-        // and all regions (`0..5`, `5..5+len0`, `5+len0..5+plain_len`, `5+plain_len`) are non-overlapping.
+        // SAFETY: Caller guarantees `out[5..5+plain_len]` is initialized and `out.len() >= total_len`.
         let in_out: &mut [u8] = unsafe {
             ptr::copy_nonoverlapping(header.as_ptr(), base, TLS_RECORD_HEADER_LEN);
-            if len0 > 0 {
-                ptr::copy_nonoverlapping(chunks.0.as_ptr(), base.add(TLS_RECORD_HEADER_LEN), len0);
-            }
-            if len1 > 0 {
-                ptr::copy_nonoverlapping(
-                    chunks.1.as_ptr(),
-                    base.add(TLS_RECORD_HEADER_LEN + len0),
-                    len1,
-                );
-            }
             base.add(TLS_RECORD_HEADER_LEN + plain_len)
                 .write(content_type);
             RawCast::uninit_slice_assume_init_mut(&mut out[TLS_RECORD_HEADER_LEN..], inner_len)
@@ -72,6 +61,99 @@ impl Tls13Direct {
             );
             Ok(RawCast::uninit_slice_assume_init(out, total_len))
         }
+    }
+
+    /// Encrypts one TLS 1.3 record from up to two plaintext slices directly into uninitialized memory.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Inner TLS 1.3 record content type (`ApplicationData`, `Alert`, or `Handshake`).
+    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices (`len0 + len1 <= TLS_MAX_PLAINTEXT_CHUNK`).
+    /// - `&'a mut [MaybeUninit<u8>]` - Destination buffer with capacity `>= len0 + len1 + TLS13_RECORD_OVERHEAD`.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<&'a [u8]>` - Initialized slice containing the complete encrypted TLS 1.3 record.
+    #[inline(always)]
+    pub(super) fn encrypt_record_uninit<'a>(
+        &mut self,
+        content_type: u8,
+        chunks: (&[u8], &[u8]),
+        out: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a [u8]> {
+        let Self { tx, .. } = &*self;
+        if tx.seq == u64::MAX {
+            return Err(io::Error::other(TLS_SEQ_EXHAUSTED));
+        }
+        let len0: usize = chunks.0.len();
+        let len1: usize = chunks.1.len();
+        let plain_len: usize = len0 + len1;
+        let base: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        // SAFETY: Caller guarantees `out.len() >= plain_len + TLS13_RECORD_OVERHEAD`, `MaybeUninit<u8>`
+        // matches `u8` layout, and copied slices do not overlap `out`.
+        unsafe {
+            if len0 > 0 {
+                ptr::copy_nonoverlapping(chunks.0.as_ptr(), base.add(TLS_RECORD_HEADER_LEN), len0);
+            }
+            if len1 > 0 {
+                ptr::copy_nonoverlapping(
+                    chunks.1.as_ptr(),
+                    base.add(TLS_RECORD_HEADER_LEN + len0),
+                    len1,
+                );
+            }
+            self.seal_prepared_record_uninit(content_type, plain_len, out)
+        }
+    }
+
+    /// Encrypts one TLS 1.3 record directly from arbitrary [`IoSlice`] chunks into uninitialized memory,
+    /// avoiding any intermediate plaintext staging copy on multi-slice vectored writes.
+    ///
+    /// # Arguments
+    ///
+    /// - `u8` - Inner TLS 1.3 record content type (`ApplicationData`, `Alert`, or `Handshake`).
+    /// - `&[IoSlice<'_>]` - Ordered plaintext slices whose first `plain_len` bytes are encrypted.
+    /// - `usize` - Total plaintext bytes to encrypt (`<= TLS_MAX_PLAINTEXT_CHUNK`).
+    /// - `&'a mut [MaybeUninit<u8>]` - Destination buffer with capacity `>= plain_len + TLS13_RECORD_OVERHEAD`.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<&'a [u8]>` - Initialized slice containing the complete encrypted TLS 1.3 record.
+    #[inline(never)]
+    pub(super) fn encrypt_slices_record_uninit<'a>(
+        &mut self,
+        content_type: u8,
+        slices: &[IoSlice<'_>],
+        plain_len: usize,
+        out: &'a mut [MaybeUninit<u8>],
+    ) -> io::Result<&'a [u8]> {
+        let Self { tx, .. } = &*self;
+        if tx.seq == u64::MAX {
+            return Err(io::Error::other(TLS_SEQ_EXHAUSTED));
+        }
+        let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+        let mut filled: usize = 0;
+        for slice_item in slices {
+            let bytes: &[u8] = slice_item.as_ref();
+            if bytes.is_empty() {
+                continue;
+            }
+            let take: usize = bytes.len().min(plain_len - filled);
+            // SAFETY: `filled + take <= plain_len` and `out.len() >= plain_len + TLS13_RECORD_OVERHEAD`.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    dst.add(TLS_RECORD_HEADER_LEN + filled),
+                    take,
+                );
+            }
+            filled += take;
+            if filled == plain_len {
+                break;
+            }
+        }
+        // SAFETY: `out[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + filled]` is initialized above.
+        unsafe { self.seal_prepared_record_uninit(content_type, filled, out) }
     }
 
     /// Appends one encrypted TLS 1.3 record into `out_buf` at `*out_len`.
@@ -898,6 +980,50 @@ where
         }
     }
 
+    /// Outlined direct TLS 1.3 multi-slice write path avoiding intermediate plaintext staging.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut T` - Underlying async stream.
+    /// - `&mut task::Context<'_>` - Current task context.
+    /// - `&mut Tls13Direct` - Active zero-alloc TLS 1.3 direct engine.
+    /// - `&[IoSlice<'_>]` - Ordered plaintext slices (`len > 2`).
+    /// - `usize` - Total plaintext byte cap (`<= TLS_STACK_WRITE_PLAINTEXT_CAP`).
+    /// - `(&mut Vec<u8>, &mut usize, &mut usize)` - Outgoing buffer state.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<io::Result<usize>>` - Accepted plaintext byte count or I/O error.
+    #[inline(never)]
+    fn write_direct_slices_stack(
+        tcp: &mut T,
+        context: &mut task::Context<'_>,
+        direct: &mut Tls13Direct,
+        buffers: &[IoSlice<'_>],
+        cap: usize,
+        out_state: (&mut Vec<u8>, &mut usize, &mut usize),
+    ) -> Poll<io::Result<usize>> {
+        let (out_buf, out_pos, out_len): (&mut Vec<u8>, &mut usize, &mut usize) = out_state;
+        let mut stack_out: [MaybeUninit<u8>; TLS_STACK_WRITE_BUF_SIZE] =
+            [const { MaybeUninit::uninit() }; TLS_STACK_WRITE_BUF_SIZE];
+        let result: io::Result<Poll<usize>> = direct
+            .encrypt_slices_record_uninit(
+                TLS_CONTENT_APPLICATION_DATA,
+                buffers,
+                cap,
+                &mut stack_out,
+            )
+            .and_then(|encrypted: &[u8]| {
+                Self::write_encrypted_stack_slice(
+                    tcp, context, out_buf, out_pos, out_len, encrypted, cap,
+                )
+            });
+        match result {
+            Ok(poll) => poll.map(Ok),
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
     /// Coalesces multi-slice writes larger than [`TLS_STACK_WRITE_PLAINTEXT_CAP`] in an outlined
     /// cold frame so small vectored writes avoid a 16 KiB stack probe.
     ///
@@ -1518,6 +1644,29 @@ where
         }
         let cap: usize = total_len.min(TLS_MAX_PLAINTEXT_CHUNK);
         if cap <= TLS_STACK_WRITE_PLAINTEXT_CAP {
+            let Self {
+                tcp,
+                session,
+                out_buf,
+                out_pos,
+                out_len,
+                write_closed,
+                ..
+            } = this;
+            if !*write_closed
+                && *out_len == 0
+                && let TlsSession::Direct(direct) = session
+                && direct.tx.seq < direct.tx_limit
+            {
+                return Self::write_direct_slices_stack(
+                    tcp,
+                    context,
+                    direct,
+                    buffers,
+                    cap,
+                    (out_buf, out_pos, out_len),
+                );
+            }
             let mut small_scratch: [MaybeUninit<u8>; TLS_STACK_WRITE_PLAINTEXT_CAP] =
                 [const { MaybeUninit::uninit() }; TLS_STACK_WRITE_PLAINTEXT_CAP];
             let mut filled: usize = 0;
