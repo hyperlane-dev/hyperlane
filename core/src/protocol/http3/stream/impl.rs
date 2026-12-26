@@ -646,7 +646,7 @@ impl H3StreamGuard {
             .ok();
     }
 
-    /// Reinitializes an existing boxed HTTP/3 `Stream` for a new QUIC send stream.
+    /// Reinitializes an existing boxed HTTP/3 `Stream` for a new QUIC send stream and swaps in `wire_slab`.
     ///
     /// # Arguments
     ///
@@ -654,24 +654,115 @@ impl H3StreamGuard {
     /// - `SendStream` - The QUIC send half of the bidirectional request stream.
     /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
     /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `&mut BytesMut` - Connection-shared rolling wire slab swapped in place.
     #[inline(always)]
-    fn reinit_stream(
+    fn reinit_stream_with_slab(
         stream: &mut Stream,
         send_stream: SendStream,
         peers: StreamPeers,
         is_head: bool,
+        slab: &mut BytesMut,
     ) {
         let peers_changed: bool = stream
             .get_mut_stream()
             .as_any_mut()
             .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
             .is_some_and(|transport: &mut H3DirectTransport| {
-                transport.reinit(send_stream, peers, is_head)
+                let changed: bool = transport.reinit(send_stream, peers, is_head);
+                mem::swap(transport.state.get_mut_wire_slab(), slab);
+                changed
             });
         if peers_changed {
             stream.clear_cached_addrs();
         }
         stream.set_closed(false);
+    }
+
+    /// Binds an in-place optional HTTP/3 `Stream` slot to a new QUIC send stream and swaps in `wire_slab`
+    /// in a single transport downcast.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a mut Option<Stream>` - Reusable slot owning the boxed HTTP/3 stream wrapper.
+    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
+    /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
+    /// - `RequestConfig` - The active request limits for the stream.
+    /// - `bool` - Whether the incoming request method was `HEAD`.
+    /// - `&mut BytesMut` - Connection-shared rolling wire slab swapped in place.
+    ///
+    /// # Returns
+    ///
+    /// - `&'a mut Stream` - Mutable reference to the bound stream inside `slot`.
+    #[inline(always)]
+    pub(crate) fn bind_slot_with_slab<'a>(
+        slot: &'a mut Option<Stream>,
+        send_stream: SendStream,
+        peers: StreamPeers,
+        request_config: RequestConfig,
+        is_head: bool,
+        slab: &mut BytesMut,
+    ) -> &'a mut Stream {
+        match slot {
+            Some(stream) => {
+                Self::reinit_stream_with_slab(stream, send_stream, peers, is_head, slab);
+                stream
+            }
+            None => {
+                let pooled: Option<Stream> = H3_STREAM_POOL
+                    .with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
+                let stream: Stream = match pooled {
+                    Some(mut stream) if *stream.get_request_config() == request_config => {
+                        Self::reinit_stream_with_slab(
+                            &mut stream,
+                            send_stream,
+                            peers,
+                            is_head,
+                            slab,
+                        );
+                        stream
+                    }
+                    _ => {
+                        let mut fresh: Stream =
+                            Self::new_stream(send_stream, peers, request_config, is_head);
+                        Self::swap_wire_slab(&mut fresh, slab);
+                        fresh
+                    }
+                };
+                slot.insert(stream)
+            }
+        }
+    }
+
+    /// Attempts to finalize and release a bound HTTP/3 `Stream` synchronously while reclaiming `wire_slab`
+    /// in a single transport downcast.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot_with_slab`].
+    /// - `&mut BytesMut` - Connection-shared rolling wire slab reclaimed on synchronous finish.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when the stream had already completed cleanly and was released inline.
+    #[inline(always)]
+    pub(crate) fn finish_bound_sync_with_slab(stream: &mut Stream, slab: &mut BytesMut) -> bool {
+        let already_finished: bool = stream
+            .get_mut_stream()
+            .as_any_mut()
+            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
+            .is_some_and(|transport: &mut H3DirectTransport| {
+                if transport.state.finished && !transport.state.failed {
+                    transport.state.release();
+                    mem::swap(transport.state.get_mut_wire_slab(), slab);
+                    true
+                } else {
+                    false
+                }
+            });
+        if already_finished {
+            stream.set_closed(false);
+        }
+        already_finished
     }
 
     /// Swaps the active `wire_slab` inside a bound HTTP/3 `Stream` with `slab`.
@@ -691,98 +782,16 @@ impl H3StreamGuard {
             });
     }
 
-    /// Binds an in-place optional HTTP/3 `Stream` slot to a new QUIC send stream without moving `Stream`.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Option<Stream>` - Reusable slot owning the boxed HTTP/3 stream wrapper.
-    /// - `SendStream` - The QUIC send half of the bidirectional request stream.
-    /// - `StreamPeers` - The local and remote addresses of the carrying QUIC connection.
-    /// - `RequestConfig` - The active request limits for the stream.
-    /// - `bool` - Whether the incoming request method was `HEAD`.
-    ///
-    /// # Returns
-    ///
-    /// - `&mut Stream` - Mutable reference to the bound stream inside `slot`.
-    #[inline(always)]
-    pub(crate) fn bind_slot(
-        slot: &mut Option<Stream>,
-        send_stream: SendStream,
-        peers: StreamPeers,
-        request_config: RequestConfig,
-        is_head: bool,
-    ) -> &mut Stream {
-        match slot {
-            Some(stream) => {
-                Self::reinit_stream(stream, send_stream, peers, is_head);
-                stream
-            }
-            None => {
-                let pooled: Option<Stream> = H3_STREAM_POOL
-                    .with(|pool: &RefCell<Vec<PooledH3Stream>>| pool.borrow_mut().pop());
-                let stream: Stream = match pooled {
-                    Some(mut stream) if *stream.get_request_config() == request_config => {
-                        Self::reinit_stream(&mut stream, send_stream, peers, is_head);
-                        stream
-                    }
-                    _ => Self::new_stream(send_stream, peers, request_config, is_head),
-                };
-                slot.insert(stream)
-            }
-        }
-    }
-
-    /// Attempts to finalize and release a bound HTTP/3 `Stream` synchronously without creating an async state.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot`].
-    ///
-    /// # Returns
-    ///
-    /// - `bool` - `true` when the stream had already completed cleanly and was released inline.
-    #[inline(always)]
-    pub(crate) fn finish_bound_sync(stream: &mut Stream) -> bool {
-        let already_finished: bool = stream
-            .get_mut_stream()
-            .as_any_mut()
-            .and_then(|any: &mut dyn Any| any.downcast_mut::<H3DirectTransport>())
-            .is_some_and(|transport: &mut H3DirectTransport| {
-                if transport.state.finished && !transport.state.failed {
-                    transport.state.release();
-                    true
-                } else {
-                    false
-                }
-            });
-        if already_finished {
-            stream.set_closed(false);
-        }
-        already_finished
-    }
-
     /// Shuts down and releases a bound HTTP/3 `Stream` that did not finish synchronously during handling.
     ///
     /// # Arguments
     ///
-    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot`].
+    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot_with_slab`].
     #[cold]
     pub(crate) async fn finish_bound_slow(stream: &mut Stream) {
         let _: Result<(), io::Error> = stream.get_mut_stream().shutdown().await;
         Self::release_transport(stream);
         stream.set_closed(false);
-    }
-
-    /// Finalizes and releases a bound HTTP/3 `Stream` in place without moving it out of its slot.
-    ///
-    /// # Arguments
-    ///
-    /// - `&mut Stream` - Active HTTP/3 stream bound via [`Self::bind_slot`].
-    #[inline(always)]
-    pub(crate) async fn finish_bound(stream: &mut Stream) {
-        if !Self::finish_bound_sync(stream) {
-            Self::finish_bound_slow(stream).await;
-        }
     }
 
     /// Takes a pooled boxed HTTP/3 `Stream` (or allocates one on first use) and binds it to the send stream.
@@ -850,7 +859,7 @@ impl H3StreamGuard {
         *recycled = true;
         // SAFETY: `recycled` is now `true`, so `Drop` will not touch `inner`.
         let mut stream: Stream = unsafe { ManuallyDrop::take(inner) };
-        Self::finish_bound(&mut stream).await;
+        Self::finish_bound_slow(&mut stream).await;
         Self::recycle_stream(stream);
     }
 }

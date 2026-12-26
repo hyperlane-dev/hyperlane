@@ -103,7 +103,7 @@ pub(super) fn build_tls13_cipher_raw(
     })
 }
 
-/// Converts extracted rustls TLS 1.3 AES-GCM traffic secrets into a zero-alloc [`Tls13Cipher`].
+/// Converts extracted rustls TLS 1.3 AEAD traffic secrets into a zero-alloc [`Tls13Cipher`].
 ///
 /// # Arguments
 ///
@@ -118,15 +118,26 @@ pub(super) fn build_tls13_cipher(
     seq: u64,
     secret: ConnectionTrafficSecrets,
 ) -> io::Result<Tls13Cipher> {
-    match &secret {
-        ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
-            build_tls13_cipher_raw(&AES_128_GCM, key.as_ref(), iv.as_ref(), seq)
-        }
-        ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
-            build_tls13_cipher_raw(&AES_256_GCM, key.as_ref(), iv.as_ref(), seq)
-        }
-        _ => Err(io::Error::other(TLS_UNSUPPORTED_SECRET)),
+    macro_rules! dispatch_secret {
+        ($secret:expr, $seq:expr) => {{
+            let mut result: io::Result<Tls13Cipher> = Err(io::Error::other(TLS_UNSUPPORTED_SECRET));
+            match $secret {
+                ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+                    result = build_tls13_cipher_raw(&AES_128_GCM, key.as_ref(), iv.as_ref(), $seq);
+                }
+                ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+                    result = build_tls13_cipher_raw(&AES_256_GCM, key.as_ref(), iv.as_ref(), $seq);
+                }
+                ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+                    result =
+                        build_tls13_cipher_raw(&CHACHA20_POLY1305, key.as_ref(), iv.as_ref(), $seq);
+                }
+                _ => {}
+            }
+            result
+        }};
     }
+    dispatch_secret!(&secret, seq)
 }
 
 /// Computes the 96-bit TLS 1.3 per-record AEAD nonce (`iv XOR seq_be`) per RFC 8446 §5.3.
@@ -348,15 +359,19 @@ where
     }
     return_tls_buffer(mem::take(&mut out_buf));
     let alpn: Option<Vec<u8>> = conn.alpn_protocol().map(<[u8]>::to_vec);
-    let suite_supported: bool = matches!(
-        conn.negotiated_cipher_suite()
-            .map(|suite: SupportedCipherSuite| suite.suite()),
-        Some(CipherSuite::TLS13_AES_128_GCM_SHA256 | CipherSuite::TLS13_AES_256_GCM_SHA384)
-    );
-    let can_direct: bool = extract_secrets
-        && conn.protocol_version() == Some(ProtocolVersion::TLSv1_3)
-        && suite_supported;
-    let session: TlsSession = if can_direct {
+    let negotiated_suite: Option<CipherSuite> = conn
+        .negotiated_cipher_suite()
+        .map(|suite: SupportedCipherSuite| suite.suite());
+    let tx_limit: Option<u64> = match negotiated_suite {
+        Some(CipherSuite::TLS13_AES_128_GCM_SHA256 | CipherSuite::TLS13_AES_256_GCM_SHA384) => {
+            Some(TLS13_AES_GCM_TX_LIMIT)
+        }
+        Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256) => Some(TLS13_CHACHA20_TX_LIMIT),
+        _ => None,
+    };
+    let session: TlsSession = if let Some(limit) = tx_limit
+        && extract_secrets
+    {
         let (secrets, kernel): (ExtractedSecrets, KernelConnection<ServerConnectionData>) = conn
             .dangerous_into_kernel_connection()
             .map_err(io::Error::other)?;
@@ -366,7 +381,7 @@ where
             kernel,
             tx,
             rx,
-            tx_limit: TLS13_AES_GCM_TX_LIMIT,
+            tx_limit: limit,
             alpn,
         }))
     } else {

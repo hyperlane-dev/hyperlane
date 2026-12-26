@@ -792,10 +792,7 @@ impl CompiledPipeline {
             min_static_len,
             max_static_len,
             static_len_mask,
-            dynamic_tries,
             has_dynamic,
-            regex_tries,
-            regex_tail_routes,
             has_regex,
             ..
         } = self;
@@ -840,6 +837,34 @@ impl CompiledPipeline {
             }
             return None;
         }
+        self.resolve_dynamic_or_regex_route(params, path)
+    }
+
+    /// Outlined dynamic and regex route resolution keeping the static-route fast path compact in L1 I-cache.
+    ///
+    /// # Arguments
+    ///
+    /// - `&'a self` - The compiled request pipeline.
+    /// - `&mut HashMapXxHash3_64<String, String>` - Recycled route parameter map.
+    /// - `&str` - The incoming request path.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&'a CompiledHook>` - The matched dynamic or regex hook, if any.
+    #[inline(never)]
+    fn resolve_dynamic_or_regex_route<'a>(
+        &'a self,
+        params: &mut HashMapXxHash3_64<String, String>,
+        path: &str,
+    ) -> Option<&'a CompiledHook> {
+        let Self {
+            dynamic_tries,
+            has_dynamic,
+            regex_tries,
+            regex_tail_routes,
+            has_regex,
+            ..
+        } = self;
         let trimmed: &str = path.strip_prefix(DEFAULT_HTTP_PATH).unwrap_or(path);
         let mut stack_segs: [MaybeUninit<&str>; MAX_STACK_ROUTE_SEGS] =
             [const { MaybeUninit::uninit() }; MAX_STACK_ROUTE_SEGS];
@@ -1016,6 +1041,7 @@ impl CompiledPipeline {
     ///
     /// - `Option<(InlinePipelinePhase, usize)>` - `None` if the pipeline completed synchronously,
     ///   or `Some((phase, index))` identifying the first hook requiring async execution.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn try_run_protocol_request_sync(
         &self,
@@ -1067,33 +1093,48 @@ impl CompiledPipeline {
         None
     }
 
-    /// Resumes an already-prepared multiplexed protocol request pipeline from `(phase, index)`.
+    /// Prepares and starts a multiplexed protocol request directly in a single pinned inline future.
+    ///
+    /// Executes synchronous hooks directly inside `inline_start_hook` without constructing an async
+    /// hook future, while avoiding duplicate route lookups and extra `try_sync` indirect calls on
+    /// async handlers.
     ///
     /// # Arguments
     ///
     /// - `&'a self` - The compiled request pipeline.
     /// - `RawPtr<Stream>` - Stationary pointer to the bound protocol stream.
     /// - `RawPtr<Context>` - Stationary pointer to the active request context.
-    /// - `InlinePipelinePhase` - Pipeline phase where async execution must resume.
-    /// - `usize` - Middleware hook index within `phase`.
+    /// - `String` - The complete original request target.
     ///
     /// # Returns
     ///
     /// - `InlineRequestFuture<'a>` - Single-slot pinned pipeline future.
     #[inline(always)]
-    pub(crate) fn run_protocol_request_from<'a>(
+    pub(crate) fn run_protocol_request<'a>(
         &'a self,
         stream: RawPtr<Stream>,
         ctx: RawPtr<Context>,
-        phase: InlinePipelinePhase,
-        index: usize,
+        target: String,
     ) -> InlineRequestFuture<'a> {
+        // SAFETY: Caller guarantees `stream` and `ctx` remain exclusively borrowed and stationary
+        // for the lifetime `'a` of the returned `InlineRequestFuture`.
+        unsafe {
+            self.prepare_protocol_request(stream.as_mut(), ctx.as_mut(), target);
+        }
+        let Self {
+            request_middleware, ..
+        } = self;
+        let initial_phase: InlinePipelinePhase = if request_middleware.is_empty() {
+            InlinePipelinePhase::Route
+        } else {
+            InlinePipelinePhase::RequestMiddleware
+        };
         InlineRequestFuture {
             pipeline: self,
             stream,
             ctx,
-            phase,
-            index,
+            phase: initial_phase,
+            index: 0,
             keep_alive: false,
             check_keep_alive: false,
             state: InlinePollState::Uninit,

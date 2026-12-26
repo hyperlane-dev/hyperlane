@@ -64,7 +64,7 @@ use std::{
     future::poll_fn,
     mem::MaybeUninit,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    slice,
+    ptr, slice,
     str::from_utf8_unchecked,
     sync::{
         Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,

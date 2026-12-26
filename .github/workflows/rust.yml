@@ -529,6 +529,7 @@ jobs:
             "hyperlane-plugin-scheduler"
             "hyperlane-plugin-security"
             "hyperlane-plugin-session"
+            "hyperlane-plugin-shadow"
             "hyperlane-plugin-shutdown"
             "hyperlane-plugin-signing"
             "hyperlane-plugin-sse"
