@@ -18,6 +18,11 @@ fn build_quic_transport_config() -> Arc<TransportConfig> {
     transport.allow_spin(false);
     transport.datagram_receive_buffer_size(None);
     transport.datagram_send_buffer_size(0);
+    let mut ack_cfg: AckFrequencyConfig = AckFrequencyConfig::default();
+    ack_cfg
+        .ack_eliciting_threshold(VarInt::from_u32(4))
+        .max_ack_delay(Some(Duration::from_millis(2)));
+    transport.ack_frequency_config(Some(ack_cfg));
     Arc::new(transport)
 }
 

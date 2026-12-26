@@ -73,6 +73,11 @@ pub(crate) struct H2DirectState {
     #[get_mut(pub(super))]
     #[set(pub(super))]
     pub(super) recycled_headers: HeaderMap,
+    /// Per-stream reusable `BytesMut` slab supplying zero-alloc `Bytes` DATA frames without pool borrows.
+    #[get(skip)]
+    #[get_mut(pub(super))]
+    #[set(pub(super))]
+    pub(super) wire_slab: BytesMut,
 }
 
 /// Direct `Transport` implementation that frames responses straight onto an

@@ -145,6 +145,30 @@ fn qpack_rejects_negative_base_and_malformed_request_targets() {
         )
         .is_ok()
     );
+    let pseudo_after_regular: Vec<u8> =
+        vec![0x00, 0x00, 0xD1, 0xD7, 0xC1, 0xFF, 0x09, 0x50, 0x01, b'a'];
+    assert!(decode_test_request(&pseudo_after_regular).is_err());
+    let dup_authority_fast: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x01, b'a', 0x50, 0x01, b'b',
+    ];
+    assert!(decode_test_request(&dup_authority_fast).is_err());
+    let mut long_authority_fast: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x7F, 0x03];
+    long_authority_fast.extend_from_slice(&[b'a'; 130]);
+    assert!(decode_test_request(&long_authority_fast).is_ok());
+    let dup_path_fast: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x51, 0x01, b'/'];
+    assert!(decode_test_request(&dup_path_fast).is_err());
+    let empty_path_fast: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0x51, 0x00];
+    assert!(decode_test_request(&empty_path_fast).is_err());
+    let static_ge63_and_lit_ge15: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x81, 0x07, 0xFF, 0x09, 0x5F, 0x0E, 0x03, b'*', b'/',
+        b'*', 0x5F, 0x0E, 0x81, 0x07,
+    ];
+    assert!(decode_test_request(&static_ge63_and_lit_ge15).is_ok());
+    let lit_ge15_overflow: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x5F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0x01,
+    ];
+    assert!(decode_test_request(&lit_ge15_overflow).is_err());
     let mut h2_parts_1: http::request::Parts = http::Request::builder()
         .method(http::Method::GET)
         .uri("https://localhost/")

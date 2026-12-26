@@ -496,6 +496,7 @@ jobs:
             "hyperlane-plugin-cors"
             "hyperlane-plugin-csrf"
             "hyperlane-plugin-dedup"
+            "hyperlane-plugin-early-hints"
             "hyperlane-plugin-env"
             "hyperlane-plugin-etag"
             "hyperlane-plugin-feature-flags"

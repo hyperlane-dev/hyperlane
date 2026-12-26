@@ -879,6 +879,36 @@ where
         buffers: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this: &mut Self = self.get_mut();
+        if buffers.len() == 2 {
+            let first: &[u8] = buffers[0].as_ref();
+            let second: &[u8] = buffers[1].as_ref();
+            if first.is_empty() {
+                if second.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                return this.poll_encrypt_and_write(context, second, false);
+            }
+            if second.is_empty() || first.len() >= TLS_MAX_PLAINTEXT_CHUNK {
+                return this.poll_encrypt_and_write(context, first, false);
+            }
+            let total: usize = first.len().saturating_add(second.len());
+            if total <= TLS_STACK_WRITE_PLAINTEXT_CAP {
+                let mut small_scratch: [MaybeUninit<u8>; TLS_STACK_WRITE_PLAINTEXT_CAP] =
+                    [const { MaybeUninit::uninit() }; TLS_STACK_WRITE_PLAINTEXT_CAP];
+                // SAFETY: `total == first.len() + second.len() <= TLS_STACK_WRITE_PLAINTEXT_CAP`.
+                unsafe {
+                    let dst: *mut u8 = small_scratch.as_mut_ptr().cast::<u8>();
+                    ptr::copy_nonoverlapping(first.as_ptr(), dst, first.len());
+                    ptr::copy_nonoverlapping(second.as_ptr(), dst.add(first.len()), second.len());
+                }
+                // SAFETY: Exactly `0..total` bytes were initialized in `small_scratch` above.
+                let coalesced: &[u8] =
+                    unsafe { RawCast::uninit_slice_assume_init(&small_scratch, total) };
+                return this.poll_encrypt_and_write(context, coalesced, false);
+            }
+            let cap: usize = total.min(TLS_MAX_PLAINTEXT_CHUNK);
+            return this.poll_write_vectored_large(context, buffers, cap);
+        }
         let mut first_non_empty: Option<&[u8]> = None;
         let mut non_empty_count: usize = 0;
         let mut total_len: usize = 0;

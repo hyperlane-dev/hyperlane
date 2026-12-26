@@ -316,6 +316,8 @@ pub(crate) async fn h2_request_task(
             return slot;
         }
     };
+    let recycled_headers: HeaderMap = mem::take(&mut parts.headers);
+    drop(parts);
     slot.ctx.get_mut_request().get_mut_body().clear();
     let needs_body_read: bool =
         has_body_stream || !matches!(prepared.declared_content_length, None | Some(0));
@@ -375,7 +377,6 @@ pub(crate) async fn h2_request_task(
         let _: Option<String> = reset_pooled_context(&mut slot.ctx);
         return slot;
     }
-    let recycled_headers: HeaderMap = mem::take(&mut parts.headers);
     let is_head: bool = slot.ctx.get_request().get_method().is_head();
     let target: String = mem::take(&mut slot.target);
     let H2ReusableSlot {

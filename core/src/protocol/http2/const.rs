@@ -1,5 +1,11 @@
-/// Maximum HTTP/2 DATA frame payload stored inline without heap allocation.
-pub(crate) const H2_INLINE_BODY_CAP: usize = 192;
+/// Maximum HTTP/2 DATA frame payload stored inline without heap allocation (fits in one 64-byte cache line).
+pub(crate) const H2_INLINE_BODY_CAP: usize = 54;
+
+/// Capacity of the per-stream reusable `BytesMut` slab supplying zero-alloc `Bytes` DATA chunks on HTTP/2.
+pub(crate) const H2_WIRE_SLAB_CAPACITY: usize = 16 * 1024;
+
+/// Maximum single HTTP/2 DATA payload sliced from `wire_slab` before using the worker body pool.
+pub(crate) const H2_SLAB_MAX_WRITE: usize = 4 * 1024;
 
 /// Maximum number of pooled HTTP/2 DATA body buffers retained per worker thread.
 pub(crate) const MAX_POOLED_H2_BODIES: usize = 64;

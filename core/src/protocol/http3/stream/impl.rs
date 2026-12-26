@@ -44,7 +44,7 @@ impl H3DirectState {
         }
         let _: Option<SendStream> = self.get_mut_send_stream().take();
         if self.get_pending_wire().capacity() > MAX_POOLED_BUFFER_CAPACITY {
-            self.set_pending_wire(Vec::with_capacity(H3_READ_CHUNK_SIZE));
+            self.set_pending_wire(Vec::new());
         } else {
             self.get_mut_pending_wire().clear();
         }
@@ -358,6 +358,115 @@ impl H3DirectState {
         }
     }
 
+    /// Attempts to encode and transmit a canonical `200 OK` HTTP/1.1/3 wire buffer straight into
+    /// `wire_slab` in a single copy, bypassing `pending_wire` when the body fits under the vectored threshold.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut task::Context<'_>` - The task context.
+    /// - `&[u8]` - Candidate serialized response bytes (head + optional body).
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Poll<io::Result<usize>>>` - Accepted byte count when matched, or `None` to fall back.
+    #[inline(always)]
+    pub(super) fn try_poll_emit_fast_200_wire_slab(
+        &mut self,
+        context: &mut task::Context<'_>,
+        bytes: &[u8],
+    ) -> Option<Poll<io::Result<usize>>> {
+        let (prefix_len, rest): (usize, &[u8]) =
+            if let Some(after) = bytes.strip_prefix(FAST_PROTOCOL_H3_200_PREFIX) {
+                (FAST_PROTOCOL_H3_200_PREFIX.len(), after)
+            } else {
+                let after: &[u8] = bytes.strip_prefix(FAST_PROTOCOL_H11_200_PREFIX)?;
+                (FAST_PROTOCOL_H11_200_PREFIX.len(), after)
+            };
+        let max_digits: usize = rest.len().min(20);
+        let mut digits_len: usize = 0;
+        let mut length: usize = 0;
+        while digits_len < max_digits {
+            let byte: u8 = rest[digits_len];
+            if !byte.is_ascii_digit() {
+                break;
+            }
+            length = length
+                .checked_mul(10)?
+                .checked_add((byte - ZERO_STR_U8) as usize)?;
+            digits_len += 1;
+        }
+        if digits_len == 0 || !rest[digits_len..].starts_with(FAST_PROTOCOL_DEFAULT_SUFFIX) {
+            return None;
+        }
+        let body_start: usize = prefix_len + digits_len + FAST_PROTOCOL_DEFAULT_SUFFIX.len();
+        let body_slice: &[u8] = &bytes[body_start..];
+        let is_head: bool = self.get_is_head();
+        let emit_body: bool = !is_head && !body_slice.is_empty();
+        if emit_body
+            && (body_slice.len() > length || body_slice.len() >= H3_VECTORED_BODY_THRESHOLD)
+        {
+            return None;
+        }
+        let digits: &[u8] = &rest[..digits_len];
+        let is_zero: bool = digits == b"0";
+        let block_len: usize = if is_zero { 5 } else { 6 + digits_len };
+        let mut hdr: [u8; 40] = [0; 40];
+        hdr[0] = H3_FRAME_HEADERS as u8;
+        hdr[1] = block_len as u8;
+        hdr[2] = 0x00;
+        hdr[3] = 0x00;
+        hdr[4] = 0xC0 | 25;
+        let mut hdr_len: usize;
+        if is_zero {
+            hdr[5] = 0xC4;
+            hdr[6] = 0xF4;
+            hdr_len = 7;
+        } else {
+            hdr[5] = 0x50 | 4;
+            hdr[6] = digits_len as u8;
+            hdr[7..7 + digits_len].copy_from_slice(digits);
+            hdr_len = 7 + digits_len;
+            hdr[hdr_len] = 0xC0 | 52;
+            hdr_len += 1;
+        }
+        if emit_body {
+            let mut varint_buf: [u8; 8] = [0; 8];
+            let varint_len: usize = encode_varint_stack(body_slice.len() as u64, &mut varint_buf);
+            hdr[hdr_len] = H3_FRAME_DATA as u8;
+            hdr_len += 1;
+            hdr[hdr_len..hdr_len + varint_len].copy_from_slice(&varint_buf[..varint_len]);
+            hdr_len += varint_len;
+        }
+        let total_wire: usize = hdr_len + if emit_body { body_slice.len() } else { 0 };
+        let slab: &mut BytesMut = self.get_mut_wire_slab();
+        if slab.capacity() < total_wire {
+            slab.reserve(H3_WIRE_SLAB_CAPACITY);
+        }
+        slab.extend_from_slice(&hdr[..hdr_len]);
+        if emit_body {
+            slab.extend_from_slice(body_slice);
+        }
+        let chunk: Bytes = slab.split().freeze();
+        self.set_announced_len(if is_head { None } else { Some(length) });
+        self.set_suppress_body(is_head);
+        self.set_head_sent(true);
+        if emit_body {
+            self.set_body_len(body_slice.len());
+        }
+        let is_complete: bool = is_head || body_slice.len() == length;
+        let caller_len: usize = bytes.len();
+        Some(match self.poll_write_single_chunk(context, chunk) {
+            Poll::Ready(Ok(())) => {
+                if is_complete {
+                    self.mark_finished();
+                }
+                Poll::Ready(Ok(caller_len))
+            }
+            Poll::Pending => Poll::Ready(Ok(caller_len)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        })
+    }
+
     /// Encodes the HTTP/3 `HEADERS` frame plus optional coalesced `DATA` frame and writes once.
     ///
     /// # Arguments
@@ -465,7 +574,7 @@ impl H3StreamGuard {
                 peers,
                 H3DirectState {
                     send_stream: Some(send_stream),
-                    pending_wire: Vec::with_capacity(H3_READ_CHUNK_SIZE),
+                    pending_wire: Vec::new(),
                     pending_wire_offset: 0,
                     pending_head: Vec::new(),
                     head_sent: false,
@@ -986,6 +1095,9 @@ impl AsyncWrite for H3DirectTransport {
         }
         if !state.head_sent {
             if state.pending_head.is_empty() {
+                if let Some(fast_res) = state.try_poll_emit_fast_200_wire_slab(context, bytes) {
+                    return fast_res;
+                }
                 let is_head: bool = state.get_is_head();
                 let wire: &mut Vec<u8> = state.get_mut_pending_wire();
                 wire.clear();

@@ -1236,39 +1236,47 @@ impl Request {
             }
             header_count += 1;
             Self::check_http_header_count(header_count, max_header_count)?;
-            let fast_header: Option<(&'static str, usize)> = match first_byte {
-                WIRE_HDR_FIRST_H if raw_line.starts_with(WIRE_HDR_HOST) => Some((HOST, 4)),
-                WIRE_HDR_FIRST_A if raw_line.starts_with(WIRE_HDR_ACCEPT) => Some((ACCEPT, 6)),
+            let fast_header: Option<(&'static str, usize, bool)> = match first_byte {
+                WIRE_HDR_FIRST_H if raw_line.starts_with(WIRE_HDR_HOST) => Some((HOST, 4, true)),
+                WIRE_HDR_FIRST_A if raw_line.starts_with(WIRE_HDR_ACCEPT) => {
+                    Some((ACCEPT, 6, false))
+                }
                 WIRE_HDR_FIRST_A if raw_line.starts_with(WIRE_HDR_ACCEPT_ENCODING) => {
-                    Some((ACCEPT_ENCODING, 15))
+                    Some((ACCEPT_ENCODING, 15, false))
                 }
                 WIRE_HDR_FIRST_A if raw_line.starts_with(WIRE_HDR_AUTHORIZATION) => {
-                    Some((AUTHORIZATION, 13))
+                    Some((AUTHORIZATION, 13, false))
                 }
                 WIRE_HDR_FIRST_U if raw_line.starts_with(WIRE_HDR_USER_AGENT) => {
-                    Some((USER_AGENT, 10))
+                    Some((USER_AGENT, 10, false))
                 }
                 WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_CONTENT_LENGTH) => {
-                    Some((CONTENT_LENGTH, 14))
+                    Some((CONTENT_LENGTH, 14, true))
                 }
                 WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_CONTENT_TYPE) => {
-                    Some((CONTENT_TYPE, 12))
+                    Some((CONTENT_TYPE, 12, false))
                 }
                 WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_CONNECTION) => {
-                    Some((CONNECTION, 10))
+                    Some((CONNECTION, 10, true))
                 }
-                WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_COOKIE) => Some((COOKIE, 6)),
+                WIRE_HDR_FIRST_C if raw_line.starts_with(WIRE_HDR_COOKIE) => {
+                    Some((COOKIE, 6, false))
+                }
                 _ => None,
             };
-            let (colon_pos, has_upper, fast_lower_key): (usize, bool, Option<&'static str>) =
-                match fast_header {
-                    Some((name, pos_colon)) => (pos_colon, false, Some(name)),
-                    None => {
-                        let (pos_colon, upper): (usize, bool) =
-                            r#fn::scan_header_name_lower(raw_line, &mut lower_buf)?;
-                        (pos_colon, upper, None)
-                    }
-                };
+            let (colon_pos, has_upper, fast_lower_key, maybe_special): (
+                usize,
+                bool,
+                Option<&'static str>,
+                bool,
+            ) = match fast_header {
+                Some((name, pos_colon, special)) => (pos_colon, false, Some(name), special),
+                None => {
+                    let (pos_colon, upper): (usize, bool) =
+                        r#fn::scan_header_name_lower(raw_line, &mut lower_buf)?;
+                    (pos_colon, upper, None, true)
+                }
+            };
             if colon_pos > max_header_key_size {
                 return Err(RequestError::HeaderKeyTooLong(
                     HttpStatus::RequestHeaderFieldsTooLarge,
@@ -1314,55 +1322,59 @@ impl Request {
                         unsafe { from_utf8_unchecked(lower_bytes) }
                     }
                 };
-                match colon_pos {
-                    4 if lower_key == HOST => {
-                        if host_seen {
-                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                        }
-                        if host.is_empty() || host.as_str() != value {
-                            if !is_valid_http_host(value) {
+                if maybe_special {
+                    match colon_pos {
+                        4 if lower_key == HOST => {
+                            if host_seen {
                                 return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                             }
-                            host.clear();
-                            host.push_str(value);
+                            if host.is_empty() || host.as_str() != value {
+                                if !is_valid_http_host(value) {
+                                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                                }
+                                host.clear();
+                                host.push_str(value);
+                            }
+                            host_seen = true;
                         }
-                        host_seen = true;
-                    }
-                    7 if lower_key == UPGRADE => {
-                        is_ws_upgrade = value.eq_ignore_ascii_case(WEBSOCKET);
-                    }
-                    10 if lower_key == CONNECTION => {
-                        if value == KEEP_ALIVE {
-                            conn_keep_alive = true;
-                        } else {
-                            for token in value.split(COMMA_U8 as char) {
-                                let token: &str =
-                                    token.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
-                                if token.eq_ignore_ascii_case(CLOSE) {
-                                    conn_close = true;
-                                } else if token.eq_ignore_ascii_case(KEEP_ALIVE) {
-                                    conn_keep_alive = true;
+                        7 if lower_key == UPGRADE => {
+                            is_ws_upgrade = value.eq_ignore_ascii_case(WEBSOCKET);
+                        }
+                        10 if lower_key == CONNECTION => {
+                            if value == KEEP_ALIVE {
+                                conn_keep_alive = true;
+                            } else {
+                                for token in value.split(COMMA_U8 as char) {
+                                    let token: &str =
+                                        token.trim_matches(HTTP_HEADER_OPTIONAL_WHITESPACE);
+                                    if token.eq_ignore_ascii_case(CLOSE) {
+                                        conn_close = true;
+                                    } else if token.eq_ignore_ascii_case(KEEP_ALIVE) {
+                                        conn_keep_alive = true;
+                                    }
                                 }
                             }
                         }
-                    }
-                    14 if lower_key == CONTENT_LENGTH => {
-                        if transfer_encoding_seen {
-                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        14 if lower_key == CONTENT_LENGTH => {
+                            if transfer_encoding_seen {
+                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                            }
+                            if content_length_seen {
+                                return Err(RequestError::InvalidContentLength(
+                                    HttpStatus::BadRequest,
+                                ));
+                            }
+                            content_length_seen = true;
+                            content_size = Self::check_http_body_size(value, max_body_size)?;
                         }
-                        if content_length_seen {
-                            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                        17 if lower_key == HTTP_HEADER_TRANSFER_ENCODING => {
+                            if *version != HTTP_HOST_REQUIRED_VERSION || content_length_seen {
+                                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                            }
+                            transfer_encoding_seen = true;
                         }
-                        content_length_seen = true;
-                        content_size = Self::check_http_body_size(value, max_body_size)?;
+                        _ => {}
                     }
-                    17 if lower_key == HTTP_HEADER_TRANSFER_ENCODING => {
-                        if *version != HTTP_HOST_REQUIRED_VERSION || content_length_seen {
-                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                        }
-                        transfer_encoding_seen = true;
-                    }
-                    _ => {}
                 }
                 if reuse_headers {
                     if !Self::try_update_reused_header(headers, &mut touched_mask, lower_key, value)

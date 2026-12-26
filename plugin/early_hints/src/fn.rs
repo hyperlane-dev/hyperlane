@@ -1,0 +1,495 @@
+use super::*;
+
+/// Selects a cache-line-isolated telemetry stripe index using round-robin atomic fetch-add.
+///
+/// # Returns
+///
+/// - `usize` - Stripe index in `0..TELEMETRY_STRIPE_COUNT`.
+#[inline(always)]
+pub(crate) fn select_telemetry_stripe() -> usize {
+    NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (TELEMETRY_STRIPE_COUNT - 1)
+}
+
+/// Checks whether a byte slice contains any ASCII control byte (`< 0x20` or `0x7F`) using 16-byte SIMD/SWAR.
+///
+/// Rejects `\r`, `\n`, NUL, and all C0/DEL control bytes to prevent HTTP header injection at compile time.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate byte slice to scan.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any forbidden control byte is present.
+#[inline(always)]
+pub(crate) fn contains_ctl_simd(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE);
+            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL);
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let bad: uint8x16_t = vorrq_u8(vcltq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        for &byte in &bytes[idx..] {
+            if byte < ASCII_SPACE || byte == ASCII_DEL {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut idx: usize = 0;
+        let len: usize = bytes.len();
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vzero: __m128i = _mm_set1_epi8(0);
+            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE as i8);
+            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let is_low_ctl: __m128i =
+                    _mm_andnot_si128(_mm_cmplt_epi8(chunk, vzero), _mm_cmplt_epi8(chunk, vspace));
+                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                let bad: i32 = _mm_movemask_epi8(_mm_or_si128(is_low_ctl, is_del));
+                if bad != 0 {
+                    return true;
+                }
+                idx += 16;
+            }
+        }
+        for &byte in &bytes[idx..] {
+            if byte < ASCII_SPACE || byte == ASCII_DEL {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let (chunks, tail): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
+        for &block in chunks {
+            let word: u64 = u64::from_le_bytes(block);
+            let low_ctl: u64 = word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HI_BITS;
+            let xored_del: u64 = word ^ SWAR_DEL;
+            let is_del: u64 = xored_del.wrapping_sub(SWAR_LO_ONES) & !xored_del & SWAR_HI_BITS;
+            if (low_ctl | is_del) != 0 {
+                return true;
+            }
+        }
+        for &byte in tail {
+            if byte < ASCII_SPACE || byte == ASCII_DEL {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Validates an RFC 8288 link target URI against empty values, whitespace, angle brackets, and control bytes.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate URI string.
+///
+/// # Returns
+///
+/// - `bool` - `true` when safe for embedding inside `<...>`.
+#[inline]
+pub(crate) fn is_valid_link_uri(uri: &str) -> bool {
+    let bytes: &[u8] = uri.as_bytes();
+    if bytes.is_empty() || contains_ctl_simd(bytes) {
+        return false;
+    }
+    for &byte in bytes {
+        if byte == ASCII_SPACE || byte == BYTE_LT || byte == BYTE_GT {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates an RFC 8288 quoted parameter value (`type`, `imagesrcset`, `imagesizes`) against CTL, `"`, and `\`.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate parameter string.
+///
+/// # Returns
+///
+/// - `bool` - `true` when non-empty and safe for embedding inside `"..."`.
+#[inline]
+pub(crate) fn is_valid_quoted_param(value: &str) -> bool {
+    let bytes: &[u8] = value.as_bytes();
+    if bytes.is_empty() || contains_ctl_simd(bytes) {
+        return false;
+    }
+    for &byte in bytes {
+        if byte == BYTE_QUOTE || byte == BYTE_BACKSLASH {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates and normalizes a route path or prefix (must start with `/`, trimming redundant trailing `/` except root).
+///
+/// # Arguments
+///
+/// - `&str` - Raw path configured by the caller.
+///
+/// # Returns
+///
+/// - `Result<String, EarlyHintsError>` - Normalized path or [`EarlyHintsError::InvalidPath`].
+pub(crate) fn normalize_route_path(raw: &str) -> Result<String, EarlyHintsError> {
+    let bytes: &[u8] = raw.as_bytes();
+    if bytes.is_empty() || bytes[0] != BYTE_SLASH || contains_ctl_simd(bytes) {
+        return Err(EarlyHintsError::InvalidPath);
+    }
+    if bytes.len() == 1 {
+        return Ok(ROOT_PATH.to_owned());
+    }
+    let trimmed: &str = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok(ROOT_PATH.to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+/// Validates and serializes a single [`EarlyHintLink`] into an RFC 8288 `Link` header value string.
+///
+/// # Arguments
+///
+/// - `&EarlyHintLink` - Structured link hint definition.
+///
+/// # Returns
+///
+/// - `Result<String, EarlyHintsError>` - Serialized RFC 8288 header value or validation error.
+pub(crate) fn serialize_link_header(link: &EarlyHintLink) -> Result<String, EarlyHintsError> {
+    if !is_valid_link_uri(link.get_uri()) {
+        return Err(EarlyHintsError::InvalidUri);
+    }
+    if let Some(media) = link.try_get_media_type()
+        && !is_valid_quoted_param(media)
+    {
+        return Err(EarlyHintsError::InvalidParameter);
+    }
+    if let Some(srcset) = link.try_get_imagesrcset()
+        && !is_valid_quoted_param(srcset)
+    {
+        return Err(EarlyHintsError::InvalidParameter);
+    }
+    if let Some(sizes) = link.try_get_imagesizes()
+        && !is_valid_quoted_param(sizes)
+    {
+        return Err(EarlyHintsError::InvalidParameter);
+    }
+    let mut out: String = String::with_capacity(link.get_uri().len() + 48);
+    out.push_str(OPEN_ANGLE);
+    out.push_str(link.get_uri());
+    out.push_str(ATTR_REL_PREFIX);
+    out.push_str(link.get_rel().as_str());
+    if let Some(as_dest) = link.try_get_as_type() {
+        out.push_str(ATTR_AS_PREFIX);
+        out.push_str(as_dest.as_str());
+    }
+    if let Some(cors) = link.try_get_crossorigin() {
+        out.push_str(cors.as_attr());
+    }
+    if let Some(priority) = link.try_get_fetchpriority() {
+        out.push_str(priority.as_attr());
+    }
+    if link.get_nopush() {
+        out.push_str(ATTR_NOPUSH);
+    }
+    if let Some(media) = link.try_get_media_type() {
+        out.push_str(ATTR_TYPE_PREFIX);
+        out.push_str(media);
+        out.push_str(QUOTE_STR);
+    }
+    if let Some(srcset) = link.try_get_imagesrcset() {
+        out.push_str(ATTR_IMAGESRCSET_PREFIX);
+        out.push_str(srcset);
+        out.push_str(QUOTE_STR);
+    }
+    if let Some(sizes) = link.try_get_imagesizes() {
+        out.push_str(ATTR_IMAGESIZES_PREFIX);
+        out.push_str(sizes);
+        out.push_str(QUOTE_STR);
+    }
+    Ok(out)
+}
+
+/// Compiles one [`EarlyHintsRule`] into frozen HTTP/1.1 `103` wire bytes and structured `Link` values.
+///
+/// # Arguments
+///
+/// - `&EarlyHintsRule` - User-configured rule to validate and compile.
+/// - `usize` - Maximum number of links allowed per rule.
+/// - `usize` - Assigned rule index used to derive its deduplication bit.
+///
+/// # Returns
+///
+/// - `Result<CompiledHintRule, EarlyHintsError>` - Compiled immutable hint rule or validation error.
+pub(crate) fn compile_hint_rule(
+    rule: &EarlyHintsRule,
+    max_links: usize,
+    rule_idx: usize,
+) -> Result<CompiledHintRule, EarlyHintsError> {
+    let links: &Vec<EarlyHintLink> = rule.get_links();
+    if links.is_empty() {
+        return Err(EarlyHintsError::EmptyLinks);
+    }
+    if links.len() > max_links {
+        return Err(EarlyHintsError::TooManyLinks);
+    }
+    let mut link_headers: Vec<String> = Vec::with_capacity(links.len());
+    let mut wire_len: usize = WIRE_103_STATUS_LINE.len() + CRLF.len();
+    for link in links {
+        let serialized: String = serialize_link_header(link)?;
+        wire_len += WIRE_LINK_PREFIX.len() + serialized.len() + CRLF.len();
+        link_headers.push(serialized);
+    }
+    let mut wire_103: Vec<u8> = Vec::with_capacity(wire_len);
+    wire_103.extend_from_slice(WIRE_103_STATUS_LINE.as_bytes());
+    for header in &link_headers {
+        wire_103.extend_from_slice(WIRE_LINK_PREFIX.as_bytes());
+        wire_103.extend_from_slice(header.as_bytes());
+        wire_103.extend_from_slice(CRLF.as_bytes());
+    }
+    wire_103.extend_from_slice(CRLF.as_bytes());
+    let link_count: u64 = link_headers.len() as u64;
+    let rule_bit: u64 = 1u64 << (rule_idx & 63);
+    Ok(CompiledHintRule {
+        wire_103,
+        link_headers,
+        rule_bit,
+        link_count,
+    })
+}
+
+/// Inserts a normalized segment-bounded prefix path into the flat prefix trie.
+///
+/// # Arguments
+///
+/// - `&mut Vec<PrefixTrieNode>` - Arena of prefix trie nodes (node `0` is root).
+/// - `&str` - Normalized prefix path starting with `/`.
+/// - `usize` - Compiled rule index to attach at the terminal segment.
+///
+/// # Returns
+///
+/// - `Result<(), EarlyHintsError>` - `Ok(())` or [`EarlyHintsError::DuplicateRoute`].
+pub(crate) fn insert_prefix_trie(
+    nodes: &mut Vec<PrefixTrieNode>,
+    path: &str,
+    rule_idx: usize,
+) -> Result<(), EarlyHintsError> {
+    let mut cursor: usize = 0;
+    if path != ROOT_PATH {
+        for segment in path[1..].split('/') {
+            let existing: Option<usize> = nodes[cursor].children.get(segment).copied();
+            cursor = match existing {
+                Some(next) => next,
+                None => {
+                    let next_idx: usize = nodes.len();
+                    nodes.push(PrefixTrieNode::default());
+                    nodes[cursor].children.insert(segment.to_owned(), next_idx);
+                    next_idx
+                }
+            };
+        }
+    }
+    if nodes[cursor].rule_idx.is_some() {
+        return Err(EarlyHintsError::DuplicateRoute);
+    }
+    nodes[cursor].rule_idx = Some(rule_idx);
+    Ok(())
+}
+
+/// Finds the longest segment-bounded prefix match for `path` in the compiled trie.
+///
+/// # Arguments
+///
+/// - `&[PrefixTrieNode]` - Flat arena of compiled prefix trie nodes.
+/// - `&str` - Incoming request path.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Matched compiled rule index, if any.
+#[inline]
+pub(crate) fn match_prefix_trie(nodes: &[PrefixTrieNode], path: &str) -> Option<usize> {
+    let mut cursor: usize = 0;
+    let mut best: Option<usize> = nodes[0].rule_idx;
+    let bytes: &[u8] = path.as_bytes();
+    if bytes.is_empty() || bytes[0] != BYTE_SLASH {
+        return None;
+    }
+    if bytes.len() == 1 {
+        return best;
+    }
+    for segment in path[1..].split('/') {
+        if segment.is_empty() {
+            break;
+        }
+        let Some(&next) = nodes[cursor].children.get(segment) else {
+            break;
+        };
+        cursor = next;
+        if let Some(found) = nodes[cursor].rule_idx {
+            best = Some(found);
+        }
+    }
+    best
+}
+
+/// Performs a zero-allocation ASCII case-insensitive substring search.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Haystack byte slice.
+/// - `&[u8]` - Lowercase ASCII needle byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `needle` appears anywhere inside `haystack` ignoring ASCII case.
+#[inline(always)]
+pub(crate) fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let n_len: usize = needle.len();
+    if n_len == 0 || haystack.len() < n_len {
+        return false;
+    }
+    let first: u8 = needle[0];
+    let limit: usize = haystack.len() - n_len;
+    let mut idx: usize = 0;
+    while idx <= limit {
+        if haystack[idx].to_ascii_lowercase() == first {
+            let mut matched: bool = true;
+            let mut j: usize = 1;
+            while j < n_len {
+                if haystack[idx + j].to_ascii_lowercase() != needle[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Checks whether a request's `Accept` header allows HTML Early Hints without allocating.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `bool` - Whether `*/*` wildcard satisfies HTML acceptance.
+///
+/// # Returns
+///
+/// - `bool` - `true` when an `Accept` header value advertises `text/html` (or `*/*` when enabled).
+#[inline]
+pub(crate) fn accepts_html(request: &Request, allow_wildcard: bool) -> bool {
+    let Some(values) = request.get_headers().get(ACCEPT) else {
+        return false;
+    };
+    for value in values {
+        let bytes: &[u8] = value.as_bytes();
+        if contains_ascii_ignore_case(bytes, MIME_TEXT_HTML) {
+            return true;
+        }
+        if allow_wildcard && contains_ascii_ignore_case(bytes, MIME_WILDCARD) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a request's `Sec-Fetch-Dest` header permits document-level Early Hints.
+///
+/// When `Sec-Fetch-Dest` is absent (older clients), the request is permitted; when present,
+/// it must equal `document` (case-insensitive).
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+///
+/// # Returns
+///
+/// - `bool` - `true` when absent or equal to `document`.
+#[inline]
+pub(crate) fn is_document_fetch_dest(request: &Request) -> bool {
+    let Some(values) = request.get_headers().get(SEC_FETCH_DEST_HEADER) else {
+        return true;
+    };
+    for value in values {
+        if !value.trim().eq_ignore_ascii_case(FETCH_DEST_DOCUMENT) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether a request carries `X-Requested-With: XMLHttpRequest`.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+///
+/// # Returns
+///
+/// - `bool` - `true` when the request is marked as an XHR/AJAX subrequest.
+#[inline]
+pub(crate) fn is_xhr_request(request: &Request) -> bool {
+    let Some(values) = request.get_headers().get(X_REQUESTED_WITH_HEADER) else {
+        return false;
+    };
+    for value in values {
+        if value.trim().eq_ignore_ascii_case(XHR_TOKEN) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a request's `User-Agent` matches any configured bot token without allocating.
+///
+/// # Arguments
+///
+/// - `&Request` - Incoming HTTP request.
+/// - `&[String]` - Lowercase bot token substrings.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any bot token matches the request `User-Agent`.
+#[inline]
+pub(crate) fn is_bot_user_agent(request: &Request, bot_tokens: &[String]) -> bool {
+    let Some(values) = request.get_headers().get(USER_AGENT) else {
+        return false;
+    };
+    for value in values {
+        let bytes: &[u8] = value.as_bytes();
+        for token in bot_tokens {
+            if contains_ascii_ignore_case(bytes, token.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
