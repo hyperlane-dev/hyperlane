@@ -385,6 +385,13 @@ fn hpack_dynamic_table_and_request_codec_full_coverage() {
             (":method", "GET"),
             (":scheme", "http"),
             (":path", "/"),
+            ("x-foo", "1"),
+            (":authority", "a"),
+        ],
+        vec![
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":path", "/"),
             (":status", "200"),
         ],
         vec![(":scheme", "http"), (":path", "/")],

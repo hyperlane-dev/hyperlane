@@ -2,8 +2,8 @@ use super::*;
 
 /// Per-connection RFC 7541 HPACK dynamic header table with zero-allocation entry recycling.
 pub(crate) struct HpackDynamicTable {
-    /// FIFO dynamic entries with newest entry at index `0`.
-    pub(super) entries: VecDeque<(String, String)>,
+    /// FIFO dynamic entries `(name, value, classification_tag)` with newest entry at index `0`.
+    pub(super) entries: VecDeque<(String, String, u8)>,
     /// Recycled `(String, String)` pairs avoiding heap allocations on dynamic table churn.
     pub(super) free_pool: Vec<(String, String)>,
     /// Current dynamic table byte size per RFC 7541 §4.1.

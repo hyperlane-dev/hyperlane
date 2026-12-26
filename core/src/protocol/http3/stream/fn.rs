@@ -1122,8 +1122,53 @@ pub(super) async fn read_h3_request_headers_fast(
     .map(|(meta, _): (H3DecodedRequestMeta, bool)| meta))
 }
 
+/// Validates and copies a single complete inline HTTP/3 `DATA` frame directly into `body`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Candidate `DATA` frame bytes terminating at stream FIN.
+/// - `H3DecodedRequestMeta` - Decoded request head metadata.
+/// - `usize` - Maximum permitted body length.
+/// - `&mut Vec<u8>` - Destination request body buffer.
+///
+/// # Returns
+///
+/// - `Option<Result<(), RequestError>>` - `Some(Ok(()))` on inline match, `Some(Err)` on limit violation, or `None` to spill.
+#[inline(always)]
+fn try_parse_h3_inline_data(
+    frame: &[u8],
+    meta: H3DecodedRequestMeta,
+    max_body_size: usize,
+    body: &mut Vec<u8>,
+) -> Option<Result<(), RequestError>> {
+    let (frame_type, type_len): (u64, usize) = decode_varint(frame)?;
+    if frame_type != H3_FRAME_DATA {
+        return None;
+    }
+    let (data_len_u64, len_bytes): (u64, usize) = decode_varint(&frame[type_len..])?;
+    let data_start: usize = type_len + len_bytes;
+    let rem_len: usize = frame.len() - data_start;
+    if data_len_u64 != rem_len as u64 {
+        return None;
+    }
+    if let Some(expected) = meta.declared_content_length
+        && rem_len > expected
+    {
+        return Some(Err(RequestError::Request(
+            CONTENT_LENGTH_MISMATCH.to_owned(),
+        )));
+    }
+    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE && rem_len > max_body_size {
+        return Some(Err(RequestError::ContentLengthTooLarge(
+            HttpStatus::PayloadTooLarge,
+        )));
+    }
+    body.extend_from_slice(&frame[data_start..]);
+    Some(Ok(()))
+}
+
 /// Performs one non-blocking zero-copy chunk poll attempting to decode an HTTP/3 `HEADERS` frame
-/// (plus an optional single inline `DATA` frame when FIN arrives in the same read).
+/// (plus an optional single inline `DATA` frame across 1 or 2 chunks when FIN arrives in the same read).
 ///
 /// # Arguments
 ///
@@ -1156,7 +1201,7 @@ fn poll_read_h3_head_fast_step(
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     let max_body_size: usize = config.get_max_body_size();
-    let mut chunks: [Bytes; 2] = [Bytes::new(), Bytes::new()];
+    let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
     let mut chunk_count: usize = 0;
     let mut fin_seen: bool = false;
     while chunk_count < chunks.len() {
@@ -1186,8 +1231,7 @@ fn poll_read_h3_head_fast_step(
         return Poll::Ready(Ok(Some(None)));
     }
     let first_bytes: &[u8] = chunks[0].as_ref();
-    if chunk_count == 1
-        && let Some((frame_type, type_len)) = decode_varint(first_bytes)
+    if let Some((frame_type, type_len)) = decode_varint(first_bytes)
         && frame_type == H3_FRAME_HEADERS
         && let Some((payload_len_u64, len_bytes)) = decode_varint(&first_bytes[type_len..])
     {
@@ -1199,7 +1243,9 @@ fn poll_read_h3_head_fast_step(
         }
         let header_start: usize = type_len + len_bytes;
         let frame_end: usize = header_start + payload_len;
-        if frame_end <= first_bytes.len() {
+        let single_complete: bool = chunk_count == 1 && frame_end <= first_bytes.len();
+        let two_chunk_head: bool = chunk_count == 2 && frame_end == first_bytes.len();
+        if single_complete || two_chunk_head {
             let meta: H3DecodedRequestMeta = match decode_qpack_request_cached(
                 &first_bytes[header_start..frame_end],
                 config,
@@ -1212,36 +1258,19 @@ fn poll_read_h3_head_fast_step(
             };
             let body: &mut Vec<u8> = request.get_mut_body();
             body.clear();
-            let tail: &[u8] = &first_bytes[frame_end..];
+            let tail: &[u8] = if single_complete {
+                &first_bytes[frame_end..]
+            } else {
+                chunks[1].as_ref()
+            };
             if tail.is_empty() {
                 return Poll::Ready(Ok(Some(Some((meta, fin_seen)))));
             }
             if fin_seen
                 && !meta.expect_continue
-                && let Some((tail_type, tail_type_len)) = decode_varint(tail)
-                && tail_type == H3_FRAME_DATA
-                && let Some((data_len_u64, data_len_bytes)) = decode_varint(&tail[tail_type_len..])
+                && let Some(data_res) = try_parse_h3_inline_data(tail, meta, max_body_size, body)
             {
-                let data_start: usize = tail_type_len + data_len_bytes;
-                let rem_len: usize = tail.len() - data_start;
-                if data_len_u64 == rem_len as u64 {
-                    if let Some(expected) = meta.declared_content_length
-                        && rem_len > expected
-                    {
-                        return Poll::Ready(Err(RequestError::Request(
-                            CONTENT_LENGTH_MISMATCH.to_owned(),
-                        )));
-                    }
-                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                        && rem_len > max_body_size
-                    {
-                        return Poll::Ready(Err(RequestError::ContentLengthTooLarge(
-                            HttpStatus::PayloadTooLarge,
-                        )));
-                    }
-                    body.extend_from_slice(&tail[data_start..]);
-                    return Poll::Ready(Ok(Some(Some((meta, true)))));
-                }
+                return Poll::Ready(data_res.map(|()| Some(Some((meta, true)))));
             }
             let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
             buf.extend_from_slice(tail);

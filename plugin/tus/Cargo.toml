@@ -1,0 +1,21 @@
+[package]
+name = "hyperlane-plugin-tus"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation bypass TUS 1.0.0 resumable upload protocol engine for Hyperlane supporting creation, creation-with-upload, termination, SHA-256/CRC32 checksum verification, expiration with IMF-fixdate headers, 32-shard cache-aligned session store, NEON/SSE2/SWAR metadata validation, frozen HTTP/1.1 wire responses with H2/H3/HEAD fallback, Enforce/Monitor modes, and 32-stripe atomic telemetry."""
+keywords = ["http", "tus", "upload", "resumable", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }

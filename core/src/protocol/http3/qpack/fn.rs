@@ -358,6 +358,42 @@ pub(crate) fn encode_prefix_int(flags: u8, prefix_bits: u8, mut val: u64, out: &
     out.push(val as u8);
 }
 
+/// Fast 7-bit QPACK string decoder inlining 1-byte uncompressed and Huffman length slicing.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Input slice starting at the 7-bit string length prefix byte.
+/// - `&mut Vec<u8>` - Reusable scratch buffer populated only when Huffman-encoded.
+/// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman table reference.
+///
+/// # Returns
+///
+/// - `Result<(&'a [u8], bool, usize), RequestError>` - `(raw_slice_when_uncompressed, used_scratch, consumed_bytes)`.
+#[inline(always)]
+fn decode_qpack_string_7<'a>(
+    buf: &'a [u8],
+    scratch: &mut Vec<u8>,
+    tables_cache: &mut Option<&'static [[u16; 256]]>,
+) -> Result<(&'a [u8], bool, usize), RequestError> {
+    let first: u8 = *buf
+        .first()
+        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+    let low: u8 = first & 0x7F;
+    if low < 127 {
+        let end: usize = 1 + usize::from(low);
+        let raw: &'a [u8] = buf
+            .get(1..end)
+            .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+        if (first & 0x80) != 0 {
+            let tables: &'static [[u16; 256]] = tables_cache.get_or_insert_with(huffman_tables);
+            decode_huffman_with_tables(raw, scratch, tables)?;
+            return Ok((&[], true, end));
+        }
+        return Ok((raw, false, end));
+    }
+    decode_qpack_string(buf, 7, scratch, tables_cache)
+}
+
 /// Decodes a QPACK string literal (raw or Huffman) into a slice or reusable scratch buffer.
 ///
 /// # Arguments
@@ -669,7 +705,7 @@ pub(crate) fn decode_qpack_request_cached(
                     }
                     pos += 1;
                     let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                        decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
+                        decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
                     pos += val_consumed;
                     let val_bytes: &[u8] = if used_scratch {
                         val_scratch.as_slice()
@@ -729,7 +765,8 @@ pub(crate) fn decode_qpack_request_cached(
                         let (name, val): (&str, &str) = *QPACK_STATIC_TABLE
                             .get(idx)
                             .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-                        (name, val, false)
+                        let is_plain: bool = (QPACK_PLAIN_STATIC_MASK & (1u128 << idx)) != 0;
+                        (name, val, is_plain)
                     }
                 } else if (first & 0x40) != 0 {
                     if (first & 0x10) == 0 {
@@ -749,7 +786,7 @@ pub(crate) fn decode_qpack_request_cached(
                         .get(idx)
                         .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
                     let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                        decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
+                        decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
                     pos += val_consumed;
                     let val_bytes: &[u8] = if used_scratch {
                         val_scratch.as_slice()
@@ -757,7 +794,8 @@ pub(crate) fn decode_qpack_request_cached(
                         raw_val
                     };
                     let val_str: &str = validate_h3_header_value(val_bytes)?;
-                    (static_name, val_str, false)
+                    let is_plain: bool = (QPACK_PLAIN_STATIC_MASK & (1u128 << idx)) != 0;
+                    (static_name, val_str, is_plain)
                 } else if (first & 0x20) != 0 {
                     let (raw_name, used_name_scratch, name_consumed): (&[u8], bool, usize) =
                         decode_qpack_string(&payload[pos..], 3, name_scratch, &mut tables_cache)?;
@@ -768,7 +806,7 @@ pub(crate) fn decode_qpack_request_cached(
                         raw_name
                     };
                     let (raw_val, used_val_scratch, val_consumed): (&[u8], bool, usize) =
-                        decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
+                        decode_qpack_string_7(&payload[pos..], val_scratch, &mut tables_cache)?;
                     pos += val_consumed;
                     let val_bytes: &[u8] = if used_val_scratch {
                         val_scratch.as_slice()

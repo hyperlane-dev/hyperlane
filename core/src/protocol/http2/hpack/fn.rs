@@ -1,5 +1,40 @@
 use super::*;
 
+/// Classifies an HPACK header name once on dynamic-table insertion for fast indexed dispatch.
+///
+/// # Arguments
+///
+/// - `&str` - Validated HPACK header name.
+///
+/// # Returns
+///
+/// - `u8` - Pre-classified tag (`HPACK_TAG_PLAIN_REGULAR`, `HPACK_TAG_AUTHORITY`, or `HPACK_TAG_SPECIAL`).
+#[inline(always)]
+pub(super) fn classify_hpack_header_name(name: &str) -> u8 {
+    if name.starts_with(':') {
+        if name == HPACK_PSEUDO_AUTHORITY {
+            return HPACK_TAG_AUTHORITY;
+        }
+        return HPACK_TAG_SPECIAL;
+    }
+    let is_special: bool = match name.len() {
+        2 => name == TE,
+        4 => name == HOST,
+        6 => name == EXPECT,
+        7 => name == UPGRADE,
+        10 => name == CONNECTION || name == KEEP_ALIVE,
+        14 => name == CONTENT_LENGTH,
+        16 => name == PROXY_CONNECTION,
+        17 => name == TRANSFER_ENCODING,
+        _ => false,
+    };
+    if is_special {
+        HPACK_TAG_SPECIAL
+    } else {
+        HPACK_TAG_PLAIN_REGULAR
+    }
+}
+
 /// Decodes one RFC 7541 string literal (raw or Huffman-encoded) with a 7-bit length prefix.
 ///
 /// # Arguments
@@ -19,9 +54,15 @@ fn decode_hpack_string<'a>(
 ) -> Result<(&'a [u8], bool, usize), HpackDecodeError> {
     let first: u8 = *buf.first().ok_or(HpackDecodeError::Compression)?;
     let is_huffman: bool = (first & 0x80) != 0;
-    let (len_u64, int_bytes): (u64, usize) =
-        decode_prefix_int(buf, 7).map_err(|_: RequestError| HpackDecodeError::Compression)?;
-    let len: usize = usize::try_from(len_u64).map_err(|_| HpackDecodeError::Compression)?;
+    let low: u8 = first & 0x7F;
+    let (int_bytes, len): (usize, usize) = if low < 127 {
+        (1, usize::from(low))
+    } else {
+        let (len_u64, consumed): (u64, usize) =
+            decode_prefix_int(buf, 7).map_err(|_: RequestError| HpackDecodeError::Compression)?;
+        let parsed: usize = usize::try_from(len_u64).map_err(|_| HpackDecodeError::Compression)?;
+        (consumed, parsed)
+    };
     let end: usize = int_bytes
         .checked_add(len)
         .ok_or(HpackDecodeError::Compression)?;
@@ -47,7 +88,7 @@ fn decode_hpack_string<'a>(
 /// - `&mut HpackDynamicTable` - Connection HPACK dynamic table and scratch buffers.
 /// - `&mut Option<&'static [[u16; 256]]>` - Lazily cached Huffman decode tables.
 /// - `&mut bool` - Whether dynamic table size updates are still permitted at this position.
-/// - `F` - Callback invoked with `(name, value, is_static_indexed)` for each decoded field.
+/// - `F` - Callback invoked with `(name, value, is_static_indexed, classification_tag)` for each decoded field.
 ///
 /// # Returns
 ///
@@ -62,7 +103,7 @@ fn step_hpack_field<F>(
     on_field: F,
 ) -> Result<(), HpackDecodeError>
 where
-    F: FnOnce(&str, &str, bool),
+    F: FnOnce(&str, &str, bool, u8),
 {
     let first: u8 = payload[*pos];
     if (first & 0x80) != 0 {
@@ -78,8 +119,9 @@ where
             usize::try_from(idx_u64).map_err(|_| HpackDecodeError::Compression)?
         };
         let is_static: bool = (1..=HPACK_STATIC_LEN).contains(&idx);
-        let (name, value): (&str, &str) = table.get(idx).ok_or(HpackDecodeError::Compression)?;
-        on_field(name, value, is_static);
+        let (name, value, tag): (&str, &str, u8) =
+            table.get_tagged(idx).ok_or(HpackDecodeError::Compression)?;
+        on_field(name, value, is_static, tag);
         return Ok(());
     }
     if (first & 0xE0) == 0x20 {
@@ -98,41 +140,55 @@ where
     }
     *allow_size_update = false;
     let incremental: bool = (first & 0xC0) == 0x40;
-    let prefix_bits: u8 = if incremental { 6 } else { 4 };
-    let (name_idx_u64, name_int_len): (u64, usize) =
-        decode_prefix_int(&payload[*pos..], prefix_bits)
-            .map_err(|_: RequestError| HpackDecodeError::Compression)?;
-    *pos += name_int_len;
-    let name_idx: usize =
-        usize::try_from(name_idx_u64).map_err(|_| HpackDecodeError::Compression)?;
+    let (prefix_bits, max_low): (u8, u8) = if incremental { (6, 63) } else { (4, 15) };
+    let low: u8 = first & max_low;
+    let name_idx: usize = if low < max_low {
+        *pos += 1;
+        usize::from(low)
+    } else {
+        let (name_idx_u64, name_int_len): (u64, usize) =
+            decode_prefix_int(&payload[*pos..], prefix_bits)
+                .map_err(|_: RequestError| HpackDecodeError::Compression)?;
+        *pos += name_int_len;
+        usize::try_from(name_idx_u64).map_err(|_| HpackDecodeError::Compression)?
+    };
     let mut name_scratch: Vec<u8> = mem::take(&mut table.name_scratch);
     let mut val_scratch: Vec<u8> = mem::take(&mut table.val_scratch);
-    let (static_name, name_raw, name_in_scratch): (Option<&'static str>, &[u8], bool) =
-        if name_idx == 0 {
-            let res: Result<(&[u8], bool, usize), HpackDecodeError> =
-                decode_hpack_string(&payload[*pos..], &mut name_scratch, tables_cache);
-            let (raw, used_scratch, consumed): (&[u8], bool, usize) = match res {
-                Ok(ok) => ok,
-                Err(err) => {
-                    table.name_scratch = name_scratch;
-                    table.val_scratch = val_scratch;
-                    return Err(err);
-                }
-            };
-            *pos += consumed;
-            (None, raw, used_scratch)
-        } else if name_idx <= HPACK_STATIC_LEN {
-            (Some(HPACK_STATIC_TABLE[name_idx - 1].0), &[], false)
-        } else {
-            let Some((dyn_name, _)) = table.get(name_idx) else {
+    let (static_name, name_raw, name_in_scratch, known_tag): (
+        Option<&'static str>,
+        &[u8],
+        bool,
+        Option<u8>,
+    ) = if name_idx == 0 {
+        let res: Result<(&[u8], bool, usize), HpackDecodeError> =
+            decode_hpack_string(&payload[*pos..], &mut name_scratch, tables_cache);
+        let (raw, used_scratch, consumed): (&[u8], bool, usize) = match res {
+            Ok(ok) => ok,
+            Err(err) => {
                 table.name_scratch = name_scratch;
                 table.val_scratch = val_scratch;
-                return Err(HpackDecodeError::Compression);
-            };
-            name_scratch.clear();
-            name_scratch.extend_from_slice(dyn_name.as_bytes());
-            (None, &[], true)
+                return Err(err);
+            }
         };
+        *pos += consumed;
+        (None, raw, used_scratch, None)
+    } else if name_idx <= HPACK_STATIC_LEN {
+        (
+            Some(HPACK_STATIC_TABLE[name_idx - 1].0),
+            &[],
+            false,
+            Some(HPACK_STATIC_TAGS[name_idx - 1]),
+        )
+    } else {
+        let Some((dyn_name, _, dyn_tag)) = table.get_tagged(name_idx) else {
+            table.name_scratch = name_scratch;
+            table.val_scratch = val_scratch;
+            return Err(HpackDecodeError::Compression);
+        };
+        name_scratch.clear();
+        name_scratch.extend_from_slice(dyn_name.as_bytes());
+        (None, &[], true, Some(dyn_tag))
+    };
     let val_res: Result<(&[u8], bool, usize), HpackDecodeError> =
         decode_hpack_string(&payload[*pos..], &mut val_scratch, tables_cache);
     let (val_raw, val_in_scratch, val_consumed): (&[u8], bool, usize) = match val_res {
@@ -165,12 +221,13 @@ where
     };
     let val_valid: Result<&str, RequestError> = validate_h3_header_value(val_bytes);
     if let (Ok(name_str), Ok(val_str)) = (name_valid, val_valid) {
-        on_field(name_str, val_str, false);
+        let tag: u8 = known_tag.unwrap_or_else(|| classify_hpack_header_name(name_str));
+        on_field(name_str, val_str, false, tag);
         if incremental {
-            table.insert(name_str, val_str);
+            table.insert_tagged(name_str, val_str, tag);
         }
     } else {
-        on_field(EMPTY_STR, EMPTY_STR, false);
+        on_field(EMPTY_STR, EMPTY_STR, false, HPACK_TAG_SPECIAL);
     }
     name_scratch.clear();
     val_scratch.clear();
@@ -204,7 +261,7 @@ pub(crate) fn decode_hpack_trailers(
             table,
             &mut tables_cache,
             &mut allow_size_update,
-            |name: &str, _val: &str, _is_static: bool| {
+            |name: &str, _val: &str, _is_static: bool, _tag: u8| {
                 if name.is_empty() || name.starts_with(':') {
                     bad_trailer = true;
                 }
@@ -353,11 +410,11 @@ pub(crate) fn decode_hpack_request(
             allow_size_update = false;
             pos += 1;
             let idx: usize = usize::from(first & 0x7F);
-            let Some((name_slice, val_slice)) = table.get(idx) else {
+            let Some((name_slice, val_slice, tag)) = table.get_tagged(idx) else {
                 drain_protocol_headers_to_pool(acc.request.get_mut_headers(), acc.local_pool);
                 return Err(HpackDecodeError::Compression);
             };
-            acc.ingest(name_slice, val_slice, idx <= HPACK_STATIC_LEN);
+            acc.ingest_tagged(name_slice, val_slice, idx <= HPACK_STATIC_LEN, tag);
             continue;
         }
         let step_res: Result<(), HpackDecodeError> = step_hpack_field(
@@ -366,8 +423,8 @@ pub(crate) fn decode_hpack_request(
             table,
             &mut tables_cache,
             &mut allow_size_update,
-            |name_slice: &str, val_slice: &str, is_static: bool| {
-                acc.ingest(name_slice, val_slice, is_static);
+            |name_slice: &str, val_slice: &str, is_static: bool, tag: u8| {
+                acc.ingest_tagged(name_slice, val_slice, is_static, tag);
             },
         );
         if let Err(err) = step_res {

@@ -427,44 +427,42 @@ impl H3DirectState {
         }
         let digits: &[u8] = &rest[..digits_len];
         let is_zero: bool = digits == b"0";
-        let block_len: usize = if is_zero { 5 } else { 6 + digits_len };
-        let mut hdr: [u8; 40] = [0; 40];
-        hdr[0] = H3_FRAME_HEADERS as u8;
-        hdr[1] = block_len as u8;
-        hdr[2] = 0x00;
-        hdr[3] = 0x00;
-        hdr[4] = 0xC0 | 25;
-        let mut hdr_len: usize;
-        if is_zero {
-            hdr[5] = 0xC4;
-            hdr[6] = 0xF4;
-            hdr_len = 7;
+        let chunk: Bytes = if is_zero {
+            Bytes::from_static(H3_STATIC_200_ZERO_HTML)
         } else {
+            let block_len: usize = 6 + digits_len;
+            let mut hdr: [u8; 40] = [0; 40];
+            hdr[0] = H3_FRAME_HEADERS as u8;
+            hdr[1] = block_len as u8;
+            hdr[2] = 0x00;
+            hdr[3] = 0x00;
+            hdr[4] = 0xC0 | 25;
             hdr[5] = 0x50 | 4;
             hdr[6] = digits_len as u8;
             hdr[7..7 + digits_len].copy_from_slice(digits);
-            hdr_len = 7 + digits_len;
+            let mut hdr_len: usize = 7 + digits_len;
             hdr[hdr_len] = 0xC0 | 52;
             hdr_len += 1;
-        }
-        if emit_body {
-            let mut varint_buf: [u8; 8] = [0; 8];
-            let varint_len: usize = encode_varint_stack(body_slice.len() as u64, &mut varint_buf);
-            hdr[hdr_len] = H3_FRAME_DATA as u8;
-            hdr_len += 1;
-            hdr[hdr_len..hdr_len + varint_len].copy_from_slice(&varint_buf[..varint_len]);
-            hdr_len += varint_len;
-        }
-        let total_wire: usize = hdr_len + if emit_body { body_slice.len() } else { 0 };
-        let slab: &mut BytesMut = self.get_mut_wire_slab();
-        if slab.capacity() < total_wire {
-            slab.reserve(H3_WIRE_SLAB_CAPACITY);
-        }
-        slab.extend_from_slice(&hdr[..hdr_len]);
-        if emit_body {
-            slab.extend_from_slice(body_slice);
-        }
-        let chunk: Bytes = slab.split().freeze();
+            if emit_body {
+                let mut varint_buf: [u8; 8] = [0; 8];
+                let varint_len: usize =
+                    encode_varint_stack(body_slice.len() as u64, &mut varint_buf);
+                hdr[hdr_len] = H3_FRAME_DATA as u8;
+                hdr_len += 1;
+                hdr[hdr_len..hdr_len + varint_len].copy_from_slice(&varint_buf[..varint_len]);
+                hdr_len += varint_len;
+            }
+            let total_wire: usize = hdr_len + if emit_body { body_slice.len() } else { 0 };
+            let slab: &mut BytesMut = self.get_mut_wire_slab();
+            if slab.capacity() < total_wire {
+                slab.reserve(H3_WIRE_SLAB_CAPACITY);
+            }
+            slab.extend_from_slice(&hdr[..hdr_len]);
+            if emit_body {
+                slab.extend_from_slice(body_slice);
+            }
+            slab.split().freeze()
+        };
         self.set_announced_len(if is_head { None } else { Some(length) });
         self.set_suppress_body(is_head);
         self.set_head_sent(true);
