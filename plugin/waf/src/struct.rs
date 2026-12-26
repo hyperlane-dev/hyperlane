@@ -155,6 +155,12 @@ pub(crate) struct WafMetrics {
     pub(crate) stripes: Box<[WafMetricStripe; WAF_METRIC_STRIPES]>,
 }
 
+/// Keep-alive reusable attribute slot marking a synchronously staged WAF rejection.
+pub(crate) struct WafRejectPending {
+    /// Whether a synchronous rejection is pending async wire flush in [`WafHook::handle`].
+    pub(crate) pending: bool,
+}
+
 /// Precompiled zero-allocation Web Application Firewall engine.
 #[derive(Debug)]
 pub struct WafEngine {
@@ -172,8 +178,8 @@ pub struct WafEngine {
     pub(crate) exempt_prefixes: Vec<String>,
     /// Fast boolean skipping all exemption checks when no exemptions are configured.
     pub(crate) has_exemptions: bool,
-    /// Prebuilt HTTP/1.1 rejection wire bytes for zero-allocation blocking.
-    pub(crate) prebuilt_reject_wire: Vec<u8>,
+    /// Prebuilt frozen HTTP/1.1 rejection wire bytes for zero-allocation blocking.
+    pub(crate) prebuilt_reject_wire: Arc<[u8]>,
     /// Lock-free atomic telemetry counters.
     pub(crate) metrics: WafMetrics,
 }

@@ -231,6 +231,123 @@ pub(crate) fn evaluate_abac_conditions(
     true
 }
 
+/// Finds the first occurrence of [`COMMA_BYTE`] inside `bytes` using 16-byte NEON/SSE2 scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - CSV role header byte slice.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the first `,`, or `bytes.len()` when absent.
+#[inline(always)]
+pub(crate) fn find_comma_simd(bytes: &[u8]) -> usize {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vcomma: uint8x16_t = vdupq_n_u8(COMMA_BYTE);
+        while idx + 16 <= len {
+            let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+            let eq: uint8x16_t = vceqq_u8(chunk, vcomma);
+            if vmaxvq_u8(eq) != 0 {
+                let nibbles: u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)),
+                    0,
+                );
+                return idx + ((nibbles.trailing_zeros() as usize) >> 2);
+            }
+            idx += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let ptr: *const u8 = bytes.as_ptr();
+        let vcomma: __m128i = _mm_set1_epi8(COMMA_BYTE as i8);
+        while idx + 16 <= len {
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+            let mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcomma));
+            if mask != 0 {
+                return idx + (mask.trailing_zeros() as usize);
+            }
+            idx += 16;
+        }
+    }
+    while idx < len && bytes[idx] != COMMA_BYTE {
+        idx += 1;
+    }
+    idx
+}
+
+/// Stores `decision` under [`ATTR_RBAC_DECISION`], reusing any existing unique slot in place on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `RbacDecision` - Authorization decision.
+#[inline(always)]
+pub(crate) fn store_rbac_decision(ctx: &mut Context, decision: RbacDecision) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_RBAC_DECISION_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<RbacDecision>()
+    {
+        *existing = decision;
+        return;
+    }
+    ctx.set_attribute(ATTR_RBAC_DECISION, decision);
+}
+
+/// Stashes a pending RBAC rejection code in `ctx`, reusing any existing unique slot in place on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `u8` - Compact rejection code (`1`, `2`, or `3`).
+#[inline(always)]
+pub(crate) fn store_rbac_reject(ctx: &mut Context, code: u8) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_RBAC_REJECT_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<RbacRejectSlot>()
+    {
+        existing.pending = true;
+        existing.code = code;
+        return;
+    }
+    ctx.set_attribute(
+        ATTR_RBAC_REJECT_CODE,
+        RbacRejectSlot {
+            pending: true,
+            code,
+        },
+    );
+}
+
+/// Consumes any pending RBAC rejection code from `ctx`, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<u8>` - Pending rejection code when staged, or `None`.
+#[inline(always)]
+pub(crate) fn take_rbac_reject(ctx: &mut Context) -> Option<u8> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_RBAC_REJECT_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<RbacRejectSlot>()
+        && existing.pending
+    {
+        existing.pending = false;
+        return Some(existing.code);
+    }
+    None
+}
+
 /// Converts a rejected [`RbacDecision`] into its compact stashed rejection code.
 ///
 /// # Arguments

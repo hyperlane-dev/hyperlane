@@ -396,7 +396,7 @@ impl TusEngineInner {
                 }
                 None => (String::new(), Vec::new()),
             };
-        let body: &[u8] = request.get_body().as_slice();
+        let body: &[u8] = request.get_body();
         let mut initial_bytes: &[u8] = &[];
         if !body.is_empty() {
             if !*enable_creation_with_upload {
@@ -680,7 +680,7 @@ impl TusEngineInner {
             active_uploads,
             ..
         } = self;
-        let body: &[u8] = request.get_body().as_slice();
+        let body: &[u8] = request.get_body();
         if body.len() > *max_chunk_size {
             return self.reject_with(request, upload_id, TusRejectReason::PayloadTooLarge, None);
         }
@@ -953,8 +953,8 @@ impl TusEngineInner {
             let upload_id: String = item_opt.unwrap_or("").to_owned();
             let req: &Request = ctx.get_request();
             self.notify_observer(TusDecision::Monitored, &upload_id, req, 0, None, 0);
-            ctx.set_attribute(
-                ATTR_TUS_DECISION,
+            store_tus_decision(
+                ctx,
                 TusDecisionRecord {
                     decision: TusDecision::Monitored,
                     upload_id,
@@ -981,8 +981,8 @@ impl TusEngineInner {
                 _ => self.reject_with(req, upload_id, TusRejectReason::MethodNotAllowed, None),
             },
         };
-        ctx.set_attribute(ATTR_TUS_DECISION, record);
-        ctx.set_attribute(ATTR_TUS_PENDING_RESPONSE, pending);
+        store_tus_decision(ctx, record);
+        store_tus_pending(ctx, pending);
         None
     }
 }
@@ -1329,20 +1329,22 @@ impl TusEngine {
     ///
     /// - `Status` - [`Status::Reject`] after emitting the TUS response, or [`Status::Continue`] if none was queued.
     pub async fn emit_pending_response(stream: &mut Stream, ctx: &mut Context) -> Status {
-        let Some(pending) =
-            ctx.try_get_attribute::<TusPendingResponse, _>(ATTR_TUS_PENDING_RESPONSE)
-        else {
+        let Some(pending) = take_tus_pending(ctx) else {
             return Status::Continue;
         };
-        ctx.remove_attribute(ATTR_TUS_PENDING_RESPONSE);
         let is_h11: bool = ctx.get_request().get_version().is_http1_1();
         let is_head: bool = ctx.get_request().get_method().is_head();
-        if is_h11
-            && !is_head
-            && let Some(wire) = pending.frozen_wire
-        {
-            let _: Result<(), ResponseError> = stream.try_send(wire.as_ref()).await;
-            return Status::Reject;
+        if is_h11 {
+            if !is_head && let Some(wire) = pending.frozen_wire {
+                let _: Result<(), ResponseError> = stream.try_send(wire.as_ref()).await;
+                return Status::Reject;
+            }
+            let mut stack_buf: [MaybeUninit<u8>; TUS_WIRE_STACK_CAP] =
+                [MaybeUninit::uninit(); TUS_WIRE_STACK_CAP];
+            if let Some(wire) = format_tus_h11_wire_stack(&pending, is_head, &mut stack_buf) {
+                let _: Result<(), ResponseError> = stream.try_send(wire).await;
+                return Status::Reject;
+            }
         }
         let req_version: HttpVersion = ctx.get_request().get_version().clone();
         let resp: &mut Response = ctx.get_mut_response();

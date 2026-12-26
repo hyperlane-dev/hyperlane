@@ -687,7 +687,7 @@ pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
     idx
 }
 
-/// Compares two byte slices in constant time using 8-byte `u64` chunks.
+/// Compares two byte slices in constant time using 16-byte NEON/SSE2 SIMD chunks.
 ///
 /// # Arguments
 ///
@@ -699,12 +699,57 @@ pub(crate) fn find_semicolon_simd(bytes: &[u8]) -> usize {
 /// - `bool` - `true` when lengths and bytes are identical.
 #[inline]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    let len: usize = a.len();
+    if len != b.len() {
         return false;
     }
-    let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a.as_chunks::<8>();
-    let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b.as_chunks::<8>();
+    let mut idx: usize = 0;
     let mut diff: u64 = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let pa: *const u8 = a.as_ptr();
+        let pb: *const u8 = b.as_ptr();
+        unsafe {
+            let mut acc: uint8x16_t = vdupq_n_u8(0);
+            while idx + 16 <= len {
+                let va: uint8x16_t = vld1q_u8(pa.add(idx));
+                let vb: uint8x16_t = vld1q_u8(pb.add(idx));
+                acc = vorrq_u8(acc, veorq_u8(va, vb));
+                idx += 16;
+            }
+            if idx < len {
+                let tail_off: usize = len - 16;
+                let va: uint8x16_t = vld1q_u8(pa.add(tail_off));
+                let vb: uint8x16_t = vld1q_u8(pb.add(tail_off));
+                acc = vorrq_u8(acc, veorq_u8(va, vb));
+            }
+            return vmaxvq_u8(acc) == 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let pa: *const u8 = a.as_ptr();
+        let pb: *const u8 = b.as_ptr();
+        unsafe {
+            let zero: __m128i = _mm_setzero_si128();
+            let mut acc: __m128i = zero;
+            while idx + 16 <= len {
+                let va: __m128i = _mm_loadu_si128(pa.add(idx).cast::<__m128i>());
+                let vb: __m128i = _mm_loadu_si128(pb.add(idx).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                idx += 16;
+            }
+            if idx < len {
+                let tail_off: usize = len - 16;
+                let va: __m128i = _mm_loadu_si128(pa.add(tail_off).cast::<__m128i>());
+                let vb: __m128i = _mm_loadu_si128(pb.add(tail_off).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+            }
+            return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) == 0xFFFF;
+        }
+    }
+    let (a_chunks, a_rem): (&[[u8; 8]], &[u8]) = a[idx..].as_chunks::<8>();
+    let (b_chunks, b_rem): (&[[u8; 8]], &[u8]) = b[idx..].as_chunks::<8>();
     for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
         diff |= u64::from_ne_bytes(*ac) ^ u64::from_ne_bytes(*bc);
     }

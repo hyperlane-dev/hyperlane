@@ -959,7 +959,7 @@ impl CompiledQuota {
                 retry_after_secs: 0,
             };
             metrics.record(QuotaOutcome::Bypassed);
-            ctx.set_attribute(ATTR_QUOTA_DECISION, decision.clone());
+            store_quota_decision(ctx, decision.clone());
             return decision;
         }
         let (slot, plan_idx, cost, resolved_key_for_meter): (
@@ -985,22 +985,35 @@ impl CompiledQuota {
         ) = slot.evaluate_and_charge(plan, cost, now_ms);
         metrics.record(outcome);
         if *include_headers {
-            let mut rem_buf: [u8; 20] = [0u8; 20];
-            let mut reset_buf: [u8; 20] = [0u8; 20];
-            let rem_str: &str = format_u64_stack(remaining, &mut rem_buf);
-            let reset_str: &str = format_u64_stack(reset_after_secs, &mut reset_buf);
+            let mut rem_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+            let mut reset_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+            let rem_str: &str = format_u64_uninit(remaining, &mut rem_buf);
+            let reset_str: &str = format_u64_uninit(reset_after_secs, &mut reset_buf);
             let resp: &mut Response = ctx.get_mut_response();
-            resp.set_header(HEADER_X_QUOTA_LIMIT, &plan.limit_str);
-            resp.set_header(HEADER_X_QUOTA_REMAINING, rem_str);
-            resp.set_header(HEADER_X_QUOTA_RESET, reset_str);
             match outcome {
                 QuotaOutcome::Warned => {
-                    resp.set_header(HEADER_X_QUOTA_WARNING, QUOTA_WARNING_SOFT);
+                    resp.set_headers_batch(&[
+                        (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
+                        (HEADER_X_QUOTA_REMAINING, rem_str),
+                        (HEADER_X_QUOTA_RESET, reset_str),
+                        (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_SOFT),
+                    ]);
                 }
                 QuotaOutcome::OverageAllowed => {
-                    resp.set_header(HEADER_X_QUOTA_WARNING, QUOTA_WARNING_OVERAGE);
+                    resp.set_headers_batch(&[
+                        (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
+                        (HEADER_X_QUOTA_REMAINING, rem_str),
+                        (HEADER_X_QUOTA_RESET, reset_str),
+                        (HEADER_X_QUOTA_WARNING, QUOTA_WARNING_OVERAGE),
+                    ]);
                 }
-                _ => {}
+                _ => {
+                    resp.set_headers_batch(&[
+                        (HEADER_X_QUOTA_LIMIT, plan.limit_str.as_str()),
+                        (HEADER_X_QUOTA_REMAINING, rem_str),
+                        (HEADER_X_QUOTA_RESET, reset_str),
+                    ]);
+                }
             }
         }
         if let Some(meter_key) = resolved_key_for_meter {
@@ -1017,7 +1030,7 @@ impl CompiledQuota {
             reset_after_secs,
             retry_after_secs,
         };
-        ctx.set_attribute(ATTR_QUOTA_DECISION, decision.clone());
+        store_quota_decision(ctx, decision.clone());
         decision
     }
 
@@ -1079,14 +1092,14 @@ impl CompiledQuota {
         let is_h11_non_head: bool = ctx.get_request().get_version().is_http1_1()
             && !ctx.get_request().get_method().is_head();
         if is_h11_non_head {
-            let mut wire_buf: [u8; 256] = [0u8; 256];
-            let wire: &[u8] = build_429_wire_stack(retry_after_secs, &mut wire_buf);
+            let mut wire_buf: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+            let wire: &[u8] = build_429_wire_uninit(retry_after_secs, &mut wire_buf);
             let _: Result<(), ResponseError> = stream.try_send(wire).await;
             let _: Result<(), ResponseError> = stream.try_flush().await;
             return;
         }
-        let mut retry_buf: [u8; 20] = [0u8; 20];
-        let retry_str: &str = format_u64_stack(retry_after_secs, &mut retry_buf);
+        let mut retry_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+        let retry_str: &str = format_u64_uninit(retry_after_secs, &mut retry_buf);
         ctx.get_mut_response()
             .set_status_code(HttpStatus::TooManyRequests.code())
             .set_header(CONTENT_TYPE, QUOTA_JSON_CONTENT_TYPE)
@@ -1248,10 +1261,7 @@ impl QuotaPlugin {
         if decision.get_outcome() != QuotaOutcome::Rejected || inner.mode == QuotaMode::Monitor {
             return true;
         }
-        ctx.set_attribute(
-            ATTR_QUOTA_REJECT_RETRY_AFTER,
-            decision.get_retry_after_secs(),
-        );
+        store_quota_reject(ctx, decision.get_retry_after_secs());
         false
     }
 
@@ -1326,17 +1336,14 @@ impl ServerHook for QuotaRequestHook {
         let Some(plugin) = QuotaPlugin::get() else {
             return Status::Continue;
         };
-        if let Some(retry_after) = ctx.try_get_attribute::<u64, &str>(ATTR_QUOTA_REJECT_RETRY_AFTER)
-        {
+        if let Some(retry_after) = take_quota_reject(ctx) {
             plugin.send_rejection(stream, ctx, retry_after).await;
             return Status::Reject;
         }
         if plugin.try_enforce_sync(ctx) {
             return Status::Continue;
         }
-        let retry_after: u64 = ctx
-            .try_get_attribute::<u64, &str>(ATTR_QUOTA_REJECT_RETRY_AFTER)
-            .unwrap_or(1);
+        let retry_after: u64 = take_quota_reject(ctx).unwrap_or(1);
         plugin.send_rejection(stream, ctx, retry_after).await;
         Status::Reject
     }

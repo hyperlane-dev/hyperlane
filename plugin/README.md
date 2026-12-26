@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**77 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**78 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (77)
+## Official Plugins (78)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                     |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -93,6 +93,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-client-hints`](./client_hints/README.md)               | `plugin/client_hints`        | `-67` / `-45`           | Zero-alloc RFC 8942 Client Hints negotiation (`Accept-CH`/`Critical-CH`/`Accept-CH-Lifetime`), typed hint presets, SIMD `Vary` merge, HTTPS guard & 32-stripe telemetry          |
 | [`hyperlane-plugin-link-preload`](./link_preload/README.md)               | `plugin/link_preload`        | `-66` / `-44`           | Zero-alloc RFC 8288 `Link` preload, preconnect, canonical & pagination engine, frozen rules, exact/prefix overrides, 512B stack merge, SIMD sanitize & 32-stripe telemetry       |
 | [`hyperlane-plugin-grpc`](./grpc/README.md)                               | `plugin/grpc`                | `-65` / —               | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`, `GrpcInterceptor`, `GrpcHook`                                                       |
+| [`hyperlane-plugin-reporting-api`](./reporting_api/README.md)             | `plugin/reporting_api`       | `-64` / `-43`           | Zero-alloc W3C `Reporting-Endpoints` & `NEL` presets, RFC 8941 SIMD/SWAR validation, optional `reports+json`/`csp-report` collector, ring buffer, `ReportSink` & telemetry       |
 | [`hyperlane-plugin-graphql`](./graphql/README.md)                         | `plugin/graphql`             | `-62` / —               | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` query/mutation resolvers                                                          |
 | [`hyperlane-plugin-problem-details`](./problem_details/README.md)         | `plugin/problem_details`     | — / `-62`               | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer with `2xx`/`3xx` fast path                                                     |
 | [`hyperlane-plugin-mcp`](./mcp/README.md)                                 | `plugin/mcp`                 | `-60` / —               | Model Context Protocol Streamable HTTP server, `XxHash3_64` registries, 16-shard TTL sessions, `Origin` guard, `McpHook`                                                         |

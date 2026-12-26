@@ -1075,4 +1075,77 @@ async fn tus_disabled_extensions_monitor_kill_switch_http2_and_plugin_global() {
     assert!(TusPlugin::get_upload("missing").is_none());
     assert!(TusPlugin::take_upload("missing").is_none());
     assert_eq!(TusPlugin::sweep_expired(), 0);
+    let mut ka_ctx: Context = Context::default();
+    assert!(take_tus_pending(&mut ka_ctx).is_none());
+    let rec: TusDecisionRecord = TusDecisionRecord {
+        decision: TusDecision::OptionsServed,
+        upload_id: String::new(),
+        offset: 0,
+        total_length: None,
+        chunk_bytes: 0,
+    };
+    store_tus_decision(&mut ka_ctx, rec.clone());
+    store_tus_decision(&mut ka_ctx, rec.clone());
+    let shared_rec: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_TUS_DECISION_MAP_KEY)
+            .unwrap(),
+    );
+    store_tus_decision(&mut ka_ctx, rec.clone());
+    drop(shared_rec);
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_TUS_DECISION_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_tus_decision(&mut ka_ctx, rec);
+    let big_pend: TusPendingResponse = TusPendingResponse {
+        status_code: HttpStatus::Ok.code(),
+        reason_phrase: None,
+        headers: vec![(HEADER_UPLOAD_METADATA, "a".repeat(TUS_WIRE_STACK_CAP + 32))],
+        body: &[],
+        frozen_wire: None,
+    };
+    let mut stack_buf: [MaybeUninit<u8>; TUS_WIRE_STACK_CAP] =
+        [MaybeUninit::uninit(); TUS_WIRE_STACK_CAP];
+    assert!(format_tus_h11_wire_stack(&big_pend, false, &mut stack_buf).is_none());
+    store_tus_pending(&mut ka_ctx, big_pend.clone());
+    store_tus_pending(&mut ka_ctx, big_pend.clone());
+    let shared_p: ArcAnySendSync = Arc::clone(
+        ka_ctx
+            .get_attributes()
+            .get(ATTR_TUS_PENDING_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(take_tus_pending(&mut ka_ctx).is_none());
+    store_tus_pending(&mut ka_ctx, big_pend.clone());
+    drop(shared_p);
+    let (mut s_big, mut c_big): (Stream, TcpStream) = tcp_pair().await;
+    ka_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http1_1)
+        .set_method(Method::Get);
+    assert_eq!(
+        TusEngine::emit_pending_response(&mut s_big, &mut ka_ctx).await,
+        Status::Reject
+    );
+    drop(s_big);
+    let mut big_out: Vec<u8> = Vec::new();
+    let _: usize = c_big.read_to_end(&mut big_out).await.unwrap();
+    assert!(big_out.len() > TUS_WIRE_STACK_CAP);
+    ka_ctx
+        .get_mut_attributes()
+        .insert(ATTR_TUS_PENDING_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert!(take_tus_pending(&mut ka_ctx).is_none());
+    store_tus_pending(&mut ka_ctx, big_pend.clone());
+    assert!(take_tus_pending(&mut ka_ctx).is_some());
+    store_tus_pending(&mut ka_ctx, big_pend);
+    let (mut s_h2_head, _c_h2_head): (Stream, TcpStream) = tcp_pair().await;
+    ka_ctx
+        .get_mut_request()
+        .set_version(HttpVersion::Http2)
+        .set_method(Method::Head);
+    assert_eq!(
+        TusEngine::emit_pending_response(&mut s_h2_head, &mut ka_ctx).await,
+        Status::Reject
+    );
 }

@@ -232,6 +232,22 @@ fn test_rate_limit_helpers_fast_div_bucket_overflow_and_shard_edge_cases() {
     assert!(take_rate_limit_staged(&mut rej_ctx).is_none());
     stash_rate_limit_decision(&mut rej_ctx, deny_match);
     assert_eq!(take_rate_limit_staged(&mut rej_ctx), Some(Some(deny_match)));
+    let shared_slot: ArcAnySendSync = Arc::clone(
+        rej_ctx
+            .get_attributes()
+            .get(ATTR_RATE_LIMIT_REJECTED_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(take_rate_limit_staged(&mut rej_ctx).is_none());
+    stash_rate_limit_rejected(&mut rej_ctx);
+    drop(shared_slot);
+    assert_eq!(take_rate_limit_staged(&mut rej_ctx), Some(None));
+    rej_ctx
+        .get_mut_attributes()
+        .insert(ATTR_RATE_LIMIT_REJECTED_MAP_KEY.to_owned(), Arc::new(9u8));
+    assert!(take_rate_limit_staged(&mut rej_ctx).is_none());
+    stash_rate_limit_decision(&mut rej_ctx, deny_match);
+    assert_eq!(take_rate_limit_staged(&mut rej_ctx), Some(Some(deny_match)));
     let mut wire_buf: [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN] =
         [MaybeUninit::uninit(); WIRE_429_STACK_BUF_LEN];
     let wire_hdr: &[u8] = format_rate_limit_429_wire(true, 10, "10", &deny_match, &mut wire_buf);
@@ -240,14 +256,56 @@ fn test_rate_limit_helpers_fast_div_bucket_overflow_and_shard_edge_cases() {
             .unwrap()
             .contains("429 Too Many Requests")
     );
-    let wire_diff: &[u8] = format_rate_limit_429_wire(true, 10, "10", &deny_diff, &mut wire_buf);
+    let deny_big: RateLimitDecision = RateLimitDecision {
+        allowed: false,
+        limit: 1200,
+        remaining: 150,
+        reset_after_secs: 250,
+        retry_after_secs: 180,
+    };
+    let wire_diff: &[u8] = format_rate_limit_429_wire(true, 10, "10", &deny_big, &mut wire_buf);
     assert!(
         from_utf8(wire_diff)
             .unwrap()
-            .contains("ratelimit-limit: 25")
+            .contains("ratelimit-limit: 1200")
     );
     let wire_nohdr: &[u8] = format_rate_limit_429_wire(false, 10, "10", &deny_match, &mut wire_buf);
     assert!(!from_utf8(wire_nohdr).unwrap().contains("ratelimit-limit:"));
+    let prefix_hdr: Box<[u8]> = build_prebuilt_429_prefix(true, "10");
+    let prefix_nohdr: Box<[u8]> = build_prebuilt_429_prefix(false, "10");
+    let wire_pref_hdr: &[u8] = format_rate_limit_429_wire_prefixed(
+        true,
+        &prefix_hdr,
+        10,
+        "10",
+        &deny_match,
+        &mut wire_buf,
+    );
+    assert!(
+        from_utf8(wire_pref_hdr)
+            .unwrap()
+            .contains("ratelimit-limit: 10")
+    );
+    let wire_pref_diff: &[u8] =
+        format_rate_limit_429_wire_prefixed(true, &prefix_hdr, 10, "10", &deny_diff, &mut wire_buf);
+    assert!(
+        from_utf8(wire_pref_diff)
+            .unwrap()
+            .contains("ratelimit-limit: 25")
+    );
+    let wire_pref_nohdr: &[u8] = format_rate_limit_429_wire_prefixed(
+        false,
+        &prefix_nohdr,
+        10,
+        "10",
+        &deny_match,
+        &mut wire_buf,
+    );
+    assert!(
+        !from_utf8(wire_pref_nohdr)
+            .unwrap()
+            .contains("ratelimit-limit:")
+    );
     let packed_bucket: Arc<BucketEntry> = Arc::new(BucketEntry::new(0));
     let mut fw_threads: Vec<JoinHandle<()>> = Vec::with_capacity(6);
     for _ in 0..6usize {

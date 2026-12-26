@@ -606,6 +606,157 @@ pub(crate) fn build_extensions_header(
     parts.join(",")
 }
 
+/// Copies `src` bytes into raw pointer `dst` at `*off` and advances `*off`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Destination base pointer.
+/// - `&mut usize` - Running write cursor.
+/// - `&[u8]` - Source byte slice.
+#[inline(always)]
+pub(crate) unsafe fn write_tus_wire_ptr(dst: *mut u8, off: &mut usize, src: &[u8]) {
+    let len: usize = src.len();
+    unsafe {
+        copy_nonoverlapping(src.as_ptr(), dst.add(*off), len);
+    }
+    *off += len;
+}
+
+/// Serializes a dynamic HTTP/1.1 TUS response directly into an uninitialized stack buffer when it fits.
+///
+/// # Arguments
+///
+/// - `&TusPendingResponse` - Pending TUS response metadata and headers.
+/// - `bool` - Whether the incoming request was `HEAD` (suppressing response body).
+/// - `&'a mut [MaybeUninit<u8>; TUS_WIRE_STACK_CAP]` - Uninitialized stack output buffer.
+///
+/// # Returns
+///
+/// - `Option<&'a [u8]>` - Complete HTTP/1.1 wire slice when it fits within [`TUS_WIRE_STACK_CAP`].
+#[inline]
+pub(crate) fn format_tus_h11_wire_stack<'a>(
+    pending: &TusPendingResponse,
+    is_head: bool,
+    buf: &'a mut [MaybeUninit<u8>; TUS_WIRE_STACK_CAP],
+) -> Option<&'a [u8]> {
+    let mut status_buf: [u8; INT_STACK_BUF_LEN] = [0; INT_STACK_BUF_LEN];
+    let mut len_buf: [u8; INT_STACK_BUF_LEN] = [0; INT_STACK_BUF_LEN];
+    let status_str: &str = format_usize_stack(pending.status_code, &mut status_buf);
+    let reason: &str = pending
+        .reason_phrase
+        .unwrap_or_else(|| HttpStatus::phrase_ref(pending.status_code));
+    let body_bytes: &[u8] = if is_head { &[] } else { pending.body };
+    let body_len_str: &str = format_usize_stack(pending.body.len(), &mut len_buf);
+    let mut needed: usize = WIRE_HTTP11_PREFIX.len()
+        + status_str.len()
+        + 1
+        + reason.len()
+        + WIRE_CRLF.len()
+        + CONTENT_LENGTH.len()
+        + 1
+        + body_len_str.len()
+        + WIRE_CRLF.len()
+        + WIRE_CRLF.len()
+        + body_bytes.len();
+    for (name, value) in &pending.headers {
+        needed += name.len() + 1 + value.len() + WIRE_CRLF.len();
+    }
+    if needed > TUS_WIRE_STACK_CAP {
+        return None;
+    }
+    let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    let mut off: usize = 0;
+    unsafe {
+        write_tus_wire_ptr(dst, &mut off, WIRE_HTTP11_PREFIX.as_bytes());
+        write_tus_wire_ptr(dst, &mut off, status_str.as_bytes());
+        dst.add(off).write(WIRE_BYTE_SPACE);
+        off += 1;
+        write_tus_wire_ptr(dst, &mut off, reason.as_bytes());
+        write_tus_wire_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+        for (name, value) in &pending.headers {
+            write_tus_wire_ptr(dst, &mut off, name.as_bytes());
+            dst.add(off).write(WIRE_BYTE_COLON);
+            off += 1;
+            write_tus_wire_ptr(dst, &mut off, value.as_bytes());
+            write_tus_wire_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+        }
+        write_tus_wire_ptr(dst, &mut off, CONTENT_LENGTH.as_bytes());
+        dst.add(off).write(WIRE_BYTE_COLON);
+        off += 1;
+        write_tus_wire_ptr(dst, &mut off, body_len_str.as_bytes());
+        write_tus_wire_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+        write_tus_wire_ptr(dst, &mut off, WIRE_CRLF.as_bytes());
+        if !body_bytes.is_empty() {
+            write_tus_wire_ptr(dst, &mut off, body_bytes);
+        }
+        Some(from_raw_parts(dst.cast_const(), off))
+    }
+}
+
+/// Stores `record` under [`ATTR_TUS_DECISION`], reusing any existing unique slot in place on keep-alive.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `TusDecisionRecord` - Evaluated TUS decision metadata.
+#[inline(always)]
+pub(crate) fn store_tus_decision(ctx: &mut Context, record: TusDecisionRecord) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_TUS_DECISION_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<TusDecisionRecord>()
+    {
+        *existing = record;
+        return;
+    }
+    ctx.set_attribute(ATTR_TUS_DECISION, record);
+}
+
+/// Stores `pending` inside a keep-alive reusable [`TusPendingSlot`] without reallocating the attribute entry.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `TusPendingResponse` - Queued TUS response.
+#[inline(always)]
+pub(crate) fn store_tus_pending(ctx: &mut Context, pending: TusPendingResponse) {
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_TUS_PENDING_MAP_KEY)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<TusPendingSlot>()
+    {
+        existing.pending = Some(pending);
+        return;
+    }
+    ctx.set_attribute(
+        ATTR_TUS_PENDING_RESPONSE,
+        TusPendingSlot {
+            pending: Some(pending),
+        },
+    );
+}
+
+/// Takes any queued [`TusPendingResponse`] from `ctx` without cloning, retaining the slot for keep-alive reuse.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<TusPendingResponse>` - Owned pending TUS response when present, or `None`.
+#[inline(always)]
+pub(crate) fn take_tus_pending(ctx: &mut Context) -> Option<TusPendingResponse> {
+    if ctx.get_attributes().is_empty() {
+        return None;
+    }
+    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_TUS_PENDING_MAP_KEY)?;
+    if let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<TusPendingSlot>()
+    {
+        return existing.pending.take();
+    }
+    None
+}
+
 /// Checks whether a request `Content-Type` header matches `application/offset+octet-stream` (ignoring parameters).
 ///
 /// # Arguments

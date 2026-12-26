@@ -67,6 +67,21 @@ pub const DEFAULT_ERROR_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 /// Internal [`Context`](hyperlane::Context) attribute key passing a pending TUS response from `try_handle_sync` to `handle`.
 pub(crate) const ATTR_TUS_PENDING_RESPONSE: &str = "hyperlane.tus.pending_response";
 
+/// Preformatted internal attribute map key for [`ATTR_TUS_DECISION`].
+pub(crate) const ATTR_TUS_DECISION_MAP_KEY: &str = "External(\"hyperlane.tus.decision\")";
+
+/// Preformatted internal attribute map key for [`ATTR_TUS_PENDING_RESPONSE`].
+pub(crate) const ATTR_TUS_PENDING_MAP_KEY: &str = "External(\"hyperlane.tus.pending_response\")";
+
+/// Stack buffer capacity in bytes for direct single-buffer HTTP/1.1 TUS wire framing.
+pub(crate) const TUS_WIRE_STACK_CAP: usize = 512;
+
+/// ASCII space byte used between HTTP/1.1 status code and reason phrase.
+pub(crate) const WIRE_BYTE_SPACE: u8 = b' ';
+
+/// ASCII colon byte separating HTTP/1.1 header name and value in direct wire frames.
+pub(crate) const WIRE_BYTE_COLON: u8 = b':';
+
 /// Number of cache-line-aligned session store shards.
 pub(crate) const SESSION_SHARD_COUNT: usize = 32;
 

@@ -73,6 +73,9 @@ pub const PKCE_VERIFIER_MAX_LEN: usize = 128;
 /// Expected Base64URL-unpadded length of a 32-byte SHA-256 PKCE `S256` challenge (`43` characters).
 pub const PKCE_S256_CHALLENGE_LEN: usize = 43;
 
+/// Preformatted internal attribute map key for [`ATTR_OAUTH2_PRINCIPAL`].
+pub(crate) const ATTR_OAUTH2_PRINCIPAL_MAP_KEY: &str = "External(\"hyperlane.oauth2.principal\")";
+
 /// Number of cache-line-aligned atomic telemetry stripes and introspection cache shards.
 pub(crate) const SHARD_COUNT: usize = 32;
 

@@ -28,6 +28,9 @@ use std::{
     collections::VecDeque,
     error::Error,
     fmt::{self, Display, Formatter},
+    mem::MaybeUninit,
+    ptr::copy_nonoverlapping,
+    slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,

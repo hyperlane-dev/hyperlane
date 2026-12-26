@@ -142,9 +142,20 @@ pub struct RangeEngine {
 /// Zero-sized namespace exposing [`RangePlugin`] initialization, engine access, and telemetry APIs.
 pub struct RangePlugin;
 
+/// Keep-alive reusable attribute slot staging HTTP/1.1 `416` parameters without heap allocation.
+#[derive(Clone)]
+pub(crate) struct RangePending416Slot {
+    /// Whether an HTTP/1.1 `416` wire response is pending emission in [`RangeResponseHook::handle`].
+    pub(crate) pending: bool,
+    /// Total representation length formatted into `content-range: bytes */<total>`.
+    pub(crate) total_len: usize,
+    /// Whether the triggering request method was `HEAD` (suppressing body).
+    pub(crate) is_head: bool,
+}
+
 /// Auto-registered response middleware (`order = -54`) serving RFC 9110 `206 Partial Content` and `416 Range Not Satisfiable`.
 #[response_middleware(-54)]
 pub struct RangeResponseHook {
-    /// Prebuilt frozen HTTP/1.1 `416` wire bytes deferred to async `handle` when emitting directly on HTTP/1.1.
-    pub(crate) reject_wire: Option<Vec<u8>>,
+    /// Deferred HTTP/1.1 `416` `(total_len, is_head)` parameters emitted directly on the stack in `handle`.
+    pub(crate) reject_416: Option<(usize, bool)>,
 }

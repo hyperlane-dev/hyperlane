@@ -52,8 +52,14 @@ pub(crate) const RBAC_STRIPE_MASK: usize = RBAC_METRIC_STRIPES - 1;
 /// Preformatted internal attribute map key for [`ATTR_RBAC_SUBJECT`].
 pub(crate) const ATTR_RBAC_SUBJECT_MAP_KEY: &str = "External(\"hyperlane_plugin_rbac_subject\")";
 
+/// Preformatted internal attribute map key for [`ATTR_RBAC_DECISION`].
+pub(crate) const ATTR_RBAC_DECISION_MAP_KEY: &str = "External(\"hyperlane_plugin_rbac_decision\")";
+
 /// Context attribute key stashing compact rejection reason code between sync and async hooks.
 pub(crate) const ATTR_RBAC_REJECT_CODE: &str = "hyperlane_plugin_rbac_reject_code";
+
+/// Preformatted internal attribute map key for [`ATTR_RBAC_REJECT_CODE`].
+pub(crate) const ATTR_RBAC_REJECT_MAP_KEY: &str = "External(\"hyperlane_plugin_rbac_reject_code\")";
 
 /// Compact rejection code for `401 Unauthorized` (unauthenticated).
 pub(crate) const REJECT_CODE_UNAUTHENTICATED: u8 = 1;

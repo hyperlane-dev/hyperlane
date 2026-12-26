@@ -830,16 +830,20 @@ impl CompiledRbac {
             return (allow, deny, role_count);
         }
         if let Some(raw_csv) = request_header_trimmed(ctx.get_request(), roles_header_lower) {
-            for part in raw_csv.split(COMMA_BYTE as char) {
-                let role: &str = part.trim_ascii();
-                if role.is_empty() {
-                    continue;
+            let bytes: &[u8] = raw_csv.as_bytes();
+            let len: usize = bytes.len();
+            let mut pos: usize = 0;
+            while pos < len {
+                let end: usize = pos + find_comma_simd(&bytes[pos..]);
+                let role: &str = raw_csv[pos..end].trim_ascii();
+                if !role.is_empty() {
+                    role_count += 1;
+                    if let Some(bits) = role_map.get(role) {
+                        let _: bool = allow.union_in_place(bits.allow);
+                        let _: bool = deny.union_in_place(bits.deny);
+                    }
                 }
-                role_count += 1;
-                if let Some(bits) = role_map.get(role) {
-                    let _: bool = allow.union_in_place(bits.allow);
-                    let _: bool = deny.union_in_place(bits.deny);
-                }
+                pos = if end < len { end + 1 } else { len };
             }
         }
         (allow, deny, role_count)
@@ -928,7 +932,7 @@ impl CompiledRbac {
             }
         };
         metrics.record(decision);
-        ctx.set_attribute(ATTR_RBAC_DECISION, decision);
+        store_rbac_decision(ctx, decision);
         decision
     }
 
@@ -1113,7 +1117,7 @@ impl RbacPlugin {
         {
             return true;
         }
-        ctx.set_attribute(ATTR_RBAC_REJECT_CODE, reject_code_for_decision(decision));
+        store_rbac_reject(ctx, reject_code_for_decision(decision));
         false
     }
 
@@ -1183,16 +1187,14 @@ impl ServerHook for RbacHook {
         let Some(plugin) = RbacPlugin::get() else {
             return Status::Continue;
         };
-        if let Some(code) = ctx.try_get_attribute::<u8, &str>(ATTR_RBAC_REJECT_CODE) {
+        if let Some(code) = take_rbac_reject(ctx) {
             plugin.send_rejection(stream, ctx, code).await;
             return Status::Reject;
         }
         if plugin.try_authorize_sync(ctx) {
             return Status::Continue;
         }
-        let code: u8 = ctx
-            .try_get_attribute::<u8, &str>(ATTR_RBAC_REJECT_CODE)
-            .unwrap_or(REJECT_CODE_FORBIDDEN);
+        let code: u8 = take_rbac_reject(ctx).unwrap_or(REJECT_CODE_FORBIDDEN);
         plugin.send_rejection(stream, ctx, code).await;
         Status::Reject
     }

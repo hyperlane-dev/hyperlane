@@ -695,19 +695,40 @@ impl AhoCorasickDfa {
             let v0f: __m128i = _mm_set1_epi8(0x0F);
             let vzero: __m128i = _mm_setzero_si128();
             while idx < len {
-                if state == 0 && idx + 16 <= len {
-                    let chunk: __m128i = _mm_loadu_si128(in_ptr.add(idx).cast::<__m128i>());
-                    let lo: __m128i = _mm_and_si128(chunk, v0f);
-                    let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), v0f);
-                    let hits: __m128i =
-                        _mm_and_si128(_mm_shuffle_epi8(vlo_tbl, lo), _mm_shuffle_epi8(vhi_tbl, hi));
-                    let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
-                    let hit_mask: u32 = (!zero_mask as u32) & 0xFFFF;
-                    if hit_mask == 0 {
-                        idx += 16;
-                        continue;
+                if state == 0 && len >= 16 {
+                    if idx + 16 <= len {
+                        let chunk: __m128i = _mm_loadu_si128(in_ptr.add(idx).cast::<__m128i>());
+                        let lo: __m128i = _mm_and_si128(chunk, v0f);
+                        let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), v0f);
+                        let hits: __m128i = _mm_and_si128(
+                            _mm_shuffle_epi8(vlo_tbl, lo),
+                            _mm_shuffle_epi8(vhi_tbl, hi),
+                        );
+                        let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
+                        let hit_mask: u32 = (!zero_mask as u32) & 0xFFFF;
+                        if hit_mask == 0 {
+                            idx += 16;
+                            continue;
+                        }
+                        idx += hit_mask.trailing_zeros() as usize;
+                    } else {
+                        let tail_start: usize = len - 16;
+                        let skip: usize = idx - tail_start;
+                        let chunk: __m128i =
+                            _mm_loadu_si128(in_ptr.add(tail_start).cast::<__m128i>());
+                        let lo: __m128i = _mm_and_si128(chunk, v0f);
+                        let hi: __m128i = _mm_and_si128(_mm_srli_epi16(chunk, 4), v0f);
+                        let hits: __m128i = _mm_and_si128(
+                            _mm_shuffle_epi8(vlo_tbl, lo),
+                            _mm_shuffle_epi8(vhi_tbl, hi),
+                        );
+                        let zero_mask: i32 = _mm_movemask_epi8(_mm_cmpeq_epi8(hits, vzero));
+                        let hit_mask: u32 = ((!zero_mask as u32) & 0xFFFF) >> skip;
+                        if hit_mask == 0 {
+                            return None;
+                        }
+                        idx += hit_mask.trailing_zeros() as usize;
                     }
-                    idx += hit_mask.trailing_zeros() as usize;
                 }
                 let byte: u8 = *in_ptr.add(idx);
                 idx += 1;
@@ -783,21 +804,39 @@ impl AhoCorasickDfa {
                 let vhi_tbl: uint8x16_t = vld1q_u8(root_start_hi.as_ptr());
                 let v0f: uint8x16_t = vdupq_n_u8(0x0F);
                 while idx < len {
-                    if state == 0 && idx + 16 <= len {
-                        let chunk: uint8x16_t = vld1q_u8(in_ptr.add(idx));
-                        let lo: uint8x16_t = vandq_u8(chunk, v0f);
-                        let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
-                        let hits: uint8x16_t =
-                            vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
-                        let nz: uint8x16_t = vtstq_u8(hits, hits);
-                        let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
-                            vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
-                        ));
-                        if mask64 == 0 {
-                            idx += 16;
-                            continue;
+                    if state == 0 && len >= 16 {
+                        if idx + 16 <= len {
+                            let chunk: uint8x16_t = vld1q_u8(in_ptr.add(idx));
+                            let lo: uint8x16_t = vandq_u8(chunk, v0f);
+                            let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
+                            let hits: uint8x16_t =
+                                vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
+                            let nz: uint8x16_t = vtstq_u8(hits, hits);
+                            let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                                vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
+                            ));
+                            if mask64 == 0 {
+                                idx += 16;
+                                continue;
+                            }
+                            idx += (mask64.trailing_zeros() >> 2) as usize;
+                        } else {
+                            let tail_start: usize = len - 16;
+                            let skip_bits: u32 = ((idx - tail_start) << 2) as u32;
+                            let chunk: uint8x16_t = vld1q_u8(in_ptr.add(tail_start));
+                            let lo: uint8x16_t = vandq_u8(chunk, v0f);
+                            let hi: uint8x16_t = vshrq_n_u8::<4>(chunk);
+                            let hits: uint8x16_t =
+                                vandq_u8(vqtbl1q_u8(vlo_tbl, lo), vqtbl1q_u8(vhi_tbl, hi));
+                            let nz: uint8x16_t = vtstq_u8(hits, hits);
+                            let mask64: u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(
+                                vshrn_n_u16::<4>(vreinterpretq_u16_u8(nz)),
+                            )) >> skip_bits;
+                            if mask64 == 0 {
+                                return None;
+                            }
+                            idx += (mask64.trailing_zeros() >> 2) as usize;
                         }
-                        idx += (mask64.trailing_zeros() >> 2) as usize;
                     }
                     let byte: u8 = *in_ptr.add(idx);
                     idx += 1;
@@ -920,7 +959,7 @@ impl WafEngine {
         let has_exemptions: bool = exempt_path_set.is_some()
             || !exempt_paths_small.is_empty()
             || !exempt_prefixes.is_empty();
-        let prebuilt_reject_wire: Vec<u8> = build_reject_wire(&config);
+        let prebuilt_reject_wire: Arc<[u8]> = build_reject_wire(&config);
         Self {
             config,
             payload_dfa,
@@ -1064,7 +1103,7 @@ impl WafEngine {
                 location: WafLocation::Path,
             });
         }
-        if config.get_inspect_query() {
+        if config.get_inspect_query() && !request.get_querys().is_empty() {
             for (key, values) in request.get_querys().iter() {
                 if let Some(meta) = payload_dfa.find_decoded(key.as_bytes(), true) {
                     return Some(WafMatch {
@@ -1084,9 +1123,12 @@ impl WafEngine {
                 }
             }
         }
-        if config.get_inspect_headers() {
+        if config.get_inspect_headers() && !request.get_headers().is_empty() {
+            let check_ua: bool = !ua_dfa.is_empty();
             for (key, values) in request.get_headers().iter() {
-                let is_ua: bool = key.eq_ignore_ascii_case(USER_AGENT);
+                let is_ua: bool = check_ua
+                    && key.len() == USER_AGENT.len()
+                    && key.eq_ignore_ascii_case(USER_AGENT);
                 for val in values.iter() {
                     if is_ua && let Some(meta) = ua_dfa.find_raw(val.as_bytes()) {
                         return Some(WafMatch {
@@ -1107,18 +1149,20 @@ impl WafEngine {
         }
         if config.get_inspect_body() {
             let body: &[u8] = request.get_body();
-            let limit: usize = config.get_max_body_inspect_bytes();
-            let slice: &[u8] = if limit > 0 && body.len() > limit {
-                &body[..limit]
-            } else {
-                body
-            };
-            if let Some(meta) = payload_dfa.find_decoded(slice, false) {
-                return Some(WafMatch {
-                    rule_id: meta.id.clone(),
-                    category: meta.category,
-                    location: WafLocation::Body,
-                });
+            if !body.is_empty() {
+                let limit: usize = config.get_max_body_inspect_bytes();
+                let slice: &[u8] = if limit > 0 && body.len() > limit {
+                    &body[..limit]
+                } else {
+                    body
+                };
+                if let Some(meta) = payload_dfa.find_decoded(slice, false) {
+                    return Some(WafMatch {
+                        rule_id: meta.id.clone(),
+                        category: meta.category,
+                        location: WafLocation::Body,
+                    });
+                }
             }
         }
         None
@@ -1179,6 +1223,13 @@ impl WafEngine {
     /// - `WafMatch` - Match metadata to attach.
     #[inline]
     pub fn put_match(ctx: &mut Context, waf_match: WafMatch) {
+        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_WAF_MATCH)
+            && let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<WafMatch>()
+        {
+            *existing = waf_match;
+            return;
+        }
         let _: Option<ArcAnySendSync> = ctx
             .get_mut_attributes()
             .insert(ATTR_WAF_MATCH.to_owned(), Arc::new(waf_match));
@@ -1200,7 +1251,7 @@ impl WafEngine {
             .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<WafMatch>().cloned())
     }
 
-    /// Sends the configured rejection response using prebuilt wire bytes on HTTP/1.1 or framed response on HTTP/2/HTTP/3.
+    /// Sends the configured rejection response using prebuilt frozen wire bytes on HTTP/1.1 or framed response on HTTP/2/HTTP/3.
     ///
     /// # Arguments
     ///
@@ -1213,7 +1264,7 @@ impl WafEngine {
             ..
         } = self;
         if ctx.get_request().get_version().is_http1_1() {
-            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire).await;
+            let _: Result<(), ResponseError> = stream.try_send(prebuilt_reject_wire.as_ref()).await;
             return;
         }
         ctx.get_mut_response()

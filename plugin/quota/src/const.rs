@@ -98,8 +98,15 @@ pub(crate) const ATTR_QUOTA_RESOLVED_KEY_MAP_KEY: &str =
 /// Context attribute key stashing the resolved plan index for response payload metering.
 pub(crate) const ATTR_QUOTA_PLAN_IDX: &str = "hyperlane.quota.plan_idx";
 
+/// Preformatted internal attribute map key for [`ATTR_QUOTA_DECISION`].
+pub(crate) const ATTR_QUOTA_DECISION_MAP_KEY: &str = "External(\"hyperlane.quota.decision\")";
+
 /// Context attribute key stashing `Retry-After` seconds when a synchronous rejection occurs.
 pub(crate) const ATTR_QUOTA_REJECT_RETRY_AFTER: &str = "hyperlane.quota.reject_retry_after";
+
+/// Preformatted internal attribute map key for [`ATTR_QUOTA_REJECT_RETRY_AFTER`].
+pub(crate) const ATTR_QUOTA_REJECT_MAP_KEY: &str =
+    "External(\"hyperlane.quota.reject_retry_after\")";
 
 /// JSON content type for `429 Too Many Requests` rejection responses.
 pub(crate) const QUOTA_JSON_CONTENT_TYPE: &str = "application/json";

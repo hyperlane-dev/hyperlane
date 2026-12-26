@@ -3,9 +3,6 @@ use super::*;
 /// Process-wide singleton holding the initialized [`WafPlugin`].
 pub(crate) static GLOBAL_WAF_PLUGIN: OnceLock<WafPlugin> = OnceLock::new();
 
-/// Shared static attribute marker stamped when a WAF rejection is staged synchronously.
-pub(crate) static WAF_REJECTED_MARKER: OnceLock<ArcAnySendSync> = OnceLock::new();
-
 /// Monotonic stripe allocator assigning each worker thread a dedicated metric cache line.
 pub(crate) static WAF_NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 

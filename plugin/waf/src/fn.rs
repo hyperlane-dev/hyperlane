@@ -21,7 +21,7 @@ pub(crate) fn has_x86_ssse3() -> bool {
     is_x86_feature_detected!("ssse3")
 }
 
-/// Checks in a single pass whether `input` contains `%` (or `+` when `decode_plus` is true) using 16-byte SIMD/SWAR.
+/// Checks in a single pass whether `input` contains `%` (or `+` when `decode_plus` is true) using overlapping-tail 16-byte SIMD/SWAR.
 ///
 /// # Arguments
 ///
@@ -33,97 +33,105 @@ pub(crate) fn has_x86_ssse3() -> bool {
 /// - `bool` - `true` when streaming URL decoding is required.
 #[inline(always)]
 pub(crate) fn needs_url_decode_simd(input: &[u8], decode_plus: bool) -> bool {
+    let len: usize = input.len();
     #[cfg(target_arch = "aarch64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = input.len();
+    if len >= 16 {
         let ptr: *const u8 = input.as_ptr();
         unsafe {
             let vpct: uint8x16_t = vdupq_n_u8(BYTE_PERCENT);
             if decode_plus {
                 let vplus: uint8x16_t = vdupq_n_u8(BYTE_PLUS);
-                while idx + 16 <= len {
+                let mut idx: usize = 0;
+                loop {
                     let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                     let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vpct), vceqq_u8(chunk, vplus));
                     if vmaxvq_u8(hit) != 0 {
                         return true;
                     }
-                    idx += 16;
-                }
-            } else {
-                while idx + 16 <= len {
-                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                    if vmaxvq_u8(vceqq_u8(chunk, vpct)) != 0 {
-                        return true;
+                    if idx + 16 >= len {
+                        return false;
                     }
                     idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
+                }
+            }
+            let mut idx: usize = 0;
+            loop {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                if vmaxvq_u8(vceqq_u8(chunk, vpct)) != 0 {
+                    return true;
+                }
+                if idx + 16 >= len {
+                    return false;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
                 }
             }
         }
-        for &byte in &input[idx..] {
-            if byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS) {
-                return true;
-            }
-        }
-        false
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut idx: usize = 0;
-        let len: usize = input.len();
+    if len >= 16 {
         let ptr: *const u8 = input.as_ptr();
         unsafe {
             let vpct: __m128i = _mm_set1_epi8(BYTE_PERCENT as i8);
             if decode_plus {
                 let vplus: __m128i = _mm_set1_epi8(BYTE_PLUS as i8);
-                while idx + 16 <= len {
+                let mut idx: usize = 0;
+                loop {
                     let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                     let hit: __m128i =
                         _mm_or_si128(_mm_cmpeq_epi8(chunk, vpct), _mm_cmpeq_epi8(chunk, vplus));
                     if _mm_movemask_epi8(hit) != 0 {
                         return true;
                     }
-                    idx += 16;
-                }
-            } else {
-                while idx + 16 <= len {
-                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                    if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vpct)) != 0 {
-                        return true;
+                    if idx + 16 >= len {
+                        return false;
                     }
                     idx += 16;
+                    if idx + 16 > len {
+                        idx = len - 16;
+                    }
+                }
+            }
+            let mut idx: usize = 0;
+            loop {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vpct)) != 0 {
+                    return true;
+                }
+                if idx + 16 >= len {
+                    return false;
+                }
+                idx += 16;
+                if idx + 16 > len {
+                    idx = len - 16;
                 }
             }
         }
-        for &byte in &input[idx..] {
-            if byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS) {
-                return true;
-            }
-        }
-        false
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let (chunks, tail): (&[[u8; 8]], &[u8]) = input.as_chunks::<8>();
-        for &block in chunks {
-            let word: u64 = u64::from_ne_bytes(block);
-            let xp: u64 = word ^ SWAR_PERCENT;
-            let mut mask: u64 = xp.wrapping_sub(SWAR_LO_ONES) & !xp;
-            if decode_plus {
-                let xplus: u64 = word ^ SWAR_PLUS;
-                mask |= xplus.wrapping_sub(SWAR_LO_ONES) & !xplus;
-            }
-            if (mask & SWAR_HI_BITS) != 0 {
-                return true;
-            }
+    let (chunks, tail): (&[[u8; 8]], &[u8]) = input.as_chunks::<8>();
+    for &block in chunks {
+        let word: u64 = u64::from_ne_bytes(block);
+        let xp: u64 = word ^ SWAR_PERCENT;
+        let mut mask: u64 = xp.wrapping_sub(SWAR_LO_ONES) & !xp;
+        if decode_plus {
+            let xplus: u64 = word ^ SWAR_PLUS;
+            mask |= xplus.wrapping_sub(SWAR_LO_ONES) & !xplus;
         }
-        for &byte in tail {
-            if byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS) {
-                return true;
-            }
+        if (mask & SWAR_HI_BITS) != 0 {
+            return true;
         }
-        false
     }
+    for &byte in tail {
+        if byte == BYTE_PERCENT || (decode_plus && byte == BYTE_PLUS) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Decodes one ASCII hexadecimal digit byte into its 4-bit value (`0..=15`).
@@ -187,7 +195,7 @@ pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == PATH_SLASH_BYTE
 }
 
-/// Prebuilds the canonical HTTP/1.1 rejection response bytes for `config`.
+/// Prebuilds the frozen canonical HTTP/1.1 rejection response wire bytes for `config`.
 ///
 /// # Arguments
 ///
@@ -195,29 +203,36 @@ pub(crate) fn prefix_matches(path: &str, normalized_prefix: &str) -> bool {
 ///
 /// # Returns
 ///
-/// - `Vec<u8>` - Pre-serialized HTTP/1.1 wire bytes.
-pub(crate) fn build_reject_wire(config: &WafConfig) -> Vec<u8> {
+/// - `Arc<[u8]>` - Pre-serialized frozen HTTP/1.1 wire bytes.
+pub(crate) fn build_reject_wire(config: &WafConfig) -> Arc<[u8]> {
     let mut resp: Response = Response::default();
     resp.set_status_code(config.get_reject_status().code())
         .set_header(CONTENT_TYPE, config.get_reject_content_type())
         .set_body(config.get_reject_body().clone());
-    resp.build()
+    Arc::from(resp.build())
 }
 
-/// Stashes a synchronous WAF rejection marker in `ctx` for async wire flushing.
+/// Stashes a synchronous WAF rejection marker in `ctx`, reusing any unique slot in place for keep-alive connections.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 #[inline(always)]
 pub(crate) fn mark_waf_rejected(ctx: &mut Context) {
-    let marker: ArcAnySendSync = Arc::clone(WAF_REJECTED_MARKER.get_or_init(|| Arc::new(true)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_WAF_REJECTED_MARKER.to_owned(), marker);
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_WAF_REJECTED_MARKER)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<WafRejectPending>()
+    {
+        existing.pending = true;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+        ATTR_WAF_REJECTED_MARKER.to_owned(),
+        Arc::new(WafRejectPending { pending: true }),
+    );
 }
 
-/// Consumes a previously stashed synchronous WAF rejection marker from `ctx`.
+/// Consumes a previously stashed synchronous WAF rejection marker from `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -228,7 +243,16 @@ pub(crate) fn mark_waf_rejected(ctx: &mut Context) {
 /// - `bool` - `true` if a synchronous rejection marker was present.
 #[inline(always)]
 pub(crate) fn take_waf_rejected(ctx: &mut Context) -> bool {
-    ctx.get_mut_attributes()
-        .remove(ATTR_WAF_REJECTED_MARKER)
-        .is_some()
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
+    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_WAF_REJECTED_MARKER)
+        && let Some(any_mut) = Arc::get_mut(slot)
+        && let Some(existing) = any_mut.downcast_mut::<WafRejectPending>()
+        && existing.pending
+    {
+        existing.pending = false;
+        return true;
+    }
+    false
 }

@@ -951,6 +951,8 @@ impl RateLimitPlugin {
             RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
         };
         let preformatted_limit: String = expected_limit.to_string();
+        let prebuilt_429_prefix: Box<[u8]> =
+            build_prebuilt_429_prefix(policy.get_include_headers(), preformatted_limit.as_str());
         let key_extractor: Arc<dyn KeyExtractor> = Arc::new(ClientIpKeyExtractor::new(false));
         let exempt_path_set: Option<HashSet<String>> =
             Self::build_exempt_path_set(policy.get_exempt_paths());
@@ -959,6 +961,7 @@ impl RateLimitPlugin {
             store,
             fast_store: Some(limiter),
             preformatted_limit,
+            prebuilt_429_prefix,
             expected_limit,
             key_extractor,
             exempt_path_set,
@@ -988,6 +991,8 @@ impl RateLimitPlugin {
             RateLimitAlgorithm::FixedWindow => policy.get_requests_per_window().max(1),
         };
         let preformatted_limit: String = expected_limit.to_string();
+        let prebuilt_429_prefix: Box<[u8]> =
+            build_prebuilt_429_prefix(policy.get_include_headers(), preformatted_limit.as_str());
         let exempt_path_set: Option<HashSet<String>> =
             Self::build_exempt_path_set(policy.get_exempt_paths());
         slot.get_or_init(|| Self {
@@ -995,6 +1000,7 @@ impl RateLimitPlugin {
             store,
             fast_store: None,
             preformatted_limit,
+            prebuilt_429_prefix,
             expected_limit,
             key_extractor,
             exempt_path_set,
@@ -1228,13 +1234,15 @@ impl RateLimitPlugin {
         let Self {
             policy,
             preformatted_limit,
+            prebuilt_429_prefix,
             expected_limit,
             ..
         } = self;
         let mut wire_buf: [MaybeUninit<u8>; WIRE_429_STACK_BUF_LEN] =
             [MaybeUninit::uninit(); WIRE_429_STACK_BUF_LEN];
-        let wire: &[u8] = format_rate_limit_429_wire(
+        let wire: &[u8] = format_rate_limit_429_wire_prefixed(
             policy.get_include_headers(),
+            prebuilt_429_prefix,
             *expected_limit,
             preformatted_limit.as_str(),
             decision,
