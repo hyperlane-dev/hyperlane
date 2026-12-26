@@ -6,6 +6,7 @@ use std::{
     any::Any,
     io,
     net::SocketAddr,
+    str::from_utf8,
     task::{self, Poll},
     thread,
 };

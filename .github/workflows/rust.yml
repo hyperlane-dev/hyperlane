@@ -525,6 +525,7 @@ jobs:
             "hyperlane-plugin-negotiate"
             "hyperlane-plugin-oauth2"
             "hyperlane-plugin-openapi"
+            "hyperlane-plugin-permissions-policy"
             "hyperlane-plugin-problem-details"
             "hyperlane-plugin-proxy-protocol"
             "hyperlane-plugin-quota"

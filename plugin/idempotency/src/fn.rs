@@ -193,14 +193,14 @@ pub(crate) fn build_storage_key(method: &Method, path: &str, client_key: &str) -
     out
 }
 
-/// Formats a scoped storage key into a caller-supplied stack buffer without heap allocation.
+/// Formats a scoped storage key into a caller-supplied uninitialized stack buffer without heap allocation.
 ///
 /// # Arguments
 ///
 /// - `&Method` - HTTP request method.
 /// - `&str` - Request path.
 /// - `&str` - Trimmed client `Idempotency-Key`.
-/// - `&'a mut [u8; STACK_STORAGE_KEY_CAP]` - Stack byte buffer.
+/// - `&'a mut [MaybeUninit<u8>; STACK_STORAGE_KEY_CAP]` - Uninitialized stack byte buffer.
 ///
 /// # Returns
 ///
@@ -210,7 +210,7 @@ pub(crate) fn build_storage_key_stack<'a>(
     method: &Method,
     path: &str,
     client_key: &str,
-    buf: &'a mut [u8; STACK_STORAGE_KEY_CAP],
+    buf: &'a mut [MaybeUninit<u8>; STACK_STORAGE_KEY_CAP],
 ) -> Option<&'a str> {
     let m: &[u8] = method_as_str(method).as_bytes();
     let p: &[u8] = path.as_bytes();
@@ -219,49 +219,114 @@ pub(crate) fn build_storage_key_stack<'a>(
     if total > STACK_STORAGE_KEY_CAP {
         return None;
     }
-    let mut off: usize = 0;
-    buf[off..off + m.len()].copy_from_slice(m);
-    off += m.len();
-    buf[off] = ASCII_PIPE;
-    off += 1;
-    buf[off..off + p.len()].copy_from_slice(p);
-    off += p.len();
-    buf[off] = ASCII_PIPE;
-    off += 1;
-    buf[off..off + k.len()].copy_from_slice(k);
-    from_utf8(&buf[..total]).ok()
+    let dst: *mut u8 = buf.as_mut_ptr().cast::<u8>();
+    unsafe {
+        let mut off: usize = 0;
+        ptr::copy_nonoverlapping(m.as_ptr(), dst.add(off), m.len());
+        off += m.len();
+        dst.add(off).write(ASCII_PIPE);
+        off += 1;
+        ptr::copy_nonoverlapping(p.as_ptr(), dst.add(off), p.len());
+        off += p.len();
+        dst.add(off).write(ASCII_PIPE);
+        off += 1;
+        ptr::copy_nonoverlapping(k.as_ptr(), dst.add(off), k.len());
+        Some(from_utf8_unchecked(from_raw_parts(dst.cast_const(), total)))
+    }
 }
 
-/// Formats a `usize` decimal integer into a 20-byte stack buffer with zero heap allocations.
+/// Formats a `usize` decimal integer into an uninitialized 20-byte stack buffer with zero heap allocations.
 ///
 /// # Arguments
 ///
 /// - `usize` - Non-negative integer to format.
-/// - `&mut [u8; DEC_STACK_BUF_LEN]` - Stack byte buffer.
+/// - `&mut [MaybeUninit<u8>; DEC_STACK_BUF_LEN]` - Uninitialized stack byte buffer.
 ///
 /// # Returns
 ///
-/// - `&[u8]` - Borrowed ASCII decimal slice inside `buf`.
+/// - `&[u8]` - Borrowed initialized ASCII decimal slice inside `buf`.
 #[inline(always)]
-pub(crate) fn format_usize_stack(mut value: usize, buf: &mut [u8; DEC_STACK_BUF_LEN]) -> &[u8] {
+pub(crate) fn format_usize_stack(
+    mut value: usize,
+    buf: &mut [MaybeUninit<u8>; DEC_STACK_BUF_LEN],
+) -> &[u8] {
     let mut pos: usize = DEC_STACK_BUF_LEN;
     while value >= 100 {
         let pair: usize = (value % 100) * 2;
         value /= 100;
         pos -= 2;
-        buf[pos] = IDEMP_DIGITS_200[pair];
-        buf[pos + 1] = IDEMP_DIGITS_200[pair + 1];
+        buf[pos].write(IDEMP_DIGITS_200[pair]);
+        buf[pos + 1].write(IDEMP_DIGITS_200[pair + 1]);
     }
     if value < 10 {
         pos -= 1;
-        buf[pos] = ASCII_ZERO + (value as u8);
+        buf[pos].write(ASCII_ZERO + (value as u8));
     } else {
         let pair: usize = value * 2;
         pos -= 2;
-        buf[pos] = IDEMP_DIGITS_200[pair];
-        buf[pos + 1] = IDEMP_DIGITS_200[pair + 1];
+        buf[pos].write(IDEMP_DIGITS_200[pair]);
+        buf[pos + 1].write(IDEMP_DIGITS_200[pair + 1]);
     }
-    &buf[pos..]
+    unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), DEC_STACK_BUF_LEN - pos) }
+}
+
+/// Checks whether `bytes` contains only printable bytes (`>= 0x20`, `!= 0x7F`) or optional `'\t'` using 16-byte SIMD.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input header value or key byte slice.
+/// - `bool` - Whether horizontal tab (`'\t'`) is permitted.
+///
+/// # Returns
+///
+/// - `bool` - `true` when all bytes are wire-safe.
+#[inline]
+pub(crate) fn is_wire_safe_value_bytes(bytes: &[u8], allow_tab: bool) -> bool {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let bad: uint8x16_t =
+                unsafe { vorrq_u8(vcltq_u8(chunk, v_sp), vceqq_u8(chunk, v_del)) };
+            if unsafe { vmaxvq_u8(bad) } != 0 {
+                break;
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_sp_biased: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
+        let v_del: __m128i = unsafe { _mm_set1_epi8(0x7F) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let bad: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_sp_biased),
+                    _mm_cmpeq_epi8(chunk, v_del),
+                )
+            };
+            if unsafe { _mm_movemask_epi8(bad) } != 0 {
+                break;
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if (b < 0x20 && !(allow_tab && b == b'\t')) || b == 0x7F {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Checks whether an HTTP header name/value pair contains no CR, LF, or NUL bytes.
@@ -280,9 +345,7 @@ pub(crate) fn is_wire_safe_header(name: &str, val: &str) -> bool {
         && name
             .bytes()
             .all(|b: u8| b > 0x20 && b < 0x7F && b != ASCII_COLON)
-        && val
-            .bytes()
-            .all(|b: u8| b >= 0x20 && b != 0x7F || b == b'\t')
+        && is_wire_safe_value_bytes(val.as_bytes(), true)
 }
 
 /// Pre-serializes a cached idempotent HTTP/1.1 response directly into one buffer without intermediate `Response` allocation.
@@ -349,13 +412,15 @@ pub(crate) fn build_replayed_wire(
         return replay_resp.build();
     }
     let phrase: &str = HttpStatus::phrase_ref(status_code);
-    let mut code_buf: [u8; DEC_STACK_BUF_LEN] = [0u8; DEC_STACK_BUF_LEN];
+    let mut code_buf: [MaybeUninit<u8>; DEC_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); DEC_STACK_BUF_LEN];
     let code_bytes: &[u8] = format_usize_stack(status_code, &mut code_buf);
     let is_bodyless: bool = (100..=199).contains(&status_code)
         || status_code == HttpStatus::NoContent.code()
         || status_code == HttpStatus::ResetContent.code()
         || status_code == HttpStatus::NotModified.code();
-    let mut cl_buf: [u8; DEC_STACK_BUF_LEN] = [0u8; DEC_STACK_BUF_LEN];
+    let mut cl_buf: [MaybeUninit<u8>; DEC_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); DEC_STACK_BUF_LEN];
     let cl_bytes: &[u8] = if is_bodyless {
         &[]
     } else {
@@ -457,7 +522,7 @@ pub(crate) fn find_header_back_ref<'a>(
 /// - `bool` - `true` when valid.
 #[inline]
 pub(crate) fn is_valid_idempotency_key(key: &str, max_len: usize) -> bool {
-    !key.is_empty() && key.len() <= max_len && key.bytes().all(|b: u8| b >= 0x20 && b != 0x7F)
+    !key.is_empty() && key.len() <= max_len && is_wire_safe_value_bytes(key.as_bytes(), false)
 }
 
 /// Normalizes a path prefix by stripping trailing slashes while preserving `"/"`.

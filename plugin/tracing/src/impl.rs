@@ -49,37 +49,8 @@ impl TraceContext {
         if (meta_invalid & 0x80) != 0 || version == TRACEPARENT_INVALID_VERSION {
             return None;
         }
-        let t0: u64 = u64::from_ne_bytes([
-            bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
-        ]);
-        let t1: u64 = u64::from_ne_bytes([
-            bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18],
-        ]);
-        let t2: u64 = u64::from_ne_bytes([
-            bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26],
-        ]);
-        let t3: u64 = u64::from_ne_bytes([
-            bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34],
-        ]);
-        let p0: u64 = u64::from_ne_bytes([
-            bytes[36], bytes[37], bytes[38], bytes[39], bytes[40], bytes[41], bytes[42], bytes[43],
-        ]);
-        let p1: u64 = u64::from_ne_bytes([
-            bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
-        ]);
-        let all_lower_hex: bool = is_swar_lower_hex_u64(t0)
-            & is_swar_lower_hex_u64(t1)
-            & is_swar_lower_hex_u64(t2)
-            & is_swar_lower_hex_u64(t3)
-            & is_swar_lower_hex_u64(p0)
-            & is_swar_lower_hex_u64(p1);
-        if all_lower_hex {
-            let trace_diff: u64 = (t0 ^ SWAR_ASCII_ZERO)
-                | (t1 ^ SWAR_ASCII_ZERO)
-                | (t2 ^ SWAR_ASCII_ZERO)
-                | (t3 ^ SWAR_ASCII_ZERO);
-            let parent_diff: u64 = (p0 ^ SWAR_ASCII_ZERO) | (p1 ^ SWAR_ASCII_ZERO);
-            if trace_diff == 0 || parent_diff == 0 {
+        if let Some(valid_nonzero) = check_traceparent_lower_hex_simd(bytes) {
+            if !valid_nonzero {
                 return None;
             }
             return Some((
@@ -90,8 +61,8 @@ impl TraceContext {
         }
         let (trace_bytes, parent_bytes, sampled): ([u8; 32], [u8; 16], bool) =
             parse_traceparent_stack(trimmed)?;
-        let trace_id: String = from_utf8(&trace_bytes).unwrap_or_default().to_owned();
-        let parent_id: String = from_utf8(&parent_bytes).unwrap_or_default().to_owned();
+        let trace_id: String = unsafe { from_utf8_unchecked(&trace_bytes) }.to_owned();
+        let parent_id: String = unsafe { from_utf8_unchecked(&parent_bytes) }.to_owned();
         Some((trace_id, parent_id, sampled))
     }
 
@@ -108,7 +79,8 @@ impl TraceContext {
     /// - `String` - Canonical 55-character `traceparent` value.
     #[inline]
     pub fn format_traceparent(trace_id: &str, span_id: &str, sampled: bool) -> String {
-        let mut stack: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
+        let mut stack: [MaybeUninit<u8>; TRACEPARENT_LEN] =
+            [MaybeUninit::uninit(); TRACEPARENT_LEN];
         if let Some(formatted) =
             format_traceparent_stack(trace_id.as_bytes(), span_id.as_bytes(), sampled, &mut stack)
         {
@@ -281,16 +253,18 @@ impl TracingPlugin {
         let emit_tp: bool = config.get_emit_traceparent();
         let emit_req: bool = config.get_emit_request_id();
         if emit_tp && emit_req {
-            let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
+            let mut tp_buf: [MaybeUninit<u8>; TRACEPARENT_LEN] =
+                [MaybeUninit::uninit(); TRACEPARENT_LEN];
             let req_str: &str = incoming_req_id
                 .as_deref()
-                .unwrap_or_else(|| from_utf8(&trace_bytes).unwrap_or_default());
+                .unwrap_or_else(|| unsafe { from_utf8_unchecked(&trace_bytes) });
             let tp_str: &str =
                 format_traceparent_fixed(&trace_bytes, &span_bytes, sampled, &mut tp_buf);
             ctx.get_mut_response()
                 .set_headers_batch(&[(HEADER_TRACEPARENT, tp_str), (X_REQUEST_ID, req_str)]);
         } else if emit_tp {
-            let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
+            let mut tp_buf: [MaybeUninit<u8>; TRACEPARENT_LEN] =
+                [MaybeUninit::uninit(); TRACEPARENT_LEN];
             let tp_str: &str =
                 format_traceparent_fixed(&trace_bytes, &span_bytes, sampled, &mut tp_buf);
             ctx.get_mut_response()
@@ -298,7 +272,7 @@ impl TracingPlugin {
         } else if emit_req {
             let req_str: &str = incoming_req_id
                 .as_deref()
-                .unwrap_or_else(|| from_utf8(&trace_bytes).unwrap_or_default());
+                .unwrap_or_else(|| unsafe { from_utf8_unchecked(&trace_bytes) });
             ctx.get_mut_response().set_header(X_REQUEST_ID, req_str);
         }
         PreparedTraceStart {
@@ -523,7 +497,8 @@ impl TracingPlugin {
             let duration_us: u64 = started_opt
                 .map(|started: Instant| started.elapsed().as_micros().min(u64::MAX as u128) as u64)
                 .unwrap_or(0);
-            let mut timing_buf: [u8; SERVER_TIMING_STACK_CAP] = [0u8; SERVER_TIMING_STACK_CAP];
+            let mut timing_buf: [MaybeUninit<u8>; SERVER_TIMING_STACK_CAP] =
+                [MaybeUninit::uninit(); SERVER_TIMING_STACK_CAP];
             let response: &mut Response = ctx.get_mut_response();
             if let Some(timing_str) = format_server_timing_stack(
                 config.get_server_timing_label(),
@@ -539,7 +514,8 @@ impl TracingPlugin {
             }
             return;
         }
-        let mut tp_buf: [u8; TRACEPARENT_LEN] = [0u8; TRACEPARENT_LEN];
+        let mut tp_buf: [MaybeUninit<u8>; TRACEPARENT_LEN] =
+            [MaybeUninit::uninit(); TRACEPARENT_LEN];
         let mut tp_fallback: Option<String> = None;
         let mut req_id_copy: Option<String> = None;
         let mut export_record: Option<SpanRecord> = None;
@@ -593,7 +569,10 @@ impl TracingPlugin {
                 if let Some(tp_str) = tp_fallback {
                     response.set_header(HEADER_TRACEPARENT, &tp_str);
                 } else {
-                    response.set_header(HEADER_TRACEPARENT, from_utf8(&tp_buf).unwrap_or_default());
+                    let tp_slice: &[u8] =
+                        unsafe { from_raw_parts(tp_buf.as_ptr().cast::<u8>(), TRACEPARENT_LEN) };
+                    response
+                        .set_header(HEADER_TRACEPARENT, unsafe { from_utf8_unchecked(tp_slice) });
                 }
             }
             if let Some(req_id) = req_id_copy {
@@ -601,7 +580,8 @@ impl TracingPlugin {
             }
         }
         if need_timing {
-            let mut timing_buf: [u8; SERVER_TIMING_STACK_CAP] = [0u8; SERVER_TIMING_STACK_CAP];
+            let mut timing_buf: [MaybeUninit<u8>; SERVER_TIMING_STACK_CAP] =
+                [MaybeUninit::uninit(); SERVER_TIMING_STACK_CAP];
             let response: &mut Response = ctx.get_mut_response();
             if let Some(timing_str) = format_server_timing_stack(
                 config.get_server_timing_label(),

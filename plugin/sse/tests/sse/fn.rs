@@ -194,18 +194,22 @@ fn test_sse_helpers_formatting_encoding_and_pool() {
     assert!(has_forbidden_sse_byte(b"01234567\r"));
     assert!(has_forbidden_sse_byte(b"01234567\0"));
     assert!(has_forbidden_sse_byte(b"012\x004567"));
-    assert!(!has_forbidden_sse_byte(b"clean_01234567"));
+    assert!(has_forbidden_sse_byte(b"0123456789abcdef\n"));
+    assert!(has_forbidden_sse_byte(b"01234567\n89abcdef"));
+    assert!(!has_forbidden_sse_byte(b"clean_0123456789abcdef_tail"));
     assert_eq!(find_line_break(b"01234567\n"), Some(8));
     assert_eq!(find_line_break(b"01234567\r"), Some(8));
     assert_eq!(find_line_break(b"0123\r5678"), Some(4));
-    assert_eq!(find_line_break(b"0123456789"), None);
+    assert_eq!(find_line_break(b"0123456789abcdef\n"), Some(16));
+    assert_eq!(find_line_break(b"01234567\n89abcdef"), Some(8));
+    assert_eq!(find_line_break(b"0123456789abcdef_clean"), None);
     let mut out: Vec<u8> = Vec::new();
     write_sanitized_sse_bytes("clean", &mut out);
     assert_eq!(out, b"clean");
     out.clear();
     write_sanitized_sse_bytes("a\rb\nc\0d", &mut out);
     assert_eq!(out, b"abcd");
-    let mut small_buf: [u8; 4] = [0u8; 4];
+    let mut small_buf: [MaybeUninit<u8>; 4] = [MaybeUninit::uninit(); 4];
     assert_eq!(write_sanitized_sse_slice("abcdef", &mut small_buf, 0), None);
     assert_eq!(
         write_sanitized_sse_slice("a\rb\nc\0d", &mut small_buf, 0),
@@ -215,11 +219,10 @@ fn test_sse_helpers_formatting_encoding_and_pool() {
         write_sanitized_sse_slice("a\rb\nc\0de", &mut small_buf, 0),
         None
     );
-    let mut digits: [u8; U64_DECIMAL_BUF_LEN] = [0u8; U64_DECIMAL_BUF_LEN];
-    let p_105: usize = format_u64_digits(105, &mut digits);
-    assert_eq!(&digits[p_105..], b"105");
-    let p_1234: usize = format_u64_digits(1234, &mut digits);
-    assert_eq!(&digits[p_1234..], b"1234");
+    let mut digits: [MaybeUninit<u8>; U64_DECIMAL_BUF_LEN] =
+        [MaybeUninit::uninit(); U64_DECIMAL_BUF_LEN];
+    assert_eq!(format_u64_digits(105, &mut digits), b"105");
+    assert_eq!(format_u64_digits(1234, &mut digits), b"1234");
     assert_eq!(write_u64_decimal_slice(12345, &mut small_buf, 0), None);
     assert_eq!(write_u64_decimal_slice(42, &mut small_buf, 0), Some(2));
     assert_eq!(format_u64_string(0), "0");
@@ -250,7 +253,8 @@ fn test_sse_helpers_formatting_encoding_and_pool() {
         long_dirty_ev.encode(),
         b"event: longdirtyeventval\ndata: ok\n\n"
     );
-    let mut stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
+    let mut stack: [MaybeUninit<u8>; SSE_EVENT_STACK_CAP] =
+        [MaybeUninit::uninit(); SSE_EVENT_STACK_CAP];
     let full_ev: SseEvent = SseEvent {
         id: Some("1".to_owned()),
         event: Some("msg".to_owned()),
@@ -920,7 +924,8 @@ async fn test_sse_stream_actions_heartbeats_errors_and_plugin() {
     assert!(trailing_cr_bytes.starts_with(b"data: line1\n"));
     let plain_lf_bytes: Vec<u8> = SseEvent::new("line1\nline2").encode();
     assert_eq!(plain_lf_bytes, b"data: line1\ndata: line2\n\n");
-    let mut exact_stack: [u8; SSE_EVENT_STACK_CAP] = [0u8; SSE_EVENT_STACK_CAP];
+    let mut exact_stack: [MaybeUninit<u8>; SSE_EVENT_STACK_CAP] =
+        [MaybeUninit::uninit(); SSE_EVENT_STACK_CAP];
     assert!(
         SseEvent::new("x")
             .with_id("a".repeat(SSE_EVENT_STACK_CAP - 4))

@@ -19,29 +19,30 @@ pub(crate) fn write_u64_decimal_bytes(mut value: u64, buf: &mut [u8]) -> Option<
         buf[0] = BYTE_ZERO + value as u8;
         return Some(1);
     }
-    let mut digits: [u8; 20] = [0u8; 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
     let mut idx: usize = 20;
     while value >= 100 {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     if value >= 10 {
         let pair: usize = (value as usize) * 2;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         idx -= 1;
-        digits[idx] = BYTE_ZERO + value as u8;
+        digits[idx].write(BYTE_ZERO + value as u8);
     }
     let len: usize = 20 - idx;
     if len > buf.len() {
         return None;
     }
-    buf[..len].copy_from_slice(&digits[idx..]);
+    let slice: &[u8] = unsafe { from_raw_parts(digits.as_ptr().add(idx).cast::<u8>(), len) };
+    buf[..len].copy_from_slice(slice);
     Some(len)
 }
 
@@ -83,29 +84,30 @@ pub(crate) fn write_u128_decimal_bytes(mut value: u128, buf: &mut [u8]) -> Optio
     if value <= u128::from(u64::MAX) {
         return write_u64_decimal_bytes(value as u64, buf);
     }
-    let mut digits: [u8; 39] = [0u8; 39];
+    let mut digits: [MaybeUninit<u8>; 39] = [MaybeUninit::uninit(); 39];
     let mut idx: usize = 39;
     while value >= 100 {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     }
     if value >= 10 {
         let pair: usize = (value as usize) * 2;
         idx -= 2;
-        digits[idx] = DEC_DIGITS_LUT[pair];
-        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+        digits[idx].write(DEC_DIGITS_LUT[pair]);
+        digits[idx + 1].write(DEC_DIGITS_LUT[pair + 1]);
     } else {
         idx -= 1;
-        digits[idx] = BYTE_ZERO + value as u8;
+        digits[idx].write(BYTE_ZERO + value as u8);
     }
     let len: usize = 39 - idx;
     if len > buf.len() {
         return None;
     }
-    buf[..len].copy_from_slice(&digits[idx..]);
+    let slice: &[u8] = unsafe { from_raw_parts(digits.as_ptr().add(idx).cast::<u8>(), len) };
+    buf[..len].copy_from_slice(slice);
     Some(len)
 }
 
@@ -332,19 +334,24 @@ pub(crate) fn build_ws_server_frames(data: &[u8]) -> Arc<[u8]> {
         } else {
             WS_OPCODE_BINARY
         };
-        let mut stack: [u8; WS_FRAME_STACK_CAP] = [0u8; WS_FRAME_STACK_CAP];
-        stack[0] = WS_FIN_BIT | opcode;
+        let mut stack: [MaybeUninit<u8>; WS_FRAME_STACK_CAP] =
+            [MaybeUninit::uninit(); WS_FRAME_STACK_CAP];
+        let base: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+        stack[0].write(WS_FIN_BIT | opcode);
         if total_len < WS_LEN_SHORT_LIMIT {
-            stack[1] = total_len as u8;
+            stack[1].write(total_len as u8);
         } else {
             let len_bytes: [u8; 2] = (total_len as u16).to_be_bytes();
-            stack[1] = WS_LEN_EXT16;
-            stack[2] = len_bytes[0];
-            stack[3] = len_bytes[1];
+            stack[1].write(WS_LEN_EXT16);
+            stack[2].write(len_bytes[0]);
+            stack[3].write(len_bytes[1]);
         }
         let end: usize = hdr_len + total_len;
-        stack[hdr_len..end].copy_from_slice(data);
-        return Arc::from(&stack[..end]);
+        let framed: &[u8] = unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), base.add(hdr_len), total_len);
+            from_raw_parts(base.cast_const(), end)
+        };
+        return Arc::from(framed);
     }
     let mut scratch: WsScratchBuf = take_ws_coalesce_buf();
     append_ws_server_frames(data, &mut scratch.buf);

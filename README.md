@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 68 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 69 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 68 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 68 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 69 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["68 Opt-In Plugins\nAPI Version · Auth · Bot Guard · Bulkhead · Cache · Chaos · Content Negotiation · CORS · CSP · CSRF · Decompression · Dedup · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Header Transform · i18n · Load Shed · OAuth2 · OpenAPI · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Request ID · Robots · Shadow · Signing · TUS · Validation · WAF ..."]
+    App --> Plugins["69 Opt-In Plugins\nAPI Version · Auth · Bot Guard · Bulkhead · Cache · Chaos · Content Negotiation · CORS · CSP · CSRF · Decompression · Dedup · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Header Transform · i18n · Load Shed · OAuth2 · OpenAPI · Permissions Policy · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Request ID · Robots · Shadow · Signing · TUS · Validation · WAF ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -202,6 +202,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-negotiate`](./plugin/negotiate/README.md)                     | `plugin/negotiate/`           | `Accept-Encoding` compression and conditional `304 Not Modified` ETag middlewares                                                |
 | [`hyperlane-plugin-oauth2`](./plugin/oauth2/README.md)                           | `plugin/oauth2/`              | Zero-alloc RFC 6749/6750/7662/7636 OAuth 2.0 & OIDC Resource Server, SIMD Bearer, 128-bit scope bitmasks & 32-shard cache        |
 | [`hyperlane-plugin-openapi`](./plugin/openapi/README.md)                         | `plugin/openapi/`             | OpenAPI 3.1.0 spec builder, ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` explorer                       |
+| [`hyperlane-plugin-permissions-policy`](./plugin/permissions_policy/README.md)   | `plugin/permissions_policy/`  | Zero-alloc W3C `Permissions-Policy`, Cross-Origin Isolation (`COOP`/`COEP`/`CORP`), `Document-Policy` & Fetch Metadata `403`     |
 | [`hyperlane-plugin-problem-details`](./plugin/problem_details/README.md)         | `plugin/problem_details/`     | RFC 9457 (`application/problem+json`) error response builder and automatic `4xx`/`5xx` normalizer                                |
 | [`hyperlane-plugin-proxy-protocol`](./plugin/proxy_protocol/README.md)           | `plugin/proxy_protocol/`      | Zero-alloc HAProxy PROXY Protocol v1/v2 parser, CRC32C TLV validator, CIDR prefix-mask & trusted `Forwarded`/`XFF`               |
 | [`hyperlane-plugin-quota`](./plugin/quota/README.md)                             | `plugin/quota/`               | 64-shard lock-free multi-tier cost-weighted sliding quota, soft-warn/overage, response byte metering & prebuilt `429`            |

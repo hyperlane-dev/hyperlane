@@ -243,11 +243,36 @@ fn test_tracing_generators_formatters_and_attr_helpers() {
             .is_none()
     );
     assert!(
+        TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01")
+            .is_some()
+    );
+    assert!(
+        parse_traceparent_stack("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-00000000000000000000000000000000-00F067AA0BA902B7-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4BF92F3577B34DA6A3CE929D0E0E4736-0000000000000000-01")
+            .is_none()
+    );
+    assert!(
+        parse_traceparent_stack("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .is_some()
+    );
+    assert!(
         !TraceContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
             .unwrap()
             .2
     );
-    let mut st_buf: [u8; SERVER_TIMING_STACK_CAP] = [0u8; SERVER_TIMING_STACK_CAP];
+    let mut st_buf: [MaybeUninit<u8>; SERVER_TIMING_STACK_CAP] =
+        [MaybeUninit::uninit(); SERVER_TIMING_STACK_CAP];
     assert_eq!(
         format_server_timing_stack("app", 1_500, &mut st_buf),
         Some("app;dur=1.50")

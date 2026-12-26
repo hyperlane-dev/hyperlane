@@ -28,13 +28,15 @@ use std::{
     convert::Infallible,
     fmt::{self, Debug, Formatter, Write},
     hash::{BuildHasherDefault, Hasher},
-    mem::take,
+    mem::{MaybeUninit, take},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{
         NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
         NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
     pin::{Pin, pin},
+    ptr,
+    slice::from_raw_parts,
     str::from_utf8,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard,

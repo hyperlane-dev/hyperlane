@@ -1,6 +1,6 @@
 use super::*;
 
-/// Appends a `u128` decimal integer directly into `out` using a stack buffer.
+/// Appends a `u128` decimal integer directly into `out` using an uninitialized stack buffer and 2-digit LUT.
 ///
 /// # Arguments
 ///
@@ -8,19 +8,27 @@ use super::*;
 /// - `&mut String` - Destination string buffer.
 #[inline(always)]
 pub(crate) fn push_u128_ascii(mut value: u128, out: &mut String) {
-    let mut buf: [u8; INT_STACK_BUF_LEN] = [0u8; INT_STACK_BUF_LEN];
+    let mut buf: [MaybeUninit<u8>; INT_STACK_BUF_LEN] = [MaybeUninit::uninit(); INT_STACK_BUF_LEN];
     let mut pos: usize = INT_STACK_BUF_LEN;
-    if value == 0 {
-        pos -= 1;
-        buf[pos] = ASCII_ZERO;
-    } else {
-        while value > 0 {
-            pos -= 1;
-            buf[pos] = ASCII_ZERO + (value % 10) as u8;
-            value /= 10;
-        }
+    while value >= 100 {
+        let pair: usize = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos].write(LOGGER_DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(LOGGER_DEC_DIGITS_LUT[pair + 1]);
     }
-    out.push_str(from_utf8(&buf[pos..]).unwrap_or_default());
+    if value >= 10 {
+        let pair: usize = (value as usize) * 2;
+        pos -= 2;
+        buf[pos].write(LOGGER_DEC_DIGITS_LUT[pair]);
+        buf[pos + 1].write(LOGGER_DEC_DIGITS_LUT[pair + 1]);
+    } else {
+        pos -= 1;
+        buf[pos].write(ASCII_ZERO + value as u8);
+    }
+    let slice: &[u8] =
+        unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), INT_STACK_BUF_LEN - pos) };
+    out.push_str(unsafe { from_utf8_unchecked(slice) });
 }
 
 /// Appends an HTTP [`Method`] into `out`, skipping sanitization for known static methods.
@@ -146,7 +154,7 @@ pub(crate) fn plain_level_prefix(level: Level) -> &'static str {
     }
 }
 
-/// Finds the first byte offset in `bytes` that requires plain-text log sanitization using 8-byte SWAR.
+/// Finds the first byte offset in `bytes` that requires plain-text log sanitization using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -157,36 +165,65 @@ pub(crate) fn plain_level_prefix(level: Level) -> &'static str {
 /// - `Option<usize>` - First byte index requiring sanitization, or `None` when clean.
 #[inline]
 pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let non_ascii: u64 = word & SWAR_HIGH_BITS;
-        let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & SWAR_HIGH_BITS;
-        let is_del: u64 = word.wrapping_add(SWAR_ONES_BROADCAST) & SWAR_HIGH_BITS;
-        let mask: u64 = (non_ascii | below_space) | is_del;
-        if mask != 0 {
-            let base: usize = idx * 8;
-            #[cfg(target_endian = "little")]
-            let start_j: usize = (mask.trailing_zeros() >> 3) as usize;
-            #[cfg(not(target_endian = "little"))]
-            let start_j: usize = 0;
-            for (j, &b) in chunk.iter().enumerate().skip(start_j) {
-                if (b < 0x20 && b != b'\t') || b == 0x7f {
-                    return Some(base + j);
-                }
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        let v_tab: uint8x16_t = unsafe { vdupq_n_u8(b'\t') };
+        let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let ctrl: uint8x16_t =
+                unsafe { vbicq_u8(vcltq_u8(chunk, v_sp), vceqq_u8(chunk, v_tab)) };
+            let hit: uint8x16_t = unsafe { vorrq_u8(ctrl, vceqq_u8(chunk, v_del)) };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
             }
+            i += 16;
         }
     }
-    let base: usize = chunks.len() * 8;
-    for (j, &b) in rem.iter().enumerate() {
-        if (b < 0x20 && b != b'\t') || b == 0x7f {
-            return Some(base + j);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_lo: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
+        let v_tab: __m128i = unsafe { _mm_set1_epi8(b'\t' as i8) };
+        let v_del: __m128i = unsafe { _mm_set1_epi8(0x7F) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let ctrl: __m128i = unsafe {
+                _mm_andnot_si128(
+                    _mm_cmpeq_epi8(chunk, v_tab),
+                    _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_lo),
+                )
+            };
+            let hit: __m128i = unsafe { _mm_or_si128(ctrl, _mm_cmpeq_epi8(chunk, v_del)) };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return Some(i + (mask.trailing_zeros() as usize));
+            }
+            i += 16;
         }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if (b < 0x20 && b != b'\t') || b == 0x7f {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
 
-/// Finds the first byte offset in `bytes` that requires JSON log escaping using 8-byte SWAR.
+/// Finds the first byte offset in `bytes` that requires JSON log escaping using 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -197,35 +234,67 @@ pub(crate) fn find_first_plain_unsafe(bytes: &[u8]) -> Option<usize> {
 /// - `Option<usize>` - First byte index requiring JSON escaping, or `None` when clean.
 #[inline]
 pub(crate) fn find_first_json_unsafe(bytes: &[u8]) -> Option<usize> {
-    let (chunks, rem): (&[[u8; 8]], &[u8]) = bytes.as_chunks::<8>();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let word: u64 = u64::from_ne_bytes(*chunk);
-        let non_ascii: u64 = word & SWAR_HIGH_BITS;
-        let below_space: u64 = word.wrapping_sub(SWAR_SPACE_BROADCAST) & SWAR_HIGH_BITS;
-        let is_del: u64 = word.wrapping_add(SWAR_ONES_BROADCAST) & SWAR_HIGH_BITS;
-        let xq: u64 = word ^ SWAR_QUOTE_BROADCAST;
-        let is_quote: u64 = xq.wrapping_sub(SWAR_ONES_BROADCAST) & !xq & SWAR_HIGH_BITS;
-        let xb: u64 = word ^ SWAR_BACKSLASH_BROADCAST;
-        let is_bs: u64 = xb.wrapping_sub(SWAR_ONES_BROADCAST) & !xb & SWAR_HIGH_BITS;
-        let mask: u64 = ((non_ascii | below_space) | is_del) | (is_quote | is_bs);
-        if mask != 0 {
-            let base: usize = idx * 8;
-            #[cfg(target_endian = "little")]
-            let start_j: usize = (mask.trailing_zeros() >> 3) as usize;
-            #[cfg(not(target_endian = "little"))]
-            let start_j: usize = 0;
-            for (j, &b) in chunk.iter().enumerate().skip(start_j) {
-                if b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH || b == 0x7f {
-                    return Some(base + j);
-                }
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_sp: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+        let v_del: uint8x16_t = unsafe { vdupq_n_u8(0x7F) };
+        let v_q: uint8x16_t = unsafe { vdupq_n_u8(ASCII_QUOTE) };
+        let v_bs: uint8x16_t = unsafe { vdupq_n_u8(ASCII_BACKSLASH) };
+        while i + 16 <= len {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe {
+                vorrq_u8(
+                    vorrq_u8(vcltq_u8(chunk, v_sp), vceqq_u8(chunk, v_del)),
+                    vorrq_u8(vceqq_u8(chunk, v_q), vceqq_u8(chunk, v_bs)),
+                )
+            };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
             }
+            i += 16;
         }
     }
-    let base: usize = chunks.len() * 8;
-    for (j, &b) in rem.iter().enumerate() {
-        if b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH || b == 0x7f {
-            return Some(base + j);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        let v_bias: __m128i = unsafe { _mm_set1_epi8(i8::MIN) };
+        let v_lo: __m128i = unsafe { _mm_set1_epi8(i8::MIN.wrapping_add(0x20)) };
+        let v_del: __m128i = unsafe { _mm_set1_epi8(0x7F) };
+        let v_q: __m128i = unsafe { _mm_set1_epi8(ASCII_QUOTE as i8) };
+        let v_bs: __m128i = unsafe { _mm_set1_epi8(ASCII_BACKSLASH as i8) };
+        while i + 16 <= len {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_or_si128(
+                        _mm_cmplt_epi8(_mm_add_epi8(chunk, v_bias), v_lo),
+                        _mm_cmpeq_epi8(chunk, v_del),
+                    ),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_q), _mm_cmpeq_epi8(chunk, v_bs)),
+                )
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return Some(i + (mask.trailing_zeros() as usize));
+            }
+            i += 16;
         }
+    }
+    while i < len {
+        let b: u8 = bytes[i];
+        if b < 0x20 || b == ASCII_QUOTE || b == ASCII_BACKSLASH || b == 0x7f {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }

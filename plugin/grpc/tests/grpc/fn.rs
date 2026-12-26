@@ -213,9 +213,16 @@ fn test_grpc_status_error_config_and_fn_helpers() {
     assert_eq!(parse_grpc_encoding(Some("deflate")), Compress::Deflate);
     assert_eq!(parse_grpc_encoding(Some("br")), Compress::Br);
     assert_eq!(parse_grpc_encoding(Some("invalid")), Compress::Unknown);
-    let mut len_buf: [u8; GRPC_LEN_STACK_BUF] = [0u8; GRPC_LEN_STACK_BUF];
-    assert_eq!(format_usize_stack(0, &mut len_buf), b"0");
-    assert_eq!(format_usize_stack(12345, &mut len_buf), b"12345");
+    let mut len_buf: [MaybeUninit<u8>; GRPC_LEN_STACK_BUF] =
+        [MaybeUninit::uninit(); GRPC_LEN_STACK_BUF];
+    assert_eq!(format_usize_uninit(0, &mut len_buf), b"0");
+    assert_eq!(format_usize_uninit(42, &mut len_buf), b"42");
+    assert_eq!(format_usize_uninit(12345, &mut len_buf), b"12345");
+    assert_eq!(
+        find_first_grpc_unsafe(b"0123456789abcdef_clean_payload"),
+        None
+    );
+    assert_eq!(find_first_grpc_unsafe(b"01234567%89abcdef_dirty"), Some(8));
     assert_eq!(checked_frame_len(12).unwrap(), 12u32);
     assert_eq!(
         checked_frame_len(usize::MAX).unwrap_err().get_status(),
@@ -235,9 +242,10 @@ fn test_grpc_status_error_config_and_fn_helpers() {
     let exact_vec: Vec<u8> = b"hello".to_vec();
     let fresh: Vec<u8> = encode_uncompressed_payload(exact_vec).unwrap();
     assert_eq!(fresh, vec![0u8, 0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o']);
-    let mut stack: [u8; GRPC_WIRE_STACK_CAP] = [0u8; GRPC_WIRE_STACK_CAP];
-    let written: usize = format_http11_grpc_wire_stack("0", &reused, &mut stack).unwrap();
-    assert!(written <= GRPC_WIRE_STACK_CAP);
+    let mut stack: [MaybeUninit<u8>; GRPC_WIRE_STACK_CAP] =
+        [MaybeUninit::uninit(); GRPC_WIRE_STACK_CAP];
+    let wire_slice: &[u8] = format_http11_grpc_wire_stack("0", &reused, &mut stack).unwrap();
+    assert!(wire_slice.len() <= GRPC_WIRE_STACK_CAP);
     let huge_body: Vec<u8> = vec![b'x'; GRPC_WIRE_STACK_CAP];
     assert!(format_http11_grpc_wire_stack("0", &huge_body, &mut stack).is_none());
     let heap_wire: Vec<u8> = build_http11_grpc_wire("0", &huge_body);

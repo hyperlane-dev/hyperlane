@@ -281,19 +281,38 @@ fn test_idempotency_fingerprint_methods_keys_and_prefixes() {
         }
         let owned_key: String = build_storage_key(method, "/x", "k");
         assert_eq!(owned_key, format!("{}|/x|k", expected_strs[idx]));
-        let mut stack_buf: [u8; STACK_STORAGE_KEY_CAP] = [0u8; STACK_STORAGE_KEY_CAP];
+        let mut stack_buf: [MaybeUninit<u8>; STACK_STORAGE_KEY_CAP] =
+            [MaybeUninit::uninit(); STACK_STORAGE_KEY_CAP];
         let stack_key: Option<&str> = build_storage_key_stack(method, "/x", "k", &mut stack_buf);
         assert_eq!(stack_key, Some(owned_key.as_str()));
     }
     let long_path: String = format!("/{}", "p".repeat(250));
-    let mut overflow_buf: [u8; STACK_STORAGE_KEY_CAP] = [0u8; STACK_STORAGE_KEY_CAP];
+    let mut overflow_buf: [MaybeUninit<u8>; STACK_STORAGE_KEY_CAP] =
+        [MaybeUninit::uninit(); STACK_STORAGE_KEY_CAP];
     assert!(
         build_storage_key_stack(&Method::Post, &long_path, "key-overflow", &mut overflow_buf)
             .is_none()
     );
-    let mut dec_buf: [u8; DEC_STACK_BUF_LEN] = [0u8; DEC_STACK_BUF_LEN];
+    let mut dec_buf: [MaybeUninit<u8>; DEC_STACK_BUF_LEN] =
+        [MaybeUninit::uninit(); DEC_STACK_BUF_LEN];
     assert_eq!(format_usize_stack(0, &mut dec_buf), b"0");
     assert_eq!(format_usize_stack(409, &mut dec_buf), b"409");
+    assert!(is_wire_safe_value_bytes(
+        b"0123456789abcdef_clean_header_value",
+        true
+    ));
+    assert!(!is_wire_safe_value_bytes(
+        b"01234567\n89abcdef_bad_header_value",
+        true
+    ));
+    assert!(is_wire_safe_value_bytes(
+        b"01234567\t89abcdef_tab_header_value",
+        true
+    ));
+    assert!(!is_wire_safe_value_bytes(
+        b"01234567\t89abcdef_tab_not_allowed",
+        false
+    ));
     let empty_headers: RequestHeaders = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
     assert!(find_header_back_ref(&empty_headers, DEFAULT_IDEMPOTENCY_KEY_HEADER).is_none());
     let mut populated_headers: RequestHeaders = HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
