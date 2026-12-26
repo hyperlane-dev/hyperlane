@@ -1282,4 +1282,47 @@ fn lowercase_fast_headers_and_pool_key_reuse() {
         req.try_get_header_front(USER_AGENT).as_deref(),
         Some("agent/1")
     );
+    assert!(req.has_header("content-Type"));
+    assert_eq!(req.try_get_content_type().as_deref(), Some("text/plain"));
+    assert!(!req.is_multipart_form_data());
+    let mut upper_ct: VecDeque<String> = VecDeque::new();
+    upper_ct.push_back("TEXT/HTML; charset=utf-8".to_owned());
+    req.get_mut_headers()
+        .insert(CONTENT_TYPE.to_owned(), upper_ct);
+    assert_eq!(req.try_get_content_type().as_deref(), Some("text/html"));
+    let mut mp_ct: VecDeque<String> = VecDeque::new();
+    mp_ct.push_back("multipart/form-data".to_owned());
+    req.get_mut_headers().insert(CONTENT_TYPE.to_owned(), mp_ct);
+    assert!(req.is_multipart_form_data());
+    let mut multi_cookie: VecDeque<String> = VecDeque::new();
+    multi_cookie.push_back("   ".to_owned());
+    multi_cookie.push_back("first=1; shared=orig".to_owned());
+    multi_cookie.push_back("second=2; shared=dup".to_owned());
+    req.get_mut_headers()
+        .insert(COOKIE.to_owned(), multi_cookie);
+    let merged_cookies: HashMapXxHash3_64<String, String> = req.try_get_cookies().unwrap();
+    assert_eq!(merged_cookies.get("first").map(String::as_str), Some("1"));
+    assert_eq!(merged_cookies.get("second").map(String::as_str), Some("2"));
+    assert_eq!(
+        merged_cookies.get("shared").map(String::as_str),
+        Some("orig")
+    );
+    let long_req_line: &[u8] = b"GET /api/v1/organizations/acme-corp/workspaces/prod/items?a=1#frag HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let mut req_long: Request = Request::default();
+    let parsed_long: Option<(RequestFraming, usize, usize, usize, bool)> = req_long
+        .parse_http_head_from_slice(long_req_line, &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(parsed_long.is_some());
+    assert_eq!(
+        req_long.get_path(),
+        "/api/v1/organizations/acme-corp/workspaces/prod/items"
+    );
+    let bad_long_line: &[u8] =
+        b"GET /api/v1/organizations/acme-corp/bad\x7fpath HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let mut req_bad_long: Request = Request::default();
+    assert!(
+        req_bad_long
+            .parse_http_head_from_slice(bad_long_line, &cfg, &mut line_buf, &mut local_pool)
+            .is_err()
+    );
 }

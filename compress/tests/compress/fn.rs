@@ -608,4 +608,10 @@ fn large_fused_gzip_and_x_gzip_precedence() {
         assert!(variant.encode_into(&[], &mut out));
         assert!(variant.decode(&out, 64).is_empty());
     }
+    let mut prealloc_deflate: Vec<u8> = Vec::with_capacity(2048);
+    assert!(Compress::Deflate.encode_into(b"preallocated deflate payload", &mut prealloc_deflate));
+    assert_eq!(
+        Compress::Deflate.decode(&prealloc_deflate, 64).as_ref(),
+        b"preallocated deflate payload"
+    );
 }

@@ -40,6 +40,16 @@ fn find_hash_or_cr(bytes: &[u8]) -> Option<usize> {
         unsafe {
             let vhash: uint8x16_t = vdupq_n_u8(b'#');
             let vcr: uint8x16_t = vdupq_n_u8(b'\r');
+            while idx + 32 <= len {
+                let c0: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let c1: uint8x16_t = vld1q_u8(ptr.add(idx + 16));
+                let h0: uint8x16_t = vorrq_u8(vceqq_u8(c0, vhash), vceqq_u8(c0, vcr));
+                let h1: uint8x16_t = vorrq_u8(vceqq_u8(c1, vhash), vceqq_u8(c1, vcr));
+                if vmaxvq_u8(vorrq_u8(h0, h1)) != 0 {
+                    break;
+                }
+                idx += 32;
+            }
             while idx + 16 <= len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
                 let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vhash), vceqq_u8(chunk, vcr));
@@ -61,6 +71,16 @@ fn find_hash_or_cr(bytes: &[u8]) -> Option<usize> {
         unsafe {
             let vhash: __m128i = _mm_set1_epi8(b'#' as i8);
             let vcr: __m128i = _mm_set1_epi8(b'\r' as i8);
+            while idx + 32 <= len {
+                let c0: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let c1: __m128i = _mm_loadu_si128(ptr.add(idx + 16).cast::<__m128i>());
+                let h0: __m128i = _mm_or_si128(_mm_cmpeq_epi8(c0, vhash), _mm_cmpeq_epi8(c0, vcr));
+                let h1: __m128i = _mm_or_si128(_mm_cmpeq_epi8(c1, vhash), _mm_cmpeq_epi8(c1, vcr));
+                if _mm_movemask_epi8(_mm_or_si128(h0, h1)) != 0 {
+                    break;
+                }
+                idx += 32;
+            }
             while idx + 16 <= len {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
                 let hit: __m128i =
@@ -75,7 +95,7 @@ fn find_hash_or_cr(bytes: &[u8]) -> Option<usize> {
     }
     while idx < len {
         let byte: u8 = bytes[idx];
-        if byte == b'#' || byte == b'\r' {
+        if byte == FMT_BYTE_HASH || byte == FMT_BYTE_CR {
             return Some(idx);
         }
         idx += 1;
@@ -210,7 +230,7 @@ pub(crate) fn try_format_hyperlane_attributes_with_scratch(
             }
             continue;
         }
-        if hit_pos + 1 >= len || bytes[hit_pos + 1] != b'[' {
+        if hit_pos + 1 >= len || bytes[hit_pos + 1] != FMT_BYTE_LBRACKET {
             pos = hit_pos + 1;
             continue;
         }
@@ -299,7 +319,7 @@ pub(crate) fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut Str
             pos = hit_pos + 1;
             continue;
         }
-        if hit_pos + 1 >= len || bytes[hit_pos + 1] != b'[' {
+        if hit_pos + 1 >= len || bytes[hit_pos + 1] != FMT_BYTE_LBRACKET {
             pos = hit_pos + 1;
             continue;
         }
@@ -377,23 +397,26 @@ pub(crate) fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Resul
     for entry_res in fs::read_dir(path)? {
         let entry: DirEntry = entry_res?;
         let file_type: FileType = entry.file_type()?;
-        let child: PathBuf = entry.path();
         let is_dir: bool = if file_type.is_symlink() {
-            child.is_dir()
+            entry.path().is_dir()
         } else {
             file_type.is_dir()
         };
         if is_dir {
-            if entry
-                .file_name()
+            let name: OsString = entry.file_name();
+            if name
                 .to_str()
-                .is_some_and(|name: &str| FMT_SKIP_DIRS.contains(&name))
+                .is_some_and(|dir_name: &str| FMT_SKIP_DIRS.contains(&dir_name))
             {
                 continue;
             }
-            collect_rs_files(&child, out)?;
-        } else if child.extension().and_then(OsStr::to_str) == Some(FMT_EXT_RS) {
-            out.push(child);
+            collect_rs_files(&entry.path(), out)?;
+        } else if entry
+            .file_name()
+            .as_encoded_bytes()
+            .ends_with(FMT_EXT_RS_SUFFIX)
+        {
+            out.push(entry.path());
         }
     }
     Ok(())

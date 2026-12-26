@@ -26,7 +26,7 @@ pub(crate) const GZIP_WINDOW_BITS: u8 = 15;
 pub(crate) const GZIP_HINT_MAX_RATIO: usize = 256;
 
 /// Maximum direct preallocation size trusted from the trailer ISIZE hint when `buffer_size` is smaller.
-pub(crate) const GZIP_HINT_DIRECT_CAP: usize = 65_536;
+pub(crate) const GZIP_HINT_DIRECT_CAP: usize = 1024 * 1024;
 
 /// Extra headroom added to a trusted trailer ISIZE hint to avoid a final reallocation on `StreamEnd`.
 pub(crate) const GZIP_HINT_HEADROOM: usize = 16;

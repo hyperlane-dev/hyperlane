@@ -40,6 +40,9 @@ pub(crate) const URL_ENCODED_PERCENT: u8 = b'%';
 /// The byte that stands in for a space in a URL-encoded form.
 pub(crate) const URL_ENCODED_PLUS: u8 = b'+';
 
+/// Bitwise XOR delta converting ASCII `'+'` (`0x2B`) into `' '` (`0x20`) branchlessly in SIMD.
+pub(crate) const URL_ENCODED_PLUS_SPACE_XOR: u8 = URL_ENCODED_PLUS ^ URL_ENCODED_SPACE;
+
 /// The first byte of the decimal digit range in a percent escape.
 pub(crate) const HEX_DIGIT_ZERO: u8 = b'0';
 

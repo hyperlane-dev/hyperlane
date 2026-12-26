@@ -570,10 +570,25 @@ impl Cookie {
         if cookie_ref.is_empty() {
             return HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         }
-        let bytes: &[u8] = cookie_ref.as_bytes();
-        let len: usize = bytes.len();
         let mut cookies: HashMapXxHash3_64<String, String> =
             HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default());
+        Self::parse_into(cookie_ref, &mut cookies);
+        cookies
+    }
+
+    /// Parses cookie pairs from `cookie` directly into `cookies`, preserving first-match precedence.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Raw `Cookie` header string.
+    /// - `&mut HashMapXxHash3_64<String, String>` - Destination cookie map.
+    pub(crate) fn parse_into(cookie: &str, cookies: &mut HashMapXxHash3_64<String, String>) {
+        let cookie_ref: &str = trim_cookie_slice(cookie);
+        if cookie_ref.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = cookie_ref.as_bytes();
+        let len: usize = bytes.len();
         let mut pos: usize = 0;
         while pos < len {
             let seg_start: usize = pos;
@@ -597,6 +612,5 @@ impl Cookie {
                 }
             }
         }
-        cookies
     }
 }

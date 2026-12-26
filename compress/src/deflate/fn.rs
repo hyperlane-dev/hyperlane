@@ -141,7 +141,9 @@ pub(crate) fn encode_into(data: &[u8], out: &mut Vec<u8>) -> bool {
         return true;
     }
     let reserve_hint: usize = data.len().min(16_384).saturating_add(16).max(32);
-    out.reserve(reserve_hint);
+    if out.capacity() - out.len() < reserve_hint {
+        out.reserve(reserve_hint);
+    }
     compress_raw_into(data, out);
     true
 }
@@ -194,7 +196,7 @@ pub(crate) fn decode(data: &'_ [u8], buffer_size: usize) -> Cow<'_, [u8]> {
     let initial_capacity: usize = data
         .len()
         .saturating_mul(4)
-        .min(buffer_size.max(DEFLATE_MIN_RESERVE))
+        .min(buffer_size.max(DEFLATE_HINT_DIRECT_CAP))
         .min(MAX_DECOMPRESSED_BYTES);
     let mut decompressed_data: Vec<u8> = Vec::with_capacity(initial_capacity);
     if decompress_raw_into_bounded(data, &mut decompressed_data, MAX_DECOMPRESSED_BYTES).is_none() {

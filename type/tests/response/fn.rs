@@ -994,4 +994,88 @@ fn response_pool_key_reuse_and_identical_value_fast_path() {
             .as_deref(),
         Some("ok")
     );
+    let mut te_cl: Response = Response::default();
+    te_cl.set_header(TRANSFER_ENCODING, CHUNKED);
+    let mut cl_vals: VecDeque<String> = VecDeque::new();
+    cl_vals.push_back("5".to_owned());
+    te_cl
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), cl_vals);
+    te_cl.set_body(b"hello");
+    let te_wire: Vec<u8> = te_cl.build();
+    assert!(String::from_utf8_lossy(&te_wire).contains("transfer-encoding:chunked"));
+    assert!(!te_cl.has_header(CONTENT_LENGTH));
+    let mut head_h2: Response = Response::default();
+    head_h2.set_version(HttpVersion::Http2);
+    head_h2.set_header(CONTENT_TYPE, TEXT_PLAIN);
+    let h2_head: Vec<u8> = head_h2.build_head();
+    assert!(h2_head.starts_with(b"HTTP/2 200 OK\r\n"));
+    let mut head_h3: Response = Response::default();
+    head_h3.set_version(HttpVersion::Http3);
+    head_h3.set_header(CONTENT_TYPE, TEXT_PLAIN);
+    let h3_head: Vec<u8> = head_h3.build_head();
+    assert!(h3_head.starts_with(b"HTTP/3 200 OK\r\n"));
+    let mut head_bad_ver: Response = Response::default();
+    head_bad_ver.set_version(HttpVersion::Unknown("HTTP/1.1\r\nBad".to_owned()));
+    head_bad_ver.set_status_code(HttpStatus::NotFound.code());
+    head_bad_ver
+        .get_mut_headers()
+        .insert("x-empty".to_owned(), VecDeque::new());
+    let mut bad_val: VecDeque<String> = VecDeque::new();
+    bad_val.push_back("bad\r\nval".to_owned());
+    head_bad_ver
+        .get_mut_headers()
+        .insert("bad name".to_owned(), bad_val.clone());
+    head_bad_ver
+        .get_mut_headers()
+        .insert("x-bad-val".to_owned(), bad_val);
+    head_bad_ver.set_header(CONTENT_TYPE, TEXT_EVENT_STREAM);
+    head_bad_ver.set_header(CONTENT_ENCODING, GZIP);
+    let bad_ver_head: Vec<u8> = head_bad_ver.build_head();
+    assert!(bad_ver_head.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+    let mut head_valid_unknown: Response = Response::default();
+    head_valid_unknown.set_version(HttpVersion::Unknown("HTTP/1.2".to_owned()));
+    head_valid_unknown.set_header("x-ten-char", "1");
+    head_valid_unknown.set_header("x-twelve-chr", "1");
+    head_valid_unknown.set_header("x-sixteen-chars1", "1");
+    let valid_unknown_head: Vec<u8> = head_valid_unknown.build_head();
+    assert!(valid_unknown_head.starts_with(b"HTTP/1.2 200 OK\r\n"));
+    let mut all_defaults_present: Response = Response::default();
+    all_defaults_present.set_header(CONNECTION, KEEP_ALIVE);
+    all_defaults_present.set_header(CONTENT_TYPE, TEXT_PLAIN);
+    let mut preset_cl: VecDeque<String> = VecDeque::new();
+    preset_cl.push_back("1".to_owned());
+    all_defaults_present
+        .get_mut_headers()
+        .insert(CONTENT_LENGTH.to_owned(), preset_cl);
+    all_defaults_present.set_body(b"hello world");
+    let built_all: Vec<u8> = all_defaults_present.build();
+    assert!(built_all.ends_with(b"\r\n\r\nhello world"));
+    assert_eq!(
+        all_defaults_present
+            .try_get_header_front(CONTENT_LENGTH)
+            .as_deref(),
+        Some("11")
+    );
+    let mut no_default_insert: Response = Response::default();
+    no_default_insert.set_header(CONNECTION, KEEP_ALIVE);
+    no_default_insert.set_header(CONTENT_TYPE, TEXT_PLAIN);
+    no_default_insert.set_header(TRANSFER_ENCODING, CHUNKED);
+    no_default_insert.set_body(b"5\r\nhello\r\n0\r\n\r\n");
+    let built_no_insert: Vec<u8> = no_default_insert.build();
+    assert!(String::from_utf8_lossy(&built_no_insert).contains("transfer-encoding:chunked"));
+    let mut non_ok_resp: Response = Response::default();
+    non_ok_resp.set_status_code(HttpStatus::Created.code());
+    non_ok_resp.set_reason_phrase(HttpStatus::phrase(HttpStatus::Created.code()));
+    non_ok_resp.set_header("x-id", "1");
+    non_ok_resp.set_body(b"ok");
+    let built_non_ok: Vec<u8> = non_ok_resp.build();
+    assert!(built_non_ok.starts_with(b"HTTP/1.1 201 Created\r\n"));
+    let mut cookie_resp: Response = Response::default();
+    cookie_resp.add_header(SET_COOKIE, "sid=abc123; Path=/");
+    cookie_resp.add_header(SET_COOKIE, "bad_ctl=abc\x01def; Path=/");
+    cookie_resp.add_header(SET_COOKIE, "no_equals_segment");
+    assert_eq!(cookie_resp.try_get_cookie("sid").as_deref(), Some("abc123"));
+    assert_eq!(cookie_resp.try_get_cookie("bad_ctl"), None);
+    assert_eq!(cookie_resp.try_get_cookie("missing"), None);
 }

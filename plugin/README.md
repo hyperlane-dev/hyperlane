@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**66 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**69 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (66)
+## Official Plugins (69)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                     |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -60,6 +60,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-redirect`](./redirect/README.md)                       | `plugin/redirect`            | `-97` / —               | Zero-alloc `O(1)` exact & prefix trie URL redirect engine, frozen H1.1 `301`/`302`/`307`/`308` wire, HTTPS/WWW/apex/slash canonicalization, SIMD & open-redirect guards          |
 | [`hyperlane-plugin-oauth2`](./oauth2/README.md)                           | `plugin/oauth2`              | `-96` / —               | Zero-alloc RFC 6749/6750/7662/7636 OAuth 2.0 & OIDC Resource Server, SIMD Bearer validation, 128-bit scope bitmasks, 32-shard TTL cache, PKCE, frozen `401`/`403`                |
 | [`hyperlane-plugin-rate-limit`](./rate_limit/README.md)                   | `plugin/rate_limit`          | `-95` / —               | 64-shard lock-free atomic GCRA & fixed-window limiter, bounded key store, `KeyExtractor`/`RateLimitStore` traits, RFC `RateLimit-*` headers                                      |
+| [`hyperlane-plugin-signed-cookies`](./signed_cookies/README.md)           | `plugin/signed_cookies`      | `-94` / `-69`           | Pure-Rust HMAC-SHA256 signed cookies, zero-downtime key rotation, RFC 6265bis `__Host-`/`__Secure-` hardening, SIMD header splitting, constant-time verify & telemetry           |
 | [`hyperlane-plugin-bulkhead`](./bulkhead/README.md)                       | `plugin/bulkhead`            | `-93` / `86`            | Partitioned wait-free CAS bulkhead isolation, bounded FIFO wait queue with deadline eviction, AIMD/Vegas adaptive ceiling, RAII permits, prebuilt `503`                          |
 | [`hyperlane-plugin-circuit-breaker`](./circuit_breaker/README.md)         | `plugin/circuit_breaker`     | `-92` / `88`            | Route/prefix-scoped lock-free atomic sliding-window HTTP circuit breaker (`Closed`/`Open`/`HalfOpen` probe gating), status predicate, prebuilt `503`                             |
 | [`hyperlane-plugin-signing`](./signing/README.md)                         | `plugin/signing`             | `-91` / —               | Pure-Rust FIPS 180-4 HMAC-SHA256 request signature verification, precomputed midstates, `O(1)` key rotation, streaming canonical base, 64-shard replay guard                     |
@@ -71,6 +72,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-session`](./session/README.md)                         | `plugin/session`             | `-85` / `-70`           | 64-shard bounded `InMemorySessionStore` + pluggable `SessionStore`, HMAC-SHA256 signed cookies, dirty-tracked reads, `regenerate_id()`                                           |
 | [`hyperlane-plugin-i18n`](./i18n/README.md)                               | `plugin/i18n`                | `-84` / `-59`           | Zero-alloc RFC 4647/BCP 47 locale negotiation, SIMD `Accept-Language`/`Cookie` scan, fixed-point `u16` q-values, RTL detection, `I18nCatalog` & frozen `Vary`                    |
 | [`hyperlane-plugin-api-version`](./api_version/README.md)                 | `plugin/api_version`         | `-83` / `-61`           | Zero-alloc RFC 8594 `Deprecation`/`Sunset`/`Link`/`Vary` & multi-strategy API versioning (path/header/`Accept` SIMD/query), `XxHash3_64` policies, frozen `410`/`400`/`406`      |
+| [`hyperlane-plugin-http-digest`](./http_digest/README.md)                 | `plugin/http_digest`         | `-82` / `-66`           | Zero-alloc RFC 9530 `Content-Digest`/`Repr-Digest` & `Want-*-Digest` verification/signing, SHA-256/512, `MaybeUninit` Base64, constant-time compare & 32-stripe metrics          |
 | [`hyperlane-plugin-cache`](./cache/README.md)                             | `plugin/cache`               | `-80` / `-65`           | 64-shard bounded cache, single-flight stampede coalescing, pluggable `CacheStore`, HTTP `Cache-Control`/`Age`/`X-Cache`                                                          |
 | [`hyperlane-plugin-dedup`](./dedup/README.md)                             | `plugin/dedup`               | `-79` / `-64`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt HTTP/1.1 wire sharing, RAII panic cleanup, `X-Dedup-Status`                         |
 | [`hyperlane-plugin-idempotency`](./idempotency/README.md)                 | `plugin/idempotency`         | `-78` / `-60`           | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint (`422`), 64-shard bounded + async store, `InFlight` guard (`409`), zero-copy replay                          |

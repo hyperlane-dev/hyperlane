@@ -86,7 +86,6 @@ impl HyperlaneFormatter {
     ) -> io::Result<(usize, Vec<String>)> {
         let mut files: Vec<PathBuf> = Vec::new();
         collect_rs_files(root, &mut files)?;
-        files.sort();
         let scanned: usize = files.len();
         let workers: usize = if scanned >= FMT_PARALLEL_MIN_FILES {
             available_parallelism()
@@ -96,19 +95,20 @@ impl HyperlaneFormatter {
         } else {
             1
         };
-        let changed: Vec<String> = if workers <= 1 {
+        let mut changed: Vec<String> = if workers <= 1 {
             Self::process_attr_file_batch(&files, check)?
         } else {
-            let chunk_size: usize = scanned.div_ceil(workers);
-            let chunk_count: usize = scanned.div_ceil(chunk_size);
-            let mut slots: Vec<io::Result<Vec<String>>> = Vec::with_capacity(chunk_count);
-            for _ in 0..chunk_count {
+            let next_idx: AtomicUsize = AtomicUsize::new(0);
+            let files_ref: &[PathBuf] = files.as_slice();
+            let mut slots: Vec<io::Result<Vec<String>>> = Vec::with_capacity(workers);
+            for _ in 0..workers {
                 slots.push(Ok(Vec::new()));
             }
             thread::scope(|scope: &thread::Scope<'_, '_>| {
-                for (chunk, slot) in files.chunks(chunk_size).zip(slots.iter_mut()) {
+                for slot in &mut slots {
+                    let cursor: &AtomicUsize = &next_idx;
                     scope.spawn(move || {
-                        *slot = Self::process_attr_file_batch(chunk, check);
+                        *slot = Self::process_attr_work_stealing(files_ref, cursor, check);
                     });
                 }
             });
@@ -118,6 +118,7 @@ impl HyperlaneFormatter {
             }
             merged
         };
+        changed.sort();
         if check && !changed.is_empty() {
             return Err(io::Error::other(format!(
                 "{ERR_HYPERLANE_ATTR_CHECK_FAILED}: {}",
@@ -125,6 +126,87 @@ impl HyperlaneFormatter {
             )));
         }
         Ok((scanned, changed))
+    }
+
+    /// Processes a single Rust source file reusing `raw_buf` and `scratch`, appending its path to `changed` when needed.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Path` - Source file path.
+    /// - `bool` - When `true`, inspects without writing to disk.
+    /// - `&mut Vec<u8>` - Reusable byte read buffer.
+    /// - `&mut String` - Reusable attribute scratch buffer.
+    /// - `&mut Vec<String>` - Output list of changed file paths.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - Processing result.
+    fn process_attr_file_one(
+        file_path: &Path,
+        check: bool,
+        raw_buf: &mut Vec<u8>,
+        scratch: &mut String,
+        changed: &mut Vec<String>,
+    ) -> io::Result<()> {
+        raw_buf.clear();
+        let _: usize = File::open(file_path)?.read_to_end(raw_buf)?;
+        let source: &str = if raw_buf.is_ascii() {
+            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+            unsafe { from_utf8_unchecked(raw_buf) }
+        } else {
+            from_utf8(raw_buf)
+                .map_err(|err: Utf8Error| io::Error::new(ErrorKind::InvalidData, err))?
+        };
+        if check {
+            if source_needs_hyperlane_attr_format(source, scratch) {
+                changed.push(file_path.display().to_string());
+            }
+        } else if let Some((formatted, _)) =
+            try_format_hyperlane_attributes_with_scratch(source, scratch)
+        {
+            changed.push(file_path.display().to_string());
+            fs::write(file_path, formatted)?;
+        }
+        Ok(())
+    }
+
+    /// Claims small batches of Rust source files dynamically via `cursor` to eliminate straggler thread tail latency.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[PathBuf]` - Shared slice of workspace Rust source file paths.
+    /// - `&AtomicUsize` - Shared atomic work cursor.
+    /// - `bool` - When `true`, inspects files without writing back to disk.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<Vec<String>>` - List of modified or non-compliant file paths processed by this worker.
+    fn process_attr_work_stealing(
+        files: &[PathBuf],
+        cursor: &AtomicUsize,
+        check: bool,
+    ) -> io::Result<Vec<String>> {
+        let mut changed: Vec<String> = Vec::new();
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut scratch: String = String::new();
+        let total: usize = files.len();
+        loop {
+            let start: usize = cursor.fetch_add(FMT_WORK_STEAL_BATCH, Ordering::Relaxed);
+            if start >= total {
+                break;
+            }
+            let end: usize = (start + FMT_WORK_STEAL_BATCH).min(total);
+            for file_path in &files[start..end] {
+                Self::process_attr_file_one(
+                    file_path,
+                    check,
+                    &mut raw_buf,
+                    &mut scratch,
+                    &mut changed,
+                )?;
+            }
+        }
+        Ok(changed)
     }
 
     /// Formats or checks a contiguous slice of Rust source files while reusing read and scratch buffers.
@@ -139,21 +221,16 @@ impl HyperlaneFormatter {
     /// - `io::Result<Vec<String>>` - List of modified or non-compliant file paths in input order.
     fn process_attr_file_batch(files: &[PathBuf], check: bool) -> io::Result<Vec<String>> {
         let mut changed: Vec<String> = Vec::new();
-        let mut read_buf: String = String::with_capacity(8192);
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
         let mut scratch: String = String::new();
         for file_path in files {
-            read_buf.clear();
-            let _: usize = File::open(file_path)?.read_to_string(&mut read_buf)?;
-            if check {
-                if source_needs_hyperlane_attr_format(&read_buf, &mut scratch) {
-                    changed.push(file_path.display().to_string());
-                }
-            } else if let Some((formatted, _)) =
-                try_format_hyperlane_attributes_with_scratch(&read_buf, &mut scratch)
-            {
-                changed.push(file_path.display().to_string());
-                fs::write(file_path, formatted)?;
-            }
+            Self::process_attr_file_one(
+                file_path,
+                check,
+                &mut raw_buf,
+                &mut scratch,
+                &mut changed,
+            )?;
         }
         Ok(changed)
     }

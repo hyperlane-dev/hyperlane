@@ -633,19 +633,21 @@ impl HttpRequest {
                     query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
                 active.validated_http_method()?;
             let version: &str = active.validated_http_version()?;
             let mut wire_buf: Vec<u8> = take_client_buffer(256);
-            build_wire_request_parts_into(
+            if let Err(err) = try_build_wire_request_parts_into(
                 active,
                 &target,
                 method_token.as_ref(),
                 is_head,
                 version,
                 &mut wire_buf,
-            );
+            ) {
+                return_client_buffer(wire_buf);
+                return Err(err);
+            }
             let max_retries: usize = if is_idempotent_method(&active.get_method()) {
                 active.get_config().get_max_retries()
             } else {
@@ -821,22 +823,25 @@ impl HttpRequest {
                     query: boxed.3.as_str(),
                 }
             };
-            validate_request_headers(active.get_headers())?;
             let (method_token, is_head): (Cow<'static, str>, bool) =
                 active.validated_http_method()?;
             let mut request_bytes: Option<Vec<u8>> = if is_h2 {
+                validate_request_headers(active.get_headers())?;
                 None
             } else {
                 let version: &str = active.validated_http_version()?;
                 let mut wire_buf: Vec<u8> = take_client_buffer(256);
-                build_wire_request_parts_into(
+                if let Err(err) = try_build_wire_request_parts_into(
                     active,
                     &target,
                     method_token.as_ref(),
                     is_head,
                     version,
                     &mut wire_buf,
-                );
+                ) {
+                    return_client_buffer(wire_buf);
+                    return Err(err);
+                }
                 Some(wire_buf)
             };
             let timeout_ms: u64 = active.get_config().get_timeout();

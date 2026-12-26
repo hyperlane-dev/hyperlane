@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.28.0"
+version = "24.29.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -76,6 +76,7 @@ members = [
     "plugin/grpc",
     "plugin/header_transform",
     "plugin/health",
+    "plugin/http_digest",
     "plugin/i18n",
     "plugin/idempotency",
     "plugin/ip_filter",
@@ -105,6 +106,7 @@ members = [
     "plugin/session",
     "plugin/shadow",
     "plugin/shutdown",
+    "plugin/signed_cookies",
     "plugin/signing",
     "plugin/sse",
     "plugin/static_files",
@@ -120,13 +122,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.28.0" }
-http-type = { path = "type", version = "24.28.0" }
-hyperlane-core = { path = "core", version = "24.28.0" }
-http-request = { path = "request", version = "24.28.0" }
-http-compress = { path = "compress", version = "24.28.0" }
-http-constant = { path = "constant", version = "24.28.0" }
-hyperlane-macros = { path = "macros", version = "24.28.0" }
+hyperlane = { path = ".", version = "24.29.0" }
+http-type = { path = "type", version = "24.29.0" }
+hyperlane-core = { path = "core", version = "24.29.0" }
+http-request = { path = "request", version = "24.29.0" }
+http-compress = { path = "compress", version = "24.29.0" }
+http-constant = { path = "constant", version = "24.29.0" }
+hyperlane-macros = { path = "macros", version = "24.29.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"

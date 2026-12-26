@@ -135,9 +135,7 @@ impl MultipartFormData {
         let last_start: usize = haystack.len() - needle_len;
         let mut pos: usize = 0;
         while pos <= last_start {
-            let rel: usize = haystack[pos..=last_start]
-                .iter()
-                .position(|byte: &u8| *byte == first)?;
+            let rel: usize = find_byte_swar(&haystack[pos..=last_start], first)?;
             let cand: usize = pos + rel;
             if &haystack[cand + 1..cand + needle_len] == rest {
                 return Some(cand);
@@ -487,26 +485,36 @@ impl MultipartFormData {
             let len: usize = raw_bytes.len();
             let mut pos: usize = 0;
             while pos < len {
-                let pair_end: usize = match find_byte_swar(&raw_bytes[pos..], AND_U8) {
-                    Some(rel) => pos + rel,
-                    None => len,
-                };
-                if pair_end > pos {
-                    let pair_bytes: &[u8] = &raw_bytes[pos..pair_end];
-                    let (raw_key, raw_val): (&str, &str) =
-                        match find_byte_swar(pair_bytes, EQUAL_U8) {
-                            Some(eq_rel) => (
-                                &raw_str[pos..pos + eq_rel],
-                                &raw_str[pos + eq_rel + 1..pair_end],
-                            ),
-                            None => (&raw_str[pos..pair_end], EMPTY_STR),
+                match find_amp_or_eq(&raw_bytes[pos..]) {
+                    Some((rel, delim)) if delim == EQUAL_U8 => {
+                        let eq_pos: usize = pos + rel;
+                        let val_start: usize = eq_pos + 1;
+                        let pair_end: usize = match find_byte_swar(&raw_bytes[val_start..], AND_U8)
+                        {
+                            Some(amp_rel) => val_start + amp_rel,
+                            None => len,
                         };
-                    let key: String = Self::decode_form_component(raw_key);
-                    if !key.is_empty() {
-                        form.insert(key, Self::decode_form_component(raw_val));
+                        if eq_pos > pos {
+                            let key: String = Self::decode_form_component(&raw_str[pos..eq_pos]);
+                            form.insert(
+                                key,
+                                Self::decode_form_component(&raw_str[val_start..pair_end]),
+                            );
+                        }
+                        pos = if pair_end < len { pair_end + 1 } else { len };
+                    }
+                    other => {
+                        let pair_end: usize = match other {
+                            Some((rel, _)) => pos + rel,
+                            None => len,
+                        };
+                        if pair_end > pos {
+                            let key: String = Self::decode_form_component(&raw_str[pos..pair_end]);
+                            form.insert(key, String::new());
+                        }
+                        pos = if pair_end < len { pair_end + 1 } else { len };
                     }
                 }
-                pos = if pair_end < len { pair_end + 1 } else { len };
             }
             return form;
         }
@@ -609,44 +617,126 @@ impl MultipartFormData {
     /// - `String` - The decoded component.
     fn decode_form_component(component: &str) -> String {
         let bytes: &[u8] = component.as_bytes();
+        let len: usize = bytes.len();
         let Some(first_escape) = Self::find_form_escape_offset(bytes) else {
             return component.to_owned();
         };
-        let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
-        decoded.extend_from_slice(&bytes[..first_escape]);
+        let mut maybe_non_ascii: bool = !component.is_ascii();
+        let mut decoded: Vec<u8> = Vec::with_capacity(len);
+        let src_ptr: *const u8 = bytes.as_ptr();
+        let dst_ptr: *mut u8 = decoded.as_mut_ptr();
+        let mut out_len: usize = first_escape;
         let mut index: usize = first_escape;
-        while index < bytes.len() {
-            let byte: u8 = bytes[index];
-            if byte == URL_ENCODED_PLUS {
-                decoded.push(URL_ENCODED_SPACE);
-                index += 1;
-            } else if index + 2 < bytes.len() {
-                match Self::parse_hex_pair(&bytes[index + 1], &bytes[index + 2]) {
-                    Some(value) => {
-                        decoded.push(value);
-                        index += 3;
+        // SAFETY: `decoded` has capacity `len`; `first_escape <= len` and `out_len <= index` holds
+        // throughout every step because `+` maps 1->1, `%XX` maps 3->1, and literals map 1->1.
+        unsafe {
+            if first_escape > 0 {
+                ptr::copy_nonoverlapping(src_ptr, dst_ptr, first_escape);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let vplus: uint8x16_t = vdupq_n_u8(URL_ENCODED_PLUS);
+                let vpct: uint8x16_t = vdupq_n_u8(URL_ENCODED_PERCENT);
+                let vdelta: uint8x16_t = vdupq_n_u8(URL_ENCODED_PLUS_SPACE_XOR);
+                while index + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(src_ptr.add(index));
+                    let is_plus: uint8x16_t = vceqq_u8(chunk, vplus);
+                    let is_pct: uint8x16_t = vceqq_u8(chunk, vpct);
+                    let replaced: uint8x16_t = veorq_u8(chunk, vandq_u8(is_plus, vdelta));
+                    vst1q_u8(dst_ptr.add(out_len), replaced);
+                    if vmaxvq_u8(is_pct) == 0 {
+                        index += 16;
+                        out_len += 16;
+                        continue;
                     }
-                    None => {
-                        decoded.push(byte);
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(is_pct), 4)),
+                        0,
+                    );
+                    let pct_off: usize = (nibbles.trailing_zeros() as usize) >> 2;
+                    index += pct_off;
+                    out_len += pct_off;
+                    if index + 2 < len
+                        && let Some(value) =
+                            Self::parse_hex_pair(&bytes[index + 1], &bytes[index + 2])
+                    {
+                        dst_ptr.add(out_len).write(value);
+                        out_len += 1;
+                        if value >= 0x80 {
+                            maybe_non_ascii = true;
+                        }
+                        index += 3;
+                    } else {
+                        dst_ptr.add(out_len).write(URL_ENCODED_PERCENT);
+                        out_len += 1;
                         index += 1;
                     }
                 }
-            } else {
-                decoded.push(byte);
-                index += 1;
             }
-            if index < bytes.len() {
-                match Self::find_form_escape_offset(&bytes[index..]) {
-                    Some(rel) => {
-                        decoded.extend_from_slice(&bytes[index..index + rel]);
-                        index += rel;
+            #[cfg(target_arch = "x86_64")]
+            {
+                let vplus: __m128i = _mm_set1_epi8(URL_ENCODED_PLUS as i8);
+                let vpct: __m128i = _mm_set1_epi8(URL_ENCODED_PERCENT as i8);
+                let vdelta: __m128i = _mm_set1_epi8(URL_ENCODED_PLUS_SPACE_XOR as i8);
+                while index + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(src_ptr.add(index).cast::<__m128i>());
+                    let is_plus: __m128i = _mm_cmpeq_epi8(chunk, vplus);
+                    let is_pct: __m128i = _mm_cmpeq_epi8(chunk, vpct);
+                    let replaced: __m128i = _mm_xor_si128(chunk, _mm_and_si128(is_plus, vdelta));
+                    _mm_storeu_si128(dst_ptr.add(out_len).cast::<__m128i>(), replaced);
+                    let pct_mask: i32 = _mm_movemask_epi8(is_pct);
+                    if pct_mask == 0 {
+                        index += 16;
+                        out_len += 16;
+                        continue;
                     }
-                    None => {
-                        decoded.extend_from_slice(&bytes[index..]);
-                        break;
+                    let pct_off: usize = pct_mask.trailing_zeros() as usize;
+                    index += pct_off;
+                    out_len += pct_off;
+                    if index + 2 < len
+                        && let Some(value) =
+                            Self::parse_hex_pair(&bytes[index + 1], &bytes[index + 2])
+                    {
+                        dst_ptr.add(out_len).write(value);
+                        out_len += 1;
+                        if value >= 0x80 {
+                            maybe_non_ascii = true;
+                        }
+                        index += 3;
+                    } else {
+                        dst_ptr.add(out_len).write(URL_ENCODED_PERCENT);
+                        out_len += 1;
+                        index += 1;
                     }
                 }
             }
+            while index < len {
+                let byte: u8 = bytes[index];
+                if byte == URL_ENCODED_PLUS {
+                    dst_ptr.add(out_len).write(URL_ENCODED_SPACE);
+                    out_len += 1;
+                    index += 1;
+                } else if byte == URL_ENCODED_PERCENT
+                    && index + 2 < len
+                    && let Some(value) = Self::parse_hex_pair(&bytes[index + 1], &bytes[index + 2])
+                {
+                    dst_ptr.add(out_len).write(value);
+                    out_len += 1;
+                    if value >= 0x80 {
+                        maybe_non_ascii = true;
+                    }
+                    index += 3;
+                } else {
+                    dst_ptr.add(out_len).write(byte);
+                    out_len += 1;
+                    index += 1;
+                }
+            }
+            decoded.set_len(out_len);
+        }
+        if !maybe_non_ascii {
+            // SAFETY: Input was pure ASCII and every decoded `%XX` byte was `< 0x80`.
+            return unsafe { String::from_utf8_unchecked(decoded) };
         }
         String::from_utf8(decoded).unwrap_or_else(|err: FromUtf8Error| {
             String::from_utf8_lossy(err.as_bytes()).into_owned()
