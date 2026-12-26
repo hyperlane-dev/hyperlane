@@ -1,8 +1,121 @@
 use super::*;
 
+/// Finds the next `#` or `\r` byte offset inside `bytes` using 16-byte SIMD (NEON/SSE2) with a scalar tail.
+///
+/// # Arguments
+///
+/// - `&[u8]` - UTF-8 source bytes to scan.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Relative offset of the first `#` or `\r` byte, or `None`.
+#[inline(always)]
+fn find_hash_or_cr(bytes: &[u8]) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut idx: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vhash: uint8x16_t = vdupq_n_u8(b'#');
+            let vcr: uint8x16_t = vdupq_n_u8(b'\r');
+            while idx + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                let hit: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vhash), vceqq_u8(chunk, vcr));
+                if vmaxvq_u8(hit) != 0 {
+                    let nibbles: u64 = vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    );
+                    return Some(idx + ((nibbles.trailing_zeros() as usize) >> 2));
+                }
+                idx += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vhash: __m128i = _mm_set1_epi8(b'#' as i8);
+            let vcr: __m128i = _mm_set1_epi8(b'\r' as i8);
+            while idx + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                let hit: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vhash), _mm_cmpeq_epi8(chunk, vcr));
+                let mask: i32 = _mm_movemask_epi8(hit);
+                if mask != 0 {
+                    return Some(idx + (mask.trailing_zeros() as usize));
+                }
+                idx += 16;
+            }
+        }
+    }
+    while idx < len {
+        let byte: u8 = bytes[idx];
+        if byte == b'#' || byte == b'\r' {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Finds the start offset of the line containing byte position `pos` and verifies only whitespace precedes `pos` on that line.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full source bytes.
+/// - `usize` - Offset of a candidate `#` byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Line start byte offset when only leading whitespace precedes `pos`, or `None`.
+#[inline(always)]
+fn leading_attr_line_start(bytes: &[u8], pos: usize) -> Option<usize> {
+    let mut cursor: usize = pos;
+    while cursor > 0 {
+        let prev: u8 = bytes[cursor - 1];
+        if prev == b'\n' {
+            return Some(cursor);
+        }
+        if prev != b' ' && prev != b'\t' {
+            return None;
+        }
+        cursor -= 1;
+    }
+    Some(0)
+}
+
+/// Finds the next `\n` byte offset starting at `start` (or `bytes.len()` when absent).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full source bytes.
+/// - `usize` - Starting scan offset.
+///
+/// # Returns
+///
+/// - `usize` - Offset of the `\n` byte or `bytes.len()`.
+#[inline(always)]
+fn find_line_end(bytes: &[u8], start: usize) -> usize {
+    let mut idx: usize = start;
+    let len: usize = bytes.len();
+    while idx < len {
+        if bytes[idx] == b'\n' {
+            return idx;
+        }
+        idx += 1;
+    }
+    len
+}
+
 /// Single-pass Hyperlane attribute formatter returning `Some((formatted, hits))` only when `source` changes.
 ///
-/// Allocates zero output bytes when `source` has no CRLF line endings and no attributes need normalization.
+/// Uses 16-byte SIMD scanning to skip clean code blocks and allocates zero output bytes when
+/// `source` has no CRLF line endings and no attributes need normalization.
 ///
 /// # Arguments
 ///
@@ -16,47 +129,69 @@ pub(crate) fn try_format_hyperlane_attributes_with_scratch(
     source: &str,
     scratch: &mut String,
 ) -> Option<(String, usize)> {
+    let bytes: &[u8] = source.as_bytes();
+    let len: usize = bytes.len();
     let mut hits: usize = 0;
     let mut out: Option<String> = None;
-    let mut offset: usize = 0;
-    for raw_line in source.split_inclusive('\n') {
-        let (no_nl, has_nl): (&str, bool) = match raw_line.strip_suffix('\n') {
-            Some(stripped) => (stripped, true),
-            None => (raw_line, false),
+    let mut copied_up_to: usize = 0;
+    let mut pos: usize = 0;
+    while pos < len {
+        let Some(rel) = find_hash_or_cr(&bytes[pos..]) else {
+            break;
         };
-        let (line, had_crlf): (&str, bool) = if has_nl {
-            match no_nl.strip_suffix('\r') {
-                Some(stripped) => (stripped, true),
-                None => (no_nl, false),
+        let hit_pos: usize = pos + rel;
+        let byte: u8 = bytes[hit_pos];
+        if byte == b'\r' {
+            if hit_pos + 1 < len && bytes[hit_pos + 1] == b'\n' {
+                let dst: &mut String =
+                    out.get_or_insert_with(|| String::with_capacity(source.len()));
+                dst.push_str(&source[copied_up_to..hit_pos]);
+                dst.push('\n');
+                copied_up_to = hit_pos + 2;
+                pos = hit_pos + 2;
+            } else {
+                pos = hit_pos + 1;
             }
-        } else {
-            (no_nl, false)
+            continue;
+        }
+        if hit_pos + 1 >= len || bytes[hit_pos + 1] != b'[' {
+            pos = hit_pos + 1;
+            continue;
+        }
+        let Some(line_start) = leading_attr_line_start(bytes, hit_pos) else {
+            pos = hit_pos + 2;
+            continue;
         };
+        let nl_pos: usize = find_line_end(bytes, hit_pos + 2);
+        let has_nl: bool = nl_pos < len;
+        let had_crlf: bool = has_nl && bytes[nl_pos - 1] == b'\r';
+        let content_end: usize = if had_crlf { nl_pos - 1 } else { nl_pos };
+        let next_pos: usize = if has_nl { nl_pos + 1 } else { len };
+        let line: &str = &source[line_start..content_end];
         if format_hyperlane_attr_line_into(line, scratch) {
             hits += 1;
-            let dst: &mut String = out.get_or_insert_with(|| {
-                let mut buf: String = String::with_capacity(source.len());
-                buf.push_str(&source[..offset]);
-                buf
-            });
+            let dst: &mut String = out.get_or_insert_with(|| String::with_capacity(source.len()));
+            dst.push_str(&source[copied_up_to..line_start]);
             dst.push_str(scratch.as_str());
             if has_nl {
                 dst.push('\n');
             }
+            copied_up_to = next_pos;
         } else if had_crlf {
-            let dst: &mut String = out.get_or_insert_with(|| {
-                let mut buf: String = String::with_capacity(source.len());
-                buf.push_str(&source[..offset]);
-                buf
-            });
-            dst.push_str(line);
+            let dst: &mut String = out.get_or_insert_with(|| String::with_capacity(source.len()));
+            dst.push_str(&source[copied_up_to..content_end]);
             dst.push('\n');
-        } else if let Some(dst) = out.as_mut() {
-            dst.push_str(raw_line);
+            copied_up_to = next_pos;
         }
-        offset += raw_line.len();
+        pos = next_pos;
     }
-    out.map(|formatted: String| (formatted, hits))
+    if let Some(mut dst) = out {
+        if copied_up_to < len {
+            dst.push_str(&source[copied_up_to..]);
+        }
+        return Some((dst, hits));
+    }
+    None
 }
 
 /// Normalizes single-line Hyperlane attributes in `source` while reusing `scratch` across lines.
@@ -88,14 +223,40 @@ pub(crate) fn format_hyperlane_attributes_with_scratch(
 ///
 /// - `bool` - `true` if formatting `source` would change its contents.
 pub(crate) fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut String) -> bool {
-    if source.contains(FMT_CRLF) {
-        return true;
-    }
-    for raw_line in source.split_inclusive('\n') {
-        let line: &str = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+    let bytes: &[u8] = source.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    while pos < len {
+        let Some(rel) = find_hash_or_cr(&bytes[pos..]) else {
+            break;
+        };
+        let hit_pos: usize = pos + rel;
+        let byte: u8 = bytes[hit_pos];
+        if byte == b'\r' {
+            if hit_pos + 1 < len && bytes[hit_pos + 1] == b'\n' {
+                return true;
+            }
+            pos = hit_pos + 1;
+            continue;
+        }
+        if hit_pos + 1 >= len || bytes[hit_pos + 1] != b'[' {
+            pos = hit_pos + 1;
+            continue;
+        }
+        let Some(line_start) = leading_attr_line_start(bytes, hit_pos) else {
+            pos = hit_pos + 2;
+            continue;
+        };
+        let nl_pos: usize = find_line_end(bytes, hit_pos + 2);
+        let has_nl: bool = nl_pos < len;
+        if has_nl && bytes[nl_pos - 1] == b'\r' {
+            return true;
+        }
+        let line: &str = &source[line_start..nl_pos];
         if format_hyperlane_attr_line_into(line, scratch) {
             return true;
         }
+        pos = if has_nl { nl_pos + 1 } else { len };
     }
     false
 }
@@ -186,9 +347,6 @@ pub(crate) fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Resul
 /// - `bool` - `true` when `line` is a recognized single-line Hyperlane attribute whose normalized text differs from `line`.
 fn format_hyperlane_attr_line_into(line: &str, scratch: &mut String) -> bool {
     let trimmed_start: &str = line.trim_start();
-    if !trimmed_start.starts_with("#[") {
-        return false;
-    }
     let trimmed: &str = trimmed_start.trim_end();
     if !trimmed.ends_with(']') {
         return false;

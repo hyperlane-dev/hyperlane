@@ -19,6 +19,12 @@ pub(crate) const FMT_ARG_CHECK: &str = "--check";
 /// Rust source file extension scanned for Hyperlane attribute formatting.
 pub(crate) const FMT_EXT_RS: &str = "rs";
 
+/// Minimum number of Rust source files required to fan out workspace attribute formatting across worker threads.
+pub(crate) const FMT_PARALLEL_MIN_FILES: usize = 16;
+
+/// Maximum worker threads spawned for parallel workspace attribute formatting.
+pub(crate) const FMT_MAX_WORKERS: usize = 8;
+
 /// Directories skipped during recursive Rust source traversal.
 pub(crate) const FMT_SKIP_DIRS: &[&str] = &[
     ".git",
@@ -125,6 +131,3 @@ pub(crate) const ERR_HYPERLANE_ATTR_CHECK_FAILED: &str =
 
 /// Error prefix returned when `cargo fmt` fails.
 pub(crate) const ERR_CARGO_FMT_FAILED: &str = "cargo fmt exited with non-zero status";
-
-/// CRLF line-ending sequence normalized to LF by Hyperlane attribute formatting.
-pub(crate) const FMT_CRLF: &str = "\r\n";

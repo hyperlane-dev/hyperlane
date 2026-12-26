@@ -85,11 +85,39 @@ pub(crate) const UNDERSCORE_U8: u8 = b'_';
 /// Hyphen byte allowed inside DNS host labels.
 pub(crate) const HYPHEN_U8: u8 = b'-';
 
-/// Forbidden ASCII bytes inside the fast-path URL path component.
-pub(crate) const FAST_URL_PATH_FORBIDDEN: &[u8] = b"\\\"<>`{}^";
+/// 256-entry lookup table marking valid ASCII bytes inside the fast-path URL path component.
+pub(crate) const FAST_URL_PATH_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut idx: usize = 0x21;
+    while idx <= 0x7e {
+        let byte: u8 = idx as u8;
+        table[idx] = byte != b'\\'
+            && byte != b'"'
+            && byte != b'<'
+            && byte != b'>'
+            && byte != b'`'
+            && byte != b'{'
+            && byte != b'}'
+            && byte != b'^';
+        idx += 1;
+    }
+    table
+};
 
-/// Forbidden ASCII bytes inside the fast-path URL query component.
-pub(crate) const FAST_URL_QUERY_FORBIDDEN: &[u8] = b"\"<>`";
+/// 256-entry lookup table marking valid ASCII bytes inside the fast-path URL query component.
+pub(crate) const FAST_URL_QUERY_LUT: [bool; 256] = {
+    let mut table: [bool; 256] = [false; 256];
+    let mut idx: usize = 0x21;
+    while idx <= 0x7e {
+        let byte: u8 = idx as u8;
+        table[idx] = byte != b'"' && byte != b'<' && byte != b'>' && byte != b'`';
+        idx += 1;
+    }
+    table
+};
+
+/// Upper bound on speculative HTTP/2 response body preallocation derived from `Content-Length` (1 MiB).
+pub(crate) const H2_MAX_PREALLOC_BODY_BYTES: usize = 1024 * 1024;
 
 /// IDNA punycode label prefix requiring full WHATWG URL host validation.
 pub(crate) const PUNYCODE_PREFIX: &str = "xn--";

@@ -442,4 +442,9 @@ fn multipart_and_form_edge_cases_cover_all_branches() {
         long_form.get("ends_plus"),
         Some(&"0123456789abcdef ".to_string())
     );
+    let non_ascii_form: HashMapXxHash3_64<String, String> =
+        MultipartFormData::parse_url_encoded(b"name=caf\xc3\xa9&&=drop&bare&k=v");
+    assert_eq!(non_ascii_form.get("name"), Some(&"café".to_string()));
+    assert_eq!(non_ascii_form.get("bare"), Some(&String::new()));
+    assert_eq!(non_ascii_form.get("k"), Some(&"v".to_string()));
 }

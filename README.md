@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 58 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 59 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 58 Opt-In Zero-Overhe
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 58 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 59 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["58 Opt-In Plugins\nAuth · Bot Guard · Bulkhead · Cache · Chaos · Content Negotiation · CORS · CSRF · Dedup · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Load Shed · OpenAPI · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Shadow · Signing · Validation · WAF ..."]
+    App --> Plugins["59 Opt-In Plugins\nAuth · Bot Guard · Bulkhead · Cache · Chaos · Content Negotiation · CORS · CSRF · Dedup · Early Hints · Feature Flags · Gateway · GeoIP · GraphQL · gRPC · Header Transform · Load Shed · OpenAPI · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Shadow · Signing · Validation · WAF ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -155,7 +155,7 @@ All 65 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (58)
+### Opt-In Plugin Ecosystem (59)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -184,6 +184,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-geoip`](./plugin/geoip/README.md)                             | `plugin/geoip/`               | Zero-alloc DIR-16 IPv4/IPv6 CIDR GeoIP & ASN policy/enrichment engine, 88-byte L1 country bitset & frozen `451`/`403`      |
 | [`hyperlane-plugin-graphql`](./plugin/graphql/README.md)                         | `plugin/graphql/`             | Zero-external-parser GraphQL over HTTP (`POST`/`GET`), depth/complexity DoS caps, `XxHash3_64` resolver registry           |
 | [`hyperlane-plugin-grpc`](./plugin/grpc/README.md)                               | `plugin/grpc/`                | gRPC over HTTP/2 5-byte framing, bounded compression, status codes `0..=16`, `grpc-timeout`                                |
+| [`hyperlane-plugin-header-transform`](./plugin/header_transform/README.md)       | `plugin/header_transform/`    | Zero-alloc request/response header transformation, normalization & redaction, `O(1)` scoping, SIMD validation & telemetry  |
 | [`hyperlane-plugin-health`](./plugin/health/README.md)                           | `plugin/health/`              | `/healthz`, `/livez`, `/readyz` concurrent async probes, snapshot TTL cache, lock-free drain flag                          |
 | [`hyperlane-plugin-idempotency`](./plugin/idempotency/README.md)                 | `plugin/idempotency/`         | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint, 64-shard replay store & in-flight lock                |
 | [`hyperlane-plugin-ip-filter`](./plugin/ip_filter/README.md)                     | `plugin/ip_filter/`           | Trusted-proxy right-to-left real IP extraction, `/8` radix IPv4/IPv6 CIDR allow/denylist & prebuilt `403`                  |
@@ -231,7 +232,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 58 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 59 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

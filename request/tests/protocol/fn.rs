@@ -3831,3 +3831,105 @@ async fn test_round9_parse_url_fast_and_h2_static_request_headers() {
     });
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_interim_plus_complete_chunked_and_h2_content_length_multi_frame() {
+    let sync_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sync_addr: SocketAddr = sync_listener.local_addr().unwrap();
+    let sync_srv: JoinHandle<()> = spawn(async move {
+        let (mut stream, _): (net::TcpStream, SocketAddr) = sync_listener.accept().await.unwrap();
+        let mut buf: [u8; 512] = [0u8; 512];
+        let _: usize = stream.read(&mut buf).await.unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let sync_url: String = format!("http://{sync_addr}/interim-chunked");
+    let sync_client: thread::JoinHandle<HttpResponse> = thread::spawn(move || {
+        let mut sync_req: HttpRequest = RequestBuilder::new().get(sync_url).timeout(2000).build();
+        sync_req.send().unwrap()
+    });
+    let sync_resp: HttpResponse = sync_client.join().unwrap();
+    assert_eq!(sync_resp.bytes(), b"hello");
+    sync_srv.await.unwrap();
+
+    let trail_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trail_addr: SocketAddr = trail_listener.local_addr().unwrap();
+    let trail_srv: JoinHandle<()> = spawn(async move {
+        let (mut stream, _): (net::TcpStream, SocketAddr) = trail_listener.accept().await.unwrap();
+        let mut buf: [u8; 512] = [0u8; 512];
+        let _: usize = stream.read(&mut buf).await.unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\nEXTRA",
+            )
+            .await
+            .unwrap();
+    });
+    let trail_url: String = format!("http://{trail_addr}/trail-chunked");
+    let trail_client: thread::JoinHandle<HttpResponse> = thread::spawn(move || {
+        let mut trail_req: HttpRequest = RequestBuilder::new().get(trail_url).timeout(2000).build();
+        trail_req.send().unwrap()
+    });
+    let trail_resp: HttpResponse = trail_client.join().unwrap();
+    assert_eq!(trail_resp.bytes(), b"hello");
+    trail_srv.await.unwrap();
+
+    let async_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let async_addr: SocketAddr = async_listener.local_addr().unwrap();
+    let async_srv: JoinHandle<()> = spawn(async move {
+        let (mut stream, _): (net::TcpStream, SocketAddr) = async_listener.accept().await.unwrap();
+        let mut buf: [u8; 512] = [0u8; 512];
+        let _: usize = stream.read(&mut buf).await.unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let mut async_req: HttpRequest = RequestBuilder::new()
+        .get(format!("http://{async_addr}/interim-chunked"))
+        .timeout(2000)
+        .build();
+    let async_resp: HttpResponse = async_req.send_async().await.unwrap();
+    assert_eq!(async_resp.bytes(), b"world");
+    async_srv.await.unwrap();
+
+    let h2_listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr: SocketAddr = h2_listener.local_addr().unwrap();
+    let h2_srv: JoinHandle<()> = spawn(async move {
+        let (tcp, _): (net::TcpStream, SocketAddr) = h2_listener.accept().await.unwrap();
+        let mut conn: Connection<net::TcpStream, Bytes> = h2::server::handshake(tcp).await.unwrap();
+        if let Some(Ok((_req, mut respond))) = conn.accept().await {
+            let mut resp: Response<()> = Response::new(());
+            resp.headers_mut().insert(
+                HeaderName::from_static(CONTENT_LENGTH),
+                HeaderValue::from_static("10"),
+            );
+            let mut send: SendStream<Bytes> = respond.send_response(resp, false).unwrap();
+            send.send_data(Bytes::from_static(b"hello"), false).unwrap();
+            send.send_data(Bytes::from_static(b"world"), true).unwrap();
+        }
+        while conn.accept().await.is_some() {}
+    });
+    let mut h2_req: HttpRequest = RequestBuilder::new()
+        .get(format!("http://{h2_addr}/multi-frame"))
+        .http2_only()
+        .timeout(2000)
+        .build();
+    let h2_resp: HttpResponse = h2_req.send_async().await.unwrap();
+    assert_eq!(h2_resp.bytes(), b"helloworld");
+    remove_h2_sender(PoolLookup {
+        is_https: false,
+        host: "127.0.0.1",
+        port: h2_addr.port(),
+        proxy: None,
+        root_fp: 0,
+        sync_timeout_ms: 0,
+    });
+    h2_srv.abort();
+}

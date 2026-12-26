@@ -119,11 +119,22 @@ impl Compress {
     where
         H: AsRef<str>,
     {
+        let raw: &str = header.as_ref();
+        match raw {
+            ACCEPT_ENCODING_FAST_GZIP_DEFLATE_BR_ZSTD
+            | ACCEPT_ENCODING_FAST_GZIP_DEFLATE_BR
+            | ACCEPT_ENCODING_FAST_BR_GZIP_DEFLATE
+            | CONTENT_ENCODING_BROTLI => return Some(Self::Br),
+            ACCEPT_ENCODING_FAST_GZIP_DEFLATE | CONTENT_ENCODING_GZIP => return Some(Self::Gzip),
+            CONTENT_ENCODING_DEFLATE => return Some(Self::Deflate),
+            EMPTY_STR => return None,
+            _ => {}
+        }
         let mut brotli: Option<u16> = None;
         let mut gzip: Option<u16> = None;
         let mut deflate: Option<u16> = None;
         let mut wildcard: Option<u16> = None;
-        for item in header.as_ref().split(ACCEPT_ENCODING_SEPARATOR) {
+        for item in raw.split(ACCEPT_ENCODING_SEPARATOR) {
             let Some((coding, quality)) = Self::split_accept_item(item) else {
                 continue;
             };

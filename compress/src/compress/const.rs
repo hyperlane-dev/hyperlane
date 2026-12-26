@@ -51,3 +51,15 @@ pub(crate) const QVALUE_DIGIT_ONE: u8 = b'1';
 
 /// ASCII decimal point `'.'` byte used when parsing RFC 9110 `Accept-Encoding` quality values.
 pub(crate) const QVALUE_DECIMAL_POINT: u8 = b'.';
+
+/// Common browser `Accept-Encoding` header listing gzip, deflate, brotli, and zstd.
+pub(crate) const ACCEPT_ENCODING_FAST_GZIP_DEFLATE_BR_ZSTD: &str = "gzip, deflate, br, zstd";
+
+/// Common browser `Accept-Encoding` header listing gzip, deflate, and brotli.
+pub(crate) const ACCEPT_ENCODING_FAST_GZIP_DEFLATE_BR: &str = "gzip, deflate, br";
+
+/// Common client `Accept-Encoding` header listing brotli, gzip, and deflate.
+pub(crate) const ACCEPT_ENCODING_FAST_BR_GZIP_DEFLATE: &str = "br, gzip, deflate";
+
+/// Common legacy `Accept-Encoding` header listing gzip and deflate.
+pub(crate) const ACCEPT_ENCODING_FAST_GZIP_DEFLATE: &str = "gzip, deflate";

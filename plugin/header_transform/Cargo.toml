@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-header-transform"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path enterprise request and response header transformation, normalization, and redaction middleware for Hyperlane with pre-compiled Set/Add/SetIfMissing/Remove/RemovePrefix/Rename/Redact rule sets, O(1) route/method/status bitmask scoping, 16-byte NEON/SSE2 RFC 9110 header validation, zero-future synchronous fast paths, Active/Monitor modes, and 32-stripe cache-line-aligned atomic telemetry."""
+keywords = ["http", "headers", "middleware", "redaction", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }
