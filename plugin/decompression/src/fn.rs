@@ -1,0 +1,963 @@
+use super::*;
+
+/// Validates an HTTP header name using 16-byte NEON/SSE2 fast scanning with an RFC 9110 `tchar` fallback.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate header name.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `name` is non-empty and every byte is a valid RFC 9110 `tchar`.
+#[inline(always)]
+pub(crate) fn is_valid_header_name_simd(name: &str) -> bool {
+    let bytes: &[u8] = name.as_bytes();
+    let len: usize = bytes.len();
+    if len == 0 {
+        return false;
+    }
+    let mut pos: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: uint8x16_t = vdupq_n_u8(b'a');
+            let vlz: uint8x16_t = vdupq_n_u8(b'z');
+            let vua: uint8x16_t = vdupq_n_u8(b'A');
+            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
+            let v0: uint8x16_t = vdupq_n_u8(b'0');
+            let v9: uint8x16_t = vdupq_n_u8(b'9');
+            let vdash: uint8x16_t = vdupq_n_u8(b'-');
+            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            while pos + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
+                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
+                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
+                let is_punct: uint8x16_t =
+                    vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
+                let ok: uint8x16_t =
+                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
+                if vminvq_u8(ok) == 0 {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let vla: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let vlz: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let vua: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let vuz: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v0: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
+            while pos + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let is_lower: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
+                let is_upper: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, vua), _mm_cmplt_epi8(chunk, vuz));
+                let is_digit: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v0), _mm_cmplt_epi8(chunk, v9));
+                let is_punct: __m128i =
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, vdash), _mm_cmpeq_epi8(chunk, vunder));
+                let ok: __m128i = _mm_or_si128(
+                    _mm_or_si128(is_lower, is_upper),
+                    _mm_or_si128(is_digit, is_punct),
+                );
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    while pos < len {
+        if !TCHAR_TABLE[bytes[pos] as usize] {
+            return false;
+        }
+        pos += 1;
+    }
+    true
+}
+
+/// Validates an HTTP header value using an 8-byte SWAR scan over printable ASCII plus a scalar tail.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Header value byte slice.
+///
+/// # Returns
+///
+/// - `bool` - `true` when no forbidden control bytes (`NUL`, `CR`, `LF`, `DEL`, or non-HTAB CTL) appear.
+#[inline(always)]
+pub(crate) fn is_valid_header_value_swar(bytes: &[u8]) -> bool {
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    while pos + 8 <= len {
+        let word: u64 = u64::from_ne_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        let mut bad_mask: u64 = word & SWAR_HIGH_BITS;
+        bad_mask |= word.wrapping_sub(SWAR_SPACES) & !word & SWAR_HIGH_BITS;
+        let xored_del: u64 = word ^ SWAR_DEL;
+        bad_mask |= xored_del.wrapping_sub(SWAR_LO_ONES) & !xored_del & SWAR_HIGH_BITS;
+        if bad_mask != 0 {
+            break;
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let byte: u8 = bytes[pos];
+        if (byte < 0x20 && byte != b'\t') || byte == 0x7f {
+            return false;
+        }
+        pos += 1;
+    }
+    true
+}
+
+/// Validates an HTTP header value using 16-byte NEON/SSE2 fast scanning with an 8-byte SWAR fallback.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when no forbidden control bytes appear.
+#[inline(always)]
+pub(crate) fn is_valid_header_value_simd(value: &str) -> bool {
+    let bytes: &[u8] = value.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+        unsafe {
+            let vspace: uint8x16_t = vdupq_n_u8(0x20);
+            let vtilde: uint8x16_t = vdupq_n_u8(0x7e);
+            let vtab: uint8x16_t = vdupq_n_u8(b'\t');
+            while pos + 16 <= len {
+                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let is_print: uint8x16_t =
+                    vandq_u8(vcgeq_u8(chunk, vspace), vcleq_u8(chunk, vtilde));
+                let ok: uint8x16_t = vorrq_u8(is_print, vceqq_u8(chunk, vtab));
+                if vminvq_u8(ok) == 0 {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+        unsafe {
+            let v1f: __m128i = _mm_set1_epi8(0x1f);
+            let v7f: __m128i = _mm_set1_epi8(0x7f);
+            let vtab: __m128i = _mm_set1_epi8(b'\t' as i8);
+            while pos + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
+                let is_print: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v1f), _mm_cmplt_epi8(chunk, v7f));
+                let ok: __m128i = _mm_or_si128(is_print, _mm_cmpeq_epi8(chunk, vtab));
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    break;
+                }
+                pos += 16;
+            }
+        }
+    }
+    is_valid_header_value_swar(&bytes[pos..])
+}
+
+/// Validates a configured route path or prefix at compile time.
+///
+/// # Arguments
+///
+/// - `&str` - Candidate path or prefix.
+///
+/// # Returns
+///
+/// - `bool` - `true` when starting with `/` and containing no control bytes or whitespace.
+pub(crate) fn is_valid_path(path: &str) -> bool {
+    path.starts_with('/') && path.bytes().all(|byte: u8| byte > 0x20 && byte < 0x7f)
+}
+
+/// Normalizes a configured path prefix by trimming redundant trailing slashes (keeping `"/"`).
+///
+/// # Arguments
+///
+/// - `&str` - Validated path prefix.
+///
+/// # Returns
+///
+/// - `String` - Normalized prefix string.
+pub(crate) fn normalize_prefix(prefix: &str) -> String {
+    let trimmed: &str = prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Matches a request `path` against a normalized segment-bounded `prefix` without allocations.
+///
+/// # Arguments
+///
+/// - `&str` - Incoming request path.
+/// - `&str` - Normalized path prefix.
+///
+/// # Returns
+///
+/// - `bool` - `true` when `path` equals `prefix`, `prefix` is `"/"`, or the next byte is `'/'`.
+#[inline(always)]
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    let path_bytes: &[u8] = path.as_bytes();
+    let pref_bytes: &[u8] = prefix.as_bytes();
+    if path_bytes.len() < pref_bytes.len() {
+        return false;
+    }
+    if &path_bytes[..pref_bytes.len()] != pref_bytes {
+        return false;
+    }
+    path_bytes.len() == pref_bytes.len() || path_bytes[pref_bytes.len()] == b'/'
+}
+
+/// Maps an HTTP [`Method`] to its single-bit flag in `allowed_methods`.
+///
+/// # Arguments
+///
+/// - `&Method` - Request HTTP method.
+///
+/// # Returns
+///
+/// - `u16` - Single-bit flag for `method`.
+#[inline(always)]
+pub(crate) fn method_to_bit(method: &Method) -> u16 {
+    match method {
+        Method::Get => METHOD_BIT_GET,
+        Method::Head => METHOD_BIT_HEAD,
+        Method::Post => METHOD_BIT_POST,
+        Method::Put => METHOD_BIT_PUT,
+        Method::Delete => METHOD_BIT_DELETE,
+        Method::Patch => METHOD_BIT_PATCH,
+        Method::Options => METHOD_BIT_OPTIONS,
+        Method::Connect => METHOD_BIT_CONNECT,
+        Method::Trace => METHOD_BIT_TRACE,
+        Method::Unknown(_) => METHOD_BIT_OTHER,
+    }
+}
+
+/// Validates and compiles a list of segment-bounded path prefixes.
+///
+/// # Arguments
+///
+/// - `&[String]` - Candidate path prefixes.
+///
+/// # Returns
+///
+/// - `Result<Box<[String]>, DecompressionError>` - Normalized prefixes or `InvalidPath`.
+pub(crate) fn compile_prefixes(prefixes: &[String]) -> Result<Box<[String]>, DecompressionError> {
+    let mut out: Vec<String> = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        if !is_valid_path(prefix) {
+            return Err(DecompressionError::InvalidPath(prefix.clone()));
+        }
+        out.push(normalize_prefix(prefix));
+    }
+    Ok(out.into_boxed_slice())
+}
+
+/// Validates and compiles exact excluded paths into a small linear table or `XxHash3_64` hash set.
+///
+/// # Arguments
+///
+/// - `&[String]` - Candidate exact excluded paths.
+///
+/// # Returns
+///
+/// - `Result<CompiledExcludePaths, DecompressionError>` - Compiled exclusion structures or `InvalidPath`.
+pub(crate) fn compile_exclude_paths(
+    paths: &[String],
+) -> Result<CompiledExcludePaths, DecompressionError> {
+    for path in paths {
+        if !is_valid_path(path) {
+            return Err(DecompressionError::InvalidPath(path.clone()));
+        }
+    }
+    if paths.len() <= EXCLUDE_SET_THRESHOLD {
+        Ok((paths.to_vec().into_boxed_slice(), None))
+    } else {
+        let mut set: HashSetXxHash3_64<String> = HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+        set.reserve(paths.len());
+        for path in paths {
+            let _: bool = set.insert(path.clone());
+        }
+        Ok((Vec::new().into_boxed_slice(), Some(set)))
+    }
+}
+
+/// Formats `value` into decimal ASCII inside `buf` without heap allocation.
+///
+/// # Arguments
+///
+/// - `usize` - Unsigned integer to format.
+/// - `&mut [u8; USIZE_STACK_BUF_LEN]` - Stack output buffer.
+///
+/// # Returns
+///
+/// - `&str` - Decimal ASCII slice inside `buf`.
+#[inline(always)]
+pub(crate) fn format_usize_stack(value: usize, buf: &mut [u8; USIZE_STACK_BUF_LEN]) -> &str {
+    let mut rem: usize = value;
+    let mut pos: usize = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        if rem == 0 {
+            break;
+        }
+    }
+    from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+/// Maps a [`DecompressionRejectReason`] to its HTTP status code.
+///
+/// # Arguments
+///
+/// - `DecompressionRejectReason` - Rejection classification.
+///
+/// # Returns
+///
+/// - `HttpStatus` - Equivalent Hyperlane HTTP status code.
+#[inline(always)]
+pub(crate) fn reject_http_status(reason: DecompressionRejectReason) -> HttpStatus {
+    match reason {
+        DecompressionRejectReason::ZipBomb => HttpStatus::PayloadTooLarge,
+        DecompressionRejectReason::UnsupportedEncoding => HttpStatus::UnsupportedMediaType,
+        DecompressionRejectReason::CorruptPayload => HttpStatus::BadRequest,
+    }
+}
+
+/// Maps a [`DecompressionRejectReason`] to its frozen HTTP/1.1 status line.
+///
+/// # Arguments
+///
+/// - `DecompressionRejectReason` - Rejection classification.
+///
+/// # Returns
+///
+/// - `&'static str` - Pre-formatted HTTP/1.1 status line including CRLF.
+#[inline(always)]
+pub(crate) fn reject_status_line(reason: DecompressionRejectReason) -> &'static str {
+    match reason {
+        DecompressionRejectReason::ZipBomb => WIRE_STATUS_413,
+        DecompressionRejectReason::UnsupportedEncoding => WIRE_STATUS_415,
+        DecompressionRejectReason::CorruptPayload => WIRE_STATUS_400,
+    }
+}
+
+/// Maps a [`DecompressionRejectReason`] to its diagnostic header label.
+///
+/// # Arguments
+///
+/// - `DecompressionRejectReason` - Rejection classification.
+///
+/// # Returns
+///
+/// - `&'static str` - Lowercase ASCII rejection label.
+#[inline(always)]
+pub(crate) fn reject_label(reason: DecompressionRejectReason) -> &'static str {
+    match reason {
+        DecompressionRejectReason::ZipBomb => REJECT_LABEL_ZIP_BOMB,
+        DecompressionRejectReason::UnsupportedEncoding => REJECT_LABEL_UNSUPPORTED,
+        DecompressionRejectReason::CorruptPayload => REJECT_LABEL_CORRUPT,
+    }
+}
+
+/// Builds a frozen HTTP/1.1 rejection wire response (full or `HEAD`-only) once at compile time.
+///
+/// # Arguments
+///
+/// - `DecompressionRejectReason` - Rejection reason selecting the status line and label.
+/// - `&str` - Validated `Content-Type` header value.
+/// - `&[u8]` - Response body bytes.
+/// - `&str` - Optional diagnostic header name (empty omits header).
+/// - `bool` - Whether to omit body bytes for `HEAD` responses while preserving `Content-Length`.
+///
+/// # Returns
+///
+/// - `Box<[u8]>` - Immutable pre-serialized HTTP/1.1 wire bytes.
+pub(crate) fn build_frozen_reject_wire(
+    reason: DecompressionRejectReason,
+    content_type: &str,
+    body: &[u8],
+    diagnostic_header: &str,
+    head_only: bool,
+) -> Box<[u8]> {
+    let status_line: &str = reject_status_line(reason);
+    let mut len_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
+    let len_str: &str = format_usize_stack(body.len(), &mut len_buf);
+    let mut wire: Vec<u8> = Vec::with_capacity(
+        status_line.len() + content_type.len() + len_str.len() + body.len() + 64,
+    );
+    wire.extend_from_slice(status_line.as_bytes());
+    wire.extend_from_slice(WIRE_CONTENT_TYPE_PREFIX.as_bytes());
+    wire.extend_from_slice(content_type.as_bytes());
+    wire.extend_from_slice(WIRE_CRLF.as_bytes());
+    wire.extend_from_slice(WIRE_CONTENT_LENGTH_PREFIX.as_bytes());
+    wire.extend_from_slice(len_str.as_bytes());
+    wire.extend_from_slice(WIRE_CRLF.as_bytes());
+    if !diagnostic_header.is_empty() {
+        wire.extend_from_slice(diagnostic_header.as_bytes());
+        wire.extend_from_slice(WIRE_COLON_SPACE.as_bytes());
+        wire.extend_from_slice(reject_label(reason).as_bytes());
+        wire.extend_from_slice(WIRE_CRLF.as_bytes());
+    }
+    wire.extend_from_slice(WIRE_CRLF.as_bytes());
+    if !head_only {
+        wire.extend_from_slice(body);
+    }
+    wire.into_boxed_slice()
+}
+
+/// Computes the effective decompressed byte ceiling from absolute and expansion-ratio caps.
+///
+/// # Arguments
+///
+/// - `usize` - Original compressed body length in bytes.
+/// - `usize` - Hard maximum decompressed body size in bytes.
+/// - `u32` - Maximum allowed expansion ratio (`0` disables ratio capping).
+/// - `usize` - Minimum output bytes exempt from ratio capping.
+///
+/// # Returns
+///
+/// - `usize` - Effective maximum allowed decompressed bytes.
+#[inline(always)]
+pub(crate) fn compute_effective_limit(
+    compressed_len: usize,
+    max_decompressed_bytes: usize,
+    max_expansion_ratio: u32,
+    ratio_exempt_bytes: usize,
+) -> usize {
+    if max_expansion_ratio == 0 {
+        return max_decompressed_bytes;
+    }
+    let ratio_cap: usize = compressed_len
+        .saturating_mul(max_expansion_ratio as usize)
+        .max(ratio_exempt_bytes);
+    max_decompressed_bytes.min(ratio_cap)
+}
+
+/// Parses a single trimmed `Content-Encoding` token into its [`DecompressionEncoding`].
+///
+/// # Arguments
+///
+/// - `&str` - Trimmed encoding token.
+/// - `(bool, bool, bool, bool)` - Enabled flags `(gzip, deflate, brotli, zstd)`.
+///
+/// # Returns
+///
+/// - `Result<Option<DecompressionEncoding>, DecompressionRejectReason>` - `Ok(None)` for `identity`, `Ok(Some(enc))` for enabled codecs, or `Err(UnsupportedEncoding)`.
+#[inline(always)]
+pub(crate) fn parse_encoding_token(
+    token: &str,
+    enabled: (bool, bool, bool, bool),
+) -> Result<Option<DecompressionEncoding>, DecompressionRejectReason> {
+    let (allow_gzip, allow_deflate, allow_brotli, allow_zstd): (bool, bool, bool, bool) = enabled;
+    if token.eq_ignore_ascii_case(ENCODING_IDENTITY) {
+        return Ok(None);
+    }
+    if token.eq_ignore_ascii_case(ENCODING_GZIP) || token.eq_ignore_ascii_case(ENCODING_X_GZIP) {
+        return if allow_gzip {
+            Ok(Some(DecompressionEncoding::Gzip))
+        } else {
+            Err(DecompressionRejectReason::UnsupportedEncoding)
+        };
+    }
+    if token.eq_ignore_ascii_case(ENCODING_DEFLATE) {
+        return if allow_deflate {
+            Ok(Some(DecompressionEncoding::Deflate))
+        } else {
+            Err(DecompressionRejectReason::UnsupportedEncoding)
+        };
+    }
+    if token.eq_ignore_ascii_case(ENCODING_BROTLI) {
+        return if allow_brotli {
+            Ok(Some(DecompressionEncoding::Brotli))
+        } else {
+            Err(DecompressionRejectReason::UnsupportedEncoding)
+        };
+    }
+    if token.eq_ignore_ascii_case(ENCODING_ZSTD) {
+        return if allow_zstd {
+            Ok(Some(DecompressionEncoding::Zstd))
+        } else {
+            Err(DecompressionRejectReason::UnsupportedEncoding)
+        };
+    }
+    Err(DecompressionRejectReason::UnsupportedEncoding)
+}
+
+/// Parses and validates all `Content-Encoding` header entries into a stack-allocated [`EncodingChain`].
+///
+/// # Arguments
+///
+/// - `&RequestHeaders` - Incoming request headers.
+/// - `usize` - Configured maximum chain depth (`1..=8`).
+/// - `(bool, bool, bool, bool)` - Enabled flags `(gzip, deflate, brotli, zstd)`.
+///
+/// # Returns
+///
+/// - `Result<EncodingChain, DecompressionRejectReason>` - Decoded chain and count, or rejection reason.
+pub(crate) fn parse_content_encoding_chain(
+    headers: &RequestHeaders,
+    max_chain_depth: usize,
+    enabled: (bool, bool, bool, bool),
+) -> Result<EncodingChain, DecompressionRejectReason> {
+    let mut chain: [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH] =
+        [None; MAX_ALLOWED_CHAIN_DEPTH];
+    let mut depth: usize = 0;
+    for (name, values) in headers.iter() {
+        if !name.eq_ignore_ascii_case(CONTENT_ENCODING) {
+            continue;
+        }
+        for raw in values.iter() {
+            if !is_valid_header_value_simd(raw) {
+                return Err(DecompressionRejectReason::CorruptPayload);
+            }
+            for part in raw.split(',') {
+                let token: &str = part.trim_ascii();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some(encoding) = parse_encoding_token(token, enabled)? {
+                    if depth >= max_chain_depth {
+                        return Err(DecompressionRejectReason::ZipBomb);
+                    }
+                    chain[depth] = Some(encoding);
+                    depth += 1;
+                }
+            }
+        }
+    }
+    Ok((chain, depth))
+}
+
+/// Streams bytes from `reader` in bounded chunks, aborting immediately if output exceeds `limit`.
+///
+/// # Arguments
+///
+/// - `&mut R` - Streaming decompressor implementing [`Read`].
+/// - `usize` - Hard output byte ceiling.
+///
+/// # Returns
+///
+/// - `Result<Vec<u8>, DecompressionRejectReason>` - Decompressed bytes or `ZipBomb` / `CorruptPayload`.
+pub(crate) fn read_bounded_stream<R>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Vec<u8>, DecompressionRejectReason>
+where
+    R: Read,
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk: [u8; DECODE_CHUNK_BYTES] = [0u8; DECODE_CHUNK_BYTES];
+    loop {
+        let read_bytes: usize = reader
+            .read(&mut chunk)
+            .map_err(|_: io::Error| DecompressionRejectReason::CorruptPayload)?;
+        if read_bytes == 0 {
+            return Ok(out);
+        }
+        if read_bytes > limit.saturating_sub(out.len()) {
+            return Err(DecompressionRejectReason::ZipBomb);
+        }
+        out.extend_from_slice(&chunk[..read_bytes]);
+    }
+}
+
+/// Decompresses an RFC 1952 `gzip` payload with streaming byte-ceiling enforcement.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Gzip-compressed input bytes.
+/// - `usize` - Maximum allowed output bytes.
+///
+/// # Returns
+///
+/// - `Result<Vec<u8>, DecompressionRejectReason>` - Decompressed bytes or rejection reason.
+pub(crate) fn decompress_gzip(
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, DecompressionRejectReason> {
+    let mut decoder: GzDecoder<&[u8]> = GzDecoder::new(input);
+    read_bounded_stream(&mut decoder, limit)
+}
+
+/// Decompresses an HTTP `deflate` payload (zlib-wrapped per RFC 9110 §8.4.2 with raw deflate fallback).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Deflate-compressed input bytes.
+/// - `usize` - Maximum allowed output bytes.
+///
+/// # Returns
+///
+/// - `Result<Vec<u8>, DecompressionRejectReason>` - Decompressed bytes or rejection reason.
+pub(crate) fn decompress_deflate(
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, DecompressionRejectReason> {
+    let mut zlib_decoder: ZlibDecoder<&[u8]> = ZlibDecoder::new(input);
+    match read_bounded_stream(&mut zlib_decoder, limit) {
+        Ok(out) => Ok(out),
+        Err(DecompressionRejectReason::ZipBomb) => Err(DecompressionRejectReason::ZipBomb),
+        Err(_) => {
+            let mut raw_decoder: DeflateDecoder<&[u8]> = DeflateDecoder::new(input);
+            read_bounded_stream(&mut raw_decoder, limit)
+        }
+    }
+}
+
+/// Decompresses an RFC 7932 Brotli (`br`) payload with streaming byte-ceiling enforcement.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Brotli-compressed input bytes.
+/// - `usize` - Maximum allowed output bytes.
+///
+/// # Returns
+///
+/// - `Result<Vec<u8>, DecompressionRejectReason>` - Decompressed bytes or rejection reason.
+pub(crate) fn decompress_brotli(
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, DecompressionRejectReason> {
+    let mut decoder: Decompressor<&[u8]> = Decompressor::new(input, BROTLI_DECODE_BUFFER_SIZE);
+    read_bounded_stream(&mut decoder, limit)
+}
+
+/// Reads a little-endian `u32` from `input` at `*pos` and advances `*pos` by 4 bytes.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `&mut usize` - Read cursor.
+///
+/// # Returns
+///
+/// - `Result<u32, DecompressionRejectReason>` - Decoded `u32` or `CorruptPayload` on truncation.
+#[inline(always)]
+pub(crate) fn read_le_u32(input: &[u8], pos: &mut usize) -> Result<u32, DecompressionRejectReason> {
+    let end: usize = pos
+        .checked_add(4)
+        .ok_or(DecompressionRejectReason::CorruptPayload)?;
+    let slice: &[u8] = input
+        .get(*pos..end)
+        .ok_or(DecompressionRejectReason::CorruptPayload)?;
+    *pos = end;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Parses an RFC 8878 Zstandard `Frame_Content_Size` field based on descriptor flags.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `&mut usize` - Read cursor positioned at the FCS field.
+/// - `u8` - 2-bit `FCS_Field_Size` flag from the frame header descriptor.
+/// - `bool` - `Single_Segment_Flag` from the frame header descriptor.
+///
+/// # Returns
+///
+/// - `Result<Option<u64>, DecompressionRejectReason>` - Declared frame content size, `None`, or `CorruptPayload`.
+pub(crate) fn parse_zstd_fcs(
+    input: &[u8],
+    pos: &mut usize,
+    fcs_flag: u8,
+    single_segment: bool,
+) -> Result<Option<u64>, DecompressionRejectReason> {
+    match fcs_flag {
+        0 => {
+            if !single_segment {
+                return Ok(None);
+            }
+            let byte: u8 = *input
+                .get(*pos)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            *pos += 1;
+            Ok(Some(u64::from(byte)))
+        }
+        1 => {
+            let end: usize = pos
+                .checked_add(2)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            let slice: &[u8] = input
+                .get(*pos..end)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            *pos = end;
+            Ok(Some(
+                u64::from(u16::from_le_bytes([slice[0], slice[1]])) + 256,
+            ))
+        }
+        2 => {
+            let val: u32 = read_le_u32(input, pos)?;
+            Ok(Some(u64::from(val)))
+        }
+        _ => {
+            let end: usize = pos
+                .checked_add(8)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            let slice: &[u8] = input
+                .get(*pos..end)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            *pos = end;
+            Ok(Some(u64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ])))
+        }
+    }
+}
+
+/// Decompresses an RFC 8878 Zstandard (`zstd`) payload (skippable, raw, and RLE frames) with
+/// pre-allocation `Frame_Content_Size` zip-bomb rejection and `XXH64` content checksum verification.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Zstandard frame stream bytes.
+/// - `usize` - Maximum allowed decompressed output bytes.
+///
+/// # Returns
+///
+/// - `Result<Vec<u8>, DecompressionRejectReason>` - Decompressed bytes or rejection reason.
+pub(crate) fn decompress_zstd(
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, DecompressionRejectReason> {
+    if input.is_empty() {
+        return Err(DecompressionRejectReason::CorruptPayload);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        let magic: u32 = read_le_u32(input, &mut pos)?;
+        if (ZSTD_SKIPPABLE_MAGIC_MIN..=ZSTD_SKIPPABLE_MAGIC_MAX).contains(&magic) {
+            let skip_len: usize = read_le_u32(input, &mut pos)? as usize;
+            let next_pos: usize = pos
+                .checked_add(skip_len)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            if next_pos > input.len() {
+                return Err(DecompressionRejectReason::CorruptPayload);
+            }
+            pos = next_pos;
+            continue;
+        }
+        if magic != ZSTD_MAGIC {
+            return Err(DecompressionRejectReason::CorruptPayload);
+        }
+        let fhd: u8 = *input
+            .get(pos)
+            .ok_or(DecompressionRejectReason::CorruptPayload)?;
+        pos += 1;
+        if (fhd & 0x08) != 0 {
+            return Err(DecompressionRejectReason::CorruptPayload);
+        }
+        let fcs_flag: u8 = (fhd >> 6) & 0x03;
+        let single_segment: bool = (fhd & 0x20) != 0;
+        let has_checksum: bool = (fhd & 0x04) != 0;
+        let dict_id_flag: u8 = fhd & 0x03;
+        if !single_segment {
+            let _: &u8 = input
+                .get(pos)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            pos += 1;
+        }
+        if dict_id_flag != 0 {
+            return Err(DecompressionRejectReason::UnsupportedEncoding);
+        }
+        let declared_fcs: Option<u64> = parse_zstd_fcs(input, &mut pos, fcs_flag, single_segment)?;
+        if let Some(fcs) = declared_fcs
+            && fcs > limit.saturating_sub(out.len()) as u64
+        {
+            return Err(DecompressionRejectReason::ZipBomb);
+        }
+        let frame_start: usize = out.len();
+        loop {
+            let hdr_end: usize = pos
+                .checked_add(3)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            let hdr_bytes: &[u8] = input
+                .get(pos..hdr_end)
+                .ok_or(DecompressionRejectReason::CorruptPayload)?;
+            pos = hdr_end;
+            let hdr: u32 = u32::from(hdr_bytes[0])
+                | (u32::from(hdr_bytes[1]) << 8)
+                | (u32::from(hdr_bytes[2]) << 16);
+            let last_block: bool = (hdr & 1) != 0;
+            let block_type: u8 = ((hdr >> 1) & 0x03) as u8;
+            let block_size: usize = (hdr >> 3) as usize;
+            if block_size > ZSTD_MAX_BLOCK_SIZE {
+                return Err(DecompressionRejectReason::CorruptPayload);
+            }
+            match block_type {
+                0 => {
+                    let block_end: usize = pos
+                        .checked_add(block_size)
+                        .ok_or(DecompressionRejectReason::CorruptPayload)?;
+                    let slice: &[u8] = input
+                        .get(pos..block_end)
+                        .ok_or(DecompressionRejectReason::CorruptPayload)?;
+                    if block_size > limit.saturating_sub(out.len()) {
+                        return Err(DecompressionRejectReason::ZipBomb);
+                    }
+                    out.extend_from_slice(slice);
+                    pos = block_end;
+                }
+                1 => {
+                    let fill_byte: u8 = *input
+                        .get(pos)
+                        .ok_or(DecompressionRejectReason::CorruptPayload)?;
+                    pos += 1;
+                    if block_size > limit.saturating_sub(out.len()) {
+                        return Err(DecompressionRejectReason::ZipBomb);
+                    }
+                    out.resize(out.len() + block_size, fill_byte);
+                }
+                2 => {
+                    return Err(DecompressionRejectReason::UnsupportedEncoding);
+                }
+                _ => {
+                    return Err(DecompressionRejectReason::CorruptPayload);
+                }
+            }
+            if last_block {
+                break;
+            }
+        }
+        let frame_written: u64 = (out.len() - frame_start) as u64;
+        if let Some(fcs) = declared_fcs
+            && frame_written != fcs
+        {
+            return Err(DecompressionRejectReason::CorruptPayload);
+        }
+        if has_checksum {
+            let expected: u32 = read_le_u32(input, &mut pos)?;
+            let actual: u32 = (XxHash64::oneshot(0, &out[frame_start..]) & 0xFFFF_FFFF) as u32;
+            if actual != expected {
+                return Err(DecompressionRejectReason::CorruptPayload);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decompresses one encoding layer using the selected algorithm and byte ceiling.
+///
+/// # Arguments
+///
+/// - `DecompressionEncoding` - Codec to apply.
+/// - `&[u8]` - Compressed payload bytes.
+/// - `usize` - Maximum allowed output bytes.
+///
+/// # Returns
+///
+/// - `Result<Vec<u8>, DecompressionRejectReason>` - Decompressed bytes or rejection reason.
+pub(crate) fn decompress_layer(
+    encoding: DecompressionEncoding,
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, DecompressionRejectReason> {
+    match encoding {
+        DecompressionEncoding::Gzip => decompress_gzip(input, limit),
+        DecompressionEncoding::Deflate => decompress_deflate(input, limit),
+        DecompressionEncoding::Brotli => decompress_brotli(input, limit),
+        DecompressionEncoding::Zstd => decompress_zstd(input, limit),
+    }
+}
+
+/// Decompresses all layers in `chain[..depth]` in RFC 9110 reverse application order under one shared byte ceiling.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Original compressed request body bytes.
+/// - `&EncodingChain` - Decoded encoding chain and active layer count (`>= 1`).
+/// - `usize` - Effective maximum allowed output bytes across all layers.
+///
+/// # Returns
+///
+/// - `Result<Vec<u8>, DecompressionRejectReason>` - Fully decompressed bytes or rejection reason.
+pub(crate) fn decompress_chain(
+    input: &[u8],
+    chain: &EncodingChain,
+    limit: usize,
+) -> Result<Vec<u8>, DecompressionRejectReason> {
+    let (layers, depth): &(
+        [Option<DecompressionEncoding>; MAX_ALLOWED_CHAIN_DEPTH],
+        usize,
+    ) = chain;
+    let mut current: Vec<u8> = Vec::new();
+    for idx in (0..*depth).rev() {
+        let Some(encoding) = layers[idx] else {
+            return Err(DecompressionRejectReason::CorruptPayload);
+        };
+        let src: &[u8] = if idx + 1 == *depth {
+            input
+        } else {
+            current.as_slice()
+        };
+        current = decompress_layer(encoding, src, limit)?;
+    }
+    Ok(current)
+}
+
+/// Strips all `Content-Encoding` headers (case-insensitively) and rewrites `Content-Length` to `new_len`.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Mutable request header map.
+/// - `usize` - Decompressed body byte length.
+pub(crate) fn rewrite_decompressed_headers(headers: &mut RequestHeaders, new_len: usize) {
+    headers.retain(|name: &String, _: &mut VecDeque<String>| {
+        !name.eq_ignore_ascii_case(CONTENT_ENCODING)
+    });
+    let mut len_buf: [u8; USIZE_STACK_BUF_LEN] = [0u8; USIZE_STACK_BUF_LEN];
+    let len_str: &str = format_usize_stack(new_len, &mut len_buf);
+    if let Some(existing) = headers.get_mut(CONTENT_LENGTH) {
+        if let Some(slot) = existing.front_mut() {
+            slot.clear();
+            slot.push_str(len_str);
+            existing.truncate(1);
+        } else {
+            existing.push_back(len_str.to_owned());
+        }
+    } else {
+        let mut cl_deque: VecDeque<String> = VecDeque::with_capacity(1);
+        cl_deque.push_back(len_str.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(CONTENT_LENGTH.to_owned(), cl_deque);
+    }
+}

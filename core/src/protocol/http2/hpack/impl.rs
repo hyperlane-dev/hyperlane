@@ -177,3 +177,271 @@ impl HpackDynamicTable {
         *size += entry_size;
     }
 }
+
+/// Inherent implementation of [`HpackFieldAcc`].
+impl HpackFieldAcc<'_, '_> {
+    /// Ingests one decoded HPACK header field into the request accumulator.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Decoded header name.
+    /// - `&str` - Decoded header value.
+    /// - `bool` - Whether the field came from the RFC 7541 static table.
+    #[inline(always)]
+    pub(super) fn ingest(&mut self, name_slice: &str, val_slice: &str, is_static: bool) {
+        let Self {
+            request,
+            target,
+            local_pool,
+            cached_authority,
+            max_header_list_size,
+            max_header_count,
+            max_key_size,
+            max_val_size,
+            max_body_size,
+            total_list_size,
+            method,
+            scheme,
+            scheme_owned,
+            has_path,
+            is_root_path,
+            authority_buf,
+            has_authority,
+            authority_matches_cached,
+            authority_owned,
+            host_buf,
+            has_host,
+            host_matches_cached,
+            host_owned,
+            declared_content_length,
+            expect_continue,
+            seen_regular_header,
+            header_count,
+            reuse_headers,
+            touched_mask,
+            new_stack,
+            new_len,
+            new_overflow,
+            header_seen_mask,
+            first_req_error,
+        } = self;
+        if name_slice.is_empty() {
+            if first_req_error.is_none() {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+            }
+            return;
+        }
+        *total_list_size = total_list_size
+            .saturating_add(name_slice.len())
+            .saturating_add(val_slice.len())
+            .saturating_add(HPACK_ENTRY_OVERHEAD);
+        if *total_list_size > *max_header_list_size {
+            if first_req_error.is_none() {
+                *first_req_error = Some(RequestError::TooManyHeaders(
+                    HttpStatus::RequestHeaderFieldsTooLarge,
+                ));
+            }
+            return;
+        }
+        if first_req_error.is_some() {
+            return;
+        }
+        if name_slice.starts_with(':') {
+            if *seen_regular_header {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                return;
+            }
+            match name_slice {
+                HPACK_PSEUDO_METHOD => {
+                    if method.is_some() || val_slice.is_empty() {
+                        *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    if !is_static
+                        && !val_slice
+                            .bytes()
+                            .all(|byte: u8| H3_TOKEN_TABLE[byte as usize])
+                    {
+                        *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    *method = Some(match val_slice.as_bytes() {
+                        WIRE_METHOD_GET => Method::Get,
+                        WIRE_METHOD_POST => Method::Post,
+                        WIRE_METHOD_PUT => Method::Put,
+                        WIRE_METHOD_DELETE => Method::Delete,
+                        WIRE_METHOD_HEAD => Method::Head,
+                        WIRE_METHOD_OPTIONS => Method::Options,
+                        WIRE_METHOD_PATCH => Method::Patch,
+                        WIRE_METHOD_CONNECT => Method::Connect,
+                        WIRE_METHOD_TRACE => Method::Trace,
+                        _ => Method::Unknown(val_slice.to_owned()),
+                    });
+                }
+                HPACK_PSEUDO_SCHEME => {
+                    if scheme.is_some() || scheme_owned.is_some() || val_slice.is_empty() {
+                        *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    if val_slice == HTTP_SCHEME {
+                        *scheme = Some(HTTP_SCHEME);
+                    } else if val_slice == HTTPS_SCHEME {
+                        *scheme = Some(HTTPS_SCHEME);
+                    } else {
+                        *scheme_owned = Some(val_slice.to_owned());
+                    }
+                }
+                HPACK_PSEUDO_PATH => {
+                    if *has_path || val_slice.is_empty() {
+                        *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    *has_path = true;
+                    *is_root_path = val_slice == DEFAULT_HTTP_PATH;
+                    if target.as_str() != val_slice {
+                        target.clear();
+                        target.push_str(val_slice);
+                    }
+                }
+                HPACK_PSEUDO_AUTHORITY => {
+                    if *has_authority {
+                        *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    *has_authority = true;
+                    if !cached_authority.is_empty() && val_slice == *cached_authority {
+                        *authority_matches_cached = true;
+                    } else {
+                        let bytes: &[u8] = val_slice.as_bytes();
+                        if !authority_buf.try_extend_from_slice(bytes) {
+                            *authority_owned = Some(val_slice.to_owned());
+                        }
+                    }
+                }
+                _ => {
+                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+            }
+            return;
+        }
+        *seen_regular_header = true;
+        *header_count += 1;
+        if *max_header_count != DEFAULT_LOW_SECURITY_MAX_HEADER_COUNT
+            && *header_count > *max_header_count
+        {
+            *first_req_error = Some(RequestError::TooManyHeaders(
+                HttpStatus::RequestHeaderFieldsTooLarge,
+            ));
+            return;
+        }
+        if *max_key_size != DEFAULT_LOW_SECURITY_MAX_HEADER_KEY_SIZE
+            && name_slice.len() > *max_key_size
+        {
+            *first_req_error = Some(RequestError::HeaderKeyTooLong(HttpStatus::BadRequest));
+            return;
+        }
+        if *max_val_size != DEFAULT_LOW_SECURITY_MAX_HEADER_VALUE_SIZE
+            && val_slice.len() > *max_val_size
+        {
+            *first_req_error = Some(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
+            return;
+        }
+        match name_slice.len() {
+            2 if name_slice == TE => {
+                if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
+                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return;
+                }
+            }
+            4 if name_slice == HOST => {
+                if *has_host {
+                    *first_req_error = Some(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
+                    return;
+                }
+                *has_host = true;
+                if !cached_authority.is_empty()
+                    && (!*has_authority || *authority_matches_cached)
+                    && val_slice == *cached_authority
+                {
+                    *host_matches_cached = true;
+                } else {
+                    let bytes: &[u8] = val_slice.as_bytes();
+                    if !host_buf.try_extend_from_slice(bytes) {
+                        *host_owned = Some(val_slice.to_owned());
+                    }
+                }
+            }
+            6 if name_slice == EXPECT => {
+                if contains_continue_member(val_slice.as_bytes()) {
+                    *expect_continue = true;
+                }
+            }
+            7 if name_slice == UPGRADE => {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                return;
+            }
+            10 if name_slice == CONNECTION || name_slice == KEEP_ALIVE => {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                return;
+            }
+            14 if name_slice == CONTENT_LENGTH => {
+                if declared_content_length.is_some() {
+                    *first_req_error =
+                        Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                    return;
+                }
+                match parse_ascii_length(val_slice) {
+                    Ok(parsed_len) => {
+                        if *max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                            && parsed_len > *max_body_size
+                        {
+                            *first_req_error = Some(RequestError::ContentLengthTooLarge(
+                                HttpStatus::PayloadTooLarge,
+                            ));
+                            return;
+                        }
+                        *declared_content_length = Some(parsed_len);
+                    }
+                    Err(err) => {
+                        *first_req_error = Some(err);
+                        return;
+                    }
+                }
+            }
+            16 if name_slice == PROXY_CONNECTION => {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                return;
+            }
+            17 if name_slice == TRANSFER_ENCODING => {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                return;
+            }
+            _ => {}
+        }
+        if *reuse_headers {
+            if !try_update_reused_protocol_header(
+                request.get_mut_headers(),
+                touched_mask,
+                name_slice,
+                val_slice,
+            ) {
+                stage_new_protocol_header(
+                    new_stack,
+                    new_len,
+                    new_overflow,
+                    local_pool,
+                    name_slice,
+                    val_slice,
+                );
+            }
+        } else {
+            insert_pooled_map_entry(
+                request.get_mut_headers(),
+                local_pool,
+                header_seen_mask,
+                name_slice,
+                val_slice,
+            );
+        }
+    }
+}

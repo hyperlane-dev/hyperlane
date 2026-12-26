@@ -625,9 +625,11 @@ pub(crate) fn decode_qpack_request_cached(
     }
     let mut authority_buf: StackBuf<u8, 128> = StackBuf::new();
     let mut has_authority: bool = false;
+    let mut authority_matches_cached: bool = false;
     let mut authority_owned: Option<String> = None;
     let mut host_buf: StackBuf<u8, 128> = StackBuf::new();
     let mut has_host: bool = false;
+    let mut host_matches_cached: bool = false;
     let mut host_owned: Option<String> = None;
     let mut declared_content_length: Option<usize> = None;
     let mut expect_continue: bool = false;
@@ -641,9 +643,23 @@ pub(crate) fn decode_qpack_request_cached(
     let mut new_len: usize = 0;
     let mut new_overflow: Option<Vec<(String, VecDeque<String>)>> = None;
     let mut header_seen_mask: u64 = 0;
+    let cached_authority: &str = last_valid_authority.as_str();
     let loop_res: Result<(), RequestError> = (|| -> Result<(), RequestError> {
         while pos < payload.len() {
             let first: u8 = payload[pos];
+            if first == QPACK_STATIC_PATH_ROOT {
+                if seen_regular_header || has_path {
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                }
+                pos += 1;
+                has_path = true;
+                is_root_path = true;
+                if target.as_str() != DEFAULT_HTTP_PATH {
+                    target.clear();
+                    target.push_str(DEFAULT_HTTP_PATH);
+                }
+                continue;
+            }
             let is_static_indexed: bool = (first & 0x80) != 0;
             if !is_static_indexed && (first & 0xF0) == 0x50 {
                 let low_nibble: u8 = first & 0x0F;
@@ -660,21 +676,28 @@ pub(crate) fn decode_qpack_request_cached(
                     } else {
                         raw_val
                     };
-                    let val_str: &str = validate_h3_header_value(val_bytes)?;
                     if low_nibble == 0 {
                         if has_authority {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         has_authority = true;
-                        let bytes: &[u8] = val_str.as_bytes();
-                        if !authority_buf.try_extend_from_slice(bytes) {
-                            authority_owned = Some(val_str.to_owned());
+                        if !cached_authority.is_empty() && val_bytes == cached_authority.as_bytes()
+                        {
+                            authority_matches_cached = true;
+                        } else {
+                            let val_str: &str = validate_h3_header_value(val_bytes)?;
+                            let bytes: &[u8] = val_str.as_bytes();
+                            if !authority_buf.try_extend_from_slice(bytes) {
+                                authority_owned = Some(val_str.to_owned());
+                            }
                         }
                     } else {
+                        let val_str: &str = validate_h3_header_value(val_bytes)?;
                         if has_path || val_str.is_empty() {
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         has_path = true;
+                        is_root_path = val_str == DEFAULT_HTTP_PATH;
                         if target.as_str() != val_str {
                             target.clear();
                             target.push_str(val_str);
@@ -683,78 +706,93 @@ pub(crate) fn decode_qpack_request_cached(
                     continue;
                 }
             }
-            let (name_slice, val_slice): (&str, &str) = if is_static_indexed {
-                if (first & 0x40) == 0 {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                let idx_low: u8 = first & 0x3F;
-                let idx: usize = if idx_low < 63 {
-                    pos += 1;
-                    usize::from(idx_low)
-                } else {
-                    let (idx_u64, consumed): (u64, usize) = decode_prefix_int(&payload[pos..], 6)?;
-                    pos += consumed;
-                    idx_u64.min(QPACK_STATIC_TABLE.len() as u64) as usize
-                };
-                *QPACK_STATIC_TABLE
-                    .get(idx)
-                    .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?
-            } else if (first & 0x40) != 0 {
-                if (first & 0x10) == 0 {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                let idx_low: u8 = first & 0x0F;
-                let idx: usize = if idx_low < 15 {
-                    pos += 1;
-                    usize::from(idx_low)
-                } else {
-                    let (idx_u64, name_consumed): (u64, usize) =
-                        decode_prefix_int(&payload[pos..], 4)?;
+            let (name_slice, val_slice, skip_special_check): (&str, &str, bool) =
+                if is_static_indexed {
+                    if (first & 0x40) == 0 {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    }
+                    let idx_low: u8 = first & 0x3F;
+                    if (29..63).contains(&idx_low) {
+                        pos += 1;
+                        let (name, val): (&str, &str) = QPACK_STATIC_TABLE[usize::from(idx_low)];
+                        (name, val, true)
+                    } else {
+                        let idx: usize = if idx_low < 63 {
+                            pos += 1;
+                            usize::from(idx_low)
+                        } else {
+                            let (idx_u64, consumed): (u64, usize) =
+                                decode_prefix_int(&payload[pos..], 6)?;
+                            pos += consumed;
+                            idx_u64.min(QPACK_STATIC_TABLE.len() as u64) as usize
+                        };
+                        let (name, val): (&str, &str) = *QPACK_STATIC_TABLE
+                            .get(idx)
+                            .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+                        (name, val, false)
+                    }
+                } else if (first & 0x40) != 0 {
+                    if (first & 0x10) == 0 {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                    }
+                    let idx_low: u8 = first & 0x0F;
+                    let idx: usize = if idx_low < 15 {
+                        pos += 1;
+                        usize::from(idx_low)
+                    } else {
+                        let (idx_u64, name_consumed): (u64, usize) =
+                            decode_prefix_int(&payload[pos..], 4)?;
+                        pos += name_consumed;
+                        idx_u64.min(QPACK_STATIC_TABLE.len() as u64) as usize
+                    };
+                    let (static_name, _): (&str, &str) = *QPACK_STATIC_TABLE
+                        .get(idx)
+                        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
+                    let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
+                        decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
+                    pos += val_consumed;
+                    let val_bytes: &[u8] = if used_scratch {
+                        val_scratch.as_slice()
+                    } else {
+                        raw_val
+                    };
+                    let val_str: &str = validate_h3_header_value(val_bytes)?;
+                    (static_name, val_str, false)
+                } else if (first & 0x20) != 0 {
+                    let (raw_name, used_name_scratch, name_consumed): (&[u8], bool, usize) =
+                        decode_qpack_string(&payload[pos..], 3, name_scratch, &mut tables_cache)?;
                     pos += name_consumed;
-                    idx_u64.min(QPACK_STATIC_TABLE.len() as u64) as usize
-                };
-                let (static_name, _): (&str, &str) = *QPACK_STATIC_TABLE
-                    .get(idx)
-                    .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-                let (raw_val, used_scratch, val_consumed): (&[u8], bool, usize) =
-                    decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
-                pos += val_consumed;
-                let val_bytes: &[u8] = if used_scratch {
-                    val_scratch.as_slice()
+                    let name_bytes: &[u8] = if used_name_scratch {
+                        name_scratch.as_slice()
+                    } else {
+                        raw_name
+                    };
+                    let (raw_val, used_val_scratch, val_consumed): (&[u8], bool, usize) =
+                        decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
+                    pos += val_consumed;
+                    let val_bytes: &[u8] = if used_val_scratch {
+                        val_scratch.as_slice()
+                    } else {
+                        raw_val
+                    };
+                    let name_str: &str = if name_bytes.starts_with(b":") {
+                        from_utf8(name_bytes)
+                            .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
+                    } else {
+                        validate_h3_header_name(name_bytes)?
+                    };
+                    let val_str: &str = if !cached_authority.is_empty()
+                        && val_bytes == cached_authority.as_bytes()
+                    {
+                        cached_authority
+                    } else {
+                        validate_h3_header_value(val_bytes)?
+                    };
+                    (name_str, val_str, false)
                 } else {
-                    raw_val
+                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 };
-                let val_str: &str = validate_h3_header_value(val_bytes)?;
-                (static_name, val_str)
-            } else if (first & 0x20) != 0 {
-                let (raw_name, used_name_scratch, name_consumed): (&[u8], bool, usize) =
-                    decode_qpack_string(&payload[pos..], 3, name_scratch, &mut tables_cache)?;
-                pos += name_consumed;
-                let name_bytes: &[u8] = if used_name_scratch {
-                    name_scratch.as_slice()
-                } else {
-                    raw_name
-                };
-                let (raw_val, used_val_scratch, val_consumed): (&[u8], bool, usize) =
-                    decode_qpack_string(&payload[pos..], 7, val_scratch, &mut tables_cache)?;
-                pos += val_consumed;
-                let val_bytes: &[u8] = if used_val_scratch {
-                    val_scratch.as_slice()
-                } else {
-                    raw_val
-                };
-                let name_str: &str = if name_bytes.starts_with(b":") {
-                    from_utf8(name_bytes)
-                        .map_err(|_| RequestError::HttpRead(HttpStatus::BadRequest))?
-                } else {
-                    validate_h3_header_name(name_bytes)?
-                };
-                let val_str: &str = validate_h3_header_value(val_bytes)?;
-                (name_str, val_str)
-            } else {
-                return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-            };
-            if name_slice.starts_with(':') {
+            if !skip_special_check && name_slice.starts_with(':') {
                 if seen_regular_header {
                     return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                 }
@@ -800,6 +838,7 @@ pub(crate) fn decode_qpack_request_cached(
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         has_path = true;
+                        is_root_path = val_slice == DEFAULT_HTTP_PATH;
                         if target.as_str() != val_slice {
                             target.clear();
                             target.push_str(val_slice);
@@ -810,9 +849,13 @@ pub(crate) fn decode_qpack_request_cached(
                             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                         }
                         has_authority = true;
-                        let bytes: &[u8] = val_slice.as_bytes();
-                        if !authority_buf.try_extend_from_slice(bytes) {
-                            authority_owned = Some(val_slice.to_owned());
+                        if !cached_authority.is_empty() && val_slice == cached_authority {
+                            authority_matches_cached = true;
+                        } else {
+                            let bytes: &[u8] = val_slice.as_bytes();
+                            if !authority_buf.try_extend_from_slice(bytes) {
+                                authority_owned = Some(val_slice.to_owned());
+                            }
                         }
                     }
                     _ => return Err(RequestError::HttpRead(HttpStatus::BadRequest)),
@@ -842,54 +885,63 @@ pub(crate) fn decode_qpack_request_cached(
                     HttpStatus::RequestHeaderFieldsTooLarge,
                 ));
             }
-            match name_slice.len() {
-                2 if name_slice == TE => {
-                    if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
+            if !skip_special_check {
+                match name_slice.len() {
+                    2 if name_slice == TE => {
+                        if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                    }
+                    4 if name_slice == HOST => {
+                        if has_host {
+                            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+                        }
+                        has_host = true;
+                        if !cached_authority.is_empty()
+                            && (!has_authority || authority_matches_cached)
+                            && val_slice == cached_authority
+                        {
+                            host_matches_cached = true;
+                        } else {
+                            let bytes: &[u8] = val_slice.as_bytes();
+                            if !host_buf.try_extend_from_slice(bytes) {
+                                host_owned = Some(val_slice.to_owned());
+                            }
+                        }
+                    }
+                    6 if name_slice == EXPECT => {
+                        if value_has_continue_expectation(val_slice) {
+                            expect_continue = true;
+                        }
+                    }
+                    7 if name_slice == UPGRADE => {
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
-                }
-                4 if name_slice == HOST => {
-                    if has_host {
+                    10 if name_slice == CONNECTION || name_slice == KEEP_ALIVE => {
                         return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
-                    has_host = true;
-                    let bytes: &[u8] = val_slice.as_bytes();
-                    if !host_buf.try_extend_from_slice(bytes) {
-                        host_owned = Some(val_slice.to_owned());
+                    14 if name_slice == CONTENT_LENGTH => {
+                        if declared_content_length.is_some() {
+                            return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                        }
+                        let parsed_len: usize = parse_ascii_length(val_slice)?;
+                        if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
+                            && parsed_len > max_body_size
+                        {
+                            return Err(RequestError::ContentLengthTooLarge(
+                                HttpStatus::PayloadTooLarge,
+                            ));
+                        }
+                        declared_content_length = Some(parsed_len);
                     }
-                }
-                6 if name_slice == EXPECT => {
-                    if value_has_continue_expectation(val_slice) {
-                        expect_continue = true;
+                    16 if name_slice == PROXY_CONNECTION => {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
-                }
-                7 if name_slice == UPGRADE => {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                10 if name_slice == CONNECTION || name_slice == KEEP_ALIVE => {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                14 if name_slice == CONTENT_LENGTH => {
-                    if declared_content_length.is_some() {
-                        return Err(RequestError::InvalidContentLength(HttpStatus::BadRequest));
+                    17 if name_slice == TRANSFER_ENCODING => {
+                        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
                     }
-                    let parsed_len: usize = parse_ascii_length(val_slice)?;
-                    if max_body_size != DEFAULT_LOW_SECURITY_MAX_BODY_SIZE
-                        && parsed_len > max_body_size
-                    {
-                        return Err(RequestError::ContentLengthTooLarge(
-                            HttpStatus::PayloadTooLarge,
-                        ));
-                    }
-                    declared_content_length = Some(parsed_len);
+                    _ => {}
                 }
-                16 if name_slice == PROXY_CONNECTION => {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                17 if name_slice == TRANSFER_ENCODING => {
-                    return Err(RequestError::HttpRead(HttpStatus::BadRequest));
-                }
-                _ => {}
             }
             if reuse_headers {
                 if !try_update_reused_protocol_header(
@@ -970,39 +1022,43 @@ pub(crate) fn decode_qpack_request_cached(
     if max_path_size != DEFAULT_LOW_SECURITY_MAX_PATH_SIZE && target.len() > max_path_size {
         return Err(RequestError::PathTooLong(HttpStatus::URITooLong));
     }
-    let auth_str: Option<&str> = if has_authority {
-        Some(match authority_owned.as_deref() {
-            Some(owned) => owned,
-            // SAFETY: `authority_buf` was copied directly from validated UTF-8 `val_slice`.
-            None => unsafe { from_utf8_unchecked(authority_buf.as_slice()) },
-        })
+    let effective_cached: bool = if has_authority {
+        authority_matches_cached
+    } else if has_host {
+        host_matches_cached
     } else {
-        None
+        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
     };
-    let host_str: Option<&str> = if has_host {
-        Some(match host_owned.as_deref() {
-            Some(owned) => owned,
-            // SAFETY: `host_buf` was copied directly from validated UTF-8 `val_slice`.
-            None => unsafe { from_utf8_unchecked(host_buf.as_slice()) },
-        })
-    } else {
-        None
-    };
-    let effective_authority: &str = auth_str
-        .or(host_str)
-        .ok_or(RequestError::HttpRead(HttpStatus::BadRequest))?;
-    if last_valid_authority.is_empty() || last_valid_authority.as_str() != effective_authority {
-        if !is_valid_authority_value(effective_authority) {
+    if !effective_cached {
+        let effective_candidate: &str = if has_authority {
+            match authority_owned.as_deref() {
+                Some(owned) => owned,
+                // SAFETY: `authority_buf` was copied directly from validated UTF-8 `val_slice`.
+                None => unsafe { from_utf8_unchecked(authority_buf.as_slice()) },
+            }
+        } else {
+            match host_owned.as_deref() {
+                Some(owned) => owned,
+                // SAFETY: `host_buf` was copied directly from validated UTF-8 `val_slice`.
+                None => unsafe { from_utf8_unchecked(host_buf.as_slice()) },
+            }
+        };
+        if !is_valid_authority_value(effective_candidate) {
             return Err(RequestError::HttpRead(HttpStatus::BadRequest));
         }
         last_valid_authority.clear();
-        last_valid_authority.push_str(effective_authority);
+        last_valid_authority.push_str(effective_candidate);
     }
-    if let (Some(auth), Some(host)) = (auth_str, host_str)
-        && auth != host
-        && !same_authority(auth, host, scheme_str)
-    {
-        return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+    let effective_authority: &str = last_valid_authority.as_str();
+    if has_authority && has_host && !host_matches_cached {
+        let host: &str = match host_owned.as_deref() {
+            Some(owned) => owned,
+            // SAFETY: `host_buf` was copied directly from validated UTF-8 `val_slice`.
+            None => unsafe { from_utf8_unchecked(host_buf.as_slice()) },
+        };
+        if effective_authority != host && !same_authority(effective_authority, host, scheme_str) {
+            return Err(RequestError::HttpRead(HttpStatus::BadRequest));
+        }
     }
     let host_out: &mut String = request.get_mut_host();
     if host_out.as_str() != effective_authority {

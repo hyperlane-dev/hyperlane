@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**60 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**61 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (60)
+## Official Plugins (61)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                            |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -69,6 +69,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-cache`](./cache/README.md)                             | `plugin/cache`               | `-80` / `-65`           | 64-shard bounded cache, single-flight stampede coalescing, pluggable `CacheStore`, HTTP `Cache-Control`/`Age`/`X-Cache`                                                 |
 | [`hyperlane-plugin-dedup`](./dedup/README.md)                             | `plugin/dedup`               | `-79` / `-64`           | 64-shard singleflight HTTP `GET`/`HEAD` coalescing, lock-free `OnceLock` broadcast, prebuilt HTTP/1.1 wire sharing, RAII panic cleanup, `X-Dedup-Status`                |
 | [`hyperlane-plugin-idempotency`](./idempotency/README.md)                 | `plugin/idempotency`         | `-78` / `-60`           | HTTP `Idempotency-Key` middleware, `XxHash3_64` payload fingerprint (`422`), 64-shard bounded + async store, `InFlight` guard (`409`), zero-copy replay                 |
+| [`hyperlane-plugin-decompression`](./decompression/README.md)             | `plugin/decompression`       | `-77` / —               | Zero-alloc bypass request decompression & zip-bomb defense (`gzip`/`deflate`/`br`/`zstd`, chained depth cap), streaming byte/ratio caps, SIMD validation & frozen wire  |
 | [`hyperlane-plugin-multipart`](./multipart/README.md)                     | `plugin/multipart`           | `-76` / —               | Bounded RFC 7578 `multipart/form-data` guard, traversal-proof filename sanitization, magic-byte MIME sniffing, prebuilt `400`/`413`/`415`                               |
 | [`hyperlane-plugin-validation`](./validation/README.md)                   | `plugin/validation`          | `-74` / —               | Zero-DOM streaming JSON body schema & header/query validator, compiled exact/prefix routes, branchless LUT formats, RFC 9457 `400`/`422`                                |
 | [`hyperlane-plugin-content-negotiation`](./content_negotiation/README.md) | `plugin/content_negotiation` | `-73` / `-57`           | Zero-alloc RFC 9110 proactive negotiation (`Accept`, BCP-47 `Accept-Language`, `Accept-Encoding`, `Accept-Charset`), fixed-point `u16` q-values, SIMD scan, `406`       |

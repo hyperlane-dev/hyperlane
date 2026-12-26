@@ -2978,3 +2978,67 @@ async fn try_run_protocol_request_sync_full_coverage() {
         Some((InlinePipelinePhase::ResponseMiddleware, 0))
     ));
 }
+
+#[test]
+fn hpack_indexed_fast_loop_and_cached_authority_host_paths() {
+    let cfg: RequestConfig = RequestConfig::default();
+    let mut tbl: HpackDynamicTable = HpackDynamicTable::new(4096);
+    let mut req: Request = Request::default();
+    let mut target: String = String::new();
+    let mut pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut last_auth: String = String::new();
+    let mut first_blk: Vec<u8> = vec![0x82, 0x87, 0x84];
+    encode_hpack_lit_raw(&mut first_blk, ":authority", "localhost", true);
+    encode_hpack_lit_raw(&mut first_blk, "host", "localhost", true);
+    encode_hpack_lit_raw(&mut first_blk, "x-tag", "alpha", true);
+    assert!(
+        decode_hpack_request(
+            &first_blk,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_ok()
+    );
+    assert_eq!(last_auth, "localhost");
+    let indexed_blk: Vec<u8> = vec![0x82, 0x87, 0x84, 0xC0, 0xBF, 0xBE];
+    assert!(
+        decode_hpack_request(
+            &indexed_blk,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_ok()
+    );
+    let host_only_cached: Vec<u8> = vec![0x82, 0x87, 0x84, 0xBF];
+    assert!(
+        decode_hpack_request(
+            &host_only_cached,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_ok()
+    );
+    let mut changed_auth_blk: Vec<u8> = vec![0x82, 0x87, 0x84];
+    encode_hpack_lit_raw(&mut changed_auth_blk, ":authority", "example.org", false);
+    changed_auth_blk.push(0xBF);
+    assert!(
+        decode_hpack_request(
+            &changed_auth_blk,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_err()
+    );
+}
