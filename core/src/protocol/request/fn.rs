@@ -198,7 +198,9 @@ pub(crate) fn finalize_reused_protocol_headers(
     local_pool: &mut Vec<(String, VecDeque<String>)>,
 ) {
     let all_mask: u32 = (1u32 << prev_len) - 1;
-    if touched_mask != all_mask {
+    if touched_mask == 0 {
+        drain_protocol_headers_to_pool(headers, local_pool);
+    } else if touched_mask != all_mask {
         let mut scan_idx: usize = 0;
         for stale in headers.extract_if(|_: &String, _: &mut VecDeque<String>| {
             let keep: bool = (touched_mask & (1u32 << scan_idx)) != 0;
@@ -207,6 +209,9 @@ pub(crate) fn finalize_reused_protocol_headers(
         }) {
             push_protocol_entry_to_pool(local_pool, stale);
         }
+    }
+    if new_len == 0 {
+        return;
     }
     for (name, values) in new_stack.iter_mut().take(new_len).filter_map(Option::take) {
         insert_staged_protocol_header(headers, name, values, local_pool);

@@ -2597,6 +2597,51 @@ fn h2_conn_cell_ownership_and_fast_templates_cover_all_paths() {
     assert!(drain_h2_body_bytes(1024, Some(4), &mut body_nonempty, &mut src_extra).is_ok());
     assert_eq!(body_nonempty, b"abcd");
     assert!(src_extra.is_empty());
+    let mut hpack_tbl: HpackDynamicTable = HpackDynamicTable::new(4096);
+    let mut hpack_len_blk: Vec<u8> = vec![0x82, 0x87, 0x84];
+    encode_hpack_lit_raw(&mut hpack_len_blk, ":authority", "example.com", false);
+    for probe in [
+        "x2",
+        "x444",
+        "x66666",
+        "x777777",
+        "x101010101",
+        "x1414141414141",
+        "x161616161616161",
+        "x1717171717171717",
+    ] {
+        encode_hpack_lit_raw(&mut hpack_len_blk, probe, "1", false);
+    }
+    let mut hpack_req: Request = Request::default();
+    let mut hpack_target: String = String::new();
+    let mut hpack_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut hpack_auth: String = String::new();
+    let _: H2DecodedRequestMeta = decode_hpack_request(
+        &hpack_len_blk,
+        &RequestConfig::low_security(),
+        65_536,
+        &mut hpack_tbl,
+        (&mut hpack_req, &mut hpack_target, &mut hpack_pool),
+        &mut hpack_auth,
+    )
+    .unwrap();
+    assert_eq!(hpack_req.get_headers().len(), 8);
+    for forbidden in [UPGRADE, KEEP_ALIVE, PROXY_CONNECTION, TRANSFER_ENCODING] {
+        let mut bad_hpack: Vec<u8> = vec![0x82, 0x87, 0x84];
+        encode_hpack_lit_raw(&mut bad_hpack, ":authority", "example.com", false);
+        encode_hpack_lit_raw(&mut bad_hpack, forbidden, "1", false);
+        assert!(
+            decode_hpack_request(
+                &bad_hpack,
+                &RequestConfig::low_security(),
+                65_536,
+                &mut hpack_tbl,
+                (&mut hpack_req, &mut hpack_target, &mut hpack_pool),
+                &mut hpack_auth,
+            )
+            .is_err()
+        );
+    }
     let mut st_reinit: H2DirectState = make_state(&fast_cell, false);
     st_reinit.pending_head.push(1);
     st_reinit.pending_body.push(2);

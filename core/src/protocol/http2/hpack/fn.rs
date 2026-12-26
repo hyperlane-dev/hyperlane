@@ -458,16 +458,14 @@ pub(crate) fn decode_hpack_request(
                         Some(RequestError::HeaderValueTooLong(HttpStatus::BadRequest));
                     return;
                 }
-                match name_slice {
-                    CONNECTION | PROXY_CONNECTION | KEEP_ALIVE | UPGRADE | TRANSFER_ENCODING => {
-                        first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                        return;
+                match name_slice.len() {
+                    2 if name_slice == TE => {
+                        if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) {
+                            first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                            return;
+                        }
                     }
-                    TE if !val_slice.eq_ignore_ascii_case(HTTP_TE_TRAILERS) => {
-                        first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                        return;
-                    }
-                    HOST => {
+                    4 if name_slice == HOST => {
                         if has_host {
                             first_req_error =
                                 Some(RequestError::InvalidUrlHost(HttpStatus::BadRequest));
@@ -479,12 +477,20 @@ pub(crate) fn decode_hpack_request(
                             host_owned = Some(val_slice.to_owned());
                         }
                     }
-                    EXPECT => {
+                    6 if name_slice == EXPECT => {
                         if contains_continue_member(val_slice.as_bytes()) {
                             expect_continue = true;
                         }
                     }
-                    CONTENT_LENGTH => {
+                    7 if name_slice == UPGRADE => {
+                        first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    10 if name_slice == CONNECTION || name_slice == KEEP_ALIVE => {
+                        first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    14 if name_slice == CONTENT_LENGTH => {
                         if declared_content_length.is_some() {
                             first_req_error =
                                 Some(RequestError::InvalidContentLength(HttpStatus::BadRequest));
@@ -507,6 +513,14 @@ pub(crate) fn decode_hpack_request(
                                 return;
                             }
                         }
+                    }
+                    16 if name_slice == PROXY_CONNECTION => {
+                        first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
+                    }
+                    17 if name_slice == TRANSFER_ENCODING => {
+                        first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                        return;
                     }
                     _ => {}
                 }

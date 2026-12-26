@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**57 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**58 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (57)
+## Official Plugins (58)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                            |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -83,6 +83,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-openapi`](./openapi/README.md)                         | `plugin/openapi`             | `-52` / —               | OpenAPI 3.1.0 builder, pre-serialized ETag-cached `/openapi.json` (`304`) & self-contained zero-CDN `/docs` HTML API explorer                                           |
 | [`hyperlane-plugin-gateway`](./gateway/README.md)                         | `plugin/gateway`             | `-50` / —               | Reverse proxy & API gateway with pooled H1/H2 `http-request`, RR/Weighted/LC/P2C balancing, circuit breaker, lock-free GCRA limiter, `GatewayInterceptor`               |
 | [`hyperlane-plugin-shadow`](./shadow/README.md)                           | `plugin/shadow`              | `-45` / —               | Zero-alloc traffic shadowing & dark-launch mirroring, `XxHash3_64`/`xoroshiro128++` bps sampling, lock-free bounded queue, SIMD header validation & 32-stripe telemetry |
+| [`hyperlane-plugin-chaos`](./chaos/README.md)                             | `plugin/chaos`               | `-44` / `-53`           | Zero-alloc chaos engineering & fault injection engine, bps `xoroshiro128++`/`XxHash3_64` sampling, lock-free kill-switch, latency/abort/corrupt/headers, frozen wire    |
 | [`hyperlane-plugin-negotiate`](./negotiate/README.md)                     | `plugin/negotiate`           | Explicit                | `Accept-Encoding` compression negotiation and conditional `304 Not Modified` strong/weak ETag validation                                                                |
 | [`hyperlane-plugin-shutdown`](./shutdown/README.md)                       | `plugin/shutdown`            | Control hook            | Graceful shutdown coordinator with `SIGINT`/`SIGTERM` arming, RAII `ShutdownGuard` draining, LIFO async `ShutdownCallback` hooks                                        |
 | [`hyperlane-plugin-websocket`](./websocket/README.md)                     | `plugin/websocket`           | Route helper            | WebSocket room broadcast with lag recovery, connection lifecycle hooks, and opt-in `WebSocketPlugin`                                                                    |

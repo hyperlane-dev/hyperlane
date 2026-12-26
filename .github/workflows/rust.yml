@@ -491,6 +491,7 @@ jobs:
             "hyperlane-plugin-bulkhead"
             "hyperlane-plugin-cache"
             "hyperlane-plugin-canary"
+            "hyperlane-plugin-chaos"
             "hyperlane-plugin-circuit-breaker"
             "hyperlane-plugin-compression"
             "hyperlane-plugin-concurrency"

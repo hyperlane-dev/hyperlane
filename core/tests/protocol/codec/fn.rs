@@ -1430,6 +1430,71 @@ fn protocol_reused_headers_qpack_swar_and_slot_reset_full_coverage() {
         (&mut name_scratch, &mut val_scratch),
     )
     .unwrap();
+    let mut qpack_len_probes: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    qpack_len_probes.push(0x50);
+    qpack_len_probes.push(11);
+    qpack_len_probes.extend_from_slice(b"example.com");
+    for probe in [
+        "x2",
+        "x444",
+        "x66666",
+        "x777777",
+        "x101010101",
+        "x1414141414141",
+        "x161616161616161",
+        "x1717171717171717",
+    ] {
+        let pb: &[u8] = probe.as_bytes();
+        if pb.len() < 7 {
+            qpack_len_probes.push(0x20 | (pb.len() as u8));
+        } else {
+            qpack_len_probes.push(0x27);
+            qpack_len_probes.push((pb.len() - 7) as u8);
+        }
+        qpack_len_probes.extend_from_slice(pb);
+        qpack_len_probes.push(1);
+        qpack_len_probes.push(b'1');
+    }
+    let _: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+        &qpack_len_probes,
+        &low_cfg,
+        (&mut qpack_req, &mut target, &mut local_pool),
+        (&mut name_scratch, &mut val_scratch),
+    )
+    .unwrap();
+    let mut qpack_no_hdrs: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    qpack_no_hdrs.push(0x50);
+    qpack_no_hdrs.push(11);
+    qpack_no_hdrs.extend_from_slice(b"example.com");
+    let _: H3DecodedRequestMeta = decode_qpack_request_with_scratch(
+        &qpack_no_hdrs,
+        &low_cfg,
+        (&mut qpack_req, &mut target, &mut local_pool),
+        (&mut name_scratch, &mut val_scratch),
+    )
+    .unwrap();
+    assert!(qpack_req.get_headers().is_empty());
+    for forbidden in [UPGRADE, KEEP_ALIVE, PROXY_CONNECTION, TRANSFER_ENCODING] {
+        let mut bad_qpack: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+        bad_qpack.push(0x50);
+        bad_qpack.push(11);
+        bad_qpack.extend_from_slice(b"example.com");
+        let fb: &[u8] = forbidden.as_bytes();
+        bad_qpack.push(0x27);
+        bad_qpack.push((fb.len() - 7) as u8);
+        bad_qpack.extend_from_slice(fb);
+        bad_qpack.push(1);
+        bad_qpack.push(b'1');
+        assert!(
+            decode_qpack_request_with_scratch(
+                &bad_qpack,
+                &low_cfg,
+                (&mut qpack_req, &mut target, &mut local_pool),
+                (&mut name_scratch, &mut val_scratch),
+            )
+            .is_err()
+        );
+    }
     let mut slot_ctx: Context = Context::default();
     slot_ctx
         .get_mut_request()

@@ -200,6 +200,34 @@ impl Tls13Direct {
         Ok(())
     }
 
+    /// Appends one TLS 1.3 `ApplicationData` record into `out_buf`, emitting a `KeyUpdate` first when `tx.seq` reaches `tx_limit`.
+    ///
+    /// # Arguments
+    ///
+    /// - `(&[u8], &[u8])` - Primary and optional secondary plaintext slices.
+    /// - `&mut Vec<u8>` - Destination ciphertext buffer.
+    /// - `&mut usize` - Current valid byte count in `out_buf`, advanced on success.
+    ///
+    /// # Returns
+    ///
+    /// - `io::Result<()>` - `Ok(())` once appended, or an encryption error.
+    #[inline(always)]
+    pub(super) fn append_app_data_record(
+        &mut self,
+        chunks: (&[u8], &[u8]),
+        out_buf: &mut Vec<u8>,
+        out_len: &mut usize,
+    ) -> io::Result<()> {
+        let needs_key_update: bool = {
+            let Self { tx, tx_limit, .. } = &*self;
+            tx.seq >= *tx_limit
+        };
+        if needs_key_update {
+            self.queue_tx_key_update(out_buf, out_len)?;
+        }
+        self.append_encrypted_record(TLS_CONTENT_APPLICATION_DATA, chunks, out_buf, out_len)
+    }
+
     /// Emits a TLS 1.3 `KeyUpdate(update_not_requested)` record into `out_buf` and rotates the TX cipher.
     ///
     /// # Arguments
@@ -635,9 +663,9 @@ where
             &mut usize,
             &mut bool,
         ) = out_state;
-        let plain_len: usize = chunks.0.len() + chunks.1.len();
+        let total_plain: usize = chunks.0.len() + chunks.1.len();
         if !close_notify
-            && plain_len <= TLS_STACK_WRITE_PLAINTEXT_CAP
+            && total_plain <= TLS_STACK_WRITE_PLAINTEXT_CAP
             && direct.tx.seq < direct.tx_limit
         {
             let mut stack_out: [MaybeUninit<u8>; TLS_STACK_WRITE_BUF_SIZE] =
@@ -648,19 +676,45 @@ where
                 &mut stack_out,
             )?;
             return Self::write_encrypted_stack_slice(
-                tcp, context, out_buf, out_pos, out_len, encrypted, plain_len,
+                tcp,
+                context,
+                out_buf,
+                out_pos,
+                out_len,
+                encrypted,
+                total_plain,
             );
         }
-        if !close_notify && direct.tx.seq >= direct.tx_limit {
-            direct.queue_tx_key_update(out_buf, out_len)?;
-        }
-        let (content_type, payload): (u8, (&[u8], &[u8])) = if close_notify {
-            (TLS_CONTENT_ALERT, (&TLS_CLOSE_NOTIFY_PAYLOAD, &[]))
+        let mut accepted_plain: usize = 0;
+        if close_notify {
+            direct.append_encrypted_record(
+                TLS_CONTENT_ALERT,
+                (&TLS_CLOSE_NOTIFY_PAYLOAD, &[]),
+                out_buf,
+                out_len,
+            )?;
+            *write_closed = true;
+        } else if !chunks.1.is_empty() {
+            let cap0: usize = chunks.0.len().min(TLS_MAX_PLAINTEXT_CHUNK);
+            let cap1: usize = chunks.1.len().min(TLS_MAX_PLAINTEXT_CHUNK - cap0);
+            direct.append_app_data_record(
+                (&chunks.0[..cap0], &chunks.1[..cap1]),
+                out_buf,
+                out_len,
+            )?;
+            accepted_plain = cap0 + cap1;
         } else {
-            (TLS_CONTENT_APPLICATION_DATA, chunks)
-        };
-        direct.append_encrypted_record(content_type, payload, out_buf, out_len)?;
-        *write_closed = close_notify;
+            let batch_cap: usize = chunks.0.len().min(TLS_MULTI_RECORD_BATCH_MAX);
+            while accepted_plain < batch_cap {
+                let take: usize = (batch_cap - accepted_plain).min(TLS_MAX_PLAINTEXT_CHUNK);
+                direct.append_app_data_record(
+                    (&chunks.0[accepted_plain..accepted_plain + take], &[]),
+                    out_buf,
+                    out_len,
+                )?;
+                accepted_plain += take;
+            }
+        }
         match Pin::new(&mut *tcp).poll_write(context, &out_buf[*out_pos..*out_len]) {
             Poll::Ready(Ok(0)) => Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -673,9 +727,9 @@ where
                     *out_len = 0;
                     return_tls_buffer(mem::take(out_buf));
                 }
-                Ok(Poll::Ready(plain_len))
+                Ok(Poll::Ready(accepted_plain))
             }
-            Poll::Pending => Ok(Poll::Ready(plain_len)),
+            Poll::Pending => Ok(Poll::Ready(accepted_plain)),
             Poll::Ready(Err(error)) => Err(error),
         }
     }
@@ -799,30 +853,32 @@ where
         } = self;
         match session {
             TlsSession::Direct(direct) => {
-                let cap0: usize = chunks.0.len().min(TLS_MAX_PLAINTEXT_CHUNK);
-                let cap1: usize = chunks.1.len().min(TLS_MAX_PLAINTEXT_CHUNK - cap0);
-                let pair: (&[u8], &[u8]) = (&chunks.0[..cap0], &chunks.1[..cap1]);
-                let plain_len: usize = cap0 + cap1;
                 if !close_notify
-                    && plain_len <= TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP
+                    && total_plain <= TLS_SMALL_STACK_WRITE_PLAINTEXT_CAP
                     && direct.tx.seq < direct.tx_limit
                 {
                     let mut stack_out: [MaybeUninit<u8>; TLS_SMALL_STACK_WRITE_BUF_SIZE] =
                         [const { MaybeUninit::uninit() }; TLS_SMALL_STACK_WRITE_BUF_SIZE];
                     let encrypted: &[u8] = direct.encrypt_record_uninit(
                         TLS_CONTENT_APPLICATION_DATA,
-                        pair,
+                        chunks,
                         &mut stack_out,
                     )?;
                     return Self::write_encrypted_stack_slice(
-                        tcp, context, out_buf, out_pos, out_len, encrypted, plain_len,
+                        tcp,
+                        context,
+                        out_buf,
+                        out_pos,
+                        out_len,
+                        encrypted,
+                        total_plain,
                     );
                 }
                 Self::encrypt_and_write_direct_large_or_close(
                     tcp,
                     context,
                     direct,
-                    pair,
+                    chunks,
                     close_notify,
                     (out_buf, out_pos, out_len, write_closed),
                 )
