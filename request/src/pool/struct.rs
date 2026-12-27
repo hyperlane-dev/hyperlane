@@ -79,6 +79,8 @@ pub(crate) struct H1PoolStripe<T> {
     pub(crate) entries: Vec<H1StripeEntry<T>>,
     /// Exact count of idle connections currently stored across all buckets in this stripe.
     pub(crate) total: usize,
+    /// Single recycled empty origin bucket reused on sequential keep-alive round trips without reallocating.
+    pub(crate) recycled: Option<H1StripeEntry<T>>,
 }
 
 /// Cache-line padded wrapper preventing false sharing between adjacent HTTP/1.1 pool stripes.

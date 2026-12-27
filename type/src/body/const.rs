@@ -43,6 +43,9 @@ pub(crate) const URL_ENCODED_PERCENT: u8 = b'%';
 /// The byte that stands in for a space in a URL-encoded form.
 pub(crate) const URL_ENCODED_PLUS: u8 = b'+';
 
+/// High-bit mask detecting non-ASCII UTF-8 bytes in a single SIMD form scan.
+pub(crate) const URL_ENCODED_ASCII_HIGH_BIT: u8 = 0x80;
+
 /// Bitwise XOR delta converting ASCII `'+'` (`0x2B`) into `' '` (`0x20`) branchlessly in SIMD.
 pub(crate) const URL_ENCODED_PLUS_SPACE_XOR: u8 = URL_ENCODED_PLUS ^ URL_ENCODED_SPACE;
 

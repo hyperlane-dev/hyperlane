@@ -488,13 +488,47 @@ impl MultipartFormData {
         if raw_bytes.is_empty() {
             return HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         }
-        if raw_bytes.is_ascii() {
-            // SAFETY: `is_ascii()` guarantees every byte is `< 0x80`, which is valid UTF-8.
+        let (is_ascii, has_escape): (bool, bool) = Self::scan_ascii_and_form_escapes(raw_bytes);
+        if is_ascii {
+            // SAFETY: `is_ascii` guarantees every byte is `< 0x80`, which is valid UTF-8.
             let raw_str: &str = unsafe { from_utf8_unchecked(raw_bytes) };
             let mut form: HashMapXxHash3_64<String, String> =
                 HashMap::with_capacity_and_hasher(8, BuildHasherDefault::default());
             let len: usize = raw_bytes.len();
             let mut pos: usize = 0;
+            if !has_escape {
+                while pos < len {
+                    match find_amp_or_eq(&raw_bytes[pos..]) {
+                        Some((rel, delim)) if delim == EQUAL_U8 => {
+                            let eq_pos: usize = pos + rel;
+                            let val_start: usize = eq_pos + 1;
+                            let pair_end: usize =
+                                match find_byte_swar(&raw_bytes[val_start..], AND_U8) {
+                                    Some(amp_rel) => val_start + amp_rel,
+                                    None => len,
+                                };
+                            if eq_pos > pos {
+                                form.insert(
+                                    raw_str[pos..eq_pos].to_owned(),
+                                    raw_str[val_start..pair_end].to_owned(),
+                                );
+                            }
+                            pos = if pair_end < len { pair_end + 1 } else { len };
+                        }
+                        other => {
+                            let pair_end: usize = match other {
+                                Some((rel, _)) => pos + rel,
+                                None => len,
+                            };
+                            if pair_end > pos {
+                                form.insert(raw_str[pos..pair_end].to_owned(), String::new());
+                            }
+                            pos = if pair_end < len { pair_end + 1 } else { len };
+                        }
+                    }
+                }
+                return form;
+            }
             while pos < len {
                 match find_amp_or_eq(&raw_bytes[pos..]) {
                     Some((rel, delim)) if delim == EQUAL_U8 => {
@@ -506,10 +540,14 @@ impl MultipartFormData {
                             None => len,
                         };
                         if eq_pos > pos {
-                            let key: String = Self::decode_form_component(&raw_str[pos..eq_pos]);
+                            let key: String =
+                                Self::decode_form_component_inner(&raw_str[pos..eq_pos], true);
                             form.insert(
                                 key,
-                                Self::decode_form_component(&raw_str[val_start..pair_end]),
+                                Self::decode_form_component_inner(
+                                    &raw_str[val_start..pair_end],
+                                    true,
+                                ),
                             );
                         }
                         pos = if pair_end < len { pair_end + 1 } else { len };
@@ -520,7 +558,8 @@ impl MultipartFormData {
                             None => len,
                         };
                         if pair_end > pos {
-                            let key: String = Self::decode_form_component(&raw_str[pos..pair_end]);
+                            let key: String =
+                                Self::decode_form_component_inner(&raw_str[pos..pair_end], true);
                             form.insert(key, String::new());
                         }
                         pos = if pair_end < len { pair_end + 1 } else { len };
@@ -549,6 +588,82 @@ impl MultipartFormData {
             form.insert(key, Self::decode_form_component(value));
         }
         form
+    }
+
+    /// Scans `bytes` in a single 16-byte SIMD pass (NEON/SSE2) reporting `(is_ascii, has_plus_or_percent)`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw URL-encoded form body bytes.
+    ///
+    /// # Returns
+    ///
+    /// - `(bool, bool)` - Tuple of `(is_pure_ascii, contains_plus_or_percent)`.
+    #[inline(always)]
+    fn scan_ascii_and_form_escapes(bytes: &[u8]) -> (bool, bool) {
+        let len: usize = bytes.len();
+        let mut idx: usize = 0;
+        let mut has_escape: bool = false;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vplus: uint8x16_t = vdupq_n_u8(URL_ENCODED_PLUS);
+                let vpct: uint8x16_t = vdupq_n_u8(URL_ENCODED_PERCENT);
+                let mut acc_or: uint8x16_t = vdupq_n_u8(0);
+                let mut acc_esc: uint8x16_t = vdupq_n_u8(0);
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    acc_or = vorrq_u8(acc_or, chunk);
+                    let esc: uint8x16_t = vorrq_u8(vceqq_u8(chunk, vplus), vceqq_u8(chunk, vpct));
+                    acc_esc = vorrq_u8(acc_esc, esc);
+                    idx += 16;
+                }
+                if vmaxvq_u8(acc_or) >= URL_ENCODED_ASCII_HIGH_BIT {
+                    return (false, true);
+                }
+                if vmaxvq_u8(acc_esc) != 0 {
+                    has_escape = true;
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vplus: __m128i = _mm_set1_epi8(URL_ENCODED_PLUS as i8);
+                let vpct: __m128i = _mm_set1_epi8(URL_ENCODED_PERCENT as i8);
+                let mut acc_or: __m128i = _mm_set1_epi8(0);
+                let mut acc_esc: __m128i = _mm_set1_epi8(0);
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    acc_or = _mm_or_si128(acc_or, chunk);
+                    let esc: __m128i =
+                        _mm_or_si128(_mm_cmpeq_epi8(chunk, vplus), _mm_cmpeq_epi8(chunk, vpct));
+                    acc_esc = _mm_or_si128(acc_esc, esc);
+                    idx += 16;
+                }
+                if _mm_movemask_epi8(acc_or) != 0 {
+                    return (false, true);
+                }
+                if _mm_movemask_epi8(acc_esc) != 0 {
+                    has_escape = true;
+                }
+            }
+        }
+        while idx < len {
+            let byte: u8 = bytes[idx];
+            if byte >= URL_ENCODED_ASCII_HIGH_BIT {
+                return (false, true);
+            }
+            if byte == URL_ENCODED_PLUS || byte == URL_ENCODED_PERCENT {
+                has_escape = true;
+            }
+            idx += 1;
+        }
+        (true, has_escape)
     }
 
     /// Finds the first `+` or `%` byte in `bytes` using 16-byte SIMD (NEON/SSE2) when available.
@@ -626,13 +741,28 @@ impl MultipartFormData {
     /// # Returns
     ///
     /// - `String` - The decoded component.
+    #[inline(always)]
     fn decode_form_component(component: &str) -> String {
+        Self::decode_form_component_inner(component, false)
+    }
+
+    /// Decodes one percent-encoded form component, skipping the ASCII check when `known_ascii` is `true`.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - The raw component of the form body.
+    /// - `bool` - `true` when the caller has already proven `component` is pure ASCII.
+    ///
+    /// # Returns
+    ///
+    /// - `String` - The decoded component.
+    fn decode_form_component_inner(component: &str, known_ascii: bool) -> String {
         let bytes: &[u8] = component.as_bytes();
         let len: usize = bytes.len();
         let Some(first_escape) = Self::find_form_escape_offset(bytes) else {
             return component.to_owned();
         };
-        let mut maybe_non_ascii: bool = !component.is_ascii();
+        let mut maybe_non_ascii: bool = !known_ascii && !component.is_ascii();
         let mut decoded: Vec<u8> = Vec::with_capacity(len);
         let src_ptr: *const u8 = bytes.as_ptr();
         let dst_ptr: *mut u8 = decoded.as_mut_ptr();

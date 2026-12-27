@@ -280,6 +280,9 @@ pub(crate) const RESP_KEY_VARY: &str = "vary";
 /// Lowercase `etag` response header name.
 pub(crate) const RESP_KEY_ETAG: &str = "etag";
 
+/// Terminating zero-size chunk sequence (`0\r\n\r\n`) without trailers.
+pub(crate) const CHUNKED_ZERO_END: &[u8] = b"0\r\n\r\n";
+
 /// The separator before a chunk extension.
 pub(crate) const CHUNK_EXTENSION_SEPARATOR: u8 = b';';
 

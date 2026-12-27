@@ -443,15 +443,33 @@ fn multipart_and_form_edge_cases_cover_all_branches() {
         Some(&"0123456789abcdef ".to_string())
     );
     let bare_form: HashMapXxHash3_64<String, String> =
-        MultipartFormData::parse_url_encoded("flag&a=1&bare");
+        MultipartFormData::parse_url_encoded("=drop&flag&&a=1&bare&");
     assert_eq!(bare_form.get("flag"), Some(&String::new()));
     assert_eq!(bare_form.get("a"), Some(&"1".to_string()));
     assert_eq!(bare_form.get("bare"), Some(&String::new()));
+    let escaped_bare_form: HashMapXxHash3_64<String, String> =
+        MultipartFormData::parse_url_encoded("=drop+1&flag+only&&a=b%20c&bare+end");
+    assert_eq!(escaped_bare_form.get("flag only"), Some(&String::new()));
+    assert_eq!(escaped_bare_form.get("a"), Some(&"b c".to_string()));
+    assert_eq!(escaped_bare_form.get("bare end"), Some(&String::new()));
     let non_ascii_form: HashMapXxHash3_64<String, String> =
         MultipartFormData::parse_url_encoded(b"name=caf\xc3\xa9&&=drop&bare&k=v");
     assert_eq!(non_ascii_form.get("name"), Some(&"café".to_string()));
     assert_eq!(non_ascii_form.get("bare"), Some(&String::new()));
     assert_eq!(non_ascii_form.get("k"), Some(&"v".to_string()));
+    let clean_ascii_edge_form: HashMapXxHash3_64<String, String> =
+        MultipartFormData::parse_url_encoded(b"=drop&&flag&a=1&tail_bare");
+    assert_eq!(clean_ascii_edge_form.get("flag"), Some(&String::new()));
+    assert_eq!(clean_ascii_edge_form.get("a"), Some(&"1".to_string()));
+    assert_eq!(clean_ascii_edge_form.get("tail_bare"), Some(&String::new()));
+    assert_eq!(clean_ascii_edge_form.len(), 3);
+    let non_ascii_simd_form: HashMapXxHash3_64<String, String> =
+        MultipartFormData::parse_url_encoded(b"0123456789abcdef\xc3\xa9=1&plain=a+b");
+    assert_eq!(
+        non_ascii_simd_form.get("0123456789abcdefé"),
+        Some(&"1".to_string())
+    );
+    assert_eq!(non_ascii_simd_form.get("plain"), Some(&"a b".to_string()));
     let simd_form: HashMapXxHash3_64<String, String> = MultipartFormData::parse_url_encoded(
         "plus_long=word1+word2+word3+word4+word5+word6&pct_mid=0123456789abcdef+a%20b%C3%A9+0123456789abcdef%ZZ+0123456789abcdef&pct_end=+123456789abcde%&pct_tail=short+%C3%A9",
     );

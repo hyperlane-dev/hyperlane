@@ -28,6 +28,12 @@ pub(crate) const FMT_PARALLEL_MIN_DIRS: usize = 4;
 /// Maximum worker threads spawned for parallel workspace attribute formatting.
 pub(crate) const FMT_MAX_WORKERS: usize = 16;
 
+/// Initial read buffer capacity allocated per CLI attribute-formatting worker.
+pub(crate) const FMT_WORKER_READ_BUF_CAP: usize = 65_536;
+
+/// Subdirectory names flattened one extra level so large workspace crates distribute evenly across workers.
+pub(crate) const FMT_FLATTEN_SUBDIRS: &[&str] = &["src", "tests"];
+
 /// ASCII high-bit mask used to detect non-ASCII UTF-8 bytes in a single SIMD pass.
 pub(crate) const FMT_ASCII_HIGH_BIT: u8 = 0x80;
 

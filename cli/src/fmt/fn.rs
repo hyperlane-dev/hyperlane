@@ -367,21 +367,20 @@ fn find_line_end(bytes: &[u8], start: usize) -> usize {
     len
 }
 
-/// Single-pass Hyperlane attribute formatter returning `Some((formatted, hits))` only when `source` changes.
-///
-/// Uses 16-byte SIMD scanning to skip clean code blocks and allocates zero output bytes when
-/// `source` has no CRLF line endings and no attributes need normalization.
+/// Single-pass Hyperlane attribute formatter starting from byte offset `start_pos`.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw Rust source code.
+/// - `usize` - First candidate `#` or `\r` byte offset already discovered by a prior scan.
 /// - `&mut String` - Reusable scratch buffer for normalizing candidate attribute lines.
 ///
 /// # Returns
 ///
 /// - `Option<(String, usize)>` - `Some((formatted_source, normalized_attribute_count))` if modified, or `None` if already formatted.
-pub(crate) fn try_format_hyperlane_attributes_with_scratch(
+pub(crate) fn try_format_hyperlane_attributes_from(
     source: &str,
+    start_pos: usize,
     scratch: &mut String,
 ) -> Option<(String, usize)> {
     let bytes: &[u8] = source.as_bytes();
@@ -389,7 +388,7 @@ pub(crate) fn try_format_hyperlane_attributes_with_scratch(
     let mut hits: usize = 0;
     let mut out: Option<String> = None;
     let mut copied_up_to: usize = 0;
-    let mut pos: usize = 0;
+    let mut pos: usize = start_pos;
     while pos < len {
         let Some(rel) = find_hash_or_cr(&bytes[pos..]) else {
             break;
@@ -467,24 +466,29 @@ pub(crate) fn format_hyperlane_attributes_with_scratch(
     source: &str,
     scratch: &mut String,
 ) -> (String, usize) {
-    try_format_hyperlane_attributes_with_scratch(source, scratch)
+    try_format_hyperlane_attributes_from(source, 0, scratch)
         .unwrap_or_else(|| (source.to_owned(), 0))
 }
 
-/// Checks whether `source` requires any Hyperlane attribute or CRLF normalization without allocating output.
+/// Checks whether `source` starting at `start_pos` requires any Hyperlane attribute or CRLF normalization without allocating output.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw Rust source code.
+/// - `usize` - First candidate `#` or `\r` byte offset already discovered by a prior scan.
 /// - `&mut String` - Reusable scratch buffer for normalizing candidate attribute lines.
 ///
 /// # Returns
 ///
 /// - `bool` - `true` if formatting `source` would change its contents.
-pub(crate) fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut String) -> bool {
+pub(crate) fn source_needs_hyperlane_attr_format_from(
+    source: &str,
+    start_pos: usize,
+    scratch: &mut String,
+) -> bool {
     let bytes: &[u8] = source.as_bytes();
     let len: usize = bytes.len();
-    let mut pos: usize = 0;
+    let mut pos: usize = start_pos;
     while pos < len {
         let Some(rel) = find_hash_or_cr(&bytes[pos..]) else {
             break;
@@ -522,6 +526,39 @@ pub(crate) fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut Str
         pos = if has_nl { nl_pos + 1 } else { len };
     }
     false
+}
+
+/// Test wrapper forwarding to [`try_format_hyperlane_attributes_from`] at offset `0`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Rust source code.
+/// - `&mut String` - Reusable scratch buffer.
+///
+/// # Returns
+///
+/// - `Option<(String, usize)>` - Formatted source and hit count when modified.
+#[cfg(test)]
+pub(crate) fn try_format_hyperlane_attributes_with_scratch(
+    source: &str,
+    scratch: &mut String,
+) -> Option<(String, usize)> {
+    try_format_hyperlane_attributes_from(source, 0, scratch)
+}
+
+/// Test wrapper forwarding to [`source_needs_hyperlane_attr_format_from`] at offset `0`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw Rust source code.
+/// - `&mut String` - Reusable scratch buffer.
+///
+/// # Returns
+///
+/// - `bool` - `true` when formatting would modify `source`.
+#[cfg(test)]
+pub(crate) fn source_needs_hyperlane_attr_format(source: &str, scratch: &mut String) -> bool {
+    source_needs_hyperlane_attr_format_from(source, 0, scratch)
 }
 
 /// Runs `cargo fmt --all` (or `--all -- --check`) inside `workspace_dir`.
