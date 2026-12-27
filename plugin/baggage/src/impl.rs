@@ -522,6 +522,24 @@ impl StackBaggageBuf {
         }
     }
 
+    /// Borrows the serialized W3C Baggage header bytes as a `&str` without allocating.
+    ///
+    /// # Returns
+    ///
+    /// - `&str` - Borrowed serialized header string.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn as_str(&self) -> &str {
+        let Self { buf, len, overflow } = self;
+        if let Some(spilled) = overflow.as_deref() {
+            return spilled;
+        }
+        // SAFETY: Exactly `0..*len` bytes of `buf` were initialized with valid UTF-8/ASCII.
+        let bytes: &[u8] = unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), *len) };
+        // SAFETY: Every byte written to `buf` came from `&str` or ASCII delimiters.
+        unsafe { from_utf8_unchecked(bytes) }
+    }
+
     /// Finalizes the serialized W3C Baggage header into an owned [`String`].
     ///
     /// # Returns
@@ -659,31 +677,25 @@ impl BaggageEngine {
         snap
     }
 
-    /// Parses, validates, and filters incoming `baggage` headers into `out`, applying static defaults.
+    /// Parses comma-joined incoming `baggage` header bytes into `out`, applying mode, limits, and static defaults.
     ///
     /// # Arguments
     ///
-    /// - `&[String]` - Raw incoming `baggage` header values.
+    /// - `&[u8]` - Comma-joined incoming `baggage` header bytes.
     /// - `&mut BaggageContext` - Recycled destination baggage context.
     /// - `&BaggageTelemetryStripe` - Calling thread's atomic telemetry stripe.
     ///
     /// # Returns
     ///
     /// - `Result<(), BaggageError>` - `Ok(())` on success or sanitized parse; `Err` only under [`BaggageMode::Enforce`].
-    pub(crate) fn parse_headers_into(
+    pub(crate) fn parse_bytes_into(
         &self,
-        raw_values: &[String],
+        joined_bytes: &[u8],
         out: &mut BaggageContext,
         stripe: &BaggageTelemetryStripe,
     ) -> Result<(), BaggageError> {
         let Self { inner } = self;
-        let mut total_bytes: usize = 0;
-        for (header_idx, header_val) in raw_values.iter().enumerate() {
-            if header_idx > 0 {
-                total_bytes += 1;
-            }
-            total_bytes += header_val.len();
-        }
+        let total_bytes: usize = joined_bytes.len();
         out.set_raw_bytes(total_bytes);
         if total_bytes > inner.max_bytes {
             if inner.mode == BaggageMode::Enforce {
@@ -695,53 +707,47 @@ impl BaggageEngine {
         let mut consumed_bytes: usize = 0;
         let mut parsed_count: u64 = 0;
         let mut filtered_count: u64 = 0;
-        for (h_idx, header_val) in raw_values.iter().enumerate() {
-            if h_idx > 0 {
-                consumed_bytes += 1;
+        for (m_idx, raw_member) in joined_bytes
+            .split(|b: &u8| *b == ASCII_COMMA_BYTE)
+            .enumerate()
+        {
+            let member_overhead: usize = if m_idx > 0 { 1 } else { 0 };
+            let next_bytes: usize = consumed_bytes + member_overhead + raw_member.len();
+            if next_bytes > inner.max_bytes {
+                out.set_truncated(true);
+                out.set_sanitized(true);
+                break;
             }
-            for (m_idx, raw_member) in header_val
-                .as_bytes()
-                .split(|b: &u8| *b == ASCII_COMMA_BYTE)
-                .enumerate()
-            {
-                let member_overhead: usize = if m_idx > 0 { 1 } else { 0 };
-                let next_bytes: usize = consumed_bytes + member_overhead + raw_member.len();
-                if next_bytes > inner.max_bytes {
-                    out.set_truncated(true);
-                    out.set_sanitized(true);
-                    break;
-                }
-                consumed_bytes = next_bytes;
-                let entry: BaggageEntry = match parse_single_member(raw_member, inner) {
-                    Ok(entry) => entry,
-                    Err(err) => {
-                        if inner.mode == BaggageMode::Enforce {
-                            return Err(err);
-                        }
-                        out.set_sanitized(true);
-                        continue;
-                    }
-                };
-                if !is_key_allowed(entry.get_key().as_str(), &inner.allowlist, &inner.denylist) {
-                    filtered_count += 1;
-                    out.set_sanitized(true);
-                    continue;
-                }
-                let exists: bool = out
-                    .get_entries()
-                    .iter()
-                    .any(|item: &BaggageEntry| item.get_key().as_str() == entry.get_key().as_str());
-                if !exists && out.get_entries().len() >= inner.max_members {
+            consumed_bytes = next_bytes;
+            let entry: BaggageEntry = match parse_single_member(raw_member, inner) {
+                Ok(entry) => entry,
+                Err(err) => {
                     if inner.mode == BaggageMode::Enforce {
-                        return Err(BaggageError::LimitsExceeded);
+                        return Err(err);
                     }
-                    out.set_truncated(true);
                     out.set_sanitized(true);
                     continue;
                 }
-                let _: bool = upsert_baggage_entry(out.get_mut_entries(), entry);
-                parsed_count += 1;
+            };
+            if !is_key_allowed(entry.get_key().as_str(), &inner.allowlist, &inner.denylist) {
+                filtered_count += 1;
+                out.set_sanitized(true);
+                continue;
             }
+            let exists: bool = out
+                .get_entries()
+                .iter()
+                .any(|item: &BaggageEntry| item.get_key().as_str() == entry.get_key().as_str());
+            if !exists && out.get_entries().len() >= inner.max_members {
+                if inner.mode == BaggageMode::Enforce {
+                    return Err(BaggageError::LimitsExceeded);
+                }
+                out.set_truncated(true);
+                out.set_sanitized(true);
+                continue;
+            }
+            let _: bool = upsert_baggage_entry(out.get_mut_entries(), entry);
+            parsed_count += 1;
         }
         for default_entry in inner.default_entries.iter() {
             let exists: bool = out
@@ -786,42 +792,53 @@ impl BaggageEngine {
         let Self { inner } = self;
         let stripe: &BaggageTelemetryStripe = &inner.telemetry[current_telemetry_stripe_index()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        let raw_header: Option<VecDeque<String>> =
-            ctx.get_request().try_get_header(BAGGAGE_HEADER_NAME);
-        let mut baggage_ctx: BaggageContext = ctx
-            .try_get_attribute::<BaggageContext, _>(BAGGAGE_ATTR)
-            .unwrap_or_default();
-        baggage_ctx.reset_in_place();
-        let Some(values) = raw_header else {
-            stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
-            for default_entry in inner.default_entries.iter() {
-                if baggage_ctx.get_entries().len() < inner.max_members {
-                    baggage_ctx.get_mut_entries().push(default_entry.clone());
+        let mut stack_buf: StackBaggageBuf = StackBaggageBuf::new();
+        let has_header: bool = match find_request_header_values(
+            ctx.get_request().get_headers(),
+            BAGGAGE_HEADER_NAME,
+        ) {
+            Some(values) if !values.is_empty() => {
+                for (idx, val) in values.iter().enumerate() {
+                    if idx > 0 {
+                        stack_buf.push_byte(ASCII_COMMA_BYTE);
+                    }
+                    stack_buf.push_str(val.as_str());
                 }
+                true
             }
-            let _: &mut Context = ctx.set_attribute(BAGGAGE_ATTR, baggage_ctx);
-            return Some(Status::Continue);
+            _ => false,
         };
-        if values.is_empty() {
+        if !has_header {
             stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
-            for default_entry in inner.default_entries.iter() {
-                if baggage_ctx.get_entries().len() < inner.max_members {
-                    baggage_ctx.get_mut_entries().push(default_entry.clone());
-                }
+            if let Some(existing) = find_baggage_ref(ctx.get_attributes())
+                && existing.get_raw_bytes() == 0
+                && !existing.get_truncated()
+                && !existing.get_sanitized()
+                && existing.get_entries().as_slice() == &*inner.default_entries
+            {
+                return Some(Status::Continue);
             }
-            let _: &mut Context = ctx.set_attribute(BAGGAGE_ATTR, baggage_ctx);
+            mutate_baggage_slot(ctx, &mut |baggage_ctx: &mut BaggageContext| {
+                baggage_ctx.reset_in_place();
+                for default_entry in inner.default_entries.iter() {
+                    if baggage_ctx.get_entries().len() < inner.max_members {
+                        baggage_ctx.get_mut_entries().push(default_entry.clone());
+                    }
+                }
+            });
             return Some(Status::Continue);
         }
         stripe.parsed_headers.fetch_add(1, Ordering::Relaxed);
-        let values_vec: Vec<String> = values.into_iter().collect();
-        match self.parse_headers_into(&values_vec, &mut baggage_ctx, stripe) {
-            Ok(()) => {
-                let _: &mut Context = ctx.set_attribute(BAGGAGE_ATTR, baggage_ctx);
-                Some(Status::Continue)
-            }
+        let raw_bytes: &[u8] = stack_buf.as_str().as_bytes();
+        let mut parse_res: Result<(), BaggageError> = Ok(());
+        mutate_baggage_slot(ctx, &mut |baggage_ctx: &mut BaggageContext| {
+            baggage_ctx.reset_in_place();
+            parse_res = self.parse_bytes_into(raw_bytes, baggage_ctx, stripe);
+        });
+        match parse_res {
+            Ok(()) => Some(Status::Continue),
             Err(_) => {
                 stripe.rejected_requests.fetch_add(1, Ordering::Relaxed);
-                let _: &mut Context = ctx.set_attribute(BAGGAGE_ATTR, baggage_ctx);
                 stage_reject_marker(ctx);
                 None
             }
@@ -896,26 +913,30 @@ impl BaggageEngine {
         {
             return false;
         }
-        let header_val: String = {
-            let Some(baggage) = ctx.try_get_attribute_ref::<BaggageContext, _>(BAGGAGE_ATTR) else {
-                return false;
-            };
-            let entries: &Vec<BaggageEntry> = baggage.get_entries();
-            if entries.is_empty() {
-                return false;
-            }
-            if baggage.get_raw_bytes() == 0
-                && let Some(frozen) = inner.frozen_default_header.as_ref()
-                && entries.as_slice() == &*inner.default_entries
-            {
-                frozen.clone()
-            } else {
-                serialize_baggage_entries(entries)
-            }
+        let Some(baggage) = find_baggage_ref(ctx.get_attributes()) else {
+            return false;
         };
-        let _: &mut Response = ctx
-            .get_mut_response()
-            .set_header(&inner.response_header_name, header_val);
+        let entries: &Vec<BaggageEntry> = baggage.get_entries();
+        if entries.is_empty() {
+            return false;
+        }
+        if baggage.get_raw_bytes() == 0
+            && let Some(frozen) = inner.frozen_default_header.as_deref()
+            && entries.as_slice() == &*inner.default_entries
+        {
+            set_response_header_in_place(
+                ctx.get_mut_response(),
+                inner.response_header_name.as_str(),
+                frozen,
+            );
+        } else {
+            let stack_buf: StackBaggageBuf = serialize_baggage_entries_buf(entries);
+            set_response_header_in_place(
+                ctx.get_mut_response(),
+                inner.response_header_name.as_str(),
+                stack_buf.as_str(),
+            );
+        }
         let stripe: &BaggageTelemetryStripe = &inner.telemetry[current_telemetry_stripe_index()];
         stripe
             .response_headers_written

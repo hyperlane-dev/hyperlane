@@ -25,7 +25,7 @@ pub(crate) use {r#fn::*, r#static::*};
 use std::{
     array::from_fn,
     cmp::Reverse,
-    collections::VecDeque,
+    collections::HashMap,
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
@@ -43,7 +43,8 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CONTENT_TYPE, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory,
-        HttpStatus, Method, Request, Response, ResponseError, ServerHook, Status, Stream,
+        HttpStatus, Method, Request, RequestHeaders, Response, ResponseError, ServerHook, Status,
+        Stream,
     },
     lombok_macros::*,
 };

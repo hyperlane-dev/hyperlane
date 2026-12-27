@@ -193,8 +193,10 @@ pub(crate) struct MatchedClearDecision {
 
 /// Shared immutable compiled state backing [`ClearSiteDataEngine`].
 pub(crate) struct ClearSiteDataEngineInner {
+    /// Linear small-set exact-path rule buckets (`<= EXACT_LINEAR_THRESHOLD`) avoiding SipHash.
+    pub(crate) exact_small: ExactRuleSmall,
     /// `O(1)` exact-path rule buckets (supporting multiple methods/triggers on the same path).
-    pub(crate) exact_rules: HashMap<Box<str>, Box<[CompiledClearRule]>>,
+    pub(crate) exact_rules: ExactRuleMap,
     /// Segment-bounded prefix rule buckets sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixClearRule]>,
     /// Fast flag skipping path rule lookup when no path rules are configured.

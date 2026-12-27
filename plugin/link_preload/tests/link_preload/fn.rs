@@ -925,3 +925,120 @@ fn test_global_plugin_hooks_lifecycle() {
     assert_eq!(snap.get_responses_enriched(), 1);
     assert_eq!(snap.get_static_links_emitted(), 1);
 }
+
+#[test]
+fn test_link_preload_large_maps_exact_rules_and_slot_edges() {
+    let mut req_hdrs: RequestHeaders = RequestHeaders::default();
+    assert!(find_request_header_front(&req_hdrs, HEADER_LINK_LOWER).is_none());
+    let mut dq: VecDeque<String> = VecDeque::new();
+    dq.push_back("</a.css>; rel=preload".to_owned());
+    let _: Option<VecDeque<String>> = req_hdrs.insert("x-a".to_owned(), dq.clone());
+    assert!(find_request_header_front(&req_hdrs, HEADER_LINK_LOWER).is_none());
+    for i in 0..6usize {
+        let _: Option<VecDeque<String>> = req_hdrs.insert(format!("x-{i}"), dq.clone());
+    }
+    assert!(find_request_header_front(&req_hdrs, HEADER_LINK_LOWER).is_none());
+    let _: Option<VecDeque<String>> = req_hdrs.insert(HEADER_LINK_LOWER.to_owned(), dq.clone());
+    assert!(find_request_header_front(&req_hdrs, HEADER_LINK_LOWER).is_some());
+
+    let mut resp_hdrs: ResponseHeaders = ResponseHeaders::default();
+    assert!(
+        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE)
+            .is_none()
+    );
+    let mut dq_ct: VecDeque<String> = VecDeque::new();
+    dq_ct.push_back("text/html".to_owned());
+    let _: Option<VecDeque<String>> = resp_hdrs.insert("x-a".to_owned(), dq_ct.clone());
+    assert!(
+        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE)
+            .is_none()
+    );
+    let _: Option<VecDeque<String>> =
+        resp_hdrs.insert(HEADER_CONTENT_TYPE_TITLE.to_owned(), dq_ct.clone());
+    let _: Option<VecDeque<String>> = resp_hdrs.insert("x-b".to_owned(), dq_ct.clone());
+    let _: Option<VecDeque<String>> = resp_hdrs.insert("x-c".to_owned(), dq_ct.clone());
+    assert_eq!(
+        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE),
+        Some("text/html")
+    );
+    for i in 0..6usize {
+        let _: Option<VecDeque<String>> = resp_hdrs.insert(format!("x-r-{i}"), dq_ct.clone());
+    }
+    assert_eq!(
+        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE),
+        Some("text/html")
+    );
+    let _: Option<VecDeque<String>> = resp_hdrs.insert(CONTENT_TYPE.to_owned(), dq_ct.clone());
+    assert_eq!(
+        find_response_header_front_pair(&resp_hdrs, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE),
+        Some("text/html")
+    );
+    let mut resp_big_miss: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..6usize {
+        let _: Option<VecDeque<String>> = resp_big_miss.insert(format!("x-m-{i}"), dq_ct.clone());
+    }
+    assert!(
+        find_response_header_front_pair(&resp_big_miss, CONTENT_TYPE, HEADER_CONTENT_TYPE_TITLE)
+            .is_none()
+    );
+
+    let mut ctx: Context = Context::default();
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_INCOMING_LINKS_MAP_KEY).is_none());
+    ctx.set_attribute("p0", 1u8);
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_INCOMING_LINKS_MAP_KEY).is_none());
+    put_incoming_links_slot(&mut ctx, Vec::new());
+    put_incoming_links_slot(&mut ctx, Vec::new());
+    let shared: ArcAnySendSync = Arc::clone(
+        ctx.get_attributes()
+            .get(ATTR_INCOMING_LINKS_MAP_KEY)
+            .unwrap(),
+    );
+    put_incoming_links_slot(&mut ctx, Vec::new());
+    drop(shared);
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(ATTR_INCOMING_LINKS_MAP_KEY.to_owned(), Arc::new(9u8));
+    put_incoming_links_slot(&mut ctx, Vec::new());
+    for i in 1..7usize {
+        ctx.set_attribute(format!("pad_{i}"), i);
+    }
+    assert!(find_attr_ref(ctx.get_attributes(), ATTR_INCOMING_LINKS_MAP_KEY).is_some());
+    put_incoming_links_slot(&mut ctx, Vec::new());
+    let mut big_miss: Context = Context::default();
+    for i in 0..7usize {
+        big_miss.set_attribute(format!("bm_{i}"), i);
+    }
+    assert!(find_attr_ref(big_miss.get_attributes(), ATTR_INCOMING_LINKS_MAP_KEY).is_none());
+    put_incoming_links_slot(&mut big_miss, Vec::new());
+
+    let mut cfg: LinkPreloadConfig = LinkPreloadConfig::default();
+    for i in 0..10usize {
+        cfg = cfg.with_path_rule(LinkPathRule::exact(
+            format!("/page-{i}"),
+            vec![LinkEntry::preload(format!("/s-{i}.css"), LinkAs::Style)],
+        ));
+    }
+    let big_eng: LinkPreloadEngine = LinkPreloadEngine::compile(cfg).unwrap();
+    let mut ctx_hit: Context = make_ctx("/page-4", 200, Some("text/html"));
+    assert_eq!(
+        big_eng.process_response_sync(&mut ctx_hit),
+        Status::Continue
+    );
+    assert!(
+        ctx_hit
+            .get_response()
+            .try_get_header_front(HEADER_LINK)
+            .is_some()
+    );
+    let mut ctx_miss: Context = make_ctx("/missing", 200, Some("text/html"));
+    assert_eq!(
+        big_eng.process_response_sync(&mut ctx_miss),
+        Status::Continue
+    );
+    assert!(
+        ctx_miss
+            .get_response()
+            .try_get_header_front(HEADER_LINK)
+            .is_none()
+    );
+}

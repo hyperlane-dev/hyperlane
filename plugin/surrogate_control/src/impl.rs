@@ -667,7 +667,8 @@ impl SurrogateControlEngine {
     /// # Returns
     ///
     /// - `&CompiledSurrogateRule` - Matching compiled rule bundle.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn resolve_rule(&self, path: &str) -> &CompiledSurrogateRule {
         let Self { inner } = self;
         for rule in inner.path_rules.iter() {
@@ -720,12 +721,13 @@ impl SurrogateControlEngine {
         if !inner.parse_surrogate_capability {
             return false;
         }
-        let parsed: Option<SurrogateCapabilities> = ctx
-            .get_request()
-            .try_get_header(SURROGATE_CAPABILITY_HEADER)
-            .and_then(|vals: VecDeque<String>| parse_surrogate_capability_values(&vals));
+        let parsed: Option<SurrogateCapabilities> = find_request_header_values(
+            ctx.get_request().get_headers(),
+            SURROGATE_CAPABILITY_HEADER,
+        )
+        .and_then(parse_surrogate_capability_values);
         if let Some(capabilities) = parsed {
-            ctx.set_attribute(SURROGATE_CAPABILITIES_ATTR, capabilities);
+            put_capabilities_slot(ctx, capabilities);
             stripe.capability_parsed.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -745,8 +747,7 @@ impl SurrogateControlEngine {
     pub fn apply_response(&self, ctx: &mut Context) -> bool {
         let Self { inner } = self;
         let stripe: &SurrogateTelemetryStripe = &inner.telemetry[current_stripe_index()];
-        let path: String = ctx.get_request().get_path().clone();
-        let rule: &CompiledSurrogateRule = self.resolve_rule(&path);
+        let rule: &CompiledSurrogateRule = self.resolve_rule(ctx.get_request().get_path().as_str());
         if rule.strip_downstream_headers {
             let stripped: bool = strip_surrogate_response_headers(ctx.get_mut_response());
             if stripped {
@@ -759,9 +760,66 @@ impl SurrogateControlEngine {
             stripe.skipped_status.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let dynamic_keys: Option<Vec<String>> =
-            ctx.try_get_attribute::<Vec<String>, _>(SURROGATE_DYNAMIC_KEYS_ATTR);
+        let merged_dynamic: Option<(Option<String>, Option<String>)> =
+            find_attr_ref(ctx.get_attributes(), SURROGATE_DYNAMIC_KEYS_ATTR_MAP_KEY)
+                .and_then(|slot: &ArcAnySendSync| slot.downcast_ref::<Vec<String>>())
+                .map(|dyn_keys: &Vec<String>| {
+                    merge_dynamic_keys(&rule.static_keys, dyn_keys, inner.emit_cache_tag)
+                });
         let response: &mut Response = ctx.get_mut_response();
+        if response.get_headers().is_empty() {
+            let mut batch: [(&str, &str); 5] = [("", ""); 5];
+            let mut batch_len: usize = 0;
+            if let Some(sc_val) = rule.surrogate_control.as_deref() {
+                batch[batch_len] = (SURROGATE_CONTROL_HEADER, sc_val);
+                batch_len += 1;
+                stripe
+                    .surrogate_control_injected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some((ref merged_sk, ref merged_ct)) = merged_dynamic {
+                if let Some(sk_val) = merged_sk.as_deref() {
+                    batch[batch_len] = (SURROGATE_KEY_HEADER, sk_val);
+                    batch_len += 1;
+                    if let Some(ct_val) = merged_ct.as_deref() {
+                        batch[batch_len] = (CACHE_TAG_HEADER, ct_val);
+                        batch_len += 1;
+                    }
+                    stripe
+                        .surrogate_key_injected
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            } else if let Some(sk_val) = rule.surrogate_key.as_deref() {
+                batch[batch_len] = (SURROGATE_KEY_HEADER, sk_val);
+                batch_len += 1;
+                if let Some(ct_val) = rule.cache_tag.as_deref() {
+                    batch[batch_len] = (CACHE_TAG_HEADER, ct_val);
+                    batch_len += 1;
+                }
+                stripe
+                    .surrogate_key_injected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(cdn_val) = rule.cdn_cache_control.as_deref() {
+                batch[batch_len] = (CDN_CACHE_CONTROL_HEADER, cdn_val);
+                batch_len += 1;
+                stripe
+                    .cdn_cache_control_injected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(browser_val) = rule.browser_cache_control.as_deref() {
+                batch[batch_len] = (CACHE_CONTROL_HEADER, browser_val);
+                batch_len += 1;
+                stripe
+                    .browser_cache_control_injected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if batch_len > 0 {
+                let _: &mut Response = response.set_headers_batch(&batch[..batch_len]);
+                return true;
+            }
+            return false;
+        }
         let mut modified: bool = false;
         if let Some(sc_val) = rule.surrogate_control.as_deref() {
             let skip: bool = inner.skip_if_present
@@ -774,9 +832,7 @@ impl SurrogateControlEngine {
                 modified = true;
             }
         }
-        if let Some(dyn_keys) = dynamic_keys.as_deref() {
-            let (merged_sk, merged_ct): (Option<String>, Option<String>) =
-                merge_dynamic_keys(&rule.static_keys, dyn_keys, inner.emit_cache_tag);
+        if let Some((merged_sk, merged_ct)) = merged_dynamic {
             if let Some(sk_val) = merged_sk.as_deref() {
                 set_response_header_single(response, SURROGATE_KEY_HEADER, sk_val);
                 if let Some(ct_val) = merged_ct.as_deref() {

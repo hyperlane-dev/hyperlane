@@ -1008,3 +1008,141 @@ async fn test_global_plugin_hooks_h11_and_h2_wire_delivery() {
     ReportingApiPlugin::reset_metrics();
     assert_eq!(ReportingApiPlugin::metrics().get_total_requests(), 0);
 }
+
+#[test]
+fn test_reporting_api_fast_path_and_slot_edges() {
+    let mut req_edge: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_edge
+        .get_mut_headers()
+        .insert(HEADER_X_FORWARDED_PROTO.to_owned(), VecDeque::new());
+    let mut http_dq: VecDeque<String> = VecDeque::new();
+    http_dq.push_back("http".to_owned());
+    let _: Option<VecDeque<String>> = req_edge
+        .get_mut_headers()
+        .insert(HEADER_X_URL_SCHEME.to_owned(), http_dq.clone());
+    let _: Option<VecDeque<String>> = req_edge
+        .get_mut_headers()
+        .insert("x-unrelated".to_owned(), http_dq);
+    assert!(!is_https_request(&req_edge, true));
+    assert!(
+        ReportingApiPlugin::init_with_sink(
+            ReportingApiConfig::default().with_endpoint(ReportingEndpoint::new(
+                "Bad!",
+                concat!("http:", "/", "/bad"),
+            )),
+            None,
+        )
+        .is_err()
+    );
+
+    let mut ctx_slot: Context = Context::default();
+    assert!(take_pending_ingest(&mut ctx_slot).is_none());
+    ctx_slot.set_attribute("p0", 1u8);
+    assert!(take_pending_ingest(&mut ctx_slot).is_none());
+    store_pending_ingest(&mut ctx_slot, IngestResponseKind::Accepted204);
+    assert_eq!(
+        take_pending_ingest(&mut ctx_slot),
+        Some(IngestResponseKind::Accepted204)
+    );
+    assert!(take_pending_ingest(&mut ctx_slot).is_none());
+    store_pending_ingest(&mut ctx_slot, IngestResponseKind::BadRequest400);
+    let shared: ArcAnySendSync = Arc::clone(
+        ctx_slot
+            .get_attributes()
+            .get(ATTR_PENDING_INGEST_KEY)
+            .unwrap(),
+    );
+    store_pending_ingest(&mut ctx_slot, IngestResponseKind::MethodNotAllowed405);
+    drop(shared);
+    assert_eq!(
+        take_pending_ingest(&mut ctx_slot),
+        Some(IngestResponseKind::MethodNotAllowed405)
+    );
+    let _: Option<ArcAnySendSync> = ctx_slot
+        .get_mut_attributes()
+        .insert(ATTR_PENDING_INGEST_KEY.to_owned(), Arc::new(9u8));
+    assert!(take_pending_ingest(&mut ctx_slot).is_none());
+    store_pending_ingest(&mut ctx_slot, IngestResponseKind::Accepted204);
+    for i in 1..7usize {
+        ctx_slot.set_attribute(format!("pad_{i}"), i);
+    }
+    assert_eq!(
+        take_pending_ingest(&mut ctx_slot),
+        Some(IngestResponseKind::Accepted204)
+    );
+    store_pending_ingest(&mut ctx_slot, IngestResponseKind::Accepted204);
+    let mut big_miss: Context = Context::default();
+    for i in 0..7usize {
+        big_miss.set_attribute(format!("bm_{i}"), i);
+    }
+    assert!(take_pending_ingest(&mut big_miss).is_none());
+    store_pending_ingest(&mut big_miss, IngestResponseKind::Accepted204);
+
+    let ep_url: String = concat!("https:", "/", "/reports.example.com/ingest").to_owned();
+    let empty_policy_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false),
+    )
+    .unwrap();
+    let mut ctx_empty_p: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/page", &[], b"");
+    empty_policy_eng.apply_response(&mut ctx_empty_p);
+    assert!(ctx_empty_p.get_response().get_headers().is_empty());
+    let mut ctx_empty_p_nonempty: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/page", &[], b"");
+    let _: &mut Response = ctx_empty_p_nonempty
+        .get_mut_response()
+        .set_header("x-pre", "1");
+    empty_policy_eng.apply_response(&mut ctx_empty_p_nonempty);
+    assert!(
+        ctx_empty_p_nonempty
+            .get_response()
+            .try_get_header_front(HEADER_NEL)
+            .is_none()
+    );
+
+    let no_skip_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_endpoint(ReportingEndpoint::new("default", ep_url))
+            .with_nel(NelConfig::new("default", 3600)),
+    )
+    .unwrap();
+    let mut ctx_pre: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/page", &[], b"");
+    let _: &mut Response = ctx_pre
+        .get_mut_response()
+        .set_header(HEADER_REPORTING_ENDPOINTS, "old")
+        .set_header(HEADER_NEL, "old");
+    no_skip_eng.apply_response(&mut ctx_pre);
+    assert_ne!(
+        ctx_pre
+            .get_response()
+            .try_get_header_front(HEADER_REPORTING_ENDPOINTS)
+            .as_deref(),
+        Some("old")
+    );
+    let mut ctx_other_pre: Context =
+        make_request_ctx(HttpVersion::Http1_1, Method::Get, "/page", &[], b"");
+    let _: &mut Response = ctx_other_pre.get_mut_response().set_header("x-other", "1");
+    let skip_eng: ReportingApiEngine = ReportingApiEngine::compile(
+        ReportingApiConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(true)
+            .with_endpoint(ReportingEndpoint::new(
+                "default",
+                concat!("https:", "/", "/reports.example.com/ingest"),
+            ))
+            .with_nel(NelConfig::new("default", 3600)),
+    )
+    .unwrap();
+    skip_eng.apply_response(&mut ctx_other_pre);
+    assert!(
+        ctx_other_pre
+            .get_response()
+            .try_get_header_front(HEADER_NEL)
+            .is_some()
+    );
+}

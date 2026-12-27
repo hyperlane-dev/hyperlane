@@ -239,6 +239,27 @@ pub(crate) struct QuotaRejectSlot {
     pub(crate) retry_after_secs: u64,
 }
 
+/// Stack-only evaluation summary passed to keep-alive attribute updates without cloning `plan`.
+#[derive(Clone, Copy)]
+pub(crate) struct QuotaEvalSummary {
+    /// Evaluated quota outcome.
+    pub(crate) outcome: QuotaOutcome,
+    /// Dense index of the active compiled plan.
+    pub(crate) plan_idx: usize,
+    /// Charged request cost.
+    pub(crate) cost: u64,
+    /// Plan window budget limit.
+    pub(crate) limit: u64,
+    /// Total units used in window.
+    pub(crate) used: u64,
+    /// Remaining units in window.
+    pub(crate) remaining: u64,
+    /// Seconds until window reset.
+    pub(crate) reset_after_secs: u64,
+    /// `Retry-After` seconds if rejected.
+    pub(crate) retry_after_secs: u64,
+}
+
 /// Shared compiled state of [`QuotaPlugin`].
 pub(crate) struct CompiledQuota {
     /// Monotonic startup instant for zero-syscall millisecond timestamps.

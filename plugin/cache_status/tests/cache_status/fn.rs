@@ -55,6 +55,10 @@ impl ServerHook for SendRespMiddleware {
     }
 }
 
+fn derive_status_from_response_headers(headers: &ResponseHeaders) -> Option<CacheStatusContext> {
+    inspect_response_headers_single_pass(headers, true, false).0
+}
+
 #[test]
 fn simd_and_token_validators_cover_short_long_clean_and_dirty_paths() {
     assert!(!has_non_printable_ascii(b""));
@@ -678,4 +682,120 @@ async fn global_plugin_hooks_and_real_tcp_wire_roundtrip() {
     assert!(CacheStatusPlugin::metrics().get_headers_injected() >= 3);
     control.shutdown().await;
     control.wait().await;
+}
+
+#[test]
+fn cache_status_large_maps_lut_and_single_pass_edges() {
+    assert!(!is_cacheable_status(600));
+    assert!(is_cacheable_status(200));
+    assert!(!is_cacheable_status(500));
+
+    let mut ctx: Context = Context::default();
+    assert!(find_cache_status_ref(ctx.get_attributes()).is_none());
+    ctx.set_attribute("pad_a", 1u8);
+    assert!(find_cache_status_ref(ctx.get_attributes()).is_none());
+    mutate_cache_status_slot(&mut ctx, &mut |st: &mut CacheStatusContext| {
+        st.set_hit(true);
+    });
+    assert!(
+        find_cache_status_ref(ctx.get_attributes())
+            .unwrap()
+            .get_hit()
+    );
+    let shared: ArcAnySendSync =
+        Arc::clone(ctx.get_attributes().get(CACHE_STATUS_ATTR_MAP_KEY).unwrap());
+    mutate_cache_status_slot(&mut ctx, &mut |st: &mut CacheStatusContext| {
+        st.set_hit(false);
+    });
+    drop(shared);
+    assert!(
+        !find_cache_status_ref(ctx.get_attributes())
+            .unwrap()
+            .get_hit()
+    );
+    let _: Option<ArcAnySendSync> = ctx
+        .get_mut_attributes()
+        .insert(CACHE_STATUS_ATTR_MAP_KEY.to_owned(), Arc::new(9u8));
+    mutate_cache_status_slot(&mut ctx, &mut |st: &mut CacheStatusContext| {
+        st.set_hit(true);
+    });
+    assert!(
+        find_cache_status_ref(ctx.get_attributes())
+            .unwrap()
+            .get_hit()
+    );
+    for i in 0..6usize {
+        ctx.set_attribute(format!("big_{i}"), i);
+    }
+    assert!(
+        find_cache_status_ref(ctx.get_attributes())
+            .unwrap()
+            .get_hit()
+    );
+    mutate_cache_status_slot(&mut ctx, &mut |st: &mut CacheStatusContext| {
+        st.set_hit(false);
+    });
+    let mut big_miss: Context = Context::default();
+    for i in 0..6usize {
+        big_miss.set_attribute(format!("bm_{i}"), i);
+    }
+    assert!(find_cache_status_ref(big_miss.get_attributes()).is_none());
+    mutate_cache_status_slot(&mut big_miss, &mut |st: &mut CacheStatusContext| {
+        st.set_hit(true);
+    });
+    assert!(
+        find_cache_status_ref(big_miss.get_attributes())
+            .unwrap()
+            .get_hit()
+    );
+
+    let mut hdrs_nomatch: ResponseHeaders = ResponseHeaders::default();
+    fn add_h(m: &mut ResponseHeaders, k: &str, v: &str) {
+        let mut dq: VecDeque<String> = VecDeque::new();
+        dq.push_back(v.to_owned());
+        let _: Option<VecDeque<String>> = m.insert(k.to_owned(), dq);
+    }
+    add_h(&mut hdrs_nomatch, "xyz", "1");
+    add_h(&mut hdrs_nomatch, "x-other", "2");
+    add_h(&mut hdrs_nomatch, "x-twelve-len", "3");
+    add_h(&mut hdrs_nomatch, "x-thirteen-13", "4");
+    add_h(&mut hdrs_nomatch, "cache-status", "   ");
+    assert_eq!(
+        inspect_response_headers_single_pass(&hdrs_nomatch, true, true),
+        (None, false)
+    );
+
+    let mut hdrs: ResponseHeaders = ResponseHeaders::default();
+    assert_eq!(
+        inspect_response_headers_single_pass(&hdrs, false, false),
+        (None, false)
+    );
+    let _: Option<VecDeque<String>> = hdrs.insert("age".to_owned(), VecDeque::new());
+    add_h(&mut hdrs, "Cache-Status", "\"upstream\"; hit");
+    add_h(&mut hdrs, "cache-status", "\"upstream2\"; miss");
+    add_h(&mut hdrs, "Age", "42");
+    add_h(&mut hdrs, "X-Cache", "HIT");
+    add_h(&mut hdrs, "x-cache", "MISS");
+    add_h(&mut hdrs, "Cache-Control", "max-age=60");
+    add_h(&mut hdrs, "cache-control", "no-store");
+    assert_eq!(
+        inspect_response_headers_single_pass(&hdrs, false, false),
+        (None, false)
+    );
+    let (d1, u1): (Option<CacheStatusContext>, bool) =
+        inspect_response_headers_single_pass(&hdrs, false, true);
+    assert!(d1.is_none());
+    assert!(u1);
+    let (d2, u2): (Option<CacheStatusContext>, bool) =
+        inspect_response_headers_single_pass(&hdrs, true, false);
+    assert!(d2.is_some());
+    assert!(!u2);
+    let mut hdrs2: ResponseHeaders = ResponseHeaders::default();
+    let mut dq_age: VecDeque<String> = VecDeque::new();
+    dq_age.push_back("10".to_owned());
+    let _: Option<VecDeque<String>> = hdrs2.insert("age".to_owned(), dq_age.clone());
+    let _: Option<VecDeque<String>> = hdrs2.insert("AGE".to_owned(), dq_age);
+    let (d3, _): (Option<CacheStatusContext>, bool) =
+        inspect_response_headers_single_pass(&hdrs2, true, false);
+    assert!(d3.is_some());
 }

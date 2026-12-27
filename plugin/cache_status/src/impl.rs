@@ -749,17 +749,12 @@ impl CacheStatusEngine {
         let Self { inner } = self;
         let stripe: &CacheStatusTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        if let Some(existing) =
-            ctx.try_get_attribute_ref::<CacheStatusContext, _>(CACHE_STATUS_ATTR)
+        if let Some(existing) = find_cache_status_ref(ctx.get_attributes())
             && !existing.get_recorded()
         {
             return true;
         }
-        let mut slot: CacheStatusContext = ctx
-            .try_get_attribute::<CacheStatusContext, _>(CACHE_STATUS_ATTR)
-            .unwrap_or_default();
-        slot.reset_in_place();
-        ctx.set_attribute(CACHE_STATUS_ATTR, slot);
+        mutate_cache_status_slot(ctx, &mut CacheStatusContext::reset_in_place);
         true
     }
 
@@ -790,18 +785,15 @@ impl CacheStatusEngine {
             stripe.skipped_status.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let explicit_recorded: bool = ctx
-            .try_get_attribute_ref::<CacheStatusContext, _>(CACHE_STATUS_ATTR)
-            .is_some_and(CacheStatusContext::get_recorded);
-        let derived_status: Option<CacheStatusContext> =
-            if !explicit_recorded && inner.auto_derive_from_headers {
-                derive_status_from_response_headers(ctx.get_response().get_headers())
-            } else {
-                None
-            };
-        let has_upstream: bool = rule.preserve_upstream
-            && find_response_header_ci(ctx.get_response().get_headers(), CACHE_STATUS_HEADER)
-                .is_some_and(|val: &str| !val.trim().is_empty());
+        let explicit_ref: Option<&CacheStatusContext> = find_cache_status_ref(ctx.get_attributes())
+            .filter(|s: &&CacheStatusContext| s.get_recorded());
+        let explicit_recorded: bool = explicit_ref.is_some();
+        let (derived_status, has_upstream): (Option<CacheStatusContext>, bool) =
+            inspect_response_headers_single_pass(
+                ctx.get_response().get_headers(),
+                !explicit_recorded && inner.auto_derive_from_headers,
+                rule.preserve_upstream,
+            );
         if !explicit_recorded && derived_status.is_none() && !has_upstream {
             set_response_header_single(
                 ctx.get_mut_response(),
@@ -825,10 +817,7 @@ impl CacheStatusEngine {
             stack_buf.push_str(LIST_MEMBER_SEP);
             stripe.upstream_preserved.fetch_add(1, Ordering::Relaxed);
         }
-        let (is_hit, is_fwd): (bool, bool) = if explicit_recorded {
-            let explicit_opt: Option<&CacheStatusContext> =
-                ctx.try_get_attribute_ref::<CacheStatusContext, _>(CACHE_STATUS_ATTR);
-            let explicit: &CacheStatusContext = explicit_opt.unwrap_or(&rule.default_status);
+        let (is_hit, is_fwd): (bool, bool) = if let Some(explicit) = explicit_ref {
             serialize_cache_status_entry(&rule.formatted_name, explicit, &mut stack_buf);
             (explicit.get_hit(), explicit.try_get_fwd().is_some())
         } else if let Some(ref derived) = derived_status {
@@ -935,7 +924,7 @@ impl CacheStatusPlugin {
     #[inline(always)]
     #[must_use]
     pub fn context(ctx: &Context) -> Option<CacheStatusContext> {
-        ctx.try_get_attribute::<CacheStatusContext, _>(CACHE_STATUS_ATTR)
+        find_cache_status_ref(ctx.get_attributes()).cloned()
     }
 
     /// Stores a complete [`CacheStatusContext`] on `ctx` marked as explicitly recorded.
@@ -946,7 +935,9 @@ impl CacheStatusPlugin {
     /// - `CacheStatusContext` - Status entry to record.
     pub fn record_status(ctx: &mut Context, mut status: CacheStatusContext) {
         status.set_recorded(true);
-        ctx.set_attribute(CACHE_STATUS_ATTR, status);
+        mutate_cache_status_slot(ctx, &mut |slot: &mut CacheStatusContext| {
+            *slot = take(&mut status);
+        });
     }
 
     /// Records a cache hit (`; hit`) with optional remaining TTL in seconds on `ctx`.
@@ -956,9 +947,12 @@ impl CacheStatusPlugin {
     /// - `&mut Context` - Active request context.
     /// - `Option<i64>` - Optional remaining TTL in seconds.
     pub fn record_hit(ctx: &mut Context, ttl: Option<i64>) {
-        let mut status: CacheStatusContext = CacheStatusContext::hit();
-        status.set_ttl(ttl);
-        ctx.set_attribute(CACHE_STATUS_ATTR, status);
+        mutate_cache_status_slot(ctx, &mut |slot: &mut CacheStatusContext| {
+            slot.reset_in_place();
+            slot.set_recorded(true);
+            slot.set_hit(true);
+            slot.set_ttl(ttl);
+        });
     }
 
     /// Records a forwarded request (`; fwd=<reason>`) with optional upstream status and storage flag.
@@ -975,10 +969,13 @@ impl CacheStatusPlugin {
         fwd_status: Option<u16>,
         stored: bool,
     ) {
-        let mut status: CacheStatusContext = CacheStatusContext::forward(reason);
-        status.set_fwd_status(fwd_status);
-        status.set_stored(stored);
-        ctx.set_attribute(CACHE_STATUS_ATTR, status);
+        mutate_cache_status_slot(ctx, &mut |slot: &mut CacheStatusContext| {
+            slot.reset_in_place();
+            slot.set_recorded(true);
+            slot.set_fwd(Some(reason));
+            slot.set_fwd_status(fwd_status);
+            slot.set_stored(stored);
+        });
     }
 
     /// Updates the cache key (`; key="<str>"`) on the current request's [`CacheStatusContext`].
@@ -988,12 +985,11 @@ impl CacheStatusPlugin {
     /// - `&mut Context` - Active request context.
     /// - `impl Into<String>` - Opaque cache key string.
     pub fn set_key(ctx: &mut Context, key: impl Into<String>) {
-        let mut status: CacheStatusContext = ctx
-            .try_get_attribute::<CacheStatusContext, _>(CACHE_STATUS_ATTR)
-            .unwrap_or_default();
-        status.set_recorded(true);
-        status.set_key(Some(key.into()));
-        ctx.set_attribute(CACHE_STATUS_ATTR, status);
+        let mut key_str: String = key.into();
+        mutate_cache_status_slot(ctx, &mut |slot: &mut CacheStatusContext| {
+            slot.set_recorded(true);
+            slot.set_key(Some(take(&mut key_str)));
+        });
     }
 
     /// Updates the diagnostic detail (`; detail="<str>"`) on the current request's [`CacheStatusContext`].
@@ -1003,12 +999,11 @@ impl CacheStatusPlugin {
     /// - `&mut Context` - Active request context.
     /// - `impl Into<String>` - Implementation-specific diagnostic detail.
     pub fn set_detail(ctx: &mut Context, detail: impl Into<String>) {
-        let mut status: CacheStatusContext = ctx
-            .try_get_attribute::<CacheStatusContext, _>(CACHE_STATUS_ATTR)
-            .unwrap_or_default();
-        status.set_recorded(true);
-        status.set_detail(Some(detail.into()));
-        ctx.set_attribute(CACHE_STATUS_ATTR, status);
+        let mut detail_str: String = detail.into();
+        mutate_cache_status_slot(ctx, &mut |slot: &mut CacheStatusContext| {
+            slot.set_recorded(true);
+            slot.set_detail(Some(take(&mut detail_str)));
+        });
     }
 
     /// Marks the request's [`CacheStatusContext`] as request-collapsed (`; collapsed`).
@@ -1018,12 +1013,10 @@ impl CacheStatusPlugin {
     /// - `&mut Context` - Active request context.
     /// - `bool` - Whether request collapsing occurred.
     pub fn set_collapsed(ctx: &mut Context, collapsed: bool) {
-        let mut status: CacheStatusContext = ctx
-            .try_get_attribute::<CacheStatusContext, _>(CACHE_STATUS_ATTR)
-            .unwrap_or_default();
-        status.set_recorded(true);
-        status.set_collapsed(collapsed);
-        ctx.set_attribute(CACHE_STATUS_ATTR, status);
+        mutate_cache_status_slot(ctx, &mut |slot: &mut CacheStatusContext| {
+            slot.set_recorded(true);
+            slot.set_collapsed(collapsed);
+        });
     }
 }
 

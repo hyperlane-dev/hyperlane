@@ -501,6 +501,146 @@ pub(crate) fn split_link_header_entries(raw: &str) -> Vec<&str> {
     entries
 }
 
+/// Borrows the first value of lowercased request header `lower_name` without allocating.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercase target header name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first header value when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_front<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, vals) in headers.iter() {
+            if key.as_str() == lower_name {
+                return vals.front().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_name)
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str)
+}
+
+/// Borrows the first response header value matching `primary` or `alt` without allocating.
+///
+/// # Arguments
+///
+/// - `&'a ResponseHeaders` - Outgoing response header map.
+/// - `&str` - Primary expected header key casing.
+/// - `&str` - Alternate expected header key casing.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed first header value when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_response_header_front_pair<'a>(
+    headers: &'a ResponseHeaders,
+    primary: &str,
+    alt: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.len() <= SMALL_MAP_SCAN_LIMIT {
+        let mut alt_hit: Option<&'a str> = None;
+        for (key, vals) in headers.iter() {
+            let ks: &str = key.as_str();
+            if ks == primary {
+                return vals.front().map(String::as_str);
+            }
+            if alt_hit.is_none() && ks == alt {
+                alt_hit = vals.front().map(String::as_str);
+            }
+        }
+        return alt_hit;
+    }
+    headers
+        .get(primary)
+        .or_else(|| headers.get(alt))
+        .and_then(|vals: &VecDeque<String>| vals.front())
+        .map(String::as_str)
+}
+
+/// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Stored attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, slot) in attrs.iter() {
+            if key.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Stores parsed incoming links in `ctx`, reusing any unique keep-alive `Arc` slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `Vec<ParsedIncomingLink>` - Parsed incoming links to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_incoming_links_slot(ctx: &mut Context, parsed: Vec<ParsedIncomingLink>) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| {
+                k.as_str() == ATTR_INCOMING_LINKS_MAP_KEY
+            })
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_INCOMING_LINKS_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<Vec<ParsedIncomingLink>>()
+        {
+            *existing = parsed;
+            return;
+        }
+        *slot = Arc::new(parsed);
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_INCOMING_LINKS_MAP_KEY.to_owned(), Arc::new(parsed));
+}
+
 /// Joins `fragments` with `", "` into a 512-byte stack buffer when it fits, or a `String` otherwise, invoking `emit` with the resulting `&str`.
 ///
 /// # Arguments

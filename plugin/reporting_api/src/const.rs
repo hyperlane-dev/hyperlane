@@ -43,6 +43,9 @@ pub(crate) const MAX_BODY_SUMMARY_BYTES: usize = 512;
 /// Internal context attribute key storing keep-alive reusable pending ingest response state.
 pub(crate) const ATTR_PENDING_INGEST_KEY: &str = "hyperlane_plugin_reporting_api_pending";
 
+/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+
 /// Canonical root path literal.
 pub(crate) const ROOT_PATH: &str = "/";
 

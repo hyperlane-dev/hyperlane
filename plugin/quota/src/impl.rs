@@ -571,18 +571,26 @@ impl ShardedQuotaStore {
         }
     }
 
-    /// Retrieves an existing [`Arc<QuotaSlot>`] under a shared read lock or inserts a bounded slot.
+    /// Evaluates and charges `key` directly under a shared read lock (zero `Arc` refcount traffic on hits).
     ///
     /// # Arguments
     ///
     /// - `&str` - Caller partition key.
+    /// - `&CompiledPlan` - Resolved plan parameters.
+    /// - `u64` - Cost units to charge.
     /// - `u64` - Current monotonic timestamp in milliseconds.
     ///
     /// # Returns
     ///
-    /// - `Arc<QuotaSlot>` - Shared lock-free atomic quota slot for `key`.
+    /// - `(QuotaOutcome, u64, u64, u64, u64)` - Outcome tuple `(outcome, used, remaining, reset_after_secs, retry_after_secs)`.
     #[inline]
-    pub(crate) fn get_or_insert(&self, key: &str, now_ms: u64) -> Arc<QuotaSlot> {
+    pub(crate) fn evaluate_and_charge(
+        &self,
+        key: &str,
+        plan: &CompiledPlan,
+        cost: u64,
+        now_ms: u64,
+    ) -> (QuotaOutcome, u64, u64, u64, u64) {
         let Self { shards, .. } = self;
         let shard_idx: usize = quota_shard_idx(key);
         let shard: &QuotaShard = &shards[shard_idx];
@@ -590,10 +598,42 @@ impl ShardedQuotaStore {
             let read_guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<QuotaSlot>>> =
                 shard.map.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(slot) = read_guard.get(key) {
-                return Arc::clone(slot);
+                return slot.evaluate_and_charge(plan, cost, now_ms);
             }
         }
-        self.get_or_insert_slow(key, shard_idx, now_ms)
+        let slot: Arc<QuotaSlot> = self.get_or_insert_slow(key, shard_idx, now_ms);
+        slot.evaluate_and_charge(plan, cost, now_ms)
+    }
+
+    /// Unconditionally charges response payload units directly under a shared read lock on hits.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Caller partition key.
+    /// - `&CompiledPlan` - Resolved plan parameters.
+    /// - `u64` - Additional cost units derived from response payload bytes.
+    /// - `u64` - Current monotonic timestamp in milliseconds.
+    #[inline]
+    pub(crate) fn charge_unconditional(
+        &self,
+        key: &str,
+        plan: &CompiledPlan,
+        extra_cost: u64,
+        now_ms: u64,
+    ) {
+        let Self { shards, .. } = self;
+        let shard_idx: usize = quota_shard_idx(key);
+        let shard: &QuotaShard = &shards[shard_idx];
+        {
+            let read_guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, Arc<QuotaSlot>>> =
+                shard.map.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = read_guard.get(key) {
+                slot.charge_unconditional(plan, extra_cost, now_ms);
+                return;
+            }
+        }
+        let slot: Arc<QuotaSlot> = self.get_or_insert_slow(key, shard_idx, now_ms);
+        slot.charge_unconditional(plan, extra_cost, now_ms);
     }
 
     /// Acquires the shard write lock to fetch an already-inserted slot or insert a bounded slot.
@@ -887,38 +927,48 @@ impl CompiledQuota {
     #[inline]
     fn resolve_key_and_plan<'a>(&self, ctx: &'a Context) -> (&'a str, usize) {
         let Self {
+            plans,
             plan_index,
             default_plan_idx,
             key_header_lower,
             tier_header_lower,
             ..
         } = self;
-        let subject_opt: Option<&QuotaSubject> = ctx
-            .get_attributes()
-            .get(ATTR_QUOTA_SUBJECT_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<QuotaSubject>());
-        let key: &str = match subject_opt {
-            Some(subject) if !subject.get_key().trim().is_empty() => subject.get_key().trim(),
-            _ => request_header_trimmed(ctx.get_request(), key_header_lower)
-                .unwrap_or(QUOTA_ANONYMOUS_KEY),
-        };
-        let tier_raw: Option<&str> = subject_opt
+        let subject_opt: Option<&QuotaSubject> =
+            find_attr_ref(ctx.get_attributes(), ATTR_QUOTA_SUBJECT_MAP_KEY)
+                .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<QuotaSubject>());
+        let subj_key: Option<&str> = subject_opt
+            .map(|subject: &QuotaSubject| subject.get_key().trim())
+            .filter(|k: &&str| !k.is_empty());
+        let subj_tier: Option<&str> = subject_opt
             .and_then(|subject: &QuotaSubject| subject.tier.as_deref())
             .map(str::trim)
-            .filter(|t: &&str| !t.is_empty())
-            .or_else(|| request_header_trimmed(ctx.get_request(), tier_header_lower));
+            .filter(|t: &&str| !t.is_empty());
+        let (hdr_key, hdr_tier): (Option<&str>, Option<&str>) =
+            if subj_key.is_some() && subj_tier.is_some() {
+                (None, None)
+            } else {
+                request_key_tier_headers(ctx.get_request(), key_header_lower, tier_header_lower)
+            };
+        let key: &str = subj_key.or(hdr_key).unwrap_or(QUOTA_ANONYMOUS_KEY);
+        let tier_raw: Option<&str> = subj_tier.or(hdr_tier);
         let plan_idx: usize = match tier_raw {
-            Some(tier) => plan_index
-                .get(tier)
-                .copied()
-                .or_else(|| plan_index.get(&tier.to_ascii_lowercase()).copied())
-                .unwrap_or(*default_plan_idx),
+            Some(tier) => {
+                if plans.len() <= SMALL_MAP_SCAN_LIMIT {
+                    plans
+                        .iter()
+                        .position(|p: &CompiledPlan| p.name.eq_ignore_ascii_case(tier))
+                        .unwrap_or(*default_plan_idx)
+                } else {
+                    lookup_plan_index_ci(plan_index, tier, *default_plan_idx)
+                }
+            }
             None => *default_plan_idx,
         };
         (key, plan_idx)
     }
 
-    /// Evaluates quota accounting at `now_ms`, attaches headers/attributes, and updates 32-stripe telemetry.
+    /// Evaluates quota accounting at `now_ms`, updates headers and keep-alive attributes in place, and returns a stack summary.
     ///
     /// # Arguments
     ///
@@ -927,9 +977,9 @@ impl CompiledQuota {
     ///
     /// # Returns
     ///
-    /// - `QuotaDecision` - Evaluated quota decision.
+    /// - `QuotaEvalSummary` - Stack evaluation summary fields.
     #[inline]
-    pub(crate) fn evaluate_at_ms(&self, ctx: &mut Context, now_ms: u64) -> QuotaDecision {
+    pub(crate) fn evaluate_core_at_ms(&self, ctx: &mut Context, now_ms: u64) -> QuotaEvalSummary {
         let Self {
             plans,
             default_plan_idx,
@@ -940,7 +990,7 @@ impl CompiledQuota {
             metrics,
             ..
         } = self;
-        let is_exempt: bool = {
+        let is_exempt: bool = !exempt_prefixes.is_empty() && {
             let path: &str = ctx.get_request().get_path();
             exempt_prefixes
                 .iter()
@@ -948,9 +998,9 @@ impl CompiledQuota {
         };
         if is_exempt {
             let default_plan: &CompiledPlan = &plans[*default_plan_idx];
-            let decision: QuotaDecision = QuotaDecision {
+            let summary: QuotaEvalSummary = QuotaEvalSummary {
                 outcome: QuotaOutcome::Bypassed,
-                plan: default_plan.name.clone(),
+                plan_idx: *default_plan_idx,
                 cost: 0,
                 limit: default_plan.budget,
                 used: 0,
@@ -959,30 +1009,61 @@ impl CompiledQuota {
                 retry_after_secs: 0,
             };
             metrics.record(QuotaOutcome::Bypassed);
-            store_quota_decision(ctx, decision.clone());
-            return decision;
+            store_quota_state_in_place(ctx, summary, default_plan.name.as_str(), None);
+            return summary;
         }
-        let (slot, plan_idx, cost, resolved_key_for_meter): (
-            Arc<QuotaSlot>,
+        let mut key_stack: [MaybeUninit<u8>; METER_KEY_STACK_CAP] =
+            [MaybeUninit::uninit(); METER_KEY_STACK_CAP];
+        let mut key_stack_len: usize = 0;
+        let mut key_heap: Option<String> = None;
+        let need_meter: bool = *response_bytes_per_unit > 0;
+        let (plan_idx, cost, outcome, used, remaining, reset_after_secs, retry_after_secs): (
             usize,
             u64,
-            Option<String>,
-        ) = {
-            let (key, plan_idx): (&str, usize) = self.resolve_key_and_plan(ctx);
-            let req: &Request = ctx.get_request();
-            let cost: u64 = self.route_cost(req.get_path(), method_to_bit(req.get_method()));
-            let slot: Arc<QuotaSlot> = store.get_or_insert(key, now_ms);
-            let meter_key: Option<String> = (*response_bytes_per_unit > 0).then(|| key.to_owned());
-            (slot, plan_idx, cost, meter_key)
-        };
-        let plan: &CompiledPlan = &plans[plan_idx];
-        let (outcome, used, remaining, reset_after_secs, retry_after_secs): (
             QuotaOutcome,
             u64,
             u64,
             u64,
             u64,
-        ) = slot.evaluate_and_charge(plan, cost, now_ms);
+        ) = {
+            let (key, plan_idx): (&str, usize) = self.resolve_key_and_plan(ctx);
+            let req: &Request = ctx.get_request();
+            let cost: u64 = self.route_cost(req.get_path(), method_to_bit(req.get_method()));
+            let plan: &CompiledPlan = &plans[plan_idx];
+            let (outcome, used, remaining, reset_after_secs, retry_after_secs): (
+                QuotaOutcome,
+                u64,
+                u64,
+                u64,
+                u64,
+            ) = store.evaluate_and_charge(key, plan, cost, now_ms);
+            if need_meter {
+                let kb: &[u8] = key.as_bytes();
+                if kb.len() <= METER_KEY_STACK_CAP {
+                    // SAFETY: `kb.len() <= METER_KEY_STACK_CAP` and `key_stack` is non-overlapping.
+                    unsafe {
+                        copy_nonoverlapping(
+                            kb.as_ptr(),
+                            key_stack.as_mut_ptr().cast::<u8>(),
+                            kb.len(),
+                        );
+                    }
+                    key_stack_len = kb.len();
+                } else {
+                    key_heap = Some(key.to_owned());
+                }
+            }
+            (
+                plan_idx,
+                cost,
+                outcome,
+                used,
+                remaining,
+                reset_after_secs,
+                retry_after_secs,
+            )
+        };
+        let plan: &CompiledPlan = &plans[plan_idx];
         metrics.record(outcome);
         if *include_headers {
             let mut rem_buf: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
@@ -1016,13 +1097,24 @@ impl CompiledQuota {
                 }
             }
         }
-        if let Some(meter_key) = resolved_key_for_meter {
-            ctx.set_attribute(ATTR_QUOTA_RESOLVED_KEY, meter_key);
-            ctx.set_attribute(ATTR_QUOTA_PLAN_IDX, plan_idx);
-        }
-        let decision: QuotaDecision = QuotaDecision {
+        let meter_info: Option<(&str, usize)> = if need_meter {
+            let mkey: &str = match key_heap.as_deref() {
+                Some(h) => h,
+                // SAFETY: `key_stack[..key_stack_len]` was copied from valid UTF-8 `key`.
+                None => unsafe {
+                    from_utf8_unchecked(from_raw_parts(
+                        key_stack.as_ptr().cast::<u8>(),
+                        key_stack_len,
+                    ))
+                },
+            };
+            Some((mkey, plan_idx))
+        } else {
+            None
+        };
+        let summary: QuotaEvalSummary = QuotaEvalSummary {
             outcome,
-            plan: plan.name.clone(),
+            plan_idx,
             cost,
             limit: plan.budget,
             used,
@@ -1030,8 +1122,34 @@ impl CompiledQuota {
             reset_after_secs,
             retry_after_secs,
         };
-        store_quota_decision(ctx, decision.clone());
-        decision
+        store_quota_state_in_place(ctx, summary, plan.name.as_str(), meter_info);
+        summary
+    }
+
+    /// Evaluates quota accounting at `now_ms`, attaches headers/attributes, and updates 32-stripe telemetry.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request context.
+    /// - `u64` - Monotonic timestamp in milliseconds.
+    ///
+    /// # Returns
+    ///
+    /// - `QuotaDecision` - Evaluated quota decision.
+    #[inline]
+    pub(crate) fn evaluate_at_ms(&self, ctx: &mut Context, now_ms: u64) -> QuotaDecision {
+        let Self { plans, .. } = self;
+        let summary: QuotaEvalSummary = self.evaluate_core_at_ms(ctx, now_ms);
+        QuotaDecision {
+            outcome: summary.outcome,
+            plan: plans[summary.plan_idx].name.clone(),
+            cost: summary.cost,
+            limit: summary.limit,
+            used: summary.used,
+            remaining: summary.remaining,
+            reset_after_secs: summary.reset_after_secs,
+            retry_after_secs: summary.retry_after_secs,
+        }
     }
 
     /// Charges optional post-response payload byte cost units into the caller's quota slot.
@@ -1058,21 +1176,19 @@ impl CompiledQuota {
         if body_len == 0 {
             return 0;
         }
-        let Some(key) = ctx
-            .get_attributes()
-            .get(ATTR_QUOTA_RESOLVED_KEY_MAP_KEY)
+        let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+        let Some(key) = find_attr_ref(attrs, ATTR_QUOTA_RESOLVED_KEY_MAP_KEY)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<String>())
         else {
             return 0;
         };
-        let plan_idx: usize = ctx
-            .try_get_attribute::<usize, &str>(ATTR_QUOTA_PLAN_IDX)
+        let plan_idx: usize = find_attr_ref(attrs, ATTR_QUOTA_PLAN_IDX_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<usize>().copied())
             .unwrap_or(0);
         let plan: &CompiledPlan = &plans[plan_idx];
         let extra_units: u64 = body_len.div_ceil(*response_bytes_per_unit) as u64;
         let now_ms: u64 = self.now_ms();
-        let slot: Arc<QuotaSlot> = store.get_or_insert(key.as_str(), now_ms);
-        slot.charge_unconditional(plan, extra_units, now_ms);
+        store.charge_unconditional(key.as_str(), plan, extra_units, now_ms);
         extra_units
     }
 
@@ -1257,11 +1373,11 @@ impl QuotaPlugin {
     #[inline(always)]
     pub(crate) fn try_enforce_sync(&self, ctx: &mut Context) -> bool {
         let Self { inner } = self;
-        let decision: QuotaDecision = inner.evaluate_at_ms(ctx, inner.now_ms());
-        if decision.get_outcome() != QuotaOutcome::Rejected || inner.mode == QuotaMode::Monitor {
+        let summary: QuotaEvalSummary = inner.evaluate_core_at_ms(ctx, inner.now_ms());
+        if summary.outcome != QuotaOutcome::Rejected || inner.mode == QuotaMode::Monitor {
             return true;
         }
-        store_quota_reject(ctx, decision.get_retry_after_secs());
+        store_quota_reject(ctx, summary.retry_after_secs);
         false
     }
 

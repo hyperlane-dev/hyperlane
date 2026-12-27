@@ -105,23 +105,6 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path.len() == prefix.len() || path.as_bytes()[prefix.len()] == QUOTA_BYTE_SLASH
 }
 
-/// Borrows the trimmed first value of a lowercased request header without heap allocation.
-///
-/// # Arguments
-///
-/// - `&'a Request` - Incoming HTTP request.
-/// - `&str` - Lowercased header name.
-///
-/// # Returns
-///
-/// - `Option<&'a str>` - Borrowed non-empty trimmed header value, if present.
-#[inline(always)]
-pub(crate) fn request_header_trimmed<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    let values: &VecDeque<String> = req.get_headers().get(lower_key)?;
-    let first: &str = values.front()?.trim();
-    if first.is_empty() { None } else { Some(first) }
-}
-
 /// Formats an unsigned 64-bit integer into an uninitialized 20-byte stack buffer without zeroing.
 ///
 /// # Arguments
@@ -197,24 +180,239 @@ pub(crate) fn build_429_wire_uninit(
     }
 }
 
-/// Stores `decision` under [`ATTR_QUOTA_DECISION`], reusing any existing unique slot in place on keep-alive.
+/// Finds an immutable attribute reference by preformatted `map_key`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Stored attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, slot) in attrs.iter() {
+            if key.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Extracts trimmed key and tier header values in one pass over the request header map.
+///
+/// # Arguments
+///
+/// - `&'a Request` - Incoming HTTP request.
+/// - `&str` - Lowercased partition key header name.
+/// - `&str` - Lowercased tier/plan header name.
+///
+/// # Returns
+///
+/// - `(Option<&'a str>, Option<&'a str>)` - Borrowed `(key_header, tier_header)` slices.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn request_key_tier_headers<'a>(
+    req: &'a Request,
+    key_lower: &str,
+    tier_lower: &str,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let headers: &RequestHeaders = req.get_headers();
+    if headers.is_empty() {
+        return (None, None);
+    }
+    let mut found_key: Option<&'a str> = None;
+    let mut found_tier: Option<&'a str> = None;
+    for (name, vals) in headers.iter() {
+        let ns: &str = name.as_str();
+        if found_key.is_none() && ns == key_lower {
+            found_key = vals
+                .front()
+                .map(|v: &String| v.trim())
+                .filter(|s: &&str| !s.is_empty());
+        } else if found_tier.is_none() && ns == tier_lower {
+            found_tier = vals
+                .front()
+                .map(|v: &String| v.trim())
+                .filter(|s: &&str| !s.is_empty());
+        }
+    }
+    (found_key, found_tier)
+}
+
+/// Looks up `tier` inside `plan_index` case-insensitively without heap allocation for short tier names.
+///
+/// # Arguments
+///
+/// - `&HashMapXxHash3_64<String, usize>` - Compiled lowercase plan index.
+/// - `&str` - Trimmed incoming tier name.
+/// - `usize` - Fallback default plan index.
+///
+/// # Returns
+///
+/// - `usize` - Resolved dense plan index.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn lookup_plan_index_ci(
+    plan_index: &HashMapXxHash3_64<String, usize>,
+    tier: &str,
+    default_plan_idx: usize,
+) -> usize {
+    if let Some(&idx) = plan_index.get(tier) {
+        return idx;
+    }
+    let bytes: &[u8] = tier.as_bytes();
+    if bytes.len() <= TIER_LOWER_STACK_CAP {
+        let mut stack: [MaybeUninit<u8>; TIER_LOWER_STACK_CAP] =
+            [MaybeUninit::uninit(); TIER_LOWER_STACK_CAP];
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            stack[i].write(bytes[i].to_ascii_lowercase());
+            i += 1;
+        }
+        // SAFETY: `0..bytes.len()` was initialized by lowercasing ASCII bytes from valid UTF-8 `tier`.
+        let lower_str: &str = unsafe {
+            from_utf8_unchecked(from_raw_parts(stack.as_ptr().cast::<u8>(), bytes.len()))
+        };
+        return plan_index
+            .get(lower_str)
+            .copied()
+            .unwrap_or(default_plan_idx);
+    }
+    plan_index
+        .get(&tier.to_ascii_lowercase())
+        .copied()
+        .unwrap_or(default_plan_idx)
+}
+
+/// Finds a mutable attribute slot by preformatted `map_key`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted `External("...")` map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        for (key, slot) in attrs.iter_mut() {
+            if key.as_str() == map_key {
+                return Some(slot);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(map_key)
+}
+
+/// Updates [`ATTR_QUOTA_DECISION`] (and optional response-metering attributes) in place on `ctx` without keep-alive allocations.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-/// - `QuotaDecision` - Evaluated quota decision.
-#[inline(always)]
-pub(crate) fn store_quota_decision(ctx: &mut Context, decision: QuotaDecision) {
-    if let Some(slot) = ctx
-        .get_mut_attributes()
-        .get_mut(ATTR_QUOTA_DECISION_MAP_KEY)
-        && let Some(any_mut) = Arc::get_mut(slot)
-        && let Some(existing) = any_mut.downcast_mut::<QuotaDecision>()
-    {
-        *existing = decision;
-        return;
+/// - `QuotaEvalSummary` - Stack evaluation summary fields.
+/// - `&str` - Active plan name.
+/// - `Option<(&str, usize)>` - Optional `(meter_key, plan_idx)` stored when response-byte metering is enabled.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_quota_state_in_place(
+    ctx: &mut Context,
+    summary: QuotaEvalSummary,
+    plan_name: &str,
+    meter_info: Option<(&str, usize)>,
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if let Some(slot) = find_attr_mut(attrs, ATTR_QUOTA_DECISION_MAP_KEY) {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<QuotaDecision>()
+        {
+            existing.outcome = summary.outcome;
+            if existing.plan.as_str() != plan_name {
+                existing.plan.clear();
+                existing.plan.push_str(plan_name);
+            }
+            existing.cost = summary.cost;
+            existing.limit = summary.limit;
+            existing.used = summary.used;
+            existing.remaining = summary.remaining;
+            existing.reset_after_secs = summary.reset_after_secs;
+            existing.retry_after_secs = summary.retry_after_secs;
+        } else {
+            *slot = Arc::new(QuotaDecision {
+                outcome: summary.outcome,
+                plan: plan_name.to_owned(),
+                cost: summary.cost,
+                limit: summary.limit,
+                used: summary.used,
+                remaining: summary.remaining,
+                reset_after_secs: summary.reset_after_secs,
+                retry_after_secs: summary.retry_after_secs,
+            });
+        }
+    } else {
+        let _: Option<ArcAnySendSync> = attrs.insert(
+            ATTR_QUOTA_DECISION_MAP_KEY.to_owned(),
+            Arc::new(QuotaDecision {
+                outcome: summary.outcome,
+                plan: plan_name.to_owned(),
+                cost: summary.cost,
+                limit: summary.limit,
+                used: summary.used,
+                remaining: summary.remaining,
+                reset_after_secs: summary.reset_after_secs,
+                retry_after_secs: summary.retry_after_secs,
+            }),
+        );
     }
-    ctx.set_attribute(ATTR_QUOTA_DECISION, decision);
+    if let Some((mkey, pidx)) = meter_info {
+        if let Some(slot) = find_attr_mut(attrs, ATTR_QUOTA_RESOLVED_KEY_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing_key) = any_mut.downcast_mut::<String>()
+            {
+                if existing_key.as_str() != mkey {
+                    existing_key.clear();
+                    existing_key.push_str(mkey);
+                }
+            } else {
+                *slot = Arc::new(mkey.to_owned());
+            }
+        } else {
+            let _: Option<ArcAnySendSync> = attrs.insert(
+                ATTR_QUOTA_RESOLVED_KEY_MAP_KEY.to_owned(),
+                Arc::new(mkey.to_owned()),
+            );
+        }
+        if let Some(slot) = find_attr_mut(attrs, ATTR_QUOTA_PLAN_IDX_MAP_KEY) {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing_idx) = any_mut.downcast_mut::<usize>()
+            {
+                *existing_idx = pidx;
+            } else {
+                *slot = Arc::new(pidx);
+            }
+        } else {
+            let _: Option<ArcAnySendSync> =
+                attrs.insert(ATTR_QUOTA_PLAN_IDX_MAP_KEY.to_owned(), Arc::new(pidx));
+        }
+    }
 }
 
 /// Stashes a pending quota `429` rejection in `ctx`, reusing any existing unique slot in place on keep-alive.

@@ -90,6 +90,18 @@ pub const HEADER_VALUE_SESSION_ONLY: &str = "\"cookies\", \"storage\"";
 pub(crate) const DIRECTIVE_LOGOUT_MASK: u8 =
     DIRECTIVE_BIT_CACHE + DIRECTIVE_BIT_COOKIES + DIRECTIVE_BIT_STORAGE;
 
+/// Preformatted `Context` attribute map key for [`ATTR_MATCHED_CLEAR_SITE_DATA`].
+pub(crate) const ATTR_MATCHED_MAP_KEY: &str = "External(\"clear_site_data_matched\")";
+
+/// Preformatted `Context` attribute map key for [`ATTR_DYNAMIC_CLEAR_SITE_DATA`].
+pub(crate) const ATTR_DYNAMIC_MAP_KEY: &str = "External(\"clear_site_data_dynamic\")";
+
+/// Maximum exact-path bucket count stored in a flat linear array before falling back to `HashMap`.
+pub(crate) const EXACT_LINEAR_THRESHOLD: usize = 8;
+
+/// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+
 /// Lowercase `x-forwarded-proto` request header name checked for HTTPS behind reverse proxies.
 pub(crate) const HEADER_X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 

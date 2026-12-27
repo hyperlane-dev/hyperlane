@@ -216,6 +216,8 @@ pub(crate) struct FetchMetadataEngineInner {
     pub(crate) allow_cors_preflight: bool,
     /// Whether response `Vary` injection/merging is enabled.
     pub(crate) inject_vary: bool,
+    /// Linear small-set exact-path exemptions (`<= EXACT_LINEAR_THRESHOLD`) avoiding SipHash.
+    pub(crate) exact_small: Box<[(Box<str>, u16)]>,
     /// `O(1)` exact-path exemption map (`normalized_path -> method_bitmask`).
     pub(crate) exact_exempt: HashMap<Box<str>, u16>,
     /// Segment-bounded prefix exemptions ordered longest-prefix first.

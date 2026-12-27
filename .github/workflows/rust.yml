@@ -536,6 +536,7 @@ jobs:
             "hyperlane-plugin-logger"
             "hyperlane-plugin-maintenance"
             "hyperlane-plugin-mcp"
+            "hyperlane-plugin-method-override"
             "hyperlane-plugin-metrics"
             "hyperlane-plugin-mq"
             "hyperlane-plugin-multipart"

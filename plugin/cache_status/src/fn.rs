@@ -376,7 +376,208 @@ pub(crate) fn matches_segment_prefix(path: &str, prefix: &str) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_cacheable_status(status_code: usize) -> bool {
-    CACHEABLE_STATUS_CODES.contains(&status_code)
+    status_code < CACHEABLE_STATUS_LUT.len() && CACHEABLE_STATUS_LUT[status_code]
+}
+
+/// Finds an immutable attribute reference for [`CACHE_STATUS_ATTR`], avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+///
+/// # Returns
+///
+/// - `Option<&'a CacheStatusContext>` - Borrowed context slot, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_cache_status_ref(
+    attrs: &HashMap<String, ArcAnySendSync>,
+) -> Option<&CacheStatusContext> {
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == CACHE_STATUS_ATTR_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)?
+    } else {
+        attrs.get(CACHE_STATUS_ATTR_MAP_KEY)?
+    };
+    slot.downcast_ref::<CacheStatusContext>()
+}
+
+/// Mutates or initializes the per-request [`CacheStatusContext`] slot on `ctx` in place, reusing keep-alive `Arc` storage.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&mut dyn FnMut(&mut CacheStatusContext)` - Callback mutating the reused or newly allocated [`CacheStatusContext`].
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mutate_cache_status_slot(
+    ctx: &mut Context,
+    f: &mut dyn FnMut(&mut CacheStatusContext),
+) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == CACHE_STATUS_ATTR_MAP_KEY)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(CACHE_STATUS_ATTR_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<CacheStatusContext>()
+        {
+            f(existing);
+            return;
+        }
+        let mut next: CacheStatusContext = slot
+            .downcast_ref::<CacheStatusContext>()
+            .cloned()
+            .unwrap_or_default();
+        f(&mut next);
+        *slot = Arc::new(next);
+        return;
+    }
+    let mut fresh: CacheStatusContext = CacheStatusContext::default();
+    f(&mut fresh);
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(CACHE_STATUS_ATTR_MAP_KEY.to_owned(), Arc::new(fresh));
+}
+
+/// Scans `headers` in a single pass for `X-Cache`, `Age`, `Cache-Control`, and upstream `Cache-Status`.
+///
+/// # Arguments
+///
+/// - `&ResponseHeaders` - Outgoing response header map.
+/// - `bool` - Whether automatic status derivation from `X-Cache`/`Age`/`Cache-Control` is requested.
+/// - `bool` - Whether upstream `Cache-Status` preservation is requested.
+///
+/// # Returns
+///
+/// - `(Option<CacheStatusContext>, bool)` - Derived status context (if any) and whether a non-empty upstream `Cache-Status` exists.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn inspect_response_headers_single_pass(
+    headers: &ResponseHeaders,
+    want_derive: bool,
+    want_upstream: bool,
+) -> (Option<CacheStatusContext>, bool) {
+    if headers.is_empty() || (!want_derive && !want_upstream) {
+        return (None, false);
+    }
+    let mut x_cache_raw: Option<&str> = None;
+    let mut age_raw: Option<&str> = None;
+    let mut cc_raw: Option<&str> = None;
+    let mut has_upstream: bool = false;
+    for (name, vals) in headers.iter() {
+        let Some(first) = vals.front().map(String::as_str) else {
+            continue;
+        };
+        match name.len() {
+            3 if want_derive && age_raw.is_none() && name.eq_ignore_ascii_case(AGE_HEADER) => {
+                age_raw = Some(first);
+            }
+            7 if want_derive
+                && x_cache_raw.is_none()
+                && name.eq_ignore_ascii_case(X_CACHE_HEADER) =>
+            {
+                x_cache_raw = Some(first);
+            }
+            12 if want_upstream
+                && !has_upstream
+                && name.eq_ignore_ascii_case(CACHE_STATUS_HEADER) =>
+            {
+                if !first.trim().is_empty() {
+                    has_upstream = true;
+                }
+            }
+            13 if want_derive
+                && cc_raw.is_none()
+                && name.eq_ignore_ascii_case(CACHE_CONTROL_HEADER) =>
+            {
+                cc_raw = Some(first);
+            }
+            _ => {}
+        }
+    }
+    if !want_derive {
+        return (None, has_upstream);
+    }
+    let derived: Option<CacheStatusContext> =
+        derive_status_from_extracted(x_cache_raw, age_raw, cc_raw);
+    (derived, has_upstream)
+}
+
+/// Derives a [`CacheStatusContext`] from pre-extracted `X-Cache`, `Age`, and `Cache-Control` slices.
+///
+/// # Arguments
+///
+/// - `Option<&str>` - Extracted `X-Cache` header value.
+/// - `Option<&str>` - Extracted `Age` header value.
+/// - `Option<&str>` - Extracted `Cache-Control` header value.
+///
+/// # Returns
+///
+/// - `Option<CacheStatusContext>` - Derived RFC 9211 parameters when recognizable headers are present.
+fn derive_status_from_extracted(
+    x_cache_raw: Option<&str>,
+    age_raw: Option<&str>,
+    cc_raw: Option<&str>,
+) -> Option<CacheStatusContext> {
+    let age_secs: Option<i64> = age_raw
+        .and_then(|raw: &str| raw.trim().parse::<i64>().ok())
+        .filter(|&secs: &i64| secs >= 0);
+    let (cc_max_age, cc_no_store): (Option<i64>, bool) = cc_raw
+        .map(parse_cache_control_hints)
+        .unwrap_or((None, false));
+    if let Some(x_cache) = x_cache_raw {
+        let token: &str = x_cache.split_whitespace().next().unwrap_or(x_cache).trim();
+        if token.eq_ignore_ascii_case(X_CACHE_HIT) {
+            let mut derived: CacheStatusContext = CacheStatusContext::hit();
+            if let Some(max_age) = cc_max_age {
+                let age: i64 = age_secs.unwrap_or(0);
+                derived.set_ttl(Some(max_age.saturating_sub(age)));
+            }
+            return Some(derived);
+        }
+        if token.eq_ignore_ascii_case(X_CACHE_MISS) {
+            let mut derived: CacheStatusContext =
+                CacheStatusContext::forward(CacheForwardReason::Miss);
+            if !cc_no_store && cc_max_age.is_some_and(|secs: i64| secs > 0) {
+                derived.set_stored(true);
+            }
+            return Some(derived);
+        }
+        if token.eq_ignore_ascii_case(X_CACHE_BYPASS) {
+            return Some(CacheStatusContext::forward(CacheForwardReason::Bypass));
+        }
+        if token.eq_ignore_ascii_case(X_CACHE_STALE)
+            || token.eq_ignore_ascii_case(X_CACHE_EXPIRED)
+            || token.eq_ignore_ascii_case(X_CACHE_REVALIDATED)
+        {
+            return Some(CacheStatusContext::forward(CacheForwardReason::Stale));
+        }
+    }
+    if let Some(age) = age_secs
+        && age > 0
+    {
+        let mut derived: CacheStatusContext = CacheStatusContext::hit();
+        if let Some(max_age) = cc_max_age {
+            derived.set_ttl(Some(max_age.saturating_sub(age)));
+        }
+        return Some(derived);
+    }
+    if cc_no_store {
+        return Some(CacheStatusContext::forward(CacheForwardReason::Bypass));
+    }
+    None
 }
 
 /// Validates an optional `key`, `detail`, and `fwd_status` inside a [`CacheStatusContext`].
@@ -515,33 +716,6 @@ pub(crate) fn serialize_cache_status_entry(
     }
 }
 
-/// Finds the first response header value matching `target_name` case-insensitively.
-///
-/// # Arguments
-///
-/// - `&ResponseHeaders` - Response header map.
-/// - `&str` - Lowercase ASCII header name to search for.
-///
-/// # Returns
-///
-/// - `Option<&str>` - First value for the matching header, if present.
-#[cfg_attr(not(debug_assertions), inline(always))]
-#[cfg_attr(debug_assertions, inline)]
-pub(crate) fn find_response_header_ci<'a>(
-    headers: &'a ResponseHeaders,
-    target_name: &str,
-) -> Option<&'a str> {
-    if let Some(vals) = headers.get(target_name) {
-        return vals.front().map(String::as_str);
-    }
-    for (name, vals) in headers.iter() {
-        if name.eq_ignore_ascii_case(target_name) {
-            return vals.front().map(String::as_str);
-        }
-    }
-    None
-}
-
 /// Parses a `Cache-Control` header value for `(s_maxage_or_max_age, has_no_store)`.
 ///
 /// # Arguments
@@ -578,69 +752,6 @@ pub(crate) fn parse_cache_control_hints(value: &str) -> (Option<i64>, bool) {
     (s_maxage.or(max_age), no_store)
 }
 
-/// Attempts to derive a [`CacheStatusContext`] from response `X-Cache`, `Age`, and `Cache-Control` headers.
-///
-/// # Arguments
-///
-/// - `&ResponseHeaders` - Outgoing response headers.
-///
-/// # Returns
-///
-/// - `Option<CacheStatusContext>` - Derived RFC 9211 parameters when recognizable headers are present.
-pub(crate) fn derive_status_from_response_headers(
-    headers: &ResponseHeaders,
-) -> Option<CacheStatusContext> {
-    let x_cache_raw: Option<&str> = find_response_header_ci(headers, X_CACHE_HEADER);
-    let age_secs: Option<i64> = find_response_header_ci(headers, AGE_HEADER)
-        .and_then(|raw: &str| raw.trim().parse::<i64>().ok())
-        .filter(|&secs: &i64| secs >= 0);
-    let (cc_max_age, cc_no_store): (Option<i64>, bool) =
-        find_response_header_ci(headers, CACHE_CONTROL_HEADER)
-            .map(parse_cache_control_hints)
-            .unwrap_or((None, false));
-    if let Some(x_cache) = x_cache_raw {
-        let token: &str = x_cache.split_whitespace().next().unwrap_or(x_cache).trim();
-        if token.eq_ignore_ascii_case(X_CACHE_HIT) {
-            let mut derived: CacheStatusContext = CacheStatusContext::hit();
-            if let Some(max_age) = cc_max_age {
-                let age: i64 = age_secs.unwrap_or(0);
-                derived.set_ttl(Some(max_age.saturating_sub(age)));
-            }
-            return Some(derived);
-        }
-        if token.eq_ignore_ascii_case(X_CACHE_MISS) {
-            let mut derived: CacheStatusContext =
-                CacheStatusContext::forward(CacheForwardReason::Miss);
-            if !cc_no_store && cc_max_age.is_some_and(|secs: i64| secs > 0) {
-                derived.set_stored(true);
-            }
-            return Some(derived);
-        }
-        if token.eq_ignore_ascii_case(X_CACHE_BYPASS) {
-            return Some(CacheStatusContext::forward(CacheForwardReason::Bypass));
-        }
-        if token.eq_ignore_ascii_case(X_CACHE_STALE)
-            || token.eq_ignore_ascii_case(X_CACHE_EXPIRED)
-            || token.eq_ignore_ascii_case(X_CACHE_REVALIDATED)
-        {
-            return Some(CacheStatusContext::forward(CacheForwardReason::Stale));
-        }
-    }
-    if let Some(age) = age_secs
-        && age > 0
-    {
-        let mut derived: CacheStatusContext = CacheStatusContext::hit();
-        if let Some(max_age) = cc_max_age {
-            derived.set_ttl(Some(max_age.saturating_sub(age)));
-        }
-        return Some(derived);
-    }
-    if cc_no_store {
-        return Some(CacheStatusContext::forward(CacheForwardReason::Bypass));
-    }
-    None
-}
-
 /// Replaces or inserts a single lowercase response header value in place, reusing existing storage.
 ///
 /// # Arguments
@@ -652,6 +763,12 @@ pub(crate) fn derive_status_from_response_headers(
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_response_header_single(response: &mut Response, name: &str, value: &str) {
     let headers: &mut ResponseHeaders = response.get_mut_headers();
+    if headers.is_empty() {
+        let mut list: VecDeque<String> = VecDeque::with_capacity(1);
+        list.push_back(value.to_owned());
+        let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), list);
+        return;
+    }
     if let Some(vals) = headers.get_mut(name) {
         if let Some(first) = vals.front_mut() {
             first.clear();

@@ -893,6 +893,24 @@ impl ReportingApiEngine {
         }
         let skip_if_present: bool = inner.skip_if_present;
         let resp: &mut Response = ctx.get_mut_response();
+        if resp.get_headers().is_empty() {
+            let mut batch: [(&str, &str); 2] = [("", ""); 2];
+            let mut batch_len: usize = 0;
+            if let Some(endpoints_hdr) = policy.endpoints_header.as_deref() {
+                batch[batch_len] = (HEADER_REPORTING_ENDPOINTS, endpoints_hdr);
+                batch_len += 1;
+                stripe.endpoints_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(nel_hdr) = policy.nel_header.as_deref() {
+                batch[batch_len] = (HEADER_NEL, nel_hdr);
+                batch_len += 1;
+                stripe.nel_injected.fetch_add(1, Ordering::Relaxed);
+            }
+            if batch_len > 0 {
+                let _: &mut Response = resp.set_headers_batch(&batch[..batch_len]);
+            }
+            return;
+        }
         if let Some(endpoints_hdr) = policy.endpoints_header.as_deref()
             && (!skip_if_present || !resp.get_headers().contains_key(HEADER_REPORTING_ENDPOINTS))
         {

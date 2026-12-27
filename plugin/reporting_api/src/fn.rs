@@ -384,6 +384,37 @@ pub(crate) fn get_request_header_last<'a>(
         .map(String::as_str)
 }
 
+/// Checks whether an RFC 7239 `Forwarded` header value advertises `proto=https`.
+///
+/// # Arguments
+///
+/// - `&str` - Raw `Forwarded` header value.
+///
+/// # Returns
+///
+/// - `bool` - `true` when any forwarded element contains `proto=https`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn forwarded_header_is_https(fwd: &str) -> bool {
+    for element in fwd.split(BYTE_COMMA as char) {
+        for param in element.split(BYTE_SEMICOLON as char) {
+            let trimmed: &str = param.trim();
+            if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
+                && trimmed[..FORWARDED_PROTO_PREFIX.len()]
+                    .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX)
+            {
+                let val: &str = trimmed[FORWARDED_PROTO_PREFIX.len()..]
+                    .trim()
+                    .trim_matches(BYTE_QUOTE as char);
+                if val.eq_ignore_ascii_case(SCHEME_HTTPS) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Reports whether `request` arrived over a secure HTTPS context (HTTP/3 or trusted reverse-proxy headers).
 ///
 /// # Arguments
@@ -403,43 +434,34 @@ pub(crate) fn is_https_request(request: &Request, trust_forwarded_proto: bool) -
         return false;
     }
     let headers: &RequestHeaders = request.get_headers();
-    if let Some(proto) = get_request_header_last(headers, HEADER_X_FORWARDED_PROTO) {
-        let first: &str = match proto.split_once(BYTE_COMMA as char) {
-            Some((head, _)) => head,
-            None => proto,
-        }
-        .trim();
-        if first.eq_ignore_ascii_case(SCHEME_HTTPS) {
+    if headers.is_empty() {
+        return false;
+    }
+    for (key, vals) in headers.iter() {
+        let Some(val) = vals.back().map(String::as_str) else {
+            continue;
+        };
+        let ks: &str = key.as_str();
+        if ks == HEADER_X_FORWARDED_PROTO {
+            let first: &str = match val.split_once(BYTE_COMMA as char) {
+                Some((head, _)) => head,
+                None => val,
+            }
+            .trim();
+            if first.eq_ignore_ascii_case(SCHEME_HTTPS) {
+                return true;
+            }
+        } else if ks == HEADER_FORWARDED {
+            if forwarded_header_is_https(val) {
+                return true;
+            }
+        } else if ks == HEADER_FRONT_END_HTTPS {
+            if val.trim().eq_ignore_ascii_case(VALUE_ON) {
+                return true;
+            }
+        } else if ks == HEADER_X_URL_SCHEME && val.trim().eq_ignore_ascii_case(SCHEME_HTTPS) {
             return true;
         }
-    }
-    if let Some(fwd) = get_request_header_last(headers, HEADER_FORWARDED) {
-        for element in fwd.split(BYTE_COMMA as char) {
-            for param in element.split(BYTE_SEMICOLON as char) {
-                let trimmed: &str = param.trim();
-                if trimmed.len() >= FORWARDED_PROTO_PREFIX.len()
-                    && trimmed[..FORWARDED_PROTO_PREFIX.len()]
-                        .eq_ignore_ascii_case(FORWARDED_PROTO_PREFIX)
-                {
-                    let val: &str = trimmed[FORWARDED_PROTO_PREFIX.len()..]
-                        .trim()
-                        .trim_matches(BYTE_QUOTE as char);
-                    if val.eq_ignore_ascii_case(SCHEME_HTTPS) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    if let Some(fe) = get_request_header_last(headers, HEADER_FRONT_END_HTTPS)
-        && fe.trim().eq_ignore_ascii_case(VALUE_ON)
-    {
-        return true;
-    }
-    if let Some(scheme) = get_request_header_last(headers, HEADER_X_URL_SCHEME)
-        && scheme.trim().eq_ignore_ascii_case(SCHEME_HTTPS)
-    {
-        return true;
     }
     false
 }
@@ -716,9 +738,21 @@ pub(crate) fn parse_legacy_csp_report(
 ///
 /// - `&mut Context` - Active request context.
 /// - `IngestResponseKind` - Response kind to emit in `ReportingApiRequestHook::handle`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_pending_ingest(ctx: &mut Context, kind: IngestResponseKind) {
-    if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_PENDING_INGEST_KEY) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_PENDING_INGEST_KEY)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_PENDING_INGEST_KEY)
+    };
+    if let Some(slot) = existing_slot {
         if let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<ReportingPendingSlot>()
         {
@@ -732,7 +766,7 @@ pub(crate) fn store_pending_ingest(ctx: &mut Context, kind: IngestResponseKind) 
         });
         return;
     }
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
+    let _: Option<ArcAnySendSync> = attrs.insert(
         ATTR_PENDING_INGEST_KEY.to_owned(),
         Arc::new(ReportingPendingSlot {
             pending: true,
@@ -750,12 +784,21 @@ pub(crate) fn store_pending_ingest(ctx: &mut Context, kind: IngestResponseKind) 
 /// # Returns
 ///
 /// - `Option<IngestResponseKind>` - Staged response kind when pending, or `None`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_pending_ingest(ctx: &mut Context) -> Option<IngestResponseKind> {
-    if ctx.get_attributes().is_empty() {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.is_empty() {
         return None;
     }
-    let slot: &mut ArcAnySendSync = ctx.get_mut_attributes().get_mut(ATTR_PENDING_INGEST_KEY)?;
+    let slot: &mut ArcAnySendSync = if attrs.len() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_PENDING_INGEST_KEY)
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)?
+    } else {
+        attrs.get_mut(ATTR_PENDING_INGEST_KEY)?
+    };
     if let Some(any_mut) = Arc::get_mut(slot)
         && let Some(existing) = any_mut.downcast_mut::<ReportingPendingSlot>()
     {

@@ -182,7 +182,9 @@ pub(crate) struct CompiledPrefixRule {
 pub(crate) struct LinkPreloadEngineInner {
     /// Precompiled global link set applied when no path override matches.
     pub(crate) global_set: Option<CompiledLinkSet>,
-    /// `O(1)` exact-path override map.
+    /// Linear small-set exact-path overrides (`<= EXACT_LINEAR_THRESHOLD`) avoiding SipHash.
+    pub(crate) exact_small: Box<[(Box<str>, CompiledLinkSet)]>,
+    /// `O(1)` exact-path override map used when exact rules exceed [`EXACT_LINEAR_THRESHOLD`].
     pub(crate) exact_rules: HashMap<Box<str>, CompiledLinkSet>,
     /// Segment-bounded prefix rules sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,

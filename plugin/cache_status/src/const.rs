@@ -19,6 +19,12 @@ pub const DEFAULT_CACHE_NAME: &str = "hyperlane";
 /// Stack byte buffer capacity (`512 B`) for zero-allocation RFC 9211 serialization.
 pub(crate) const STACK_SERIALIZE_CAP: usize = 512;
 
+/// Preformatted `Context` attribute map key for [`CACHE_STATUS_ATTR`].
+pub(crate) const CACHE_STATUS_ATTR_MAP_KEY: &str = "External(\"cache_status_context\")";
+
+/// Small-map linear scan threshold avoiding SipHash probing on compact attribute maps.
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 
@@ -40,8 +46,19 @@ pub(crate) const MIN_HTTP_STATUS_CODE: u16 = 100;
 /// Maximum valid HTTP forward status code (`599`).
 pub(crate) const MAX_HTTP_STATUS_CODE: u16 = 599;
 
-/// RFC 9110 default heuristically cacheable status codes (`200`, `203`, `204`, `206`, `300`, `301`, `404`, `410`).
-pub(crate) const CACHEABLE_STATUS_CODES: [usize; 8] = [200, 203, 204, 206, 300, 301, 404, 410];
+/// Lookup table for RFC 9110 default heuristically cacheable status codes (`200`, `203`, `204`, `206`, `300`, `301`, `404`, `410`).
+pub(crate) const CACHEABLE_STATUS_LUT: [bool; 512] = {
+    let mut lut: [bool; 512] = [false; 512];
+    lut[200] = true;
+    lut[203] = true;
+    lut[204] = true;
+    lut[206] = true;
+    lut[300] = true;
+    lut[301] = true;
+    lut[404] = true;
+    lut[410] = true;
+    lut
+};
 
 /// RFC 9211 `hit` parameter token.
 pub(crate) const PARAM_HIT: &str = "; hit";

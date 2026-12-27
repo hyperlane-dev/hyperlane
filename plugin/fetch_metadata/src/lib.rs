@@ -56,8 +56,9 @@ use std::arch::x86_64::{
 
 use {
     hyperlane::{
-        CONTENT_TYPE, Context, HttpStatus, Method, Request, Response, ResponseError, ServerHook,
-        Status, Stream, VARY, request_middleware, response_middleware,
+        ArcAnySendSync, CONTENT_TYPE, Context, HttpStatus, Method, Request, RequestHeaders,
+        Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream, VARY,
+        request_middleware, response_middleware,
     },
     lombok_macros::*,
 };
