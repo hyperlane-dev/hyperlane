@@ -1,0 +1,23 @@
+[package]
+name = "hyperlane-plugin-response-digest"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation hot-path RFC 9530 HTTP response integrity middleware plugin (Repr-Digest, Content-Digest, Want-Repr-Digest, Want-Content-Digest) for Hyperlane with hardware-accelerated SHA-256, SIMD stack Base64 encoding, structured-dictionary negotiation, 256-bit prefix prefilter masks, 512-bit status bitmask gating, Content-Type and body-size bounds, keep-alive Context slot reuse, zero-future synchronous hooks, curated presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "digest", "integrity", "rfc9530", "hyperlane"]
+categories = ["authentication", "network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+ring = { workspace = true }
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

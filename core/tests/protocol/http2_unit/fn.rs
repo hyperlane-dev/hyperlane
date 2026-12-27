@@ -679,7 +679,7 @@ fn hpack_response_encoder_full_coverage() {
         encode_hpack_header(name.as_bytes(), b"val", &mut out);
         assert!(!out.is_empty());
     }
-    let mut stack: [u8; 80] = [0; 80];
+    let mut stack: [MaybeUninit<u8>; 80] = [const { MaybeUninit::uninit() }; 80];
     let h2_wire: Vec<u8> = [
         FAST_PROTOCOL_H2_200_PREFIX,
         b"5",
