@@ -425,7 +425,9 @@ pub(crate) fn handle_h2_window_update_mut(
             return Err(H2_ERR_FLOW_CONTROL_ERROR);
         }
         guard.conn_send_window = next;
-        guard.wake_conn_senders();
+        if !guard.conn_send_waiters.is_empty() {
+            guard.wake_conn_senders();
+        }
         return Ok(());
     }
     if stream_id > last_peer_stream_id {
@@ -777,6 +779,61 @@ fn start_h2_direct_slot<'a>(
     }
 }
 
+/// Enqueues a boxed slow-path HTTP/2 finish or panic task outside the hot connection loop.
+///
+/// # Arguments
+///
+/// - `&mut Option<H2SlowTaskQueue<'a>>` - Lazy slow-task queue.
+/// - `&'a ConnectionShared` - Shared server holding optional task panic hooks.
+/// - `Box<H2ReusableSlot>` - Slot owning the active context and stream.
+/// - `Option<PanicData>` - Captured panic payload, if any.
+#[cold]
+#[inline(never)]
+fn push_h2_finish_slow_or_panic<'a>(
+    requests: &mut Option<H2SlowTaskQueue<'a>>,
+    shared: &'a ConnectionShared,
+    slot: Box<H2ReusableSlot>,
+    panic: Option<PanicData>,
+) {
+    requests
+        .get_or_insert_with(FuturesUnordered::new)
+        .push(Box::pin(h2_finish_slow_or_panic(shared, slot, panic)));
+}
+
+/// Enqueues a boxed slow-path HTTP/2 request task outside the hot connection loop.
+///
+/// # Arguments
+///
+/// - `&mut Option<H2SlowTaskQueue<'a>>` - Lazy slow-task queue.
+/// - `(&'a ConnectionShared, StreamPeers, &'a Arc<H2ConnCell>)` - Shared connection context.
+/// - `(u32, bool)` - Stream identifier and whether the request has body frames.
+/// - `Result<H2DecodedRequestMeta, RequestError>` - Decoded head metadata or request error.
+/// - `Box<H2ReusableSlot>` - Reusable request slot.
+#[cold]
+#[inline(never)]
+fn push_h2_request_task<'a>(
+    requests: &mut Option<H2SlowTaskQueue<'a>>,
+    conn_ctx: (&'a ConnectionShared, StreamPeers, &'a Arc<H2ConnCell>),
+    stream_info: (u32, bool),
+    head_res: Result<H2DecodedRequestMeta, RequestError>,
+    slot: Box<H2ReusableSlot>,
+) {
+    let (shared, peers, conn_shared): (&'a ConnectionShared, StreamPeers, &'a Arc<H2ConnCell>) =
+        conn_ctx;
+    let (stream_id, has_body): (u32, bool) = stream_info;
+    requests
+        .get_or_insert_with(FuturesUnordered::new)
+        .push(Box::pin(h2_request_task(
+            shared,
+            peers,
+            conn_shared,
+            stream_id,
+            has_body,
+            head_res,
+            slot,
+        )));
+}
+
 /// Dispatches a ready HTTP/2 request into an available inline direct slot and routes its outcome.
 ///
 /// # Arguments
@@ -811,11 +868,7 @@ fn dispatch_h2_direct_slot<'a, 'b, 'c>(
             store_or_recycle_h2_slot(cached_slots, cached_len, returned);
         }
         Some(Err((slow_slot, panic))) => {
-            requests
-                .get_or_insert_with(FuturesUnordered::new)
-                .push(Box::pin(h2_finish_slow_or_panic(
-                    conn_ctx.0, slow_slot, panic,
-                )));
+            push_h2_finish_slow_or_panic(requests, conn_ctx.0, slow_slot, panic);
         }
         None => {
             *active_mask |= 1u16 << idx;
@@ -1364,31 +1417,23 @@ pub(crate) async fn serve_h2_connection<T>(
                                     {
                                         pending_bodies.push((hdr_sid, meta, req_slot));
                                     } else {
-                                        requests.get_or_insert_with(FuturesUnordered::new).push(
-                                            Box::pin(h2_request_task(
-                                                shared,
-                                                peers,
-                                                conn_shared,
-                                                hdr_sid,
-                                                !hdr_end,
-                                                Ok(meta),
-                                                req_slot,
-                                            )),
+                                        push_h2_request_task(
+                                            &mut requests,
+                                            (shared, peers, conn_shared),
+                                            (hdr_sid, !hdr_end),
+                                            Ok(meta),
+                                            req_slot,
                                         );
                                     }
                                     out_empty = false;
                                 }
                                 Err(HpackDecodeError::Request(req_err)) => {
-                                    requests.get_or_insert_with(FuturesUnordered::new).push(
-                                        Box::pin(h2_request_task(
-                                            shared,
-                                            peers,
-                                            conn_shared,
-                                            hdr_sid,
-                                            false,
-                                            Err(req_err),
-                                            req_slot,
-                                        )),
+                                    push_h2_request_task(
+                                        &mut requests,
+                                        (shared, peers, conn_shared),
+                                        (hdr_sid, false),
+                                        Err(req_err),
+                                        req_slot,
                                     );
                                     out_empty = false;
                                 }
@@ -1422,30 +1467,22 @@ pub(crate) async fn serve_h2_connection<T>(
                             );
                         }
                         Some(Err(err)) => {
-                            requests
-                                .get_or_insert_with(FuturesUnordered::new)
-                                .push(Box::pin(h2_request_task(
-                                    shared,
-                                    peers,
-                                    conn_shared,
-                                    body_sid,
-                                    false,
-                                    Err(err),
-                                    body_slot,
-                                )));
+                            push_h2_request_task(
+                                &mut requests,
+                                (shared, peers, conn_shared),
+                                (body_sid, false),
+                                Err(err),
+                                body_slot,
+                            );
                         }
                         None => {
-                            requests
-                                .get_or_insert_with(FuturesUnordered::new)
-                                .push(Box::pin(h2_request_task(
-                                    shared,
-                                    peers,
-                                    conn_shared,
-                                    body_sid,
-                                    true,
-                                    Ok(body_meta),
-                                    body_slot,
-                                )));
+                            push_h2_request_task(
+                                &mut requests,
+                                (shared, peers, conn_shared),
+                                (body_sid, true),
+                                Ok(body_meta),
+                                body_slot,
+                            );
                         }
                     }
                     out_empty = false;
@@ -1482,11 +1519,12 @@ pub(crate) async fn serve_h2_connection<T>(
                                             );
                                         }
                                         Err(slow_slot) => {
-                                            requests
-                                                .get_or_insert_with(FuturesUnordered::new)
-                                                .push(Box::pin(h2_finish_slow_or_panic(
-                                                    shared, slow_slot, None,
-                                                )));
+                                            push_h2_finish_slow_or_panic(
+                                                &mut requests,
+                                                shared,
+                                                slow_slot,
+                                                None,
+                                            );
                                         }
                                     }
                                 });
@@ -1501,12 +1539,11 @@ pub(crate) async fn serve_h2_connection<T>(
                                 .take()
                                 .map(|done_slot: Box<H2ReusableSlot>| {
                                     let panic_data: PanicData = panic_data_from_payload(payload);
-                                    requests.get_or_insert_with(FuturesUnordered::new).push(
-                                        Box::pin(h2_finish_slow_or_panic(
-                                            shared,
-                                            done_slot,
-                                            Some(panic_data),
-                                        )),
+                                    push_h2_finish_slow_or_panic(
+                                        &mut requests,
+                                        shared,
+                                        done_slot,
+                                        Some(panic_data),
                                     );
                                 });
                         made_progress = true;

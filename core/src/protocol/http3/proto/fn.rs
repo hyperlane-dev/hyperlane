@@ -1324,6 +1324,46 @@ pub(super) fn flush_conn_transmits(
     }
 }
 
+/// Closes a QUIC connection and wakes all blocked stream waiters outside the hot connection loop.
+///
+/// # Arguments
+///
+/// - `&mut H3ConnInner` - Mutable connection state.
+/// - `time::Instant` - Current monotonic timestamp.
+#[cold]
+#[inline(never)]
+fn close_h3_proto_conn(inner: &mut H3ConnInner, now: time::Instant) {
+    inner.closed = true;
+    inner.proto.close(
+        now,
+        VarInt::from_u32(QUIC_CLOSE_CODE),
+        Bytes::from_static(QUIC_CLOSE_REASON),
+    );
+    inner.wake_all();
+}
+
+/// Allocates the per-connection HTTP/3 stream driver future once the QUIC handshake completes.
+///
+/// # Arguments
+///
+/// - `&ConnectionEnv` - Shared server state and compiled pipeline.
+/// - `StreamPeers` - Connection socket addresses.
+/// - `&Arc<H3ConnCell>` - Shared QUIC connection cell.
+///
+/// # Returns
+///
+/// - `Pin<Box<dyn Future<Output = ()> + Send>>` - Boxed HTTP/3 connection driver future.
+#[cold]
+#[inline(never)]
+fn spawn_h3_conn_driver(
+    env: &ConnectionEnv,
+    peers: StreamPeers,
+    cell: &Arc<H3ConnCell>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    let conn_handle: H3QuicConn = H3QuicConn::from_cell(Arc::clone(cell));
+    Box::pin(serve_h3_connection(env.clone(), peers, conn_handle))
+}
+
 /// Runs one merged per-connection `quinn-proto` + HTTP/3 task on any Tokio worker thread.
 ///
 /// Executes QUIC AES-GCM decryption, HTTP/3 QPACK framing, Hyperlane route dispatch,
@@ -1384,13 +1424,7 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
             if close_requested {
                 handshake_deadline = None;
                 if !inner.closed {
-                    inner.closed = true;
-                    inner.proto.close(
-                        now,
-                        VarInt::from_u32(QUIC_CLOSE_CODE),
-                        Bytes::from_static(QUIC_CLOSE_REASON),
-                    );
-                    inner.wake_all();
+                    close_h3_proto_conn(inner, now);
                 }
                 driver = None;
             }
@@ -1401,13 +1435,7 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                 && now >= hs_dl
             {
                 handshake_deadline = None;
-                inner.closed = true;
-                inner.proto.close(
-                    now,
-                    VarInt::from_u32(QUIC_CLOSE_CODE),
-                    Bytes::from_static(QUIC_CLOSE_REASON),
-                );
-                inner.wake_all();
+                close_h3_proto_conn(inner, now);
             }
             if let Some(t) = next_timeout
                 && now >= t
@@ -1432,12 +1460,7 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                     Event::Connected => {
                         handshake_deadline = None;
                         saw_driver_event = true;
-                        let conn_handle: H3QuicConn = H3QuicConn::from_cell(Arc::clone(&cell));
-                        driver = Some(Box::pin(serve_h3_connection(
-                            env.clone(),
-                            peers,
-                            conn_handle,
-                        )));
+                        driver = Some(spawn_h3_conn_driver(&env, peers, &cell));
                     }
                     Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
                         saw_driver_event = true;

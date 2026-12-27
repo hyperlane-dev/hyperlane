@@ -1332,4 +1332,13 @@ fn lowercase_fast_headers_and_pool_key_reuse() {
     assert!(is_valid_http_host("sub.domain.example.com:443"));
     assert!(is_valid_http_host("sub+ok.example.com"));
     assert!(!is_valid_http_host("bad host.example.com"));
+    let padded_val_req: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: val  \r\nX-No-Space:ab\r\n\r\n";
+    let mut req_pad: Request = Request::default();
+    let parsed_pad: Option<(RequestFraming, usize, usize, usize, bool)> = req_pad
+        .parse_http_head_from_slice(padded_val_req, &cfg, &mut line_buf, &mut local_pool)
+        .unwrap();
+    assert!(parsed_pad.is_some());
+    assert_eq!(req_pad.get_header_front("x-pad"), "val");
+    assert_eq!(req_pad.get_header_front("x-no-space"), "ab");
 }

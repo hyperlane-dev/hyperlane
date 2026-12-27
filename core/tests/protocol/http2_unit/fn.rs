@@ -3190,4 +3190,8 @@ fn hpack_indexed_fast_loop_and_cached_authority_host_paths() {
         )
         .is_err()
     );
+    let conn_wu: Arc<H2ConnCell> = Arc::new(H2ConnCell::new(H2ConnShared::new(65_536)));
+    conn_wu.lock().conn_send_waiters.push(Waker::noop().clone());
+    assert!(handle_h2_window_update(0, &16u32.to_be_bytes(), 1, &conn_wu).is_ok());
+    assert!(conn_wu.lock().conn_send_waiters.is_empty());
 }

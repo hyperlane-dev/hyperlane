@@ -1185,6 +1185,74 @@ impl Request {
         }
     }
 
+    /// Outlined slow path trimming leading and trailing HTTP optional whitespace (`SP` / `HTAB`).
+    ///
+    /// # Arguments
+    ///
+    /// - `&[u8]` - Raw field value bytes after the colon separator.
+    ///
+    /// # Returns
+    ///
+    /// - `&[u8]` - Trimmed field value bytes.
+    #[cold]
+    #[inline(never)]
+    fn trim_http_ows_slow(raw_val: &[u8]) -> &[u8] {
+        let mut val_start: usize = 0;
+        let mut val_end: usize = raw_val.len();
+        while val_start < val_end
+            && (raw_val[val_start] == SPACE_U8 || raw_val[val_start] == TAB_U8)
+        {
+            val_start += 1;
+        }
+        while val_end > val_start
+            && (raw_val[val_end - 1] == SPACE_U8 || raw_val[val_end - 1] == TAB_U8)
+        {
+            val_end -= 1;
+        }
+        &raw_val[val_start..val_end]
+    }
+
+    /// Outlined slow path storing an HTTP/1.1 header whose name exceeds [`STACK_HEADER_KEY_LIMIT`].
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut RequestHeaders` - Destination header map.
+    /// - `&mut Vec<(String, VecDeque<String>)>` - Connection-local entry pool.
+    /// - `&mut StackBuf<(String, VecDeque<String>), 4>` - Inline staged new headers.
+    /// - `&mut Option<Vec<(String, VecDeque<String>)>>` - Overflow staged new headers.
+    /// - `(bool, &mut u32, &mut u64)` - Reuse flag, touched reused-header bitmask, and seen-header bloom mask.
+    /// - `(&str, bool, &str)` - Validated ASCII header name slice, uppercase flag, and trimmed value slice.
+    #[cold]
+    #[inline(never)]
+    fn store_long_http_header(
+        headers: &mut RequestHeaders,
+        local_pool: &mut Vec<(String, VecDeque<String>)>,
+        new_stack: &mut StackBuf<(String, VecDeque<String>), 4>,
+        new_overflow: &mut Option<Vec<(String, VecDeque<String>)>>,
+        masks: (bool, &mut u32, &mut u64),
+        entry: (&str, bool, &str),
+    ) {
+        let (reuse_headers, touched_mask, seen_mask): (bool, &mut u32, &mut u64) = masks;
+        let (key, has_upper, value): (&str, bool, &str) = entry;
+        if reuse_headers {
+            if !has_upper && Self::try_update_reused_header(headers, touched_mask, key, value) {
+                return;
+            }
+            Self::stage_new_reused_header(
+                new_stack,
+                new_overflow,
+                local_pool,
+                key,
+                has_upper,
+                value,
+            );
+        } else {
+            Self::insert_http_header_from_pool(
+                headers, local_pool, seen_mask, key, has_upper, value,
+            );
+        }
+    }
+
     /// Inner implementation of [`Self::parse_http_head_from_slice`] allowing unified cleanup on error or incomplete heads.
     ///
     /// # Arguments
@@ -1375,19 +1443,15 @@ impl Request {
                 ));
             }
             let raw_val: &[u8] = &raw_line[colon_pos + 1..];
-            let mut val_start: usize = 0;
-            let mut val_end: usize = raw_val.len();
-            while val_start < val_end
-                && (raw_val[val_start] == SPACE_U8 || raw_val[val_start] == TAB_U8)
+            let trimmed_val: &[u8] = if raw_val.len() >= 2
+                && raw_val[0] == SPACE_U8
+                && raw_val[1] > SPACE_U8
+                && raw_val[raw_val.len() - 1] > SPACE_U8
             {
-                val_start += 1;
-            }
-            while val_end > val_start
-                && (raw_val[val_end - 1] == SPACE_U8 || raw_val[val_end - 1] == TAB_U8)
-            {
-                val_end -= 1;
-            }
-            let trimmed_val: &[u8] = &raw_val[val_start..val_end];
+                &raw_val[1..]
+            } else {
+                Self::trim_http_ows_slow(raw_val)
+            };
             let Some(is_ascii_val) = r#fn::validate_header_value_swar(trimmed_val) else {
                 return Err(RequestError::HttpRead(HttpStatus::BadRequest));
             };
@@ -1493,30 +1557,14 @@ impl Request {
             } else {
                 // SAFETY: Every byte passed `HTTP_HEADER_TOKEN_LOWER_TABLE`, which only accepts ASCII (< 0x80).
                 let key: &str = unsafe { from_utf8_unchecked(&raw_line[..colon_pos]) };
-                if reuse_headers {
-                    if !has_upper
-                        && Self::try_update_reused_header(headers, &mut touched_mask, key, value)
-                    {
-                        continue;
-                    }
-                    Self::stage_new_reused_header(
-                        &mut new_stack,
-                        &mut new_overflow,
-                        local_pool,
-                        key,
-                        has_upper,
-                        value,
-                    );
-                } else {
-                    Self::insert_http_header_from_pool(
-                        headers,
-                        local_pool,
-                        &mut seen_mask,
-                        key,
-                        has_upper,
-                        value,
-                    );
-                }
+                Self::store_long_http_header(
+                    headers,
+                    local_pool,
+                    &mut new_stack,
+                    &mut new_overflow,
+                    (reuse_headers, &mut touched_mask, &mut seen_mask),
+                    (key, has_upper, value),
+                );
             }
         }
         if incomplete_head {

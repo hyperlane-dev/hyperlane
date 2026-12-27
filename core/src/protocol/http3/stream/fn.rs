@@ -380,6 +380,55 @@ pub(crate) fn start_h3_direct_slot<'a>(
     }
 }
 
+/// Enqueues a boxed slow-path HTTP/3 finish or panic task outside the hot connection loop.
+///
+/// # Arguments
+///
+/// - `&mut Option<H3SlowTaskQueue<'a>>` - Lazy slow-task queue.
+/// - `&'a ConnectionShared` - Shared server holding optional task panic hooks.
+/// - `Box<H3ReusableSlot>` - Slot owning the active context and stream.
+/// - `Option<PanicData>` - Captured panic payload, if any.
+#[cold]
+#[inline(never)]
+fn push_h3_finish_slow_or_panic<'a>(
+    extra_reqs: &mut Option<H3SlowTaskQueue<'a>>,
+    shared: &'a ConnectionShared,
+    slot: Box<H3ReusableSlot>,
+    panic: Option<PanicData>,
+) {
+    extra_reqs
+        .get_or_insert_with(FuturesUnordered::new)
+        .push(Box::pin(h3_finish_slow_or_panic(shared, slot, panic)));
+}
+
+/// Enqueues a boxed slow-path prefetched HTTP/3 request task outside the hot connection loop.
+///
+/// # Arguments
+///
+/// - `&mut Option<H3SlowTaskQueue<'a>>` - Lazy slow-task queue.
+/// - `(&'a ConnectionShared, StreamPeers, &'a H3QuicConn)` - Shared connection context.
+/// - `StreamId` - Bidirectional stream identifier.
+/// - `Option<Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>>` - Prefetched read result.
+/// - `(Option<Vec<u8>>, usize)` - Optional leftover read buffer and cursor.
+/// - `Box<H3ReusableSlot>` - Reusable request slot.
+#[cold]
+#[inline(never)]
+fn push_h3_prefetched_task<'a>(
+    extra_reqs: &mut Option<H3SlowTaskQueue<'a>>,
+    conn_ctx: (&'a ConnectionShared, StreamPeers, &'a H3QuicConn),
+    stream_id: StreamId,
+    prefetched: Option<Result<Option<(H3DecodedRequestMeta, bool)>, RequestError>>,
+    read_state: (Option<Vec<u8>>, usize),
+    slot: Box<H3ReusableSlot>,
+) {
+    let (shared, peers, connection): (&'a ConnectionShared, StreamPeers, &'a H3QuicConn) = conn_ctx;
+    extra_reqs
+        .get_or_insert_with(FuturesUnordered::new)
+        .push(Box::pin(h3_request_task_prefetched(
+            shared, peers, connection, stream_id, prefetched, read_state, slot,
+        )));
+}
+
 /// Dispatches a ready HTTP/3 request into an available inline direct slot and routes its outcome.
 ///
 /// # Arguments
@@ -422,11 +471,7 @@ fn dispatch_h3_direct_slot<'a, 'b, 'c>(
             );
         }
         Some(Err((slow_slot, panic))) => {
-            extra_reqs
-                .get_or_insert_with(FuturesUnordered::new)
-                .push(Box::pin(h3_finish_slow_or_panic(
-                    conn_ctx.0, slow_slot, panic,
-                )));
+            push_h3_finish_slow_or_panic(extra_reqs, conn_ctx.0, slow_slot, panic);
         }
         None => {
             *active_mask |= 1u16 << idx;
@@ -673,11 +718,12 @@ pub(crate) async fn serve_h3_connection(
                                             );
                                         }
                                         Err(slow_slot) => {
-                                            extra_reqs
-                                                .get_or_insert_with(FuturesUnordered::new)
-                                                .push(Box::pin(h3_finish_slow_or_panic(
-                                                    shared, slow_slot, None,
-                                                )));
+                                            push_h3_finish_slow_or_panic(
+                                                &mut extra_reqs,
+                                                shared,
+                                                slow_slot,
+                                                None,
+                                            );
                                         }
                                     }
                                 });
@@ -692,12 +738,11 @@ pub(crate) async fn serve_h3_connection(
                                 .take()
                                 .map(|done_slot: Box<H3ReusableSlot>| {
                                     let panic_data: PanicData = panic_data_from_payload(payload);
-                                    extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
-                                        Box::pin(h3_finish_slow_or_panic(
-                                            shared,
-                                            done_slot,
-                                            Some(panic_data),
-                                        )),
+                                    push_h3_finish_slow_or_panic(
+                                        &mut extra_reqs,
+                                        shared,
+                                        done_slot,
+                                        Some(panic_data),
                                     );
                                 });
                         completed_inline += 1;
@@ -796,16 +841,13 @@ pub(crate) async fn serve_h3_connection(
                                     Poll::Ready(Err(error)) => Some(Err(error)),
                                     Poll::Ready(Ok(None)) | Poll::Pending => None,
                                 };
-                                extra_reqs.get_or_insert_with(FuturesUnordered::new).push(
-                                    Box::pin(h3_request_task_prefetched(
-                                        shared,
-                                        peers,
-                                        &connection,
-                                        stream_id,
-                                        prefetched,
-                                        (read_buf, read_pos),
-                                        req_slot,
-                                    )),
+                                push_h3_prefetched_task(
+                                    &mut extra_reqs,
+                                    (shared, peers, &connection),
+                                    stream_id,
+                                    prefetched,
+                                    (read_buf, read_pos),
+                                    req_slot,
                                 );
                                 pushed_extra = true;
                             }
@@ -1613,6 +1655,47 @@ fn try_parse_h3_inline_data(
     Some(Ok(()))
 }
 
+/// Outlined cold path spilling leftover HTTP/3 tail slices into a pooled buffer for slow-path body reads.
+///
+/// # Arguments
+///
+/// - `&mut Option<Vec<u8>>` - Lazy pooled read buffer slot.
+/// - `&mut usize` - Read cursor reset to `0`.
+/// - `&[u8]` - First trailing slice.
+/// - `&[u8]` - Optional second trailing slice.
+#[cold]
+#[inline(never)]
+fn spill_h3_tail_slices(
+    read_buf: &mut Option<Vec<u8>>,
+    read_pos: &mut usize,
+    tail0: &[u8],
+    tail1: &[u8],
+) {
+    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+    buf.extend_from_slice(tail0);
+    if !tail1.is_empty() {
+        buf.extend_from_slice(tail1);
+    }
+    *read_pos = 0;
+}
+
+/// Outlined cold path spilling all pre-read QUIC chunks into a pooled buffer when fast head parsing cannot complete.
+///
+/// # Arguments
+///
+/// - `&mut Option<Vec<u8>>` - Lazy pooled read buffer slot.
+/// - `&mut usize` - Read cursor reset to `0`.
+/// - `&[Bytes]` - Pre-read QUIC chunks to concatenate.
+#[cold]
+#[inline(never)]
+fn spill_h3_all_chunks(read_buf: &mut Option<Vec<u8>>, read_pos: &mut usize, chunks: &[Bytes]) {
+    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
+    for chunk in chunks {
+        buf.extend_from_slice(chunk.as_ref());
+    }
+    *read_pos = 0;
+}
+
 /// Decodes an HTTP/3 request head (and optional inline `DATA` frame) from pre-read QUIC chunks.
 ///
 /// # Arguments
@@ -1711,20 +1794,11 @@ pub(super) fn decode_h3_head_from_chunks(
             {
                 return Poll::Ready(data_res.map(|()| Some(Some((meta, true)))));
             }
-            let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-            buf.extend_from_slice(tail0);
-            if !tail1.is_empty() {
-                buf.extend_from_slice(tail1);
-            }
-            *read_pos = 0;
+            spill_h3_tail_slices(read_buf, read_pos, tail0, tail1);
             return Poll::Ready(Ok(Some(Some((meta, false)))));
         }
     }
-    let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-    for chunk in chunks {
-        buf.extend_from_slice(chunk.as_ref());
-    }
-    *read_pos = 0;
+    spill_h3_all_chunks(read_buf, read_pos, chunks);
     Poll::Ready(Ok(None))
 }
 
