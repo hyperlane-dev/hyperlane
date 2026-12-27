@@ -97,6 +97,8 @@ pub(crate) struct CachedFieldSelection {
     pub(crate) name: String,
     /// Precomputed JSON response key (alias when present, otherwise field name).
     pub(crate) response_key: String,
+    /// Preformatted JSON key prefix (`"\"<response_key>\":"`) avoiding per-field framing writes.
+    pub(crate) key_json_prefix: Box<[u8]>,
     /// Prebuilt immutable argument map when `dynamic_arguments` is empty.
     pub(crate) static_arguments: Arc<BTreeMap<String, Value>>,
     /// Raw argument templates when at least one argument references a `$variable`.
@@ -135,8 +137,32 @@ pub(crate) struct AstCacheShard {
     pub(crate) state: RwLock<AstCacheShardState>,
 }
 
+/// One entry stored inside the lock-free per-thread L1 GraphQL AST cache.
+pub(crate) struct GraphqlAstL1Entry {
+    /// Unique identifier of the owning [`GraphqlAstCache`] instance.
+    pub(crate) cache_id: u64,
+    /// Maximum depth limit validated for this cached AST.
+    pub(crate) max_depth: usize,
+    /// Maximum field count limit validated for this cached AST.
+    pub(crate) max_fields: usize,
+    /// Raw GraphQL query document text.
+    pub(crate) query: String,
+    /// Shared parsed operation template.
+    pub(crate) op: Arc<CachedOperation>,
+}
+
+/// Lock-free 2-slot per-thread L1 GraphQL AST cache.
+pub(crate) struct GraphqlAstL1Cache {
+    /// Fixed 2-slot ring of hot query AST entries.
+    pub(crate) slots: [Option<GraphqlAstL1Entry>; GRAPHQL_AST_L1_SLOTS],
+    /// Next slot index to overwrite on miss.
+    pub(crate) next_slot: usize,
+}
+
 /// Thread-safe bounded sharded cache of parsed GraphQL AST templates.
 pub(crate) struct GraphqlAstCache {
+    /// Unique identifier isolating this cache in thread-local L1 slots.
+    pub(crate) cache_id: u64,
     /// Fixed array of lock-striped shards.
     pub(crate) shards: Box<[AstCacheShard; GRAPHQL_AST_CACHE_SHARDS]>,
 }
@@ -145,6 +171,10 @@ pub(crate) struct GraphqlAstCache {
 pub struct GraphqlPlugin {
     /// Retained configuration.
     pub(crate) config: GraphqlConfig,
+    /// Small linear cache of root `Query` resolvers bypassing hashing when `queries.len() <= 16`.
+    pub(crate) small_queries: Vec<(String, Arc<dyn GraphqlResolver>)>,
+    /// Small linear cache of root `Mutation` resolvers bypassing hashing when `mutations.len() <= 16`.
+    pub(crate) small_mutations: Vec<(String, Arc<dyn GraphqlResolver>)>,
     /// `XxHash3_64` map of root `Query` resolvers.
     pub(crate) queries: HashMapXxHash3_64<String, Arc<dyn GraphqlResolver>>,
     /// `XxHash3_64` map of root `Mutation` resolvers.

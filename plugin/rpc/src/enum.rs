@@ -78,14 +78,14 @@ pub(crate) enum InlineRpcFutureStorage {
     Heap(RpcFuture),
 }
 
-/// Internal per-item batch execution slot avoiding `tokio::spawn` overhead.
+/// Internal per-item batch execution slot avoiding `tokio::spawn` and per-item `Box::pin` overhead.
 pub(crate) enum BatchDispatchSlot {
     /// Immediately resolved static response (for example validation or method-not-found error).
     Ready(CompactRpcResponse),
     /// Async handler future executing concurrently inside `poll_fn`.
     Pending {
-        /// Running boxed handler future.
-        future: RpcFuture,
+        /// Running inline-or-boxed handler future.
+        future: InlineRpcFuture,
         /// Optional correlation id (`None` for notifications).
         id: Option<RpcId>,
     },

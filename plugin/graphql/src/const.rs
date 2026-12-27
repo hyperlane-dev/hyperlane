@@ -218,6 +218,12 @@ pub(crate) const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
 /// Small-map linear scan capacity threshold for compact HTTP query maps.
 pub(crate) const GRAPHQL_SMALL_QUERY_MAP_CAP: usize = 16;
 
+/// Maximum root query/mutation resolvers scanned linearly before hashing.
+pub(crate) const GRAPHQL_SMALL_RESOLVER_LIMIT: usize = 16;
+
+/// Number of thread-local L1 cached GraphQL AST slots checked before touching sharded RwLocks.
+pub(crate) const GRAPHQL_AST_L1_SLOTS: usize = 2;
+
 /// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
 pub(crate) const GRAPHQL_RECIP_DIV100_MUL: u64 = 0x51EB_851F;
 

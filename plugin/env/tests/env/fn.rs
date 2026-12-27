@@ -88,17 +88,14 @@ fn test_env_parser_errors_escaping_interpolation_and_config_branches() {
     assert!(!is_valid_key("1ABC"));
     assert!(is_valid_key("_OK_1"));
     assert!(!is_valid_key("BAD-KEY"));
-    assert_eq!(interpolate_with("plain", |_: &str| None), "plain");
-    assert_eq!(interpolate_with("$NO_BRACE", |_: &str| None), "$NO_BRACE");
+    assert_eq!(interp_dyn("plain", &|_: &str| None), "plain");
+    assert_eq!(interp_dyn("$NO_BRACE", &|_: &str| None), "$NO_BRACE");
+    assert_eq!(interp_dyn("a-${UNCLOSED", &|_: &str| None), "a-${UNCLOSED");
     assert_eq!(
-        interpolate_with("a-${UNCLOSED", |_: &str| None),
-        "a-${UNCLOSED"
-    );
-    assert_eq!(
-        interpolate_with("${MISSING_HL_ENV_KEY_99999}", |_: &str| None),
+        interp_dyn("${MISSING_HL_ENV_KEY_99999}", &|_: &str| None),
         ""
     );
-    let path_interp: String = interpolate_with("${PATH}", |_: &str| None);
+    let path_interp: String = interp_dyn("${PATH}", &|_: &str| None);
     assert!(!path_interp.is_empty());
     assert_eq!(parse_double_quoted("ok\"rest", 1).unwrap(), "ok");
     assert!(parse_double_quoted("unclosed", 1).is_err());
@@ -263,4 +260,29 @@ fn test_env_parser_errors_escaping_interpolation_and_config_branches() {
         "v".repeat(40)
     );
     assert!(EnvPlugin::from_dotenv_str(&long_doc).is_err());
+
+    assert_eq!(parse_u64_ascii("18446744073709551615"), Some(u64::MAX));
+    assert_eq!(parse_u64_ascii("18446744073709551616"), None);
+    assert_eq!(parse_u64_ascii("1234567890123456789a"), None);
+    assert_eq!(find_three_bytes_simd(b"ab\"cd", b'"', b'\\', b'$'), Some(2));
+    assert_eq!(find_three_bytes_simd(b"ab\\cd", b'"', b'\\', b'$'), Some(2));
+    assert_eq!(find_three_bytes_simd(b"ab$cd", b'"', b'\\', b'$'), Some(2));
+    assert_eq!(find_three_bytes_simd(b"abcd", b'"', b'\\', b'$'), None);
+    assert_eq!(strip_inline_comment("abc#"), "abc#");
+    assert_eq!(find_interp_open_simd(b"abc$"), None);
+    assert_eq!(find_interp_open_simd(b"a$b"), None);
+    let dup_map: BTreeMap<String, String> = EnvPlugin::parse_dotenv("A=1\nA=2\n").unwrap();
+    assert_eq!(dup_map.get("A").map(String::as_str), Some("2"));
+    let mut non_empty: EnvPlugin = EnvPlugin::from_dotenv_str("A=1\n").unwrap();
+    parse_dotenv_into_map("A=2\nB=3\n", &mut non_empty.values).unwrap();
+    assert_eq!(non_empty.get_str("A"), Some("2"));
+    assert_eq!(non_empty.get_str("B"), Some("3"));
+    let mut bool_edge: EnvPlugin = EnvPlugin::new();
+    bool_edge
+        .set("YEX", "yex")
+        .set("OFX", "ofx")
+        .set("FALSX", "falsx");
+    assert!(bool_edge.get_bool("YEX").is_err());
+    assert!(bool_edge.get_bool("OFX").is_err());
+    assert!(bool_edge.get_bool("FALSX").is_err());
 }

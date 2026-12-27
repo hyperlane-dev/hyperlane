@@ -112,17 +112,17 @@ impl EnvPlugin {
     /// - `Result<BTreeMap<String, String>, EnvError>` - Parsed key-value map or syntax error.
     pub fn parse_dotenv(content: &str) -> Result<BTreeMap<String, String>, EnvError> {
         let mut out: BTreeMap<String, String> = BTreeMap::new();
-        for (idx, raw_line) in content.lines().enumerate() {
-            let trimmed: &str = raw_line.trim_ascii();
-            if trimmed.is_empty() || trimmed.as_bytes()[0] == b'#' {
-                continue;
-            }
-            let line_no: usize = idx + 1;
+        for_each_dotenv_line(content, |line_no: usize, trimmed: &str| {
             let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
             let value: String =
-                parse_env_value(val_trim, line_no, |k: &str| out.get(k).map(String::as_str))?;
-            let _: Option<String> = out.insert(key.to_owned(), value);
-        }
+                parse_env_value(val_trim, &|k: &str| out.get(k).map(String::as_str), line_no)?;
+            if let Some(slot) = out.get_mut(key) {
+                *slot = value;
+            } else {
+                let _: Option<String> = out.insert(key.to_owned(), value);
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -381,33 +381,48 @@ impl EnvPlugin {
         let Some(raw) = self.get_str(key) else {
             return Ok(None);
         };
-        let trimmed: &str = raw.trim_ascii();
-        let parsed: Option<bool> = match trimmed.len() {
-            1 => match trimmed.as_bytes()[0] {
+        let bytes: &[u8] = raw.trim_ascii().as_bytes();
+        let parsed: Option<bool> = match bytes.len() {
+            1 => match bytes[0] {
                 b'1' => Some(true),
                 b'0' => Some(false),
                 _ => None,
             },
             2 => {
-                if trimmed.eq_ignore_ascii_case(BOOL_ON) {
+                let w: u16 = u16::from_ne_bytes([bytes[0], bytes[1]]) | ASCII_LOWER_MASK_U16;
+                if w == BOOL_ON_U16 {
                     Some(true)
-                } else if trimmed.eq_ignore_ascii_case(BOOL_NO) {
+                } else if w == BOOL_NO_U16 {
                     Some(false)
                 } else {
                     None
                 }
             }
             3 => {
-                if trimmed.eq_ignore_ascii_case(BOOL_YES) {
+                let w: u16 = u16::from_ne_bytes([bytes[0], bytes[1]]) | ASCII_LOWER_MASK_U16;
+                let last: u8 = bytes[2] | 0x20;
+                if w == BOOL_YE_U16 && last == b's' {
                     Some(true)
-                } else if trimmed.eq_ignore_ascii_case(BOOL_OFF) {
+                } else if w == BOOL_OF_U16 && last == b'f' {
                     Some(false)
                 } else {
                     None
                 }
             }
-            4 if trimmed.eq_ignore_ascii_case(BOOL_TRUE) => Some(true),
-            5 if trimmed.eq_ignore_ascii_case(BOOL_FALSE) => Some(false),
+            4 => {
+                let w: u32 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    | ASCII_LOWER_MASK_U32;
+                if w == BOOL_TRUE_U32 { Some(true) } else { None }
+            }
+            5 => {
+                let w: u32 = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    | ASCII_LOWER_MASK_U32;
+                if w == BOOL_FALS_U32 && (bytes[4] | 0x20) == b'e' {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         match parsed {

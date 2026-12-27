@@ -1,3 +1,5 @@
+use super::*;
+
 /// Canonical gRPC status codes (`0..=16`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(u8)]
@@ -37,4 +39,19 @@ pub enum GrpcStatus {
     DataLoss = 15,
     /// Request lacks valid authentication credentials (`16`).
     Unauthenticated = 16,
+}
+
+/// Storage backing [`crate::InlineGrpcFuture`]: inline 128-byte buffer for small futures, heap-boxed fallback otherwise.
+pub(crate) enum InlineGrpcFutureStorage {
+    /// Future stored inline in 128-byte aligned storage with monomorphized poll/drop hooks.
+    Inline {
+        /// Aligned 128-byte uninitialized storage holding the concrete future.
+        buf: [MaybeUninit<u64>; GRPC_INLINE_FUT_WORDS],
+        /// Monomorphized `Future::poll` trampoline.
+        poll_fn: InlineGrpcPollFn,
+        /// Monomorphized `ptr::drop_in_place` trampoline.
+        drop_fn: InlineGrpcDropFn,
+    },
+    /// Heap-boxed fallback for oversized or overaligned futures.
+    Heap(GrpcFuture),
 }

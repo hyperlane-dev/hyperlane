@@ -433,29 +433,29 @@ impl TopicBrokerState {
     #[inline(always)]
     pub(crate) fn total_in_flight(&self) -> usize {
         let Self {
-            fast_in_flight,
+            fast_in_flight_mask,
             in_flight,
             ..
         } = self;
-        in_flight.len() + usize::from(fast_in_flight.is_some())
+        in_flight.len() + (fast_in_flight_mask.count_ones() as usize)
     }
 
     /// Reports whether any in-flight lease or queued deadline requires expiry inspection.
     ///
     /// # Returns
     ///
-    /// - `bool` - `true` when `fast_in_flight` is occupied or `deadlines` is non-empty.
+    /// - `bool` - `true` when any inline slot is occupied or `deadlines` is non-empty.
     #[inline(always)]
     pub(crate) fn has_pending_deadlines(&self) -> bool {
         let Self {
-            fast_in_flight,
+            fast_in_flight_mask,
             deadlines,
             ..
         } = self;
-        fast_in_flight.is_some() || !deadlines.is_empty()
+        *fast_in_flight_mask != 0 || !deadlines.is_empty()
     }
 
-    /// Inserts an active in-flight delivery, using the inline slot without pushing to `deadlines` when solo.
+    /// Inserts an active in-flight delivery, using an inline slot without touching `in_flight` or `deadlines` when available.
     ///
     /// # Arguments
     ///
@@ -471,19 +471,23 @@ impl TopicBrokerState {
     ) {
         let Self {
             fast_in_flight,
+            fast_in_flight_mask,
             in_flight,
             deadlines,
             ..
         } = self;
-        if fast_in_flight.is_none() && in_flight.is_empty() {
-            *fast_in_flight = Some((receipt_id, visible_after_ms, entry));
-        } else {
-            in_flight.insert(receipt_id, entry);
-            deadlines.push_back((visible_after_ms, receipt_id));
+        let full_mask: u8 = (1u8 << MQ_INLINE_IN_FLIGHT_SLOTS) - 1;
+        if *fast_in_flight_mask != full_mask {
+            let idx: usize = (!*fast_in_flight_mask).trailing_zeros() as usize;
+            fast_in_flight[idx] = Some((receipt_id, visible_after_ms, entry));
+            *fast_in_flight_mask |= 1u8 << idx;
+            return;
         }
+        in_flight.insert(receipt_id, entry);
+        deadlines.push_back((visible_after_ms, receipt_id));
     }
 
-    /// Removes and returns the in-flight delivery matching `receipt_id`, checking the inline slot first.
+    /// Removes and returns the in-flight delivery matching `receipt_id`, checking inline slots first.
     ///
     /// # Arguments
     ///
@@ -496,15 +500,23 @@ impl TopicBrokerState {
     pub(crate) fn remove_in_flight(&mut self, receipt_id: u64) -> Option<InFlightEntry> {
         let Self {
             fast_in_flight,
+            fast_in_flight_mask,
             in_flight,
             ..
         } = self;
-        if let Some((rid, _, _)) = fast_in_flight
-            && *rid == receipt_id
-        {
-            return fast_in_flight
-                .take()
-                .map(|(_, _, e): (u64, u64, InFlightEntry)| e);
+        let mut bits: u8 = *fast_in_flight_mask;
+        while bits != 0 {
+            let idx: usize = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if fast_in_flight[idx]
+                .as_ref()
+                .is_some_and(|(rid, _, _): &(u64, u64, InFlightEntry)| *rid == receipt_id)
+            {
+                *fast_in_flight_mask &= !(1u8 << idx);
+                return fast_in_flight[idx]
+                    .take()
+                    .map(|(_, _, e): (u64, u64, InFlightEntry)| e);
+            }
         }
         in_flight.remove(&receipt_id)
     }
@@ -534,7 +546,7 @@ impl InMemoryBroker {
                 start_instant: Instant::now(),
                 next_msg_id: AtomicU64::new(1),
                 next_topic_id: AtomicU32::new(0),
-                primary_topic: OnceLock::new(),
+                hot_topics: from_fn(|_: usize| OnceLock::new()),
                 topic_shards,
                 fast_topics,
                 overflow_topics: RwLock::new(Vec::new()),
@@ -588,6 +600,30 @@ impl InMemoryBroker {
         )
     }
 
+    /// Looks up a topic in the lock-free inline hot topic cache without touching shard locks.
+    ///
+    /// # Arguments
+    ///
+    /// - `&str` - Topic name.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<&TopicBroker>` - Borrowed topic broker if cached in a hot slot.
+    #[inline(always)]
+    fn find_hot_topic(&self, topic: &str) -> Option<&TopicBroker> {
+        let Self { inner } = self;
+        let tlen: usize = topic.len();
+        for slot in &inner.hot_topics {
+            let Some(tb) = slot.get() else {
+                break;
+            };
+            if tb.topic.len() == tlen && tb.topic.as_str() == topic {
+                return Some(tb.as_ref());
+            }
+        }
+        None
+    }
+
     /// Borrows the owning [`TopicBroker`] from `fast_topics` without cloning `Arc`.
     ///
     /// # Arguments
@@ -601,8 +637,8 @@ impl InMemoryBroker {
     fn get_fast_topic_ref(&self, receipt_id: u64) -> Option<&TopicBroker> {
         let Self { inner } = self;
         let topic_id: usize = decode_receipt_topic_id(receipt_id);
-        if topic_id == 0 {
-            return inner.primary_topic.get().map(Arc::as_ref);
+        if topic_id < MQ_HOT_TOPIC_CACHE_SLOTS {
+            return inner.hot_topics[topic_id].get().map(Arc::as_ref);
         }
         if topic_id < MQ_FAST_TOPIC_SLOTS {
             return inner.fast_topics[topic_id].get().map(Arc::as_ref);
@@ -663,7 +699,8 @@ impl InMemoryBroker {
                         groups: Vec::new(),
                         explicit_groups: Vec::new(),
                         default_group_idx: MQ_GROUP_UNSET,
-                        fast_in_flight: None,
+                        fast_in_flight: [const { None }; MQ_INLINE_IN_FLIGHT_SLOTS],
+                        fast_in_flight_mask: 0,
                         in_flight: FnvHashMap::with_hasher(BuildHasherDefault::default()),
                         deadlines: VecDeque::new(),
                         dlq: VecDeque::new(),
@@ -672,9 +709,9 @@ impl InMemoryBroker {
                     }),
                 });
                 let slot: usize = topic_id as usize;
-                if slot == 0 {
+                if slot < MQ_HOT_TOPIC_CACHE_SLOTS {
                     let _: Result<(), Arc<TopicBroker>> =
-                        inner.primary_topic.set(Arc::clone(&broker));
+                        inner.hot_topics[slot].set(Arc::clone(&broker));
                 }
                 if slot < MQ_FAST_TOPIC_SLOTS {
                     let _: Result<(), Arc<TopicBroker>> =
@@ -791,11 +828,19 @@ impl InMemoryBroker {
         max_dlq_len: usize,
     ) {
         let mut epoch_cache: Option<u64> = None;
-        if let Some((fast_rid, fast_deadline, entry)) = state.fast_in_flight.take() {
-            if fast_deadline <= now_mono_ms {
-                Self::reclaim_one_entry(state, topic, entry, max_dlq_len, &mut epoch_cache);
-            } else {
-                state.fast_in_flight = Some((fast_rid, fast_deadline, entry));
+        let mut bits: u8 = state.fast_in_flight_mask;
+        while bits != 0 {
+            let idx: usize = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if state.fast_in_flight[idx].as_ref().is_some_and(
+                |&(_, fast_deadline, _): &(u64, u64, InFlightEntry)| fast_deadline <= now_mono_ms,
+            ) {
+                state.fast_in_flight_mask &= !(1u8 << idx);
+                state.fast_in_flight[idx].take().into_iter().for_each(
+                    |(_, _, entry): (u64, u64, InFlightEntry)| {
+                        Self::reclaim_one_entry(state, topic, entry, max_dlq_len, &mut epoch_cache);
+                    },
+                );
             }
         }
         if state.in_flight.is_empty() {
@@ -948,10 +993,8 @@ impl InMemoryBroker {
             message.set_max_retries(inner.config.get_default_max_retries().max(1));
         }
         let max_len: usize = inner.config.get_max_queue_len();
-        if let Some(primary) = inner.primary_topic.get()
-            && primary.topic == *message.get_topic()
-        {
-            Self::enqueue_on_topic(primary, message, max_len)?;
+        if let Some(hot) = self.find_hot_topic(message.get_topic()) {
+            Self::enqueue_on_topic(hot, message, max_len)?;
             return Ok(id);
         }
         let shard_idx: usize = mq_topic_shard_index(message.get_topic());
@@ -1092,10 +1135,8 @@ impl InMemoryBroker {
     #[inline]
     fn consume_sync(&self, topic: &str, group: &str) -> Result<Option<MqDelivery>, MqError> {
         let Self { inner } = self;
-        if let Some(primary) = inner.primary_topic.get()
-            && primary.topic == topic
-        {
-            return self.consume_from_topic(primary, group);
+        if let Some(hot) = self.find_hot_topic(topic) {
+            return self.consume_from_topic(hot, group);
         }
         let shard_idx: usize = mq_topic_shard_index(topic);
         let Ok(read_map) = inner.topic_shards[shard_idx].map.read() else {
@@ -1131,23 +1172,32 @@ impl InMemoryBroker {
         let Ok(mut state) = topic_broker.state.lock() else {
             return Err(MqError::BrokerClosed);
         };
-        if let Some((rid, _, entry)) = &state.fast_in_flight
-            && *rid == receipt_id
-        {
-            let group_idx: usize = entry.group_idx;
-            let group_state: &mut GroupState = &mut state.groups[group_idx];
-            group_state.in_flight_count = group_state.in_flight_count.saturating_sub(1);
-            group_state.acked_total = group_state.acked_total.saturating_add(1);
-            state.fast_in_flight = None;
-            return Ok(());
+        let mut fast_hit: Option<InFlightEntry> = None;
+        let mut bits: u8 = state.fast_in_flight_mask;
+        while bits != 0 {
+            let idx: usize = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if state.fast_in_flight[idx]
+                .as_ref()
+                .is_some_and(|(rid, _, _): &(u64, u64, InFlightEntry)| *rid == receipt_id)
+            {
+                state.fast_in_flight_mask &= !(1u8 << idx);
+                fast_hit = state.fast_in_flight[idx]
+                    .take()
+                    .map(|(_, _, entry): (u64, u64, InFlightEntry)| entry);
+                break;
+            }
         }
-        let Some(entry) = state.in_flight.remove(&receipt_id) else {
+        let is_fast: bool = fast_hit.is_some();
+        let Some(entry) = fast_hit.or_else(|| state.in_flight.remove(&receipt_id)) else {
             return Err(MqError::UnknownDelivery);
         };
         let group_state: &mut GroupState = &mut state.groups[entry.group_idx];
         group_state.in_flight_count = group_state.in_flight_count.saturating_sub(1);
         group_state.acked_total = group_state.acked_total.saturating_add(1);
-        Self::prune_settled_deadlines(&mut state, receipt_id);
+        if !is_fast {
+            Self::prune_settled_deadlines(&mut state, receipt_id);
+        }
         drop(state);
         drop(entry);
         Ok(())
@@ -1221,10 +1271,8 @@ impl InMemoryBroker {
     fn stats_sync(&self, topic: &str, group: &str) -> Result<MqStats, MqError> {
         let Self { inner } = self;
         let owned_topic: Option<Arc<TopicBroker>>;
-        let topic_broker: &TopicBroker = if let Some(primary) = inner.primary_topic.get()
-            && primary.topic == topic
-        {
-            primary.as_ref()
+        let topic_broker: &TopicBroker = if let Some(hot) = self.find_hot_topic(topic) {
+            hot
         } else {
             owned_topic = self.get_topic(topic);
             let Some(ref resolved) = owned_topic else {

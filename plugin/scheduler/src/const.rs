@@ -33,3 +33,15 @@ pub(crate) const LINEAR_METRICS_SEARCH_LIMIT: usize = 8;
 
 /// Threshold of tracked execution handles before pruning finished tasks.
 pub(crate) const ACTIVE_HANDLE_PRUNE_THRESHOLD: usize = 16;
+
+/// Non-leap days per calendar month indexed by `1..=12`.
+pub(crate) const DAYS_IN_MONTH_LUT: [u8; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/// Bitmask covering all 31 day-of-month bits (`1..=31`).
+pub(crate) const ALL_DAYS_MASK: u32 = 0xFFFF_FFFE;
+
+/// Bitmask covering all 12 month bits (`1..=12`).
+pub(crate) const ALL_MONTHS_MASK: u16 = 0x1FFE;
+
+/// ASCII digit zero byte (`'0'`).
+pub(crate) const ASCII_ZERO: u8 = b'0';

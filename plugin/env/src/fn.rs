@@ -1,6 +1,6 @@
 use super::*;
 
-/// Parses an ASCII unsigned base-10 integer without generic radix parsing overhead.
+/// Parses an ASCII unsigned base-10 integer using a branchless unchecked fast path for up to 19 digits.
 ///
 /// # Arguments
 ///
@@ -12,17 +12,29 @@ use super::*;
 #[inline(always)]
 pub(crate) fn parse_u64_ascii(raw: &str) -> Option<u64> {
     let bytes: &[u8] = raw.as_bytes();
-    if bytes.is_empty() {
+    let len: usize = bytes.len();
+    if len == 0 {
         return None;
     }
     let mut acc: u64 = 0;
+    if len <= 19 {
+        let mut i: usize = 0;
+        while i < len {
+            let d: u8 = bytes[i].wrapping_sub(ASCII_ZERO);
+            if d > 9 {
+                return None;
+            }
+            acc = acc * 10 + u64::from(d);
+            i += 1;
+        }
+        return Some(acc);
+    }
     for &b in bytes {
-        if !b.is_ascii_digit() {
+        let d: u8 = b.wrapping_sub(ASCII_ZERO);
+        if d > 9 {
             return None;
         }
-        acc = acc
-            .checked_mul(10)?
-            .checked_add(u64::from(b - ASCII_ZERO))?;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
     }
     Some(acc)
 }
@@ -169,6 +181,92 @@ pub(crate) fn find_two_bytes_simd(bytes: &[u8], a: u8, b: u8) -> Option<usize> {
     None
 }
 
+/// Finds the first occurrence of `a`, `b`, or `c` in `bytes` using 16-byte NEON/SSE2 SIMD scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input byte slice.
+/// - `u8` - First target byte.
+/// - `u8` - Second target byte.
+/// - `u8` - Third target byte.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte index of the first matching byte, or `None`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_three_bytes_simd(bytes: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+    let len: usize = bytes.len();
+    let mut i: usize = 0;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va: uint8x16_t = unsafe { vdupq_n_u8(a) };
+        let vb: uint8x16_t = unsafe { vdupq_n_u8(b) };
+        let vc: uint8x16_t = unsafe { vdupq_n_u8(c) };
+        loop {
+            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+            let hit: uint8x16_t = unsafe {
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, va), vceqq_u8(chunk, vb)),
+                    vceqq_u8(chunk, vc),
+                )
+            };
+            if unsafe { vmaxvq_u8(hit) } != 0 {
+                let nibbles: u64 = unsafe {
+                    vget_lane_u64(
+                        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)),
+                        0,
+                    )
+                };
+                return Some(i + ((nibbles.trailing_zeros() as usize) >> 2));
+            }
+            if i + 16 >= len {
+                return None;
+            }
+            i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let va: __m128i = unsafe { _mm_set1_epi8(a as i8) };
+        let vb: __m128i = unsafe { _mm_set1_epi8(b as i8) };
+        let vc: __m128i = unsafe { _mm_set1_epi8(c as i8) };
+        loop {
+            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+            let hit: __m128i = unsafe {
+                _mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, va), _mm_cmpeq_epi8(chunk, vb)),
+                    _mm_cmpeq_epi8(chunk, vc),
+                )
+            };
+            let mask: i32 = unsafe { _mm_movemask_epi8(hit) };
+            if mask != 0 {
+                return Some(i + (mask.trailing_zeros() as usize));
+            }
+            if i + 16 >= len {
+                return None;
+            }
+            i += 16;
+            if i + 16 > len {
+                i = len - 16;
+            }
+        }
+    }
+    while i < len {
+        let byte: u8 = bytes[i];
+        if byte == a || byte == b || byte == c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Validates an environment variable key (`[A-Za-z_][A-Za-z0-9_]*`) using 16-byte overlapping-tail SIMD.
 ///
 /// # Arguments
@@ -193,21 +291,14 @@ pub(crate) fn is_valid_key(key: &str) -> bool {
     if tlen >= 16 {
         let ptr: *const u8 = tail.as_ptr();
         unsafe {
-            let vua: uint8x16_t = vdupq_n_u8(b'A');
-            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
-            let vla: uint8x16_t = vdupq_n_u8(b'a');
-            let vlz: uint8x16_t = vdupq_n_u8(b'z');
-            let v0: uint8x16_t = vdupq_n_u8(b'0');
-            let v9: uint8x16_t = vdupq_n_u8(b'9');
-            let vunder: uint8x16_t = vdupq_n_u8(b'_');
+            let lo_lut: uint8x16_t = vld1q_u8(NEON_ENV_KEY_LO_LUT.as_ptr());
+            let hi_lut: uint8x16_t = vld1q_u8(NEON_ENV_KEY_HI_LUT.as_ptr());
+            let mask_0f: uint8x16_t = vdupq_n_u8(0x0F);
             loop {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let ok: uint8x16_t = vorrq_u8(
-                    vorrq_u8(is_upper, is_lower),
-                    vorrq_u8(is_digit, vceqq_u8(chunk, vunder)),
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(chunk, mask_0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(chunk)),
                 );
                 if vminvq_u8(ok) == 0 {
                     return false;
@@ -294,6 +385,30 @@ pub(crate) fn strip_inline_comment(val: &str) -> &str {
     val
 }
 
+/// Finds the first `${` interpolation opener inside `bytes` using 16-byte SIMD `$` scanning.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input UTF-8 byte slice.
+///
+/// # Returns
+///
+/// - `Option<usize>` - Byte index of the `$` in `${`, or `None`.
+#[inline(always)]
+pub(crate) fn find_interp_open_simd(bytes: &[u8]) -> Option<usize> {
+    let mut offset: usize = 0;
+    let len: usize = bytes.len();
+    while offset + 1 < len {
+        let rel: usize = find_byte_simd(&bytes[offset..], ASCII_DOLLAR)?;
+        let pos: usize = offset + rel;
+        if pos + 1 < len && bytes[pos + 1] == b'{' {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
 /// Expands `${VAR}` placeholders using `lookup` and OS environment variables in a single SIMD scan.
 ///
 /// # Arguments
@@ -306,13 +421,9 @@ pub(crate) fn strip_inline_comment(val: &str) -> &str {
 /// - `String` - Interpolated string.
 #[inline]
 pub(crate) fn interp_dyn<'a>(raw: &str, f: &dyn Fn(&str) -> Option<&'a str>) -> String {
-    let Some(first_dollar) = find_byte_simd(raw.as_bytes(), ASCII_DOLLAR) else {
+    let Some(first_idx) = find_interp_open_simd(raw.as_bytes()) else {
         return raw.to_owned();
     };
-    let Some(rel_open) = raw[first_dollar..].find(INTERP_OPEN) else {
-        return raw.to_owned();
-    };
-    let first_idx: usize = first_dollar + rel_open;
     let mut out: String = String::with_capacity(raw.len());
     out.push_str(&raw[..first_idx]);
     let mut rest: &str = &raw[first_idx + 2..];
@@ -329,7 +440,7 @@ pub(crate) fn interp_dyn<'a>(raw: &str, f: &dyn Fn(&str) -> Option<&'a str>) -> 
             out.push_str(INTERP_OPEN);
             break;
         }
-        let Some(next_idx) = rest.find(INTERP_OPEN) else {
+        let Some(next_idx) = find_interp_open_simd(rest.as_bytes()) else {
             break;
         };
         out.push_str(&rest[..next_idx]);
@@ -339,44 +450,23 @@ pub(crate) fn interp_dyn<'a>(raw: &str, f: &dyn Fn(&str) -> Option<&'a str>) -> 
     out
 }
 
-/// Expands `${VAR}` placeholders using `lookup` and OS environment variables in a single SIMD scan.
-///
-/// # Arguments
-///
-/// - `&str` - Raw value text.
-/// - `F` - Lookup function returning already-parsed values by key.
-///
-/// # Returns
-///
-/// - `String` - Interpolated string.
-#[inline]
-pub(crate) fn interpolate_with<'a, F>(raw: &str, lookup: F) -> String
-where
-    F: Fn(&str) -> Option<&'a str>,
-{
-    interp_dyn(raw, &lookup)
-}
-
 /// Expands `${VAR}` placeholders on a `Cow<str>` without re-allocating owned strings that have no `$`.
 ///
 /// # Arguments
 ///
-/// - `Cow<'b, str>` - Borrowed or owned unescaped value.
-/// - `F` - Lookup function returning already-parsed values by key.
+/// - `Cow<'_, str>` - Borrowed or owned unescaped value.
+/// - `&dyn Fn(&str) -> Option<&'a str>` - Lookup function returning already-parsed values by key.
 ///
 /// # Returns
 ///
 /// - `String` - Final interpolated value.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn interpolate_cow<'a, 'b, F>(raw: Cow<'b, str>, lookup: F) -> String
-where
-    F: Fn(&str) -> Option<&'a str>,
-{
+pub(crate) fn interp_cow<'a>(raw: Cow<'_, str>, f: &dyn Fn(&str) -> Option<&'a str>) -> String {
     if find_byte_simd(raw.as_bytes(), ASCII_DOLLAR).is_none() {
         return raw.into_owned();
     }
-    interpolate_with(raw.as_ref(), lookup)
+    interp_dyn(raw.as_ref(), f)
 }
 
 /// Parses a double-quoted `.env` value returning a zero-copy borrow when no escapes appear using 16-byte SIMD.
@@ -469,27 +559,24 @@ pub(crate) fn split_env_key_value(trimmed: &str, line_no: usize) -> Result<(&str
     Ok((key, body[eq_idx + 1..].trim_ascii()))
 }
 
-/// Parses one trimmed raw `.env` value slice into an owned `String` with quote, comment, and `${VAR}` handling.
+/// Parses one trimmed raw `.env` value slice into an owned `String` with fused single-pass SIMD quote, comment, and `${VAR}` handling.
 ///
 /// # Arguments
 ///
 /// - `&str` - Trimmed raw value slice after `=`.
+/// - `&EnvLookup<'a>` - Lookup function returning already-parsed values by key.
 /// - `usize` - 1-based line number for error reporting.
-/// - `F` - Lookup function returning already-parsed values by key.
 ///
 /// # Returns
 ///
-/// - `Result<String, EnvError>` - Final parsed value string or syntax error.
+/// - `EnvValueResult` - Final parsed value string or syntax error.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn parse_env_value<'a, F>(
+pub(crate) fn parse_env_value<'a>(
     val_trim: &str,
+    lookup: &EnvLookup<'a>,
     line_no: usize,
-    lookup: F,
-) -> Result<String, EnvError>
-where
-    F: Fn(&str) -> Option<&'a str>,
-{
+) -> EnvValueResult {
     match val_trim.as_bytes().first().copied() {
         Some(b'\'') => {
             let after_sq: &str = &val_trim[1..];
@@ -502,14 +589,67 @@ where
             Ok(after_sq[..end].to_owned())
         }
         Some(b'"') => {
-            let unescaped: Cow<'_, str> = parse_double_quoted(&val_trim[1..], line_no)?;
-            Ok(interpolate_cow(unescaped, lookup))
+            let inner: &str = &val_trim[1..];
+            let ibytes: &[u8] = inner.as_bytes();
+            if let Some(pos) = find_three_bytes_simd(ibytes, b'"', ASCII_BACKSLASH, ASCII_DOLLAR)
+                && ibytes[pos] == b'"'
+            {
+                return Ok(inner[..pos].to_owned());
+            }
+            let unescaped: Cow<'_, str> = parse_double_quoted(inner, line_no)?;
+            Ok(interp_cow(unescaped, lookup))
         }
         _ => {
+            let vbytes: &[u8] = val_trim.as_bytes();
+            let Some(first_special) = find_two_bytes_simd(vbytes, b'#', ASCII_DOLLAR) else {
+                return Ok(val_trim.to_owned());
+            };
+            if vbytes[first_special] == b'#' {
+                let no_comment: &str = strip_inline_comment(val_trim);
+                if no_comment.len() <= first_special {
+                    return Ok(no_comment.to_owned());
+                }
+                return Ok(interp_cow(Cow::Borrowed(no_comment), lookup));
+            }
             let no_comment: &str = strip_inline_comment(val_trim);
-            Ok(interpolate_cow(Cow::Borrowed(no_comment), lookup))
+            Ok(interp_dyn(no_comment, lookup))
         }
     }
+}
+
+/// Iterates `.env` lines using 16-byte SIMD `'\n'` scanning instead of scalar `str::lines()`.
+///
+/// # Arguments
+///
+/// - `&str` - `.env` document text.
+/// - `F` - Callback invoked with `(1_based_line_no, trimmed_non_empty_non_comment_line)`.
+///
+/// # Returns
+///
+/// - `Result<(), EnvError>` - `Ok(())` or first syntax error from `on_line`.
+#[inline]
+pub(crate) fn for_each_dotenv_line<F>(content: &str, mut on_line: F) -> Result<(), EnvError>
+where
+    F: FnMut(usize, &str) -> Result<(), EnvError>,
+{
+    let bytes: &[u8] = content.as_bytes();
+    let len: usize = bytes.len();
+    let mut pos: usize = 0;
+    let mut line_no: usize = 0;
+    while pos < len {
+        line_no += 1;
+        let line_end: usize = match find_byte_simd(&bytes[pos..], b'\n') {
+            Some(rel) => pos + rel,
+            None => len,
+        };
+        let trimmed: &str = content[pos..line_end].trim_ascii();
+        pos = if line_end < len { line_end + 1 } else { len };
+        if trimmed.is_empty() || trimmed.as_bytes()[0] == b'#' {
+            continue;
+        }
+        on_line(line_no, trimmed)?;
+    }
+    Ok(())
 }
 
 /// Parses `.env` text directly into `out` without allocating an intermediate `BTreeMap`.
@@ -526,20 +666,22 @@ pub(crate) fn parse_dotenv_into_map(
     content: &str,
     out: &mut HashMapXxHash3_64<String, String>,
 ) -> Result<(), EnvError> {
-    let est_entries: usize = content.len() / 32;
+    let est_entries: usize = content.len() / 20;
     if est_entries > out.capacity() {
         out.reserve(est_entries - out.len());
     }
-    for (idx, raw_line) in content.lines().enumerate() {
-        let trimmed: &str = raw_line.trim_ascii();
-        if trimmed.is_empty() || trimmed.as_bytes()[0] == b'#' {
-            continue;
-        }
-        let line_no: usize = idx + 1;
+    let was_empty: bool = out.is_empty();
+    for_each_dotenv_line(content, |line_no: usize, trimmed: &str| {
         let (key, val_trim): (&str, &str) = split_env_key_value(trimmed, line_no)?;
         let value: String =
-            parse_env_value(val_trim, line_no, |k: &str| out.get(k).map(String::as_str))?;
-        let _: Option<String> = out.insert(key.to_owned(), value);
-    }
-    Ok(())
+            parse_env_value(val_trim, &|k: &str| out.get(k).map(String::as_str), line_no)?;
+        if was_empty {
+            let _: Option<String> = out.insert(key.to_owned(), value);
+        } else if let Some(slot) = out.get_mut(key) {
+            *slot = value;
+        } else {
+            let _: Option<String> = out.insert(key.to_owned(), value);
+        }
+        Ok(())
+    })
 }

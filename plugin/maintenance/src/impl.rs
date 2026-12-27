@@ -193,8 +193,29 @@ impl MaintenancePlugin {
         }
         let (exempt_exact_mask, has_root_exact_exempt): ([u64; 4], bool) =
             build_prefix_filter_meta(&exact_list);
+        let mut exempt_exact_len_mask: u64 = 0;
+        let mut min_exempt_len: usize = usize::MAX;
+        let mut max_exempt_len: usize = 0;
+        for p in &exact_list {
+            let plen: usize = p.len();
+            if plen < min_exempt_len {
+                min_exempt_len = plen;
+            }
+            if plen > max_exempt_len {
+                max_exempt_len = plen;
+            }
+            if plen < 64 {
+                exempt_exact_len_mask |= 1u64 << plen;
+            }
+        }
         let (exempt_prefix_mask, has_root_prefix_exempt): ([u64; 4], bool) =
             build_prefix_filter_meta(&exempt_prefixes);
+        let mut min_exempt_prefix_len: usize = usize::MAX;
+        for p in exempt_prefixes.iter() {
+            if p.len() < min_exempt_prefix_len {
+                min_exempt_prefix_len = p.len();
+            }
+        }
         let has_exemptions: bool = !exact_list.is_empty() || !exempt_prefixes.is_empty();
         let maintenance_wire: Vec<u8> = build_reject_wire(
             config.get_status(),
@@ -216,9 +237,13 @@ impl MaintenancePlugin {
             exempt_small,
             exempt_set,
             exempt_exact_mask,
+            exempt_exact_len_mask,
+            min_exempt_len,
+            max_exempt_len,
             has_root_exact_exempt,
             exempt_prefixes,
             exempt_prefix_mask,
+            min_exempt_prefix_len,
             has_root_prefix_exempt,
             has_exemptions,
             maintenance_wire,
@@ -314,9 +339,13 @@ impl MaintenancePlugin {
             exempt_small,
             exempt_set,
             exempt_exact_mask,
+            exempt_exact_len_mask,
+            min_exempt_len,
+            max_exempt_len,
             has_root_exact_exempt,
             exempt_prefixes,
             exempt_prefix_mask,
+            min_exempt_prefix_len,
             has_root_prefix_exempt,
             has_exemptions,
             ..
@@ -325,21 +354,25 @@ impl MaintenancePlugin {
             return false;
         }
         let pb: &[u8] = path.as_bytes();
-        let b1: u8 = if pb.len() >= 2 { pb[1] } else { 0 };
-        if (*has_root_exact_exempt || (pb.len() >= 2 && mask256_contains(exempt_exact_mask, b1)))
+        let plen: usize = pb.len();
+        let b1: u8 = if plen >= 2 { pb[1] } else { 0 };
+        if plen >= *min_exempt_len
+            && plen <= *max_exempt_len
+            && (plen >= 64 || (*exempt_exact_len_mask & (1u64 << plen)) != 0)
+            && (*has_root_exact_exempt || mask256_contains(exempt_exact_mask, b1))
             && (if let Some(set) = exempt_set {
                 set.contains(path)
             } else {
                 exempt_small
                     .iter()
-                    .any(|exact: &String| exact.as_str() == path)
+                    .any(|exact: &String| exact.len() == plen && exact.as_str() == path)
             })
         {
             return true;
         }
         !exempt_prefixes.is_empty()
-            && (*has_root_prefix_exempt
-                || (pb.len() >= 2 && mask256_contains(exempt_prefix_mask, b1)))
+            && plen >= *min_exempt_prefix_len
+            && (*has_root_prefix_exempt || mask256_contains(exempt_prefix_mask, b1))
             && exempt_prefixes
                 .iter()
                 .any(|prefix: &String| path_matches_prefix(path, prefix))
@@ -365,7 +398,7 @@ impl MaintenancePlugin {
         if bypass_tokens.is_empty() || bypass_header_lower.is_empty() || headers.is_empty() {
             return false;
         }
-        let values: &VecDeque<String> = if headers.len() <= 2 {
+        let values: &VecDeque<String> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
             let blen: usize = bypass_header_lower.len();
             let mut found: Option<&VecDeque<String>> = None;
             for (k, v) in headers.iter() {
@@ -387,7 +420,7 @@ impl MaintenancePlugin {
         let Some(candidate) = values.back() else {
             return false;
         };
-        let cand_bytes: &[u8] = candidate.trim().as_bytes();
+        let cand_bytes: &[u8] = candidate.trim_ascii().as_bytes();
         let mut matched: bool = false;
         for secret in bypass_tokens.iter() {
             matched |= constant_time_eq(cand_bytes, secret);

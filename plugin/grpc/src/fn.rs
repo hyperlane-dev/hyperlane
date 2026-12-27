@@ -316,14 +316,26 @@ pub(crate) fn encode_uncompressed_payload(mut payload: Vec<u8>) -> Result<Vec<u8
         [0u8, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
     let total_len: usize = GRPC_FRAME_HEADER_LEN + payload_len;
     if payload.capacity() >= total_len {
-        payload.resize(total_len, 0u8);
-        payload.copy_within(..payload_len, GRPC_FRAME_HEADER_LEN);
-        payload[..GRPC_FRAME_HEADER_LEN].copy_from_slice(&header);
+        // SAFETY: `payload.capacity() >= total_len`, so shifting `payload_len` bytes by 5 and writing the 5-byte header stays within allocation.
+        unsafe {
+            let base: *mut u8 = payload.as_mut_ptr();
+            ptr::copy(base, base.add(GRPC_FRAME_HEADER_LEN), payload_len);
+            ptr::copy_nonoverlapping(header.as_ptr(), base, GRPC_FRAME_HEADER_LEN);
+            payload.set_len(total_len);
+        }
         return Ok(payload);
     }
     let mut wire: Vec<u8> = Vec::with_capacity(total_len);
-    wire.extend_from_slice(&header);
-    wire.extend_from_slice(&payload);
+    unsafe {
+        let dst: *mut u8 = wire.as_mut_ptr();
+        ptr::copy_nonoverlapping(header.as_ptr(), dst, GRPC_FRAME_HEADER_LEN);
+        ptr::copy_nonoverlapping(
+            payload.as_ptr(),
+            dst.add(GRPC_FRAME_HEADER_LEN),
+            payload_len,
+        );
+        wire.set_len(total_len);
+    }
     Ok(wire)
 }
 
@@ -344,10 +356,33 @@ pub(crate) fn format_http11_grpc_wire_stack<'a>(
     wire_body: &[u8],
     stack: &'a mut [MaybeUninit<u8>; GRPC_WIRE_STACK_CAP],
 ) -> Option<&'a [u8]> {
-    let status_bytes: &[u8] = status_code_str.as_bytes();
     let mut len_buf: [MaybeUninit<u8>; GRPC_LEN_STACK_BUF] =
-        [MaybeUninit::uninit(); GRPC_LEN_STACK_BUF];
+        [const { MaybeUninit::uninit() }; GRPC_LEN_STACK_BUF];
     let len_bytes: &[u8] = format_usize_uninit(wire_body.len(), &mut len_buf);
+    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
+    if status_code_str == "0" {
+        let total_len: usize =
+            GRPC_WIRE_OK_PREFIX.len() + len_bytes.len() + GRPC_WIRE_END.len() + wire_body.len();
+        if total_len > GRPC_WIRE_STACK_CAP {
+            return None;
+        }
+        unsafe {
+            let mut off: usize = 0;
+            ptr::copy_nonoverlapping(
+                GRPC_WIRE_OK_PREFIX.as_ptr(),
+                dst.add(off),
+                GRPC_WIRE_OK_PREFIX.len(),
+            );
+            off += GRPC_WIRE_OK_PREFIX.len();
+            ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(off), len_bytes.len());
+            off += len_bytes.len();
+            ptr::copy_nonoverlapping(GRPC_WIRE_END.as_ptr(), dst.add(off), GRPC_WIRE_END.len());
+            off += GRPC_WIRE_END.len();
+            ptr::copy_nonoverlapping(wire_body.as_ptr(), dst.add(off), wire_body.len());
+            return Some(from_raw_parts(dst.cast_const(), total_len));
+        }
+    }
+    let status_bytes: &[u8] = status_code_str.as_bytes();
     let total_len: usize = GRPC_WIRE_PREFIX.len()
         + status_bytes.len()
         + GRPC_WIRE_CL.len()
@@ -357,7 +392,6 @@ pub(crate) fn format_http11_grpc_wire_stack<'a>(
     if total_len > GRPC_WIRE_STACK_CAP {
         return None;
     }
-    let dst: *mut u8 = stack.as_mut_ptr().cast::<u8>();
     unsafe {
         let mut off: usize = 0;
         ptr::copy_nonoverlapping(
@@ -376,6 +410,47 @@ pub(crate) fn format_http11_grpc_wire_stack<'a>(
         off += GRPC_WIRE_END.len();
         ptr::copy_nonoverlapping(wire_body.as_ptr(), dst.add(off), wire_body.len());
         Some(from_raw_parts(dst.cast_const(), total_len))
+    }
+}
+
+/// Polls an inline gRPC future stored at `ptr` in place.
+///
+/// # Safety
+///
+/// `ptr` must point to an initialized pinned value of type `Fut`.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to inline future storage.
+/// - `&mut task::Context<'_>` - Async task wakeup context.
+///
+/// # Returns
+///
+/// - `Poll<Result<Vec<u8>, GrpcError>>` - Poll outcome.
+#[inline]
+pub(crate) unsafe fn poll_inline_grpc_future<Fut>(
+    ptr: *mut u8,
+    cx: &mut task::Context<'_>,
+) -> Poll<Result<Vec<u8>, GrpcError>>
+where
+    Fut: Future<Output = Result<Vec<u8>, GrpcError>>,
+{
+    unsafe { Pin::new_unchecked(&mut *ptr.cast::<Fut>()).poll(cx) }
+}
+
+/// Drops an inline gRPC future stored at `ptr` in place.
+///
+/// # Safety
+///
+/// `ptr` must point to an initialized value of type `Fut` that will not be used again.
+///
+/// # Arguments
+///
+/// - `*mut u8` - Pointer to inline future storage.
+#[inline]
+pub(crate) unsafe fn drop_inline_grpc_future<Fut>(ptr: *mut u8) {
+    unsafe {
+        ptr::drop_in_place(ptr.cast::<Fut>());
     }
 }
 

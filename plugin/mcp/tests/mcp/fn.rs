@@ -1291,4 +1291,127 @@ fn test_mcp_fast_parser_edge_cases() {
             .unwrap();
     assert!(matches!(init_fallback.params, McpParsedParams::None));
     assert!(parse_mcp_session_key("mcp-sess-0123456789abcdef0123456789abcdez").is_none());
+
+    let mut req_small_hdr: Request = Request::default();
+    set_req_header(&mut req_small_hdr, "x-test-1", "v1");
+    assert_eq!(request_header_back(&req_small_hdr, "x-test-2"), None);
+    let mut req_big_hdr: Request = Request::default();
+    for idx in 0..20usize {
+        set_req_header(&mut req_big_hdr, &format!("x-h-{idx}"), "v");
+    }
+    assert_eq!(request_header_back(&req_big_hdr, "x-missing"), None);
+    assert_eq!(request_header_back(&req_big_hdr, "x-h-19"), Some("v"));
+
+    let mut u64_buf: Vec<u8> = Vec::new();
+    push_u64_json(5_000_000_000, &mut u64_buf);
+    assert_eq!(u64_buf, b"5000000000");
+
+    let mixed_res: McpToolResult = McpToolResult {
+        content: vec![
+            json!({"type": "text", "text": "hello"}),
+            json!(42),
+            json!({"type": "text"}),
+            json!({"type": 1, "text": "a"}),
+            json!({"type": "image", "text": "a"}),
+            json!({"type": "text", "text": 99}),
+        ],
+        is_error: true,
+    };
+    let wire_mixed: Vec<u8> = mcp_json_tool_result(&McpRpcId::U64(7), &mixed_res);
+    assert!(from_utf8(&wire_mixed).unwrap().contains("\"isError\":true"));
+
+    assert_eq!(parse_mcp_flat_scalar(b"-42", 0), Some((json!(-42), 3usize)));
+    assert_eq!(
+        parse_mcp_flat_scalar(b"-9223372036854775808", 0),
+        Some((json!(i64::MIN), 20usize))
+    );
+    assert!(parse_mcp_flat_scalar(b"-9223372036854775809", 0).is_none());
+    assert_eq!(parse_mcp_flat_scalar(b"42", 0), Some((json!(42), 2usize)));
+    assert_eq!(
+        parse_mcp_flat_scalar(b"true", 0),
+        Some((Value::Bool(true), 4usize))
+    );
+    assert!(parse_mcp_flat_scalar(b"truX", 0).is_none());
+    assert_eq!(
+        parse_mcp_flat_scalar(b"false", 0),
+        Some((Value::Bool(false), 5usize))
+    );
+    assert!(parse_mcp_flat_scalar(b"falsX", 0).is_none());
+    assert_eq!(
+        parse_mcp_flat_scalar(b"null", 0),
+        Some((Value::Null, 4usize))
+    );
+    assert!(parse_mcp_flat_scalar(b"nulX", 0).is_none());
+    assert!(parse_mcp_flat_scalar(b"[1]", 0).is_none());
+    assert!(parse_mcp_flat_scalar(b"", 0).is_none());
+    assert!(parse_mcp_flat_args_obj(b"[]", 0).is_none());
+    assert!(parse_mcp_flat_args_obj(b"{\"k\" 1}", 0).is_none());
+    assert!(parse_mcp_flat_args_obj(b"{\"k\":1 x}", 0).is_none());
+    assert_eq!(
+        parse_mcp_flat_args_obj(b"{\"a\":1,\"b\":\"ok\"}", 0),
+        Some((json!({"a": 1, "b": "ok"}), 16usize))
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_large_registry_lookup_paths() {
+    let mut reg: McpRegistry = McpRegistry::new();
+    for idx in 0..18usize {
+        reg.register_tool(
+            McpTool {
+                name: format!("t{idx}"),
+                description: "d".to_owned(),
+                input_schema: json!({}),
+            },
+            move |_: Value| async move { Ok(McpToolResult::text(format!("ok-{idx}"))) },
+        );
+        reg.register_resource(
+            McpResource {
+                uri: format!("urn:res:{idx}"),
+                name: format!("r{idx}"),
+                description: "rd".to_owned(),
+                mime_type: "text/plain".to_owned(),
+            },
+            move |uri: String| async move {
+                Ok(McpResourceContent {
+                    uri,
+                    mime_type: "text/plain".to_owned(),
+                    text: "body".to_owned(),
+                })
+            },
+        );
+        reg.register_prompt(
+            McpPrompt {
+                name: format!("p{idx}"),
+                description: "pd".to_owned(),
+                arguments: Vec::new(),
+            },
+            move |_: Value| async move { Ok(json!({"idx": idx})) },
+        );
+    }
+    let cfg: McpServerConfig = McpServerConfig::default();
+    let out_t: McpDispatchOutcome = reg
+        .handle_json_bytes(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t17","arguments":{"a":1}}}"#,
+            None,
+            &cfg,
+        )
+        .await;
+    assert!(matches!(out_t, McpDispatchOutcome::Response { .. }));
+    let out_r: McpDispatchOutcome = reg
+        .handle_json_bytes(
+            br#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"urn:res:17"}}"#,
+            None,
+            &cfg,
+        )
+        .await;
+    assert!(matches!(out_r, McpDispatchOutcome::Response { .. }));
+    let out_p: McpDispatchOutcome = reg
+        .handle_json_bytes(
+            br#"{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"p17","arguments":{}}}"#,
+            None,
+            &cfg,
+        )
+        .await;
+    assert!(matches!(out_p, McpDispatchOutcome::Response { .. }));
 }

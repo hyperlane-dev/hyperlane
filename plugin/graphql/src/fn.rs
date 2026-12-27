@@ -1155,6 +1155,73 @@ pub(crate) fn has_unique_response_keys(fields: &[CachedFieldSelection]) -> bool 
     true
 }
 
+/// Streams a borrowed projected GraphQL [`Value`] directly into `out` without mutating or removing from JSON maps.
+///
+/// # Arguments
+///
+/// - `&Value` - Borrowed value produced by a field resolver.
+/// - `&[CachedFieldSelection]` - Requested sub-field templates.
+/// - `bool` - `true` when sibling sub-fields share the same schema field name.
+/// - `bool` - `true` when sibling sub-fields have distinct response keys.
+/// - `&mut Vec<u8>` - Destination JSON output buffer.
+#[inline]
+pub(crate) fn write_projected_json_ref(
+    value: &Value,
+    sub_fields: &[CachedFieldSelection],
+    has_duplicate_names: bool,
+    has_unique_sub_keys: bool,
+    out: &mut Vec<u8>,
+) {
+    if sub_fields.is_empty() {
+        write_json_value_fast(value, out);
+        return;
+    }
+    match value {
+        Value::Object(map) if has_unique_sub_keys => {
+            out.push(b'{');
+            for (idx, sel) in sub_fields.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(&sel.key_json_prefix);
+                if let Some(child) = map.get(sel.name.as_str()) {
+                    write_projected_json_ref(
+                        child,
+                        &sel.sub_fields,
+                        sel.has_duplicate_sub_names,
+                        sel.has_unique_sub_response_keys,
+                        out,
+                    );
+                } else {
+                    out.extend_from_slice(GRAPHQL_VALUE_NULL);
+                }
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_projected_json_ref(
+                    item,
+                    sub_fields,
+                    has_duplicate_names,
+                    has_unique_sub_keys,
+                    out,
+                );
+            }
+            out.push(b']');
+        }
+        other => {
+            let projected: Value =
+                project_cached_selection(other.clone(), sub_fields, has_duplicate_names);
+            let _: Result<(), Error> = to_writer(&mut *out, &projected);
+        }
+    }
+}
+
 /// Streams a projected GraphQL [`Value`] directly into `out` without allocating intermediate JSON maps.
 ///
 /// # Arguments
@@ -1172,56 +1239,13 @@ pub(crate) fn write_projected_json(
     has_unique_sub_keys: bool,
     out: &mut Vec<u8>,
 ) {
-    if sub_fields.is_empty() {
-        write_json_value_fast(&value, out);
-        return;
-    }
-    match value {
-        Value::Object(mut map) if has_unique_sub_keys => {
-            out.push(b'{');
-            for (idx, sel) in sub_fields.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                out.push(b'"');
-                out.extend_from_slice(sel.response_key.as_bytes());
-                out.extend_from_slice(GRAPHQL_KEY_COLON);
-                let child: Value = if has_duplicate_names {
-                    map.get(sel.name.as_str()).cloned().unwrap_or(Value::Null)
-                } else {
-                    map.remove(sel.name.as_str()).unwrap_or(Value::Null)
-                };
-                write_projected_json(
-                    child,
-                    &sel.sub_fields,
-                    sel.has_duplicate_sub_names,
-                    sel.has_unique_sub_response_keys,
-                    out,
-                );
-            }
-            out.push(b'}');
-        }
-        Value::Array(items) => {
-            out.push(b'[');
-            for (idx, item) in items.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_projected_json(
-                    item,
-                    sub_fields,
-                    has_duplicate_names,
-                    has_unique_sub_keys,
-                    out,
-                );
-            }
-            out.push(b']');
-        }
-        other => {
-            let projected: Value = project_cached_selection(other, sub_fields, has_duplicate_names);
-            let _: Result<(), Error> = to_writer(&mut *out, &projected);
-        }
-    }
+    write_projected_json_ref(
+        &value,
+        sub_fields,
+        has_duplicate_names,
+        has_unique_sub_keys,
+        out,
+    );
 }
 
 /// Evaluates a [`CachedArgValue`] against request variables into a concrete JSON [`Value`].

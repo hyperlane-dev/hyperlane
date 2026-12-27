@@ -17,9 +17,17 @@ pub(crate) fn format_u64_digits(mut value: u64, digits: &mut [u8; 20]) -> usize 
         return 19;
     }
     let mut idx: usize = 20;
-    while value >= 100 {
+    while value > RPC_FAST_DIV100_MAX {
         let pair: usize = ((value % 100) as usize) * 2;
         value /= 100;
+        idx -= 2;
+        digits[idx] = DEC_DIGITS_LUT[pair];
+        digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
+    }
+    while value >= 100 {
+        let q: u64 = (value * RPC_RECIP_DIV100_MUL) >> RPC_RECIP_DIV100_SHIFT;
+        let pair: usize = ((value - q * 100) as usize) * 2;
+        value = q;
         idx -= 2;
         digits[idx] = DEC_DIGITS_LUT[pair];
         digits[idx + 1] = DEC_DIGITS_LUT[pair + 1];
@@ -541,11 +549,11 @@ pub(crate) fn complete_batch_slot(
     *slot_opt = ready_slot;
 }
 
-/// Polls one batch dispatch slot if it is still pending, completing it on readiness.
+/// Polls one pinned batch dispatch slot if it is still pending, completing it in place on readiness.
 ///
 /// # Arguments
 ///
-/// - `&mut Option<BatchDispatchSlot>` - Candidate batch dispatch slot.
+/// - `Pin<&mut Option<BatchDispatchSlot>>` - Candidate pinned batch dispatch slot.
 /// - `&mut task::Context<'_>` - Task polling context.
 ///
 /// # Returns
@@ -553,27 +561,33 @@ pub(crate) fn complete_batch_slot(
 /// - `bool` - `true` when the slot transitioned from `Pending` to completed on this poll.
 #[inline(always)]
 pub(crate) fn poll_pending_slot(
-    slot_opt: &mut Option<BatchDispatchSlot>,
+    slot_opt: Pin<&mut Option<BatchDispatchSlot>>,
     cx: &mut task::Context<'_>,
 ) -> bool {
-    let Some(BatchDispatchSlot::Pending { future, .. }) = slot_opt else {
-        return false;
+    // SAFETY: We never move `future` out of `slot_opt`; on `Poll::Ready`, `complete_batch_slot` drops `future` in place before overwriting.
+    let slot_mut: &mut Option<BatchDispatchSlot> = unsafe { slot_opt.get_unchecked_mut() };
+    let outcome: Result<Value, RpcError> = {
+        let Some(BatchDispatchSlot::Pending { future, .. }) = slot_mut else {
+            return false;
+        };
+        let pinned_fut: Pin<&mut InlineRpcFuture> = unsafe { Pin::new_unchecked(future) };
+        match pinned_fut.poll(cx) {
+            Poll::Ready(res) => res,
+            Poll::Pending => return false,
+        }
     };
-    if let Poll::Ready(outcome) = future.as_mut().poll(cx) {
-        complete_batch_slot(slot_opt, outcome);
-        return true;
-    }
-    false
+    complete_batch_slot(slot_mut, outcome);
+    true
 }
 
 /// Polls all pending batch dispatch slots concurrently in O(K) total polls using a lazy bitmask wake hub.
 ///
 /// # Arguments
 ///
-/// - `&mut [Option<BatchDispatchSlot>]` - All batch dispatch slots.
+/// - `Pin<&mut [Option<BatchDispatchSlot>]>` - All pinned batch dispatch slots.
 /// - `Vec<usize>` - Indices of slots initially in [`BatchDispatchSlot::Pending`] state.
 pub(crate) async fn poll_batch_slots(
-    slots: &mut [Option<BatchDispatchSlot>],
+    mut slots: Pin<&mut [Option<BatchDispatchSlot>]>,
     mut active: Vec<usize>,
 ) {
     if active.is_empty() {
@@ -581,17 +595,24 @@ pub(crate) async fn poll_batch_slots(
     }
     if active.len() == 1 {
         let slot_idx: usize = active[0];
-        let Some(BatchDispatchSlot::Pending { future, id }) = slots[slot_idx].take() else {
-            return;
-        };
-        let outcome: Result<Value, RpcError> = future.await;
-        if let Some(corr) = id {
-            let compact: CompactRpcResponse = match outcome {
-                Ok(value) => CompactRpcResponse::success(corr, value),
-                Err(err) => CompactRpcResponse::failure(corr, err),
+        poll_fn(|cx: &mut task::Context<'_>| {
+            let slot_pin: Pin<&mut Option<BatchDispatchSlot>> =
+                unsafe { Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx]) };
+            let slot_mut: &mut Option<BatchDispatchSlot> = unsafe { slot_pin.get_unchecked_mut() };
+            let outcome: Result<Value, RpcError> = {
+                let Some(BatchDispatchSlot::Pending { future, .. }) = slot_mut else {
+                    return Poll::Ready(());
+                };
+                let pinned_fut: Pin<&mut InlineRpcFuture> = unsafe { Pin::new_unchecked(future) };
+                match pinned_fut.poll(cx) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => return Poll::Pending,
+                }
             };
-            slots[slot_idx] = Some(BatchDispatchSlot::Ready(compact));
-        }
+            complete_batch_slot(slot_mut, outcome);
+            Poll::Ready(())
+        })
+        .await;
         return;
     }
     let mut hub_opt: Option<Arc<BatchWakeHub>> = None;
@@ -607,10 +628,12 @@ pub(crate) async fn poll_batch_slots(
                     mask &= mask - 1;
                     let active_idx: usize = (word_idx << 6) + (bit as usize);
                     let slot_idx: usize = active[active_idx];
-                    let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
+                    let slot_pin: Pin<&mut Option<BatchDispatchSlot>> = unsafe {
+                        Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx])
+                    };
                     let mut slot_cx: task::Context<'_> =
                         task::Context::from_waker(&slot_wakers[active_idx]);
-                    if poll_pending_slot(slot_opt, &mut slot_cx) {
+                    if poll_pending_slot(slot_pin, &mut slot_cx) {
                         remaining -= 1;
                     }
                 }
@@ -623,8 +646,9 @@ pub(crate) async fn poll_batch_slots(
         let mut i: usize = 0;
         while i < active.len() {
             let slot_idx: usize = active[i];
-            let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
-            if poll_pending_slot(slot_opt, cx) {
+            let slot_pin: Pin<&mut Option<BatchDispatchSlot>> =
+                unsafe { Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx]) };
+            if poll_pending_slot(slot_pin, cx) {
                 let _: usize = active.swap_remove(i);
             } else {
                 i += 1;
@@ -647,10 +671,11 @@ pub(crate) async fn poll_batch_slots(
             })));
         }
         for (active_idx, &slot_idx) in active.iter().enumerate() {
-            let slot_opt: &mut Option<BatchDispatchSlot> = &mut slots[slot_idx];
+            let slot_pin: Pin<&mut Option<BatchDispatchSlot>> =
+                unsafe { Pin::new_unchecked(&mut slots.as_mut().get_unchecked_mut()[slot_idx]) };
             let mut slot_cx: task::Context<'_> =
                 task::Context::from_waker(&slot_wakers[active_idx]);
-            if poll_pending_slot(slot_opt, &mut slot_cx) {
+            if poll_pending_slot(slot_pin, &mut slot_cx) {
                 remaining -= 1;
             }
         }
@@ -853,7 +878,48 @@ pub(crate) fn parse_simple_json_i64(bytes: &[u8], idx: &mut usize) -> Option<i64
     Some(signed)
 }
 
-/// Parses a simple JSON-RPC `"params"` value (`null` or flat primitive array), returning `None` on complex values.
+/// Parses a single primitive JSON scalar (`string`, `i64`, `true`, `false`, `null`) at `*idx`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON payload bytes.
+/// - `&mut usize` - Cursor positioned at scalar start, updated past it on success.
+///
+/// # Returns
+///
+/// - `Option<Value>` - Parsed primitive JSON value, or `None` on complex/malformed values.
+#[inline(always)]
+pub(crate) fn parse_simple_json_scalar(bytes: &[u8], idx: &mut usize) -> Option<Value> {
+    let len: usize = bytes.len();
+    let cur: usize = *idx;
+    if cur >= len {
+        return None;
+    }
+    let b: u8 = bytes[cur];
+    if b == BYTE_QUOTE {
+        let s: &str = parse_simple_json_str(bytes, idx)?;
+        return Some(Value::String(s.to_owned()));
+    }
+    if b == BYTE_DASH || b.wrapping_sub(BYTE_ZERO) < 10 {
+        let n: i64 = parse_simple_json_i64(bytes, idx)?;
+        return Some(Value::Number(n.into()));
+    }
+    if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_TRUE {
+        *idx = cur + 4;
+        return Some(Value::Bool(true));
+    }
+    if cur + 5 <= len && bytes[cur..cur + 5] == *JSON_FALSE {
+        *idx = cur + 5;
+        return Some(Value::Bool(false));
+    }
+    if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_NULL {
+        *idx = cur + 4;
+        return Some(Value::Null);
+    }
+    None
+}
+
+/// Parses a simple JSON-RPC `"params"` value (`null`, flat primitive array, or flat primitive object), returning `None` on complex values.
 ///
 /// # Arguments
 ///
@@ -871,68 +937,87 @@ pub(crate) fn parse_simple_rpc_params(bytes: &[u8], idx: &mut usize) -> Option<O
         *idx = cur + 4;
         return Some(None);
     }
-    if cur >= len || bytes[cur] != BYTE_LBRACKET {
+    if cur >= len {
         return None;
     }
-    cur = skip_json_ws(bytes, cur + 1);
-    let mut items: Vec<Value> = Vec::with_capacity(4);
-    if cur < len && bytes[cur] == BYTE_RBRACKET {
-        *idx = cur + 1;
-        return Some(Some(Value::Array(items)));
-    }
-    loop {
-        if cur >= len {
-            return None;
-        }
-        let b: u8 = bytes[cur];
-        let val: Value = if b == BYTE_QUOTE {
-            let s: &str = parse_simple_json_str(bytes, &mut cur)?;
-            Value::String(s.to_owned())
-        } else if b == BYTE_DASH || b.wrapping_sub(BYTE_ZERO) < 10 {
-            let n: i64 = parse_simple_json_i64(bytes, &mut cur)?;
-            Value::Number(n.into())
-        } else if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_TRUE {
-            cur += 4;
-            Value::Bool(true)
-        } else if cur + 5 <= len && bytes[cur..cur + 5] == *JSON_FALSE {
-            cur += 5;
-            Value::Bool(false)
-        } else if cur + 4 <= len && bytes[cur..cur + 4] == *JSON_NULL {
-            cur += 4;
-            Value::Null
-        } else {
-            return None;
-        };
-        items.push(val);
-        cur = skip_json_ws(bytes, cur);
-        if cur >= len {
-            return None;
-        }
-        if bytes[cur] == BYTE_COMMA {
-            cur = skip_json_ws(bytes, cur + 1);
-            continue;
-        }
-        if bytes[cur] == BYTE_RBRACKET {
+    if bytes[cur] == BYTE_LBRACKET {
+        cur = skip_json_ws(bytes, cur + 1);
+        let mut items: Vec<Value> = Vec::with_capacity(4);
+        if cur < len && bytes[cur] == BYTE_RBRACKET {
             *idx = cur + 1;
             return Some(Some(Value::Array(items)));
         }
-        return None;
+        loop {
+            let val: Value = parse_simple_json_scalar(bytes, &mut cur)?;
+            items.push(val);
+            cur = skip_json_ws(bytes, cur);
+            if cur >= len {
+                return None;
+            }
+            if bytes[cur] == BYTE_COMMA {
+                cur = skip_json_ws(bytes, cur + 1);
+                continue;
+            }
+            if bytes[cur] == BYTE_RBRACKET {
+                *idx = cur + 1;
+                return Some(Some(Value::Array(items)));
+            }
+            return None;
+        }
     }
+    if bytes[cur] == BYTE_LBRACE {
+        cur = skip_json_ws(bytes, cur + 1);
+        let mut obj: Map<String, Value> = Map::new();
+        if cur < len && bytes[cur] == BYTE_RBRACE {
+            *idx = cur + 1;
+            return Some(Some(Value::Object(obj)));
+        }
+        loop {
+            let key: &str = parse_simple_json_str(bytes, &mut cur)?;
+            cur = skip_json_ws(bytes, cur);
+            if cur >= len || bytes[cur] != BYTE_COLON {
+                return None;
+            }
+            cur = skip_json_ws(bytes, cur + 1);
+            let val: Value = parse_simple_json_scalar(bytes, &mut cur)?;
+            let _: Option<Value> = obj.insert(key.to_owned(), val);
+            cur = skip_json_ws(bytes, cur);
+            if cur >= len {
+                return None;
+            }
+            if bytes[cur] == BYTE_COMMA {
+                cur = skip_json_ws(bytes, cur + 1);
+                continue;
+            }
+            if bytes[cur] == BYTE_RBRACE {
+                *idx = cur + 1;
+                return Some(Some(Value::Object(obj)));
+            }
+            return None;
+        }
+    }
+    None
 }
 
-/// Fast zero-copy parser for canonical single-object JSON-RPC 2.0 requests, returning `None` on complex/unusual inputs.
+/// Fast zero-copy parser for one canonical JSON-RPC 2.0 object starting at `*pos`.
+///
+/// Advances `*pos` past the closing `'}'` and trailing JSON whitespace on success.
 ///
 /// # Arguments
 ///
-/// - `&'a [u8]` - Raw single-object JSON payload bytes.
+/// - `&'a [u8]` - Raw JSON payload bytes.
+/// - `&mut usize` - Cursor positioned at or before `'{'`.
 ///
 /// # Returns
 ///
-/// - `Option<BorrowedRpcRequest<'a>>` - Borrowed request on clean fast-path match, or `None` to delegate to `serde_json`.
+/// - `Option<BorrowedRpcRequest<'a>>` - Borrowed request on clean fast-path match, or `None`.
 #[inline]
-pub(crate) fn try_parse_single_rpc_fast<'a>(raw: &'a [u8]) -> Option<BorrowedRpcRequest<'a>> {
+pub(crate) fn try_parse_single_rpc_at<'a>(
+    raw: &'a [u8],
+    pos: &mut usize,
+) -> Option<BorrowedRpcRequest<'a>> {
     let len: usize = raw.len();
-    let mut cur: usize = skip_json_ws(raw, 0);
+    let mut cur: usize = skip_json_ws(raw, *pos);
     if cur >= len || raw[cur] != BYTE_LBRACE {
         return None;
     }
@@ -1000,16 +1085,78 @@ pub(crate) fn try_parse_single_rpc_fast<'a>(raw: &'a [u8]) -> Option<BorrowedRpc
             continue;
         }
         if raw[cur] == BYTE_RBRACE {
-            cur = skip_json_ws(raw, cur + 1);
-            if cur != len {
-                return None;
-            }
+            *pos = skip_json_ws(raw, cur + 1);
             return Some(BorrowedRpcRequest {
                 jsonrpc,
                 method,
                 params,
                 id,
             });
+        }
+        return None;
+    }
+}
+
+/// Fast zero-copy parser for canonical single-object JSON-RPC 2.0 requests, returning `None` on complex/unusual inputs.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw single-object JSON payload bytes.
+///
+/// # Returns
+///
+/// - `Option<BorrowedRpcRequest<'a>>` - Borrowed request on clean fast-path match, or `None` to delegate to `serde_json`.
+#[inline]
+pub(crate) fn try_parse_single_rpc_fast<'a>(raw: &'a [u8]) -> Option<BorrowedRpcRequest<'a>> {
+    let mut pos: usize = 0;
+    let parsed: BorrowedRpcRequest<'a> = try_parse_single_rpc_at(raw, &mut pos)?;
+    if pos == raw.len() { Some(parsed) } else { None }
+}
+
+/// Fast zero-copy parser for canonical JSON-RPC 2.0 batch arrays of simple objects up to `max_batch_size`.
+///
+/// # Arguments
+///
+/// - `&'a [u8]` - Raw batch array JSON payload bytes.
+/// - `usize` - Maximum permitted items per batch.
+///
+/// # Returns
+///
+/// - `Option<Vec<BorrowedRpcRequest<'a>>>` - Parsed borrowed requests on fast-path hit, or `None` to delegate to `serde_json`.
+#[inline]
+pub(crate) fn try_parse_batch_rpc_fast<'a>(
+    raw: &'a [u8],
+    max_batch_size: usize,
+) -> Option<Vec<BorrowedRpcRequest<'a>>> {
+    let len: usize = raw.len();
+    let mut pos: usize = skip_json_ws(raw, 0);
+    if pos >= len || raw[pos] != BYTE_LBRACKET {
+        return None;
+    }
+    pos = skip_json_ws(raw, pos + 1);
+    if pos >= len || raw[pos] == BYTE_RBRACKET {
+        return None;
+    }
+    let mut items: Vec<BorrowedRpcRequest<'a>> = Vec::with_capacity(8.min(max_batch_size));
+    loop {
+        if items.len() >= max_batch_size {
+            return None;
+        }
+        let req: BorrowedRpcRequest<'a> = try_parse_single_rpc_at(raw, &mut pos)?;
+        items.push(req);
+        if pos >= len {
+            return None;
+        }
+        if raw[pos] == BYTE_COMMA {
+            pos = skip_json_ws(raw, pos + 1);
+            continue;
+        }
+        if raw[pos] == BYTE_RBRACKET {
+            pos = skip_json_ws(raw, pos + 1);
+            if pos == len {
+                return Some(items);
+            }
+            return None;
         }
         return None;
     }

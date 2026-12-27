@@ -388,6 +388,91 @@ impl GrpcFrame {
     }
 }
 
+/// Marks [`InlineGrpcFuture`] as `Send` because constructors require `Fut: Send + 'static`.
+unsafe impl Send for InlineGrpcFuture {}
+
+/// Inherent construction for [`InlineGrpcFuture`].
+impl InlineGrpcFuture {
+    /// Stores `fut` inline in 128-byte aligned storage when it fits, falling back to `Box::pin` otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// - `Fut` - Concrete async handler future.
+    ///
+    /// # Returns
+    ///
+    /// - `Self` - Inline-or-boxed future wrapper.
+    #[inline(always)]
+    pub(crate) fn new<Fut>(fut: Fut) -> Self
+    where
+        Fut: Future<Output = Result<Vec<u8>, GrpcError>> + Send + 'static,
+    {
+        if size_of::<Fut>() <= GRPC_INLINE_FUT_WORDS * size_of::<u64>()
+            && align_of::<Fut>() <= align_of::<u64>()
+        {
+            let mut buf: [MaybeUninit<u64>; GRPC_INLINE_FUT_WORDS] =
+                [const { MaybeUninit::uninit() }; GRPC_INLINE_FUT_WORDS];
+            // SAFETY: Size and alignment of `Fut` fit inside `buf`.
+            unsafe {
+                buf.as_mut_ptr().cast::<Fut>().write(fut);
+            }
+            return Self {
+                storage: InlineGrpcFutureStorage::Inline {
+                    buf,
+                    poll_fn: poll_inline_grpc_future::<Fut>,
+                    drop_fn: drop_inline_grpc_future::<Fut>,
+                },
+                _pinned: PhantomPinned,
+            };
+        }
+        Self {
+            storage: InlineGrpcFutureStorage::Heap(Box::pin(fut)),
+            _pinned: PhantomPinned,
+        }
+    }
+}
+
+/// Implements [`Future`] for [`InlineGrpcFuture`] dispatching inline or heap-boxed polls.
+impl Future for InlineGrpcFuture {
+    type Output = Result<Vec<u8>, GrpcError>;
+
+    /// Polls the underlying concrete future without moving inline storage.
+    ///
+    /// # Arguments
+    ///
+    /// - `Pin<&mut Self>` - Pinned future handle.
+    /// - `&mut task::Context<'_>` - Async task wakeup context.
+    ///
+    /// # Returns
+    ///
+    /// - `Poll<Self::Output>` - Ready result or pending status.
+    #[inline(always)]
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let this: &mut Self = unsafe { self.get_unchecked_mut() };
+        let Self { storage, .. } = this;
+        match storage {
+            InlineGrpcFutureStorage::Inline { buf, poll_fn, .. } => unsafe {
+                poll_fn(buf.as_mut_ptr().cast::<u8>(), cx)
+            },
+            InlineGrpcFutureStorage::Heap(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
+/// Drops any concrete future stored inline inside [`InlineGrpcFuture`].
+impl Drop for InlineGrpcFuture {
+    /// Invokes the monomorphized destructor for inline futures; heap futures drop automatically.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let Self { storage, .. } = self;
+        if let InlineGrpcFutureStorage::Inline { buf, drop_fn, .. } = storage {
+            unsafe {
+                drop_fn(buf.as_mut_ptr().cast::<u8>());
+            }
+        }
+    }
+}
+
 /// Default construction for [`GrpcRouter`].
 impl Default for GrpcRouter {
     /// Constructs an empty [`GrpcRouter`].
@@ -426,6 +511,33 @@ impl GrpcRouter {
         self
     }
 
+    /// Inserts a boxed unary gRPC handler into the small-linear and hash tables.
+    ///
+    /// # Arguments
+    ///
+    /// - `String` - Full gRPC method path.
+    /// - `FastGrpcHandler` - Boxed unary handler.
+    fn register_inner(&mut self, path_str: String, boxed: FastGrpcHandler) {
+        let Self {
+            small_methods,
+            methods,
+            ..
+        } = self;
+        methods.insert(path_str.clone(), Arc::clone(&boxed));
+        if methods.len() <= GRPC_SMALL_METHODS_LIMIT {
+            if let Some((_, slot)) = small_methods
+                .iter_mut()
+                .find(|(existing, _): &&mut (String, FastGrpcHandler)| existing == &path_str)
+            {
+                *slot = boxed;
+            } else {
+                small_methods.push((path_str, boxed));
+            }
+        } else {
+            small_methods.clear();
+        }
+    }
+
     /// Registers a unary async gRPC method handler under full path `/package.Service/Method`.
     ///
     /// # Arguments
@@ -442,26 +554,10 @@ impl GrpcRouter {
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>, GrpcError>> + Send + 'static,
     {
-        let Self {
-            small_methods,
-            methods,
-            ..
-        } = self;
         let path_str: String = path.into();
-        let boxed: GrpcHandler = Arc::new(move |payload: Vec<u8>| Box::pin(handler(payload)));
-        methods.insert(path_str.clone(), Arc::clone(&boxed));
-        if methods.len() <= GRPC_SMALL_METHODS_LIMIT {
-            if let Some((_, slot)) = small_methods
-                .iter_mut()
-                .find(|(existing, _): &&mut (String, GrpcHandler)| existing == &path_str)
-            {
-                *slot = boxed;
-            } else {
-                small_methods.push((path_str, boxed));
-            }
-        } else {
-            small_methods.clear();
-        }
+        let boxed: FastGrpcHandler =
+            Arc::new(move |payload: Vec<u8>| InlineGrpcFuture::new(handler(payload)));
+        self.register_inner(path_str, boxed);
         self
     }
 
@@ -473,18 +569,24 @@ impl GrpcRouter {
     ///
     /// # Returns
     ///
-    /// - `Option<&GrpcHandler>` - Borrowed handler if registered.
+    /// - `Option<&FastGrpcHandler>` - Borrowed handler if registered.
     #[inline(always)]
-    fn find_handler(&self, path: &str) -> Option<&GrpcHandler> {
+    fn find_handler(&self, path: &str) -> Option<&FastGrpcHandler> {
         let Self {
             small_methods,
             methods,
             ..
         } = self;
         if !small_methods.is_empty() {
-            let plen: usize = path.len();
+            let pbytes: &[u8] = path.as_bytes();
+            let plen: usize = pbytes.len();
+            let last: u8 = if plen > 0 { pbytes[plen - 1] } else { 0 };
             for (registered, handler) in small_methods {
-                if registered.len() == plen && registered.as_str() == path {
+                let rbytes: &[u8] = registered.as_bytes();
+                if rbytes.len() == plen
+                    && (plen == 0 || rbytes[plen - 1] == last)
+                    && rbytes == pbytes
+                {
                     return Some(handler);
                 }
             }
@@ -599,36 +701,32 @@ impl GrpcPlugin {
     /// - `Option<Duration>` - Parsed timeout duration, or `None` when malformed.
     #[inline]
     pub fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
-        let bytes: &[u8] = raw.trim().as_bytes();
+        let bytes: &[u8] = raw.trim_ascii().as_bytes();
         let len: usize = bytes.len();
         if !(2..=9).contains(&len) {
             return None;
         }
         let unit: u8 = bytes[len - 1];
-        let valid_unit: bool = unit == TIMEOUT_UNIT_HOURS
-            || unit == TIMEOUT_UNIT_MINUTES
-            || unit == TIMEOUT_UNIT_SECONDS
-            || unit == TIMEOUT_UNIT_MILLIS
-            || unit == TIMEOUT_UNIT_MICROS
-            || unit == TIMEOUT_UNIT_NANOS;
-        if !valid_unit {
-            return None;
-        }
-        let mut value: u64 = 0;
-        for &b in &bytes[..len - 1] {
-            let d: u8 = b.wrapping_sub(ASCII_ZERO);
+        let digits: &[u8] = &bytes[..len - 1];
+        let mut value: u32 = 0;
+        let mut i: usize = 0;
+        while i < digits.len() {
+            let d: u8 = digits[i].wrapping_sub(ASCII_ZERO);
             if d > 9 {
                 return None;
             }
-            value = value * 10 + u64::from(d);
+            value = value * 10 + u32::from(d);
+            i += 1;
         }
+        let v64: u64 = u64::from(value);
         match unit {
-            TIMEOUT_UNIT_HOURS => Some(Duration::from_secs(value.saturating_mul(3600))),
-            TIMEOUT_UNIT_MINUTES => Some(Duration::from_secs(value.saturating_mul(60))),
-            TIMEOUT_UNIT_SECONDS => Some(Duration::from_secs(value)),
-            TIMEOUT_UNIT_MILLIS => Some(Duration::from_millis(value)),
-            TIMEOUT_UNIT_MICROS => Some(Duration::from_micros(value)),
-            _ => Some(Duration::from_nanos(value)),
+            TIMEOUT_UNIT_HOURS => Some(Duration::from_secs(v64 * 3600)),
+            TIMEOUT_UNIT_MINUTES => Some(Duration::from_secs(v64 * 60)),
+            TIMEOUT_UNIT_SECONDS => Some(Duration::from_secs(v64)),
+            TIMEOUT_UNIT_MILLIS => Some(Duration::from_millis(v64)),
+            TIMEOUT_UNIT_MICROS => Some(Duration::from_micros(v64)),
+            TIMEOUT_UNIT_NANOS => Some(Duration::from_nanos(v64)),
+            _ => None,
         }
     }
 
@@ -694,27 +792,33 @@ impl GrpcPlugin {
                 return from_utf8_unchecked(from_raw_parts(dst.cast_const(), out_off)).to_owned();
             }
         }
-        let mut out: String = String::with_capacity(len + 16);
-        out.push_str(&raw[..start_escape]);
-        let mut safe_start: usize = start_escape;
+        let mut out: Vec<u8> = Vec::with_capacity(len + 16);
+        out.extend_from_slice(&bytes[..start_escape]);
         let mut idx: usize = start_escape;
-        while idx < len {
+        loop {
             let byte: u8 = bytes[idx];
-            if !((0x20..=0x7e).contains(&byte) && byte != ASCII_PERCENT) {
-                if safe_start < idx {
-                    out.push_str(&raw[safe_start..idx]);
-                }
-                out.push('%');
-                out.push(GRPC_HEX_UPPER[(byte >> 4) as usize] as char);
-                out.push(GRPC_HEX_UPPER[(byte & 0x0f) as usize] as char);
-                safe_start = idx + 1;
-            }
+            let pair: usize = (byte as usize) * 2;
+            out.push(ASCII_PERCENT);
+            out.push(GRPC_HEX_UPPER_PAIR_LUT[pair]);
+            out.push(GRPC_HEX_UPPER_PAIR_LUT[pair + 1]);
             idx += 1;
+            if idx >= len {
+                break;
+            }
+            match find_first_grpc_unsafe(&bytes[idx..]) {
+                Some(rel) => {
+                    if rel > 0 {
+                        out.extend_from_slice(&bytes[idx..idx + rel]);
+                        idx += rel;
+                    }
+                }
+                None => {
+                    out.extend_from_slice(&bytes[idx..]);
+                    break;
+                }
+            }
         }
-        if safe_start < len {
-            out.push_str(&raw[safe_start..]);
-        }
-        out
+        unsafe { String::from_utf8_unchecked(out) }
     }
 
     /// Reports whether a `Content-Type` header value matches `application/grpc` (or `+proto`/`+json`).

@@ -190,7 +190,7 @@ fn test_rpc_encoding_visitors_pool_and_wake_hub_helpers() {
     let pending_only: [Option<BatchDispatchSlot>; 2] = [
         None,
         Some(BatchDispatchSlot::Pending {
-            future: Box::pin(async { Ok(json!(1)) }),
+            future: InlineRpcFuture::new(async { Ok(json!(1)) }),
             id: Some(RpcId::Number(1)),
         }),
     ];
@@ -337,13 +337,13 @@ fn test_rpc_encoding_visitors_pool_and_wake_hub_helpers() {
     complete_batch_slot(&mut none_slot, Ok(json!(1)));
     assert!(none_slot.is_none());
     let mut notif_slot: Option<BatchDispatchSlot> = Some(BatchDispatchSlot::Pending {
-        future: Box::pin(async { Ok(json!(1)) }),
+        future: InlineRpcFuture::new(async { Ok(json!(1)) }),
         id: None,
     });
     complete_batch_slot(&mut notif_slot, Ok(json!(1)));
     assert!(notif_slot.is_none());
     let mut err_slot: Option<BatchDispatchSlot> = Some(BatchDispatchSlot::Pending {
-        future: Box::pin(async { Err(RpcError::internal_error(None)) }),
+        future: InlineRpcFuture::new(async { Err(RpcError::internal_error(None)) }),
         id: Some(RpcId::Number(9)),
     });
     complete_batch_slot(&mut err_slot, Err(RpcError::internal_error(None)));
@@ -377,80 +377,101 @@ fn test_rpc_encoding_visitors_pool_and_wake_hub_helpers() {
 
 #[tokio::test]
 async fn test_rpc_poll_batch_slots_dispatch_value_and_http11_paths() {
-    let mut none_slots: [Option<BatchDispatchSlot>; 1] = [None];
+    let mut none_slots: Pin<Box<[Option<BatchDispatchSlot>]>> =
+        Pin::from(vec![None].into_boxed_slice());
     let noop_waker: Waker = Waker::from(Arc::new(CountingWake {
         hits: AtomicUsize::new(0),
     }));
     let mut noop_cx: task::Context<'_> = task::Context::from_waker(&noop_waker);
-    assert!(!poll_pending_slot(&mut none_slots[0], &mut noop_cx));
-    poll_batch_slots(&mut none_slots, Vec::new()).await;
-    poll_batch_slots(&mut none_slots, vec![0]).await;
-    let mut single_ok: [Option<BatchDispatchSlot>; 1] = [Some(BatchDispatchSlot::Pending {
-        future: Box::pin(async { Ok(json!(1)) }),
-        id: Some(RpcId::Number(1)),
-    })];
-    poll_batch_slots(&mut single_ok, vec![0]).await;
-    assert!(matches!(single_ok[0], Some(BatchDispatchSlot::Ready(_))));
-    let mut single_err: [Option<BatchDispatchSlot>; 1] = [Some(BatchDispatchSlot::Pending {
-        future: Box::pin(async { Err(RpcError::invalid_params(None)) }),
-        id: Some(RpcId::Number(2)),
-    })];
-    poll_batch_slots(&mut single_err, vec![0]).await;
-    assert!(matches!(single_err[0], Some(BatchDispatchSlot::Ready(_))));
-    let mut single_notif: [Option<BatchDispatchSlot>; 1] = [Some(BatchDispatchSlot::Pending {
-        future: Box::pin(async { Ok(json!(3)) }),
-        id: None,
-    })];
-    poll_batch_slots(&mut single_notif, vec![0]).await;
-    assert!(single_notif[0].is_none());
-    let mut imm_two: [Option<BatchDispatchSlot>; 2] = [
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(async { Ok(json!(1)) }),
+    let slot0: Pin<&mut Option<BatchDispatchSlot>> =
+        unsafe { Pin::new_unchecked(&mut none_slots.as_mut().get_unchecked_mut()[0]) };
+    assert!(!poll_pending_slot(slot0, &mut noop_cx));
+    poll_batch_slots(none_slots.as_mut(), Vec::new()).await;
+    poll_batch_slots(none_slots.as_mut(), vec![0]).await;
+    let mut single_ok: Pin<Box<[Option<BatchDispatchSlot>]>> = Pin::from(
+        vec![Some(BatchDispatchSlot::Pending {
+            future: InlineRpcFuture::new(async { Ok(json!(1)) }),
             id: Some(RpcId::Number(1)),
-        }),
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(async { Ok(json!(2)) }),
+        })]
+        .into_boxed_slice(),
+    );
+    poll_batch_slots(single_ok.as_mut(), vec![0]).await;
+    assert!(matches!(single_ok[0], Some(BatchDispatchSlot::Ready(_))));
+    let mut single_err: Pin<Box<[Option<BatchDispatchSlot>]>> = Pin::from(
+        vec![Some(BatchDispatchSlot::Pending {
+            future: InlineRpcFuture::new(async { Err(RpcError::invalid_params(None)) }),
             id: Some(RpcId::Number(2)),
-        }),
-    ];
-    poll_batch_slots(&mut imm_two, vec![0, 1]).await;
+        })]
+        .into_boxed_slice(),
+    );
+    poll_batch_slots(single_err.as_mut(), vec![0]).await;
+    assert!(matches!(single_err[0], Some(BatchDispatchSlot::Ready(_))));
+    let mut single_notif: Pin<Box<[Option<BatchDispatchSlot>]>> = Pin::from(
+        vec![Some(BatchDispatchSlot::Pending {
+            future: InlineRpcFuture::new(async { Ok(json!(3)) }),
+            id: None,
+        })]
+        .into_boxed_slice(),
+    );
+    poll_batch_slots(single_notif.as_mut(), vec![0]).await;
+    assert!(single_notif[0].is_none());
+    let mut imm_two: Pin<Box<[Option<BatchDispatchSlot>]>> = Pin::from(
+        vec![
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(async { Ok(json!(1)) }),
+                id: Some(RpcId::Number(1)),
+            }),
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(async { Ok(json!(2)) }),
+                id: Some(RpcId::Number(2)),
+            }),
+        ]
+        .into_boxed_slice(),
+    );
+    poll_batch_slots(imm_two.as_mut(), vec![0, 1]).await;
     assert!(matches!(imm_two[0], Some(BatchDispatchSlot::Ready(_))));
     assert!(matches!(imm_two[1], Some(BatchDispatchSlot::Ready(_))));
-    let mut one_left: [Option<BatchDispatchSlot>; 2] = [
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(async { Ok(json!(1)) }),
-            id: Some(RpcId::Number(1)),
-        }),
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(YieldStepsFuture {
-                remaining_polls: 1,
-                wake_by_ref_once: false,
-                result: Some(Ok(json!(2))),
+    let mut one_left: Pin<Box<[Option<BatchDispatchSlot>]>> = Pin::from(
+        vec![
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(async { Ok(json!(1)) }),
+                id: Some(RpcId::Number(1)),
             }),
-            id: Some(RpcId::Number(2)),
-        }),
-    ];
-    poll_batch_slots(&mut one_left, vec![0, 1]).await;
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(YieldStepsFuture {
+                    remaining_polls: 1,
+                    wake_by_ref_once: false,
+                    result: Some(Ok(json!(2))),
+                }),
+                id: Some(RpcId::Number(2)),
+            }),
+        ]
+        .into_boxed_slice(),
+    );
+    poll_batch_slots(one_left.as_mut(), vec![0, 1]).await;
     assert!(matches!(one_left[1], Some(BatchDispatchSlot::Ready(_))));
-    let mut both_yield_once: [Option<BatchDispatchSlot>; 2] = [
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(YieldStepsFuture {
-                remaining_polls: 1,
-                wake_by_ref_once: false,
-                result: Some(Ok(json!(10))),
+    let mut both_yield_once: Pin<Box<[Option<BatchDispatchSlot>]>> = Pin::from(
+        vec![
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(YieldStepsFuture {
+                    remaining_polls: 1,
+                    wake_by_ref_once: false,
+                    result: Some(Ok(json!(10))),
+                }),
+                id: Some(RpcId::Number(10)),
             }),
-            id: Some(RpcId::Number(10)),
-        }),
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(YieldStepsFuture {
-                remaining_polls: 1,
-                wake_by_ref_once: true,
-                result: Some(Ok(json!(11))),
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(YieldStepsFuture {
+                    remaining_polls: 1,
+                    wake_by_ref_once: true,
+                    result: Some(Ok(json!(11))),
+                }),
+                id: Some(RpcId::Number(11)),
             }),
-            id: Some(RpcId::Number(11)),
-        }),
-    ];
-    poll_batch_slots(&mut both_yield_once, vec![0, 1]).await;
+        ]
+        .into_boxed_slice(),
+    );
+    poll_batch_slots(both_yield_once.as_mut(), vec![0, 1]).await;
     assert!(matches!(
         both_yield_once[0],
         Some(BatchDispatchSlot::Ready(_))
@@ -459,33 +480,36 @@ async fn test_rpc_poll_batch_slots_dispatch_value_and_http11_paths() {
         both_yield_once[1],
         Some(BatchDispatchSlot::Ready(_))
     ));
-    let mut hub_three: [Option<BatchDispatchSlot>; 3] = [
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(SpuriousWakeFuture {
-                step: 0,
-                saved_waker: None,
-                result: Some(Ok(json!("spurious"))),
+    let mut hub_three: Pin<Box<[Option<BatchDispatchSlot>]>> = Pin::from(
+        vec![
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(SpuriousWakeFuture {
+                    step: 0,
+                    saved_waker: None,
+                    result: Some(Ok(json!("spurious"))),
+                }),
+                id: Some(RpcId::Number(20)),
             }),
-            id: Some(RpcId::Number(20)),
-        }),
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(YieldStepsFuture {
-                remaining_polls: 3,
-                wake_by_ref_once: true,
-                result: Some(Err(RpcError::internal_error(None))),
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(YieldStepsFuture {
+                    remaining_polls: 3,
+                    wake_by_ref_once: true,
+                    result: Some(Err(RpcError::internal_error(None))),
+                }),
+                id: Some(RpcId::Number(21)),
             }),
-            id: Some(RpcId::Number(21)),
-        }),
-        Some(BatchDispatchSlot::Pending {
-            future: Box::pin(YieldStepsFuture {
-                remaining_polls: 4,
-                wake_by_ref_once: false,
-                result: Some(Ok(json!("last"))),
+            Some(BatchDispatchSlot::Pending {
+                future: InlineRpcFuture::new(YieldStepsFuture {
+                    remaining_polls: 4,
+                    wake_by_ref_once: false,
+                    result: Some(Ok(json!("last"))),
+                }),
+                id: Some(RpcId::Number(22)),
             }),
-            id: Some(RpcId::Number(22)),
-        }),
-    ];
-    poll_batch_slots(&mut hub_three, vec![0, 1, 2]).await;
+        ]
+        .into_boxed_slice(),
+    );
+    poll_batch_slots(hub_three.as_mut(), vec![0, 1, 2]).await;
     assert!(matches!(hub_three[0], Some(BatchDispatchSlot::Ready(_))));
     assert!(matches!(hub_three[1], Some(BatchDispatchSlot::Ready(_))));
     assert!(matches!(hub_three[2], Some(BatchDispatchSlot::Ready(_))));
@@ -948,9 +972,30 @@ async fn test_rpc_fast_parser_and_inline_future_branches() {
         parse_simple_rpc_params(b"[\"s\",1,-2,true,false,null]", &mut p_mix),
         Some(Some(json!(["s", 1, -2, true, false, null])))
     );
+    let mut p_empty_obj: usize = 0;
+    assert_eq!(
+        parse_simple_rpc_params(b"{}", &mut p_empty_obj),
+        Some(Some(json!({})))
+    );
+    let mut p_obj: usize = 0;
+    assert_eq!(
+        parse_simple_rpc_params(
+            b"{\"a\":1,\"b\":\"x\",\"c\":true,\"d\":false,\"e\":null}",
+            &mut p_obj
+        ),
+        Some(Some(
+            json!({"a": 1, "b": "x", "c": true, "d": false, "e": null})
+        ))
+    );
     for bad_params in [
         b"" as &[u8],
-        b"{}",
+        b"123",
+        b"{",
+        b"{\"a\"",
+        b"{\"a\" 1}",
+        b"{\"a\":{}}",
+        b"{\"a\":1",
+        b"{\"a\":1 \"b\":2}",
         b"[",
         b"[1",
         b"[1 2]",
@@ -1001,4 +1046,56 @@ async fn test_rpc_fast_parser_and_inline_future_branches() {
     let heap_aligned_res: Result<Value, RpcError> =
         InlineRpcFuture::new(async move { Ok(json!(aligned_val as u64)) }).await;
     assert_eq!(heap_aligned_res.unwrap(), json!(99));
+
+    for bad_batch in [
+        b"" as &[u8],
+        b"{}",
+        b"[",
+        b"[]",
+        br#"[{"jsonrpc":"2.0","method":"a","id":1}"#,
+        br#"[{"jsonrpc":"2.0","method":"a","id":1} x]"#,
+        br#"[{"jsonrpc":"2.0","method":"a","id":1}] extra"#,
+        br#"[{"jsonrpc":"2.0","method":"a","id":1},{"jsonrpc":"2.0","method":"b","id":2}]"#,
+    ] {
+        assert!(try_parse_batch_rpc_fast(bad_batch, 1).is_none());
+    }
+
+    let mut small_rpc: RpcRouter = RpcRouter::new();
+    small_rpc.register("", |_: Option<Value>| async { Ok(json!(0)) });
+    small_rpc.register("ping", |_: Option<Value>| async { Ok(json!(1)) });
+    small_rpc.register("ping", |_: Option<Value>| async { Ok(json!(2)) });
+    small_rpc.register("yield_one", |_: Option<Value>| async {
+        tokio::task::yield_now().await;
+        Ok(json!("yielded"))
+    });
+    assert!(small_rpc.has_method(""));
+    assert!(small_rpc.has_method("ping"));
+    assert!(!small_rpc.has_method("pinz"));
+    assert!(!small_rpc.has_method("xing"));
+    let rpc_cfg: RpcConfig = RpcConfig::default();
+    let y_out: Option<Vec<u8>> = small_rpc
+        .dispatch_bytes(
+            br#"[{"jsonrpc":"2.0","method":"yield_one","id":1}]"#,
+            &rpc_cfg,
+        )
+        .await;
+    assert!(from_utf8(&y_out.unwrap()).unwrap().contains("yielded"));
+    let fb_out: Option<Vec<u8>> = small_rpc
+        .dispatch_bytes(
+            br#"[{"jsonrpc":"2.0","method":"ping","id":"s1","extra":1},{"jsonrpc":"2.0","method":"nope","id":2}]"#,
+            &rpc_cfg,
+        )
+        .await;
+    let fb_str: &str = from_utf8(fb_out.as_deref().unwrap()).unwrap();
+    assert!(fb_str.contains("\"s1\""));
+    assert!(fb_str.contains("-32601"));
+
+    let mut big_rpc: RpcRouter = RpcRouter::new();
+    for idx in 0..18usize {
+        big_rpc.register(format!("m{idx}"), move |_: Option<Value>| async move {
+            Ok(json!(idx))
+        });
+    }
+    assert!(big_rpc.has_method("m17"));
+    assert!(!big_rpc.has_method("missing"));
 }

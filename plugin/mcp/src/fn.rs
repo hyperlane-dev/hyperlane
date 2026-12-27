@@ -12,10 +12,20 @@ use super::*;
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline(always)]
 pub(crate) fn request_header_back<'a>(req: &'a Request, lower_key: &str) -> Option<&'a str> {
-    if req.get_headers().is_empty() {
+    let headers: &RequestHeaders = req.get_headers();
+    if headers.is_empty() {
         return None;
     }
-    req.get_headers()
+    if headers.capacity() <= MCP_SMALL_HEADER_MAP_CAP {
+        let klen: usize = lower_key.len();
+        for (k, vals) in headers {
+            if k.len() == klen && k.as_str() == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(lower_key)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)
@@ -280,11 +290,19 @@ pub(crate) fn push_u64_json(mut val: u64, out: &mut Vec<u8>) {
         out.push(ASCII_ZERO + (val as u8));
         return;
     }
-    let mut digits: [MaybeUninit<u8>; 20] = [MaybeUninit::uninit(); 20];
+    let mut digits: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
     let mut pos: usize = 20;
-    while val >= 100 {
+    while val > MCP_FAST_DIV100_MAX {
         let pair: usize = ((val % 100) as usize) * 2;
         val /= 100;
+        pos -= 2;
+        digits[pos].write(MCP_DEC_DIGITS_LUT[pair]);
+        digits[pos + 1].write(MCP_DEC_DIGITS_LUT[pair + 1]);
+    }
+    while val >= 100 {
+        let q: u64 = (val * MCP_RECIP_DIV100_MUL) >> MCP_RECIP_DIV100_SHIFT;
+        let pair: usize = ((val - q * 100) as usize) * 2;
+        val = q;
         pos -= 2;
         digits[pos].write(MCP_DEC_DIGITS_LUT[pair]);
         digits[pos + 1].write(MCP_DEC_DIGITS_LUT[pair + 1]);
@@ -584,6 +602,63 @@ pub(crate) fn mcp_json_resource_read(id: &McpRpcId<'_>, content: &McpResourceCon
     out
 }
 
+/// Formats a JSON-RPC 2.0 `tools/call` success response directly without `serde_json` framing on standard text blocks.
+///
+/// # Arguments
+///
+/// - `&McpRpcId<'_>` - Request correlation identifier.
+/// - `&McpToolResult` - Tool execution result.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Serialized JSON-RPC success response.
+#[inline]
+pub(crate) fn mcp_json_tool_result(id: &McpRpcId<'_>, res: &McpToolResult) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(MCP_TOOL_RESULT_INITIAL_CAP);
+    out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
+    push_mcp_id_json(id, &mut out);
+    out.extend_from_slice(MCP_WIRE_RESULT_SEP);
+    out.extend_from_slice(MCP_WIRE_TOOL_CONTENT_OPEN);
+    let blocks: &[Value] = res.get_content();
+    for (idx, item) in blocks.iter().enumerate() {
+        if idx > 0 {
+            out.push(ASCII_COMMA);
+        }
+        if let Value::Object(map) = item
+            && map.len() == 2
+            && let Some(Value::String(kind)) = map.get(KEY_TYPE)
+            && kind.as_str() == KEY_TEXT
+            && let Some(Value::String(text)) = map.get(KEY_TEXT)
+        {
+            out.extend_from_slice(MCP_WIRE_TEXT_BLOCK_PREFIX);
+            push_json_str_fast(text.as_str(), &mut out);
+            out.push(ASCII_RBRACE);
+            continue;
+        }
+        drop(to_writer(&mut out, item));
+    }
+    if res.get_is_error() {
+        out.extend_from_slice(MCP_WIRE_TOOL_SUFFIX_ERR);
+    } else {
+        out.extend_from_slice(MCP_WIRE_TOOL_SUFFIX_OK);
+    }
+    out
+}
+
+/// Appends fallback `null` on serialization failure and closes a JSON-RPC success envelope.
+///
+/// # Arguments
+///
+/// - `&mut Vec<u8>` - Destination wire buffer.
+/// - `bool` - Whether `serde_json::to_writer` returned an error.
+#[inline]
+pub(crate) fn finish_mcp_json_success(out: &mut Vec<u8>, failed: bool) {
+    if failed {
+        out.extend_from_slice(MCP_JSON_NULL);
+    }
+    out.push(ASCII_RBRACE);
+}
+
 /// Formats a JSON-RPC 2.0 success envelope for any serializable `result` directly into one `Vec<u8>`.
 ///
 /// # Arguments
@@ -603,10 +678,8 @@ where
     out.extend_from_slice(MCP_WIRE_ENVELOPE_PREFIX);
     push_mcp_id_json(id, &mut out);
     out.extend_from_slice(MCP_WIRE_RESULT_SEP);
-    if to_writer(&mut out, &result).is_err() {
-        out.extend_from_slice(MCP_JSON_NULL);
-    }
-    out.push(ASCII_RBRACE);
+    let failed: bool = to_writer(&mut out, &result).is_err();
+    finish_mcp_json_success(&mut out, failed);
     out
 }
 
@@ -785,6 +858,89 @@ pub(crate) fn parse_mcp_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
     Some((val, i))
 }
 
+/// Parses a flat JSON scalar value (`string`, signed/unsigned integer, `true`, `false`, `null`) without `serde_json`.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON bytes.
+/// - `usize` - Starting byte offset.
+///
+/// # Returns
+///
+/// - `Option<(Value, usize)>` - Parsed JSON scalar and ending byte offset, or `None` to trigger `serde_json` fallback.
+#[inline]
+pub(crate) fn parse_mcp_flat_scalar(bytes: &[u8], pos: usize) -> Option<(Value, usize)> {
+    let first: u8 = *bytes.get(pos)?;
+    if first == ASCII_QUOTE {
+        let (s, next): (&str, usize) = parse_mcp_plain_ascii(bytes, pos)?;
+        return Some((Value::String(s.to_owned()), next));
+    }
+    if first == ASCII_MINUS {
+        let (mag, next): (u64, usize) = parse_mcp_u64(bytes, pos + 1)?;
+        let signed: i64 = if mag == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else {
+            -i64::try_from(mag).ok()?
+        };
+        return Some((Value::Number(Number::from(signed)), next));
+    }
+    if first.is_ascii_digit() {
+        let (n, next): (u64, usize) = parse_mcp_u64(bytes, pos)?;
+        return Some((Value::Number(Number::from(n)), next));
+    }
+    if first == b't' && bytes.get(pos..pos + 4) == Some(MCP_JSON_TRUE) {
+        return Some((Value::Bool(true), pos + 4));
+    }
+    if first == b'f' && bytes.get(pos..pos + 5) == Some(MCP_JSON_FALSE) {
+        return Some((Value::Bool(false), pos + 5));
+    }
+    if first == b'n' && bytes.get(pos..pos + 4) == Some(MCP_JSON_NULL) {
+        return Some((Value::Null, pos + 4));
+    }
+    None
+}
+
+/// Parses a flat JSON object of scalar values (`{"k": scalar, ...}`) for `tools/call` and `prompts/get` arguments.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Raw JSON bytes.
+/// - `usize` - Byte offset positioned at opening `'{'`.
+///
+/// # Returns
+///
+/// - `Option<(Value, usize)>` - Parsed JSON object and byte offset after `'}'`, or `None` on nested/escaped values.
+#[inline]
+pub(crate) fn parse_mcp_flat_args_obj(bytes: &[u8], pos: usize) -> Option<(Value, usize)> {
+    if *bytes.get(pos)? != ASCII_LBRACE {
+        return None;
+    }
+    let mut p: usize = skip_mcp_ws(bytes, pos + 1);
+    if *bytes.get(p)? == ASCII_RBRACE {
+        return Some((Value::Object(Map::new()), p + 1));
+    }
+    let mut map: Map<String, Value> = Map::new();
+    loop {
+        let (k, after_k): (&str, usize) = parse_mcp_plain_ascii(bytes, p)?;
+        p = skip_mcp_ws(bytes, after_k);
+        if *bytes.get(p)? != ASCII_COLON {
+            return None;
+        }
+        p = skip_mcp_ws(bytes, p + 1);
+        let (val, after_v): (Value, usize) = parse_mcp_flat_scalar(bytes, p)?;
+        let _: Option<Value> = map.insert(k.to_owned(), val);
+        p = skip_mcp_ws(bytes, after_v);
+        let delim: u8 = *bytes.get(p)?;
+        if delim == ASCII_COMMA {
+            p = skip_mcp_ws(bytes, p + 1);
+        } else if delim == ASCII_RBRACE {
+            return Some((Value::Object(map), p + 1));
+        } else {
+            return None;
+        }
+    }
+}
+
 /// Skips a syntactically valid plain-ASCII JSON value (object, string, number, bool, null) up to depth 4.
 ///
 /// Returns `None` on escapes, non-ASCII, arrays, deep nesting, or syntax errors so the caller falls back to `serde_json`.
@@ -948,7 +1104,7 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
                     }
                     let mut p: usize = skip_mcp_ws(raw, pos + 1);
                     let mut named: Option<Cow<'_, str>> = None;
-                    let mut has_empty_args: bool = false;
+                    let mut parsed_args: Option<Value> = None;
                     if *raw.get(p)? != ASCII_RBRACE {
                         loop {
                             let (pk, after_pk): (&str, usize) = parse_mcp_plain_ascii(raw, p)?;
@@ -962,16 +1118,12 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
                                     parse_mcp_plain_ascii(raw, p)?;
                                 named = Some(Cow::Borrowed(name_val));
                                 p = after_name;
-                            } else if pk.as_bytes() == KEY_BYTES_ARGUMENTS && !has_empty_args {
-                                if *raw.get(p)? != ASCII_LBRACE {
-                                    return None;
-                                }
-                                p = skip_mcp_ws(raw, p + 1);
-                                if *raw.get(p)? != ASCII_RBRACE {
-                                    return None;
-                                }
-                                has_empty_args = true;
-                                p += 1;
+                            } else if pk.as_bytes() == KEY_BYTES_ARGUMENTS && parsed_args.is_none()
+                            {
+                                let (args_val, after_args): (Value, usize) =
+                                    parse_mcp_flat_args_obj(raw, p)?;
+                                parsed_args = Some(args_val);
+                                p = after_args;
                             } else {
                                 return None;
                             }
@@ -986,13 +1138,12 @@ pub(crate) fn try_parse_mcp_request_fast(raw: &[u8]) -> Option<McpRpcRequest<'_>
                             }
                         }
                     }
+                    if named.is_none() && parsed_args.is_some() {
+                        return None;
+                    }
                     params = McpParsedParams::Named {
                         name: named,
-                        arguments: if has_empty_args {
-                            Some(Value::Object(Map::new()))
-                        } else {
-                            None
-                        },
+                        arguments: parsed_args,
                     };
                     pos = p + 1;
                 } else {

@@ -309,4 +309,35 @@ async fn test_scheduler_interval_cron_overlap_errors_panics_and_wheel() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     drop(sel_tx);
     wheel_sel.await.unwrap();
+
+    assert!(parse_cron_u8("a1").is_err());
+    assert!(parse_cron_u8("1a").is_err());
+    assert!(parse_cron_u8("a12").is_err());
+    assert!(parse_cron_u8("1a2").is_err());
+    assert!(parse_cron_u8("12a").is_err());
+    assert!(parse_cron_u8("256").is_err());
+    assert!(parse_cron_u8("1234").is_err());
+
+    let every_min: CronMask = CronMask::parse("* * * * *").unwrap();
+    assert!(every_min.matches_unix_secs(-86_400 * 10));
+    assert!(every_min.next_unix_secs_after(-86_400 * 10).is_some());
+    let midnight: CronMask = CronMask::parse("0 0 * * *").unwrap();
+    assert!(midnight.matches_unix_secs(0));
+    let first_of_month: CronMask = CronMask::parse("0 0 1 * *").unwrap();
+    assert!(first_of_month.matches_unix_secs(0));
+    let noon: CronMask = CronMask::parse("0 12 * * *").unwrap();
+    assert_eq!(noon.next_unix_secs_after(3600), Some(12 * 3600));
+    assert_eq!(
+        noon.next_unix_secs_after(12 * 3600 + 60),
+        Some(86_400 + 12 * 3600)
+    );
+    let late_night: CronMask = CronMask::parse("0 23 * * *").unwrap();
+    assert_eq!(
+        late_night.next_unix_secs_after(23 * 3600 + 60),
+        Some(86_400 + 23 * 3600)
+    );
+    let nye_late: CronMask = CronMask::parse("0 23 31 12 *").unwrap();
+    let nye_ts: i64 = days_from_civil(2024, 12, 31) * 86_400 + 23 * 3600 + 60;
+    let next_nye: i64 = nye_late.next_unix_secs_after(nye_ts).unwrap();
+    assert_eq!(next_nye, days_from_civil(2025, 12, 31) * 86_400 + 23 * 3600);
 }

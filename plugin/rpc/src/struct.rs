@@ -71,6 +71,8 @@ pub(crate) struct FxHasher {
 /// Thread-safe registry mapping JSON-RPC method names to async handlers with zero-allocation lookup.
 #[derive(Clone)]
 pub struct RpcRouter {
+    /// Small linear cache used when `methods.len() <= RPC_SMALL_METHODS_LIMIT` to skip hashing.
+    pub(crate) small_methods: Vec<(String, RpcMethodHandler)>,
     /// Registered method handlers keyed by method name.
     pub(crate) methods: RpcMethodMap,
     /// Registered interceptors invoked before each method call.

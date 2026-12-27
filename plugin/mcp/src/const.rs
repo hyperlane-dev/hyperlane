@@ -240,7 +240,37 @@ pub(crate) const ASCII_BACKSLASH: u8 = b'\\';
 pub(crate) const ASCII_RBRACE: u8 = b'}';
 
 /// Maximum registered tool/resource/prompt count scanned linearly before hashing.
-pub(crate) const MCP_SMALL_REGISTRY_LIMIT: usize = 6;
+pub(crate) const MCP_SMALL_REGISTRY_LIMIT: usize = 16;
+
+/// Small-map linear scan capacity threshold for compact HTTP request header maps.
+pub(crate) const MCP_SMALL_HEADER_MAP_CAP: usize = 16;
+
+/// JSON boolean `true` literal bytes.
+pub(crate) const MCP_JSON_TRUE: &[u8] = b"true";
+
+/// JSON boolean `false` literal bytes.
+pub(crate) const MCP_JSON_FALSE: &[u8] = b"false";
+
+/// JSON prefix introducing `{"content":[` inside a `tools/call` result.
+pub(crate) const MCP_WIRE_TOOL_CONTENT_OPEN: &[u8] = br#"{"content":["#;
+
+/// JSON prefix for a standard MCP text content block `{"type":"text","text":`.
+pub(crate) const MCP_WIRE_TEXT_BLOCK_PREFIX: &[u8] = br#"{"type":"text","text":"#;
+
+/// JSON suffix closing a non-error `tools/call` result (`],"isError":false}}`).
+pub(crate) const MCP_WIRE_TOOL_SUFFIX_OK: &[u8] = br#"],"isError":false}}"#;
+
+/// JSON suffix closing an error `tools/call` result (`],"isError":true}}`).
+pub(crate) const MCP_WIRE_TOOL_SUFFIX_ERR: &[u8] = br#"],"isError":true}}"#;
+
+/// Reciprocal multiplier for branchless `u32` division by `100` (`ceil(2^37 / 100)`).
+pub(crate) const MCP_RECIP_DIV100_MUL: u64 = 0x51EB_851F;
+
+/// Right-shift applied after [`MCP_RECIP_DIV100_MUL`] multiplication.
+pub(crate) const MCP_RECIP_DIV100_SHIFT: u32 = 37;
+
+/// Upper bound below which 32-bit reciprocal division by `100` is exact.
+pub(crate) const MCP_FAST_DIV100_MAX: u64 = u32::MAX as u64;
 
 /// Initial capacity in bytes pre-allocated for JSON-RPC tool/prompt result serialization.
 pub(crate) const MCP_TOOL_RESULT_INITIAL_CAP: usize = 256;

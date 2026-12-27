@@ -969,4 +969,56 @@ fn graphql_wave17_coverage_edges() {
         true,
     );
     assert!(!r_dash.get_errors().is_empty());
+
+    let proj_miss_plugin: GraphqlPlugin = GraphqlPlugin::new(GraphqlConfig::default())
+        .with_query("user", |_: &GraphqlFieldArgs| Ok(json!({ "id": 1 })))
+        .with_query("user", |_: &GraphqlFieldArgs| Ok(json!({ "id": 2 })))
+        .with_mutation("set", |_: &GraphqlFieldArgs| Ok(json!("ok")))
+        .with_mutation("set", |_: &GraphqlFieldArgs| Ok(json!("ok2")));
+    let mut pm_req: Request = Request::default();
+    pm_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ user { id absent } }"}"#.to_vec());
+    let (pm_st, pm_body): (HttpStatus, Vec<u8>) = proj_miss_plugin.handle_http_request(&pm_req);
+    assert_eq!(pm_st, HttpStatus::Ok);
+    assert_eq!(pm_body, br#"{"data":{"user":{"id":2,"absent":null}}}"#);
+    let _: Arc<CachedOperation> = proj_miss_plugin
+        .ast_cache
+        .get_or_parse("{ user { id } }", 8, 8)
+        .unwrap();
+    let _: Arc<CachedOperation> = proj_miss_plugin
+        .ast_cache
+        .get_or_parse("{ user { id } }", 8, 16)
+        .unwrap();
+    let mut mut_miss_req: Request = Request::default();
+    mut_miss_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"mutation { sat other }"}"#.to_vec());
+    let (mm_st, _): (HttpStatus, Vec<u8>) = proj_miss_plugin.handle_http_request(&mut_miss_req);
+    assert_eq!(mm_st, HttpStatus::Ok);
+
+    let mut large_gql: GraphqlPlugin = GraphqlPlugin::new(GraphqlConfig::default());
+    for idx in 0..18usize {
+        large_gql = large_gql
+            .with_query(format!("q{idx}"), move |_: &GraphqlFieldArgs| {
+                Ok(json!(idx))
+            })
+            .with_mutation(format!("m{idx}"), move |_: &GraphqlFieldArgs| {
+                Ok(json!(idx))
+            });
+    }
+    let mut lq_req: Request = Request::default();
+    lq_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"{ q17 }"}"#.to_vec());
+    let (lq_st, lq_body): (HttpStatus, Vec<u8>) = large_gql.handle_http_request(&lq_req);
+    assert_eq!(lq_st, HttpStatus::Ok);
+    assert_eq!(lq_body, br#"{"data":{"q17":17}}"#);
+    let mut lm_req: Request = Request::default();
+    lm_req
+        .set_method(Method::Post)
+        .set_body(br#"{"query":"mutation { m17 }"}"#.to_vec());
+    let (lm_st, lm_body): (HttpStatus, Vec<u8>) = large_gql.handle_http_request(&lm_req);
+    assert_eq!(lm_st, HttpStatus::Ok);
+    assert_eq!(lm_body, br#"{"data":{"m17":17}}"#);
 }

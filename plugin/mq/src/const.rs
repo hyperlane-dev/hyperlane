@@ -22,6 +22,12 @@ pub(crate) const MQ_GROUP_UNSET: usize = usize::MAX;
 /// Lock-free direct topic lookup table capacity before spilling to overflow vector.
 pub(crate) const MQ_FAST_TOPIC_SLOTS: usize = 1024;
 
+/// Number of lock-free inline hot topic cache slots avoiding shard `RwLock` lookups.
+pub(crate) const MQ_HOT_TOPIC_CACHE_SLOTS: usize = 4;
+
+/// Number of inline in-flight lease slots per topic bypassing `FnvHashMap` and `VecDeque`.
+pub(crate) const MQ_INLINE_IN_FLIGHT_SLOTS: usize = 4;
+
 /// Maximum payload length stored inline inside an in-flight lease backup without heap allocation.
 pub(crate) const MQ_INLINE_PAYLOAD_CAP: usize = 32;
 
