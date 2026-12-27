@@ -1559,11 +1559,12 @@ pub(super) async fn read_h3_request_headers_fast(
     .map(|(meta, _): (H3DecodedRequestMeta, bool)| meta))
 }
 
-/// Validates and copies a single complete inline HTTP/3 `DATA` frame directly into `body`.
+/// Validates and copies a single complete inline HTTP/3 `DATA` frame across up to two slices directly into `body`.
 ///
 /// # Arguments
 ///
-/// - `&[u8]` - Candidate `DATA` frame bytes terminating at stream FIN.
+/// - `&[u8]` - First slice carrying the `DATA` frame header and optional body prefix.
+/// - `&[u8]` - Optional second slice carrying remaining `DATA` payload bytes.
 /// - `H3DecodedRequestMeta` - Decoded request head metadata.
 /// - `usize` - Maximum permitted body length.
 /// - `&mut Vec<u8>` - Destination request body buffer.
@@ -1571,20 +1572,23 @@ pub(super) async fn read_h3_request_headers_fast(
 /// # Returns
 ///
 /// - `Option<Result<(), RequestError>>` - `Some(Ok(()))` on inline match, `Some(Err)` on limit violation, or `None` to spill.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn try_parse_h3_inline_data(
-    frame: &[u8],
+    frame_head: &[u8],
+    frame_tail: &[u8],
     meta: H3DecodedRequestMeta,
     max_body_size: usize,
     body: &mut Vec<u8>,
 ) -> Option<Result<(), RequestError>> {
-    let (frame_type, type_len): (u64, usize) = decode_varint(frame)?;
+    let (frame_type, type_len): (u64, usize) = decode_varint(frame_head)?;
     if frame_type != H3_FRAME_DATA {
         return None;
     }
-    let (data_len_u64, len_bytes): (u64, usize) = decode_varint(&frame[type_len..])?;
+    let (data_len_u64, len_bytes): (u64, usize) = decode_varint(&frame_head[type_len..])?;
     let data_start: usize = type_len + len_bytes;
-    let rem_len: usize = frame.len() - data_start;
+    let head_body_len: usize = frame_head.len() - data_start;
+    let rem_len: usize = head_body_len + frame_tail.len();
     if data_len_u64 != rem_len as u64 {
         return None;
     }
@@ -1600,7 +1604,12 @@ fn try_parse_h3_inline_data(
             HttpStatus::PayloadTooLarge,
         )));
     }
-    body.extend_from_slice(&frame[data_start..]);
+    if head_body_len > 0 {
+        body.extend_from_slice(&frame_head[data_start..]);
+    }
+    if !frame_tail.is_empty() {
+        body.extend_from_slice(frame_tail);
+    }
     Some(Ok(()))
 }
 
@@ -1621,7 +1630,7 @@ fn try_parse_h3_inline_data(
 /// - `Poll<H3FastReadResult>` - Fast-path decode result or `Ok(None)` to continue with slow reader.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-fn decode_h3_head_from_chunks(
+pub(super) fn decode_h3_head_from_chunks(
     chunks: &[Bytes],
     fin_seen: bool,
     read_state: (&mut Option<Vec<u8>>, &mut usize),
@@ -1660,9 +1669,11 @@ fn decode_h3_head_from_chunks(
         }
         let header_start: usize = type_len + len_bytes;
         let frame_end: usize = header_start + payload_len;
-        let single_complete: bool = chunk_count == 1 && frame_end <= first_bytes.len();
-        let two_chunk_head: bool = chunk_count == 2 && frame_end == first_bytes.len();
-        if single_complete || two_chunk_head {
+        let head_in_first: bool = frame_end <= first_bytes.len();
+        let exact_first: bool = frame_end == first_bytes.len();
+        let fast_shape: bool = head_in_first
+            && (chunk_count == 1 || chunk_count == 2 || (chunk_count == 3 && exact_first));
+        if fast_shape {
             let meta: H3DecodedRequestMeta = match decode_qpack_request_cached_full(
                 &first_bytes[header_start..frame_end],
                 config,
@@ -1677,22 +1688,34 @@ fn decode_h3_head_from_chunks(
             };
             let body: &mut Vec<u8> = request.get_mut_body();
             body.clear();
-            let tail: &[u8] = if single_complete {
-                &first_bytes[frame_end..]
+            let (tail0, tail1): (&[u8], &[u8]) = if chunk_count == 1 {
+                (&first_bytes[frame_end..], &[])
+            } else if exact_first {
+                let second: &[u8] = chunks[1].as_ref();
+                let third: &[u8] = if chunk_count == 3 {
+                    chunks[2].as_ref()
+                } else {
+                    &[]
+                };
+                (second, third)
             } else {
-                chunks[1].as_ref()
+                (&first_bytes[frame_end..], chunks[1].as_ref())
             };
-            if tail.is_empty() {
+            if tail0.len() + tail1.len() == 0 {
                 return Poll::Ready(Ok(Some(Some((meta, fin_seen)))));
             }
             if fin_seen
                 && !meta.expect_continue
-                && let Some(data_res) = try_parse_h3_inline_data(tail, meta, max_body_size, body)
+                && let Some(data_res) =
+                    try_parse_h3_inline_data(tail0, tail1, meta, max_body_size, body)
             {
                 return Poll::Ready(data_res.map(|()| Some(Some((meta, true)))));
             }
             let buf: &mut Vec<u8> = read_buf.get_or_insert_with(take_h3_buffer);
-            buf.extend_from_slice(tail);
+            buf.extend_from_slice(tail0);
+            if !tail1.is_empty() {
+                buf.extend_from_slice(tail1);
+            }
             *read_pos = 0;
             return Poll::Ready(Ok(Some(Some((meta, false)))));
         }

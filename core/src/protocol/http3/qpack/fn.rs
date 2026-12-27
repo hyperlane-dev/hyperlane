@@ -383,6 +383,7 @@ pub(crate) fn encode_varint_stack(val: u64, out: &mut [u8; 8]) -> usize {
 ///
 /// - `u64` - The integer value (must be `< 2^62`).
 /// - `&mut Vec<u8>` - The destination byte buffer.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn encode_varint(val: u64, out: &mut Vec<u8>) {
     let mut buf: [u8; 8] = [0; 8];

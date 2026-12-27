@@ -4083,3 +4083,130 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
         s_ep_err.close(VarInt::from_u32(0), b"done");
     }
 }
+
+#[test]
+fn h3_decode_head_from_split_two_and_three_chunks() {
+    let hdr_post: Vec<u8> = encode_h3_headers_frame(&[
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":path", "/echo"),
+        (":authority", "localhost"),
+        ("content-length", "11"),
+    ]);
+    let data_hdr: [u8; 2] = [H3_FRAME_DATA as u8, 11];
+    let body_bytes: &[u8] = b"hello world";
+    let cfg: RequestConfig = RequestConfig::default();
+    let mut read_buf: Option<Vec<u8>> = None;
+    let mut read_pos: usize = 0;
+    let mut req: Request = Request::default();
+    let mut target: String = String::new();
+    let mut local_pool: Vec<(String, VecDeque<String>)> = Vec::new();
+    let mut h_name: Vec<u8> = Vec::new();
+    let mut h_val: Vec<u8> = Vec::new();
+    let mut last_auth: String = String::new();
+    let mut last_auth_raw: StackBuf<u8, 64> = StackBuf::new();
+    let mut huff_cache: H3HuffmanCache = new_h3_huffman_cache();
+    let chunks_three: [Bytes; 3] = [
+        Bytes::from(hdr_post.clone()),
+        Bytes::copy_from_slice(&data_hdr),
+        Bytes::copy_from_slice(body_bytes),
+    ];
+    let poll_three: Poll<H3FastReadResult> = decode_h3_head_from_chunks(
+        &chunks_three,
+        true,
+        (&mut read_buf, &mut read_pos),
+        &cfg,
+        (&mut req, &mut target, &mut local_pool),
+        (&mut h_name, &mut h_val),
+        (&mut last_auth, &mut last_auth_raw, &mut huff_cache),
+    );
+    assert!(matches!(poll_three, Poll::Ready(Ok(Some(Some((_, true)))))));
+    assert_eq!(req.get_body().as_slice(), body_bytes);
+    let mut first_with_data_hdr: Vec<u8> = hdr_post.clone();
+    first_with_data_hdr.extend_from_slice(&data_hdr);
+    first_with_data_hdr.extend_from_slice(&body_bytes[..5]);
+    let chunks_two_tail: [Bytes; 2] = [
+        Bytes::from(first_with_data_hdr),
+        Bytes::copy_from_slice(&body_bytes[5..]),
+    ];
+    let poll_two: Poll<H3FastReadResult> = decode_h3_head_from_chunks(
+        &chunks_two_tail,
+        true,
+        (&mut read_buf, &mut read_pos),
+        &cfg,
+        (&mut req, &mut target, &mut local_pool),
+        (&mut h_name, &mut h_val),
+        (&mut last_auth, &mut last_auth_raw, &mut huff_cache),
+    );
+    assert!(matches!(poll_two, Poll::Ready(Ok(Some(Some((_, true)))))));
+    assert_eq!(req.get_body().as_slice(), body_bytes);
+    let mut spill_buf: Option<Vec<u8>> = None;
+    let mut spill_pos: usize = 0;
+    let poll_spill: Poll<H3FastReadResult> = decode_h3_head_from_chunks(
+        &chunks_three,
+        false,
+        (&mut spill_buf, &mut spill_pos),
+        &cfg,
+        (&mut req, &mut target, &mut local_pool),
+        (&mut h_name, &mut h_val),
+        (&mut last_auth, &mut last_auth_raw, &mut huff_cache),
+    );
+    assert!(matches!(
+        poll_spill,
+        Poll::Ready(Ok(Some(Some((_, false)))))
+    ));
+    assert!(spill_buf.is_some());
+    let chunks_empty_tails: [Bytes; 2] = [Bytes::from(hdr_post.clone()), Bytes::new()];
+    let poll_empty_tail: Poll<H3FastReadResult> = decode_h3_head_from_chunks(
+        &chunks_empty_tails,
+        true,
+        (&mut read_buf, &mut read_pos),
+        &cfg,
+        (&mut req, &mut target, &mut local_pool),
+        (&mut h_name, &mut h_val),
+        (&mut last_auth, &mut last_auth_raw, &mut huff_cache),
+    );
+    assert!(matches!(
+        poll_empty_tail,
+        Poll::Ready(Ok(Some(Some((_, true)))))
+    ));
+    let mut non_exact_first: Vec<u8> = hdr_post.clone();
+    non_exact_first.push(H3_FRAME_DATA as u8);
+    let chunks_three_non_exact: [Bytes; 3] = [
+        Bytes::from(non_exact_first),
+        Bytes::from_static(&[11]),
+        Bytes::copy_from_slice(body_bytes),
+    ];
+    let mut ne_buf: Option<Vec<u8>> = None;
+    let mut ne_pos: usize = 0;
+    let poll_ne: Poll<H3FastReadResult> = decode_h3_head_from_chunks(
+        &chunks_three_non_exact,
+        true,
+        (&mut ne_buf, &mut ne_pos),
+        &cfg,
+        (&mut req, &mut target, &mut local_pool),
+        (&mut h_name, &mut h_val),
+        (&mut last_auth, &mut last_auth_raw, &mut huff_cache),
+    );
+    assert!(matches!(poll_ne, Poll::Ready(Ok(None))));
+    assert!(ne_buf.is_some());
+    let chunks_four: [Bytes; 4] = [
+        Bytes::from(hdr_post),
+        Bytes::copy_from_slice(&data_hdr),
+        Bytes::copy_from_slice(&body_bytes[..5]),
+        Bytes::copy_from_slice(&body_bytes[5..]),
+    ];
+    let mut four_buf: Option<Vec<u8>> = None;
+    let mut four_pos: usize = 0;
+    let poll_four: Poll<H3FastReadResult> = decode_h3_head_from_chunks(
+        &chunks_four,
+        true,
+        (&mut four_buf, &mut four_pos),
+        &cfg,
+        (&mut req, &mut target, &mut local_pool),
+        (&mut h_name, &mut h_val),
+        (&mut last_auth, &mut last_auth_raw, &mut huff_cache),
+    );
+    assert!(matches!(poll_four, Poll::Ready(Ok(None))));
+    assert!(four_buf.is_some());
+}

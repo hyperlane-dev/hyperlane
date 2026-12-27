@@ -308,11 +308,17 @@ impl H3DirectState {
     /// - `&[u8]` - Non-empty response body payload slice.
     #[inline(always)]
     pub(super) fn queue_data_body(&mut self, body: &[u8]) {
-        let wire: &mut Vec<u8> = self.get_mut_pending_wire();
-        wire.push(H3_FRAME_DATA as u8);
-        encode_varint(body.len() as u64, wire);
-        let head_len: usize = wire.len();
-        let total_len: usize = head_len + body.len();
+        let body_len: usize = body.len();
+        let mut varint_buf: [u8; 8] = [0; 8];
+        let varint_len: usize = if body_len < 64 {
+            varint_buf[0] = body_len as u8;
+            1
+        } else {
+            encode_varint_stack(body_len as u64, &mut varint_buf)
+        };
+        let data_hdr_len: usize = 1 + varint_len;
+        let head_len: usize = self.get_pending_wire().len();
+        let total_len: usize = head_len + data_hdr_len + body_len;
         if total_len <= H3_SINGLE_CHUNK_COALESCE_MAX {
             let chunk: Bytes = {
                 let Self {
@@ -320,11 +326,29 @@ impl H3DirectState {
                     wire_slab,
                     ..
                 } = self;
+                wire_slab.clear();
                 if wire_slab.capacity() < total_len {
                     wire_slab.reserve(H3_WIRE_SLAB_CAPACITY);
                 }
-                wire_slab.extend_from_slice(&pending_wire[..head_len]);
-                wire_slab.extend_from_slice(body);
+                let dst: *mut u8 = wire_slab.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                // SAFETY: `wire_slab` was cleared and has capacity `>= total_len`.
+                unsafe {
+                    if head_len > 0 {
+                        ptr::copy_nonoverlapping(pending_wire.as_ptr(), dst, head_len);
+                    }
+                    dst.add(head_len).write(H3_FRAME_DATA as u8);
+                    ptr::copy_nonoverlapping(
+                        varint_buf.as_ptr(),
+                        dst.add(head_len + 1),
+                        varint_len,
+                    );
+                    ptr::copy_nonoverlapping(
+                        body.as_ptr(),
+                        dst.add(head_len + data_hdr_len),
+                        body_len,
+                    );
+                    wire_slab.set_len(total_len);
+                }
                 pending_wire.clear();
                 wire_slab.split().freeze()
             };
@@ -332,16 +356,31 @@ impl H3DirectState {
             self.set_pending_chunks([Bytes::new(), chunk]);
             self.set_pending_chunks_start(1);
         } else {
+            let head_total: usize = head_len + data_hdr_len;
             let head_chunk: Bytes = {
                 let Self {
                     pending_wire,
                     wire_slab,
                     ..
                 } = self;
-                if wire_slab.capacity() < head_len {
-                    wire_slab.reserve(H3_WIRE_SLAB_CAPACITY.max(head_len));
+                wire_slab.clear();
+                if wire_slab.capacity() < head_total {
+                    wire_slab.reserve(H3_WIRE_SLAB_CAPACITY.max(head_total));
                 }
-                wire_slab.extend_from_slice(&pending_wire[..head_len]);
+                let dst: *mut u8 = wire_slab.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                // SAFETY: `wire_slab` was cleared and has capacity `>= head_total`.
+                unsafe {
+                    if head_len > 0 {
+                        ptr::copy_nonoverlapping(pending_wire.as_ptr(), dst, head_len);
+                    }
+                    dst.add(head_len).write(H3_FRAME_DATA as u8);
+                    ptr::copy_nonoverlapping(
+                        varint_buf.as_ptr(),
+                        dst.add(head_len + 1),
+                        varint_len,
+                    );
+                    wire_slab.set_len(head_total);
+                }
                 pending_wire.clear();
                 wire_slab.split().freeze()
             };
@@ -382,10 +421,16 @@ impl H3DirectState {
                     ..
                 } = self;
                 let rem: &[u8] = &pending_wire[wire_offset..wire_offset + take];
+                wire_slab.clear();
                 if wire_slab.capacity() < take {
                     wire_slab.reserve(H3_WIRE_SLAB_CAPACITY);
                 }
-                wire_slab.extend_from_slice(rem);
+                let dst: *mut u8 = wire_slab.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                // SAFETY: `wire_slab` was cleared and has capacity `>= take == rem.len()`.
+                unsafe {
+                    ptr::copy_nonoverlapping(rem.as_ptr(), dst, take);
+                    wire_slab.set_len(take);
+                }
                 wire_slab.split().freeze()
             };
             let next_offset: usize = wire_offset + take;
@@ -1179,36 +1224,53 @@ impl Transport for H3DirectTransport {
             } else {
                 let mut digits_buf: [u8; B_20] = [0; B_20];
                 let digits: &[u8] = format_usize_digits(body_len, &mut digits_buf);
-                let block_len: usize = 6 + digits.len();
-                let mut hdr: [u8; 40] = [0; 40];
-                hdr[0] = H3_FRAME_HEADERS as u8;
-                hdr[1] = block_len as u8;
-                hdr[2] = 0x00;
-                hdr[3] = 0x00;
-                hdr[4] = 0xC0 | 25;
-                hdr[5] = 0x50 | 4;
-                hdr[6] = digits.len() as u8;
-                hdr[7..7 + digits.len()].copy_from_slice(digits);
-                let mut hdr_len: usize = 7 + digits.len();
-                hdr[hdr_len] = ct_byte;
-                hdr_len += 1;
+                let digits_len: usize = digits.len();
+                let block_len: usize = 6 + digits_len;
                 let emit_body: bool = !req_is_head;
-                if emit_body {
-                    let mut varint_buf: [u8; 8] = [0; 8];
-                    let varint_len: usize = encode_varint_stack(body_len as u64, &mut varint_buf);
-                    hdr[hdr_len] = H3_FRAME_DATA as u8;
-                    hdr_len += 1;
-                    hdr[hdr_len..hdr_len + varint_len].copy_from_slice(&varint_buf[..varint_len]);
-                    hdr_len += varint_len;
-                }
-                let total_wire: usize = hdr_len + if emit_body { body_len } else { 0 };
+                let mut varint_buf: [u8; 8] = [0; 8];
+                let data_hdr_len: usize = if emit_body {
+                    if body_len < 64 {
+                        varint_buf[0] = body_len as u8;
+                        2
+                    } else {
+                        1 + encode_varint_stack(body_len as u64, &mut varint_buf)
+                    }
+                } else {
+                    0
+                };
+                let total_wire: usize =
+                    8 + digits_len + data_hdr_len + if emit_body { body_len } else { 0 };
                 let slab: &mut BytesMut = state.get_mut_wire_slab();
+                slab.clear();
                 if slab.capacity() < total_wire {
                     slab.reserve(H3_WIRE_SLAB_CAPACITY);
                 }
-                slab.extend_from_slice(&hdr[..hdr_len]);
-                if emit_body {
-                    slab.extend_from_slice(body_slice);
+                let prefix: [u8; 7] = [
+                    H3_FRAME_HEADERS as u8,
+                    block_len as u8,
+                    0x00,
+                    0x00,
+                    0xC0 | 25,
+                    0x50 | 4,
+                    digits_len as u8,
+                ];
+                let dst: *mut u8 = slab.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                // SAFETY: `slab` was cleared and `slab.capacity() >= total_wire`, so `0..total_wire` is valid spare capacity.
+                unsafe {
+                    ptr::copy_nonoverlapping(prefix.as_ptr(), dst, 7);
+                    ptr::copy_nonoverlapping(digits.as_ptr(), dst.add(7), digits_len);
+                    let mut pos: usize = 7 + digits_len;
+                    dst.add(pos).write(ct_byte);
+                    pos += 1;
+                    if emit_body {
+                        dst.add(pos).write(H3_FRAME_DATA as u8);
+                        pos += 1;
+                        let vlen: usize = data_hdr_len - 1;
+                        ptr::copy_nonoverlapping(varint_buf.as_ptr(), dst.add(pos), vlen);
+                        pos += vlen;
+                        ptr::copy_nonoverlapping(body_slice.as_ptr(), dst.add(pos), body_len);
+                    }
+                    slab.set_len(total_wire);
                 }
                 slab.split().freeze()
             };

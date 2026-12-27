@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**104 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**105 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,11 +29,12 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (104)
+## Official Plugins (105)
 
 | Crate                                                                           | Path                            | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                       |
 | :------------------------------------------------------------------------------ | :------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`hyperlane-plugin-x-robots-tag`](./x_robots_tag/README.md)                     | `plugin/x_robots_tag`           | `-149` / `-17`          | Zero-alloc `X-Robots-Tag` search & AI crawler directives, bot-targeted multi-headers, path/ext/staging-host rules, 256-bit prefilters, keep-alive slot reuse & 32-stripe telemetry |
+| [`hyperlane-plugin-link-canonical`](./link_canonical/README.md)                 | `plugin/link_canonical`         | `-148` / `-18`          | Zero-alloc RFC 6596 canonical `Link` header middleware, 16B SIMD/SWAR URL safety, tracking-param stripping, segment path rules, status/MIME gates, smart `Link` merge & telemetry  |
 | [`hyperlane-plugin-accept-patch`](./accept_patch/README.md)                     | `plugin/accept_patch`           | `-147` / `-19`          | Zero-alloc RFC 5789 `Accept-Patch`, `Accept-Post` & `Allow` enforcement/discovery, SIMD `Content-Type` validation, path rules, frozen `415`/`204` wire & 32-stripe telemetry       |
 | [`hyperlane-plugin-dns-prefetch-control`](./dns_prefetch_control/README.md)     | `plugin/dns_prefetch_control`   | `-146` / `-20`          | Zero-alloc OWASP browser hardening bundle (`X-DNS-Prefetch-Control`, `X-Permitted-Cross-Domain-Policies`, `X-Download-Options`, `nosniff`, `Origin-Agent-Cluster`), path rules     |
 | [`hyperlane-plugin-clickjacking-guard`](./clickjacking_guard/README.md)         | `plugin/clickjacking_guard`     | `-145` / `-21`          | Zero-alloc OWASP clickjacking & UI redressing guard (`X-Frame-Options` + CSP `frame-ancestors`), Fetch Metadata `403` wire, stack CSP merge, packed `u64` HTML filter & 32-stripe  |
