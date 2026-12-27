@@ -427,6 +427,8 @@ fn test_header_anomalies_and_risk_scoring() {
 #[test]
 fn test_rate_shard_eviction_poison_and_client_key_extraction() {
     let shard: BotRateShard = BotRateShard {
+        fast_key: AtomicU64::new(0),
+        fast_state: AtomicU64::new(0),
         entries: Mutex::new(Vec::new()),
     };
     assert!(!shard.record_hit(10, 100, 50, 2, 2));
@@ -868,6 +870,25 @@ fn test_bot_guard_simd_dfa_and_case_insensitive_edges() {
     #[cfg(target_arch = "x86_64")]
     {
         assert_eq!(
+            engine.inner.ua_dfa.classify_scalar_with_hints(long_clean).0,
+            BotCategory::Standard
+        );
+        assert_eq!(
+            engine.inner.ua_dfa.classify_scalar_with_hints(b"abc").0,
+            BotCategory::Standard
+        );
+        assert_eq!(
+            engine.inner.ua_dfa.classify_scalar_with_hints(long_bot).0,
+            BotCategory::VerifiedCrawler
+        );
+        assert_eq!(
+            engine.inner.ua_dfa.classify_scalar_with_hints(long_mal).0,
+            BotCategory::MaliciousBot
+        );
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    {
+        assert_eq!(
             engine
                 .inner
                 .ua_dfa
@@ -875,35 +896,21 @@ fn test_bot_guard_simd_dfa_and_case_insensitive_edges() {
             BotCategory::Standard
         );
         assert_eq!(
-            engine.inner.ua_dfa.classify_x86_or_scalar(b"abc", false),
+            engine.inner.ua_dfa.classify_x86_or_scalar(long_clean, true),
             BotCategory::Standard
         );
         assert_eq!(
-            engine.inner.ua_dfa.classify_x86_or_scalar(long_bot, false),
+            engine.inner.ua_dfa.classify_x86_or_scalar(b"abc", true),
+            BotCategory::Standard
+        );
+        assert_eq!(
+            engine.inner.ua_dfa.classify_x86_or_scalar(long_bot, true),
             BotCategory::VerifiedCrawler
         );
         assert_eq!(
-            engine.inner.ua_dfa.classify_x86_or_scalar(long_mal, false),
+            engine.inner.ua_dfa.classify_x86_or_scalar(long_mal, true),
             BotCategory::MaliciousBot
         );
-        if has_x86_ssse3() {
-            assert_eq!(
-                engine.inner.ua_dfa.classify_x86_or_scalar(long_clean, true),
-                BotCategory::Standard
-            );
-            assert_eq!(
-                engine.inner.ua_dfa.classify_x86_or_scalar(b"abc", true),
-                BotCategory::Standard
-            );
-            assert_eq!(
-                engine.inner.ua_dfa.classify_x86_or_scalar(long_bot, true),
-                BotCategory::VerifiedCrawler
-            );
-            assert_eq!(
-                engine.inner.ua_dfa.classify_x86_or_scalar(long_mal, true),
-                BotCategory::MaliciousBot
-            );
-        }
     }
 
     let mut large_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
@@ -1095,4 +1102,122 @@ fn test_bot_guard_wave20_full_coverage() {
         UA_HINT_MOZILLA5 | UA_HINT_CHROME_EDGE,
     );
     assert_eq!(an_mode, ANOMALY_NONE);
+}
+
+#[test]
+fn test_bot_guard_r88_short_ua_lockfree_shard_and_proxy_hints() {
+    let mut cfg: BotGuardConfig = BotGuardConfig::default();
+    let _: &mut BotGuardConfig = cfg.set_rate_max_requests(100).set_trust_proxy_headers(true);
+    let eng: BotGuardEngine = BotGuardEngine::compile(cfg).unwrap();
+    assert_eq!(
+        eng.classify_user_agent(b"curl/8.4.0"),
+        BotCategory::HeadlessAutomation
+    );
+    assert_eq!(
+        eng.classify_user_agent(b"short-agent"),
+        BotCategory::Standard
+    );
+    assert_eq!(
+        eng.classify_user_agent(b"Mozilla/5.0 (x17)"),
+        BotCategory::Standard
+    );
+    let shard: Arc<BotRateShard> = Arc::new(BotRateShard {
+        fast_key: AtomicU64::new(0),
+        fast_state: AtomicU64::new(0),
+        entries: Mutex::new(Vec::new()),
+    });
+    assert!(!shard.record_hit(0, 100, 50, 2, 2));
+    assert!(!shard.record_hit(10, 100, 50, 2, 1));
+    assert!(!shard.record_hit(10, FAST_RATE_MAX_MS, 50, 2, 2));
+    assert!(!shard.record_hit(10, 100, 50, FAST_RATE_MAX_LIMIT + 1, 2));
+    assert!(!shard.record_hit(77, 100, 50, 2, 3));
+    assert!(!shard.record_hit(77, 110, 50, 2, 3));
+    assert!(shard.record_hit(77, 120, 50, 2, 3));
+    assert!(!shard.record_hit(77, 200, 50, 2, 3));
+    assert!(!shard.record_hit(88, 210, 50, 2, 3));
+    assert!(!shard.record_hit(88, 220, 50, 2, 3));
+    assert!(shard.record_hit(88, 230, 50, 2, 3));
+    assert!(!shard.record_hit(88, 300, 50, 2, 3));
+    assert!(!shard.record_hit(99, 310, 50, 2, 3));
+    assert!(!shard.record_hit(111, 312, 50, 2, 3));
+    assert!(!shard.record_hit(122, 314, 50, 2, 3));
+    assert!(!shard.record_hit(133, 316, 50, 2, 3));
+    let shard2: BotRateShard = BotRateShard {
+        fast_key: AtomicU64::new(0),
+        fast_state: AtomicU64::new(0),
+        entries: Mutex::new(Vec::new()),
+    };
+    assert!(!shard2.record_hit(77, 100, 50, 2, 3));
+    assert!(!shard2.record_hit(88, 100, 50, 2, 3));
+    assert!(!shard2.record_hit(89, 110, 50, 2, 3));
+    assert!(!shard2.record_hit(90, 120, 50, 2, 3));
+    assert!(!shard2.record_hit(91, 250, 50, 2, 3));
+    shard2.fast_state.store(
+        (250u64 << FAST_RATE_WINDOW_SHIFT) | FAST_RATE_SATURATE_BIT,
+        Ordering::Relaxed,
+    );
+    assert!(shard2.record_hit(77, 255, 50, 2, 3));
+    let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
+    for _ in 0..4usize {
+        let s: Arc<BotRateShard> = Arc::clone(&shard);
+        handles.push(thread::spawn(move || {
+            for i in 0..500u64 {
+                let _: bool = s.record_hit(77, 400 + (i / 100), 1_000, 10_000, 3);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let rt: Runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let _client: TcpStream = TcpStream::connect(addr).await.unwrap();
+        let (srv, _): (TcpStream, SocketAddr) = listener.accept().await.unwrap();
+        let mut stream: Stream = Stream::new(srv, RequestConfig::default(), false);
+        let mut ctx_xff_ws: Context = Context::default();
+        ctx_xff_ws.get_mut_request().set_path("/p".to_owned());
+        for (k, v) in [
+            (USER_AGENT, "short-agent"),
+            (ACCEPT, "*/*"),
+            (ACCEPT_LANGUAGE, "en"),
+            (X_FORWARDED_FOR, "   "),
+            (X_REAL_IP, "   "),
+        ] {
+            let _: Option<VecDeque<String>> = ctx_xff_ws
+                .get_mut_request()
+                .get_mut_headers()
+                .insert(k.to_owned(), VecDeque::from([v.to_owned()]));
+        }
+        let _: BotAssessment = eng.evaluate(&mut stream, &mut ctx_xff_ws);
+        let mut ctx_xri: Context = Context::default();
+        ctx_xri.get_mut_request().set_path("/p".to_owned());
+        for (k, v) in [
+            (USER_AGENT, "short-agent"),
+            (ACCEPT, "*/*"),
+            (ACCEPT_LANGUAGE, "en"),
+            (X_REAL_IP, "198.51.100.9"),
+        ] {
+            let _: Option<VecDeque<String>> = ctx_xri
+                .get_mut_request()
+                .get_mut_headers()
+                .insert(k.to_owned(), VecDeque::from([v.to_owned()]));
+        }
+        let _: BotAssessment = eng.evaluate(&mut stream, &mut ctx_xri);
+        let mut ctx_xff_ok: Context = Context::default();
+        ctx_xff_ok.get_mut_request().set_path("/p".to_owned());
+        for (k, v) in [
+            (USER_AGENT, "short-agent"),
+            (ACCEPT, "*/*"),
+            (ACCEPT_LANGUAGE, "en"),
+            (X_FORWARDED_FOR, "198.51.100.5"),
+        ] {
+            let _: Option<VecDeque<String>> = ctx_xff_ok
+                .get_mut_request()
+                .get_mut_headers()
+                .insert(k.to_owned(), VecDeque::from([v.to_owned()]));
+        }
+        let _: BotAssessment = eng.evaluate(&mut stream, &mut ctx_xff_ok);
+    });
 }

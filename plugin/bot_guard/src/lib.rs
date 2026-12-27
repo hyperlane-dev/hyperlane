@@ -33,11 +33,13 @@ use std::arch::aarch64::{
 #[cfg(all(target_arch = "aarch64", test))]
 use std::arch::aarch64::{vceqq_u8, vmaxvq_u8, vorrq_u8};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(target_feature = "ssse3", test)))]
 use std::arch::x86_64::{
-    __cpuid, __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
-    _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
 };
+
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+use std::arch::x86_64::{_mm_and_si128, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16};
 
 #[cfg(all(target_arch = "x86_64", test))]
 use std::arch::x86_64::_mm_or_si128;

@@ -1,0 +1,23 @@
+[package]
+name = "hyperlane-plugin-ws-ratelimit"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Lock-free 64-shard cache-line-aligned WebSocket handshake, concurrent-connection, message-rate, and byte-bandwidth rate-limiting middleware plugin for Hyperlane with XxHash3_64 client IP (DIR-16 trusted-proxy XFF/Forwarded peeling), tenant header, and Sec-WebSocket-Protocol keying, SIMD/SWAR WebSocket upgrade and permessage-deflate compression bomb detection, RAII connection handles, frame/message-budget quota helpers, origin allowlist and segment-bounded path rules with 256-bit prefilter masks, monitor_only audit mode, Retry-After and X-WS-RateLimit-* response headers, keep-alive summary slot reuse, frozen HTTP/1.1 429/403/503/400 full and HEAD wire frames, zero-future synchronous hooks (-172 / -79), five enterprise presets, and 32-stripe atomic telemetry."""
+keywords = ["http", "websocket", "ratelimit", "security", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+twox-hash = { workspace = true }
+lombok-macros = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

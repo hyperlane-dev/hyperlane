@@ -6,7 +6,7 @@
 
 **High-Performance Multi-Protocol Asynchronous Rust HTTP/1.x · HTTP/2 · HTTP/3 Web Framework & Plugin Ecosystem**
 
-_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 129 Opt-In Zero-Overhead Plugins · Cross-Platform_
+_Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 130 Opt-In Zero-Overhead Plugins · Cross-Platform_
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)][crate]
 [![Crates.io Downloads](https://flat.badgen.net/crates/d/hyperlane)][downloads]
@@ -23,7 +23,7 @@ _Tokio-Powered · Strict RFC 9110/9112 Wire Conformance · 129 Opt-In Zero-Overh
 
 ## Overview
 
-**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 126 opt-in zero-overhead plugins across Linux, macOS, and Windows.
+**Hyperlane** is a high-performance asynchronous Rust web framework built on Tokio. It serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2c`/`h2`), HTTP/3 (QUIC), WebSocket, Server-Sent Events (SSE), gRPC, JSON-RPC, GraphQL, and Model Context Protocol (MCP) workloads with explicit lifecycle hooks, strict RFC 9110/9112 wire conformance, and 130 opt-in zero-overhead plugins across Linux, macOS, and Windows.
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Facade --> Core["hyperlane-core\nHTTP/1.x · HTTP/2 · HTTP/3 · io_uring"]
     Facade --> Macros["hyperlane-macros\n#[route] · #[send] · #[hyperlane]"]
     Core --> Wire["http-type · http-constant · http-compress"]
-    App --> Plugins["129 Opt-In Plugins\nAccept-Patch · ACME · Adaptive Timeout · Alt-Svc · API Version · Auth · B3 Propagation · Baggage · Bandwidth Limit · Bot Guard · Bulkhead · Cache · Cache Status · Canary Header · CBOR Codec · Chaos · Clear-Site-Data · Clickjacking Guard · Client Hints · Content Negotiation · Content-Type Guard · Cookie Prefix Guard · CORS · Cost Attribution · Cross-Origin Isolation · CSP · CSRF · Decompression · Dedup · Deprecation · DNS Prefetch Control · Early Data · Early Hints · Feature Flags · Fetch Metadata · Forwarded · Gateway · Geo-Fence · GeoIP · Graceful Drain · GraphQL · GraphQL Depth · gRPC · Header Size Guard · Header Transform · Hedged Request · HSTS · HTTP Digest · HTTP Signatures · i18n · IP Reputation · JWKS Verifier · Link Canonical · Link Preload · Load Shed · Method Override · MIME Sniff Guard · mTLS Guard · OAuth2 · Open Redirect Guard · OpenAPI · Origin Shield · Path Traversal Guard · Permissions Policy · Priority Hints · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Referrer Policy · Replay Guard · Reporting API · Request Coalesce · Request ID · Response Digest · Response Mask · Robots · Server-Timing · Shadow · Signed Cookies · Signing · Slowloris Guard · SSE Backpressure · SSRF Guard · Stale-While-Revalidate · Sticky Session · Strict Origin Check · Surrogate Control · Trailing Slash · TUS · URL Normalize · Validation · Vary Normalize · WAF · X-Robots-Tag ..."]
+    App --> Plugins["130 Opt-In Plugins\nAccept-Patch · ACME · Adaptive Timeout · Alt-Svc · API Version · Auth · B3 Propagation · Baggage · Bandwidth Limit · Bot Guard · Bulkhead · Cache · Cache Status · Canary Header · CBOR Codec · Chaos · Clear-Site-Data · Clickjacking Guard · Client Hints · Content Negotiation · Content-Type Guard · Cookie Prefix Guard · CORS · Cost Attribution · Cross-Origin Isolation · CSP · CSRF · Decompression · Dedup · Deprecation · DNS Prefetch Control · Early Data · Early Hints · Feature Flags · Fetch Metadata · Forwarded · Gateway · Geo-Fence · GeoIP · Graceful Drain · GraphQL · GraphQL Depth · gRPC · Header Size Guard · Header Transform · Hedged Request · HSTS · HTTP Digest · HTTP Signatures · i18n · IP Reputation · JWKS Verifier · Link Canonical · Link Preload · Load Shed · Method Override · MIME Sniff Guard · mTLS Guard · OAuth2 · Open Redirect Guard · OpenAPI · Origin Shield · Path Traversal Guard · Permissions Policy · Priority Hints · Proxy Protocol · Quota · Range · Rate Limit · RBAC · Redirect · Referrer Policy · Replay Guard · Reporting API · Request Coalesce · Request ID · Response Digest · Response Mask · Robots · Server-Timing · Shadow · Signed Cookies · Signing · Slowloris Guard · SSE Backpressure · SSRF Guard · Stale-While-Revalidate · Sticky Session · Strict Origin Check · Surrogate Control · Trailing Slash · TUS · URL Normalize · Validation · Vary Normalize · WAF · WS Rate Limit · X-Robots-Tag ..."]
     Plugins --> Client["http-request\nSync & Async H1/H2 Client"]
     Tooling["hyperlane-cli (hyperlane fmt) · hyperlane-performance"] -.-> Facade
 ```
@@ -139,7 +139,7 @@ curl -fsS http://127.0.0.1:3000/hello/hyperlane
 
 ## Workspace Architecture
 
-All 135 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
+All 139 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rust edition `2024`):
 
 ### Core, Wire & Tooling Crates (9)
 
@@ -155,7 +155,7 @@ All 135 crates share a unified version in root [`Cargo.toml`](./Cargo.toml) (Rus
 | [`hyperlane-cli`](./cli/README.md)                 | `cli/`         | Developer CLI (`hyperlane fmt`, `watch`, `new`, `template`)                                                                |
 | [`hyperlane-performance`](./performance/README.md) | `performance/` | Reproducible CPU-pinned native & Docker loadgen and deterministic `alloc-count` benchmark harness                          |
 
-### Opt-In Plugin Ecosystem (126)
+### Opt-In Plugin Ecosystem (130)
 
 Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (see the [Plugin Catalog](./plugin/README.md)):
 
@@ -289,6 +289,7 @@ Every plugin is opt-in and transparent (`Status::Continue`) when unconfigured (s
 | [`hyperlane-plugin-waf`](./plugin/waf/README.md)                                       | `plugin/waf/`                    | Zero-allocation compiled Aho-Corasick flat-table DFA WAF with streaming percent-decoding & prebuilt `403` responses                                    |
 | [`hyperlane-plugin-webhook`](./plugin/webhook/README.md)                               | `plugin/webhook/`                | Constant-time pure-Rust HMAC-SHA256 webhook verification (hex/base64/Stripe), skew guard & 64-shard replay cache                                       |
 | [`hyperlane-plugin-websocket`](./plugin/websocket/README.md)                           | `plugin/websocket/`              | Room-based WebSocket broadcast with lag recovery, lifecycle hooks, and opt-in `WebSocketPlugin`                                                        |
+| [`hyperlane-plugin-ws-ratelimit`](./plugin/ws_ratelimit/README.md)                     | `plugin/ws_ratelimit/`           | Lock-free 64-shard WebSocket handshake, connection, message & byte rate limiter, SIMD upgrade/compression-bomb guard, frozen wire & telemetry          |
 | [`hyperlane-plugin-x-robots-tag`](./plugin/x_robots_tag/README.md)                     | `plugin/x_robots_tag/`           | Zero-alloc `X-Robots-Tag` search & AI crawler directives, path/ext/staging-host rules, multi-bot headers, 256-bit prefilter & telemetry                |
 
 ---
@@ -302,7 +303,7 @@ The [performance workflow][perf] runs [`hyperlane-performance`](./performance/RE
 ## Documentation
 
 - **[API Reference][api]** — Complete rustdoc reference on docs.rs.
-- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 125 official plugins.
+- **[Plugin Ecosystem Guide](./plugin/README.md)** — Hook execution order, configuration model, and all 130 official plugins.
 - **[Production Starter Template][example]** — Ready-to-run service template (`hyperlane-quick-start`).
 - **[Release Notes][releases]** — Version history and protocol migration notes.
 

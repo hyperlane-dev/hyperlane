@@ -878,3 +878,42 @@ fn baggage_wave14_sse2_high_bit_and_large_map_coverage() {
         .insert("x-empty".to_owned(), VecDeque::new());
     assert!(!response_has_header(big_resp.get_headers(), "x-empty"));
 }
+
+#[test]
+fn test_baggage_r88_reject_slot_and_oversized_single_header() {
+    let mut ctx_empty_stage: Context = Context::default();
+    stage_reject_marker(&mut ctx_empty_stage);
+    assert!(take_reject_marker(&mut ctx_empty_stage));
+    let mut ctx_sm: Context = Context::default();
+    assert!(!take_reject_marker(&mut ctx_sm));
+    ctx_sm.set_attribute("other", 1u8);
+    assert!(!take_reject_marker(&mut ctx_sm));
+    stage_reject_marker(&mut ctx_sm);
+    stage_reject_marker(&mut ctx_sm);
+    assert!(take_reject_marker(&mut ctx_sm));
+    assert!(!take_reject_marker(&mut ctx_sm));
+    ctx_sm
+        .get_mut_attributes()
+        .insert(ATTR_BAGGAGE_REJECT_MAP_KEY.to_owned(), Arc::new(3u8));
+    assert!(!take_reject_marker(&mut ctx_sm));
+    stage_reject_marker(&mut ctx_sm);
+    assert!(take_reject_marker(&mut ctx_sm));
+    let mut ctx_big: Context = Context::default();
+    for i in 0..20usize {
+        ctx_big.set_attribute(format!("k-{i}"), i);
+    }
+    assert!(!take_reject_marker(&mut ctx_big));
+    stage_reject_marker(&mut ctx_big);
+    assert!(take_reject_marker(&mut ctx_big));
+    let eng: BaggageEngine = BaggageEngine::from_config(BaggageConfig::default()).unwrap();
+    let long_val: String = format!("k={}", "a".repeat(600));
+    let mut ctx_long: Context = Context::default();
+    ctx_long
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(BAGGAGE_HEADER_NAME.to_owned(), VecDeque::from([long_val]));
+    assert_eq!(
+        eng.process_request_sync(&mut ctx_long),
+        Some(Status::Continue)
+    );
+}

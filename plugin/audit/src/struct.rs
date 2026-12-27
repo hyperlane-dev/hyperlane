@@ -84,6 +84,13 @@ pub struct AuditConfig {
 pub struct AuditPlugin {
     /// Cached flag indicating whether only mutating HTTP methods are audited.
     pub(crate) mutations_only: bool,
+    /// Cached flag indicating whether any include or exclude path prefix filters are configured.
+    pub(crate) has_prefix_filters: bool,
+    /// Cached ARMv8 hardware SHA-256 support flag avoiding per-record runtime atomic feature probes.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) has_sha2_hw: bool,
+    /// 64-bit length bitmask over `capture_headers` names for O(1) non-match rejection during single-pass scan.
+    pub(crate) capture_len_mask: u64,
     /// Normalized include prefixes.
     pub(crate) include_prefixes: Box<[String]>,
     /// 256-bit prefilter mask over byte 1 of non-root include prefixes.

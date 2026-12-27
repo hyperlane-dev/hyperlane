@@ -518,6 +518,49 @@ async fn hooks_and_real_tcp_wire_isolation_work() {
     let _: usize = client_dr.read_to_end(&mut wire_dr).await.unwrap();
     assert!(String::from_utf8_lossy(&wire_dr).contains("503"));
     hold_slow.release();
+    let (mut stream_ka, _client_ka): (Stream, TcpStream) = make_stream_pair().await;
+    let mut ctx_hook: Context = Context::default();
+    ctx_hook.set_request(make_request("/hook", None));
+    assert_eq!(
+        BulkheadRequestHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        BulkheadResponseHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        BulkheadResponseHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        BulkheadRequestHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    let p_clone: BulkheadPermit = BulkheadPermit::from_context(&ctx_hook).unwrap();
+    assert_eq!(
+        BulkheadResponseHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    drop(p_clone);
+    assert_eq!(
+        BulkheadRequestHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    let outer_clone: ArcAnySendSync = ctx_hook
+        .get_attributes()
+        .get(ATTR_BULKHEAD_PERMIT_MAP_KEY)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        BulkheadResponseHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    assert_eq!(
+        BulkheadResponseHook::try_handle_sync(&mut stream_ka, &mut ctx_hook),
+        Some(Status::Continue)
+    );
+    drop(outer_clone);
 }
 
 #[tokio::test]
@@ -863,4 +906,74 @@ fn bulkhead_wave15_lut_large_maps_and_mask_edges() {
         many_eng.resolve_partition_name(&make_request("/any", Some("tenant-miss"))),
         DEFAULT_PARTITION_NAME
     );
+}
+
+#[test]
+fn test_bulkhead_r88_keepalive_permit_slot_and_long_exempt() {
+    let mut empty_ctx: Context = Context::default();
+    assert!(
+        find_attr_slot_mut(empty_ctx.get_mut_attributes(), ATTR_BULKHEAD_PERMIT_MAP_KEY).is_none()
+    );
+    empty_ctx.set_attribute("other", 1u8);
+    assert!(
+        find_attr_slot_mut(empty_ctx.get_mut_attributes(), ATTR_BULKHEAD_PERMIT_MAP_KEY).is_none()
+    );
+    let mut big_ctx: Context = Context::default();
+    for i in 0..20usize {
+        big_ctx.set_attribute(format!("bk-{i}"), i);
+    }
+    assert!(
+        find_attr_slot_mut(big_ctx.get_mut_attributes(), ATTR_BULKHEAD_PERMIT_MAP_KEY).is_none()
+    );
+    let long_ex: String = format!("/{}", "e".repeat(66));
+    let long_miss: String = format!("/{}", "f".repeat(66));
+    let cfg: BulkheadConfig = BulkheadConfig::new(8)
+        .with_exempt_path("/ok")
+        .with_exempt_path(long_ex.as_str())
+        .with_partition(
+            BulkheadPartitionConfig::new("adapt", 4)
+                .with_path_prefix("/adapt")
+                .with_adaptive(BulkheadAdaptiveConfig::default()),
+        );
+    let eng: BulkheadEngine = BulkheadEngine::new(cfg);
+    assert!(eng.is_path_exempt(long_ex.as_str()));
+    assert!(!eng.is_path_exempt(long_miss.as_str()));
+    assert!(!eng.is_path_exempt("/1234567"));
+    let mut ctx_ka: Context = Context::default();
+    let idx_adapt: usize = eng.resolve_partition_index(&make_request("/adapt/x", None));
+    let inf1: usize = eng.try_acquire_raw_index(idx_adapt, true).unwrap();
+    eng.store_or_reuse_permit_slot(&mut ctx_ka, idx_adapt, inf1);
+    let inf2: usize = eng.try_acquire_raw_index(idx_adapt, true).unwrap();
+    eng.store_or_reuse_permit_slot(&mut ctx_ka, idx_adapt, inf2);
+    if let Some(slot) =
+        find_attr_slot_mut(ctx_ka.get_mut_attributes(), ATTR_BULKHEAD_PERMIT_MAP_KEY)
+        && let Some(any_m) = Arc::get_mut(slot)
+        && let Some(p_m) = any_m.downcast_mut::<BulkheadPermit>()
+        && let Some(in_m) = Arc::get_mut(&mut p_m.inner)
+    {
+        in_m.release_exclusive();
+        in_m.release_exclusive();
+    }
+    let inf3: usize = eng.try_acquire_raw_index(idx_adapt, true).unwrap();
+    eng.store_or_reuse_permit_slot(&mut ctx_ka, idx_adapt, inf3);
+    let held_clone: BulkheadPermit = BulkheadPermit::from_context(&ctx_ka).unwrap();
+    let inf4: usize = eng.try_acquire_raw_index(idx_adapt, true).unwrap();
+    eng.store_or_reuse_permit_slot(&mut ctx_ka, idx_adapt, inf4);
+    held_clone.release();
+    let other_eng: BulkheadEngine = BulkheadEngine::new(BulkheadConfig::new(4));
+    let inf5: usize = other_eng.try_acquire_raw_index(0, true).unwrap();
+    other_eng.store_or_reuse_permit_slot(&mut ctx_ka, 0, inf5);
+    let outer_slot_clone: ArcAnySendSync = ctx_ka
+        .get_attributes()
+        .get(ATTR_BULKHEAD_PERMIT_MAP_KEY)
+        .unwrap()
+        .clone();
+    let inf6: usize = other_eng.try_acquire_raw_index(0, true).unwrap();
+    other_eng.store_or_reuse_permit_slot(&mut ctx_ka, 0, inf6);
+    drop(outer_slot_clone);
+    ctx_ka
+        .get_mut_attributes()
+        .insert(ATTR_BULKHEAD_PERMIT_MAP_KEY.to_owned(), Arc::new(1u8));
+    let inf7: usize = other_eng.try_acquire_raw_index(0, true).unwrap();
+    other_eng.store_or_reuse_permit_slot(&mut ctx_ka, 0, inf7);
 }

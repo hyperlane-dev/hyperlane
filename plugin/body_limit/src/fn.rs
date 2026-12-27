@@ -279,6 +279,22 @@ pub(crate) fn scan_ct_and_cl<'a>(
     (ct, cl)
 }
 
+/// Outlined cold path inserting a reusable synchronous rejection flag slot on first rejection.
+///
+/// # Arguments
+///
+/// - `&mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes map.
+#[cold]
+#[inline(never)]
+pub(crate) fn insert_body_limit_reject_slot(attrs: &mut HashMap<String, ArcAnySendSync>) {
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_BODY_LIMIT_REJECT_MAP_KEY.to_owned(),
+        Arc::new(PendingBodyLimitReject {
+            pending: AtomicBool::new(true),
+        }),
+    );
+}
+
 /// Stashes the synchronous rejection flag in `ctx`, reusing any existing keep-alive slot in place.
 ///
 /// # Arguments
@@ -306,12 +322,7 @@ pub(crate) fn stash_body_limit_reject(ctx: &mut Context) {
         flag.pending.store(true, Ordering::Relaxed);
         return;
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(
-        ATTR_BODY_LIMIT_REJECT_MAP_KEY.to_owned(),
-        Arc::new(PendingBodyLimitReject {
-            pending: AtomicBool::new(true),
-        }),
-    );
+    insert_body_limit_reject_slot(attrs);
 }
 
 /// Consumes any staged synchronous rejection flag from `ctx`, retaining the slot for keep-alive reuse.

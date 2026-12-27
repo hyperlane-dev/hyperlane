@@ -32,6 +32,30 @@ pub(crate) fn seed_thread_rng() -> u64 {
     splitmix64_mix(nanos ^ pid.rotate_left(17) ^ tid.wrapping_mul(SPLITMIX_GAMMA))
 }
 
+/// Generates three non-zero 64-bit random words from one thread-local SplitMix64 lookup.
+///
+/// # Returns
+///
+/// - `(u64, u64, u64)` - Three non-zero pseudo-random 64-bit integers.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn next_nonzero_u64_triple() -> (u64, u64, u64) {
+    THREAD_B3_RNG.with(|cell: &Cell<u64>| {
+        let s1: u64 = cell.get().wrapping_add(SPLITMIX_GAMMA);
+        let r1: u64 = splitmix64_mix(s1);
+        let s2: u64 = s1.wrapping_add(SPLITMIX_GAMMA);
+        let r2: u64 = splitmix64_mix(s2);
+        let s3: u64 = s2.wrapping_add(SPLITMIX_GAMMA);
+        let r3: u64 = splitmix64_mix(s3);
+        cell.set(s3);
+        (
+            r1 | u64::from(r1 == 0),
+            r2 | u64::from(r2 == 0),
+            r3 | u64::from(r3 == 0),
+        )
+    })
+}
+
 /// Generates a non-zero 64-bit random word from the calling thread's SplitMix64 generator.
 ///
 /// # Returns
@@ -801,6 +825,15 @@ pub(crate) fn extract_b3_headers<'a>(
         .get(B3_HEADER_SINGLE)
         .and_then(|vals: &VecDeque<String>| vals.back())
         .map(String::as_str);
+    if out.single.is_some() {
+        if read_traceparent {
+            out.traceparent = headers
+                .get(HEADER_TRACEPARENT)
+                .and_then(|vals: &VecDeque<String>| vals.back())
+                .map(String::as_str);
+        }
+        return out;
+    }
     out.trace_id = headers
         .get(B3_HEADER_TRACE_ID)
         .and_then(|vals: &VecDeque<String>| vals.back())
@@ -909,7 +942,7 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path_bytes[plen - 1] == p_bytes[plen - 1] && &path_bytes[..plen] == p_bytes
 }
 
-/// Builds a frozen pre-serialized HTTP/1.1 `400 Bad Request` wire response for enforce-mode rejections.
+/// Builds frozen pre-serialized HTTP/1.1 `400 Bad Request` full and `HEAD` wire responses.
 ///
 /// # Arguments
 ///
@@ -917,13 +950,16 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 ///
 /// # Returns
 ///
-/// - `Arc<[u8]>` - Immutable pre-serialized HTTP/1.1 wire frame.
-pub(crate) fn build_reject_wire(body: &str) -> Arc<[u8]> {
+/// - `(Arc<[u8]>, Arc<[u8]>)` - `(full_wire, head_wire)` immutable pre-serialized HTTP/1.1 wire frames.
+pub(crate) fn build_reject_wires(body: &str) -> (Arc<[u8]>, Arc<[u8]>) {
     let mut resp: Response = Response::default();
     resp.set_status_code(HttpStatus::BadRequest.code())
         .set_header(CONTENT_TYPE, TEXT_PLAIN)
         .set_body(body.as_bytes());
-    Arc::from(resp.build())
+    let full: Vec<u8> = resp.build();
+    let head_len: usize = full.len().saturating_sub(body.len());
+    let head: Arc<[u8]> = Arc::from(&full[..head_len]);
+    (Arc::from(full), head)
 }
 
 /// Looks up an attribute slot by key using linear scan on small maps to bypass SipHash.
@@ -1142,6 +1178,23 @@ pub(crate) fn take_b3_rejected(ctx: &mut Context) -> bool {
     slot.downcast_ref::<bool>().copied().unwrap_or(false)
 }
 
+/// Overwrites a header value deque in place, reusing the front `String` buffer when present.
+///
+/// # Arguments
+///
+/// - `&mut VecDeque<String>` - Target header value deque.
+/// - `&str` - New header value slice.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn overwrite_deque_reuse(vals: &mut VecDeque<String>, value: &str) {
+    vals.truncate(1);
+    if let Some(first) = vals.front_mut() {
+        reuse_string(first, value);
+    } else {
+        vals.push_back(value.to_owned());
+    }
+}
+
 /// Sets a header value on `headers`, skipping duplicate scans when `skip_probe` is `true` and reusing `String` capacity otherwise.
 ///
 /// # Arguments
@@ -1149,7 +1202,7 @@ pub(crate) fn take_b3_rejected(ctx: &mut Context) -> bool {
 /// - `&mut ResponseHeaders` - Mutable HTTP header map.
 /// - `&str` - Header name key.
 /// - `&str` - Header value to assign.
-/// - `bool` - When `true`, skips probing because `headers` started empty and all emitted names are distinct.
+/// - `bool` - When `true`, skips probing because `headers` started empty or was already scanned.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn set_header_fast(
@@ -1160,9 +1213,10 @@ pub(crate) fn set_header_fast(
 ) {
     if !skip_probe && !headers.is_empty() {
         let slot: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
+            let nlen: usize = name.len();
             let mut found: Option<&mut VecDeque<String>> = None;
             for (k, v) in headers.iter_mut() {
-                if k.as_str() == name {
+                if k.len() == nlen && k.as_str() == name {
                     found = Some(v);
                     break;
                 }
@@ -1172,12 +1226,7 @@ pub(crate) fn set_header_fast(
             headers.get_mut(name)
         };
         if let Some(vals) = slot {
-            vals.truncate(1);
-            if let Some(first) = vals.front_mut() {
-                reuse_string(first, value);
-                return;
-            }
-            vals.push_back(value.to_owned());
+            overwrite_deque_reuse(vals, value);
             return;
         }
     }

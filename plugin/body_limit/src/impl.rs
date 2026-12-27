@@ -221,6 +221,21 @@ impl BodyLimitPlugin {
             }
             mime_first_mask |= mask64_bit(mb[0]) | mask64_bit(mb[0].to_ascii_uppercase());
         }
+        let mut min_nonzero_limit: usize = if default_max_bytes > 0 {
+            default_max_bytes
+        } else {
+            usize::MAX
+        };
+        for (_, limit) in &prefix_rules {
+            if *limit > 0 {
+                min_nonzero_limit = min_nonzero_limit.min(*limit);
+            }
+        }
+        for (_, limit) in &mime_rules {
+            if *limit > 0 {
+                min_nonzero_limit = min_nonzero_limit.min(*limit);
+            }
+        }
         Self {
             default_max_bytes,
             check_content_length,
@@ -231,6 +246,7 @@ impl BodyLimitPlugin {
             min_prefix_len,
             mime_first_mask,
             min_mime_len,
+            min_nonzero_limit,
             prefix_rules: prefix_rules.into_boxed_slice(),
             mime_rules: mime_rules.into_boxed_slice(),
             prebuilt_reject_wire,
@@ -389,6 +405,40 @@ impl BodyLimitPlugin {
         *default_max_bytes
     }
 
+    /// Fast lower-bound admission check skipping path/MIME rule resolution when size cannot exceed any limit.
+    ///
+    /// # Arguments
+    ///
+    /// - `&Request` - Incoming HTTP request.
+    ///
+    /// # Returns
+    ///
+    /// - `bool` - `true` when guaranteed allowed under every configured rule; `false` when full evaluation is required.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn is_definitely_allowed(&self, request: &Request) -> bool {
+        let Self {
+            min_nonzero_limit,
+            check_content_length,
+            ..
+        } = self;
+        let bound: usize = *min_nonzero_limit;
+        if bound == usize::MAX {
+            return true;
+        }
+        if request.get_body().len() > bound {
+            return false;
+        }
+        if *check_content_length
+            && let Some(raw_cl) = find_header_back(request.get_headers(), CONTENT_LENGTH)
+            && let Some(declared) = parse_content_length_str(raw_cl)
+            && declared > bound
+        {
+            return false;
+        }
+        true
+    }
+
     /// Evaluates whether `request` satisfies its effective body size limit.
     ///
     /// # Arguments
@@ -487,6 +537,9 @@ impl ServerHook for BodyLimitHook {
         let Some(plugin) = BodyLimitPlugin::get() else {
             return Some(Status::Continue);
         };
+        if plugin.is_definitely_allowed(ctx.get_request()) {
+            return Some(Status::Continue);
+        }
         match plugin.evaluate(ctx.get_request()) {
             BodyLimitDecision::Allow { .. } => Some(Status::Continue),
             BodyLimitDecision::Reject { .. } => {

@@ -371,7 +371,7 @@ impl AuditPlugin {
     where
         S: Into<String>,
     {
-        ctx.set_attribute(ATTR_AUDIT_ACTOR, actor.into());
+        put_audit_string_attr(ctx, ATTR_AUDIT_ACTOR_MAP_KEY, actor.into());
     }
 
     /// Attaches a semantic action name (for example `"billing.refund"`) to `ctx`.
@@ -384,7 +384,7 @@ impl AuditPlugin {
     where
         S: Into<String>,
     {
-        ctx.set_attribute(ATTR_AUDIT_ACTION, action.into());
+        put_audit_string_attr(ctx, ATTR_AUDIT_ACTION_MAP_KEY, action.into());
     }
 
     /// Compiles a standalone [`AuditPlugin`] backed by an [`InMemoryAuditSink`].
@@ -475,8 +475,19 @@ impl AuditPlugin {
             build_prefix_filter_meta(&include_prefixes);
         let (exclude_first_mask, has_root_exclude, exclude_min_len): ([u64; 4], bool, usize) =
             build_prefix_filter_meta(&exclude_prefixes);
+        let has_prefix_filters: bool = !include_prefixes.is_empty() || !exclude_prefixes.is_empty();
+        let mut capture_len_mask: u64 = 0;
+        for (name, _) in capture_headers.iter() {
+            if name.len() < 64 {
+                capture_len_mask |= 1u64 << name.len();
+            }
+        }
         Self {
             mutations_only,
+            has_prefix_filters,
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            has_sha2_hw: has_aarch64_sha2(),
+            capture_len_mask,
             include_prefixes,
             include_first_mask,
             has_root_include,
@@ -593,6 +604,7 @@ impl AuditPlugin {
     pub fn should_audit(&self, request: &Request) -> bool {
         let Self {
             mutations_only,
+            has_prefix_filters,
             include_prefixes,
             include_first_mask,
             has_root_include,
@@ -606,7 +618,7 @@ impl AuditPlugin {
         if *mutations_only && !is_mutating_method(request.get_method()) {
             return false;
         }
-        if exclude_prefixes.is_empty() && include_prefixes.is_empty() {
+        if !*has_prefix_filters {
             return true;
         }
         let path: &str = request.get_path();
@@ -648,12 +660,19 @@ impl AuditPlugin {
     fn build_record_for_context(&self, ctx: &Context) -> AuditRecord {
         let Self {
             capture_headers,
+            capture_len_mask,
             request_id_header_lower,
             epoch_instant,
             epoch_unix_ms,
             chain,
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            has_sha2_hw,
             ..
         } = self;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let use_sha2_hw: bool = *has_sha2_hw;
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let use_sha2_hw: bool = false;
         let request: &Request = ctx.get_request();
         let now: Instant = Instant::now();
         let since_epoch: Duration = now.saturating_duration_since(*epoch_instant);
@@ -717,63 +736,81 @@ impl AuditPlugin {
         }
         let req_headers: &RequestHeaders = request.get_headers();
         let req_headers_empty: bool = req_headers.is_empty();
-        let request_id_ref: &str = if req_headers_empty || request_id_header_lower.is_empty() {
-            EMPTY_STR
-        } else if req_headers.len() <= 3 {
-            let mut found: &str = EMPTY_STR;
+        let (request_id_ref, headers): (&str, Vec<(String, String)>) = if req_headers_empty {
+            (EMPTY_STR, Vec::new())
+        } else if req_headers.capacity() <= SMALL_MAP_CAP_LIMIT && capture_headers.len() <= 8 {
+            let mut found_req_id: &str = EMPTY_STR;
             let req_id_len: usize = request_id_header_lower.len();
+            let mut matched_vals: [Option<&str>; 8] = [None; 8];
+            let mut matched_count: usize = 0;
+            let cap_mask: u64 = *capture_len_mask;
             for (k, vals) in req_headers.iter() {
-                if k.len() == req_id_len && k.as_str() == request_id_header_lower.as_str() {
-                    if let Some(v) = vals.back() {
-                        found = v.as_str();
-                    }
-                    break;
-                }
-            }
-            found
-        } else {
-            req_headers
-                .get(request_id_header_lower.as_str())
-                .and_then(|vals: &VecDeque<String>| vals.back())
-                .map(String::as_str)
-                .unwrap_or_default()
-        };
-        let headers: Vec<(String, String)> = if req_headers_empty || capture_headers.is_empty() {
-            Vec::new()
-        } else if req_headers.len() <= 3 {
-            let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers.len());
-            for (name, is_redacted) in capture_headers.iter() {
-                let nlen: usize = name.len();
-                for (k, vals) in req_headers.iter() {
-                    if k.len() == nlen && k.as_str() == name.as_str() {
-                        if let Some(val) = vals.back() {
-                            let out_val: String = if *is_redacted {
-                                REDACTED_VALUE.to_owned()
-                            } else {
-                                val.clone()
-                            };
-                            list.push((name.clone(), out_val));
-                        }
-                        break;
-                    }
-                }
-            }
-            list
-        } else {
-            let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers.len());
-            for (name, is_redacted) in capture_headers.iter() {
-                if let Some(vals) = req_headers.get(name.as_str())
-                    && let Some(val) = vals.back()
+                let klen: usize = k.len();
+                if req_id_len > 0
+                    && klen == req_id_len
+                    && k.as_str() == request_id_header_lower.as_str()
+                    && let Some(v) = vals.back()
                 {
-                    let out_val: String = if *is_redacted {
-                        REDACTED_VALUE.to_owned()
-                    } else {
-                        val.clone()
-                    };
-                    list.push((name.clone(), out_val));
+                    found_req_id = v.as_str();
+                }
+                if !capture_headers.is_empty() && (klen >= 64 || ((cap_mask >> klen) & 1) != 0) {
+                    for (idx, (name, _)) in capture_headers.iter().enumerate() {
+                        if name.len() == klen && name.as_str() == k.as_str() {
+                            if let Some(val) = vals.back() {
+                                matched_vals[idx] = Some(val.as_str());
+                                matched_count += 1;
+                            }
+                            break;
+                        }
+                    }
                 }
             }
-            list
+            let captured: Vec<(String, String)> = if matched_count == 0 {
+                Vec::new()
+            } else {
+                let mut list: Vec<(String, String)> = Vec::with_capacity(matched_count);
+                for (idx, (name, is_redacted)) in capture_headers.iter().enumerate() {
+                    if let Some(val) = matched_vals[idx] {
+                        let out_val: String = if *is_redacted {
+                            REDACTED_VALUE.to_owned()
+                        } else {
+                            val.to_owned()
+                        };
+                        list.push((name.clone(), out_val));
+                    }
+                }
+                list
+            };
+            (found_req_id, captured)
+        } else {
+            let found_req_id: &str = if request_id_header_lower.is_empty() {
+                EMPTY_STR
+            } else {
+                req_headers
+                    .get(request_id_header_lower.as_str())
+                    .and_then(|vals: &VecDeque<String>| vals.back())
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            };
+            let captured: Vec<(String, String)> = if capture_headers.is_empty() {
+                Vec::new()
+            } else {
+                let mut list: Vec<(String, String)> = Vec::with_capacity(capture_headers.len());
+                for (name, is_redacted) in capture_headers.iter() {
+                    if let Some(vals) = req_headers.get(name.as_str())
+                        && let Some(val) = vals.back()
+                    {
+                        let out_val: String = if *is_redacted {
+                            REDACTED_VALUE.to_owned()
+                        } else {
+                            val.clone()
+                        };
+                        list.push((name.clone(), out_val));
+                    }
+                }
+                list
+            };
+            (found_req_id, captured)
         };
         let method_ref: &str = method_as_str(request.get_method());
         let path_ref: &str = request.get_path();
@@ -789,7 +826,7 @@ impl AuditPlugin {
             + action_ref.len()
             + request_id_ref.len();
         let mut suffix_stack: MaybeUninit<[u8; AUDIT_SUFFIX_STACK_CAP]> = MaybeUninit::uninit();
-        let mut suffix_heap: Vec<u8> = Vec::new();
+        let suffix_heap: Vec<u8>;
         let suffix_slice: &[u8] = if suffix_len <= AUDIT_SUFFIX_STACK_CAP {
             unsafe {
                 let dst: *mut u8 = suffix_stack.as_mut_ptr().cast::<u8>();
@@ -826,39 +863,37 @@ impl AuditPlugin {
                 from_raw_parts(dst.cast_const(), suffix_len)
             }
         } else {
-            suffix_heap.reserve(suffix_len);
-            suffix_heap.push(AUDIT_FIELD_SEP);
-            suffix_heap.extend_from_slice(method_ref.as_bytes());
-            suffix_heap.push(AUDIT_FIELD_SEP);
-            suffix_heap.extend_from_slice(path_ref.as_bytes());
-            suffix_heap.push(AUDIT_FIELD_SEP);
-            suffix_heap.extend_from_slice(status_bytes);
-            suffix_heap.push(AUDIT_FIELD_SEP);
-            suffix_heap.extend_from_slice(actor_ref.as_bytes());
-            suffix_heap.push(AUDIT_FIELD_SEP);
-            suffix_heap.extend_from_slice(action_ref.as_bytes());
-            suffix_heap.push(AUDIT_FIELD_SEP);
-            suffix_heap.extend_from_slice(request_id_ref.as_bytes());
+            suffix_heap = build_audit_suffix_heap(
+                suffix_len,
+                (method_ref, path_ref, status_bytes),
+                (actor_ref, action_ref, request_id_ref),
+            );
             suffix_heap.as_slice()
         };
         let mut ts_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
             [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
         let ts_bytes: &[u8] = format_u64_uninit(timestamp_ms, &mut ts_buf);
-        let (sequence, prev_bytes, digest_bytes): (u64, [u8; 64], [u8; 64]) =
-            if let Ok(mut head) = chain.inner.lock() {
-                let seq_val: u64 = head.seq;
-                head.seq = seq_val.wrapping_add(1);
-                let prev: [u8; 64] = head.last_hash;
-                let digest: [u8; 64] =
-                    compute_record_hash_with_suffix(seq_val, ts_bytes, &prev, suffix_slice);
-                head.last_hash = digest;
-                (seq_val, prev, digest)
-            } else {
-                let prev: [u8; 64] = AUDIT_GENESIS_BYTES;
-                let digest: [u8; 64] =
-                    compute_record_hash_with_suffix(1, ts_bytes, &prev, suffix_slice);
-                (1, prev, digest)
-            };
+        let (sequence, prev_bytes, digest_bytes): (u64, [u8; 64], [u8; 64]) = if let Ok(mut head) =
+            chain.inner.lock()
+        {
+            let seq_val: u64 = head.seq;
+            head.seq = seq_val.wrapping_add(1);
+            let prev: [u8; 64] = head.last_hash;
+            let digest: [u8; 64] = compute_record_hash_with_suffix_hw(
+                seq_val,
+                ts_bytes,
+                &prev,
+                suffix_slice,
+                use_sha2_hw,
+            );
+            head.last_hash = digest;
+            (seq_val, prev, digest)
+        } else {
+            let prev: [u8; 64] = AUDIT_GENESIS_BYTES;
+            let digest: [u8; 64] =
+                compute_record_hash_with_suffix_hw(1, ts_bytes, &prev, suffix_slice, use_sha2_hw);
+            (1, prev, digest)
+        };
         let prev_hash: String = unsafe { String::from_utf8_unchecked(prev_bytes.to_vec()) };
         let entry_hash: String = unsafe { String::from_utf8_unchecked(digest_bytes.to_vec()) };
         AuditRecord {

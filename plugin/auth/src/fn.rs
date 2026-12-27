@@ -1225,6 +1225,7 @@ pub(crate) fn decode_base64_inner(input: &str, url_safe: bool) -> Option<Vec<u8>
 /// # Returns
 ///
 /// - `ArcAnySendSync` - Shared static marker token.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn auth_reject_token(kind: AuthRejectKind) -> ArcAnySendSync {
     match kind {
@@ -1380,14 +1381,21 @@ pub(crate) fn parse_json_u64(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
     }
     let mut acc: u64 = u64::from(first - ASCII_ZERO);
     let len: usize = bytes.len();
+    let fast_end: usize = len.min(pos + 19);
+    while cur < fast_end {
+        let digit: u8 = bytes[cur].wrapping_sub(ASCII_ZERO);
+        if digit > 9 {
+            return Some((acc, cur));
+        }
+        acc = acc * 10 + u64::from(digit);
+        cur += 1;
+    }
     while cur < len {
-        let b: u8 = bytes[cur];
-        if !(ASCII_ZERO..=ASCII_NINE).contains(&b) {
+        let digit: u8 = bytes[cur].wrapping_sub(ASCII_ZERO);
+        if digit > 9 {
             break;
         }
-        acc = acc
-            .checked_mul(10)?
-            .checked_add(u64::from(b - ASCII_ZERO))?;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(digit))?;
         cur += 1;
     }
     Some((acc, cur))
@@ -1409,10 +1417,10 @@ pub(crate) fn parse_json_ascii_roles(bytes: &[u8], pos: usize) -> Option<(Vec<St
         return None;
     }
     let mut cur: usize = skip_json_ws(bytes, pos + 1);
-    let mut roles: Vec<String> = Vec::new();
     if *bytes.get(cur)? == ASCII_RBRACKET {
-        return Some((roles, cur + 1));
+        return Some((Vec::new(), cur + 1));
     }
+    let mut roles: Vec<String> = Vec::with_capacity(2);
     loop {
         let (role_bytes, next): (&[u8], usize) = parse_json_plain_ascii(bytes, cur)?;
         roles.push(unsafe { String::from_utf8_unchecked(role_bytes.to_vec()) });

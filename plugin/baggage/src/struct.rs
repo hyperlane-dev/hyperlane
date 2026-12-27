@@ -136,9 +136,11 @@ pub(crate) struct StackBaggageBuf {
     pub(crate) overflow: Option<String>,
 }
 
-/// Zero-sized context marker indicating that `try_handle_sync` staged an `Enforce` rejection.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BaggageRejectMarker;
+/// Keep-alive reusable attribute slot staging a synchronous `Enforce` rejection.
+pub(crate) struct PendingBaggageReject {
+    /// Atomic flag set when `try_handle_sync` deferred an `Enforce` rejection to async `handle`.
+    pub(crate) pending: AtomicBool,
+}
 
 /// Immutable compiled W3C Baggage engine state shared across worker threads via [`Arc`].
 pub(crate) struct BaggageEngineInner {
@@ -180,6 +182,8 @@ pub(crate) struct BaggageEngineInner {
     pub(crate) reject_body: String,
     /// Pre-baked frozen HTTP/1.1 `400 Bad Request` wire bytes for zero-alloc rejection.
     pub(crate) prebuilt_reject_wire: Box<[u8]>,
+    /// Pre-baked frozen HTTP/1.1 `400 Bad Request` `HEAD` wire bytes for zero-alloc rejection.
+    pub(crate) prebuilt_reject_head_wire: Box<[u8]>,
     /// 32 cache-line-aligned atomic telemetry stripes.
     pub(crate) telemetry: Box<[BaggageTelemetryStripe; TELEMETRY_STRIPE_COUNT]>,
 }

@@ -646,7 +646,7 @@ pub(crate) fn format_u64_uninit(
     unsafe { from_raw_parts(buf.as_ptr().add(pos).cast::<u8>(), U64_STACK_BUF_LEN - pos) }
 }
 
-/// Computes the canonical 64-byte ASCII hex SHA-256 digest from header fields and pre-serialized slices.
+/// Computes the canonical 64-byte ASCII hex SHA-256 digest from header fields and pre-serialized slices using an explicit hardware flag.
 ///
 /// # Arguments
 ///
@@ -654,16 +654,19 @@ pub(crate) fn format_u64_uninit(
 /// - `&[u8]` - Pre-formatted ASCII decimal Unix millisecond timestamp bytes.
 /// - `&[u8; 64]` - Previous record hash ASCII bytes.
 /// - `&[u8]` - Pre-serialized suffix bytes beginning with `|method|path|status_code|actor|action|request_id`.
+/// - `bool` - Pre-cached ARMv8 SHA-256 hardware capability flag (ignored on non-aarch64 targets).
 ///
 /// # Returns
 ///
 /// - `[u8; 64]` - 64-byte lowercase hexadecimal ASCII SHA-256 digest.
 #[inline]
-pub(crate) fn compute_record_hash_with_suffix(
+pub(crate) fn compute_record_hash_with_suffix_hw(
     sequence: u64,
     timestamp_bytes: &[u8],
     prev_hash: &[u8; 64],
     suffix: &[u8],
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))] use_hw: bool,
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))] _use_hw: bool,
 ) -> [u8; 64] {
     let mut num_buf: [MaybeUninit<u8>; U64_STACK_BUF_LEN] =
         [const { MaybeUninit::uninit() }; U64_STACK_BUF_LEN];
@@ -693,7 +696,7 @@ pub(crate) fn compute_record_hash_with_suffix(
                     .copy_from_nonoverlapping(suffix.as_ptr(), suffix.len());
                 from_raw_parts(dst.cast_const(), total_len)
             };
-            return sha256_oneshot_aarch64_or_sw(msg_slice, has_aarch64_sha2());
+            return sha256_oneshot_aarch64_or_sw(msg_slice, use_hw);
         }
     }
     let mut hasher: AuditSha256 = AuditSha256::new();
@@ -704,6 +707,83 @@ pub(crate) fn compute_record_hash_with_suffix(
     hasher.update(prev_hash);
     hasher.update(suffix);
     hasher.finalize_hex()
+}
+
+/// Outlined cold path assembling an oversized audit hash suffix on the heap.
+///
+/// # Arguments
+///
+/// - `usize` - Total suffix length in bytes.
+/// - `(&str, &str, &[u8])` - Tuple `(method, path, status_bytes)`.
+/// - `(&str, &str, &str)` - Tuple `(actor, action, request_id)`.
+///
+/// # Returns
+///
+/// - `Vec<u8>` - Heap-allocated audit hash suffix bytes.
+#[cold]
+#[inline(never)]
+pub(crate) fn build_audit_suffix_heap(
+    suffix_len: usize,
+    req_part: (&str, &str, &[u8]),
+    ctx_part: (&str, &str, &str),
+) -> Vec<u8> {
+    let (method_ref, path_ref, status_bytes): (&str, &str, &[u8]) = req_part;
+    let (actor_ref, action_ref, request_id_ref): (&str, &str, &str) = ctx_part;
+    let mut suffix_heap: Vec<u8> = Vec::with_capacity(suffix_len);
+    suffix_heap.push(AUDIT_FIELD_SEP);
+    suffix_heap.extend_from_slice(method_ref.as_bytes());
+    suffix_heap.push(AUDIT_FIELD_SEP);
+    suffix_heap.extend_from_slice(path_ref.as_bytes());
+    suffix_heap.push(AUDIT_FIELD_SEP);
+    suffix_heap.extend_from_slice(status_bytes);
+    suffix_heap.push(AUDIT_FIELD_SEP);
+    suffix_heap.extend_from_slice(actor_ref.as_bytes());
+    suffix_heap.push(AUDIT_FIELD_SEP);
+    suffix_heap.extend_from_slice(action_ref.as_bytes());
+    suffix_heap.push(AUDIT_FIELD_SEP);
+    suffix_heap.extend_from_slice(request_id_ref.as_bytes());
+    suffix_heap
+}
+
+/// Stores a string attribute in `ctx`, reusing any uniquely owned `Arc<String>` keep-alive slot in place.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `&str` - Preformatted internal attribute map key.
+/// - `String` - Attribute string value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_audit_string_attr(ctx: &mut Context, map_key: &str, value: String) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if !attrs.is_empty() {
+        let slot_opt: Option<&mut ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+            let mut found: Option<&mut ArcAnySendSync> = None;
+            for (k, v) in attrs.iter_mut() {
+                if k.as_str() == map_key {
+                    found = Some(v);
+                    break;
+                }
+            }
+            found
+        } else {
+            attrs.get_mut(map_key)
+        };
+        if let Some(slot) = slot_opt {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<String>()
+            {
+                if existing.as_str() != value.as_str() {
+                    existing.clear();
+                    existing.push_str(value.as_str());
+                }
+                return;
+            }
+            *slot = Arc::new(value);
+            return;
+        }
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), Arc::new(value));
 }
 
 /// Marks `byte` in a 256-bit four-word lookup mask.

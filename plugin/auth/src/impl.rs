@@ -35,6 +35,8 @@ impl HmacSha256Key {
         Self {
             inner_state,
             outer_state,
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            has_sha2_hw: has_aarch64_sha2(),
         }
     }
 
@@ -52,6 +54,7 @@ impl HmacSha256Key {
         let Self {
             inner_state,
             outer_state,
+            ..
         } = *self;
         let inner_words: [u32; 8] = sha256_finish_words_sw(inner_state, 64, data);
         let outer_w: [u32; 16] = [
@@ -93,6 +96,7 @@ impl HmacSha256Key {
         let Self {
             inner_state,
             outer_state,
+            ..
         } = *self;
         if use_hw {
             unsafe { hmac_sha256_mac_aarch64(&inner_state, &outer_state, data) }
@@ -114,7 +118,8 @@ impl HmacSha256Key {
     pub(crate) fn mac(&self, data: &[u8]) -> [u8; 32] {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            self.mac_dispatch(data, has_aarch64_sha2())
+            let Self { has_sha2_hw, .. } = *self;
+            self.mac_dispatch(data, has_sha2_hw)
         }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
@@ -760,7 +765,7 @@ impl JwtCodec {
     pub fn base64url_encode(input: &[u8]) -> String {
         let mut buf: Vec<u8> = Vec::with_capacity((input.len() * 4).div_ceil(3));
         base64url_encode_into(input, &mut buf);
-        String::from_utf8(buf).unwrap_or_default()
+        unsafe { String::from_utf8_unchecked(buf) }
     }
 
     /// Decodes an unpadded RFC 4648 base64url string.
@@ -973,7 +978,7 @@ impl JwtCodec {
         let mac: [u8; 32] = active_default_hmac.mac(&token_bytes);
         token_bytes.push(ASCII_DOT);
         base64url_encode_into(&mac, &mut token_bytes);
-        String::from_utf8(token_bytes).map_err(|_| AuthError::InvalidCredentials)
+        Ok(unsafe { String::from_utf8_unchecked(token_bytes) })
     }
 
     /// Verifies and decodes a compact HS256 JWT, lazily querying system time only when `exp`/`nbf` claims exist.
@@ -1033,7 +1038,7 @@ impl JwtCodec {
                     let trimmed_hdr: &[u8] = header_b64.trim_end_matches('=').as_bytes();
                     let decoded_hdr_len: usize = (trimmed_hdr.len() * 3) / 4;
                     let mut hdr_stack: [MaybeUninit<u8>; JWT_STACK_HEADER_CAP] =
-                        [MaybeUninit::uninit(); JWT_STACK_HEADER_CAP];
+                        [const { MaybeUninit::uninit() }; JWT_STACK_HEADER_CAP];
                     let hdr_heap: Vec<u8>;
                     let hdr_slice: &[u8] = if decoded_hdr_len <= JWT_STACK_HEADER_CAP {
                         let written: usize = decode_base64_into_uninit(
@@ -1072,11 +1077,16 @@ impl JwtCodec {
         if !constant_time_eq_32(&provided_sig, &expected_mac) {
             return Err(AuthError::InvalidCredentials);
         }
-        let trimmed_payload: &[u8] = payload_b64.trim_end_matches('=').as_bytes();
+        let raw_payload: &[u8] = payload_b64.as_bytes();
+        let trimmed_payload: &[u8] = if raw_payload.last() == Some(&b'=') {
+            payload_b64.trim_end_matches('=').as_bytes()
+        } else {
+            raw_payload
+        };
         let decoded_payload_len: usize = (trimmed_payload.len() * 3) / 4;
         let claims: JwtClaims = if decoded_payload_len <= JWT_STACK_FAST_PAYLOAD_CAP {
             let mut fast_stack: [MaybeUninit<u8>; JWT_STACK_FAST_PAYLOAD_CAP] =
-                [MaybeUninit::uninit(); JWT_STACK_FAST_PAYLOAD_CAP];
+                [const { MaybeUninit::uninit() }; JWT_STACK_FAST_PAYLOAD_CAP];
             let written: usize = decode_base64_into_uninit(
                 trimmed_payload,
                 &BASE64URL_DECODE_TABLE,
@@ -1088,7 +1098,7 @@ impl JwtCodec {
             parse_jwt_claims_slice(slice)?
         } else if decoded_payload_len <= JWT_STACK_PAYLOAD_CAP {
             let mut payload_stack: [MaybeUninit<u8>; JWT_STACK_PAYLOAD_CAP] =
-                [MaybeUninit::uninit(); JWT_STACK_PAYLOAD_CAP];
+                [const { MaybeUninit::uninit() }; JWT_STACK_PAYLOAD_CAP];
             let written: usize = decode_base64_into_uninit(
                 trimmed_payload,
                 &BASE64URL_DECODE_TABLE,
@@ -1699,6 +1709,21 @@ impl AuthPlugin {
         let has_required_roles: bool = !config.get_required_roles().is_empty();
         let (exempt_first_mask, has_root_exempt): ([u64; 4], bool) =
             build_exempt_mask(config.get_exempt_paths());
+        let mut exempt_len_mask: u64 = 0;
+        let mut exempt_min_len: usize = usize::MAX;
+        let mut exempt_max_len: usize = 0;
+        for path in config.get_exempt_paths() {
+            let plen: usize = path.len();
+            if plen < 64 {
+                exempt_len_mask |= 1u64 << plen;
+            }
+            if plen < exempt_min_len {
+                exempt_min_len = plen;
+            }
+            if plen > exempt_max_len {
+                exempt_max_len = plen;
+            }
+        }
         let exempt_set: Option<HashSetXxHash3_64<String>> =
             if config.get_exempt_paths().len() > EXEMPT_SET_THRESHOLD {
                 let mut set: HashSetXxHash3_64<String> =
@@ -1725,6 +1750,9 @@ impl AuthPlugin {
             has_exempt_paths,
             has_required_roles,
             has_root_exempt,
+            exempt_len_mask,
+            exempt_min_len,
+            exempt_max_len,
             exempt_first_mask,
             authenticator,
             exempt_set,
@@ -1795,9 +1823,18 @@ impl AuthPlugin {
             exempt_first_mask,
             has_root_exempt,
             has_exempt_paths,
+            exempt_len_mask,
+            exempt_min_len,
+            exempt_max_len,
             ..
         } = self;
-        if !*has_exempt_paths || !exempt_mask_may_match(path, exempt_first_mask, *has_root_exempt) {
+        let path_len: usize = path.len();
+        if !*has_exempt_paths
+            || path_len < *exempt_min_len
+            || path_len > *exempt_max_len
+            || (path_len < 64 && ((*exempt_len_mask >> path_len) & 1) == 0)
+            || !exempt_mask_may_match(path, exempt_first_mask, *has_root_exempt)
+        {
             return false;
         }
         if let Some(set) = exempt_set {
@@ -1890,16 +1927,26 @@ impl AuthPlugin {
     /// - `AuthRejectKind` - Rejection category (`401` or `403`).
     #[inline(always)]
     pub(crate) fn stash_reject(ctx: &mut Context, kind: AuthRejectKind) {
+        let code: u8 = match kind {
+            AuthRejectKind::Unauthorized => PENDING_AUTH_REJECT_401,
+            AuthRejectKind::Forbidden => PENDING_AUTH_REJECT_403,
+        };
         let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-        let token: ArcAnySendSync = auth_reject_token(kind);
-        if let Some(slot) = find_attr_slot_mut(attrs, ATTR_AUTH_REJECT_MAP_KEY) {
-            *slot = token;
+        if let Some(slot) = find_attr_ref(attrs, ATTR_AUTH_REJECT_MAP_KEY)
+            && let Some(pending) = slot.downcast_ref::<PendingAuthReject>()
+        {
+            pending.kind.store(code, Ordering::Release);
             return;
         }
-        attrs.insert(ATTR_AUTH_REJECT_MAP_KEY.to_owned(), token);
+        let _: Option<ArcAnySendSync> = attrs.insert(
+            ATTR_AUTH_REJECT_MAP_KEY.to_owned(),
+            Arc::new(PendingAuthReject {
+                kind: AtomicU8::new(code),
+            }),
+        );
     }
 
-    /// Consumes a previously stashed synchronous rejection category from `ctx`, if present.
+    /// Consumes a previously stashed synchronous rejection category from `ctx`, retaining the keep-alive slot.
     ///
     /// # Arguments
     ///
@@ -1910,12 +1957,16 @@ impl AuthPlugin {
     /// - `Option<AuthRejectKind>` - Stashed rejection category when `try_handle_sync` already rejected.
     #[inline(always)]
     pub(crate) fn take_stashed_reject(ctx: &mut Context) -> Option<AuthRejectKind> {
-        if ctx.get_attributes().is_empty() {
-            return None;
+        let slot: &ArcAnySendSync = find_attr_ref(ctx.get_attributes(), ATTR_AUTH_REJECT_MAP_KEY)?;
+        let pending: &PendingAuthReject = slot.downcast_ref::<PendingAuthReject>()?;
+        match pending
+            .kind
+            .swap(PENDING_AUTH_REJECT_NONE, Ordering::AcqRel)
+        {
+            PENDING_AUTH_REJECT_401 => Some(AuthRejectKind::Unauthorized),
+            PENDING_AUTH_REJECT_403 => Some(AuthRejectKind::Forbidden),
+            _ => None,
         }
-        ctx.get_mut_attributes()
-            .remove(ATTR_AUTH_REJECT_MAP_KEY)
-            .and_then(|raw: ArcAnySendSync| raw.downcast_ref::<AuthRejectKind>().copied())
     }
 
     /// Sends a `401` or `403` rejection using prebuilt wire bytes on HTTP/1.1 or framed response on HTTP/2/HTTP/3.

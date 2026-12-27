@@ -33,6 +33,15 @@ pub(crate) struct HmacSha256Key {
     pub(crate) inner_state: [u32; 8],
     /// SHA-256 state after compressing the 64-byte `key ^ 0x5c` opad block.
     pub(crate) outer_state: [u32; 8],
+    /// Cached ARMv8 hardware SHA-256 availability flag avoiding per-MAC atomic probes.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(crate) has_sha2_hw: bool,
+}
+
+/// Keep-alive reusable attribute slot staging a synchronous `401`/`403` rejection without map removal.
+pub(crate) struct PendingAuthReject {
+    /// Atomic rejection kind (`PENDING_AUTH_REJECT_*`).
+    pub(crate) kind: AtomicU8,
 }
 
 /// Stack-backed `io::Write` buffer spilling to the heap only when payload exceeds `JWT_STACK_ENCODE_CAP`.
@@ -175,6 +184,12 @@ pub struct AuthPlugin {
     pub(crate) has_required_roles: bool,
     /// Whether a root `"/"` exempt path is configured.
     pub(crate) has_root_exempt: bool,
+    /// 64-bit length bitmask over configured exempt paths for O(1) non-match rejection.
+    pub(crate) exempt_len_mask: u64,
+    /// Minimum byte length among configured exempt paths.
+    pub(crate) exempt_min_len: usize,
+    /// Maximum byte length among configured exempt paths.
+    pub(crate) exempt_max_len: usize,
     /// 256-bit prefilter mask over byte 1 of non-root exempt paths.
     pub(crate) exempt_first_mask: [u64; 4],
     /// Active authenticator implementation.

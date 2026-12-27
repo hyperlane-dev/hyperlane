@@ -216,6 +216,10 @@ pub(crate) struct BulkheadEngineInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// 256-bit mixed prefilter mask over non-root exempt paths.
     pub(crate) exempt_first_mask: [u64; 4],
+    /// 64-bit length bitmask over configured exact exempt paths (`len < 64`).
+    pub(crate) exempt_len_mask: u64,
+    /// Maximum byte length among configured exact exempt paths.
+    pub(crate) exempt_max_len: usize,
     /// Minimum byte length across non-root exempt paths (`usize::MAX` when none).
     pub(crate) exempt_min_len: usize,
     /// Whether a root `"/"` exempt path is configured.
@@ -254,6 +258,8 @@ pub(crate) struct BulkheadPermitInner {
     pub(crate) observed_inflight: usize,
     /// Atomic single-release guard preventing double release across hooks and `Drop`.
     pub(crate) released: AtomicBool,
+    /// Tracks whether this permit slot currently represents an active in-flight request in `Context`.
+    pub(crate) active_in_ctx: AtomicBool,
 }
 
 /// Panic- and cancellation-safe RAII permit proving admission into a bulkhead partition.

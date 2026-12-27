@@ -612,6 +612,7 @@ jobs:
             "hyperlane-plugin-waf"
             "hyperlane-plugin-webhook"
             "hyperlane-plugin-websocket"
+            "hyperlane-plugin-ws-ratelimit"
             "hyperlane-plugin-x-robots-tag"
             "hyperlane-performance"
           )

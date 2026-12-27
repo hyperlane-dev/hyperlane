@@ -300,6 +300,36 @@ pub(crate) fn find_req_header_front<'a>(
         .and_then(|vals: &VecDeque<String>| vals.front().map(String::as_str))
 }
 
+/// Borrows a mutable attribute slot from `attrs`, avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a mut HashMap<String, ArcAnySendSync>` - Mutable request context attributes.
+/// - `&str` - Internal attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a mut ArcAnySendSync>` - Mutable attribute slot reference, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_slot_mut<'a>(
+    attrs: &'a mut HashMap<String, ArcAnySendSync>,
+    key: &str,
+) -> Option<&'a mut ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get_mut(key)
+}
+
 /// Borrows an immutable attribute slot from `attrs`, avoiding SipHash on small maps.
 ///
 /// # Arguments
@@ -337,7 +367,8 @@ pub(crate) fn find_attr_ref<'a>(
 /// - `&CompiledPartition` - Target partition state.
 /// - `BulkheadAdaptiveConfig` - Adaptive AIMD parameters.
 /// - `u64` - Observed request duration in microseconds.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(crate) fn record_adaptive_latency(
     partition: &CompiledPartition,
     adaptive: BulkheadAdaptiveConfig,
@@ -380,7 +411,8 @@ pub(crate) fn record_adaptive_latency(
 /// # Arguments
 ///
 /// - `&CompiledPartition` - Saturated partition state.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(crate) fn backoff_on_rejection(partition: &CompiledPartition) {
     let Some(adaptive) = partition.adaptive else {
         return;
