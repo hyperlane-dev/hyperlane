@@ -575,6 +575,7 @@ jobs:
             "hyperlane-plugin-trailing-slash"
             "hyperlane-plugin-tus"
             "hyperlane-plugin-validation"
+            "hyperlane-plugin-vary-normalize"
             "hyperlane-plugin-waf"
             "hyperlane-plugin-webhook"
             "hyperlane-plugin-websocket"

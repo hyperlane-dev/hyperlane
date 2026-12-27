@@ -172,14 +172,14 @@ async fn make_quic_pair(
                             }
                         }
                         quinn_proto::Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
-                            inner.uni_ready = true;
+                            cell.uni_ready.store(true, sync::atomic::Ordering::Relaxed);
                             if let Some(w) = inner.accept_uni_waker.take() {
                                 w.wake();
                             }
                         }
                         quinn_proto::Event::Stream(StreamEvent::Readable { id }) => {
                             if id.dir() == Dir::Uni {
-                                inner.uni_ready = true;
+                                cell.uni_ready.store(true, sync::atomic::Ordering::Relaxed);
                             }
                             if let Some(w) = inner.blocked_readers.remove(&id) {
                                 w.wake();
@@ -1078,6 +1078,7 @@ async fn h3_bi_framing_and_request_task_full_coverage() {
             read_timer: None,
             last_valid_authority: String::new(),
             last_authority_raw: StackBuf::new(),
+            huffman_cache: new_h3_huffman_cache(),
             wire_slab: BytesMut::new(),
         });
         oversized_slot =
@@ -3754,7 +3755,10 @@ async fn h3_stream_reinit_standby_slab_and_uni_done_coverage() {
         sleep(Duration::from_millis(2)).await;
     }
     assert_eq!(H3_UNI_DRAIN_ARRIVED.load(sync::atomic::Ordering::SeqCst), 1);
-    s_conn_flag.cell.lock().uni_ready = true;
+    s_conn_flag
+        .cell
+        .uni_ready
+        .store(true, sync::atomic::Ordering::Relaxed);
     s_conn_flag.close(VarInt::from_u32(0), b"close-while-gated");
     sleep(Duration::from_millis(30)).await;
     H3_UNI_DRAIN_NOTIFY.notify_waiters();
@@ -3895,6 +3899,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
         read_timer: None,
         last_valid_authority: String::new(),
         last_authority_raw: StackBuf::new(),
+        huffman_cache: new_h3_huffman_cache(),
         wire_slab: BytesMut::new(),
     });
     let cleaned_empty: Box<H3ReusableSlot> =
@@ -3936,6 +3941,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
             read_timer: None,
             last_valid_authority: String::new(),
             last_authority_raw: StackBuf::new(),
+            huffman_cache: new_h3_huffman_cache(),
             wire_slab: BytesMut::new(),
         });
         let cleaned_sync: Box<H3ReusableSlot> =
@@ -3953,6 +3959,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
             read_timer: None,
             last_valid_authority: String::new(),
             last_authority_raw: StackBuf::new(),
+            huffman_cache: new_h3_huffman_cache(),
             wire_slab: BytesMut::with_capacity(H3_WIRE_SLAB_CAPACITY),
         });
         oversized
@@ -4065,6 +4072,7 @@ async fn h3_direct_slot_panic_slow_finish_closed_and_edge_cases() {
             read_timer: None,
             last_valid_authority: String::new(),
             last_authority_raw: StackBuf::new(),
+            huffman_cache: new_h3_huffman_cache(),
             wire_slab: BytesMut::new(),
         });
         let returned_err: Box<H3ReusableSlot> =

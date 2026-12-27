@@ -210,6 +210,46 @@ impl HpackDynamicTable {
 
 /// Inherent implementation of [`HpackFieldAcc`].
 impl HpackFieldAcc<'_, '_> {
+    /// Fast path ingesting static-indexed `:path: /` (`0x84`) without table lookup or string matching.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(super) fn ingest_root_path(&mut self) {
+        let Self {
+            target,
+            max_header_list_size,
+            total_list_size,
+            has_path,
+            is_root_path,
+            seen_regular_header,
+            first_req_error,
+            ..
+        } = self;
+        *total_list_size = total_list_size.saturating_add(
+            HPACK_PSEUDO_PATH.len() + DEFAULT_HTTP_PATH.len() + HPACK_ENTRY_OVERHEAD,
+        );
+        if *total_list_size > *max_header_list_size {
+            if first_req_error.is_none() {
+                *first_req_error = Some(RequestError::TooManyHeaders(
+                    HttpStatus::RequestHeaderFieldsTooLarge,
+                ));
+            }
+            return;
+        }
+        if first_req_error.is_some() {
+            return;
+        }
+        if *seen_regular_header || *has_path {
+            *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+            return;
+        }
+        *has_path = true;
+        *is_root_path = true;
+        if target.as_str() != DEFAULT_HTTP_PATH {
+            target.clear();
+            target.push_str(DEFAULT_HTTP_PATH);
+        }
+    }
+
     /// Ingests one decoded HPACK header field into the request accumulator using its pre-classified tag.
     ///
     /// # Arguments
@@ -263,12 +303,6 @@ impl HpackFieldAcc<'_, '_> {
             header_seen_mask,
             first_req_error,
         } = self;
-        if tag == HPACK_TAG_SPECIAL && name_slice.is_empty() {
-            if first_req_error.is_none() {
-                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-            }
-            return;
-        }
         *total_list_size = total_list_size
             .saturating_add(name_slice.len())
             .saturating_add(val_slice.len())
@@ -285,6 +319,23 @@ impl HpackFieldAcc<'_, '_> {
             return;
         }
         if tag != HPACK_TAG_PLAIN_REGULAR {
+            if tag == HPACK_TAG_SPECIAL && name_slice.is_empty() {
+                *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                return;
+            }
+            if tag == HPACK_TAG_PATH {
+                if *seen_regular_header || *has_path || val_slice.is_empty() {
+                    *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
+                    return;
+                }
+                *has_path = true;
+                *is_root_path = val_slice == DEFAULT_HTTP_PATH;
+                if target.as_str() != val_slice {
+                    target.clear();
+                    target.push_str(val_slice);
+                }
+                return;
+            }
             if tag == HPACK_TAG_AUTHORITY {
                 if *seen_regular_header || *has_authority {
                     *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
@@ -344,18 +395,6 @@ impl HpackFieldAcc<'_, '_> {
                             *scheme = Some(HTTPS_SCHEME);
                         } else {
                             *scheme_owned = Some(val_slice.to_owned());
-                        }
-                    }
-                    HPACK_PSEUDO_PATH => {
-                        if *has_path || val_slice.is_empty() {
-                            *first_req_error = Some(RequestError::HttpRead(HttpStatus::BadRequest));
-                            return;
-                        }
-                        *has_path = true;
-                        *is_root_path = val_slice == DEFAULT_HTTP_PATH;
-                        if target.as_str() != val_slice {
-                            target.clear();
-                            target.push_str(val_slice);
                         }
                     }
                     _ => {

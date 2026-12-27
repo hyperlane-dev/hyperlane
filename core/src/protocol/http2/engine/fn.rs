@@ -1400,8 +1400,8 @@ pub(crate) async fn serve_h2_connection<T>(
             }
             if !pending_bodies.is_empty() {
                 for (body_sid, body_meta, mut body_slot) in pending_bodies.drain(..) {
-                    let collected: Option<Result<(), RequestError>> = try_collect_h2_body_fast(
-                        conn_shared,
+                    let collected: Option<Result<(), RequestError>> = try_collect_h2_body_fast_mut(
+                        owner_guard.get_mut(),
                         body_sid,
                         &shared.request_config,
                         body_meta.declared_content_length,
@@ -1815,6 +1815,55 @@ pub(crate) fn drain_h2_body_bytes(
     Ok(())
 }
 
+/// Attempts to collect an already-complete HTTP/2 request body synchronously using an already-exclusive guard.
+///
+/// # Arguments
+///
+/// - `&mut H2ConnShared` - Exclusive mutable shared HTTP/2 connection state.
+/// - `u32` - HTTP/2 stream identifier.
+/// - `&RequestConfig` - Parsing limits to enforce.
+/// - `Option<usize>` - Declared `content-length`, if present.
+/// - `bool` - Whether `100 Continue` was requested.
+/// - `&mut Vec<u8>` - Destination request body buffer.
+///
+/// # Returns
+///
+/// - `Option<Result<(), RequestError>>` - Completed result, or `None` to fall back to async waiting.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn try_collect_h2_body_fast_mut(
+    guard: &mut H2ConnShared,
+    stream_id: u32,
+    request_config: &RequestConfig,
+    declared: Option<usize>,
+    expect_continue: bool,
+    body: &mut Vec<u8>,
+) -> Option<Result<(), RequestError>> {
+    if expect_continue {
+        return None;
+    }
+    let max_body_size: usize = request_config.get_max_body_size();
+    let Some(pos) = guard
+        .recv_streams
+        .iter()
+        .position(|entry: &H2RecvStreamEntry| entry.stream_id == stream_id)
+    else {
+        return Some(check_h2_declared_length(declared, body.len()));
+    };
+    if !guard.recv_streams[pos].end_stream && !guard.recv_streams[pos].reset {
+        return None;
+    }
+    let mut entry: H2RecvStreamEntry = guard.recv_streams.swap_remove(pos);
+    let res: Result<(), RequestError> = if entry.reset && !entry.end_stream {
+        Err(RequestError::Request(H2_STREAM_RESET_BY_PEER.to_owned()))
+    } else {
+        drain_h2_body_bytes(max_body_size, declared, body, &mut entry.body)
+            .and_then(|()| check_h2_declared_length(declared, body.len()))
+    };
+    guard.return_body_buf(entry.body);
+    Some(res)
+}
+
 /// Attempts to collect an already-complete HTTP/2 request body synchronously without async timer setup.
 ///
 /// # Arguments
@@ -1841,27 +1890,15 @@ pub(crate) fn try_collect_h2_body_fast(
     if expect_continue {
         return None;
     }
-    let max_body_size: usize = request_config.get_max_body_size();
     let mut guard: H2ConnLockGuard<'_> = conn.lock();
-    let Some(pos) = guard
-        .recv_streams
-        .iter()
-        .position(|entry: &H2RecvStreamEntry| entry.stream_id == stream_id)
-    else {
-        return Some(check_h2_declared_length(declared, body.len()));
-    };
-    if !guard.recv_streams[pos].end_stream && !guard.recv_streams[pos].reset {
-        return None;
-    }
-    let mut entry: H2RecvStreamEntry = guard.recv_streams.swap_remove(pos);
-    let res: Result<(), RequestError> = if entry.reset && !entry.end_stream {
-        Err(RequestError::Request(H2_STREAM_RESET_BY_PEER.to_owned()))
-    } else {
-        drain_h2_body_bytes(max_body_size, declared, body, &mut entry.body)
-            .and_then(|()| check_h2_declared_length(declared, body.len()))
-    };
-    guard.return_body_buf(entry.body);
-    Some(res)
+    try_collect_h2_body_fast_mut(
+        &mut guard,
+        stream_id,
+        request_config,
+        declared,
+        expect_continue,
+        body,
+    )
 }
 
 /// Collects a streaming HTTP/2 request body into `body` with optional `100 Continue` and read timeout.

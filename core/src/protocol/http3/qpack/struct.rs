@@ -1,3 +1,27 @@
+use super::*;
+
+/// Single direct-mapped cached RFC 7541 Huffman decode entry on an HTTP/3 connection slot.
+#[derive(Clone, Copy)]
+pub(crate) struct H3HuffmanCacheEntry {
+    /// Raw Huffman-encoded wire bytes (`0..raw_len`).
+    pub(crate) raw: [u8; H3_HUFFMAN_CACHE_RAW_CAP],
+    /// Validated UTF-8 decoded bytes (`0..dec_len`).
+    pub(crate) dec: [u8; H3_HUFFMAN_CACHE_DEC_CAP],
+    /// Length of the cached raw Huffman slice (`0` when slot is empty).
+    pub(crate) raw_len: u8,
+    /// Length of the cached decoded UTF-8 slice.
+    pub(crate) dec_len: u8,
+    /// Whether `dec[..dec_len]` was also validated as a lowercase HTTP/3 header name token.
+    pub(crate) is_lower_name: bool,
+}
+
+/// Connection-local direct-mapped cache avoiding repeated Huffman decoding and header validation
+/// when QPACK dynamic tables are disabled (`SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`).
+pub(crate) struct H3HuffmanCache {
+    /// Fixed direct-mapped entry table indexed by a fast wire-byte hash.
+    pub(crate) entries: [H3HuffmanCacheEntry; H3_HUFFMAN_CACHE_SLOTS],
+}
+
 /// Metadata extracted while decoding an HTTP/3 request HEADERS frame in place.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct H3DecodedRequestMeta {

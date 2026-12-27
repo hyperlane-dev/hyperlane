@@ -124,6 +124,7 @@ pub(super) fn recycle_h3_slot(slot: Box<H3ReusableSlot>) {
         read_timer: _,
         last_valid_authority: _,
         last_authority_raw: _,
+        huffman_cache: _,
         wire_slab: _,
     } = *slot;
     return_pooled_context(ctx);
@@ -215,6 +216,7 @@ pub(super) fn take_h3_slot(
             read_timer: None,
             last_valid_authority: String::new(),
             last_authority_raw: StackBuf::new(),
+            huffman_cache: new_h3_huffman_cache(),
             wire_slab: BytesMut::new(),
         })
     });
@@ -739,6 +741,7 @@ pub(crate) async fn serve_h3_connection(
                                 recycled_headers,
                                 last_valid_authority,
                                 last_authority_raw,
+                                huffman_cache,
                                 ..
                             } = &mut *req_slot;
                             poll_read_h3_head_fast_step_chunks(
@@ -748,7 +751,7 @@ pub(crate) async fn serve_h3_connection(
                                 &shared.request_config,
                                 (ctx.get_mut_request(), target, recycled_headers),
                                 (huffman_name, huffman_val),
-                                (last_valid_authority, last_authority_raw),
+                                (last_valid_authority, last_authority_raw, huffman_cache),
                             )
                         };
                         match fast_step {
@@ -1606,7 +1609,7 @@ fn try_parse_h3_inline_data(
 /// - `&RequestConfig` - Request size and header limits.
 /// - `H3DecodeDest<'_>` - Destination request, target scratch string, and header recycle pool.
 /// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
-/// - `(&mut String, &mut StackBuf<u8, 64>)` - Connection-local cached last validated `:authority` string and raw QPACK wire bytes.
+/// - `(&mut String, &mut StackBuf<u8, 64>, &mut H3HuffmanCache)` - Connection-local cached last validated `:authority` string, raw QPACK wire bytes, and Huffman decode cache.
 ///
 /// # Returns
 ///
@@ -1620,7 +1623,7 @@ fn decode_h3_head_from_chunks(
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
-    auth_cache: (&mut String, &mut StackBuf<u8, 64>),
+    auth_cache: (&mut String, &mut StackBuf<u8, 64>, &mut H3HuffmanCache),
 ) -> Poll<H3FastReadResult> {
     let (read_buf, read_pos): (&mut Option<Vec<u8>>, &mut usize) = read_state;
     let (request, target, local_pool): (
@@ -1629,8 +1632,11 @@ fn decode_h3_head_from_chunks(
         &mut Vec<(String, VecDeque<String>)>,
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
-    let (last_valid_authority, last_authority_raw): (&mut String, &mut StackBuf<u8, 64>) =
-        auth_cache;
+    let (last_valid_authority, last_authority_raw, huffman_cache): (
+        &mut String,
+        &mut StackBuf<u8, 64>,
+        &mut H3HuffmanCache,
+    ) = auth_cache;
     let max_body_size: usize = config.get_max_body_size();
     let chunk_count: usize = chunks.len();
     if chunk_count == 0 {
@@ -1652,13 +1658,14 @@ fn decode_h3_head_from_chunks(
         let single_complete: bool = chunk_count == 1 && frame_end <= first_bytes.len();
         let two_chunk_head: bool = chunk_count == 2 && frame_end == first_bytes.len();
         if single_complete || two_chunk_head {
-            let meta: H3DecodedRequestMeta = match decode_qpack_request_cached_raw(
+            let meta: H3DecodedRequestMeta = match decode_qpack_request_cached_full(
                 &first_bytes[header_start..frame_end],
                 config,
                 (request, target, local_pool),
                 (huffman_name, huffman_val),
                 last_valid_authority,
                 last_authority_raw,
+                huffman_cache,
             ) {
                 Ok(meta) => meta,
                 Err(error) => return Poll::Ready(Err(error)),
@@ -1704,7 +1711,7 @@ fn decode_h3_head_from_chunks(
 /// - `&RequestConfig` - Request size and header limits.
 /// - `H3DecodeDest<'_>` - Destination request, target scratch string, and header recycle pool.
 /// - `(&mut Vec<u8>, &mut Vec<u8>)` - Reusable QPACK Huffman name and value scratch buffers.
-/// - `(&mut String, &mut StackBuf<u8, 64>)` - Connection-local cached last validated `:authority` string and raw QPACK wire bytes.
+/// - `(&mut String, &mut StackBuf<u8, 64>, &mut H3HuffmanCache)` - Connection-local cached last validated `:authority` string, raw QPACK wire bytes, and Huffman decode cache.
 ///
 /// # Returns
 ///
@@ -1718,7 +1725,7 @@ fn poll_read_h3_head_fast_step_chunks(
     config: &RequestConfig,
     dest: H3DecodeDest<'_>,
     huffman_scratch: (&mut Vec<u8>, &mut Vec<u8>),
-    auth_cache: (&mut String, &mut StackBuf<u8, 64>),
+    auth_cache: (&mut String, &mut StackBuf<u8, 64>, &mut H3HuffmanCache),
 ) -> Poll<H3FastReadResult> {
     let (chunk_count, fin_seen): (usize, bool) = match chunks_res {
         Poll::Ready(Ok(pair)) => pair,
@@ -1776,6 +1783,7 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
     ) = dest;
     let (huffman_name, huffman_val): (&mut Vec<u8>, &mut Vec<u8>) = huffman_scratch;
     let mut last_authority_raw: StackBuf<u8, 64> = StackBuf::new();
+    let mut huffman_cache: H3HuffmanCache = new_h3_huffman_cache();
     let fast_outcome: Option<Option<(H3DecodedRequestMeta, bool)>> =
         poll_fn(|cx: &mut task::Context<'_>| -> Poll<H3FastReadResult> {
             let mut chunks: [Bytes; 3] = [Bytes::new(), Bytes::new(), Bytes::new()];
@@ -1788,7 +1796,11 @@ pub(super) async fn read_h3_request_headers_fast_with_scratch(
                 config,
                 (request, target, local_pool),
                 (huffman_name, huffman_val),
-                (last_valid_authority, &mut last_authority_raw),
+                (
+                    last_valid_authority,
+                    &mut last_authority_raw,
+                    &mut huffman_cache,
+                ),
             )
         })
         .await?;
@@ -1874,6 +1886,7 @@ pub(crate) async fn h3_request_task_with_slot(
             recycled_headers,
             last_valid_authority,
             last_authority_raw,
+            huffman_cache,
             ..
         } = &mut *slot;
         poll_fn(|cx: &mut task::Context<'_>| {
@@ -1887,7 +1900,7 @@ pub(crate) async fn h3_request_task_with_slot(
                 &request_config,
                 (ctx.get_mut_request(), target, recycled_headers),
                 (huffman_name, huffman_val),
-                (last_valid_authority, last_authority_raw),
+                (last_valid_authority, last_authority_raw, huffman_cache),
             ) {
                 Poll::Ready(Ok(Some(done))) => Poll::Ready(Some(Ok(done))),
                 Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error))),

@@ -14,7 +14,6 @@ impl H2ConnCell {
     pub(crate) fn new(shared: H2ConnShared) -> Self {
         Self {
             owner_thread: AtomicUsize::new(0),
-            borrowed: UnsafeCell::new(false),
             inner: UnsafeCell::new(shared),
         }
     }
@@ -73,11 +72,7 @@ impl H2ConnCell {
     /// - `H2ConnLockGuard<'_>` - Mutable guard over the underlying [`H2ConnShared`].
     #[inline(always)]
     pub(crate) fn lock(&self) -> H2ConnLockGuard<'_> {
-        let Self {
-            owner_thread,
-            borrowed,
-            ..
-        } = self;
+        let Self { owner_thread, .. } = self;
         let tid: usize = current_h2_thread_tag();
         let acquired_owner: bool = if owner_thread.load(sync::atomic::Ordering::Relaxed) == tid {
             false
@@ -85,11 +80,6 @@ impl H2ConnCell {
             self.acquire_owner_slow(tid);
             true
         };
-        // SAFETY: `owner_thread == tid` guarantees exclusive access by this thread; no nested
-        // guards are held across polls or user callbacks.
-        unsafe {
-            *borrowed.get() = true;
-        }
         H2ConnLockGuard {
             cell: self,
             acquired_owner,
@@ -171,10 +161,6 @@ impl Drop for H2ConnLockGuard<'_> {
             cell,
             acquired_owner,
         } = self;
-        // SAFETY: This thread exclusively owns `owner_thread`.
-        unsafe {
-            *cell.borrowed.get() = false;
-        }
         if *acquired_owner {
             cell.owner_thread.store(0, sync::atomic::Ordering::Release);
         }

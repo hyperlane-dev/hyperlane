@@ -15,6 +15,9 @@ pub(super) fn classify_hpack_header_name(name: &str) -> u8 {
         if name == HPACK_PSEUDO_AUTHORITY {
             return HPACK_TAG_AUTHORITY;
         }
+        if name == HPACK_PSEUDO_PATH {
+            return HPACK_TAG_PATH;
+        }
         return HPACK_TAG_SPECIAL;
     }
     let is_special: bool = match name.len() {
@@ -419,6 +422,12 @@ pub(crate) fn decode_hpack_request(
     };
     while pos < payload.len() {
         let first: u8 = payload[pos];
+        if first == HPACK_IDX_PATH_ROOT {
+            allow_size_update = false;
+            pos += 1;
+            acc.ingest_root_path();
+            continue;
+        }
         if (first & 0x80) != 0 && first < 0xFF {
             allow_size_update = false;
             pos += 1;

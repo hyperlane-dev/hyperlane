@@ -1141,4 +1141,12 @@ async fn test_h3_proto_endpoint_live_edge_cases() {
     sleep(Duration::from_millis(30)).await;
     let _: Result<(), _> = unspec_tx.send(());
     unspec_task.await.unwrap();
+    let mut single_buf: BytesMut = BytesMut::from(&b"hello"[..]);
+    let whole: BytesMut = take_udp_datagram_chunk(&mut single_buf, 16);
+    assert_eq!(whole.as_ref(), b"hello");
+    assert!(single_buf.is_empty());
+    let mut multi_buf: BytesMut = BytesMut::from(&b"abcdef"[..]);
+    let first_half: BytesMut = take_udp_datagram_chunk(&mut multi_buf, 3);
+    assert_eq!(first_half.as_ref(), b"abc");
+    assert_eq!(multi_buf.as_ref(), b"def");
 }

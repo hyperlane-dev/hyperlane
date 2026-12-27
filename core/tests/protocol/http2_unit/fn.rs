@@ -1679,6 +1679,10 @@ async fn h2_engine_handshake_frames_and_body_collection_full_coverage() {
     );
     assert!(try_collect_h2_body_fast(&sh, 99, &cfg, None, true, &mut body).is_none());
     {
+        let mut g_ec: H2ConnLockGuard<'_> = sh.lock();
+        assert!(try_collect_h2_body_fast_mut(&mut g_ec, 99, &cfg, None, true, &mut body).is_none());
+    }
+    {
         let mut g: H2ConnLockGuard<'_> = sh.lock();
         g.recv_streams.clear();
         g.recv_streams.push(H2RecvStreamEntry {
@@ -3056,6 +3060,111 @@ fn hpack_indexed_fast_loop_and_cached_authority_host_paths() {
     assert!(
         decode_hpack_request(
             &changed_auth_blk,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_err()
+    );
+    target.clear();
+    target.push_str("/stale");
+    let root_after_stale: Vec<u8> = vec![0x87, 0x82, 0x84];
+    assert!(
+        decode_hpack_request(
+            &root_after_stale,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_ok()
+    );
+    assert_eq!(target, "/");
+    let root_same_target: Vec<u8> = vec![0x87, 0x82, 0x84];
+    assert!(
+        decode_hpack_request(
+            &root_same_target,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_ok()
+    );
+    let root_dup_path: Vec<u8> = vec![0x87, 0x82, 0x84, 0x84];
+    assert!(
+        decode_hpack_request(
+            &root_dup_path,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_err()
+    );
+    let mut root_after_regular: Vec<u8> = vec![0x87, 0x82];
+    encode_hpack_lit_raw(&mut root_after_regular, "x-reg", "1", false);
+    root_after_regular.push(0x84);
+    assert!(
+        decode_hpack_request(
+            &root_after_regular,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_err()
+    );
+    let mut root_after_err: Vec<u8> = vec![0x87, 0x82];
+    encode_hpack_lit_raw(&mut root_after_err, ":bad", "1", false);
+    root_after_err.push(0x84);
+    assert!(
+        decode_hpack_request(
+            &root_after_err,
+            &cfg,
+            65_536,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_err()
+    );
+    let root_too_large: Vec<u8> = vec![0x87, 0x82, 0x84];
+    assert!(
+        decode_hpack_request(
+            &root_too_large,
+            &cfg,
+            100,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_err()
+    );
+    let root_too_large_twice: Vec<u8> = vec![0x87, 0x82, 0x84, 0x84];
+    assert!(
+        decode_hpack_request(
+            &root_too_large_twice,
+            &cfg,
+            100,
+            &mut tbl,
+            (&mut req, &mut target, &mut pool),
+            &mut last_auth,
+        )
+        .is_err()
+    );
+    let mut method_after_regular: Vec<u8> = vec![0x87, 0x84];
+    encode_hpack_lit_raw(&mut method_after_regular, "x-reg", "1", false);
+    method_after_regular.push(0x82);
+    assert!(
+        decode_hpack_request(
+            &method_after_regular,
             &cfg,
             65_536,
             &mut tbl,

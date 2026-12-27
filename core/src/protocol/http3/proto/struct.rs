@@ -18,8 +18,6 @@ pub(crate) struct H3ConnInner {
     pub(crate) closed: bool,
     /// Whether outbound frames were queued and need `poll_transmit`.
     pub(crate) dirty_transmit: bool,
-    /// Whether unidirectional stream events arrived and require polling.
-    pub(crate) uni_ready: bool,
 }
 
 /// Lock-free single-task owner cell protecting [`H3ConnInner`] with zero atomic RMWs
@@ -27,6 +25,8 @@ pub(crate) struct H3ConnInner {
 pub(crate) struct H3ConnCell {
     /// Non-zero per-thread tag of the exclusive owner, or `0` when unowned.
     pub(super) owner_thread: AtomicUsize,
+    /// Lock-free notification flag set when peer unidirectional stream events arrive.
+    pub(crate) uni_ready: AtomicBool,
     /// Protected QUIC connection protocol state.
     pub(super) inner: UnsafeCell<H3ConnInner>,
 }
@@ -211,6 +211,8 @@ pub(crate) struct H3EndpointInboxState {
 
 /// Thread-safe handle to the endpoint's reusable event inbox.
 pub(crate) struct H3EndpointInbox {
+    /// Fast atomic flag indicating whether any endpoint events are queued.
+    pub(crate) has_events: AtomicBool,
     /// Protected endpoint event queue and waker.
     pub(crate) state: Mutex<H3EndpointInboxState>,
 }

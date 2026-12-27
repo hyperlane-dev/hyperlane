@@ -1811,4 +1811,169 @@ fn qpack_static_root_path_and_cached_authority_fast_paths() {
         )
         .is_err()
     );
+    let mut huf_cache: H3HuffmanCache = new_h3_huffman_cache();
+    let mut last_auth_raw: StackBuf<u8, 64> = StackBuf::new();
+    let push_qpack_lit: fn(&mut Vec<u8>, &[u8], bool, &[u8], bool) =
+        |out: &mut Vec<u8>, name: &[u8], name_huf: bool, val: &[u8], val_huf: bool| {
+            let nbytes: Vec<u8> = if name_huf {
+                encode_huffman_bits(name)
+            } else {
+                name.to_vec()
+            };
+            let vbytes: Vec<u8> = if val_huf {
+                encode_huffman_bits(val)
+            } else {
+                val.to_vec()
+            };
+            let nfirst: u8 = if name_huf { 0x28 } else { 0x20 };
+            encode_prefix_int(nfirst, 3, nbytes.len() as u64, out);
+            out.extend_from_slice(&nbytes);
+            let vfirst: u8 = if val_huf { 0x80 } else { 0x00 };
+            encode_prefix_int(vfirst, 7, vbytes.len() as u64, out);
+            out.extend_from_slice(&vbytes);
+        };
+    let mut blk_huf_hits: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's',
+        b't',
+    ];
+    push_qpack_lit(&mut blk_huf_hits, b"x-cache-hit", true, b"val-hit", true);
+    push_qpack_lit(&mut blk_huf_hits, b"x-empty-val", false, b"", true);
+    let long_dec_49_val: Vec<u8> = vec![b'0'; 49];
+    push_qpack_lit(
+        &mut blk_huf_hits,
+        b"x-49-val",
+        false,
+        &long_dec_49_val,
+        true,
+    );
+    let long_dec_49_name: Vec<u8> = vec![b'a'; 49];
+    push_qpack_lit(&mut blk_huf_hits, &long_dec_49_name, true, b"ok", false);
+    let long_raw_40_val: Vec<u8> = vec![b'z'; 45];
+    push_qpack_lit(&mut blk_huf_hits, b"x-raw40", false, &long_raw_40_val, true);
+    let long_raw_40_name: Vec<u8> = vec![b'z'; 45];
+    push_qpack_lit(&mut blk_huf_hits, &long_raw_40_name, true, b"ok", false);
+    let huge_huf_135_val: Vec<u8> = vec![b'z'; 160];
+    push_qpack_lit(
+        &mut blk_huf_hits,
+        b"x-huge-huf",
+        false,
+        &huge_huf_135_val,
+        true,
+    );
+    for _ in 0..2 {
+        assert!(
+            decode_qpack_request_cached_full(
+                &blk_huf_hits,
+                &cfg,
+                (&mut req, &mut target, &mut pool),
+                (&mut hn, &mut hv),
+                &mut cached_auth,
+                &mut last_auth_raw,
+                &mut huf_cache,
+            )
+            .is_ok()
+        );
+    }
+    let mut blk_empty_huf_name: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    push_qpack_lit(&mut blk_empty_huf_name, b"", true, b"v", false);
+    assert!(
+        decode_qpack_request_cached_full(
+            &blk_empty_huf_name,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut last_auth_raw,
+            &mut huf_cache,
+        )
+        .is_err()
+    );
+    let mut blk_huf_pseudo_short: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    push_qpack_lit(&mut blk_huf_pseudo_short, b":x", true, b"v", false);
+    assert!(
+        decode_qpack_request_cached_full(
+            &blk_huf_pseudo_short,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut last_auth_raw,
+            &mut huf_cache,
+        )
+        .is_err()
+    );
+    let mut blk_huf_pseudo_long: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    let mut long_pseudo_name: Vec<u8> = vec![b':'];
+    long_pseudo_name.extend_from_slice(&[b'z'; 45]);
+    push_qpack_lit(
+        &mut blk_huf_pseudo_long,
+        &long_pseudo_name,
+        true,
+        b"v",
+        false,
+    );
+    assert!(
+        decode_qpack_request_cached_full(
+            &blk_huf_pseudo_long,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut last_auth_raw,
+            &mut huf_cache,
+        )
+        .is_err()
+    );
+    let mut blk_plain_pseudo: Vec<u8> = vec![0x00, 0x00, 0xD1, 0xD7, 0xC1];
+    push_qpack_lit(&mut blk_plain_pseudo, b":x", false, b"v", false);
+    assert!(
+        decode_qpack_request_cached_full(
+            &blk_plain_pseudo,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut last_auth_raw,
+            &mut huf_cache,
+        )
+        .is_err()
+    );
+    let mut blk_huf_name_collision: Vec<u8> = vec![
+        0x00, 0x00, 0xD1, 0xD7, 0xC1, 0x50, 0x09, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's',
+        b't',
+    ];
+    push_qpack_lit(&mut blk_huf_name_collision, b"val-hit", true, b"x", false);
+    for idx in 0..20u8 {
+        let same_len_name: [u8; 5] = [b'x', b'-', b'0', b'0' + (idx / 10), b'0' + (idx % 10)];
+        push_qpack_lit(
+            &mut blk_huf_name_collision,
+            &same_len_name,
+            true,
+            b"1",
+            false,
+        );
+    }
+    for idx in 0..20u8 {
+        let diff_len_name: String =
+            format!("x-diff-{idx}-{}", "0".repeat(usize::from(idx % 5) + 1));
+        push_qpack_lit(
+            &mut blk_huf_name_collision,
+            diff_len_name.as_bytes(),
+            true,
+            b"1",
+            false,
+        );
+    }
+    assert!(
+        decode_qpack_request_cached_full(
+            &blk_huf_name_collision,
+            &cfg,
+            (&mut req, &mut target, &mut pool),
+            (&mut hn, &mut hv),
+            &mut cached_auth,
+            &mut last_auth_raw,
+            &mut huf_cache,
+        )
+        .is_ok()
+    );
 }
