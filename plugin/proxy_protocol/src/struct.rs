@@ -236,6 +236,12 @@ pub struct ProxyProtocolPlugin {
     pub(crate) engine: Arc<ProxyProtocolEngine>,
 }
 
+/// Keep-alive reusable attribute slot staging a synchronous proxy-protocol rejection kind.
+pub(crate) struct PendingProxyRejectSlot {
+    /// Atomic rejection kind (`0` = none, `1` = malformed, `2` = untrusted).
+    pub(crate) kind: AtomicU8,
+}
+
 /// Opt-in [`ServerHook`] automatically registered at request middleware priority `-128`.
 #[derive(Clone, Copy, Debug, Default)]
 #[hyperlane::request_middleware(-128)]

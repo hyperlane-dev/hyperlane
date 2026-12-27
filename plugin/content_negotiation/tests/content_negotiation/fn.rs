@@ -1202,3 +1202,256 @@ fn wave9_fast_path_and_branch_coverage() {
         Ok(Some((1, 900)))
     );
 }
+
+#[test]
+fn test_content_negotiation_wave20_full_coverage() {
+    assert_eq!(parse_qvalue(b"0x5"), None);
+    assert_eq!(parse_qvalue(b"0.x"), None);
+    assert_eq!(parse_qvalue(b"0x55"), None);
+    assert_eq!(parse_qvalue(b"0.x5"), None);
+    assert_eq!(parse_qvalue(b"0.5x"), None);
+    assert_eq!(parse_qvalue(b"0x555"), None);
+    assert_eq!(parse_qvalue(b"0.x55"), None);
+    assert_eq!(parse_qvalue(b"0.5x5"), None);
+    assert_eq!(parse_qvalue(b"0.55x"), None);
+    assert_eq!(parse_qvalue(b"0.125"), Some(125));
+    let mut big_req: Request = Request::default();
+    for idx in 0usize..24usize {
+        let _: Option<VecDeque<String>> = big_req
+            .get_mut_headers()
+            .insert(format!("x-extra-{idx}"), VecDeque::from(["v".to_owned()]));
+    }
+    let _: Option<VecDeque<String>> = big_req.get_mut_headers().insert(
+        ACCEPT.to_owned(),
+        VecDeque::from(["application/json".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_req.get_mut_headers().insert(
+        ACCEPT_LANGUAGE.to_owned(),
+        VecDeque::from(["en-US".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_req.get_mut_headers().insert(
+        ACCEPT_ENCODING.to_owned(),
+        VecDeque::from(["gzip".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = big_req.get_mut_headers().insert(
+        ACCEPT_CHARSET.to_owned(),
+        VecDeque::from(["utf-8".to_owned()]),
+    );
+    let all_mask: u8 = VARY_BIT_ACCEPT
+        + VARY_BIT_ACCEPT_LANGUAGE
+        + VARY_BIT_ACCEPT_ENCODING
+        + VARY_BIT_ACCEPT_CHARSET;
+    let scanned_all: ScannedNegHeaders<'_> = scan_neg_headers(&big_req, all_mask);
+    assert_eq!(scanned_all.accept, Some("application/json"));
+    assert_eq!(scanned_all.accept_language, Some("en-US"));
+    assert_eq!(scanned_all.accept_encoding, Some("gzip"));
+    assert_eq!(scanned_all.accept_charset, Some("utf-8"));
+    let scanned_none: ScannedNegHeaders<'_> = scan_neg_headers(&big_req, 0);
+    assert!(scanned_none.accept.is_none());
+    let mut small_req: Request = Request::default();
+    let _: Option<VecDeque<String>> = small_req
+        .get_mut_headers()
+        .insert(ACCEPT.to_owned(), VecDeque::from(["text/html".to_owned()]));
+    let _: Option<VecDeque<String>> = small_req.get_mut_headers().insert(
+        ACCEPT_CHARSET.to_owned(),
+        VecDeque::from(["utf-8".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = small_req.get_mut_headers().insert(
+        ACCEPT_LANGUAGE.to_owned(),
+        VecDeque::from(["en".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = small_req.get_mut_headers().insert(
+        ACCEPT_ENCODING.to_owned(),
+        VecDeque::from(["br".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = small_req.get_mut_headers().insert(
+        "x-15-chars-head".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = small_req.get_mut_headers().insert(
+        "x-14-chars-hdr".to_owned(),
+        VecDeque::from(["v".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = small_req
+        .get_mut_headers()
+        .insert("x-6chr".to_owned(), VecDeque::from(["v".to_owned()]));
+    let scanned_small_off: ScannedNegHeaders<'_> = scan_neg_headers(&small_req, 0);
+    assert!(scanned_small_off.accept.is_none());
+    let scanned_small_cs: ScannedNegHeaders<'_> = scan_neg_headers(
+        &small_req,
+        VARY_BIT_ACCEPT_CHARSET + VARY_BIT_ACCEPT_LANGUAGE,
+    );
+    assert!(scanned_small_cs.accept_charset.is_some());
+    assert!(scanned_small_cs.accept_encoding.is_none());
+    let scanned_small_ae: ScannedNegHeaders<'_> =
+        scan_neg_headers(&small_req, VARY_BIT_ACCEPT + VARY_BIT_ACCEPT_ENCODING);
+    assert!(scanned_small_ae.accept.is_some());
+    assert!(scanned_small_ae.accept_encoding.is_some());
+    let mut small_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    let _: Option<ArcAnySendSync> = small_attrs.insert("other".to_owned(), Arc::new(1u8));
+    assert!(find_attr_ref(&small_attrs, "miss").is_none());
+    assert!(find_attr_slot_mut(&mut small_attrs, "miss").is_none());
+    assert_eq!(trim_ows(b"abc "), b"abc");
+    let multi_dim_eng: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default().with_default_profile(
+            NegotiationProfile::for_path("/")
+                .with_media_types(["application/json", "text/html"])
+                .with_languages(["en-US", "fr-FR"])
+                .with_encodings(["gzip", "br"])
+                .with_charsets(["utf-8", "iso-8859-1"]),
+        ),
+    )
+    .unwrap();
+    let mut ctx_multi: Context = make_ctx(Method::Get, "/m", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_multi, ACCEPT, "text/html;q=0.8");
+    set_req_header(&mut ctx_multi, ACCEPT_LANGUAGE, "fr-FR");
+    set_req_header(&mut ctx_multi, ACCEPT_ENCODING, "br");
+    set_req_header(&mut ctx_multi, ACCEPT_CHARSET, "iso-8859-1");
+    assert_eq!(
+        multi_dim_eng.evaluate_context(&mut ctx_multi),
+        Ok(Status::Continue)
+    );
+    let shared_multi: ArcAnySendSync =
+        find_attr_ref(ctx_multi.get_attributes(), NEGOTIATION_ATTR_MAP_KEY)
+            .unwrap()
+            .clone();
+    assert_eq!(
+        multi_dim_eng.evaluate_context(&mut ctx_multi),
+        Ok(Status::Continue)
+    );
+    drop(shared_multi);
+    let _: Option<ArcAnySendSync> = ctx_multi
+        .get_mut_attributes()
+        .insert(NEGOTIATION_ATTR_MAP_KEY.to_owned(), Arc::new(1u8));
+    assert_eq!(
+        multi_dim_eng.evaluate_context(&mut ctx_multi),
+        Ok(Status::Continue)
+    );
+    let small_exact_eng: ContentNegotiationEngine = ContentNegotiationEngine::compile(
+        ContentNegotiationConfig::default()
+            .with_exact_profile(
+                NegotiationProfile::for_path("/").with_media_types(["application/json"]),
+            )
+            .with_exact_profile(
+                NegotiationProfile::for_path("/item").with_media_types(["application/json"]),
+            ),
+    )
+    .unwrap();
+    let mut ctx_star: Context = make_ctx(Method::Get, "/", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_star, ACCEPT, "*");
+    assert_eq!(
+        small_exact_eng.evaluate_context(&mut ctx_star),
+        Ok(Status::Continue)
+    );
+    let mut ctx_small_miss: Context = make_ctx(Method::Get, "/ixxx", HttpVersion::Http1_1);
+    assert_eq!(
+        small_exact_eng.evaluate_context(&mut ctx_small_miss),
+        Ok(Status::Continue)
+    );
+    let mut large_attrs: HashMap<String, ArcAnySendSync> = HashMap::with_capacity(32);
+    let _: Option<ArcAnySendSync> = large_attrs.insert("k".to_owned(), Arc::new(1u8));
+    assert!(find_attr_ref(&large_attrs, "k").is_some());
+    assert!(find_attr_ref(&large_attrs, "miss").is_none());
+    assert!(find_attr_slot_mut(&mut large_attrs, "k").is_some());
+    assert!(find_attr_slot_mut(&mut large_attrs, "miss").is_none());
+    let mut empty_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    assert!(find_attr_ref(&empty_attrs, "k").is_none());
+    assert!(find_attr_slot_mut(&mut empty_attrs, "k").is_none());
+    let mut opt_s: Option<String> = Some("same".to_owned());
+    assign_opt_str(&mut opt_s, Some("same"));
+    assert_eq!(opt_s.as_deref(), Some("same"));
+    assign_opt_str(&mut opt_s, Some("diff"));
+    assert_eq!(opt_s.as_deref(), Some("diff"));
+    assign_opt_str(&mut opt_s, None);
+    assert!(opt_s.is_none());
+    assign_opt_str(&mut opt_s, Some("fresh"));
+    assert_eq!(opt_s.as_deref(), Some("fresh"));
+    let mut large_exact_cfg: ContentNegotiationConfig = ContentNegotiationConfig::default();
+    for idx in 0usize..10usize {
+        large_exact_cfg = large_exact_cfg.with_exact_profile(
+            NegotiationProfile::for_path(format!("/route-{idx}"))
+                .with_media_types(["application/json", "text/html"]),
+        );
+    }
+    large_exact_cfg = large_exact_cfg.with_exact_profile(
+        NegotiationProfile::for_path("/").with_media_types(["application/json"]),
+    );
+    let large_exact_eng: ContentNegotiationEngine =
+        ContentNegotiationEngine::compile(large_exact_cfg).unwrap();
+    let mut ctx_r5: Context = make_ctx(Method::Get, "/route-5", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_r5, ACCEPT, "Application/JSON");
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_r5),
+        Ok(Status::Continue)
+    );
+    let shared_res: ArcAnySendSync =
+        find_attr_ref(ctx_r5.get_attributes(), NEGOTIATION_ATTR_MAP_KEY)
+            .unwrap()
+            .clone();
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_r5),
+        Ok(Status::Continue)
+    );
+    drop(shared_res);
+    let mut ctx_miss: Context = make_ctx(Method::Get, "/route-x", HttpVersion::Http1_1);
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_miss),
+        Ok(Status::Continue)
+    );
+    let mut ctx_long_miss: Context =
+        make_ctx(Method::Get, "/very-long-non-matching", HttpVersion::Http1_1);
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_long_miss),
+        Ok(Status::Continue)
+    );
+    let mut ctx_mask_miss: Context = make_ctx(Method::Get, "/zoute-5", HttpVersion::Http1_1);
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_mask_miss),
+        Ok(Status::Continue)
+    );
+    let mut ctx_wild_q: Context = make_ctx(Method::Get, "/route-5", HttpVersion::Http1_1);
+    set_req_header(
+        &mut ctx_wild_q,
+        ACCEPT,
+        "xxxx/html;q=0.4, text/xml;q=0.4, application/xml;q=0.3, */*;q=0.2, */*;q=0.8, */*;q=0.1, Text/HTML;q=0.5, text/html;q=0.9, text/*;q=0.2, App/json;q=0.3, Application/xml;q=0.3",
+    );
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_wild_q),
+        Ok(Status::Continue)
+    );
+    let mut ctx_slash: Context = make_ctx(Method::Get, "/", HttpVersion::Http1_1);
+    set_req_header(
+        &mut ctx_slash,
+        ACCEPT,
+        "text/plain;q=0.5, Application/JSON;q=0.9",
+    );
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_slash),
+        Ok(Status::Continue)
+    );
+    let mut ctx_wild: Context = make_ctx(Method::Get, "/route-5", HttpVersion::Http1_1);
+    set_req_header(
+        &mut ctx_wild,
+        ACCEPT,
+        "APPLICATION/*;q=0.4, application/json;q=0.9, application/json;q=0.2",
+    );
+    assert_eq!(
+        large_exact_eng.evaluate_context(&mut ctx_wild),
+        Ok(Status::Continue)
+    );
+    let mut ctx_same_len_no_slash: Context =
+        make_ctx(Method::Get, "/route-5", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_same_len_no_slash, ACCEPT, "applicationXjson");
+    assert!(
+        large_exact_eng
+            .evaluate_context(&mut ctx_same_len_no_slash)
+            .is_err()
+    );
+    let mut ctx_diff_slash: Context = make_ctx(Method::Get, "/route-5", HttpVersion::Http1_1);
+    set_req_header(&mut ctx_diff_slash, ACCEPT, "application/xmlx");
+    assert!(
+        large_exact_eng
+            .evaluate_context(&mut ctx_diff_slash)
+            .is_err()
+    );
+}

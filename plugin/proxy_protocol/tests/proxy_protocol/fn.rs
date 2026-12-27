@@ -1195,3 +1195,72 @@ fn test_proxy_protocol_wave10_fast_parsers_and_simd_scan() {
         Some(PendingRejectKind::Untrusted)
     );
 }
+
+#[test]
+fn test_proxy_protocol_wave20_full_coverage() {
+    let payload: &[u8] = b"0123456789abcdef0123456789abcdef-tail";
+    let sw_crc: u32 = !crc32c_update_dispatch(!0u32, payload, false);
+    let hw_crc: u32 = !crc32c_update_dispatch(!0u32, payload, true);
+    assert_eq!(sw_crc, hw_crc);
+    assert_eq!(
+        crc32c_update_sw(!0u32, b"abc"),
+        crc32c_update_dispatch(!0u32, b"abc", false)
+    );
+    assert!(parse_ipv4_strict_bytes(b"1234567").is_none());
+    assert!(parse_ipv4_strict_bytes(b"123.123").is_none());
+    assert!(parse_ipv4_strict_bytes(b"1.12345").is_none());
+    assert!(parse_ipv4_strict_bytes(b"12.12.1").is_none());
+    assert!(parse_ipv4_strict_bytes(b"1.2.123").is_none());
+    assert!(parse_ipv4_strict_bytes(b"1.2.3.4x").is_none());
+    let mut p_idx: usize = 0;
+    assert!(parse_ipv4_at(b"1", &mut p_idx).is_none());
+    p_idx = 0;
+    assert!(parse_ipv4_at(b"1x", &mut p_idx).is_none());
+    p_idx = 0;
+    assert!(parse_ipv4_at(b"1.2", &mut p_idx).is_none());
+    p_idx = 0;
+    assert!(parse_ipv4_at(b"1.2x", &mut p_idx).is_none());
+    p_idx = 0;
+    assert!(parse_ipv4_at(b"1.2.3", &mut p_idx).is_none());
+    assert!(parse_ipv4_strict_bytes(b"1.2.3").is_none());
+    assert!(ProxyProtocolParser::parse_v1(b"PROXY TCP4 1.2.3.4\r\n").is_err());
+    assert!(ProxyProtocolParser::parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8\r\n").is_err());
+    assert!(ProxyProtocolParser::parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8 80\r\n").is_err());
+    assert!(ProxyProtocolParser::parse_v1(b"PROXY TCP4 1.2.3.4 5.6.7.8 80 443 extra\r\n").is_err());
+    assert!(ProxyProtocolParser::parse_v1(b"PROXY TCP4\r\n").is_err());
+    assert!(ProxyProtocolParser::parse_v1(b"PROXY TCP4X 1 2 3 4\r\n").is_err());
+    assert!(ProxyProtocolParser::parse_v1(b"PROXY TCP6 ::1 ::2 1 2 3 4\r\n").is_err());
+    let mut large_ctx: Context = Context::default();
+    for idx in 0usize..24usize {
+        large_ctx.set_attribute(format!("k{idx}"), idx);
+    }
+    assert!(ProxyProtocolPlugin::client_info_from_context(&large_ctx).is_none());
+    assert!(take_staged_reject(&mut large_ctx).is_none());
+    stage_reject(&mut large_ctx, PendingRejectKind::Malformed);
+    assert_eq!(
+        take_staged_reject(&mut large_ctx),
+        Some(PendingRejectKind::Malformed)
+    );
+    assert!(take_staged_reject(&mut large_ctx).is_none());
+    let mut wrong_type_ctx: Context = Context::default();
+    let _: Option<ArcAnySendSync> = wrong_type_ctx
+        .get_mut_attributes()
+        .insert(ATTR_PROXY_REJECT_PENDING.to_owned(), Arc::new(1u8));
+    stage_reject(&mut wrong_type_ctx, PendingRejectKind::Untrusted);
+    assert_eq!(
+        take_staged_reject(&mut wrong_type_ctx),
+        Some(PendingRejectKind::Untrusted)
+    );
+    let info: ProxyClientInfo = ProxyClientInfo {
+        client_ip: IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+        client_port: None,
+        peer_ip: None,
+        scheme: None,
+        authority: None,
+        source: ProxySource::Peer,
+        verified_by_trusted_proxy: false,
+    };
+    store_client_info(&mut large_ctx, info.clone());
+    store_client_info(&mut large_ctx, info);
+    assert!(ProxyProtocolPlugin::client_info_from_context(&large_ctx).is_some());
+}

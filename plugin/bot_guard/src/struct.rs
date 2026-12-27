@@ -157,10 +157,39 @@ pub(crate) struct UaDfa {
     pub(crate) class_map: [u8; 256],
     /// Pre-multiplied flat row-major transitions (`(class_code << 30) | (next_state * stride)`).
     pub(crate) transitions: Box<[u32]>,
-    /// Low-nibble 16-byte SIMD mask table for root-state skip prefiltering.
+    /// Low-nibble 16-byte SIMD mask table for 1-byte root-state skip prefiltering.
     pub(crate) root_start_lo: [u8; 16],
-    /// High-nibble 16-byte SIMD mask table for root-state skip prefiltering.
+    /// High-nibble 16-byte SIMD mask table for 1-byte root-state skip prefiltering.
     pub(crate) root_start_hi: [u8; 16],
+    /// Whether all compiled patterns are ASCII `>= 3` bytes enabling 3-byte 8-bucket Teddy SIMD skipping.
+    pub(crate) use_teddy3: bool,
+    /// 64-byte folded ASCII bucket mask for pattern byte 0 (`aarch64` `vqtbl4q_u8`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) teddy_t0: [u8; 64],
+    /// 64-byte folded ASCII bucket mask for pattern byte 1 (`aarch64` `vqtbl4q_u8`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) teddy_t1: [u8; 64],
+    /// 64-byte folded ASCII bucket mask for pattern byte 2 (`aarch64` `vqtbl4q_u8`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) teddy_t2: [u8; 64],
+    /// Low-nibble bucket mask for pattern byte 0 (`x86_64` SSSE3 `pshufb`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) teddy_lo0: [u8; 16],
+    /// High-nibble bucket mask for pattern byte 0 (`x86_64` SSSE3 `pshufb`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) teddy_hi0: [u8; 16],
+    /// Low-nibble bucket mask for pattern byte 1 (`x86_64` SSSE3 `pshufb`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) teddy_lo1: [u8; 16],
+    /// High-nibble bucket mask for pattern byte 1 (`x86_64` SSSE3 `pshufb`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) teddy_hi1: [u8; 16],
+    /// Low-nibble bucket mask for pattern byte 2 (`x86_64` SSSE3 `pshufb`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) teddy_lo2: [u8; 16],
+    /// High-nibble bucket mask for pattern byte 2 (`x86_64` SSSE3 `pshufb`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) teddy_hi2: [u8; 16],
 }
 
 /// Fixed-size behavioral rate-tracking entry stored inside one [`BotRateShard`].
@@ -269,24 +298,24 @@ pub(crate) struct BotGuardEngineInner {
     pub(crate) exempt_small: Box<[String]>,
     /// Optional `XxHash3_64` exact exempt path set when count exceeds [`EXEMPT_SET_THRESHOLD`].
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
-    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of exact exempt paths.
-    pub(crate) exempt_first_mask: u64,
+    /// 256-bit prefilter mask over byte 1 of exact exempt paths.
+    pub(crate) exempt_first_mask: [u64; 4],
     /// Minimum byte length among exact exempt paths.
     pub(crate) min_exempt_len: usize,
     /// Maximum byte length among exact exempt paths.
     pub(crate) max_exempt_len: usize,
     /// Segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
-    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root exempt prefixes.
-    pub(crate) exempt_prefix_mask: u64,
+    /// 256-bit prefilter mask over byte 1 of non-root exempt prefixes.
+    pub(crate) exempt_prefix_mask: [u64; 4],
     /// Whether a root `"/"` exempt prefix exists.
     pub(crate) has_root_exempt_prefix: bool,
     /// Minimum byte length among exempt prefixes.
     pub(crate) min_exempt_prefix_len: usize,
     /// Optional segment-bounded included path prefixes.
     pub(crate) include_prefixes: Box<[String]>,
-    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root included prefixes.
-    pub(crate) include_prefix_mask: u64,
+    /// 256-bit prefilter mask over byte 1 of non-root included prefixes.
+    pub(crate) include_prefix_mask: [u64; 4],
     /// Whether a root `"/"` included prefix exists.
     pub(crate) has_root_include_prefix: bool,
     /// Minimum byte length among included prefixes.
@@ -337,6 +366,12 @@ pub(crate) struct ScannedBotHeaders<'a> {
     pub(crate) has_accept: bool,
     /// Whether `Accept-Language` header is present with at least one value.
     pub(crate) has_accept_language: bool,
+    /// Whether `Sec-Fetch-Mode` or `Sec-Fetch-Site` was already observed during single-pass scan.
+    pub(crate) has_sec_fetch: bool,
+    /// Whether `Sec-CH-UA` was already observed during single-pass scan.
+    pub(crate) has_sec_ch_ua: bool,
+    /// Whether `Sec-*` headers were already captured during the single-pass scan.
+    pub(crate) scanned_sec_headers: bool,
     /// Borrowed first `X-Forwarded-For` value when proxy rate-key extraction is active.
     pub(crate) x_forwarded_for: Option<&'a str>,
     /// Borrowed first `X-Real-IP` value when proxy rate-key extraction is active.

@@ -154,7 +154,7 @@ pub(crate) fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(is_http_token_byte)
 }
 
-/// Validates that all bytes are printable ASCII (`0x20..=0x7E`) or HTAB (`0x09`) using 16-byte SIMD.
+/// Validates that all bytes are printable ASCII (`0x20..=0x7E`) or HTAB (`0x09`) using overlapping-tail 16-byte SIMD.
 ///
 /// # Arguments
 ///
@@ -163,51 +163,72 @@ pub(crate) fn is_valid_header_name(name: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` when free of control bytes, CR/LF, DEL, and non-ASCII octets.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_header_value_bytes(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
     let mut idx: usize = 0;
     #[cfg(target_arch = "aarch64")]
     {
         if len >= 16 {
-            // SAFETY: NEON is always available on aarch64 and `idx + 16 <= len`.
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: NEON is always available on aarch64 and every 16-byte load stays within `0..len`.
             unsafe {
                 let lo: uint8x16_t = vdupq_n_u8(0x20);
                 let hi: uint8x16_t = vdupq_n_u8(0x7E);
                 let tab: uint8x16_t = vdupq_n_u8(BYTE_TAB);
-                while idx + 16 <= len {
-                    let chunk: uint8x16_t = vld1q_u8(bytes.as_ptr().add(idx));
-                    let ge_lo: uint8x16_t = vcgeq_u8(chunk, lo);
-                    let le_hi: uint8x16_t = vcleq_u8(chunk, hi);
-                    let is_tab: uint8x16_t = vceqq_u8(chunk, tab);
-                    let in_range: uint8x16_t = vorrq_u8(vandq_u8(ge_lo, le_hi), is_tab);
+                while idx + 16 < len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let in_range: uint8x16_t = vorrq_u8(
+                        vandq_u8(vcgeq_u8(chunk, lo), vcleq_u8(chunk, hi)),
+                        vceqq_u8(chunk, tab),
+                    );
                     if vminvq_u8(in_range) == 0 {
                         return false;
                     }
                     idx += 16;
                 }
+                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let in_range: uint8x16_t = vorrq_u8(
+                    vandq_u8(vcgeq_u8(tail, lo), vcleq_u8(tail, hi)),
+                    vceqq_u8(tail, tab),
+                );
+                return vminvq_u8(in_range) != 0;
             }
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         if len >= 16 {
-            // SAFETY: SSE2 is baseline on x86_64 and `idx + 16 <= len`.
+            let ptr: *const u8 = bytes.as_ptr();
+            // SAFETY: SSE2 is baseline on x86_64 and every 16-byte load stays within `0..len`.
             unsafe {
                 let lo_minus: __m128i = _mm_set1_epi8(0x1F);
                 let hi_plus: __m128i = _mm_set1_epi8(0x7F);
                 let tab: __m128i = _mm_set1_epi8(BYTE_TAB as i8);
-                while idx + 16 <= len {
-                    let chunk: __m128i = _mm_loadu_si128(bytes.as_ptr().add(idx).cast::<__m128i>());
-                    let gt_lo: __m128i = _mm_cmpgt_epi8(chunk, lo_minus);
-                    let lt_hi: __m128i = _mm_cmplt_epi8(chunk, hi_plus);
-                    let is_tab: __m128i = _mm_cmpeq_epi8(chunk, tab);
-                    let valid: __m128i = _mm_or_si128(_mm_and_si128(gt_lo, lt_hi), is_tab);
+                while idx + 16 < len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let valid: __m128i = _mm_or_si128(
+                        _mm_and_si128(
+                            _mm_cmpgt_epi8(chunk, lo_minus),
+                            _mm_cmplt_epi8(chunk, hi_plus),
+                        ),
+                        _mm_cmpeq_epi8(chunk, tab),
+                    );
                     if _mm_movemask_epi8(valid) != 0xFFFF {
                         return false;
                     }
                     idx += 16;
                 }
+                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let valid: __m128i = _mm_or_si128(
+                    _mm_and_si128(
+                        _mm_cmpgt_epi8(tail, lo_minus),
+                        _mm_cmplt_epi8(tail, hi_plus),
+                    ),
+                    _mm_cmpeq_epi8(tail, tab),
+                );
+                return _mm_movemask_epi8(valid) == 0xFFFF;
             }
         }
     }
@@ -299,7 +320,56 @@ pub(crate) fn ipv6_mask(prefix_len: u8) -> u128 {
     }
 }
 
-/// Fast zero-allocation dotted-quad IPv4 parser (`a.b.c.d`, rejecting leading zeros and malformed octets).
+/// Parses one dotted-quad IPv4 octet starting at `idx`, updating `idx` past the digits.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Full IPv4 candidate bytes.
+/// - `&mut usize` - Current byte cursor.
+///
+/// # Returns
+///
+/// - `Option<u8>` - Parsed octet (`0..=255`), or `None` if malformed or has leading zeros.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn parse_ipv4_octet(bytes: &[u8], idx: &mut usize) -> Option<u8> {
+    let len: usize = bytes.len();
+    let i: usize = *idx;
+    if i >= len {
+        return None;
+    }
+    let d0: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
+    if d0 > 9 {
+        return None;
+    }
+    let mut pos: usize = i + 1;
+    if d0 == 0 {
+        *idx = pos;
+        return Some(0);
+    }
+    let mut val: u16 = u16::from(d0);
+    if pos < len {
+        let d1: u8 = bytes[pos].wrapping_sub(BYTE_ZERO);
+        if d1 <= 9 {
+            val = val * 10 + u16::from(d1);
+            pos += 1;
+            if pos < len {
+                let d2: u8 = bytes[pos].wrapping_sub(BYTE_ZERO);
+                if d2 <= 9 {
+                    val = val * 10 + u16::from(d2);
+                    if val > 255 {
+                        return None;
+                    }
+                    pos += 1;
+                }
+            }
+        }
+    }
+    *idx = pos;
+    Some(val as u8)
+}
+
+/// Fast zero-allocation unrolled dotted-quad IPv4 parser (`a.b.c.d`, rejecting leading zeros and malformed octets).
 ///
 /// # Arguments
 ///
@@ -308,49 +378,34 @@ pub(crate) fn ipv6_mask(prefix_len: u8) -> u128 {
 /// # Returns
 ///
 /// - `Option<Ipv4Addr>` - Parsed IPv4 address, or `None`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn fast_parse_ipv4(bytes: &[u8]) -> Option<Ipv4Addr> {
     let len: usize = bytes.len();
     if !(7..=15).contains(&len) {
         return None;
     }
-    let mut octets: [u8; 4] = [0; 4];
-    let mut octet_idx: usize = 0;
     let mut idx: usize = 0;
-    while idx < len {
-        let start: usize = idx;
-        let mut val: u16 = 0;
-        while idx < len && bytes[idx] != BYTE_DOT {
-            let byte: u8 = bytes[idx];
-            if !byte.is_ascii_digit() {
-                return None;
-            }
-            val = val * 10 + u16::from(byte - BYTE_ZERO);
-            if val > 255 {
-                return None;
-            }
-            idx += 1;
-        }
-        let digits: usize = idx - start;
-        if digits == 0 || (digits > 1 && bytes[start] == BYTE_ZERO) {
-            return None;
-        }
-        octets[octet_idx] = val as u8;
-        octet_idx += 1;
-        if idx < len {
-            if octet_idx == 4 {
-                return None;
-            }
-            idx += 1;
-            if idx == len {
-                return None;
-            }
-        }
-    }
-    if octet_idx != 4 {
+    let o0: u8 = parse_ipv4_octet(bytes, &mut idx)?;
+    if bytes[idx] != BYTE_DOT {
         return None;
     }
-    Some(Ipv4Addr::from(octets))
+    idx += 1;
+    let o1: u8 = parse_ipv4_octet(bytes, &mut idx)?;
+    if idx >= len || bytes[idx] != BYTE_DOT {
+        return None;
+    }
+    idx += 1;
+    let o2: u8 = parse_ipv4_octet(bytes, &mut idx)?;
+    if idx >= len || bytes[idx] != BYTE_DOT {
+        return None;
+    }
+    idx += 1;
+    let o3: u8 = parse_ipv4_octet(bytes, &mut idx)?;
+    if idx != len {
+        return None;
+    }
+    Some(Ipv4Addr::new(o0, o1, o2, o3))
 }
 
 /// Parses a single client IP token from forwarding headers (handling quotes, brackets, and optional `:port`).
@@ -917,18 +972,27 @@ pub(crate) fn peel_x_forwarded_for_values(
     let mut hops_peeled: usize = 0;
     let mut last_valid: Option<IpAddr> = None;
     for header_val in values.iter().rev() {
-        if header_val.len() > MAX_IP_HEADER_BYTES
-            || !is_valid_header_value_bytes(header_val.as_bytes())
-        {
+        let hb: &[u8] = header_val.as_bytes();
+        if hb.len() > MAX_IP_HEADER_BYTES || !is_valid_header_value_bytes(hb) {
             return None;
         }
-        for part in header_val.rsplit(',') {
+        let mut end: usize = hb.len();
+        loop {
+            let mut start: usize = end;
+            while start > 0 && hb[start - 1] != b',' {
+                start -= 1;
+            }
+            let part: &str = &header_val[start..end];
             let ip: IpAddr = parse_forwarded_ip_token(part)?;
             last_valid = Some(ip);
             if hops_peeled >= max_trusted_hops || !trusted.contains(ip) {
                 return Some(ip);
             }
             hops_peeled += 1;
+            if start == 0 {
+                break;
+            }
+            end = start - 1;
         }
     }
     last_valid

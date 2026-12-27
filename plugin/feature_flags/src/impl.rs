@@ -689,7 +689,9 @@ impl CompiledFlag {
             enabled,
             kill_switch,
             rollout_bps,
+            allowlist_small,
             allowlist,
+            blocklist_small,
             blocklist,
             rules,
             off_variant,
@@ -702,10 +704,10 @@ impl CompiledFlag {
         if !*enabled {
             return (false, off_variant, FlagReason::Default, bucket);
         }
-        if !blocklist.is_empty() && blocklist.contains(subject) {
+        if subject_list_contains(blocklist_small, blocklist, subject) {
             return (false, off_variant, FlagReason::Blocklist, bucket);
         }
-        if !allowlist.is_empty() && allowlist.contains(subject) {
+        if subject_list_contains(allowlist_small, allowlist, subject) {
             let variant: &str = self.select_enabled_variant(subject);
             return (true, variant, FlagReason::Allowlist, bucket);
         }
@@ -944,32 +946,31 @@ impl FeatureFlagsPlugin {
     ///
     /// - `FlagEvaluation` - Evaluation decision.
     pub fn evaluate_flag(&self, name: &str, request: &Request) -> FlagEvaluation {
-        let Self {
-            snapshot, metrics, ..
-        } = self;
-        let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
-        let Some(&idx) = snap.flag_index.get(name) else {
-            metrics.record_evaluation(false);
-            return FlagEvaluation {
-                name: name.to_owned(),
-                enabled: false,
-                variant: DEFAULT_VARIANT_OFF.to_owned(),
-                reason: FlagReason::NotFound,
-                bucket: 0,
+        let Self { metrics, .. } = self;
+        self.with_snapshot_cached(|snap: &FlagSnapshot| {
+            let Some(&idx) = snap.flag_index.get(name) else {
+                metrics.record_evaluation(false);
+                return FlagEvaluation {
+                    name: name.to_owned(),
+                    enabled: false,
+                    variant: DEFAULT_VARIANT_OFF.to_owned(),
+                    reason: FlagReason::NotFound,
+                    bucket: 0,
+                };
             };
-        };
-        let subject: &str = snap.resolve_subject(request);
-        let compiled: &CompiledFlag = &snap.ordered[idx];
-        let (enabled, variant, reason, bucket): (bool, &str, FlagReason, u16) =
-            compiled.evaluate_ref(request, subject);
-        metrics.record_evaluation(enabled);
-        FlagEvaluation {
-            name: compiled.name.to_string(),
-            enabled,
-            variant: variant.to_owned(),
-            reason,
-            bucket,
-        }
+            let subject: &str = snap.resolve_subject(request);
+            let compiled: &CompiledFlag = &snap.ordered[idx];
+            let (enabled, variant, reason, bucket): (bool, &str, FlagReason, u16) =
+                compiled.evaluate_ref(request, subject);
+            metrics.record_evaluation(enabled);
+            FlagEvaluation {
+                name: compiled.name.to_string(),
+                enabled,
+                variant: variant.to_owned(),
+                reason,
+                bucket,
+            }
+        })
     }
 
     /// Evaluates all configured feature flags against `request`.
@@ -982,11 +983,10 @@ impl FeatureFlagsPlugin {
     ///
     /// - `FeatureFlagEvaluations` - Full per-request evaluation snapshot.
     pub fn evaluate_all(&self, request: &Request) -> FeatureFlagEvaluations {
-        let Self {
-            snapshot, metrics, ..
-        } = self;
-        let snap: Arc<FlagSnapshot> = load_snapshot(snapshot);
-        Self::evaluate_snapshot(&snap, metrics, request)
+        let Self { metrics, .. } = self;
+        self.with_snapshot_cached(|snap: &FlagSnapshot| {
+            Self::evaluate_snapshot(snap, metrics, request)
+        })
     }
 
     /// Evaluates every flag inside `snap` against `request` and updates telemetry.
@@ -1117,10 +1117,14 @@ impl FeatureFlagsPlugin {
         request: &Request,
         evaluations: &FeatureFlagEvaluations,
     ) -> Option<usize> {
-        if snap.gates.is_empty() {
+        let path: &str = request.get_path();
+        let pb: &[u8] = path.as_bytes();
+        if pb.len() < snap.min_gate_prefix_len {
             return None;
         }
-        let path: &str = request.get_path();
+        if !snap.has_root_gate && (snap.gate_first_mask & mask64_bit(pb[1])) == 0 {
+            return None;
+        }
         for (idx, gate) in snap.gates.iter().enumerate() {
             if matches_path_prefix(path, &gate.path_prefix) {
                 let allowed: bool = evaluations
@@ -1154,7 +1158,7 @@ impl FeatureFlagsPlugin {
         ctx: &mut Context,
     ) -> Option<usize> {
         let req_ptr: *const Request = ctx.get_request() as *const Request;
-        if let Some(slot) = ctx.get_mut_attributes().get_mut(ATTR_FEATURE_FLAGS_MAP_KEY)
+        if let Some(slot) = find_attr_slot_mut(ctx.get_mut_attributes(), ATTR_FEATURE_FLAGS_MAP_KEY)
             && let Some(any_mut) = Arc::get_mut(slot)
             && let Some(existing) = any_mut.downcast_mut::<FeatureFlagEvaluations>()
         {
@@ -1184,7 +1188,9 @@ impl FeatureFlagsPlugin {
     /// - `Option<FeatureFlagEvaluations>` - Attached evaluations.
     #[inline]
     pub fn evaluations_from_context(ctx: &Context) -> Option<FeatureFlagEvaluations> {
-        ctx.try_get_attribute::<FeatureFlagEvaluations, _>(ATTR_FEATURE_FLAGS)
+        find_attr_ref(ctx.get_attributes(), ATTR_FEATURE_FLAGS_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<FeatureFlagEvaluations>())
+            .cloned()
     }
 
     /// Checks whether `flag_name` evaluated to enabled on `ctx`.
@@ -1199,7 +1205,8 @@ impl FeatureFlagsPlugin {
     /// - `bool` - `true` when attached and enabled.
     #[inline]
     pub fn is_enabled_in_context(ctx: &Context, flag_name: &str) -> bool {
-        ctx.try_get_attribute_ref::<FeatureFlagEvaluations, _>(ATTR_FEATURE_FLAGS)
+        find_attr_ref(ctx.get_attributes(), ATTR_FEATURE_FLAGS_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<FeatureFlagEvaluations>())
             .is_some_and(|evals: &FeatureFlagEvaluations| evals.is_enabled(flag_name))
     }
 
@@ -1305,7 +1312,8 @@ impl FeatureFlagsPlugin {
         if !emit_response_header.load(Ordering::Relaxed) {
             return;
         }
-        let Some(evals_arc) = ctx.get_attributes().get(ATTR_FEATURE_FLAGS_MAP_KEY) else {
+        let Some(evals_arc) = find_attr_ref(ctx.get_attributes(), ATTR_FEATURE_FLAGS_MAP_KEY)
+        else {
             return;
         };
         let Some(evals) = evals_arc.downcast_ref::<FeatureFlagEvaluations>() else {

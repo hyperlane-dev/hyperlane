@@ -568,10 +568,14 @@ impl CompiledProfile {
         } else {
             None
         };
+        let identity_offer_idx: Option<usize> = encodings
+            .iter()
+            .position(|o: &CompiledTokenOffer| o.lower == ENCODING_IDENTITY);
         Ok(Self {
             media_types,
             languages,
             encodings,
+            identity_offer_idx,
             charsets,
             allowed_methods: profile.get_allowed_methods(),
             vary_mask,
@@ -641,12 +645,40 @@ impl ContentNegotiationEngine {
             }
             None => None,
         };
+        let mut exact_first_mask: [u64; 4] = [0u64; 4];
+        let mut min_exact_len: usize = usize::MAX;
+        let mut max_exact_len: usize = 0;
+        let has_exact: bool = !exact_map.is_empty();
+        for norm in exact_map.keys() {
+            let nb: &[u8] = norm.as_bytes();
+            min_exact_len = min_exact_len.min(nb.len());
+            max_exact_len = max_exact_len.max(nb.len());
+            if nb.len() >= 2 {
+                mask256_set(&mut exact_first_mask, nb[1]);
+            }
+        }
+        let exact_small: Box<[(Box<str>, usize)]> = if exact_map.len() <= EXACT_SMALL_MAX {
+            let mut entries: Vec<(Box<str>, usize)> = exact_map
+                .iter()
+                .map(|(k, &v): (&String, &usize)| (Box::from(k.as_str()), v))
+                .collect();
+            exact_map.clear();
+            entries.sort_unstable_by(|a: &(Box<str>, usize), b: &(Box<str>, usize)| a.0.cmp(&b.0));
+            entries.into_boxed_slice()
+        } else {
+            Box::new([])
+        };
         let telemetry: Box<[NegotiationTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| NegotiationTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(ContentNegotiationEngineInner {
                 mode: config.get_mode(),
                 profiles,
+                has_exact,
+                exact_first_mask,
+                min_exact_len,
+                max_exact_len,
+                exact_small,
                 exact_map,
                 prefix_nodes,
                 has_prefixes,
@@ -669,7 +701,8 @@ impl ContentNegotiationEngine {
     /// # Returns
     ///
     /// - `Option<usize>` - Matched profile index, if any.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     fn resolve_profile_idx(&self, path: &str) -> Option<usize> {
         let Self { inner } = self;
         let normalized: &str = if path.len() > 1 {
@@ -677,8 +710,24 @@ impl ContentNegotiationEngine {
         } else {
             path
         };
-        if let Some(&idx) = inner.exact_map.get(normalized) {
-            return Some(idx);
+        if inner.has_exact {
+            let nb: &[u8] = normalized.as_bytes();
+            let nlen: usize = nb.len();
+            if nlen >= inner.min_exact_len
+                && nlen <= inner.max_exact_len
+                && (nlen < 2 || mask256_has(&inner.exact_first_mask, nb[1]))
+            {
+                if !inner.exact_small.is_empty() {
+                    for (k, idx) in inner.exact_small.iter() {
+                        let kb: &[u8] = k.as_bytes();
+                        if kb.len() == nlen && kb == nb {
+                            return Some(*idx);
+                        }
+                    }
+                } else if let Some(&idx) = inner.exact_map.get(normalized) {
+                    return Some(idx);
+                }
+            }
         }
         if inner.has_prefixes
             && let Some(idx) = lookup_prefix_trie(&inner.prefix_nodes, normalized)
@@ -715,6 +764,7 @@ impl ContentNegotiationEngine {
             stripe.bypassed_total.fetch_add(1, Ordering::Relaxed);
             return Ok(Status::Continue);
         }
+        let scanned: ScannedNegHeaders<'_> = scan_neg_headers(request, profile.vary_mask);
         let mut media_match: Option<(usize, u16)> = None;
         let mut lang_match: Option<(usize, u16)> = None;
         let mut enc_match: Option<(usize, u16)> = None;
@@ -723,9 +773,8 @@ impl ContentNegotiationEngine {
         let mut any_failed: bool = false;
         let mut all_default_top: bool = true;
         if !profile.media_types.is_empty() {
-            let hdr: Option<&str> = request_header_back(request, ACCEPT);
             match negotiate_media(
-                hdr,
+                scanned.accept,
                 &profile.media_types,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
@@ -744,9 +793,8 @@ impl ContentNegotiationEngine {
             }
         }
         if !profile.languages.is_empty() {
-            let hdr: Option<&str> = request_header_back(request, ACCEPT_LANGUAGE);
             match negotiate_language(
-                hdr,
+                scanned.accept_language,
                 &profile.languages,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
@@ -765,13 +813,13 @@ impl ContentNegotiationEngine {
             }
         }
         if !profile.encodings.is_empty() {
-            let hdr: Option<&str> = request_header_back(request, ACCEPT_ENCODING);
-            match negotiate_token(
-                hdr,
+            match negotiate_token_with_identity(
+                scanned.accept_encoding,
                 &profile.encodings,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
                 true,
+                profile.identity_offer_idx,
             ) {
                 Ok(Some((idx, q))) => {
                     enc_match = Some((idx, q));
@@ -787,13 +835,13 @@ impl ContentNegotiationEngine {
             }
         }
         if !profile.charsets.is_empty() {
-            let hdr: Option<&str> = request_header_back(request, ACCEPT_CHARSET);
-            match negotiate_token(
-                hdr,
+            match negotiate_token_with_identity(
+                scanned.accept_charset,
                 &profile.charsets,
                 inner.max_header_tokens,
                 inner.max_header_bytes,
                 false,
+                None,
             ) {
                 Ok(Some((idx, q))) => {
                     cs_match = Some((idx, q));
@@ -841,26 +889,22 @@ impl ContentNegotiationEngine {
                 set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::clone(&arcs[slot_idx]));
                 return Ok(Status::Continue);
             }
-            let result: NegotiationResult = NegotiationResult {
+            let draft: NegotiationDraft<'_> = NegotiationDraft {
                 media_type: media_match
-                    .map(|(idx, _): (usize, u16)| profile.media_types[idx].canonical.clone()),
+                    .map(|(idx, _): (usize, u16)| profile.media_types[idx].canonical.as_str()),
                 media_quality: media_match.map_or(0, |(_, q): (usize, u16)| q),
                 language: lang_match
-                    .map(|(idx, _): (usize, u16)| profile.languages[idx].canonical.clone()),
+                    .map(|(idx, _): (usize, u16)| profile.languages[idx].canonical.as_str()),
                 language_quality: lang_match.map_or(0, |(_, q): (usize, u16)| q),
                 encoding: enc_match
-                    .map(|(idx, _): (usize, u16)| profile.encodings[idx].canonical.clone()),
+                    .map(|(idx, _): (usize, u16)| profile.encodings[idx].canonical.as_str()),
                 encoding_quality: enc_match.map_or(0, |(_, q): (usize, u16)| q),
                 charset: cs_match
-                    .map(|(idx, _): (usize, u16)| profile.charsets[idx].canonical.clone()),
+                    .map(|(idx, _): (usize, u16)| profile.charsets[idx].canonical.as_str()),
                 charset_quality: cs_match.map_or(0, |(_, q): (usize, u16)| q),
-                vary_mask: profile.vary_mask,
                 used_fallback: false,
-                vary_header: profile.vary_header.clone(),
-                set_content_type: profile.set_content_type,
-                set_content_language: profile.set_content_language,
             };
-            set_attr_reusing_slot(ctx, NEGOTIATION_ATTR_MAP_KEY, Arc::new(result));
+            store_negotiation_result_reusing_slot(ctx, &draft, profile);
             return Ok(Status::Continue);
         }
         match inner.mode {
@@ -1010,7 +1054,7 @@ impl ContentNegotiationEngine {
     /// - `&mut Context` - Active request/response context.
     pub fn apply_response_headers(&self, ctx: &mut Context) {
         let attr: Option<ArcAnySendSync> =
-            ctx.get_attributes().get(NEGOTIATION_ATTR_MAP_KEY).cloned();
+            find_attr_ref(ctx.get_attributes(), NEGOTIATION_ATTR_MAP_KEY).cloned();
         let Some(result) = attr
             .as_ref()
             .and_then(|a: &ArcAnySendSync| a.downcast_ref::<NegotiationResult>())
@@ -1126,7 +1170,9 @@ impl ContentNegotiationPlugin {
     ///
     /// - `Option<NegotiationResult>` - Negotiated representation metadata, if present.
     pub fn get_result(ctx: &Context) -> Option<NegotiationResult> {
-        ctx.try_get_attribute::<NegotiationResult, _>(NEGOTIATION_ATTR_KEY)
+        find_attr_ref(ctx.get_attributes(), NEGOTIATION_ATTR_MAP_KEY)
+            .and_then(|a: &ArcAnySendSync| a.downcast_ref::<NegotiationResult>())
+            .cloned()
     }
 
     /// Returns aggregated global telemetry, or zeroed defaults when uninitialized.

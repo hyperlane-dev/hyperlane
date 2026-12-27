@@ -525,3 +525,121 @@ fn test_tenant_wave10_simd_validation_and_prefix_mismatch() {
     assert!(!TenantPlugin::is_valid_tenant_id("tenant-enterprise-24c!"));
     assert!(!path_matches_prefix("/ax", "/ab"));
 }
+
+#[test]
+fn test_tenant_wave20_full_coverage() {
+    assert!(!TenantPlugin::is_valid_tenant_id(
+        "01!3456789abcdef0123456789abcdef0"
+    ));
+    assert!(!TenantPlugin::is_valid_tenant_id(
+        "0123456789abcdef!rest1234"
+    ));
+    assert!(!TenantPlugin::is_valid_tenant_id("ab!d"));
+    assert!(!TenantPlugin::is_valid_tenant_id("a!"));
+    assert!(extract_subdomain("  acme.example.com  ", ".example.com") == Some("acme"));
+    assert!(extract_subdomain("acme.example.com ", ".example.com") == Some("acme"));
+    assert!(extract_subdomain("acme.EXAMPLE.COM", ".example.com") == Some("acme"));
+    assert!(extract_subdomain("", ".example.com").is_none());
+    let mut large_cfg: TenantConfig = TenantConfig::default()
+        .with_require_known(true)
+        .with_exempt_prefixes(["/"]);
+    for idx in 0usize..10usize {
+        large_cfg = large_cfg.with_tenant(TenantRecord::active(format!("t-{idx}"), "pro"));
+    }
+    large_cfg = large_cfg.with_tenant(TenantRecord::suspended("t-banned"));
+    let root_ex_plugin: TenantPlugin = TenantPlugin::new(large_cfg, None);
+    let mut req_any: Request = Request::default();
+    req_any.set_path("/anything".to_owned());
+    assert_eq!(root_ex_plugin.resolve(&req_any), TenantResolution::Exempt);
+    let mut many_cfg: TenantConfig = TenantConfig::default()
+        .with_require_known(true)
+        .with_exempt_prefixes(["/health"]);
+    for idx in 0usize..10usize {
+        many_cfg = many_cfg.with_tenant(TenantRecord::active(format!("t-{idx}"), "pro"));
+    }
+    many_cfg = many_cfg.with_tenant(TenantRecord::suspended("t-banned"));
+    let many_plugin: TenantPlugin = TenantPlugin::new(many_cfg, None);
+    let mut req_z: Request = Request::default();
+    req_z.set_path("/z".to_owned());
+    assert_eq!(many_plugin.resolve(&req_z), TenantResolution::Missing);
+    let mut req_other: Request = Request::default();
+    req_other.set_path("/other".to_owned());
+    assert_eq!(many_plugin.resolve(&req_other), TenantResolution::Missing);
+    let mut req_ok: Request = Request::default();
+    req_ok.set_path("/orders".to_owned());
+    put_req_header(&mut req_ok, "x-tenant-id", "t-5");
+    assert!(matches!(
+        many_plugin.resolve(&req_ok),
+        TenantResolution::Resolved(_)
+    ));
+    let mut ctx_ok: Context = Context::default();
+    ctx_ok.set_request(req_ok);
+    assert_eq!(
+        many_plugin.try_resolve_into_context_sync(&mut ctx_ok),
+        Some(Status::Continue)
+    );
+    let mut req_sus: Request = Request::default();
+    req_sus.set_path("/orders".to_owned());
+    put_req_header(&mut req_sus, "x-tenant-id", "t-banned");
+    assert_eq!(many_plugin.resolve(&req_sus), TenantResolution::Suspended);
+    let mut ctx_sus: Context = Context::default();
+    ctx_sus.set_request(req_sus);
+    assert_eq!(
+        many_plugin.try_resolve_into_context_sync(&mut ctx_sus),
+        None
+    );
+    let mut req_unk: Request = Request::default();
+    req_unk.set_path("/orders".to_owned());
+    put_req_header(&mut req_unk, "x-tenant-id", "t-unknown");
+    assert_eq!(many_plugin.resolve(&req_unk), TenantResolution::Unknown);
+    let mut ctx_unk: Context = Context::default();
+    ctx_unk.set_request(req_unk);
+    assert_eq!(
+        many_plugin.try_resolve_into_context_sync(&mut ctx_unk),
+        None
+    );
+    let mut dyn_cfg: TenantConfig = TenantConfig::default().with_require_known(false);
+    for idx in 0usize..10usize {
+        dyn_cfg = dyn_cfg.with_tenant(TenantRecord::active(format!("t-{idx}"), "pro"));
+    }
+    let dyn_plugin: TenantPlugin = TenantPlugin::new(dyn_cfg, Some(Arc::new(MapResolver)));
+    let mut ctx_dyn_ok: Context = Context::default();
+    put_req_header(ctx_dyn_ok.get_mut_request(), "x-tenant-id", "dyn-ok");
+    assert_eq!(
+        dyn_plugin.try_resolve_into_context_sync(&mut ctx_dyn_ok),
+        Some(Status::Continue)
+    );
+    let mut ctx_dyn_sus: Context = Context::default();
+    put_req_header(ctx_dyn_sus.get_mut_request(), "x-tenant-id", "dyn-ban");
+    assert_eq!(
+        dyn_plugin.try_resolve_into_context_sync(&mut ctx_dyn_sus),
+        None
+    );
+    let mut ctx_dyn_free: Context = Context::default();
+    put_req_header(ctx_dyn_free.get_mut_request(), "x-tenant-id", "dyn-free");
+    assert_eq!(
+        dyn_plugin.try_resolve_into_context_sync(&mut ctx_dyn_free),
+        Some(Status::Continue)
+    );
+    let mut large_ctx: Context = Context::default();
+    for idx in 0usize..24usize {
+        large_ctx.set_attribute(format!("k{idx}"), idx);
+    }
+    assert!(take_tenant_reject(&mut large_ctx).is_none());
+    store_tenant_reject(&mut large_ctx, TenantRejectKind::Missing);
+    store_tenant_reject(&mut large_ctx, TenantRejectKind::Suspended);
+    assert_eq!(
+        take_tenant_reject(&mut large_ctx),
+        Some(TenantRejectKind::Suspended)
+    );
+    assert!(take_tenant_reject(&mut large_ctx).is_none());
+    let mut wrong_ctx: Context = Context::default();
+    let _: Option<ArcAnySendSync> = wrong_ctx
+        .get_mut_attributes()
+        .insert(ATTR_TENANT_REJECT_MAP_KEY.to_owned(), Arc::new(1u8));
+    store_tenant_reject(&mut wrong_ctx, TenantRejectKind::Unknown);
+    assert_eq!(
+        take_tenant_reject(&mut wrong_ctx),
+        Some(TenantRejectKind::Unknown)
+    );
+}

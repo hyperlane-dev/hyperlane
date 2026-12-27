@@ -416,7 +416,9 @@ impl ConcurrencyPermit {
     ///
     /// - `Option<Self>` - Permit handle when present.
     pub fn from_context(ctx: &Context) -> Option<Self> {
-        ctx.try_get_attribute::<Self, _>(ATTR_CONCURRENCY_PERMIT)
+        find_attr_ref(ctx.get_attributes(), ATTR_CONCURRENCY_PERMIT_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<Self>())
+            .cloned()
     }
 }
 

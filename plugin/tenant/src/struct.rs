@@ -44,6 +44,22 @@ pub struct TenantConfig {
     pub(crate) exempt_prefixes: Vec<String>,
 }
 
+/// Compact payload for one static tenant in the small linear table (split from keys for cache density).
+pub(crate) struct SmallTenantVal {
+    /// Lifecycle status.
+    pub(crate) status: TenantStatus,
+    /// Subscription plan label.
+    pub(crate) plan: Box<str>,
+    /// Prebuilt `Arc<TenantContext>` array per [`TenantSource`] when active.
+    pub(crate) prebuilt: Option<[ArcAnySendSync; 4]>,
+}
+
+/// Keep-alive reusable attribute slot tracking a pending synchronous tenant rejection.
+pub(crate) struct PendingTenantRejectSlot {
+    /// Atomic rejection kind code (`0` = none, `1` = missing, `2` = unknown, `3` = suspended).
+    pub(crate) kind: AtomicU8,
+}
+
 /// Compiled multi-tenant resolution engine backing [`TenantHook`].
 pub struct TenantPlugin {
     /// Retained configuration.
@@ -54,9 +70,19 @@ pub struct TenantPlugin {
     pub(crate) dot_base_domain: Option<String>,
     /// Normalized path extraction prefix.
     pub(crate) normalized_path_prefix: Option<String>,
+    /// Compact 64-bit folded prefilter mask over byte 1 (`b & 63`) of non-root exempt prefixes.
+    pub(crate) exempt_first_mask: u64,
+    /// Whether a root `"/"` exempt prefix exists.
+    pub(crate) has_root_exempt: bool,
+    /// Minimum byte length among exempt prefixes (`usize::MAX` when empty).
+    pub(crate) min_exempt_prefix_len: usize,
     /// Normalized exempt prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
-    /// `XxHash3_64` static tenant directory.
+    /// Contiguous small static tenant IDs (`len <= TENANT_SMALL_MAX`) packed for single-cache-line scanning.
+    pub(crate) tenants_small_ids: Box<[Box<str>]>,
+    /// Parallel small static tenant metadata aligned with `tenants_small_ids`.
+    pub(crate) tenants_small_vals: Box<[SmallTenantVal]>,
+    /// `XxHash3_64` static tenant directory (used when count `> TENANT_SMALL_MAX`).
     pub(crate) registry: HashMapXxHash3_64<String, TenantRecord>,
     /// Pre-allocated `Arc<TenantContext>` per active tenant for each [`TenantSource`] variant.
     pub(crate) prebuilt_contexts: HashMapXxHash3_64<String, [ArcAnySendSync; 4]>,

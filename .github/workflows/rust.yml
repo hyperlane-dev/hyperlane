@@ -563,6 +563,7 @@ jobs:
             "hyperlane-plugin-rbac"
             "hyperlane-plugin-redirect"
             "hyperlane-plugin-referrer-policy"
+            "hyperlane-plugin-replay-guard"
             "hyperlane-plugin-reporting-api"
             "hyperlane-plugin-request-id"
             "hyperlane-plugin-response-digest"

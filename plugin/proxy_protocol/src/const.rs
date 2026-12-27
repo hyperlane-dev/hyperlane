@@ -51,6 +51,18 @@ pub const DEFAULT_PROXY_MALFORMED_BODY: &[u8] = b"Bad Proxy Protocol Header";
 /// Default response body emitted when rejecting proxy headers from an untrusted peer in strict mode.
 pub const DEFAULT_PROXY_UNTRUSTED_BODY: &[u8] = b"Untrusted Proxy Peer";
 
+/// Maximum attribute map capacity eligible for zero-hash linear scan fast paths.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
+/// Keep-alive slot sentinel indicating no pending rejection.
+pub(crate) const PENDING_REJECT_NONE: u8 = 0;
+
+/// Keep-alive slot value indicating a pending malformed-header rejection.
+pub(crate) const PENDING_REJECT_MALFORMED: u8 = 1;
+
+/// Keep-alive slot value indicating a pending untrusted-peer rejection.
+pub(crate) const PENDING_REJECT_UNTRUSTED: u8 = 2;
+
 /// Number of cache-line-aligned per-thread telemetry counter stripes (power of two).
 pub(crate) const PROXY_PROTOCOL_METRIC_STRIPES: usize = 32;
 

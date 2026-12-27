@@ -10,7 +10,7 @@ pub(crate) fn current_proxy_protocol_stripe() -> usize {
     PROXY_PROTOCOL_THREAD_STRIPE.with(|idx: &usize| *idx)
 }
 
-/// Updates a running Castagnoli CRC32C state with `data` using slice-by-8 pipelining.
+/// Updates a running Castagnoli CRC32C state with `data` using portable slice-by-8 LUT pipelining.
 ///
 /// # Arguments
 ///
@@ -22,7 +22,7 @@ pub(crate) fn current_proxy_protocol_stripe() -> usize {
 /// - `u32` - Updated CRC state.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn crc32c_update(mut state: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32c_update_sw(mut state: u32, data: &[u8]) -> u32 {
     let (chunks, rem): (&[[u8; 8]], &[u8]) = data.as_chunks::<8>();
     for chunk in chunks {
         let lo: u32 = state ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -41,6 +41,141 @@ pub(crate) fn crc32c_update(mut state: u32, data: &[u8]) -> u32 {
         state = (state >> 8) ^ CRC32C_TABLE[idx];
     }
     state
+}
+
+/// Updates a running Castagnoli CRC32C state using ARMv8 hardware `__crc32c*` instructions.
+///
+/// # Arguments
+///
+/// - `u32` - Running CRC state.
+/// - `&[u8]` - Byte slice to absorb.
+///
+/// # Returns
+///
+/// - `u32` - Updated CRC state.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+pub(crate) unsafe fn crc32c_update_aarch64_hw(mut state: u32, data: &[u8]) -> u32 {
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = data.as_chunks::<8>();
+    for chunk in chunks {
+        state = __crc32cd(state, u64::from_le_bytes(*chunk));
+    }
+    let mut idx: usize = 0;
+    if rem.len() - idx >= 4 {
+        let w: u32 = u32::from_le_bytes([rem[idx], rem[idx + 1], rem[idx + 2], rem[idx + 3]]);
+        state = __crc32cw(state, w);
+        idx += 4;
+    }
+    if rem.len() - idx >= 2 {
+        let h: u16 = u16::from_le_bytes([rem[idx], rem[idx + 1]]);
+        state = __crc32ch(state, h);
+        idx += 2;
+    }
+    if idx < rem.len() {
+        state = __crc32cb(state, rem[idx]);
+    }
+    state
+}
+
+/// Reports whether the running `x86_64` CPU supports SSE4.2 hardware CRC32C via `CPUID`.
+///
+/// # Returns
+///
+/// - `bool` - `true` when SSE4.2 (`ECX` bit 20) is available at runtime.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn has_x86_sse42() -> bool {
+    // SAFETY: `CPUID` leaf 1 is universally available on `x86_64`.
+    let ecx: u32 = __cpuid(1).ecx;
+    (ecx & (1u32 << 20)) != 0
+}
+
+/// Updates a running Castagnoli CRC32C state using `x86_64` SSE4.2 hardware CRC32C instructions.
+///
+/// # Arguments
+///
+/// - `u32` - Running CRC state.
+/// - `&[u8]` - Byte slice to absorb.
+///
+/// # Returns
+///
+/// - `u32` - Updated CRC state.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+pub(crate) unsafe fn crc32c_update_x86_hw(mut state: u32, data: &[u8]) -> u32 {
+    let mut acc: u64 = u64::from(state);
+    let (chunks, rem): (&[[u8; 8]], &[u8]) = data.as_chunks::<8>();
+    for chunk in chunks {
+        acc = _mm_crc32_u64(acc, u64::from_le_bytes(*chunk));
+    }
+    state = acc as u32;
+    let mut idx: usize = 0;
+    if rem.len() - idx >= 4 {
+        let w: u32 = u32::from_le_bytes([rem[idx], rem[idx + 1], rem[idx + 2], rem[idx + 3]]);
+        state = _mm_crc32_u32(state, w);
+        idx += 4;
+    }
+    while idx < rem.len() {
+        state = _mm_crc32_u8(state, rem[idx]);
+        idx += 1;
+    }
+    state
+}
+
+/// Dispatches CRC32C updates between hardware acceleration and the portable slice-by-8 fallback.
+///
+/// # Arguments
+///
+/// - `u32` - Running CRC state.
+/// - `&[u8]` - Byte slice to absorb.
+/// - `bool` - Whether hardware CRC32C acceleration should be used.
+///
+/// # Returns
+///
+/// - `u32` - Updated CRC state.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn crc32c_update_dispatch(state: u32, data: &[u8], use_hw: bool) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    if use_hw {
+        // SAFETY: Caller verified ARMv8 CRC extension availability.
+        return unsafe { crc32c_update_aarch64_hw(state, data) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if use_hw {
+        // SAFETY: Caller verified SSE4.2 availability.
+        return unsafe { crc32c_update_x86_hw(state, data) };
+    }
+    let _: bool = use_hw;
+    crc32c_update_sw(state, data)
+}
+
+/// Updates a running Castagnoli CRC32C state with `data` using hardware CRC32C when available.
+///
+/// # Arguments
+///
+/// - `u32` - Running CRC state (starts at `!0u32`).
+/// - `&[u8]` - Byte slice to absorb.
+///
+/// # Returns
+///
+/// - `u32` - Updated CRC state.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn crc32c_update(state: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crc32c_update_dispatch(state, data, is_aarch64_feature_detected!("crc"))
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crc32c_update_dispatch(state, data, has_x86_sse42())
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        crc32c_update_sw(state, data)
+    }
 }
 
 /// Finds the first occurrence of `needle` inside `bytes` using 16-byte NEON/SSE2 scanning.
@@ -103,6 +238,94 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
+/// Parses one strict decimal IPv4 octet starting at `idx`, advancing `idx` past the digits.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input ASCII slice.
+/// - `&mut usize` - Cursor position.
+///
+/// # Returns
+///
+/// - `Option<u8>` - Parsed octet (`0..=255`), or `None` if invalid.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn parse_ipv4_octet(bytes: &[u8], idx: &mut usize) -> Option<u8> {
+    let len: usize = bytes.len();
+    let i: usize = *idx;
+    if i >= len {
+        return None;
+    }
+    let d0: u8 = bytes[i].wrapping_sub(b'0');
+    if d0 > 9 {
+        return None;
+    }
+    let mut pos: usize = i + 1;
+    if d0 == 0 {
+        if pos < len && bytes[pos].wrapping_sub(b'0') <= 9 {
+            return None;
+        }
+        *idx = pos;
+        return Some(0);
+    }
+    let mut val: u16 = u16::from(d0);
+    if pos < len {
+        let d1: u8 = bytes[pos].wrapping_sub(b'0');
+        if d1 <= 9 {
+            val = val * 10 + u16::from(d1);
+            pos += 1;
+            if pos < len {
+                let d2: u8 = bytes[pos].wrapping_sub(b'0');
+                if d2 <= 9 {
+                    val = val * 10 + u16::from(d2);
+                    if val > 255 {
+                        return None;
+                    }
+                    pos += 1;
+                    if pos < len && bytes[pos].wrapping_sub(b'0') <= 9 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    *idx = pos;
+    Some(val as u8)
+}
+
+/// Parses a strict IPv4 address starting at `idx`, advancing `idx` to the delimiter following the 4th octet.
+///
+/// # Arguments
+///
+/// - `&[u8]` - Input ASCII slice.
+/// - `&mut usize` - Cursor position.
+///
+/// # Returns
+///
+/// - `Option<Ipv4Addr>` - Parsed IPv4 address, or `None` if malformed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn parse_ipv4_at(bytes: &[u8], idx: &mut usize) -> Option<Ipv4Addr> {
+    let len: usize = bytes.len();
+    let o0: u8 = parse_ipv4_octet(bytes, idx)?;
+    if *idx >= len || bytes[*idx] != b'.' {
+        return None;
+    }
+    *idx += 1;
+    let o1: u8 = parse_ipv4_octet(bytes, idx)?;
+    if *idx >= len || bytes[*idx] != b'.' {
+        return None;
+    }
+    *idx += 1;
+    let o2: u8 = parse_ipv4_octet(bytes, idx)?;
+    if *idx >= len || bytes[*idx] != b'.' {
+        return None;
+    }
+    *idx += 1;
+    let o3: u8 = parse_ipv4_octet(bytes, idx)?;
+    Some(Ipv4Addr::new(o0, o1, o2, o3))
+}
+
 /// Fast zero-allocation parser for strict decimal IPv4 addresses (`a.b.c.d`, rejecting leading zeros).
 ///
 /// # Arguments
@@ -115,8 +338,13 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_ipv4_strict_bytes(bytes: &[u8]) -> Option<Ipv4Addr> {
-    let (ip, port): (Ipv4Addr, Option<u16>) = parse_ipv4_opt_port_bytes(bytes)?;
-    if port.is_none() { Some(ip) } else { None }
+    let len: usize = bytes.len();
+    if !(7..=15).contains(&len) {
+        return None;
+    }
+    let mut idx: usize = 0;
+    let ip: Ipv4Addr = parse_ipv4_at(bytes, &mut idx)?;
+    if idx == len { Some(ip) } else { None }
 }
 
 /// Single-pass zero-allocation parser for decimal IPv4 addresses with an optional strict `:port` suffix.
@@ -138,46 +366,7 @@ pub(crate) fn parse_ipv4_opt_port_bytes(bytes: &[u8]) -> Option<(Ipv4Addr, Optio
         return None;
     }
     let mut idx: usize = 0;
-    let mut octets: [u8; 4] = [0u8; 4];
-    let mut part: usize = 0;
-    while part < 4 {
-        if idx >= len {
-            return None;
-        }
-        let first: u8 = bytes[idx];
-        if !first.is_ascii_digit() {
-            return None;
-        }
-        let mut val: u32 = u32::from(first - b'0');
-        idx += 1;
-        if first == b'0' {
-            if idx < len && bytes[idx].is_ascii_digit() {
-                return None;
-            }
-        } else {
-            let mut digits: usize = 1;
-            while idx < len && bytes[idx].is_ascii_digit() {
-                digits += 1;
-                if digits > 3 {
-                    return None;
-                }
-                val = val * 10 + u32::from(bytes[idx] - b'0');
-                idx += 1;
-            }
-            if val > 255 {
-                return None;
-            }
-        }
-        octets[part] = val as u8;
-        if part < 3 {
-            if idx >= len || bytes[idx] != b'.' {
-                return None;
-            }
-            idx += 1;
-        }
-        part += 1;
-    }
-    let ip: Ipv4Addr = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+    let ip: Ipv4Addr = parse_ipv4_at(bytes, &mut idx)?;
     if idx == len {
         return Some((ip, None));
     }
@@ -228,17 +417,23 @@ pub(crate) fn compute_v2_frame_crc32c(frame: &[u8], crc_value_offset: usize) -> 
 /// # Returns
 ///
 /// - `Result<u16, ProxyProtocolError>` - Decoded port or [`ProxyProtocolError::InvalidPort`].
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_strict_port(bytes: &[u8]) -> Result<u16, ProxyProtocolError> {
-    if bytes.is_empty() || bytes.len() > 5 || (bytes.len() > 1 && bytes[0] == b'0') {
+    let len: usize = bytes.len();
+    if len == 0 || len > 5 {
+        return Err(ProxyProtocolError::InvalidPort);
+    }
+    if len > 1 && bytes[0] == b'0' {
         return Err(ProxyProtocolError::InvalidPort);
     }
     let mut acc: u32 = 0;
     for &b in bytes {
-        if !b.is_ascii_digit() {
+        let d: u8 = b.wrapping_sub(b'0');
+        if d > 9 {
             return Err(ProxyProtocolError::InvalidPort);
         }
-        acc = acc * 10 + u32::from(b - b'0');
+        acc = acc * 10 + u32::from(d);
     }
     u16::try_from(acc).map_err(|_| ProxyProtocolError::InvalidPort)
 }
@@ -491,11 +686,13 @@ pub(crate) fn find_attr_slot_mut<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
-        return attrs
-            .iter_mut()
-            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == key)
-            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot);
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k.as_str() == key {
+                return Some(slot);
+            }
+        }
+        return None;
     }
     attrs.get_mut(key)
 }
@@ -519,16 +716,18 @@ pub(crate) fn find_attr_ref<'a>(
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 {
-        return attrs
-            .iter()
-            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == key)
-            .map(|(_, slot): (&String, &ArcAnySendSync)| slot);
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter() {
+            if k.as_str() == key {
+                return Some(slot);
+            }
+        }
+        return None;
     }
     attrs.get(key)
 }
 
-/// Stages a synchronous strict rejection marker in `ctx` for asynchronous wire flushing.
+/// Stages a synchronous strict rejection marker in `ctx` reusing a keep-alive atomic slot.
 ///
 /// # Arguments
 ///
@@ -537,23 +736,26 @@ pub(crate) fn find_attr_ref<'a>(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stage_reject(ctx: &mut Context, kind: PendingRejectKind) {
-    let marker: ArcAnySendSync = match kind {
-        PendingRejectKind::Malformed => Arc::clone(
-            REJECT_MALFORMED_MARKER.get_or_init(|| Arc::new(PendingRejectKind::Malformed)),
-        ),
-        PendingRejectKind::Untrusted => Arc::clone(
-            REJECT_UNTRUSTED_MARKER.get_or_init(|| Arc::new(PendingRejectKind::Untrusted)),
-        ),
+    let code: u8 = match kind {
+        PendingRejectKind::Malformed => PENDING_REJECT_MALFORMED,
+        PendingRejectKind::Untrusted => PENDING_REJECT_UNTRUSTED,
     };
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = find_attr_slot_mut(attrs, ATTR_PROXY_REJECT_PENDING) {
-        *slot = marker;
+    if let Some(slot) = find_attr_ref(attrs, ATTR_PROXY_REJECT_PENDING)
+        && let Some(pending) = slot.downcast_ref::<PendingProxyRejectSlot>()
+    {
+        pending.kind.store(code, Ordering::Relaxed);
         return;
     }
-    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_PROXY_REJECT_PENDING.to_owned(), marker);
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_PROXY_REJECT_PENDING.to_owned(),
+        Arc::new(PendingProxyRejectSlot {
+            kind: AtomicU8::new(code),
+        }),
+    );
 }
 
-/// Consumes any previously staged synchronous strict rejection marker from `ctx`.
+/// Consumes any previously staged synchronous strict rejection marker from `ctx`, retaining the slot.
 ///
 /// # Arguments
 ///
@@ -565,12 +767,14 @@ pub(crate) fn stage_reject(ctx: &mut Context, kind: PendingRejectKind) {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_staged_reject(ctx: &mut Context) -> Option<PendingRejectKind> {
-    if ctx.get_attributes().is_empty() {
-        return None;
+    let slot: &PendingProxyRejectSlot =
+        find_attr_ref(ctx.get_attributes(), ATTR_PROXY_REJECT_PENDING)
+            .and_then(|raw: &ArcAnySendSync| raw.downcast_ref::<PendingProxyRejectSlot>())?;
+    match slot.kind.swap(PENDING_REJECT_NONE, Ordering::Relaxed) {
+        PENDING_REJECT_MALFORMED => Some(PendingRejectKind::Malformed),
+        PENDING_REJECT_UNTRUSTED => Some(PendingRejectKind::Untrusted),
+        _ => None,
     }
-    ctx.get_mut_attributes()
-        .remove(ATTR_PROXY_REJECT_PENDING)
-        .and_then(|raw: ArcAnySendSync| raw.downcast_ref::<PendingRejectKind>().copied())
 }
 
 /// Stores `info` in `ctx` under [`ATTR_PROXY_CLIENT_INFO`], reusing any unique existing `Arc` slot.

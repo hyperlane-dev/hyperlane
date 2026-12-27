@@ -751,3 +751,17 @@ fn test_concurrency_wave10_shed_slot_and_fast_recycle() {
     assert_eq!(scoped_pref.match_prefix_slot("/other"), NO_PREFIX_SLOT);
     assert_eq!(scoped_pref.match_prefix_slot("/app"), NO_PREFIX_SLOT);
 }
+
+#[test]
+fn test_concurrency_wave20_find_attr_ref_full_coverage() {
+    let empty_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    assert!(find_attr_ref(&empty_attrs, "k").is_none());
+    let mut small_attrs: HashMap<String, ArcAnySendSync> = HashMap::new();
+    let _: Option<ArcAnySendSync> = small_attrs.insert("a".to_owned(), Arc::new(1u8));
+    assert!(find_attr_ref(&small_attrs, "a").is_some());
+    assert!(find_attr_ref(&small_attrs, "missing").is_none());
+    let mut large_attrs: HashMap<String, ArcAnySendSync> = HashMap::with_capacity(32);
+    let _: Option<ArcAnySendSync> = large_attrs.insert("target".to_owned(), Arc::new(2u8));
+    assert!(find_attr_ref(&large_attrs, "target").is_some());
+    assert!(find_attr_ref(&large_attrs, "missing").is_none());
+}

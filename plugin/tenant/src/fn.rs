@@ -49,7 +49,22 @@ pub(crate) fn normalize_prefix(raw: &str) -> String {
     }
 }
 
-/// Validates that every byte in `bytes` is a legal `[a-zA-Z0-9_-]` tenant identifier byte using 16-byte NEON/SSE2 overlapping-tail scanning.
+/// Computes the single-bit 64-bit folded mask for `byte` (`1 << (byte & 63)`).
+///
+/// # Arguments
+///
+/// - `u8` - Byte value to map.
+///
+/// # Returns
+///
+/// - `u64` - Single-bit 64-bit mask.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn mask64_bit(byte: u8) -> u64 {
+    1u64 << (byte & 63)
+}
+
+/// Validates that every byte in `bytes` is a legal `[a-zA-Z0-9_-]` tenant identifier byte using 6-instruction NEON `vqtbl1q_u8` or SSE2 overlapping-tail scanning.
 ///
 /// # Arguments
 ///
@@ -64,46 +79,34 @@ pub(crate) fn is_valid_tenant_id_simd(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
     let mut pos: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let vla: uint8x16_t = vdupq_n_u8(b'a');
-            let vlz: uint8x16_t = vdupq_n_u8(b'z');
-            let vua: uint8x16_t = vdupq_n_u8(b'A');
-            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
-            let v0: uint8x16_t = vdupq_n_u8(b'0');
-            let v9: uint8x16_t = vdupq_n_u8(b'9');
-            let vdash: uint8x16_t = vdupq_n_u8(b'-');
-            let vunder: uint8x16_t = vdupq_n_u8(b'_');
-            while pos + 16 <= len {
+            let vlo: uint8x16_t = vld1q_u8(TENANT_NIBBLE_LO.as_ptr());
+            let vhi: uint8x16_t = vld1q_u8(TENANT_NIBBLE_HI.as_ptr());
+            let v0f: uint8x16_t = vdupq_n_u8(0x0F);
+            while pos + 16 < len {
                 let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9));
-                let is_punct: uint8x16_t =
-                    vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder));
-                let ok: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(vlo, vandq_u8(chunk, v0f)),
+                    vqtbl1q_u8(vhi, vshrq_n_u8::<4>(chunk)),
+                );
                 if vminvq_u8(ok) == 0 {
                     return false;
                 }
                 pos += 16;
             }
-            if pos >= 16 && pos < len {
-                let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
-                let is_lower: uint8x16_t = vandq_u8(vcgeq_u8(tail, vla), vcleq_u8(tail, vlz));
-                let is_upper: uint8x16_t = vandq_u8(vcgeq_u8(tail, vua), vcleq_u8(tail, vuz));
-                let is_digit: uint8x16_t = vandq_u8(vcgeq_u8(tail, v0), vcleq_u8(tail, v9));
-                let is_punct: uint8x16_t = vorrq_u8(vceqq_u8(tail, vdash), vceqq_u8(tail, vunder));
-                let ok: uint8x16_t =
-                    vorrq_u8(vorrq_u8(is_lower, is_upper), vorrq_u8(is_digit, is_punct));
-                return vminvq_u8(ok) != 0;
-            }
+            let tail: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let ok: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(vlo, vandq_u8(tail, v0f)),
+                vqtbl1q_u8(vhi, vshrq_n_u8::<4>(tail)),
+            );
+            return vminvq_u8(ok) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -115,7 +118,7 @@ pub(crate) fn is_valid_tenant_id_simd(bytes: &[u8]) -> bool {
             let v9: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
             let vdash: __m128i = _mm_set1_epi8(b'-' as i8);
             let vunder: __m128i = _mm_set1_epi8(b'_' as i8);
-            while pos + 16 <= len {
+            while pos + 16 < len {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
                 let is_lower: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, vla), _mm_cmplt_epi8(chunk, vlz));
@@ -134,23 +137,31 @@ pub(crate) fn is_valid_tenant_id_simd(bytes: &[u8]) -> bool {
                 }
                 pos += 16;
             }
-            if pos >= 16 && pos < len {
-                let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
-                let is_lower: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(tail, vla), _mm_cmplt_epi8(tail, vlz));
-                let is_upper: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(tail, vua), _mm_cmplt_epi8(tail, vuz));
-                let is_digit: __m128i =
-                    _mm_and_si128(_mm_cmpgt_epi8(tail, v0), _mm_cmplt_epi8(tail, v9));
-                let is_punct: __m128i =
-                    _mm_or_si128(_mm_cmpeq_epi8(tail, vdash), _mm_cmpeq_epi8(tail, vunder));
-                let ok: __m128i = _mm_or_si128(
-                    _mm_or_si128(is_lower, is_upper),
-                    _mm_or_si128(is_digit, is_punct),
-                );
-                return _mm_movemask_epi8(ok) == 0xFFFF;
-            }
+            let tail: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let is_lower: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(tail, vla), _mm_cmplt_epi8(tail, vlz));
+            let is_upper: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(tail, vua), _mm_cmplt_epi8(tail, vuz));
+            let is_digit: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(tail, v0), _mm_cmplt_epi8(tail, v9));
+            let is_punct: __m128i =
+                _mm_or_si128(_mm_cmpeq_epi8(tail, vdash), _mm_cmpeq_epi8(tail, vunder));
+            let ok: __m128i = _mm_or_si128(
+                _mm_or_si128(is_lower, is_upper),
+                _mm_or_si128(is_digit, is_punct),
+            );
+            return _mm_movemask_epi8(ok) == 0xFFFF;
         }
+    }
+    while pos + 4 <= len {
+        let valid: bool = TENANT_ID_LUT[bytes[pos] as usize]
+            & TENANT_ID_LUT[bytes[pos + 1] as usize]
+            & TENANT_ID_LUT[bytes[pos + 2] as usize]
+            & TENANT_ID_LUT[bytes[pos + 3] as usize];
+        if !valid {
+            return false;
+        }
+        pos += 4;
     }
     while pos < len {
         if !TENANT_ID_LUT[bytes[pos] as usize] {
@@ -202,9 +213,15 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Extracted subdomain label when valid.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn extract_subdomain<'a>(host: &'a str, dot_base_domain: &str) -> Option<&'a str> {
-    let trimmed: &'a str = host.trim();
+    let hb: &[u8] = host.as_bytes();
+    let trimmed: &'a str = if !hb.is_empty() && hb[0] > b' ' && hb[hb.len() - 1] > b' ' {
+        host
+    } else {
+        host.trim_ascii()
+    };
     let host_no_port: &'a str = match trimmed.split_once(':') {
         Some((h, _)) => h,
         None => trimmed,
@@ -213,7 +230,9 @@ pub(crate) fn extract_subdomain<'a>(host: &'a str, dot_base_domain: &str) -> Opt
         return None;
     }
     let split_idx: usize = host_no_port.len() - dot_base_domain.len();
-    if !host_no_port.as_bytes()[split_idx..].eq_ignore_ascii_case(dot_base_domain.as_bytes()) {
+    let suffix: &[u8] = &host_no_port.as_bytes()[split_idx..];
+    let target: &[u8] = dot_base_domain.as_bytes();
+    if suffix != target && !suffix.eq_ignore_ascii_case(target) {
         return None;
     }
     let sub: &'a str = &host_no_port[..split_idx];
@@ -276,15 +295,16 @@ pub(crate) fn build_error_wire(status: HttpStatus, body: &[u8]) -> Vec<u8> {
 /// # Returns
 ///
 /// - `Option<&TenantContext>` - Borrowed resolved tenant context, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_tenant_context_ref(ctx: &Context) -> Option<&TenantContext> {
     let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
     if attrs.is_empty() {
         return None;
     }
-    if attrs.len() <= 2 && attrs.capacity() <= 16 {
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
         for (k, v) in attrs.iter() {
-            if k == ATTR_TENANT_CONTEXT_MAP_KEY {
+            if k.as_str() == ATTR_TENANT_CONTEXT_MAP_KEY {
                 return v.downcast_ref::<TenantContext>();
             }
         }
@@ -295,36 +315,46 @@ pub(crate) fn find_tenant_context_ref(ctx: &Context) -> Option<&TenantContext> {
         .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<TenantContext>())
 }
 
-/// Stashes a zero-allocation static reject marker in `ctx` so async `handle` skips re-resolution.
+/// Stashes a synchronous tenant rejection kind into a keep-alive reusable atomic slot on `ctx`.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Incoming request context.
 /// - `TenantRejectKind` - Rejection category determined synchronously.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_tenant_reject(ctx: &mut Context, kind: TenantRejectKind) {
-    let marker: &'static ArcAnySendSync = match kind {
-        TenantRejectKind::Missing => {
-            TENANT_REJECT_MISSING.get_or_init(|| Arc::new(TenantRejectKind::Missing))
-        }
-        TenantRejectKind::Unknown => {
-            TENANT_REJECT_UNKNOWN.get_or_init(|| Arc::new(TenantRejectKind::Unknown))
-        }
-        TenantRejectKind::Suspended => {
-            TENANT_REJECT_SUSPENDED.get_or_init(|| Arc::new(TenantRejectKind::Suspended))
-        }
+    let code: u8 = match kind {
+        TenantRejectKind::Missing => TENANT_REJECT_CODE_MISSING,
+        TenantRejectKind::Unknown => TENANT_REJECT_CODE_UNKNOWN,
+        TenantRejectKind::Suspended => TENANT_REJECT_CODE_SUSPENDED,
     };
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if !attrs.is_empty()
-        && let Some(slot) = attrs.get_mut(ATTR_TENANT_REJECT_MAP_KEY)
+    let slot_opt: Option<&ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_TENANT_REJECT_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)
+    } else {
+        attrs.get(ATTR_TENANT_REJECT_MAP_KEY)
+    };
+    if let Some(existing) = slot_opt
+        && let Some(slot) = existing.downcast_ref::<PendingTenantRejectSlot>()
     {
-        *slot = Arc::clone(marker);
+        slot.kind.store(code, Ordering::Relaxed);
         return;
     }
-    attrs.insert(ATTR_TENANT_REJECT_MAP_KEY.to_owned(), Arc::clone(marker));
+    let _: Option<ArcAnySendSync> = attrs.insert(
+        ATTR_TENANT_REJECT_MAP_KEY.to_owned(),
+        Arc::new(PendingTenantRejectSlot {
+            kind: AtomicU8::new(code),
+        }),
+    );
 }
 
-/// Removes and returns any synchronous tenant rejection kind stashed in `ctx`.
+/// Consumes any synchronous tenant rejection kind stashed in `ctx`, retaining the slot for keep-alive reuse.
 ///
 /// # Arguments
 ///
@@ -333,13 +363,27 @@ pub(crate) fn store_tenant_reject(ctx: &mut Context, kind: TenantRejectKind) {
 /// # Returns
 ///
 /// - `Option<TenantRejectKind>` - Stashed rejection category, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_tenant_reject(ctx: &mut Context) -> Option<TenantRejectKind> {
-    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
     if attrs.is_empty() {
         return None;
     }
-    attrs
-        .remove(ATTR_TENANT_REJECT_MAP_KEY)
-        .and_then(|arc: ArcAnySendSync| arc.downcast_ref::<TenantRejectKind>().copied())
+    let slot_opt: Option<&ArcAnySendSync> = if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_TENANT_REJECT_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)
+    } else {
+        attrs.get(ATTR_TENANT_REJECT_MAP_KEY)
+    };
+    let pending: &PendingTenantRejectSlot =
+        slot_opt.and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<PendingTenantRejectSlot>())?;
+    match pending.kind.swap(TENANT_REJECT_NONE, Ordering::Relaxed) {
+        TENANT_REJECT_CODE_MISSING => Some(TenantRejectKind::Missing),
+        TENANT_REJECT_CODE_UNKNOWN => Some(TenantRejectKind::Unknown),
+        TENANT_REJECT_CODE_SUSPENDED => Some(TenantRejectKind::Suspended),
+        _ => None,
+    }
 }

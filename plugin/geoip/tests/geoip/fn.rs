@@ -1502,3 +1502,100 @@ fn test_global_plugin_hook_and_wire_responses() {
         assert!(!two_geo.inner.is_exempt("/h_other", &Method::Get));
     });
 }
+
+#[test]
+fn test_geoip_wave20_full_coverage() {
+    assert_eq!(fast_parse_ipv4(b"1234567"), None);
+    assert_eq!(fast_parse_ipv4(b"123.123"), None);
+    assert_eq!(fast_parse_ipv4(b"1.12345"), None);
+    assert_eq!(fast_parse_ipv4(b"12.12.1"), None);
+    assert_eq!(fast_parse_ipv4(b"1.2.123"), None);
+    assert_eq!(fast_parse_ipv4(b"1.2.3x4"), None);
+    assert_eq!(fast_parse_ipv4(b"1.2.3.x"), None);
+    assert_eq!(fast_parse_ipv4(b"1.2.3.4x"), None);
+    let mut cfg: GeoIpConfig = GeoIpConfig::default();
+    for idx in 1u8..=12u8 {
+        let octet: u8 = idx * 2;
+        cfg = cfg
+            .with_trusted_proxy(&format!("10.0.{octet}.0/24"))
+            .unwrap()
+            .with_trusted_proxy(&format!("fd00:{octet}::/64"))
+            .unwrap()
+            .with_cidr_record(
+                &format!("192.168.{octet}.0/24"),
+                GeoRecord::new(*b"US", *b"NA", 100 + u32::from(idx), 0),
+            )
+            .unwrap()
+            .with_cidr_record(
+                &format!("2001:db8:{octet}::/48"),
+                GeoRecord::new(*b"DE", *b"EU", 200 + u32::from(idx), 0),
+            )
+            .unwrap();
+    }
+    let eng: GeoIpEngine = GeoIpEngine::compile(cfg).unwrap();
+    assert!(
+        eng.inner
+            .trusted_proxies
+            .contains(IpAddr::V4(Ipv4Addr::new(10, 0, 10, 1)))
+    );
+    assert!(
+        !eng.inner
+            .trusted_proxies
+            .contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+    );
+    assert!(
+        !eng.inner
+            .trusted_proxies
+            .contains(IpAddr::V4(Ipv4Addr::new(10, 0, 99, 1)))
+    );
+    assert!(
+        eng.inner
+            .trusted_proxies
+            .contains(IpAddr::V6("fd00:10::1".parse().unwrap()))
+    );
+    assert!(
+        !eng.inner
+            .trusted_proxies
+            .contains(IpAddr::V6("fd00::1".parse().unwrap()))
+    );
+    assert!(
+        !eng.inner
+            .trusted_proxies
+            .contains(IpAddr::V6("fd00:99::1".parse().unwrap()))
+    );
+    assert!(
+        eng.lookup_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 10)))
+            .is_some()
+    );
+    assert!(
+        eng.lookup_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)))
+            .is_none()
+    );
+    assert!(
+        eng.lookup_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 99, 10)))
+            .is_none()
+    );
+    assert!(
+        eng.lookup_ip(IpAddr::V6("2001:db8:10::1".parse().unwrap()))
+            .is_some()
+    );
+    assert!(
+        eng.lookup_ip(IpAddr::V6("2001:db8::1".parse().unwrap()))
+            .is_none()
+    );
+    assert!(
+        eng.lookup_ip(IpAddr::V6("2001:db8:99::1".parse().unwrap()))
+            .is_none()
+    );
+    let small_v6_eng: GeoIpEngine = GeoIpEngine::compile(
+        GeoIpConfig::default()
+            .with_cidr_record("2001:db8:1::/48", GeoRecord::new(*b"DE", *b"EU", 201, 0))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        small_v6_eng
+            .lookup_ip(IpAddr::V6("2001:db8:99::1".parse().unwrap()))
+            .is_none()
+    );
+}
