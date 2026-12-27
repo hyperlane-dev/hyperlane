@@ -128,6 +128,7 @@ pub(crate) const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
 pub(crate) const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EB;
 
 /// Lowercase hexadecimal ASCII digit lookup table.
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) const HEX_LOWER_LUT: &[u8; 16] = b"0123456789abcdef";
 
 /// Error message prefix for invalid sampling rates (`> 10_000`).

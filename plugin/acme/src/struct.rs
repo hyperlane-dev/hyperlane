@@ -100,12 +100,21 @@ pub(crate) struct AcmeChallengeEntry {
     pub(crate) expires_at: Option<Instant>,
 }
 
+/// Keep-alive reusable attribute slot staging an ACME HTTP-01 response from `evaluate` to `write_staged_response`.
+pub(crate) struct StagedAcmeSlot {
+    /// Pending staged ACME response waiting to be flushed asynchronously.
+    pub(crate) staged: Option<AcmeStagedResponse>,
+}
+
 /// Internal sharded storage shared by [`AcmeChallengeStore`] clones.
 pub(crate) struct AcmeChallengeStoreInner {
-    /// 16 sharded `RwLock` maps minimizing write-vs-read contention during renewal bursts.
-    pub(crate) shards: Box<[RwLock<HashMap<String, AcmeChallengeEntry>>; CHALLENGE_SHARD_COUNT]>,
+    /// 16 sharded `RwLock` `XxHash3_64` maps minimizing write-vs-read contention and avoiding SipHash.
+    pub(crate) shards:
+        Box<[RwLock<HashMapXxHash3_64<String, AcmeChallengeEntry>>; CHALLENGE_SHARD_COUNT]>,
     /// Optional dynamic RFC 8555 account thumbprint for stateless `<token>.<thumbprint>` mode.
     pub(crate) thumbprint: RwLock<Option<Arc<str>>>,
+    /// Lock-free flag avoiding `thumbprint.read()` on unknown tokens when no account thumbprint is set.
+    pub(crate) has_thumbprint: AtomicBool,
     /// Active count of entries across all shards.
     pub(crate) count: AtomicUsize,
     /// Configured upper bound on stored challenges.
@@ -127,6 +136,8 @@ pub(crate) struct AcmeEngineInner {
     pub(crate) mode: AcmeMode,
     /// Normalized challenge path prefix guaranteed to start and end with `/`.
     pub(crate) prefix: String,
+    /// Cached second byte of `prefix` (`prefix.as_bytes()[1]`) for O(1) non-ACME fast reject.
+    pub(crate) prefix_b1: u8,
     /// Response `Content-Type` header emitted on served challenges.
     pub(crate) content_type: AcmeContentType,
     /// Optional compiled host allowlist.

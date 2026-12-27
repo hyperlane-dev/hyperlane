@@ -176,8 +176,12 @@ pub(crate) struct CompiledAcceptPatchPolicy {
     pub(crate) bypass: bool,
     /// Normalized lowercase allowed `PATCH` media types (`type/subtype`).
     pub(crate) patch_types: Box<[Box<str>]>,
+    /// 64-bit length prefilter mask across `patch_types` (`bit i` set when an entry has length `i`).
+    pub(crate) patch_len_mask: u64,
     /// Normalized lowercase allowed `POST` media types (`type/subtype`).
     pub(crate) post_types: Box<[Box<str>]>,
+    /// 64-bit length prefilter mask across `post_types` (`bit i` set when an entry has length `i`).
+    pub(crate) post_len_mask: u64,
     /// Pre-frozen comma-separated `Accept-Patch` header value, if non-empty.
     pub(crate) accept_patch_header: Option<Box<str>>,
     /// Pre-frozen comma-separated `Accept-Post` header value, if non-empty.
@@ -224,6 +228,14 @@ pub(crate) struct AcceptPatchEngineInner {
     pub(crate) exact_small: Box<[(Box<str>, usize)]>,
     /// `O(1)` exact-path override map when exact rules exceed [`EXACT_LINEAR_THRESHOLD`].
     pub(crate) exact_map: HashMapXxHash3_64<Box<str>, usize>,
+    /// 256-bit mixed prefilter mask for exact-path overrides.
+    pub(crate) exact_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root exact-path overrides.
+    pub(crate) exact_rule_min_len: usize,
+    /// Maximum normalized length across non-root exact-path overrides.
+    pub(crate) exact_rule_max_len: usize,
+    /// Whether exact-path overrides contain root `"/"`.
+    pub(crate) exact_rule_has_root: bool,
     /// Segment-bounded prefix overrides sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixRule]>,
     /// 256-bit prefix prefilter mask for `prefix_rules`.
@@ -246,6 +258,14 @@ pub(crate) struct AcceptPatchEngineInner {
     pub(crate) reject_body: Box<[u8]>,
     /// Exact excluded normalized paths.
     pub(crate) excluded_paths: Box<[Box<str>]>,
+    /// 256-bit mixed prefilter mask for `excluded_paths`.
+    pub(crate) exclude_exact_mask: [u64; 4],
+    /// Minimum normalized length across non-root `excluded_paths`.
+    pub(crate) exclude_exact_min_len: usize,
+    /// Maximum normalized length across non-root `excluded_paths`.
+    pub(crate) exclude_exact_max_len: usize,
+    /// Whether `excluded_paths` contains root `"/"`.
+    pub(crate) exclude_exact_has_root: bool,
     /// Segment-bounded excluded normalized prefixes.
     pub(crate) excluded_prefixes: Box<[Box<str>]>,
     /// 256-bit prefix prefilter mask for `excluded_prefixes`.

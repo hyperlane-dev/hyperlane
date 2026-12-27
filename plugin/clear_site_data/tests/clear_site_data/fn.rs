@@ -1419,3 +1419,131 @@ fn clear_site_data_w15_simd_prefilter_and_large_map_edges() {
         Status::Continue
     );
 }
+
+#[test]
+fn test_clear_site_data_r80_coverage_edges() {
+    let mut empty_ctx: Context = Context::default();
+    let slot_a: ArcAnySendSync = Arc::new(1u8);
+    let slot_b: ArcAnySendSync = Arc::new(2u8);
+    put_matched_decision_arc(&mut empty_ctx, Arc::clone(&slot_a));
+    put_matched_decision_ref(&mut empty_ctx, &slot_a);
+    put_matched_decision_ref(&mut empty_ctx, &slot_b);
+    for i in 0..20usize {
+        empty_ctx.set_attribute(format!("csd-pad-{i}"), i);
+    }
+    put_matched_decision_ref(&mut empty_ctx, &slot_a);
+    let mut cfg: ClearSiteDataConfig = ClearSiteDataConfig::builder()
+        .with_exclude_path("/ex-long-path")
+        .with_exclude_path("/ex-a")
+        .with_exclude_path("/")
+        .with_exclude_prefix("/ign-long")
+        .with_exclude_prefix("/ig")
+        .with_exclude_prefix("/")
+        .with_rule(ClearSiteDataPathRule::exact(
+            "/",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ))
+        .with_rule(ClearSiteDataPathRule::exact(
+            "/logout-long",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ))
+        .with_rule(ClearSiteDataPathRule::exact(
+            "/lo",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ))
+        .with_rule(ClearSiteDataPathRule::prefix(
+            "/pref-long",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ))
+        .with_rule(ClearSiteDataPathRule::prefix(
+            "/pr",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ))
+        .with_rule(ClearSiteDataPathRule::prefix(
+            "/",
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ));
+    let eng_root: ClearSiteDataEngine = ClearSiteDataEngine::compile(cfg).unwrap();
+    let mut ctx_slashes: Context = make_https_context(Method::Post, "///", 200);
+    assert_eq!(
+        eng_root.process_request_sync(&mut ctx_slashes),
+        Status::Continue
+    );
+    cfg = ClearSiteDataConfig::builder()
+        .with_exclude_path("/ex-a")
+        .with_exclude_path("/ex-long-path")
+        .with_exclude_prefix("/ign-long");
+    for i in 0..10usize {
+        cfg = cfg.with_rule(ClearSiteDataPathRule::exact(
+            format!("/r-{i}"),
+            ClearSiteDataMethodMask::post(),
+            ClearSiteDataDirectives::logout(),
+        ));
+    }
+    cfg = cfg.with_rule(ClearSiteDataPathRule::exact(
+        "/r-999999",
+        ClearSiteDataMethodMask::delete(),
+        ClearSiteDataDirectives::logout(),
+    ));
+    let eng: ClearSiteDataEngine = ClearSiteDataEngine::compile(cfg).unwrap();
+    let mut ctx_excl_miss: Context = make_https_context(Method::Post, "/ex-b", 200);
+    assert_eq!(
+        eng.process_request_sync(&mut ctx_excl_miss),
+        Status::Continue
+    );
+    let mut ctx_map_miss: Context = make_https_context(Method::Post, "/r-x", 200);
+    assert_eq!(
+        eng.process_request_sync(&mut ctx_map_miss),
+        Status::Continue
+    );
+    let mut ctx_wrong_method: Context = make_https_context(Method::Delete, "/r-0", 200);
+    assert_eq!(
+        eng.process_request_sync(&mut ctx_wrong_method),
+        Status::Continue
+    );
+    let mut req_hdrs_edge: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_hdrs_edge.get_mut_headers().insert(
+        "x-seventeen-bytes".to_owned(),
+        VecDeque::from(["https".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = req_hdrs_edge.get_mut_headers().insert(
+        "x-twelve-byt".to_owned(),
+        VecDeque::from(["https".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = req_hdrs_edge.get_mut_headers().insert(
+        "x-fifteen-bytes".to_owned(),
+        VecDeque::from(["on".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = req_hdrs_edge.get_mut_headers().insert(
+        "x-9-bytes".to_owned(),
+        VecDeque::from(["proto=https".to_owned()]),
+    );
+    let _: Option<VecDeque<String>> = req_hdrs_edge
+        .get_mut_headers()
+        .insert("x-4b".to_owned(), VecDeque::from(["localhost".to_owned()]));
+    let _: Option<VecDeque<String>> = req_hdrs_edge
+        .get_mut_headers()
+        .insert(HEADER_X_URL_SCHEME.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = req_hdrs_edge
+        .get_mut_headers()
+        .insert(HEADER_FRONT_END_HTTPS.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = req_hdrs_edge
+        .get_mut_headers()
+        .insert(HEADER_FORWARDED.to_owned(), VecDeque::new());
+    let _: Option<VecDeque<String>> = req_hdrs_edge
+        .get_mut_headers()
+        .insert(HEADER_HOST.to_owned(), VecDeque::new());
+    assert!(!is_request_secure_context(&req_hdrs_edge, true, true));
+    let mut req_no_lh: Request = Request::default();
+    let _: Option<VecDeque<String>> = req_no_lh.get_mut_headers().insert(
+        HEADER_HOST.to_owned(),
+        VecDeque::from(["localhost".to_owned()]),
+    );
+    assert!(!is_request_secure_context(&req_no_lh, false, false));
+}

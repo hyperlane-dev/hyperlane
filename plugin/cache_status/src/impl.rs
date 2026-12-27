@@ -690,7 +690,6 @@ impl CacheStatusEngine {
         compiled_rules.sort_by(|a: &CompiledCacheStatusRule, b: &CompiledCacheStatusRule| {
             b.prefix.len().cmp(&a.prefix.len())
         });
-        let mut path_rule_mask: [u64; 4] = [0u64; 4];
         let mut path_rule_min_len: usize = usize::MAX;
         let mut path_rule_has_root: bool = false;
         for rule in &compiled_rules {
@@ -699,10 +698,16 @@ impl CacheStatusEngine {
                 path_rule_has_root = true;
                 continue;
             }
-            let b: usize = usize::from(bytes[1]);
-            path_rule_mask[b >> 6] |= 1u64 << (b & 63);
             if bytes.len() < path_rule_min_len {
                 path_rule_min_len = bytes.len();
+            }
+        }
+        let mut path_rule_mask: [u64; 4] = [0u64; 4];
+        for rule in &compiled_rules {
+            let bytes: &[u8] = rule.prefix.as_bytes();
+            if bytes.len() > 1 {
+                let b: usize = path_filter_bit(bytes, path_rule_min_len);
+                path_rule_mask[b >> 6] |= 1u64 << (b & 63);
             }
         }
         let telemetry: Box<[CacheStatusTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
@@ -752,7 +757,7 @@ impl CacheStatusEngine {
             if bytes.len() < inner.path_rule_min_len {
                 return &inner.default_rule;
             }
-            let b: usize = usize::from(bytes[1]);
+            let b: usize = path_filter_bit(bytes, inner.path_rule_min_len);
             if (inner.path_rule_mask[b >> 6] & (1u64 << (b & 63))) == 0 {
                 return &inner.default_rule;
             }
@@ -780,9 +785,14 @@ impl CacheStatusEngine {
         let Self { inner } = self;
         let stripe: &CacheStatusTelemetryStripe = &inner.telemetry[current_telemetry_stripe()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
-        if let Some(existing) = find_cache_status_ref(ctx.get_attributes())
-            && !existing.get_recorded()
-        {
+        let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+        if attrs.is_empty() {
+            return true;
+        }
+        let Some(existing) = find_cache_status_ref(attrs) else {
+            return true;
+        };
+        if !existing.get_recorded() {
             return true;
         }
         mutate_cache_status_slot(ctx, &mut CacheStatusContext::reset_in_place);

@@ -767,3 +767,76 @@ async fn edge_cases_host_set_h2_errors_and_monitor_paths() {
         AcmeDecision::Passthrough
     );
 }
+
+#[test]
+fn test_acme_r80_coverage_edges() {
+    assert!(is_all_base64url_simd(b"abc-123_XYZ"));
+    assert!(!is_all_base64url_simd(b"abc$123"));
+    assert!(is_all_base64url_simd(b"0123456789abcdef_XYZ"));
+    assert!(!is_all_base64url_simd(b"0123456789abcdef_XY$"));
+    assert!(extract_safe_host("[::1/bad]").is_none());
+    assert!(extract_safe_host("example.com\r\n").is_none());
+    assert!(extract_safe_host("example.com/bad").is_none());
+    assert!(extract_safe_host("   ").is_none());
+    assert!(extract_safe_host(&"a".repeat(MAX_HOST_LEN + 2)).is_none());
+    let mut nbuf: [MaybeUninit<u8>; 20] = [const { MaybeUninit::uninit() }; 20];
+    assert_eq!(format_usize_stack(0, &mut nbuf), b"0");
+    assert_eq!(format_usize_stack(7, &mut nbuf), b"7");
+    assert_eq!(format_usize_stack(42, &mut nbuf), b"42");
+    assert_eq!(format_usize_stack(105, &mut nbuf), b"105");
+    assert_eq!(format_usize_stack(12_345, &mut nbuf), b"12345");
+    let mut ctx_small: Context = make_ctx(Method::Get, "/", "example.com", HttpVersion::Http1_1);
+    assert!(take_staged_acme_response(&mut ctx_small).is_none());
+    ctx_small.set_attribute("other", 1usize);
+    assert!(take_staged_acme_response(&mut ctx_small).is_none());
+    store_staged_acme_response(&mut ctx_small, AcmeStagedResponse::NotFound);
+    store_staged_acme_response(&mut ctx_small, AcmeStagedResponse::MethodNotAllowed);
+    assert!(matches!(
+        take_staged_acme_response(&mut ctx_small),
+        Some(AcmeStagedResponse::MethodNotAllowed)
+    ));
+    let shared_slot: ArcAnySendSync = Arc::clone(
+        ctx_small
+            .get_attributes()
+            .get(ACME_STAGED_RESPONSE_MAP_KEY)
+            .unwrap(),
+    );
+    store_staged_acme_response(&mut ctx_small, AcmeStagedResponse::NotFound);
+    assert!(take_staged_acme_response(&mut ctx_small).is_some());
+    drop(shared_slot);
+    let _: Option<ArcAnySendSync> = ctx_small
+        .get_mut_attributes()
+        .insert(ACME_STAGED_RESPONSE_MAP_KEY.to_owned(), Arc::new(99u8));
+    assert!(take_staged_acme_response(&mut ctx_small).is_none());
+    store_staged_acme_response(&mut ctx_small, AcmeStagedResponse::NotFound);
+    let shared_take: ArcAnySendSync = Arc::clone(
+        ctx_small
+            .get_attributes()
+            .get(ACME_STAGED_RESPONSE_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(take_staged_acme_response(&mut ctx_small).is_none());
+    drop(shared_take);
+    let mut ctx_big: Context = make_ctx(Method::Get, "/", "example.com", HttpVersion::Http1_1);
+    for i in 0..20usize {
+        ctx_big.set_attribute(format!("acme-pad-{i}"), i);
+    }
+    assert!(take_staged_acme_response(&mut ctx_big).is_none());
+    store_staged_acme_response(&mut ctx_big, AcmeStagedResponse::NotFound);
+    store_staged_acme_response(&mut ctx_big, AcmeStagedResponse::MethodNotAllowed);
+    assert!(matches!(
+        take_staged_acme_response(&mut ctx_big),
+        Some(AcmeStagedResponse::MethodNotAllowed)
+    ));
+    let eng: AcmeEngine = AcmeEngine::compile(AcmeConfig::default()).unwrap();
+    let mut ctx_near_prefix: Context = make_ctx(
+        Method::Get,
+        "/.well-known/not-acme-challenge/0123456789012345678901234567890123456789012",
+        "example.com",
+        HttpVersion::Http1_1,
+    );
+    assert_eq!(
+        eng.evaluate(&mut ctx_near_prefix),
+        AcmeDecision::Passthrough
+    );
+}

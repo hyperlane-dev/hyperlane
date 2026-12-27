@@ -189,10 +189,20 @@ pub(crate) struct MatchedClearDecision {
 
 /// Shared immutable compiled state backing [`ClearSiteDataEngine`].
 pub(crate) struct ClearSiteDataEngineInner {
+    /// Bitwise OR of `methods` masks across all compiled rules for O(1) method bypass.
+    pub(crate) all_rules_methods_mask: u16,
     /// Linear small-set exact-path rule buckets (`<= EXACT_LINEAR_THRESHOLD`) avoiding SipHash.
     pub(crate) exact_small: ExactRuleSmall,
     /// `O(1)` exact-path rule buckets (supporting multiple methods/triggers on the same path).
     pub(crate) exact_rules: ExactRuleMap,
+    /// 256-bit mixed prefilter mask for exact-path rules.
+    pub(crate) exact_rule_mask: [u64; 4],
+    /// Minimum normalized length across non-root exact-path rules.
+    pub(crate) exact_rule_min_len: usize,
+    /// Maximum normalized length across non-root exact-path rules.
+    pub(crate) exact_rule_max_len: usize,
+    /// Whether exact-path rules contain root `"/"`.
+    pub(crate) exact_rule_has_root: bool,
     /// Segment-bounded prefix rule buckets sorted longest-prefix first.
     pub(crate) prefix_rules: Box<[CompiledPrefixClearRule]>,
     /// 256-bit second-byte prefilter mask for `prefix_rules` (`byte[1]` after leading `'/'`).
@@ -217,6 +227,14 @@ pub(crate) struct ClearSiteDataEngineInner {
     pub(crate) header_mode: ClearSiteDataHeaderMode,
     /// Exact excluded paths.
     pub(crate) exclude_paths: Box<[Box<str>]>,
+    /// 256-bit mixed prefilter mask for `exclude_paths`.
+    pub(crate) exclude_exact_mask: [u64; 4],
+    /// Minimum normalized length across non-root `exclude_paths`.
+    pub(crate) exclude_exact_min_len: usize,
+    /// Maximum normalized length across non-root `exclude_paths`.
+    pub(crate) exclude_exact_max_len: usize,
+    /// Whether `exclude_paths` contains root `"/"`.
+    pub(crate) exclude_exact_has_root: bool,
     /// Segment-bounded excluded path prefixes.
     pub(crate) exclude_prefixes: Box<[Box<str>]>,
     /// 256-bit second-byte prefilter mask for `exclude_prefixes` (`byte[1]` after leading `'/'`).

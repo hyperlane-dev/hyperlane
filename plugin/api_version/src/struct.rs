@@ -138,6 +138,18 @@ pub(crate) struct CompiledPolicy {
     pub(crate) canonical_attrs: [ArcAnySendSync; VERSION_SOURCE_SLOTS],
 }
 
+/// Borrowed version candidate extracted from an incoming request.
+pub(crate) struct ExtractedVersionCandidate<'a> {
+    /// Raw borrowed version token string.
+    pub(crate) token: &'a str,
+    /// Pre-resolved policy index when already verified by the strategy (e.g. `PathPrefix`).
+    pub(crate) resolved_index: Option<usize>,
+    /// Extraction strategy that matched.
+    pub(crate) source: VersionSource,
+    /// Remainder path tail when `strip_version_prefix` is active.
+    pub(crate) tail: Option<&'a str>,
+}
+
 /// Immutable compiled engine state shared across worker threads via [`Arc`].
 pub(crate) struct ApiVersionEngineInner {
     /// Operating mode (`Enforce` or `Monitor`).
@@ -146,6 +158,8 @@ pub(crate) struct ApiVersionEngineInner {
     pub(crate) strategies: Box<[VersionSource]>,
     /// Pre-compiled version policies indexed by `policy_index`.
     pub(crate) policies: Box<[CompiledPolicy]>,
+    /// 64-bit token length prefilter mask across all registered versions and aliases.
+    pub(crate) policy_len_mask: u64,
     /// Linear small-table lookup when entry count `<= EXACT_SET_THRESHOLD` (avoids hashing).
     pub(crate) policy_lookup_small: Box<[(Box<str>, usize)]>,
     /// `XxHash3_64` lookup mapping canonical version names and aliases when count `> EXACT_SET_THRESHOLD`.
@@ -178,10 +192,20 @@ pub(crate) struct ApiVersionEngineInner {
     pub(crate) vary_tokens: Box<[String]>,
     /// Pre-formatted `Vary` header value used when the response has no existing `Vary` header.
     pub(crate) vary_joined: Option<String>,
+    /// Fast flag skipping all exemption checks when no exempt paths or prefixes exist.
+    pub(crate) has_exemptions: bool,
     /// Linear table of exempt exact paths when count `<= EXACT_SET_THRESHOLD`.
     pub(crate) exempt_small: Box<[String]>,
     /// Optional `XxHash3_64` set of exempt exact paths when count `> EXACT_SET_THRESHOLD`.
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
+    /// 256-bit prefilter mask over non-root exact exempt paths.
+    pub(crate) exempt_exact_mask: [u64; 4],
+    /// Minimum length across non-root exact exempt paths.
+    pub(crate) exempt_exact_min_len: usize,
+    /// Maximum length across non-root exact exempt paths.
+    pub(crate) exempt_exact_max_len: usize,
+    /// Whether exact exempt paths include `"/"`.
+    pub(crate) exempt_exact_has_root: bool,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
     /// Minimum byte length across non-root `exempt_prefixes`.

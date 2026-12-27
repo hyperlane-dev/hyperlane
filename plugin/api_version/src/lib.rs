@@ -53,8 +53,8 @@ use {
     hyperlane::{
         ACCEPT, ArcAnySendSync, CONTENT_LENGTH, CONTENT_TYPE, Context, HashMapXxHash3_64,
         HashMapXxHash3_64Factory, HashSetXxHash3_64, HashSetXxHash3_64Factory, HttpStatus,
-        HttpVersion, Method, Request, RequestHeaders, Response, ResponseError, ResponseHeaders,
-        ServerHook, Status, Stream, VARY, request_middleware, response_middleware,
+        HttpVersion, Method, Request, RequestHeaders, RequestQuerys, Response, ResponseError,
+        ResponseHeaders, ServerHook, Status, Stream, VARY, request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

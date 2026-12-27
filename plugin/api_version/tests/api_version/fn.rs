@@ -1438,3 +1438,107 @@ fn api_version_wave14_large_maps_prefix_mask_and_sync_hook_coverage() {
         Some(Status::Continue)
     );
 }
+
+#[test]
+fn test_api_version_r80_coverage_edges() {
+    assert_eq!(path_filter_bit(b"/a", 2), usize::from(b'a'));
+    let mut big_q: RequestQuerys = RequestQuerys::default();
+    for i in 0..20usize {
+        let mut dq: VecDeque<String> = VecDeque::new();
+        dq.push_back(format!("v{i}"));
+        let _: Option<VecDeque<String>> = big_q.insert(format!("q{i}"), dq);
+    }
+    assert_eq!(find_query_param_front(&big_q, "q5"), Some("v5"));
+    assert_eq!(find_query_param_front(&big_q, "missing"), None);
+    let mut small_q: RequestQuerys = RequestQuerys::default();
+    let mut sq: VecDeque<String> = VecDeque::new();
+    sq.push_back("1".to_owned());
+    let _: Option<VecDeque<String>> = small_q.insert("other".to_owned(), sq);
+    assert_eq!(find_query_param_front(&small_q, "version"), None);
+    let mut ctx_attr: Context = make_ctx(Method::Get, "/v1/a", HttpVersion::Http1_1);
+    ctx_attr.set_attribute("unrelated", 1usize);
+    let arc1: ArcAnySendSync = Arc::new(1usize);
+    let arc2: ArcAnySendSync = Arc::new(2usize);
+    set_context_attr_reusing_slot(&mut ctx_attr, "k.slot", Arc::clone(&arc1));
+    set_context_attr_ref_reusing_slot(&mut ctx_attr, "k.ref", &arc1);
+    set_context_attr_ref_reusing_slot(&mut ctx_attr, "k.ref", &arc2);
+    for i in 0..20usize {
+        ctx_attr.set_attribute(format!("av-pad-{i}"), i);
+    }
+    set_context_attr_ref_reusing_slot(&mut ctx_attr, "k.ref", &arc1);
+    let mut empty_rh: ResponseHeaders = ResponseHeaders::default();
+    append_response_header_unique(
+        &mut empty_rh,
+        LINK_HEADER,
+        "<https://a>; rel=successor-version",
+    );
+    let mut empty_rh2: ResponseHeaders = ResponseHeaders::default();
+    let accept_toks: [String; 1] = ["Accept".to_owned()];
+    merge_vary_header(&mut empty_rh2, &accept_toks, "Accept");
+    let mut big_rh: ResponseHeaders = ResponseHeaders::default();
+    for i in 0..20usize {
+        let mut dq: VecDeque<String> = VecDeque::new();
+        dq.push_back("v".to_owned());
+        let _: Option<VecDeque<String>> = big_rh.insert(format!("x-r-{i}"), dq);
+    }
+    append_response_header_unique(
+        &mut big_rh,
+        LINK_HEADER,
+        "<https://a>; rel=successor-version",
+    );
+    merge_vary_header(&mut big_rh, &accept_toks, "Accept");
+    let mut ex_cfg: ApiVersionConfig = ApiVersionConfig::default()
+        .with_exempt_path("/")
+        .with_exempt_path("/a")
+        .with_exempt_path("/health")
+        .with_resolved_request_header(None)
+        .with_response_version_header(None)
+        .with_strategies(vec![VersionSource::Header])
+        .with_policy(ApiVersionPolicy::new(
+            "v1",
+            VersionLifecycle::Deprecated {
+                deprecation_ts: Some(1_700_000_000),
+                sunset_http_date: Some("Wed, 11 Nov 2026 11:11:11 GMT".to_owned()),
+                successor_link: Some("https://docs.example.com/v2".to_owned()),
+            },
+        ));
+    let ex_eng: ApiVersionEngine = ApiVersionEngine::compile(ex_cfg.clone()).unwrap();
+    let mut ctx_r: Context = make_ctx(Method::Get, "/", HttpVersion::Http1_1);
+    assert!(matches!(
+        ex_eng.evaluate_request(&mut ctx_r),
+        ApiVersionDecision::Skipped
+    ));
+    let mut ctx_non_ex: Context = make_ctx(Method::Get, "/hxxxxx", HttpVersion::Http1_1);
+    add_req_header(&mut ctx_non_ex, DEFAULT_API_VERSION_HEADER, "v1");
+    assert!(matches!(
+        ex_eng.evaluate_request(&mut ctx_non_ex),
+        ApiVersionDecision::Allowed(_)
+    ));
+    ctx_non_ex.get_mut_response().set_header("x-existing", "1");
+    assert!(ex_eng.apply_response(&mut ctx_non_ex));
+    let no_vary_eng: ApiVersionEngine =
+        ApiVersionEngine::compile(ex_cfg.clone().with_emit_vary(false)).unwrap();
+    let mut ctx_nv: Context = make_ctx(Method::Get, "/items", HttpVersion::Http1_1);
+    add_req_header(&mut ctx_nv, DEFAULT_API_VERSION_HEADER, "v1");
+    assert!(matches!(
+        no_vary_eng.evaluate_request(&mut ctx_nv),
+        ApiVersionDecision::Allowed(_)
+    ));
+    ctx_nv.get_mut_response().set_header("x-existing", "1");
+    assert!(no_vary_eng.apply_response(&mut ctx_nv));
+    for i in 0..12usize {
+        ex_cfg = ex_cfg.with_exempt_path(format!("/skip-{i}"));
+    }
+    let many_ex_eng: ApiVersionEngine = ApiVersionEngine::compile(ex_cfg).unwrap();
+    let mut ctx_hit_set: Context = make_ctx(Method::Get, "/skip-5", HttpVersion::Http1_1);
+    assert!(matches!(
+        many_ex_eng.evaluate_request(&mut ctx_hit_set),
+        ApiVersionDecision::Skipped
+    ));
+    let mut ctx_miss_set: Context = make_ctx(Method::Get, "/skip-x", HttpVersion::Http1_1);
+    add_req_header(&mut ctx_miss_set, DEFAULT_API_VERSION_HEADER, "v1");
+    assert!(matches!(
+        many_ex_eng.evaluate_request(&mut ctx_miss_set),
+        ApiVersionDecision::Allowed(_)
+    ));
+}

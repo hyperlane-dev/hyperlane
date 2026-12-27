@@ -1096,15 +1096,13 @@ fn test_wire_frames_h2_fallback_and_global_plugin_hooks() {
 
 #[test]
 fn test_accept_patch_full_branch_coverage_edges() {
-    assert!(!content_type_matches_allowed(
+    let allowed_slice: [Box<str>; 1] = [Box::from(MIME_MERGE_PATCH_JSON)];
+    let len_mask: u64 = build_media_type_len_mask(&allowed_slice);
+    assert!(!content_type_matches_allowed_masked(
         "application/merge-patch+xxxx",
-        &[Box::from(MIME_MERGE_PATCH_JSON)]
+        &allowed_slice,
+        len_mask
     ));
-    let (m2, min2, root2): PrefixFilterMeta = build_prefix_filter(["/a", "/ab"]);
-    assert_eq!(min2, 2);
-    assert!(!root2);
-    assert!(matches_prefix_filter(&m2, min2, root2, "/a/1"));
-    assert!(!matches_prefix_filter(&m2, min2, root2, "/"));
     assert!(matches_segment_prefix("/anything", "/"));
     assert!(matches_segment_prefix("/docs", "/docs"));
 
@@ -1228,5 +1226,131 @@ fn test_accept_patch_full_branch_coverage_edges() {
         AcceptPatchPlugin::summary(&direct_ctx)
             .unwrap()
             .get_advertised_accept_patch()
+    );
+}
+
+#[test]
+fn test_accept_patch_r80_coverage_edges() {
+    let allowed_pair: [Box<str>; 2] = [
+        Box::from("application/json"),
+        Box::from("application/merge-patch+json"),
+    ];
+    let pair_mask: u64 = build_media_type_len_mask(&allowed_pair);
+    assert!(content_type_matches_allowed_masked(
+        "application/merge-patch+json",
+        &allowed_pair,
+        pair_mask
+    ));
+    let mut cfg: AcceptPatchConfig = AcceptPatchConfig::default()
+        .with_advertise_mode(AcceptPatchAdvertiseMode::OptionsOnly)
+        .with_excluded_path("/longer-ex")
+        .with_excluded_path("/ex")
+        .with_excluded_path("/")
+        .with_excluded_prefix("/longer-pref")
+        .with_excluded_prefix("/pr")
+        .with_excluded_prefix("/")
+        .with_path_rule(AcceptPatchPathRule::exact("/", [MIME_JSON_PATCH_JSON]))
+        .with_path_rule(AcceptPatchPathRule::exact(
+            "/longer-rule",
+            [MIME_JSON_PATCH_JSON],
+        ))
+        .with_path_rule(AcceptPatchPathRule::exact("/a", [MIME_JSON_PATCH_JSON]))
+        .with_path_rule(AcceptPatchPathRule::prefix(
+            "/longer-p",
+            [MIME_JSON_PATCH_JSON],
+        ))
+        .with_path_rule(AcceptPatchPathRule::prefix("/d", [MIME_JSON_PATCH_JSON]))
+        .with_path_rule(AcceptPatchPathRule::prefix("/", [MIME_JSON_PATCH_JSON]));
+    for i in 0..10usize {
+        cfg = cfg.with_path_rule(AcceptPatchPathRule::exact(
+            format!("/r-{i}"),
+            [MIME_JSON_PATCH_JSON],
+        ));
+    }
+    let eng: AcceptPatchEngine = AcceptPatchEngine::compile(cfg).unwrap();
+    let mut ctx_root_excl: Context = make_ctx(Method::Patch, "/", Some("text/plain"));
+    assert_eq!(
+        eng.evaluate_request_sync(&mut ctx_root_excl),
+        Some(Status::Continue)
+    );
+    let eng_no_root_pref: AcceptPatchEngine = AcceptPatchEngine::compile(
+        AcceptPatchConfig::default()
+            .with_advertise_mode(AcceptPatchAdvertiseMode::OptionsOnly)
+            .with_excluded_path("/ex-a")
+            .with_excluded_path("/ex-long-path")
+            .with_excluded_path("/")
+            .with_excluded_prefix("/ign-long")
+            .with_excluded_prefix("/ig")
+            .with_path_rule(AcceptPatchPathRule::exact("/r-0", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-1", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-2", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-3", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-4", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-5", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-6", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-7", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact("/r-8", [MIME_JSON_PATCH_JSON]))
+            .with_path_rule(AcceptPatchPathRule::exact(
+                "/r-999999",
+                [MIME_JSON_PATCH_JSON],
+            ))
+            .with_path_rule(AcceptPatchPathRule::prefix("/docs", [MIME_JSON_PATCH_JSON])),
+    )
+    .unwrap();
+    let mut ctx_excl_miss: Context = make_ctx(Method::Get, "/ex-b", None);
+    assert_eq!(
+        eng_no_root_pref.evaluate_request_sync(&mut ctx_excl_miss),
+        Some(Status::Continue)
+    );
+    ctx_excl_miss.get_mut_response().set_status_code(200);
+    ctx_excl_miss.get_mut_response().set_header("x-pre", "1");
+    assert_eq!(
+        eng_no_root_pref.apply_response_sync(&mut ctx_excl_miss),
+        Status::Continue
+    );
+    let mut ctx_map_miss: Context = make_ctx(Method::Get, "/r-x", None);
+    assert_eq!(
+        eng_no_root_pref.evaluate_request_sync(&mut ctx_map_miss),
+        Some(Status::Continue)
+    );
+    let eng_adv: AcceptPatchEngine = AcceptPatchEngine::compile(
+        AcceptPatchConfig::default()
+            .with_path_rule(AcceptPatchPathRule::prefix("/docs", [MIME_JSON_PATCH_JSON])),
+    )
+    .unwrap();
+    let mut ctx_big: Context = make_ctx(Method::Get, "/docs/x", None);
+    for i in 0..20usize {
+        ctx_big.set_attribute(format!("pad-{i}"), i);
+    }
+    assert_eq!(
+        eng_adv.evaluate_request_sync(&mut ctx_big),
+        Some(Status::Continue)
+    );
+    let shared_arc: ArcAnySendSync =
+        Arc::clone(ctx_big.get_attributes().get(ATTR_SUMMARY_MAP_KEY).unwrap());
+    ctx_big.get_mut_response().set_status_code(200);
+    assert_eq!(eng_adv.apply_response_sync(&mut ctx_big), Status::Continue);
+    drop(shared_arc);
+    let mut ctx_wrong_slot: Context = make_ctx(Method::Get, "/docs/x", None);
+    let _: Option<ArcAnySendSync> = ctx_wrong_slot
+        .get_mut_attributes()
+        .insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(1u8));
+    ctx_wrong_slot.get_mut_response().set_status_code(200);
+    assert_eq!(
+        eng_adv.apply_response_sync(&mut ctx_wrong_slot),
+        Status::Continue
+    );
+    let mut ctx_no_ow: Context = make_ctx(Method::Get, "/docs/x", None);
+    ctx_no_ow.get_mut_response().set_status_code(200);
+    ctx_no_ow
+        .get_mut_response()
+        .set_header(HEADER_ACCEPT_PATCH, "custom/patch");
+    ctx_no_ow
+        .get_mut_response()
+        .set_header(HEADER_ACCEPT_POST, "custom/post");
+    ctx_no_ow.get_mut_response().set_header(HEADER_ALLOW, "GET");
+    assert_eq!(
+        eng_adv.apply_response_sync(&mut ctx_no_ow),
+        Status::Continue
     );
 }

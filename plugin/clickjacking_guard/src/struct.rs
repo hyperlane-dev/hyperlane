@@ -166,6 +166,17 @@ pub(crate) struct CompiledOriginRule {
     pub(crate) is_wildcard: bool,
 }
 
+/// Borrowed `Content-Type`, `X-Frame-Options` presence, and existing CSP value scanned in a single pass.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScannedResponseHeaders<'a> {
+    /// Borrowed last `Content-Type` header value, if present.
+    pub(crate) content_type: Option<&'a str>,
+    /// `true` when an `X-Frame-Options` response header is already present.
+    pub(crate) has_xfo: bool,
+    /// Borrowed last matching CSP or `Content-Security-Policy-Report-Only` header value, if present.
+    pub(crate) existing_csp: Option<&'a str>,
+}
+
 /// Borrowed Fetch Metadata, `Origin`, `Referer`, and `Host` headers extracted in a single pass.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ScannedFrameHeaders<'a> {

@@ -837,3 +837,119 @@ fn b3_propagation_w15_prefilter_and_large_map_edges() {
     assert!(!pref_eng.is_path_exempt("/"));
     assert!(!pref_eng.is_path_exempt("/zzz/item"));
 }
+
+#[test]
+fn test_b3_propagation_r80_coverage_edges() {
+    let b128: u16 = deterministic_bps_bucket(b"0123456789abcdef0123456789abcdef");
+    assert!(b128 < B3_MAX_SAMPLING_BPS);
+    let b64: u16 = deterministic_bps_bucket(b"0123456789abcdef");
+    assert!(b64 < B3_MAX_SAMPLING_BPS);
+    let b_other: u16 = deterministic_bps_bucket(b"short");
+    assert!(b_other < B3_MAX_SAMPLING_BPS);
+    assert_eq!(path_filter_bit(b"/a", 2), usize::from(b'a'));
+    let fast_no_debug_eng: B3PropagationEngine = B3PropagationEngine::compile(
+        B3PropagationConfig::default()
+            .with_honor_debug_flag(false)
+            .with_w3c_traceparent_bridge(true),
+    )
+    .unwrap();
+    let mut ctx_d: Context = make_ctx(
+        "/api",
+        &[(
+            B3_HEADER_SINGLE,
+            "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-d",
+        )],
+    );
+    assert!(fast_no_debug_eng.apply_request(&mut ctx_d));
+    assert_eq!(
+        B3PropagationPlugin::get_b3_context(&ctx_d)
+            .unwrap()
+            .get_sample_state(),
+        B3SampleState::Accept
+    );
+    let mut ctx_0: Context = make_ctx(
+        "/api",
+        &[(
+            B3_HEADER_SINGLE,
+            "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-0",
+        )],
+    );
+    assert!(fast_no_debug_eng.apply_request(&mut ctx_0));
+    assert_eq!(
+        B3PropagationPlugin::get_b3_context(&ctx_0)
+            .unwrap()
+            .get_sample_state(),
+        B3SampleState::Deny
+    );
+    let fast_debug_bridge_eng: B3PropagationEngine = B3PropagationEngine::compile(
+        B3PropagationConfig::default()
+            .with_honor_debug_flag(true)
+            .with_w3c_traceparent_bridge(true),
+    )
+    .unwrap();
+    let mut ctx_dbg_fast: Context = make_ctx(
+        "/api",
+        &[(
+            B3_HEADER_SINGLE,
+            "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-d",
+        )],
+    );
+    assert!(fast_debug_bridge_eng.apply_request(&mut ctx_dbg_fast));
+    assert_eq!(
+        B3PropagationPlugin::get_b3_context(&ctx_dbg_fast)
+            .unwrap()
+            .get_sample_state(),
+        B3SampleState::Debug
+    );
+    let mut ctx_dbg_general: Context = make_ctx(
+        "/api",
+        &[
+            (B3_HEADER_TRACE_ID, "80f198ee56343ba8"),
+            (B3_HEADER_SPAN_ID, "e457b5a2e4d86bd1"),
+            (B3_HEADER_FLAGS, "1"),
+        ],
+    );
+    assert!(fast_debug_bridge_eng.apply_request(&mut ctx_dbg_general));
+    assert_eq!(
+        B3PropagationPlugin::get_b3_context(&ctx_dbg_general)
+            .unwrap()
+            .get_sample_state(),
+        B3SampleState::Debug
+    );
+    let mut ctx_ex_miss: Context = make_ctx("/a", &[]);
+    let mut ex_list: Vec<String> = Vec::new();
+    for i in 0..12usize {
+        ex_list.push(format!("/ex-{i}"));
+    }
+    let ex_eng: B3PropagationEngine = B3PropagationEngine::compile(
+        B3PropagationConfig::default()
+            .with_exempt_paths(ex_list)
+            .with_exempt_prefixes(["/a"]),
+    )
+    .unwrap();
+    assert!(ex_eng.apply_request(&mut ctx_ex_miss));
+    assert!(!ex_eng.is_path_exempt("/ex-z"));
+    let fast_no_bridge_eng: B3PropagationEngine = B3PropagationEngine::compile(
+        B3PropagationConfig::default().with_w3c_traceparent_bridge(false),
+    )
+    .unwrap();
+    let mut ctx_nb: Context = make_ctx(
+        "/api",
+        &[(
+            B3_HEADER_SINGLE,
+            "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1",
+        )],
+    );
+    assert!(fast_no_bridge_eng.apply_request(&mut ctx_nb));
+    let bad_51_cases: [&str; 5] = [
+        "80f198ee56343ba864fe8b2a57d3eff7Xe457b5a2e4d86bd1-1",
+        "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1X1",
+        "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-z",
+        "00000000000000000000000000000000-e457b5a2e4d86bd1-1",
+        "80f198ee56343ba864fe8b2a57d3eff7-0000000000000000-1",
+    ];
+    for raw in bad_51_cases {
+        let mut ctx_bad: Context = make_ctx("/api", &[(B3_HEADER_SINGLE, raw)]);
+        let _: bool = fast_no_bridge_eng.apply_request(&mut ctx_bad);
+    }
+}

@@ -314,27 +314,128 @@ pub(crate) fn extract_media_type_essence_simd<'a>(raw: &'a str) -> &'a str {
     head.trim_ascii()
 }
 
-/// Checks whether a normalized request `Content-Type` header matches any allowed lowercase media type (case-insensitive).
+/// Computes a 64-bit length bitmask across normalized media types (`bit 63` covers lengths `>= 63`).
+///
+/// # Arguments
+///
+/// - `&[Box<str>]` - Compiled lowercase media types.
+///
+/// # Returns
+///
+/// - `u64` - Bitmask of present byte lengths.
+pub(crate) fn build_media_type_len_mask(allowed: &[Box<str>]) -> u64 {
+    let mut mask: u64 = 0;
+    for entry in allowed {
+        let bit: usize = entry.len().min(63);
+        mask |= 1u64 << bit;
+    }
+    mask
+}
+
+/// Checks whether a normalized request `Content-Type` header matches any allowed lowercase media type (case-insensitive)
+/// using a 64-bit length prefilter mask to reject length mismatches in a single branch.
 ///
 /// # Arguments
 ///
 /// - `&str` - Raw `Content-Type` header value.
 /// - `&[Box<str>]` - Compiled lowercase allowed `type/subtype` slice.
+/// - `u64` - Precomputed 64-bit length mask from [`build_media_type_len_mask`].
 ///
 /// # Returns
 ///
 /// - `bool` - `true` when the stripped media-type essence matches an allowed entry.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn content_type_matches_allowed(raw_ct: &str, allowed: &[Box<str>]) -> bool {
+pub(crate) fn content_type_matches_allowed_masked(
+    raw_ct: &str,
+    allowed: &[Box<str>],
+    len_mask: u64,
+) -> bool {
     let essence: &str = extract_media_type_essence_simd(raw_ct);
     let essence_len: usize = essence.len();
+    let bit: usize = essence_len.min(63);
+    if (len_mask & (1u64 << bit)) == 0 {
+        return false;
+    }
     for entry in allowed {
         if entry.len() == essence_len && essence.eq_ignore_ascii_case(entry.as_ref()) {
             return true;
         }
     }
     false
+}
+
+/// Builds a 256-bit exact-path prefilter mask, min/max non-root lengths, and root flag.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding normalized exact path strings.
+///
+/// # Returns
+///
+/// - `ExactFilterMeta` - `(mask, min_len, max_len, has_root)`.
+pub(crate) fn build_exact_filter<'a, I>(paths: I) -> ExactFilterMeta
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut collected: Vec<&'a [u8]> = Vec::new();
+    let mut min_len: usize = usize::MAX;
+    let mut max_len: usize = 0;
+    let mut has_root: bool = false;
+    for path in paths {
+        let bytes: &[u8] = path.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+            continue;
+        }
+        if bytes.len() < min_len {
+            min_len = bytes.len();
+        }
+        if bytes.len() > max_len {
+            max_len = bytes.len();
+        }
+        collected.push(bytes);
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for bytes in collected {
+        let b: usize = prefix_filter_bit(bytes, min_len);
+        mask[b >> 6] |= 1u64 << (b & 63);
+    }
+    (mask, min_len, max_len, has_root)
+}
+
+/// Checks in O(1) whether `lookup` can match any exact path guarded by a 256-bit prefilter.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit prefilter mask.
+/// - `usize` - Minimum length across non-root exact paths.
+/// - `usize` - Maximum length across non-root exact paths.
+/// - `bool` - Whether root `"/"` is present.
+/// - `&str` - Normalized request path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when probing the exact-path table is required.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_exact_filter(
+    mask: &[u64; 4],
+    min_len: usize,
+    max_len: usize,
+    has_root: bool,
+    lookup: &str,
+) -> bool {
+    let bytes: &[u8] = lookup.as_bytes();
+    let len: usize = bytes.len();
+    if len <= 1 {
+        return has_root;
+    }
+    if len < min_len || len > max_len {
+        return false;
+    }
+    let b: usize = prefix_filter_bit(bytes, min_len);
+    (mask[b >> 6] & (1u64 << (b & 63))) != 0
 }
 
 /// Computes a 0..256 prefilter bit index for a normalized `/`-anchored path (`len >= min_len`).
@@ -805,6 +906,78 @@ pub(crate) fn put_summary_slot(ctx: &mut Context, summary: AcceptPatchSummary) {
     }
     let _: Option<ArcAnySendSync> =
         attrs.insert(ATTR_SUMMARY_MAP_KEY.to_owned(), Arc::new(summary));
+}
+
+/// Updates the response-phase `advertised_accept_patch` flag in place and returns the active outcome
+/// in a single attribute map lookup (avoiding separate read + write scans).
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `bool` - Whether `Accept-Patch` was stamped onto the response.
+/// - `bool` - Whether a per-path override rule matched when creating a fresh summary.
+///
+/// # Returns
+///
+/// - `AcceptPatchOutcome` - Active request outcome for optional diagnostic header emission.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn update_summary_for_response(
+    ctx: &mut Context,
+    advertised_patch: bool,
+    matched_override: bool,
+) -> AcceptPatchOutcome {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_SUMMARY_MAP_KEY)
+            .map(|(_, s): (&String, &mut ArcAnySendSync)| s)
+    } else {
+        attrs.get_mut(ATTR_SUMMARY_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if advertised_patch {
+            if let Some(any_mut) = Arc::get_mut(slot)
+                && let Some(existing) = any_mut.downcast_mut::<AcceptPatchSummary>()
+            {
+                existing.advertised_accept_patch = true;
+                return existing.outcome;
+            }
+            let prev: AcceptPatchSummary = slot
+                .downcast_ref::<AcceptPatchSummary>()
+                .copied()
+                .unwrap_or_default();
+            let outcome: AcceptPatchOutcome = prev.get_outcome();
+            *slot = Arc::new(AcceptPatchSummary {
+                outcome,
+                matched_override: prev.get_matched_override(),
+                method_enforced: prev.get_method_enforced(),
+                media_type_valid: prev.get_media_type_valid(),
+                advertised_accept_patch: true,
+            });
+            return outcome;
+        }
+        return slot
+            .downcast_ref::<AcceptPatchSummary>()
+            .map(|s: &AcceptPatchSummary| s.get_outcome())
+            .unwrap_or(AcceptPatchOutcome::Allowed);
+    }
+    if advertised_patch {
+        let _: Option<ArcAnySendSync> = attrs.insert(
+            ATTR_SUMMARY_MAP_KEY.to_owned(),
+            Arc::new(AcceptPatchSummary {
+                outcome: AcceptPatchOutcome::Allowed,
+                matched_override,
+                method_enforced: false,
+                media_type_valid: true,
+                advertised_accept_patch: true,
+            }),
+        );
+    }
+    AcceptPatchOutcome::Allowed
 }
 
 /// Reads the stored [`AcceptPatchSummary`] from `ctx` without SipHash on compact attribute maps.

@@ -255,16 +255,13 @@ impl Debug for AltSvcEngine {
     /// - `fmt::Result` - Formatting result.
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let Self { inner } = self;
-        let path_rule_count: usize = inner.exact_path_rules.len() + inner.prefix_path_rules.len();
+        let path_rule_count: usize = inner.exact_path_count + inner.prefix_path_rules.len();
         formatter
             .debug_struct(DEBUG_ENGINE_NAME)
             .field(DEBUG_FIELD_HEADER, &inner.default_header)
             .field(DEBUG_FIELD_GUARD_MODE, &inner.alt_used_guard_mode)
             .field(DEBUG_FIELD_PATH_RULES, &path_rule_count)
-            .field(
-                DEBUG_FIELD_ALLOWED_HOSTS,
-                &inner.allowed_alt_used_hosts.len(),
-            )
+            .field(DEBUG_FIELD_ALLOWED_HOSTS, &inner.allowed_alt_used_count)
             .finish()
     }
 }
@@ -282,20 +279,36 @@ impl AltSvcEngine {
     /// - `Result<Self, AltSvcError>` - Compiled engine or validation error.
     pub fn compile(config: AltSvcConfig) -> Result<Self, AltSvcError> {
         let default_header: Option<Arc<str>> = compile_directive(config.get_directive())?;
-        let mut exact_path_rules: HashMap<Box<str>, Option<Arc<str>>> = HashMap::new();
+        let mut exact_staging: HashMapXxHash3_64<Box<str>, Option<Arc<str>>> =
+            HashMapXxHash3_64Factory::hash_map_xx_hash3_64();
         let mut prefix_map: HashMap<Box<str>, Option<Arc<str>>> = HashMap::new();
         for rule in config.get_path_rules() {
             let norm: Box<str> = normalize_path_pattern(rule.get_pattern())?;
             let compiled: Option<Arc<str>> = compile_directive(rule.get_directive())?;
             match rule.get_match_kind() {
                 AltSvcPathMatch::Exact => {
-                    let _: Option<Option<Arc<str>>> = exact_path_rules.insert(norm, compiled);
+                    let _: Option<Option<Arc<str>>> = exact_staging.insert(norm, compiled);
                 }
                 AltSvcPathMatch::Prefix => {
                     let _: Option<Option<Arc<str>>> = prefix_map.insert(norm, compiled);
                 }
             }
         }
+        let exact_path_count: usize = exact_staging.len();
+        let exact_filter: AltSvcExactFilter =
+            build_exact_filter(exact_staging.keys().map(Box::as_ref));
+        let (exact_path_small, exact_path_map): ExactPathPartition =
+            if exact_path_count <= EXACT_LINEAR_THRESHOLD {
+                (
+                    exact_staging
+                        .into_iter()
+                        .collect::<Vec<(Box<str>, Option<Arc<str>>)>>()
+                        .into_boxed_slice(),
+                    None,
+                )
+            } else {
+                (Box::from([]), Some(exact_staging))
+            };
         let mut prefix_vec: Vec<CompiledAltSvcPrefixRule> = prefix_map
             .into_iter()
             .map(
@@ -313,12 +326,31 @@ impl AltSvcEngine {
                     .then_with(|| a.prefix.cmp(&b.prefix))
             },
         );
-        let has_path_rules: bool = !exact_path_rules.is_empty() || !prefix_vec.is_empty();
-        let mut allowed_alt_used_hosts: HashSet<Box<str>> = HashSet::new();
+        let prefix_filter: AltSvcPrefixFilter = build_prefix_filter(
+            prefix_vec
+                .iter()
+                .map(|r: &CompiledAltSvcPrefixRule| r.prefix.as_ref()),
+        );
+        let has_path_rules: bool = exact_path_count > 0 || !prefix_vec.is_empty();
+        let mut allowed_staging: HashSetXxHash3_64<Box<str>> =
+            HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
         for host in config.get_allowed_alt_used_hosts() {
             let norm: Box<str> = normalize_alt_used_host(host)?;
-            let _: bool = allowed_alt_used_hosts.insert(norm);
+            let _: bool = allowed_staging.insert(norm);
         }
+        let allowed_alt_used_count: usize = allowed_staging.len();
+        let (allowed_alt_used_small, allowed_alt_used_set): AllowedHostPartition =
+            if allowed_alt_used_count <= ALLOWED_HOST_LINEAR_THRESHOLD {
+                (
+                    allowed_staging
+                        .into_iter()
+                        .collect::<Vec<Box<str>>>()
+                        .into_boxed_slice(),
+                    None,
+                )
+            } else {
+                (Box::from([]), Some(allowed_staging))
+            };
         let reject_status: usize = config.get_reject_status();
         if !(MIN_REJECT_STATUS..=MAX_REJECT_STATUS).contains(&reject_status) {
             return Err(AltSvcError::InvalidRejectStatus(reject_status));
@@ -335,15 +367,21 @@ impl AltSvcEngine {
         Ok(Self {
             inner: Arc::new(AltSvcEngineInner {
                 default_header,
-                exact_path_rules,
+                exact_path_small,
+                exact_path_map,
+                exact_path_count,
+                exact_filter,
                 prefix_path_rules: prefix_vec.into_boxed_slice(),
+                prefix_filter,
                 has_path_rules,
                 skip_if_present: config.get_skip_if_present(),
                 skip_on_h3: config.get_skip_on_h3(),
                 only_on_tls: config.get_only_on_tls(),
                 only_on_success: config.get_only_on_success(),
                 alt_used_guard_mode: config.get_alt_used_guard_mode(),
-                allowed_alt_used_hosts,
+                allowed_alt_used_small,
+                allowed_alt_used_set,
+                allowed_alt_used_count,
                 allow_missing_alt_used: config.get_allow_missing_alt_used(),
                 allow_same_host_alt_used: config.get_allow_same_host_alt_used(),
                 reject_status,
@@ -386,12 +424,27 @@ impl AltSvcEngine {
             } else {
                 trimmed
             };
-            if let Some(exact) = inner.exact_path_rules.get(normalized) {
+            if !inner.exact_path_small.is_empty() {
+                if matches_exact_filter(&inner.exact_filter, normalized) {
+                    for (pat, header) in inner.exact_path_small.iter() {
+                        if pat.as_ref() == normalized {
+                            return header.as_deref();
+                        }
+                    }
+                }
+            } else if let Some(ref map) = inner.exact_path_map
+                && matches_exact_filter(&inner.exact_filter, normalized)
+                && let Some(exact) = map.get(normalized)
+            {
                 return exact.as_deref();
             }
-            for rule in inner.prefix_path_rules.iter() {
-                if matches_segment_prefix(normalized, &rule.prefix) {
-                    return rule.header.as_deref();
+            if !inner.prefix_path_rules.is_empty()
+                && matches_prefix_filter(&inner.prefix_filter, normalized)
+            {
+                for rule in inner.prefix_path_rules.iter() {
+                    if matches_segment_prefix(normalized, &rule.prefix) {
+                        return rule.header.as_deref();
+                    }
                 }
             }
         }
@@ -447,125 +500,172 @@ impl AltSvcEngine {
         let stripe: &AltSvcTelemetryStripe = &inner.telemetry[current_stripe_index()];
         stripe.total_requests.fetch_add(1, Ordering::Relaxed);
         let is_h3: bool = *ctx.get_request().get_version() == HttpVersion::Http3;
-        let raw_alt_used: Option<String> = ctx
-            .get_request()
-            .try_get_header(ALT_USED_REQUEST_HEADER_NAME)
-            .and_then(|values: VecDeque<String>| values.front().cloned());
+        let mut alt_used_stack: [MaybeUninit<u8>; AUTHORITY_STACK_CAP] =
+            [const { MaybeUninit::uninit() }; AUTHORITY_STACK_CAP];
+        let mut alt_used_heap: Option<String> = None;
+        let mut alt_used_len: usize = 0;
+        let has_alt_used: bool = if let Some(raw) = find_request_header_front(
+            ctx.get_request().get_headers(),
+            ALT_USED_REQUEST_HEADER_NAME,
+        ) {
+            let trimmed: &str = raw.trim();
+            let tb: &[u8] = trimmed.as_bytes();
+            if tb.len() <= AUTHORITY_STACK_CAP {
+                for (i, &b) in tb.iter().enumerate() {
+                    alt_used_stack[i].write(b);
+                }
+                alt_used_len = tb.len();
+            } else {
+                alt_used_heap = Some(trimmed.to_owned());
+            }
+            true
+        } else {
+            false
+        };
         if inner.alt_used_guard_mode == AltUsedGuardMode::Disabled {
-            match raw_alt_used {
-                None => {
-                    stripe.alt_used_missing.fetch_add(1, Ordering::Relaxed);
-                    if !is_h3 {
-                        stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    }
-                    let mut state: AltSvcContext = ctx
-                        .try_get_attribute::<AltSvcContext, _>(ALT_SVC_ATTR)
-                        .unwrap_or_default();
+            if !has_alt_used {
+                stripe.alt_used_missing.fetch_add(1, Ordering::Relaxed);
+                if !is_h3 {
+                    stripe.fast_path_hits.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
                     state.set_is_h3_request(true);
                     state.set_guard_decision(AltUsedDecision::GuardDisabled);
-                    ctx.set_attribute(ALT_SVC_ATTR, state);
-                    return true;
-                }
-                Some(raw) => {
-                    let trimmed: &str = raw.trim();
-                    let parsed: Option<String> = if validate_authority_syntax(trimmed, false, false)
-                    {
-                        stripe.alt_used_parsed.fetch_add(1, Ordering::Relaxed);
-                        Some(trimmed.to_ascii_lowercase())
-                    } else {
-                        stripe.alt_used_invalid.fetch_add(1, Ordering::Relaxed);
-                        None
-                    };
-                    let mut state: AltSvcContext = ctx
-                        .try_get_attribute::<AltSvcContext, _>(ALT_SVC_ATTR)
-                        .unwrap_or_default();
-                    state.set_alt_used(parsed);
-                    state.set_is_h3_request(is_h3);
-                    state.set_guard_decision(AltUsedDecision::GuardDisabled);
-                    ctx.set_attribute(ALT_SVC_ATTR, state);
-                    return true;
-                }
+                });
+                return true;
             }
+            let trimmed: &str = match alt_used_heap.as_deref() {
+                Some(s) => s,
+                // SAFETY: `alt_used_stack[..alt_used_len]` holds valid UTF-8 bytes copied from `trimmed`.
+                None => unsafe {
+                    from_utf8_unchecked(from_raw_parts(
+                        alt_used_stack.as_ptr().cast::<u8>(),
+                        alt_used_len,
+                    ))
+                },
+            };
+            let valid: bool = validate_authority_syntax(trimmed, false, false);
+            if valid {
+                stripe.alt_used_parsed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stripe.alt_used_invalid.fetch_add(1, Ordering::Relaxed);
+            }
+            mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+                if valid {
+                    set_opt_ascii_lower_reuse(&mut state.alt_used, trimmed);
+                } else {
+                    state.set_alt_used(None);
+                }
+                state.set_is_h3_request(is_h3);
+                state.set_guard_decision(AltUsedDecision::GuardDisabled);
+            });
+            return true;
         }
-        let mut state: AltSvcContext = ctx
-            .try_get_attribute::<AltSvcContext, _>(ALT_SVC_ATTR)
-            .unwrap_or_default();
-        state.set_is_h3_request(is_h3);
-        let Some(raw) = raw_alt_used else {
+        if !has_alt_used {
             stripe.alt_used_missing.fetch_add(1, Ordering::Relaxed);
             if inner.allow_missing_alt_used {
                 stripe.guard_allowed.fetch_add(1, Ordering::Relaxed);
-                state.set_alt_used(None);
-                state.set_guard_decision(AltUsedDecision::AllowedMissing);
-                ctx.set_attribute(ALT_SVC_ATTR, state);
+                mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+                    state.set_is_h3_request(is_h3);
+                    state.set_alt_used(None);
+                    state.set_guard_decision(AltUsedDecision::AllowedMissing);
+                });
                 return true;
             }
             let enforced: bool = inner.alt_used_guard_mode == AltUsedGuardMode::Enforce;
-            if enforced {
+            let decision: AltUsedDecision = if enforced {
                 stripe
                     .guard_blocked_enforced
                     .fetch_add(1, Ordering::Relaxed);
-                state.set_guard_decision(AltUsedDecision::BlockedEnforced);
+                AltUsedDecision::BlockedEnforced
             } else {
                 stripe
                     .guard_blocked_report_only
                     .fetch_add(1, Ordering::Relaxed);
-                state.set_guard_decision(AltUsedDecision::BlockedReportOnly);
-            }
-            state.set_alt_used(None);
-            ctx.set_attribute(ALT_SVC_ATTR, state);
+                AltUsedDecision::BlockedReportOnly
+            };
+            mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+                state.set_is_h3_request(is_h3);
+                state.set_alt_used(None);
+                state.set_guard_decision(decision);
+            });
             return !enforced;
+        }
+        let trimmed: &str = match alt_used_heap.as_deref() {
+            Some(s) => s,
+            // SAFETY: `alt_used_stack[..alt_used_len]` holds valid UTF-8 bytes copied from `trimmed`.
+            None => unsafe {
+                from_utf8_unchecked(from_raw_parts(
+                    alt_used_stack.as_ptr().cast::<u8>(),
+                    alt_used_len,
+                ))
+            },
         };
-        let trimmed: &str = raw.trim();
         if !validate_authority_syntax(trimmed, false, false) {
             stripe.alt_used_invalid.fetch_add(1, Ordering::Relaxed);
             let enforced: bool = inner.alt_used_guard_mode == AltUsedGuardMode::Enforce;
-            if enforced {
+            let decision: AltUsedDecision = if enforced {
                 stripe
                     .guard_blocked_enforced
                     .fetch_add(1, Ordering::Relaxed);
-                state.set_guard_decision(AltUsedDecision::BlockedEnforced);
+                AltUsedDecision::BlockedEnforced
             } else {
                 stripe
                     .guard_blocked_report_only
                     .fetch_add(1, Ordering::Relaxed);
-                state.set_guard_decision(AltUsedDecision::BlockedReportOnly);
-            }
-            state.set_alt_used(None);
-            ctx.set_attribute(ALT_SVC_ATTR, state);
+                AltUsedDecision::BlockedReportOnly
+            };
+            mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+                state.set_is_h3_request(is_h3);
+                state.set_alt_used(None);
+                state.set_guard_decision(decision);
+            });
             return !enforced;
         }
         stripe.alt_used_parsed.fetch_add(1, Ordering::Relaxed);
         let same_host: bool = inner.allow_same_host_alt_used && matches_request_host(ctx, trimmed);
-        let listed: bool =
-            !same_host && matches_allowed_alt_used(trimmed, &inner.allowed_alt_used_hosts);
-        state.set_alt_used(Some(trimmed.to_ascii_lowercase()));
+        let listed: bool = !same_host
+            && matches_allowed_alt_used_fast(
+                trimmed,
+                &inner.allowed_alt_used_small,
+                inner.allowed_alt_used_set.as_ref(),
+            );
         if same_host {
             stripe.guard_allowed.fetch_add(1, Ordering::Relaxed);
-            state.set_guard_decision(AltUsedDecision::AllowedSameHost);
-            ctx.set_attribute(ALT_SVC_ATTR, state);
+            mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+                state.set_is_h3_request(is_h3);
+                set_opt_ascii_lower_reuse(&mut state.alt_used, trimmed);
+                state.set_guard_decision(AltUsedDecision::AllowedSameHost);
+            });
             return true;
         }
         if listed {
             stripe.guard_allowed.fetch_add(1, Ordering::Relaxed);
-            state.set_guard_decision(AltUsedDecision::AllowedListed);
-            ctx.set_attribute(ALT_SVC_ATTR, state);
+            mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+                state.set_is_h3_request(is_h3);
+                set_opt_ascii_lower_reuse(&mut state.alt_used, trimmed);
+                state.set_guard_decision(AltUsedDecision::AllowedListed);
+            });
             return true;
         }
         let enforced: bool = inner.alt_used_guard_mode == AltUsedGuardMode::Enforce;
-        if enforced {
+        let decision: AltUsedDecision = if enforced {
             stripe
                 .guard_blocked_enforced
                 .fetch_add(1, Ordering::Relaxed);
-            state.set_guard_decision(AltUsedDecision::BlockedEnforced);
+            AltUsedDecision::BlockedEnforced
         } else {
             stripe
                 .guard_blocked_report_only
                 .fetch_add(1, Ordering::Relaxed);
-            state.set_guard_decision(AltUsedDecision::BlockedReportOnly);
-        }
-        ctx.set_attribute(ALT_SVC_ATTR, state);
+            AltUsedDecision::BlockedReportOnly
+        };
+        mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+            state.set_is_h3_request(is_h3);
+            set_opt_ascii_lower_reuse(&mut state.alt_used, trimmed);
+            state.set_guard_decision(decision);
+        });
         !enforced
     }
 
@@ -600,8 +700,7 @@ impl AltSvcEngine {
                 return false;
             }
         }
-        let (override_val, suppressed): (Option<Arc<str>>, bool) = ctx
-            .try_get_attribute_ref::<AltSvcContext, _>(ALT_SVC_ATTR)
+        let (override_val, suppressed): (Option<Arc<str>>, bool) = find_alt_svc_ctx_ref(ctx)
             .map_or((None, false), |state: &AltSvcContext| {
                 (
                     state.try_get_override_header().clone(),
@@ -718,21 +817,20 @@ impl AltSvcPlugin {
         ctx: &mut Context,
         directive: &AltSvcDirective,
     ) -> Result<(), AltSvcError> {
-        let compiled: Option<Arc<str>> = compile_directive(directive)?;
-        let mut state: AltSvcContext = ctx
-            .try_get_attribute::<AltSvcContext, _>(ALT_SVC_ATTR)
-            .unwrap_or_default();
-        match compiled {
-            Some(header) => {
-                state.set_override_header(Some(header));
-                state.set_suppress_response(false);
-            }
-            None => {
-                state.set_override_header(None);
-                state.set_suppress_response(true);
-            }
-        }
-        ctx.set_attribute(ALT_SVC_ATTR, state);
+        let mut compiled: Option<Arc<str>> = compile_directive(directive)?;
+        mutate_alt_svc_ctx_slot(
+            ctx,
+            &mut |state: &mut AltSvcContext| match compiled.take() {
+                Some(header) => {
+                    state.set_override_header(Some(header));
+                    state.set_suppress_response(false);
+                }
+                None => {
+                    state.set_override_header(None);
+                    state.set_suppress_response(true);
+                }
+            },
+        );
         Ok(())
     }
 
@@ -742,12 +840,10 @@ impl AltSvcPlugin {
     ///
     /// - `&mut Context` - Active request context.
     pub fn clear_alt_svc(ctx: &mut Context) {
-        let mut state: AltSvcContext = ctx
-            .try_get_attribute::<AltSvcContext, _>(ALT_SVC_ATTR)
-            .unwrap_or_default();
-        state.set_override_header(Some(Arc::from(ALT_SVC_CLEAR_VALUE)));
-        state.set_suppress_response(false);
-        ctx.set_attribute(ALT_SVC_ATTR, state);
+        mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+            state.set_override_header(Some(Arc::from(ALT_SVC_CLEAR_VALUE)));
+            state.set_suppress_response(false);
+        });
     }
 
     /// Suppresses emitting `Alt-Svc` on the response for the current request.
@@ -756,12 +852,10 @@ impl AltSvcPlugin {
     ///
     /// - `&mut Context` - Active request context.
     pub fn suppress_alt_svc(ctx: &mut Context) {
-        let mut state: AltSvcContext = ctx
-            .try_get_attribute::<AltSvcContext, _>(ALT_SVC_ATTR)
-            .unwrap_or_default();
-        state.set_override_header(None);
-        state.set_suppress_response(true);
-        ctx.set_attribute(ALT_SVC_ATTR, state);
+        mutate_alt_svc_ctx_slot(ctx, &mut |state: &mut AltSvcContext| {
+            state.set_override_header(None);
+            state.set_suppress_response(true);
+        });
     }
 
     /// Returns the normalized inbound `Alt-Used` authority (`host[:port]`) extracted for `ctx`.
@@ -775,8 +869,7 @@ impl AltSvcPlugin {
     /// - `Option<String>` - Normalized inbound `Alt-Used` authority, if present and valid.
     #[must_use]
     pub fn get_alt_used(ctx: &Context) -> Option<String> {
-        ctx.try_get_attribute_ref::<AltSvcContext, _>(ALT_SVC_ATTR)
-            .and_then(|state: &AltSvcContext| state.try_get_alt_used().clone())
+        find_alt_svc_ctx_ref(ctx).and_then(|state: &AltSvcContext| state.try_get_alt_used().clone())
     }
 
     /// Reports whether the incoming request in `ctx` was served over HTTP/3.
@@ -790,11 +883,10 @@ impl AltSvcPlugin {
     /// - `bool` - `true` when request arrived over HTTP/3.
     #[must_use]
     pub fn is_h3_request(ctx: &Context) -> bool {
-        ctx.try_get_attribute_ref::<AltSvcContext, _>(ALT_SVC_ATTR)
-            .map_or(
-                *ctx.get_request().get_version() == HttpVersion::Http3,
-                |state: &AltSvcContext| state.get_is_h3_request(),
-            )
+        find_alt_svc_ctx_ref(ctx).map_or(
+            *ctx.get_request().get_version() == HttpVersion::Http3,
+            |state: &AltSvcContext| state.get_is_h3_request(),
+        )
     }
 
     /// Returns the inbound `Alt-Used` guard evaluation decision recorded for `ctx`.
@@ -808,8 +900,7 @@ impl AltSvcPlugin {
     /// - `Option<AltUsedDecision>` - Recorded guard decision, if evaluated.
     #[must_use]
     pub fn get_guard_decision(ctx: &Context) -> Option<AltUsedDecision> {
-        ctx.try_get_attribute_ref::<AltSvcContext, _>(ALT_SVC_ATTR)
-            .map(|state: &AltSvcContext| state.get_guard_decision())
+        find_alt_svc_ctx_ref(ctx).map(|state: &AltSvcContext| state.get_guard_decision())
     }
 }
 
@@ -832,7 +923,7 @@ impl ServerHook for AltSvcRequestHook {
     /// Zero-future synchronous fast path evaluating inbound `Alt-Used` without heap or future overhead.
     ///
     /// Returns `Some(Status::Continue)` immediately for allowed/disabled/report-only requests, or
-    /// stages [`AltUsedRejectMarker`] and returns `None` so [`Self::handle`] transmits the rejection.
+    /// stages [`AltUsedRejectSlot`] and returns `None` so [`Self::handle`] transmits the rejection.
     ///
     /// # Arguments
     ///
@@ -849,7 +940,7 @@ impl ServerHook for AltSvcRequestHook {
         if engine.evaluate_request(ctx) {
             Some(Status::Continue)
         } else {
-            ctx.set_attribute(ALT_USED_REJECT_MARKER_ATTR, AltUsedRejectMarker);
+            set_alt_used_reject_slot(ctx);
             None
         }
     }
@@ -869,11 +960,7 @@ impl ServerHook for AltSvcRequestHook {
         let Some(engine) = GLOBAL_ENGINE.get() else {
             return Status::Continue;
         };
-        let staged: bool = ctx
-            .try_get_attribute_ref::<AltUsedRejectMarker, _>(ALT_USED_REJECT_MARKER_ATTR)
-            .is_some();
-        if staged {
-            ctx.remove_attribute(ALT_USED_REJECT_MARKER_ATTR);
+        if take_alt_used_reject_slot(ctx) {
             send_guard_rejection(&engine.inner, stream, ctx).await;
             return Status::Reject;
         }

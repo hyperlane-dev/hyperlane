@@ -572,19 +572,23 @@ fn test_request_evaluation_and_response_filtering_branches() {
 #[test]
 fn test_alt_used_guard_modes_and_long_host_fallback() {
     let long_host: String = format!("{}.example.com:443", "a".repeat(260));
-    let mut empty_set: HashSet<Box<str>> = HashSet::new();
-    assert!(!matches_allowed_alt_used(
+    let mut empty_set: HashSetXxHash3_64<Box<str>> =
+        HashSetXxHash3_64Factory::hash_set_xx_hash3_64();
+    assert!(!matches_allowed_alt_used_fast(
         "edge.example.com:443",
-        &empty_set
+        &[],
+        None
     ));
     empty_set.insert(long_host.clone().into_boxed_str());
-    assert!(matches_allowed_alt_used(
+    assert!(matches_allowed_alt_used_fast(
         &long_host.to_ascii_uppercase(),
-        &empty_set
+        &[],
+        Some(&empty_set)
     ));
-    assert!(!matches_allowed_alt_used(
+    assert!(!matches_allowed_alt_used_fast(
         &format!("b{}", &long_host[1..]),
-        &empty_set
+        &[],
+        Some(&empty_set)
     ));
 
     let mut report_cfg: AltSvcConfig = AltSvcConfig::default();
@@ -855,4 +859,172 @@ async fn test_hooks_frozen_421_wire_and_global_lifecycle() {
     send_guard_rejection(&installed.inner, &mut mock_stream, &mut h3_head_ctx).await;
     assert_eq!(h3_head_ctx.get_response().get_status_code(), 421);
     assert!(h3_head_ctx.get_response().get_body().is_empty());
+}
+
+#[test]
+fn test_alt_svc_r80_coverage_edges() {
+    let mut root_cfg: AltSvcConfig = AltSvcConfig::default();
+    root_cfg
+        .add_path_rule(AltSvcPathRule::exact("/", AltSvcDirective::Clear))
+        .add_path_rule(AltSvcPathRule::exact("/longer-ex", AltSvcDirective::Clear))
+        .add_path_rule(AltSvcPathRule::exact("/a", AltSvcDirective::Clear))
+        .add_path_rule(AltSvcPathRule::prefix("/", AltSvcDirective::Clear))
+        .add_path_rule(AltSvcPathRule::prefix("/longer-pr", AltSvcDirective::Clear))
+        .add_path_rule(AltSvcPathRule::prefix("/p", AltSvcDirective::Clear));
+    let root_eng: AltSvcEngine = AltSvcEngine::compile(root_cfg).unwrap();
+    let mut ctx_r1: Context = make_ctx("/", HttpVersion::Http1_1, Method::Get, "example.com");
+    assert!(root_eng.apply_response(&mut ctx_r1));
+    let mut ctx_r2: Context = make_ctx("/zzz", HttpVersion::Http1_1, Method::Get, "example.com");
+    assert!(root_eng.apply_response(&mut ctx_r2));
+    let mut sm_hdrs: RequestHeaders = RequestHeaders::default();
+    let _: Option<VecDeque<String>> =
+        sm_hdrs.insert("x-same-8".to_owned(), VecDeque::from(["v".to_owned()]));
+    assert_eq!(
+        find_request_header_front(&sm_hdrs, ALT_USED_REQUEST_HEADER_NAME),
+        None
+    );
+    let mut big_hdrs: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        let mut dq: VecDeque<String> = VecDeque::new();
+        dq.push_back("v".to_owned());
+        let _: Option<VecDeque<String>> = big_hdrs.insert(format!("x-h-{i}"), dq);
+    }
+    let mut au: VecDeque<String> = VecDeque::new();
+    au.push_back("edge.example.com:443".to_owned());
+    let _: Option<VecDeque<String>> = big_hdrs.insert(ALT_USED_REQUEST_HEADER_NAME.to_owned(), au);
+    assert_eq!(
+        find_request_header_front(&big_hdrs, ALT_USED_REQUEST_HEADER_NAME),
+        Some("edge.example.com:443")
+    );
+    let mut empty_rej_ctx: Context =
+        make_ctx("/", HttpVersion::Http1_1, Method::Get, "example.com");
+    set_alt_used_reject_slot(&mut empty_rej_ctx);
+    assert!(take_alt_used_reject_slot(&mut empty_rej_ctx));
+    let mut pref_only_cfg: AltSvcConfig = AltSvcConfig::default();
+    pref_only_cfg.add_path_rule(AltSvcPathRule::prefix("/cdn", AltSvcDirective::Clear));
+    let pref_only_eng: AltSvcEngine = AltSvcEngine::compile(pref_only_cfg).unwrap();
+    let mut ctx_po: Context = make_ctx("/cdn/a", HttpVersion::Http1_1, Method::Get, "example.com");
+    assert!(pref_only_eng.apply_response(&mut ctx_po));
+    let mut ctx_slot: Context = make_ctx("/", HttpVersion::Http1_1, Method::Get, "example.com");
+    ctx_slot.set_attribute("unrelated", 1usize);
+    assert!(find_alt_svc_ctx_ref(&ctx_slot).is_none());
+    assert!(!take_alt_used_reject_slot(&mut ctx_slot));
+    set_alt_used_reject_slot(&mut ctx_slot);
+    set_alt_used_reject_slot(&mut ctx_slot);
+    let shared_rej: ArcAnySendSync = Arc::clone(
+        ctx_slot
+            .get_attributes()
+            .get(ALT_USED_REJECT_MAP_KEY)
+            .unwrap(),
+    );
+    assert!(!take_alt_used_reject_slot(&mut ctx_slot));
+    set_alt_used_reject_slot(&mut ctx_slot);
+    drop(shared_rej);
+    assert!(take_alt_used_reject_slot(&mut ctx_slot));
+    assert!(!take_alt_used_reject_slot(&mut ctx_slot));
+    let _: Option<ArcAnySendSync> = ctx_slot
+        .get_mut_attributes()
+        .insert(ALT_USED_REJECT_MAP_KEY.to_owned(), Arc::new(7u8));
+    assert!(!take_alt_used_reject_slot(&mut ctx_slot));
+    set_alt_used_reject_slot(&mut ctx_slot);
+    let _: Option<ArcAnySendSync> = ctx_slot
+        .get_mut_attributes()
+        .insert(ALT_SVC_ATTR_MAP_KEY.to_owned(), Arc::new(7u8));
+    mutate_alt_svc_ctx_slot(&mut ctx_slot, &mut |s: &mut AltSvcContext| {
+        set_opt_ascii_lower_reuse(&mut s.alt_used, "EDGE.EXAMPLE.COM:443");
+        set_opt_ascii_lower_reuse(&mut s.alt_used, "NEXT.EXAMPLE.COM:443");
+    });
+    assert_eq!(
+        find_alt_svc_ctx_ref(&ctx_slot)
+            .unwrap()
+            .try_get_alt_used()
+            .as_deref(),
+        Some("next.example.com:443")
+    );
+    let shared_ctx_arc: ArcAnySendSync =
+        Arc::clone(ctx_slot.get_attributes().get(ALT_SVC_ATTR_MAP_KEY).unwrap());
+    mutate_alt_svc_ctx_slot(&mut ctx_slot, &mut |s: &mut AltSvcContext| {
+        s.set_is_h3_request(true);
+    });
+    drop(shared_ctx_arc);
+    let mut ctx_big: Context = make_ctx("/", HttpVersion::Http1_1, Method::Get, "example.com");
+    for i in 0..20usize {
+        ctx_big.set_attribute(format!("as-pad-{i}"), i);
+    }
+    assert!(find_alt_svc_ctx_ref(&ctx_big).is_none());
+    assert!(!take_alt_used_reject_slot(&mut ctx_big));
+    mutate_alt_svc_ctx_slot(&mut ctx_big, &mut |s: &mut AltSvcContext| {
+        s.set_is_h3_request(true);
+    });
+    assert!(find_alt_svc_ctx_ref(&ctx_big).is_some());
+    set_alt_used_reject_slot(&mut ctx_big);
+    assert!(take_alt_used_reject_slot(&mut ctx_big));
+    let mut ctx_tls_other: Context =
+        make_ctx("/", HttpVersion::Http1_1, Method::Get, "example.com");
+    set_req_header(&mut ctx_tls_other, "x-seventeen-bytes", "https");
+    set_req_header(&mut ctx_tls_other, "x-9-bytes", "proto=https");
+    set_req_header(&mut ctx_tls_other, "x-unrelated", "1");
+    set_req_header(&mut ctx_tls_other, "forwarded", "proto=http");
+    assert!(!is_tls_request(&ctx_tls_other));
+    let mut resp_sm: Response = Response::default();
+    resp_sm.set_header("x-one", "1");
+    write_alt_svc_header(&mut resp_sm, "h3=\":443\"");
+    write_alt_svc_header(&mut resp_sm, "h3=\":443\"");
+    write_alt_svc_header(&mut resp_sm, "h3=\":8443\"");
+    let _: Option<VecDeque<String>> = resp_sm
+        .get_mut_headers()
+        .insert(ALT_SVC_HEADER_NAME.to_owned(), VecDeque::new());
+    write_alt_svc_header(&mut resp_sm, "h3=\":443\"");
+    let mut resp_big: Response = Response::default();
+    for i in 0..20usize {
+        resp_big.set_header(format!("x-r-{i}"), "v");
+    }
+    write_alt_svc_header(&mut resp_big, "h3=\":443\"");
+    let mut small_allowed_cfg: AltSvcConfig = AltSvcConfig::default();
+    small_allowed_cfg
+        .set_alt_used_guard_mode(AltUsedGuardMode::Enforce)
+        .add_allowed_alt_used_host("edge1.example.com:443");
+    let small_allowed_eng: AltSvcEngine = AltSvcEngine::compile(small_allowed_cfg).unwrap();
+    let mut ctx_same_len_miss: Context =
+        make_ctx("/", HttpVersion::Http1_1, Method::Get, "example.com");
+    set_req_header(
+        &mut ctx_same_len_miss,
+        ALT_USED_REQUEST_HEADER_NAME,
+        "other.example.com:443",
+    );
+    assert!(!small_allowed_eng.evaluate_request(&mut ctx_same_len_miss));
+    let mut large_cfg: AltSvcConfig = AltSvcConfig::default();
+    large_cfg.set_alt_used_guard_mode(AltUsedGuardMode::Enforce);
+    for i in 0..12usize {
+        large_cfg
+            .add_path_rule(AltSvcPathRule::exact(
+                format!("/ex-{i}"),
+                AltSvcDirective::Clear,
+            ))
+            .add_allowed_alt_used_host(format!("edge-{i}.example.com:443"));
+    }
+    let long_host: String = format!("{}.example.com:443", "a".repeat(260));
+    let large_eng: AltSvcEngine = AltSvcEngine::compile(large_cfg).unwrap();
+    let mut ctx_ex: Context = make_ctx("/ex-5", HttpVersion::Http1_1, Method::Get, "example.com");
+    set_req_header(
+        &mut ctx_ex,
+        ALT_USED_REQUEST_HEADER_NAME,
+        "EDGE-3.EXAMPLE.COM:443",
+    );
+    assert!(large_eng.evaluate_request(&mut ctx_ex));
+    assert!(large_eng.apply_response(&mut ctx_ex));
+    let mut ctx_ex_miss: Context =
+        make_ctx("/ex-99", HttpVersion::Http1_1, Method::Get, "example.com");
+    set_req_header(&mut ctx_ex_miss, ALT_USED_REQUEST_HEADER_NAME, &long_host);
+    assert!(!large_eng.evaluate_request(&mut ctx_ex_miss));
+    assert!(large_eng.apply_response(&mut ctx_ex_miss));
+    let mut ctx_ex_filter_miss: Context =
+        make_ctx("/zzz", HttpVersion::Http1_1, Method::Get, "example.com");
+    assert!(large_eng.apply_response(&mut ctx_ex_filter_miss));
+    let mut dis_cfg: AltSvcConfig = AltSvcConfig::default();
+    dis_cfg.set_alt_used_guard_mode(AltUsedGuardMode::Disabled);
+    let dis_eng: AltSvcEngine = AltSvcEngine::compile(dis_cfg).unwrap();
+    let mut ctx_long_dis: Context = make_ctx("/", HttpVersion::Http1_1, Method::Get, "example.com");
+    set_req_header(&mut ctx_long_dis, ALT_USED_REQUEST_HEADER_NAME, &long_host);
+    assert!(dis_eng.evaluate_request(&mut ctx_long_dis));
 }

@@ -59,8 +59,17 @@ impl HostMatcher {
     pub(crate) fn matches(&self, host_no_port: &str) -> bool {
         let Self { small, set } = self;
         if let Some(hash_set) = set {
-            let lowered: String = host_no_port.to_ascii_lowercase();
-            return hash_set.contains(&lowered);
+            let bytes: &[u8] = host_no_port.as_bytes();
+            let len: usize = bytes.len();
+            let mut stack: [MaybeUninit<u8>; MAX_HOST_LEN] =
+                [const { MaybeUninit::uninit() }; MAX_HOST_LEN];
+            for (i, &b) in bytes.iter().enumerate() {
+                stack[i].write(b.to_ascii_lowercase());
+            }
+            // SAFETY: `extract_safe_host` bounds `len <= MAX_HOST_LEN` and validates UTF-8 ASCII bytes.
+            let lower: &str =
+                unsafe { from_utf8_unchecked(from_raw_parts(stack.as_ptr().cast::<u8>(), len)) };
+            return hash_set.contains(lower);
         }
         small
             .iter()
@@ -239,12 +248,17 @@ impl AcmeChallengeStore {
         content_type: AcmeContentType,
         thumbprint: Option<Arc<str>>,
     ) -> Self {
-        let shards: Box<[RwLock<HashMap<String, AcmeChallengeEntry>>; CHALLENGE_SHARD_COUNT]> =
-            Box::new(from_fn(|_: usize| RwLock::new(HashMap::new())));
+        let has_thumb: bool = thumbprint.is_some();
+        let shards: Box<
+            [RwLock<HashMapXxHash3_64<String, AcmeChallengeEntry>>; CHALLENGE_SHARD_COUNT],
+        > = Box::new(from_fn(|_: usize| {
+            RwLock::new(HashMapXxHash3_64Factory::hash_map_xx_hash3_64())
+        }));
         Self {
             inner: Arc::new(AcmeChallengeStoreInner {
                 shards,
                 thumbprint: RwLock::new(thumbprint),
+                has_thumbprint: AtomicBool::new(has_thumb),
                 count: AtomicUsize::new(0),
                 max_challenges,
                 content_type,
@@ -286,8 +300,8 @@ impl AcmeChallengeStore {
             expires_at,
         };
         let shard_idx: usize = challenge_shard_index(token);
-        let mut guard: RwLockWriteGuard<'_, HashMap<String, AcmeChallengeEntry>> = inner.shards
-            [shard_idx]
+        let mut guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, AcmeChallengeEntry>> = inner
+            .shards[shard_idx]
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if guard.contains_key(token) {
@@ -321,6 +335,7 @@ impl AcmeChallengeStore {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = Some(Arc::from(account_thumbprint));
+        inner.has_thumbprint.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -332,6 +347,7 @@ impl AcmeChallengeStore {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = None;
+        inner.has_thumbprint.store(false, Ordering::Release);
     }
 
     /// Removes a previously registered challenge token from the store.
@@ -346,8 +362,8 @@ impl AcmeChallengeStore {
     pub fn remove_challenge(&self, token: &str) -> bool {
         let Self { inner } = self;
         let shard_idx: usize = challenge_shard_index(token);
-        let mut guard: RwLockWriteGuard<'_, HashMap<String, AcmeChallengeEntry>> = inner.shards
-            [shard_idx]
+        let mut guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, AcmeChallengeEntry>> = inner
+            .shards[shard_idx]
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if guard.remove(token).is_some() {
@@ -367,7 +383,7 @@ impl AcmeChallengeStore {
         let now: Instant = Instant::now();
         let mut removed: usize = 0;
         for shard in inner.shards.iter() {
-            let mut guard: RwLockWriteGuard<'_, HashMap<String, AcmeChallengeEntry>> =
+            let mut guard: RwLockWriteGuard<'_, HashMapXxHash3_64<String, AcmeChallengeEntry>> =
                 shard.write().unwrap_or_else(PoisonError::into_inner);
             let before: usize = guard.len();
             guard.retain(|_: &String, entry: &mut AcmeChallengeEntry| {
@@ -419,8 +435,8 @@ impl AcmeChallengeStore {
         let Self { inner } = self;
         let shard_idx: usize = challenge_shard_index(token);
         let hit: AcmeLookupHit = {
-            let guard: RwLockReadGuard<'_, HashMap<String, AcmeChallengeEntry>> = inner.shards
-                [shard_idx]
+            let guard: RwLockReadGuard<'_, HashMapXxHash3_64<String, AcmeChallengeEntry>> = inner
+                .shards[shard_idx]
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
             guard.get(token).map(|entry: &AcmeChallengeEntry| {
@@ -440,6 +456,9 @@ impl AcmeChallengeStore {
         if hit.is_some() {
             return hit;
         }
+        if !inner.has_thumbprint.load(Ordering::Acquire) {
+            return None;
+        }
         let thumb_opt: Option<Arc<str>> = inner
             .thumbprint
             .read()
@@ -450,9 +469,8 @@ impl AcmeChallengeStore {
             key_auth.push_str(token);
             key_auth.push('.');
             key_auth.push_str(thumb.as_ref());
-            let (wire_get, wire_head): (Arc<[u8]>, Arc<[u8]>) =
-                bake_h1_challenge_wires(inner.content_type, &key_auth);
-            let wire: Arc<[u8]> = if is_head { wire_head } else { wire_get };
+            let wire: Arc<[u8]> =
+                bake_h1_challenge_wire_single(inner.content_type, &key_auth, is_head);
             Ok((Arc::from(key_auth), wire))
         })
     }
@@ -526,12 +544,14 @@ impl AcmeEngine {
         for (token, key_auth) in config.get_static_challenges() {
             store.register_challenge(token, key_auth, None)?;
         }
+        let prefix_b1: u8 = prefix.as_bytes()[1];
         let telemetry: Box<[AcmeTelemetryStripe; TELEMETRY_STRIPE_COUNT]> =
             Box::new(from_fn(|_: usize| AcmeTelemetryStripe::default()));
         Ok(Self {
             inner: Arc::new(AcmeEngineInner {
                 mode: config.get_mode(),
                 prefix,
+                prefix_b1,
                 content_type,
                 allowed_hosts,
                 reject_unknown_tokens: config.get_reject_unknown_tokens(),
@@ -675,6 +695,7 @@ impl AcmeEngine {
         let prefix_bytes: &[u8] = inner.prefix.as_bytes();
         let path_bytes: &[u8] = path.as_bytes();
         if path_bytes.len() < prefix_bytes.len()
+            || path_bytes[1] != inner.prefix_b1
             || &path_bytes[..prefix_bytes.len()] != prefix_bytes
         {
             return AcmeDecision::Passthrough;
@@ -691,10 +712,7 @@ impl AcmeEngine {
             if inner.mode == AcmeMode::Monitor {
                 return AcmeDecision::Monitored;
             }
-            ctx.set_attribute(
-                ACME_STAGED_RESPONSE_ATTR,
-                AcmeStagedResponse::MethodNotAllowed,
-            );
+            store_staged_acme_response(ctx, AcmeStagedResponse::MethodNotAllowed);
             return AcmeDecision::MethodNotAllowed;
         }
         if let Some(allowlist) = inner.allowed_hosts.as_ref() {
@@ -706,7 +724,7 @@ impl AcmeEngine {
                 if inner.mode == AcmeMode::Monitor {
                     return AcmeDecision::Monitored;
                 }
-                ctx.set_attribute(ACME_STAGED_RESPONSE_ATTR, AcmeStagedResponse::HostRejected);
+                store_staged_acme_response(ctx, AcmeStagedResponse::HostRejected);
                 return AcmeDecision::HostRejected;
             }
         }
@@ -716,7 +734,7 @@ impl AcmeEngine {
             if inner.mode == AcmeMode::Monitor {
                 return AcmeDecision::Monitored;
             }
-            ctx.set_attribute(ACME_STAGED_RESPONSE_ATTR, AcmeStagedResponse::InvalidToken);
+            store_staged_acme_response(ctx, AcmeStagedResponse::InvalidToken);
             return AcmeDecision::InvalidToken;
         }
         match inner.store.lookup(token, is_head) {
@@ -725,8 +743,8 @@ impl AcmeEngine {
                 if inner.mode == AcmeMode::Monitor {
                     return AcmeDecision::Monitored;
                 }
-                ctx.set_attribute(
-                    ACME_STAGED_RESPONSE_ATTR,
+                store_staged_acme_response(
+                    ctx,
                     AcmeStagedResponse::Challenge {
                         key_authorization,
                         wire_h1,
@@ -743,7 +761,7 @@ impl AcmeEngine {
                 if inner.mode == AcmeMode::Monitor {
                     return AcmeDecision::Monitored;
                 }
-                ctx.set_attribute(ACME_STAGED_RESPONSE_ATTR, AcmeStagedResponse::NotFound);
+                store_staged_acme_response(ctx, AcmeStagedResponse::NotFound);
                 AcmeDecision::Expired
             }
             None => {
@@ -754,7 +772,7 @@ impl AcmeEngine {
                 if inner.mode == AcmeMode::Monitor {
                     return AcmeDecision::Monitored;
                 }
-                ctx.set_attribute(ACME_STAGED_RESPONSE_ATTR, AcmeStagedResponse::NotFound);
+                store_staged_acme_response(ctx, AcmeStagedResponse::NotFound);
                 AcmeDecision::NotFound
             }
         }
@@ -771,9 +789,7 @@ impl AcmeEngine {
     ///
     /// - `bool` - `true` when a staged response was found and transmitted.
     pub async fn write_staged_response(&self, stream: &mut Stream, ctx: &mut Context) -> bool {
-        let Some(staged) =
-            ctx.try_get_attribute::<AcmeStagedResponse, _>(ACME_STAGED_RESPONSE_ATTR)
-        else {
+        let Some(staged) = take_staged_acme_response(ctx) else {
             return false;
         };
         let Self { inner } = self;

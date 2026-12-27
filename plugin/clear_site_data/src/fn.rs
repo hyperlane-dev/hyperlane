@@ -518,6 +518,79 @@ where
     (mask, min_len, has_root)
 }
 
+/// Builds a 256-bit exact-path prefilter mask, min/max non-root lengths, and root flag.
+///
+/// # Arguments
+///
+/// - `I` - Iterator yielding normalized exact path strings.
+///
+/// # Returns
+///
+/// - `ExactPathFilter` - `(mask, min_len, max_len, has_root)`.
+pub(crate) fn build_exact_path_filter<'a, I>(paths: I) -> ExactPathFilter
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut collected: Vec<&'a [u8]> = Vec::new();
+    let mut min_len: usize = usize::MAX;
+    let mut max_len: usize = 0;
+    let mut has_root: bool = false;
+    for path in paths {
+        let bytes: &[u8] = path.as_bytes();
+        if bytes.len() <= 1 {
+            has_root = true;
+            continue;
+        }
+        if bytes.len() < min_len {
+            min_len = bytes.len();
+        }
+        if bytes.len() > max_len {
+            max_len = bytes.len();
+        }
+        collected.push(bytes);
+    }
+    let mut mask: [u64; 4] = [0u64; 4];
+    for bytes in collected {
+        let b: usize = prefix_filter_bit(bytes, min_len);
+        mask[b >> 6] |= 1u64 << (b & 63);
+    }
+    (mask, min_len, max_len, has_root)
+}
+
+/// Checks in O(1) whether `lookup` can match any exact path guarded by a 256-bit prefilter.
+///
+/// # Arguments
+///
+/// - `&[u64; 4]` - 256-bit prefilter mask.
+/// - `usize` - Minimum length across non-root exact paths.
+/// - `usize` - Maximum length across non-root exact paths.
+/// - `bool` - Whether root `"/"` is present.
+/// - `&str` - Normalized request path.
+///
+/// # Returns
+///
+/// - `bool` - `true` when probing the exact-path table is required.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn matches_exact_path_filter(
+    mask: &[u64; 4],
+    min_len: usize,
+    max_len: usize,
+    has_root: bool,
+    lookup: &str,
+) -> bool {
+    let bytes: &[u8] = lookup.as_bytes();
+    let len: usize = bytes.len();
+    if len <= 1 {
+        return has_root;
+    }
+    if len < min_len || len > max_len {
+        return false;
+    }
+    let b: usize = prefix_filter_bit(bytes, min_len);
+    (mask[b >> 6] & (1u64 << (b & 63))) != 0
+}
+
 /// Checks in O(1) whether `lookup` can possibly match a prefix table guarded by a 256-bit prefilter.
 ///
 /// # Arguments
@@ -709,41 +782,47 @@ pub(crate) fn is_request_secure_context(
         return false;
     }
     for (key, vals) in headers.iter() {
-        let Some(val) = vals.back().map(String::as_str) else {
-            continue;
-        };
-        if trust_forwarded_proto {
-            if key.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO) {
-                let first: &str = match find_byte_simd(val.as_bytes(), BYTE_COMMA) {
-                    Some(pos) => &val[..pos],
-                    None => val,
-                };
-                if first.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
+        match key.len() {
+            17 if trust_forwarded_proto && key.eq_ignore_ascii_case(HEADER_X_FORWARDED_PROTO) => {
+                if let Some(val) = vals.back().map(String::as_str) {
+                    let first: &str = match find_byte_simd(val.as_bytes(), BYTE_COMMA) {
+                        Some(pos) => &val[..pos],
+                        None => val,
+                    };
+                    if first.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
+                        return true;
+                    }
+                }
+            }
+            12 if trust_forwarded_proto && key.eq_ignore_ascii_case(HEADER_X_URL_SCHEME) => {
+                if let Some(val) = vals.back().map(String::as_str)
+                    && val.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS)
+                {
                     return true;
                 }
-                continue;
             }
-            if key.eq_ignore_ascii_case(HEADER_X_URL_SCHEME) {
-                if val.trim_ascii().eq_ignore_ascii_case(SCHEME_HTTPS) {
+            15 if trust_forwarded_proto && key.eq_ignore_ascii_case(HEADER_FRONT_END_HTTPS) => {
+                if let Some(val) = vals.back().map(String::as_str)
+                    && val.trim_ascii().eq_ignore_ascii_case(VALUE_ON)
+                {
                     return true;
                 }
-                continue;
             }
-            if key.eq_ignore_ascii_case(HEADER_FRONT_END_HTTPS) {
-                if val.trim_ascii().eq_ignore_ascii_case(VALUE_ON) {
+            9 if trust_forwarded_proto && key.eq_ignore_ascii_case(HEADER_FORWARDED) => {
+                if let Some(val) = vals.back().map(String::as_str)
+                    && forwarded_is_https(val)
+                {
                     return true;
                 }
-                continue;
             }
-            if key.eq_ignore_ascii_case(HEADER_FORWARDED) {
-                if forwarded_is_https(val) {
+            4 if allow_localhost_http && key.eq_ignore_ascii_case(HEADER_HOST) => {
+                if let Some(val) = vals.back().map(String::as_str)
+                    && is_localhost_host(val)
+                {
                     return true;
                 }
-                continue;
             }
-        }
-        if allow_localhost_http && key.eq_ignore_ascii_case(HEADER_HOST) && is_localhost_host(val) {
-            return true;
+            _ => {}
         }
     }
     false
@@ -785,12 +864,43 @@ pub(crate) fn find_clear_attrs_pair<'a>(
     (matched_ref, dynamic_ref)
 }
 
+/// Stores a pre-allocated [`MatchedClearDecision`] slot reference in `ctx`, skipping atomic refcount traffic when unchanged.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&ArcAnySendSync` - Pre-allocated shared decision slot handle reference.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn put_matched_decision_ref(ctx: &mut Context, slot_arc: &ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_SCAN_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_MATCHED_MAP_KEY)
+            .map(|(_, slot): (&String, &mut ArcAnySendSync)| slot)
+    } else {
+        attrs.get_mut(ATTR_MATCHED_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if !Arc::ptr_eq(slot, slot_arc) {
+            *slot = Arc::clone(slot_arc);
+        }
+        return;
+    }
+    let _: Option<ArcAnySendSync> =
+        attrs.insert(ATTR_MATCHED_MAP_KEY.to_owned(), Arc::clone(slot_arc));
+}
+
 /// Stores a pre-allocated [`MatchedClearDecision`] slot handle in `ctx`, reusing the keep-alive map entry in place.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `ArcAnySendSync` - Pre-allocated shared decision slot handle.
+#[cfg(test)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn put_matched_decision_arc(ctx: &mut Context, slot_arc: ArcAnySendSync) {

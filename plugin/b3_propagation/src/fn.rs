@@ -76,7 +76,26 @@ pub(crate) fn encode_hex_u64(value: u64) -> [u8; 16] {
         }
         out
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is mandatory on `x86_64`; `bytes` is 8 bytes and `out` is 16 bytes.
+        unsafe {
+            let v: __m128i = _mm_loadl_epi64(bytes.as_ptr().cast::<__m128i>());
+            let mask_0f: __m128i = _mm_set1_epi8(0x0F);
+            let hi: __m128i = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+            let lo: __m128i = _mm_and_si128(v, mask_0f);
+            let nibbles: __m128i = _mm_unpacklo_epi8(hi, lo);
+            let gt9: __m128i = _mm_cmpgt_epi8(nibbles, _mm_set1_epi8(9));
+            let alpha_off: __m128i = _mm_and_si128(gt9, _mm_set1_epi8((b'a' - b'0' - 10) as i8));
+            let ascii: __m128i = _mm_add_epi8(
+                _mm_add_epi8(nibbles, _mm_set1_epi8(BYTE_ZERO as i8)),
+                alpha_off,
+            );
+            _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), ascii);
+        }
+        out
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut i: usize = 0;
         while i < 8 {
@@ -258,21 +277,20 @@ pub(crate) fn is_valid_nonzero_lower_hex_32(bytes: &[u8; 32]) -> bool {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn parse_trace_id_bytes(raw: &[u8], pad_to_128: bool) -> Option<([u8; 32], usize)> {
-    let mut out: [u8; 32] = [BYTE_ZERO; 32];
     match raw.len() {
         B3_TRACE_ID_128_LEN => {
             let arr: &[u8; 32] = unsafe { &*raw.as_ptr().cast::<[u8; 32]>() };
             if !is_valid_nonzero_lower_hex_32(arr) {
                 return None;
             }
-            out = *arr;
-            Some((out, B3_TRACE_ID_128_LEN))
+            Some((*arr, B3_TRACE_ID_128_LEN))
         }
         B3_TRACE_ID_64_LEN => {
             let arr: &[u8; 16] = unsafe { &*raw.as_ptr().cast::<[u8; 16]>() };
             if !is_valid_nonzero_lower_hex_16(arr) {
                 return None;
             }
+            let mut out: [u8; 32] = [BYTE_ZERO; 32];
             if pad_to_128 {
                 unsafe {
                     copy_nonoverlapping(arr.as_ptr(), out.as_mut_ptr().add(16), 16);
@@ -564,12 +582,34 @@ pub(crate) fn parse_w3c_traceparent_fields(raw: &str) -> Option<ParsedB3Fields> 
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn deterministic_bps_bucket(trace_id: &[u8]) -> u16 {
+    let ptr: *const u8 = trace_id.as_ptr();
+    let len: usize = trace_id.len();
     let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
-    for &b in trace_id {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    if len == B3_TRACE_ID_128_LEN {
+        // SAFETY: `len == 32` guarantees four unaligned 8-byte reads are in bounds.
+        unsafe {
+            let w0: u64 = ptr.cast::<u64>().read_unaligned();
+            let w1: u64 = ptr.add(8).cast::<u64>().read_unaligned();
+            let w2: u64 = ptr.add(16).cast::<u64>().read_unaligned();
+            let w3: u64 = ptr.add(24).cast::<u64>().read_unaligned();
+            hash =
+                splitmix64_mix(w0 ^ w1.rotate_left(17) ^ w2.rotate_left(31) ^ w3.rotate_left(47));
+        }
+    } else if len == B3_TRACE_ID_64_LEN {
+        // SAFETY: `len == 16` guarantees two unaligned 8-byte reads are in bounds.
+        unsafe {
+            let w0: u64 = ptr.cast::<u64>().read_unaligned();
+            let w1: u64 = ptr.add(8).cast::<u64>().read_unaligned();
+            hash = splitmix64_mix(w0 ^ w1.rotate_left(23));
+        }
+    } else {
+        for &b in trace_id {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        hash = splitmix64_mix(hash);
     }
-    (splitmix64_mix(hash) % u64::from(B3_MAX_SAMPLING_BPS)) as u16
+    (hash % u64::from(B3_MAX_SAMPLING_BPS)) as u16
 }
 
 /// Evaluates whether a deferred or generated trace should be sampled according to `sampling_bps`.
@@ -790,6 +830,29 @@ pub(crate) fn extract_b3_headers<'a>(
     out
 }
 
+/// Computes a 0..256 prefilter bit index for a normalized `/`-anchored path (`len >= min_len`).
+///
+/// # Arguments
+///
+/// - `&[u8]` - Normalized path bytes.
+/// - `usize` - Minimum non-root length (`>= 2`).
+///
+/// # Returns
+///
+/// - `usize` - Bit index in `0..256`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn path_filter_bit(bytes: &[u8], min_len: usize) -> usize {
+    if min_len >= 3 {
+        (usize::from(bytes[1])
+            .wrapping_mul(31)
+            .wrapping_add(usize::from(bytes[2])))
+            & 0xFF
+    } else {
+        usize::from(bytes[1])
+    }
+}
+
 /// Validates and normalizes an exempt route path or prefix (stripping trailing `/` except `"/"`).
 ///
 /// # Arguments
@@ -923,7 +986,7 @@ pub(crate) fn find_attr_slot_mut<'a>(
     attrs.get_mut(key)
 }
 
-/// Copies `src` into `dst`, reusing `dst`'s existing heap buffer in place.
+/// Copies `src` into `dst`, reusing `dst`'s existing heap buffer in place when changed.
 ///
 /// # Arguments
 ///
@@ -932,8 +995,10 @@ pub(crate) fn find_attr_slot_mut<'a>(
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
 pub(crate) fn reuse_string(dst: &mut String, src: &str) {
-    dst.clear();
-    dst.push_str(src);
+    if dst.as_str() != src {
+        dst.clear();
+        dst.push_str(src);
+    }
 }
 
 /// Copies optional `src` into `dst`, reusing any existing `Some(String)` heap buffer in place.
@@ -1077,17 +1142,23 @@ pub(crate) fn take_b3_rejected(ctx: &mut Context) -> bool {
     slot.downcast_ref::<bool>().copied().unwrap_or(false)
 }
 
-/// Sets a header value on `headers`, reusing any existing `String` buffer in place on keep-alive connections.
+/// Sets a header value on `headers`, skipping duplicate scans when `skip_probe` is `true` and reusing `String` capacity otherwise.
 ///
 /// # Arguments
 ///
 /// - `&mut ResponseHeaders` - Mutable HTTP header map.
 /// - `&str` - Header name key.
 /// - `&str` - Header value to assign.
+/// - `bool` - When `true`, skips probing because `headers` started empty and all emitted names are distinct.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline)]
-pub(crate) fn set_header_reuse(headers: &mut ResponseHeaders, name: &str, value: &str) {
-    if !headers.is_empty() {
+pub(crate) fn set_header_fast(
+    headers: &mut ResponseHeaders,
+    name: &str,
+    value: &str,
+    skip_probe: bool,
+) {
+    if !skip_probe && !headers.is_empty() {
         let slot: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_SCAN_LIMIT {
             let mut found: Option<&mut VecDeque<String>> = None;
             for (k, v) in headers.iter_mut() {
@@ -1113,6 +1184,19 @@ pub(crate) fn set_header_reuse(headers: &mut ResponseHeaders, name: &str, value:
     let mut deque: VecDeque<String> = VecDeque::with_capacity(1);
     deque.push_back(value.to_owned());
     let _: Option<VecDeque<String>> = headers.insert(name.to_owned(), deque);
+}
+
+/// Sets a header value on `headers`, reusing any existing `String` buffer in place on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut ResponseHeaders` - Mutable HTTP header map.
+/// - `&str` - Header name key.
+/// - `&str` - Header value to assign.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_header_reuse(headers: &mut ResponseHeaders, name: &str, value: &str) {
+    set_header_fast(headers, name, value, false);
 }
 
 /// Returns the calling thread's cache-line-isolated telemetry stripe index (`0..32`).
