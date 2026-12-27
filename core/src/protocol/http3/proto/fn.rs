@@ -5,7 +5,8 @@ use super::*;
 /// # Returns
 ///
 /// - `usize` - Non-zero per-thread ownership tag.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn current_h3_thread_tag() -> usize {
     H3_THREAD_TAG.with(|tag: &usize| *tag)
 }
@@ -16,7 +17,8 @@ pub(crate) fn current_h3_thread_tag() -> usize {
 ///
 /// - `&mut Option<Waker>` - Destination waker slot.
 /// - `&Waker` - Current task waker.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_waker(slot: &mut Option<Waker>, waker: &Waker) {
     if let Some(existing) = slot.as_ref()
         && existing.will_wake(waker)
@@ -35,7 +37,8 @@ pub(crate) fn store_waker(slot: &mut Option<Waker>, waker: &Waker) {
 /// # Returns
 ///
 /// - `EcnCodepoint` - Protocol ECN codepoint.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn proto_ecn(ecn: quinn_udp::EcnCodepoint) -> EcnCodepoint {
     match ecn {
         quinn_udp::EcnCodepoint::Ect0 => EcnCodepoint::Ect0,
@@ -53,7 +56,8 @@ pub(crate) fn proto_ecn(ecn: quinn_udp::EcnCodepoint) -> EcnCodepoint {
 /// # Returns
 ///
 /// - `quinn_udp::EcnCodepoint` - Platform UDP ECN codepoint.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn udp_ecn(ecn: EcnCodepoint) -> quinn_udp::EcnCodepoint {
     match ecn {
         EcnCodepoint::Ect0 => quinn_udp::EcnCodepoint::Ect0,
@@ -72,7 +76,8 @@ pub(crate) fn udp_ecn(ecn: EcnCodepoint) -> quinn_udp::EcnCodepoint {
 /// # Returns
 ///
 /// - `quinn_udp::Transmit<'a>` - Socket transmit view.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn build_udp_transmit<'a>(
     transmit: &Transmit,
     contents: &'a [u8],
@@ -86,11 +91,27 @@ pub(crate) fn build_udp_transmit<'a>(
     }
 }
 
+/// Creates a pre-allocated empty [`H3TxQueueState`] for [`H3SharedUdp`].
+///
+/// # Returns
+///
+/// - `Mutex<H3TxQueueState>` - Ready flat-combining TX queue state.
+pub(crate) fn new_h3_tx_queue() -> Mutex<H3TxQueueState> {
+    Mutex::new(H3TxQueueState {
+        flushing: false,
+        metas: Vec::with_capacity(64),
+        payloads: Vec::with_capacity(H3_TX_QUEUE_PAYLOAD_CAP),
+        spare_metas: Vec::with_capacity(64),
+        spare_payloads: Vec::with_capacity(H3_TX_QUEUE_PAYLOAD_CAP),
+    })
+}
+
 /// Attempts a direct non-blocking OS UDP transmit without Tokio readiness contention.
 ///
-/// Uses a zero-`cmsg` raw `sendto` fast path for single-segment datagrams without explicit
-/// `src_ip` or ECN bits, avoiding `quinn-udp`'s 4.5 KiB `msghdr_x`/`cmsg` stack zeroing,
-/// and delegates GSO/ECN/src-ip transmits to `quinn-udp`.
+/// Uses a zero-`cmsg` raw `sendto` fast path for single-segment datagrams whenever `ecn`
+/// matches the socket's configured default TOS/TCLASS and `src_ip` is unset or matches the
+/// socket's bound non-unspecified local IP, avoiding `quinn-udp`'s `msghdr_x`/`cmsg` overhead,
+/// and delegates GSO/non-default-ECN/mismatched-src-ip transmits to `quinn-udp`.
 ///
 /// # Arguments
 ///
@@ -101,13 +122,18 @@ pub(crate) fn build_udp_transmit<'a>(
 /// # Returns
 ///
 /// - `io::Result<()>` - `Ok(())` on send, or `WouldBlock`/I/O error.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn try_send_udp(
     udp: &H3SharedUdp,
     transmit: &Transmit,
     payload: &[u8],
 ) -> io::Result<()> {
-    if transmit.segment_size.is_none() && transmit.src_ip.is_none() && transmit.ecn.is_none() {
+    let src_matches_bound: bool = match transmit.src_ip {
+        None => true,
+        Some(ip) => !udp.local_addr.ip().is_unspecified() && ip == udp.local_addr.ip(),
+    };
+    if transmit.segment_size.is_none() && transmit.ecn == udp.default_ecn && src_matches_bound {
         let sock_ref: SockRef<'_> = SockRef::from(&udp.socket);
         return sock_ref
             .send_to(payload, &transmit.destination.into())
@@ -124,7 +150,8 @@ pub(super) fn try_send_udp(
 /// - `&H3SharedUdp` - Shared UDP socket and platform GSO/ECN state.
 /// - `Option<&Transmit>` - Optional transmit descriptor.
 /// - `&[u8]` - Backing response buffer containing encoded datagram bytes.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn send_optional_udp(udp: &H3SharedUdp, transmit: Option<&Transmit>, buf: &[u8]) {
     if let Some(tx) = transmit {
         let _: io::Result<()> = try_send_udp(udp, tx, &buf[..tx.size]);
@@ -140,7 +167,8 @@ pub(super) fn send_optional_udp(udp: &H3SharedUdp, transmit: Option<&Transmit>, 
 /// # Returns
 ///
 /// - `usize` - Number of UDP datagrams in the transmit.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn transmit_datagram_count(transmit: &Transmit) -> usize {
     match transmit.segment_size {
         None => 1,
@@ -158,7 +186,8 @@ pub(super) fn transmit_datagram_count(transmit: &Transmit) -> usize {
 /// # Returns
 ///
 /// - `Option<time::Instant>` - Earliest active deadline, if any.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn select_next_deadline(
     first: Option<time::Instant>,
     second: Option<time::Instant>,
@@ -178,7 +207,8 @@ pub(super) fn select_next_deadline(
 /// - `Option<time::Instant>` - Next required deadline.
 /// - `time::Instant` - Current monotonic timestamp.
 /// - `&mut task::Context<'_>` - Task context used to register wakeup.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn arm_conn_timer(
     timer: &mut Option<Pin<Box<Sleep>>>,
     armed_deadline: &mut Option<time::Instant>,
@@ -244,7 +274,8 @@ pub(crate) fn proto_alpn_is_h3(proto: &Connection) -> bool {
 /// # Returns
 ///
 /// - `Poll<Result<(usize, bool), io::Error>>` - `(chunk_count, fin_seen)` or error.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn poll_read_chunks_with_fin_cell(
     cell: &H3ConnCell,
     id: StreamId,
@@ -326,7 +357,8 @@ pub(crate) fn poll_read_chunks_with_fin_cell(
 /// # Returns
 ///
 /// - `BytesMut` - Owned `BytesMut` slice backed by the active slab.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn copy_into_recv_slab_ring(
     slabs: &mut [BytesMut; H3_RECV_SLAB_COUNT],
     active_idx: &mut usize,
@@ -361,9 +393,168 @@ pub(super) fn copy_into_recv_slab_ring(
 ///
 /// - `Waker` - Parked waker to notify.
 /// - `&Waker` - Waker of the currently executing task.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn wake_if_external(waker: Waker, current: &Waker) {
     if !waker.will_wake(current) {
+        waker.wake();
+    }
+}
+
+/// Wakes and clears a parked waker slot only when it targets a different task than `current`.
+///
+/// Retaining the stored waker when `will_wake(current)` holds avoids cloning the task waker
+/// again on the next `Poll::Pending` of the same merged connection task.
+///
+/// # Arguments
+///
+/// - `&mut Option<Waker>` - Parked waker slot.
+/// - `&Waker` - Waker of the currently executing task.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn wake_slot_if_external(slot: &mut Option<Waker>, current: &Waker) {
+    let Some(existing) = slot.as_ref() else {
+        return;
+    };
+    if !existing.will_wake(current) {
+        existing.wake_by_ref();
+        *slot = None;
+    }
+}
+
+/// Flushes a staged batch of `ConnectionEvent`s into a connection's reusable inbox under one lock.
+///
+/// Swaps the backing vector in O(1) when the inbox queue is empty to avoid element copies.
+///
+/// # Arguments
+///
+/// - `&H3ConnInbox` - Target connection inbox.
+/// - `&mut Vec<ConnectionEvent>` - Endpoint-private staged batch to transfer.
+///
+/// # Returns
+///
+/// - `Option<Waker>` - Parked connection task waker to notify after unlocking.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn enqueue_conn_event_batch(
+    inbox: &H3ConnInbox,
+    staged: &mut Vec<ConnectionEvent>,
+) -> Option<Waker> {
+    let mut guard: MutexGuard<'_, H3ConnInboxState> =
+        inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.events.is_empty() {
+        mem::swap(&mut guard.events, staged);
+    } else {
+        guard.events.append(staged);
+    }
+    guard.waker.take()
+}
+
+/// Registers an endpoint routing slot at dense index `ch.0`.
+///
+/// # Arguments
+///
+/// - `&mut Vec<Option<H3EndpointConn>>` - Dense endpoint connection routing table.
+/// - `ConnectionHandle` - Newly accepted connection handle.
+/// - `Arc<H3ConnInbox>` - Connection inbox shared with the driver task.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn insert_endpoint_conn(
+    connections: &mut Vec<Option<H3EndpointConn>>,
+    ch: ConnectionHandle,
+    inbox: Arc<H3ConnInbox>,
+) {
+    if ch.0 >= connections.len() {
+        connections.resize_with(ch.0 + 1, || None);
+    }
+    connections[ch.0] = Some(H3EndpointConn {
+        inbox,
+        staged: Vec::with_capacity(16),
+    });
+}
+
+/// Removes a drained endpoint routing slot at index `ch.0`.
+///
+/// # Arguments
+///
+/// - `&mut [Option<H3EndpointConn>]` - Dense endpoint connection routing table.
+/// - `ConnectionHandle` - Drained connection handle.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn remove_endpoint_conn(
+    connections: &mut [Option<H3EndpointConn>],
+    ch: ConnectionHandle,
+) {
+    if let Some(slot) = connections.get_mut(ch.0) {
+        *slot = None;
+    }
+}
+
+/// Pushes one `ConnectionEvent` directly to the connection slot at `ch.0` and wakes it.
+///
+/// # Arguments
+///
+/// - `&[Option<H3EndpointConn>]` - Dense endpoint connection routing table.
+/// - `ConnectionHandle` - Target connection handle.
+/// - `ConnectionEvent` - Incoming protocol event.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn push_conn_event_by_handle(
+    connections: &[Option<H3EndpointConn>],
+    ch: ConnectionHandle,
+    event: ConnectionEvent,
+) {
+    if let Some(slot) = connections.get(ch.0).and_then(Option::as_ref) {
+        push_conn_event(&slot.inbox, event);
+    }
+}
+
+/// Appends one incoming `ConnectionEvent` into the endpoint-private staging buffer for `ch`.
+///
+/// # Arguments
+///
+/// - `&mut [Option<H3EndpointConn>]` - Dense endpoint connection routing table.
+/// - `&mut Vec<usize>` - Indices of connections with newly staged events in this receive batch.
+/// - `ConnectionHandle` - Target connection handle.
+/// - `ConnectionEvent` - Incoming protocol event.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn stage_conn_event(
+    connections: &mut [Option<H3EndpointConn>],
+    dirty: &mut Vec<usize>,
+    ch: ConnectionHandle,
+    event: ConnectionEvent,
+) {
+    if let Some(slot) = connections.get_mut(ch.0).and_then(Option::as_mut) {
+        if slot.staged.is_empty() {
+            dirty.push(ch.0);
+        }
+        slot.staged.push(event);
+    }
+}
+
+/// Flushes all staged per-connection event batches from one UDP receive batch with one lock per connection.
+///
+/// # Arguments
+///
+/// - `&mut [Option<H3EndpointConn>]` - Dense endpoint connection routing table.
+/// - `&mut Vec<usize>` - Indices of connections with staged events.
+/// - `&mut Vec<Waker>` - Reusable waker collection drained after all locks are released.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn flush_staged_conn_events(
+    connections: &mut [Option<H3EndpointConn>],
+    dirty: &mut Vec<usize>,
+    pending_wakers: &mut Vec<Waker>,
+) {
+    for idx in dirty.drain(..) {
+        if let Some(slot) = connections.get_mut(idx).and_then(Option::as_mut)
+            && let Some(waker) = enqueue_conn_event_batch(&slot.inbox, &mut slot.staged)
+        {
+            pending_wakers.push(waker);
+        }
+    }
+    for waker in pending_wakers.drain(..) {
         waker.wake();
     }
 }
@@ -378,7 +569,8 @@ pub(super) fn wake_if_external(waker: Waker, current: &Waker) {
 /// # Returns
 ///
 /// - `Option<Waker>` - Parked connection task waker to notify after the receive batch completes.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn enqueue_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) -> Option<Waker> {
     let mut guard: MutexGuard<'_, H3ConnInboxState> =
         inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -392,7 +584,8 @@ pub(super) fn enqueue_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) ->
 ///
 /// - `&H3ConnInbox` - Target connection inbox.
 /// - `ConnectionEvent` - Incoming protocol event.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn push_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) {
     if let Some(waker) = enqueue_conn_event(inbox, event) {
         waker.wake();
@@ -404,7 +597,8 @@ pub(super) fn push_conn_event(inbox: &H3ConnInbox, event: ConnectionEvent) {
 /// # Arguments
 ///
 /// - `&H3ConnInbox` - Target connection inbox.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn signal_conn_close(inbox: &H3ConnInbox) {
     let waker: Option<Waker> = {
         let mut guard: MutexGuard<'_, H3ConnInboxState> =
@@ -424,7 +618,8 @@ pub(super) fn signal_conn_close(inbox: &H3ConnInbox) {
 /// - `&H3EndpointInbox` - Shared endpoint event inbox.
 /// - `ConnectionHandle` - Originating connection handle.
 /// - `EndpointEvent` - Endpoint event to deliver.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn push_endpoint_event(ep_inbox: &H3EndpointInbox, handle: ConnectionHandle, event: EndpointEvent) {
     let waker: Option<Waker> = {
         let mut guard: MutexGuard<'_, H3EndpointInboxState> = ep_inbox
@@ -439,15 +634,56 @@ fn push_endpoint_event(ep_inbox: &H3EndpointInbox, handle: ConnectionHandle, eve
     }
 }
 
-/// Flushes queued `quinn-proto` transmits for one connection directly onto [`H3SharedUdp`].
+/// Drains any UDP datagrams queued by sibling workers while this thread held the TX flusher role.
+///
+/// Swaps pre-allocated metadata and payload slabs in O(1) so steady-state flushing performs zero
+/// heap allocations and keeps only one thread inside the kernel UDP transmit path at a time.
+///
+/// # Arguments
+///
+/// - `&H3SharedUdp` - Shared UDP socket and flat-combining TX queue.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(super) fn drain_tx_queue(udp: &H3SharedUdp) {
+    loop {
+        let (mut batch_metas, mut batch_payloads): (Vec<H3TxQueued>, Vec<u8>) = {
+            let mut guard: MutexGuard<'_, H3TxQueueState> =
+                udp.tx_queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.metas.is_empty() {
+                guard.flushing = false;
+                return;
+            }
+            let metas: Vec<H3TxQueued> = mem::take(&mut guard.metas);
+            let payloads: Vec<u8> = mem::take(&mut guard.payloads);
+            guard.metas = mem::take(&mut guard.spare_metas);
+            guard.payloads = mem::take(&mut guard.spare_payloads);
+            (metas, payloads)
+        };
+        for item in &batch_metas {
+            let end: usize = item.offset + item.transmit.size;
+            if try_send_udp(udp, &item.transmit, &batch_payloads[item.offset..end]).is_err() {
+                break;
+            }
+        }
+        batch_metas.clear();
+        batch_payloads.clear();
+        let mut guard: MutexGuard<'_, H3TxQueueState> =
+            udp.tx_queue.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.spare_metas = batch_metas;
+        guard.spare_payloads = batch_payloads;
+    }
+}
+
+/// Flushes queued `quinn-proto` transmits for one connection through the single-flusher TX path.
 ///
 /// # Arguments
 ///
 /// - `&mut Connection` - Active QUIC protocol connection.
 /// - `time::Instant` - Current monotonic timestamp.
-/// - `&H3SharedUdp` - Shared UDP socket and platform GSO/ECN state.
+/// - `&H3SharedUdp` - Shared UDP socket and flat-combining TX queue.
 /// - `&mut Vec<u8>` - Reusable outbound datagram scratch buffer.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(super) fn flush_conn_transmits(
     proto: &mut Connection,
     now: time::Instant,
@@ -455,6 +691,7 @@ pub(super) fn flush_conn_transmits(
     send_buf: &mut Vec<u8>,
 ) {
     let mut sent_datagrams: usize = 0;
+    let mut is_flusher: bool = false;
     while sent_datagrams < H3_MAX_TRANSMIT_DATAGRAMS {
         send_buf.clear();
         send_buf.reserve(usize::from(proto.current_mtu()));
@@ -462,10 +699,35 @@ pub(super) fn flush_conn_transmits(
             break;
         };
         let datagrams: usize = transmit_datagram_count(&transmit);
-        if try_send_udp(udp, &transmit, &send_buf[..transmit.size]).is_err() {
+        let to_send: Option<Transmit> = if is_flusher {
+            Some(transmit)
+        } else {
+            let mut guard: MutexGuard<'_, H3TxQueueState> =
+                udp.tx_queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.flushing {
+                guard.flushing = true;
+                is_flusher = true;
+                Some(transmit)
+            } else {
+                if guard.metas.len() < H3_TX_QUEUE_MAX_PACKETS {
+                    let offset: usize = guard.payloads.len();
+                    guard.payloads.extend_from_slice(&send_buf[..transmit.size]);
+                    guard.metas.push(H3TxQueued { transmit, offset });
+                }
+                None
+            }
+        };
+        let Some(tx) = to_send else {
+            sent_datagrams += datagrams;
+            continue;
+        };
+        if try_send_udp(udp, &tx, &send_buf[..tx.size]).is_err() {
             break;
         }
         sent_datagrams += datagrams;
+    }
+    if is_flusher {
+        drain_tx_queue(udp);
     }
 }
 
@@ -572,15 +834,11 @@ async fn drive_h3_proto_connection(args: H3ProtoConnSpawn) {
                         )));
                     }
                     Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
-                        if let Some(waker) = inner.accept_bi_waker.take() {
-                            wake_if_external(waker, cur_waker);
-                        }
+                        wake_slot_if_external(&mut inner.accept_bi_waker, cur_waker);
                     }
                     Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
                         inner.uni_ready = true;
-                        if let Some(waker) = inner.accept_uni_waker.take() {
-                            wake_if_external(waker, cur_waker);
-                        }
+                        wake_slot_if_external(&mut inner.accept_uni_waker, cur_waker);
                     }
                     Event::Stream(StreamEvent::Readable { id }) => {
                         if id.dir() == Dir::Uni {
@@ -664,7 +922,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
         array::from_fn(|_: usize| BytesMut::with_capacity(H3_RECV_SLAB_CAPACITY));
     let mut recv_slab_idx: usize = 0;
     let mut response_buf: Vec<u8> = Vec::with_capacity(2048);
-    let mut connections: HashMap<ConnectionHandle, Arc<H3ConnInbox>> = HashMap::new();
+    let mut connections: Vec<Option<H3EndpointConn>> = Vec::with_capacity(64);
     let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
     let ep_inbox: Arc<H3EndpointInbox> = Arc::new(H3EndpointInbox {
         state: Mutex::new(H3EndpointInboxState {
@@ -673,13 +931,14 @@ pub(crate) async fn drive_h3_proto_endpoint(
         }),
     });
     let mut local_ep_events: Vec<(ConnectionHandle, EndpointEvent)> = Vec::with_capacity(16);
+    let mut dirty_conns: Vec<usize> = Vec::with_capacity(H3_UDP_BATCH_SIZE);
     let mut pending_wakers: Vec<Waker> = Vec::with_capacity(H3_UDP_BATCH_SIZE);
     let mut shutdown_fut: Pin<&mut _> = pin!(shutdown_receiver.changed());
     let mut metas: [RecvMeta; H3_UDP_BATCH_SIZE] = [RecvMeta::default(); H3_UDP_BATCH_SIZE];
     poll_fn(|cx: &mut task::Context<'_>| -> Poll<()> {
         if shutdown_fut.as_mut().poll(cx).is_ready() {
-            for inbox in connections.values() {
-                signal_conn_close(inbox);
+            for entry in connections.iter().flatten() {
+                signal_conn_close(&entry.inbox);
             }
             connections.clear();
             return Poll::Ready(());
@@ -694,11 +953,15 @@ pub(crate) async fn drive_h3_proto_endpoint(
         }
         for (ch, ep_ev) in local_ep_events.drain(..) {
             if ep_ev.is_drained() {
-                let _: Option<Arc<H3ConnInbox>> = connections.remove(&ch);
+                remove_endpoint_conn(&mut connections, ch);
                 let _: Option<ConnectionEvent> = endpoint.handle_event(ch, ep_ev);
             } else if let Some(conn_ev) = endpoint.handle_event(ch, ep_ev) {
-                push_conn_event(&connections[&ch], conn_ev);
+                push_conn_event_by_handle(&connections, ch, conn_ev);
             }
+        }
+        match udp.socket.poll_recv_ready(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) | Poll::Pending => return Poll::Pending,
         }
         let now: time::Instant = time::Instant::now();
         let mut total_msgs: usize = 0;
@@ -706,9 +969,11 @@ pub(crate) async fn drive_h3_proto_endpoint(
         let mut iovs: [IoSliceMut<'_>; H3_UDP_BATCH_SIZE] =
             array::from_fn(|_: usize| IoSliceMut::new(chunks.next().unwrap_or(&mut [])));
         while total_msgs < H3_RECV_MAX_DATAGRAMS {
-            match udp.socket.poll_recv_ready(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(_)) | Poll::Pending => break,
+            if total_msgs > 0 {
+                match udp.socket.poll_recv_ready(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(_)) | Poll::Pending => break,
+                }
             }
             let recv_res: io::Result<usize> = udp.socket.try_io(Interest::READABLE, || {
                 udp.udp_state
@@ -747,7 +1012,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                                             waker: None,
                                         }),
                                     });
-                                    connections.insert(ch, Arc::clone(&inbox));
+                                    insert_endpoint_conn(&mut connections, ch, Arc::clone(&inbox));
                                     let spawn_args: H3ProtoConnSpawn = H3ProtoConnSpawn {
                                         env: env.clone(),
                                         udp: Arc::clone(&udp),
@@ -769,9 +1034,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                             }
                         }
                         Some(DatagramEvent::ConnectionEvent(ch, conn_ev)) => {
-                            if let Some(waker) = enqueue_conn_event(&connections[&ch], conn_ev) {
-                                pending_wakers.push(waker);
-                            }
+                            stage_conn_event(&mut connections, &mut dirty_conns, ch, conn_ev);
                         }
                         Some(DatagramEvent::Response(tx)) => {
                             send_optional_udp(&udp, Some(&tx), &response_buf);
@@ -780,9 +1043,7 @@ pub(crate) async fn drive_h3_proto_endpoint(
                     }
                 }
             }
-            for waker in pending_wakers.drain(..) {
-                waker.wake();
-            }
+            flush_staged_conn_events(&mut connections, &mut dirty_conns, &mut pending_wakers);
         }
         if total_msgs >= H3_RECV_MAX_DATAGRAMS {
             cx.waker().wake_by_ref();

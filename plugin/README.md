@@ -4,7 +4,7 @@
 
 # Hyperlane Plugin Ecosystem
 
-**82 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
+**83 Opt-In Zero-Overhead Middleware, Protocol & Infrastructure Plugins**
 
 [![Crates.io Version](https://flat.badgen.net/crates/v/hyperlane)](https://crates.io/crates/hyperlane)
 [![Docs.rs](https://img.shields.io/docsrs/hyperlane?style=flat-square)](https://docs.rs/hyperlane)
@@ -29,7 +29,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 - **Process-Wide Initialization**: Plugin configuration lives in a process-wide `OnceLock` initialized once before `server.run().await` via `<Plugin>::init(...)`.
 - **Opt-In Transparency**: Adding a plugin as a dependency without calling `init(...)` never alters server behavior — unconfigured hooks return `Status::Continue` with zero side effects.
 
-## Official Plugins (82)
+## Official Plugins (83)
 
 | Crate                                                                     | Path                         | Hook Order (Req / Resp) | Capabilities                                                                                                                                                                     |
 | :------------------------------------------------------------------------ | :--------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -39,6 +39,7 @@ Hyperlane plugins are standalone opt-in crates that extend [`hyperlane`](../READ
 | [`hyperlane-plugin-geoip`](./geoip/README.md)                             | `plugin/geoip`               | `-124` / —              | Zero-alloc DIR-16 IPv4 & `/8` CSR IPv6 GeoIP/ASN policy & enrichment engine, 88-byte L1 country bitset, trusted-proxy peeling, SIMD validation, frozen `451`/`403`               |
 | [`hyperlane-plugin-bot-guard`](./bot_guard/README.md)                     | `plugin/bot_guard`           | `-123` / —              | Zero-alloc case-insensitive Aho-Corasick `User-Agent` DFA, `O(1)` bitmask header/browser fingerprint scoring, 64-shard rate-anomaly tracker, frozen `403`/`429`                  |
 | [`hyperlane-plugin-fetch-metadata`](./fetch_metadata/README.md)           | `plugin/fetch_metadata`      | `-122` / `-39`          | Zero-alloc W3C Fetch Metadata (`Sec-Fetch-*`) Resource Isolation presets, SIMD parser, exact/prefix exemptions, custom rules, frozen `403` wire, `Vary` merge & 32-stripe stats  |
+| [`hyperlane-plugin-cache-status`](./cache_status/README.md)               | `plugin/cache_status`        | `-121` / `-40`          | Zero-alloc RFC 9211 `Cache-Status` structured response header, 512B stack serializer, frozen fast paths, SIMD escaping, upstream list preservation, auto-derivation & telemetry  |
 | [`hyperlane-plugin-logger`](./logger/README.md)                           | `plugin/logger`              | `-120` / `100`          | Non-blocking buffered console/file logging, Plain/JSON formats, `LogSink` trait, CRLF/ANSI sanitization                                                                          |
 | [`hyperlane-plugin-acme`](./acme/README.md)                               | `plugin/acme`                | `-119` / —              | Zero-alloc RFC 8555 ACME HTTP-01 challenge responder, SIMD Base64URL token guard, 16-shard TTL & thumbprint store, host allowlist, frozen wire & 32-stripe telemetry             |
 | [`hyperlane-plugin-audit`](./audit/README.md)                             | `plugin/audit`               | `-118` / `92`           | Tamper-evident SHA-256 hash-chained security audit trail, bounded ring buffer, pluggable `AuditSink`, header redaction                                                           |

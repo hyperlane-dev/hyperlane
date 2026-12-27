@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 exclude.workspace = true
 
 [workspace.package]
-version = "24.47.0"
+version = "24.48.0"
 readme = "README.md"
 edition = "2024"
 authors = ["root@devhub.vip"]
@@ -57,6 +57,7 @@ members = [
     "plugin/bot_guard",
     "plugin/bulkhead",
     "plugin/cache",
+    "plugin/cache_status",
     "plugin/canary",
     "plugin/chaos",
     "plugin/circuit_breaker",
@@ -135,13 +136,13 @@ members = [
 ]
 
 [workspace.dependencies]
-hyperlane = { path = ".", version = "24.47.0" }
-http-type = { path = "type", version = "24.47.0" }
-hyperlane-core = { path = "core", version = "24.47.0" }
-http-request = { path = "request", version = "24.47.0" }
-http-compress = { path = "compress", version = "24.47.0" }
-http-constant = { path = "constant", version = "24.47.0" }
-hyperlane-macros = { path = "macros", version = "24.47.0" }
+hyperlane = { path = ".", version = "24.48.0" }
+http-type = { path = "type", version = "24.48.0" }
+hyperlane-core = { path = "core", version = "24.48.0" }
+http-request = { path = "request", version = "24.48.0" }
+http-compress = { path = "compress", version = "24.48.0" }
+http-constant = { path = "constant", version = "24.48.0" }
+hyperlane-macros = { path = "macros", version = "24.48.0" }
 
 h3 = "0.0.9"
 h2 = "0.4.21"
@@ -161,17 +162,17 @@ io-uring = "0.7.17"
 twox-hash = "2.1.5"
 inventory = "0.3.25"
 thiserror = "2.0.21"
-crate-cli = "17.38.0"
+crate-cli = "17.48.0"
 toml_edit = "0.25.21"
 serde-xml-rs = "0.8.2"
 serde_json = "1.0.157"
 proc-macro2 = "1.0.107"
 webpki-roots = "1.0.12"
-color-output = "17.38.0"
-raw-ptr-cast = "17.38.0"
-lombok-macros = "17.38.0"
+color-output = "17.48.0"
+raw-ptr-cast = "17.48.0"
+lombok-macros = "17.48.0"
 serde_urlencoded = "0.7.1"
-tokio-broadcast = "17.38.0"
+tokio-broadcast = "17.48.0"
 syn = { version = "3.0.10", features = ["full"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 tokio = { version = "1.54.2", features = ["full"] }
@@ -179,10 +180,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 notify = { version = "9.0.0", default-features = false, features = [
     "macos_fsevent",
-] }
-quinn-udp = { version = "0.5.16", default-features = false, features = [
-    "log",
-    "tracing",
 ] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = [
     "ring",
@@ -205,6 +202,11 @@ quinn = { version = "0.11.12", default-features = false, features = [
     "log",
     "rustls-ring",
     "runtime-tokio",
+] }
+quinn-udp = { version = "0.5.16", default-features = false, features = [
+    "log",
+    "tracing",
+    "fast-apple-datapath",
 ] }
 
 [dependencies]

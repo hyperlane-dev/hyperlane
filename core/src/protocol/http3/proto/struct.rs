@@ -74,6 +74,28 @@ pub(crate) struct H3QuicRecvStream {
     pub(crate) finished: bool,
 }
 
+/// Single queued UDP datagram descriptor inside [`H3TxQueueState`].
+pub(crate) struct H3TxQueued {
+    /// Protocol transmit metadata (destination, ECN, GSO, source IP, payload size).
+    pub(crate) transmit: Transmit,
+    /// Start byte offset inside [`H3TxQueueState::payloads`].
+    pub(crate) offset: usize,
+}
+
+/// Flat-combining single-flusher TX batch state eliminating concurrent kernel UDP socket lock contention.
+pub(crate) struct H3TxQueueState {
+    /// Whether one worker thread is currently executing UDP transmit syscalls on this socket.
+    pub(crate) flushing: bool,
+    /// Queued transmit descriptors waiting for the active flusher.
+    pub(crate) metas: Vec<H3TxQueued>,
+    /// Contiguous backing byte buffer for queued payloads.
+    pub(crate) payloads: Vec<u8>,
+    /// Reusable swap metadata buffer keeping steady-state heap allocations at zero.
+    pub(crate) spare_metas: Vec<H3TxQueued>,
+    /// Reusable swap payload buffer keeping steady-state heap allocations at zero.
+    pub(crate) spare_payloads: Vec<u8>,
+}
+
 /// Shared UDP socket and platform GRO/GSO state accessed directly by the endpoint and connection tasks.
 pub(crate) struct H3SharedUdp {
     /// Bound async Tokio UDP socket.
@@ -84,6 +106,10 @@ pub(crate) struct H3SharedUdp {
     pub(crate) local_addr: SocketAddr,
     /// Maximum GSO datagram segments per transmit.
     pub(crate) max_gso: usize,
+    /// Socket-level default ECN codepoint configured via `IP_TOS` / `IPV6_TCLASS`, enabling zero-`cmsg` `sendto`.
+    pub(crate) default_ecn: Option<EcnCodepoint>,
+    /// Flat-combining single-flusher TX queue serializing UDP transmit syscalls across worker threads.
+    pub(crate) tx_queue: Mutex<H3TxQueueState>,
 }
 
 /// Bound exclusive UDP socket paired with a direct `quinn-proto` server endpoint.
@@ -108,6 +134,14 @@ pub(crate) struct H3ConnInboxState {
 pub(crate) struct H3ConnInbox {
     /// Protected inbox queue and waker.
     pub(crate) state: Mutex<H3ConnInboxState>,
+}
+
+/// Endpoint-owned connection routing slot pairing the shared inbox with a lock-free staging batch.
+pub(super) struct H3EndpointConn {
+    /// Thread-safe inbox shared with the connection's driver task.
+    pub(super) inbox: Arc<H3ConnInbox>,
+    /// Endpoint-private inbound event batch flushed once per UDP receive batch.
+    pub(super) staged: Vec<ConnectionEvent>,
 }
 
 /// Reusable event inbox delivering rare `EndpointEvent`s (CID rotation / drain) back to the endpoint task.

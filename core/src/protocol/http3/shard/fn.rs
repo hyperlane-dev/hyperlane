@@ -49,6 +49,24 @@ pub(crate) fn create_quic_endpoint_set(
     let socket: Socket = Socket::new(domain, Type::DGRAM, None).map_err(ServerError::from)?;
     let _: io::Result<()> = socket.set_recv_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
     let _: io::Result<()> = socket.set_send_buffer_size(QUIC_SHARD_SOCKET_BUF_SIZE);
+    let default_ecn: Option<EcnCodepoint> = if bind_addr.is_ipv4() {
+        socket
+            .set_tos_v4(H3_SOCKET_ECT0_TOS)
+            .ok()
+            .map(|()| EcnCodepoint::Ect0)
+    } else {
+        #[cfg(unix)]
+        {
+            socket
+                .set_tclass_v6(H3_SOCKET_ECT0_TOS)
+                .ok()
+                .map(|()| EcnCodepoint::Ect0)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
     socket.bind(&bind_addr.into()).map_err(ServerError::from)?;
     socket.set_nonblocking(true).map_err(ServerError::from)?;
     let std_udp: net::UdpSocket = net::UdpSocket::from(socket);
@@ -78,6 +96,8 @@ pub(crate) fn create_quic_endpoint_set(
                 udp_state,
                 local_addr,
                 max_gso,
+                default_ecn,
+                tx_queue: new_h3_tx_queue(),
             }),
             endpoint,
         }],

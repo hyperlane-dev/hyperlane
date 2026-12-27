@@ -10,6 +10,15 @@ pub(crate) const H3_RECV_SLAB_CAPACITY: usize = 64 * 1024;
 /// Maximum number of UDP datagrams transmitted per connection poll before yielding.
 pub(crate) const H3_MAX_TRANSMIT_DATAGRAMS: usize = 64;
 
+/// Maximum queued UDP datagrams buffered in the flat-combining TX queue before dropping overflow.
+pub(crate) const H3_TX_QUEUE_MAX_PACKETS: usize = 256;
+
+/// Initial capacity of each TX flat-combining payload slab.
+pub(crate) const H3_TX_QUEUE_PAYLOAD_CAP: usize = 64 * 1024;
+
+/// IPv4 TOS / IPv6 TCLASS byte marking QUIC `ECT(0)` at the socket level for zero-`cmsg` `sendto`.
+pub(crate) const H3_SOCKET_ECT0_TOS: u32 = 0x02;
+
 /// Maximum total UDP datagrams processed in one endpoint turn before yielding to Tokio.
 pub(crate) const H3_RECV_MAX_DATAGRAMS: usize = 128;
 

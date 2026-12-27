@@ -334,6 +334,8 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         udp_state,
         local_addr: tx_local,
         max_gso: 1,
+        default_ecn: None,
+        tx_queue: new_h3_tx_queue(),
     };
     let payload: [u8; 8] = [0xAA; 8];
     let tx_fast: Transmit = Transmit {
@@ -360,6 +362,35 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         src_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     };
     assert!(try_send_udp(&udp, &tx_src, &payload).is_ok());
+    let tx_src_mismatch: Transmit = Transmit {
+        destination: rx_addr,
+        ecn: None,
+        size: payload.len(),
+        segment_size: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))),
+    };
+    let _: io::Result<()> = try_send_udp(&udp, &tx_src_mismatch, &payload);
+    let std_unspec: net::UdpSocket =
+        net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).unwrap();
+    std_unspec.set_nonblocking(true).unwrap();
+    let unspec_local: SocketAddr = std_unspec.local_addr().unwrap();
+    let unspec_state: UdpSocketState = UdpSocketState::new((&std_unspec).into()).unwrap();
+    let unspec_udp: H3SharedUdp = H3SharedUdp {
+        socket: UdpSocket::from_std(std_unspec).unwrap(),
+        udp_state: unspec_state,
+        local_addr: unspec_local,
+        max_gso: 1,
+        default_ecn: Some(EcnCodepoint::Ect0),
+        tx_queue: new_h3_tx_queue(),
+    };
+    let tx_unspec_src: Transmit = Transmit {
+        destination: rx_addr,
+        ecn: Some(EcnCodepoint::Ect0),
+        size: payload.len(),
+        segment_size: None,
+        src_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    };
+    let _: io::Result<()> = try_send_udp(&unspec_udp, &tx_unspec_src, &payload);
     let tx_ecn: Transmit = Transmit {
         destination: rx_addr,
         ecn: Some(EcnCodepoint::Ect0),
@@ -433,6 +464,8 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         udp_state: v6_state,
         local_addr: v6_local,
         max_gso: 1,
+        default_ecn: None,
+        tx_queue: new_h3_tx_queue(),
     };
     let mut send_buf: Vec<u8> = Vec::new();
     flush_conn_transmits(
@@ -441,6 +474,151 @@ async fn test_h3_proto_recv_slab_ring_udp_and_inbox_helpers() {
         &bad_udp,
         &mut send_buf,
     );
+    let mut w_slot: Option<Waker> = None;
+    wake_slot_if_external(&mut w_slot, &waker);
+    w_slot = Some(waker.clone());
+    wake_slot_if_external(&mut w_slot, &waker);
+    assert!(w_slot.is_some());
+    let w_other_state: Arc<ProtoTestWaker> = Arc::new(ProtoTestWaker(AtomicUsize::new(0)));
+    let w_other: Waker = Waker::from(Arc::clone(&w_other_state));
+    wake_slot_if_external(&mut w_slot, &w_other);
+    assert!(w_slot.is_none());
+    let mut conns: Vec<Option<H3EndpointConn>> = Vec::new();
+    let inbox_arc: Arc<H3ConnInbox> = Arc::new(H3ConnInbox {
+        state: Mutex::new(H3ConnInboxState {
+            events: Vec::new(),
+            force_close: false,
+            waker: Some(w_other.clone()),
+        }),
+    });
+    insert_endpoint_conn(&mut conns, ConnectionHandle(1), Arc::clone(&inbox_arc));
+    insert_endpoint_conn(&mut conns, ConnectionHandle(0), Arc::clone(&inbox_arc));
+    let mut dirty: Vec<usize> = Vec::new();
+    let mut pending_wakers: Vec<Waker> = Vec::new();
+    let make_conn_ev: fn() -> ConnectionEvent = || -> ConnectionEvent {
+        let (mut ep_tmp, _, _, _, _, mut cl_tmp): (
+            Endpoint,
+            Endpoint,
+            ConnectionHandle,
+            Connection,
+            ConnectionHandle,
+            Connection,
+        ) = build_in_memory_proto_pair(4, 16_384);
+        let sid: StreamId = cl_tmp.streams().open(Dir::Bi).unwrap();
+        let _: usize = cl_tmp.send_stream(sid).write(b"x").unwrap();
+        let mut tb: Vec<u8> = Vec::with_capacity(2048);
+        let tx_tmp: Transmit = cl_tmp
+            .poll_transmit(time::Instant::now(), 1, &mut tb)
+            .unwrap();
+        let mut rb: Vec<u8> = Vec::with_capacity(2048);
+        match ep_tmp.handle(
+            time::Instant::now(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5433),
+            None,
+            None,
+            BytesMut::from(&tb[..tx_tmp.size]),
+            &mut rb,
+        ) {
+            Some(DatagramEvent::ConnectionEvent(_, ev)) => ev,
+            _ => panic!("expected event"),
+        }
+    };
+    stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(99), make_conn_ev());
+    stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
+    stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
+    flush_staged_conn_events(&mut conns, &mut dirty, &mut pending_wakers);
+    assert_eq!(inbox_arc.state.lock().unwrap().events.len(), 2);
+    assert_eq!(w_other_state.0.load(sync::atomic::Ordering::SeqCst), 1);
+    stage_conn_event(&mut conns, &mut dirty, ConnectionHandle(1), make_conn_ev());
+    dirty.push(99);
+    flush_staged_conn_events(&mut conns, &mut dirty, &mut pending_wakers);
+    assert_eq!(inbox_arc.state.lock().unwrap().events.len(), 3);
+    push_conn_event_by_handle(&conns, ConnectionHandle(99), make_conn_ev());
+    push_conn_event_by_handle(&conns, ConnectionHandle(0), make_conn_ev());
+    remove_endpoint_conn(&mut conns, ConnectionHandle(99));
+    remove_endpoint_conn(&mut conns, ConnectionHandle(1));
+    assert!(conns[1].is_none());
+    drain_tx_queue(&udp);
+    {
+        let mut q: MutexGuard<'_, H3TxQueueState> = udp.tx_queue.lock().unwrap();
+        q.flushing = true;
+        q.payloads.extend_from_slice(&payload);
+        q.metas.push(H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: None,
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        });
+    }
+    drain_tx_queue(&udp);
+    assert!(!udp.tx_queue.lock().unwrap().flushing);
+    {
+        let mut q: MutexGuard<'_, H3TxQueueState> = bad_udp.tx_queue.lock().unwrap();
+        q.flushing = true;
+        q.payloads.extend_from_slice(&payload);
+        q.metas.push(H3TxQueued {
+            transmit: Transmit {
+                destination: rx_addr,
+                ecn: None,
+                size: payload.len(),
+                segment_size: None,
+                src_ip: None,
+            },
+            offset: 0,
+        });
+    }
+    drain_tx_queue(&bad_udp);
+    assert!(!bad_udp.tx_queue.lock().unwrap().flushing);
+    let (_, _, _, mut srv_conn3, _, _): (
+        Endpoint,
+        Endpoint,
+        ConnectionHandle,
+        Connection,
+        ConnectionHandle,
+        Connection,
+    ) = build_in_memory_proto_pair(4, 16_384);
+    srv_conn3.close(
+        time::Instant::now(),
+        VarInt::from_u32(0),
+        Bytes::from_static(b"bye2"),
+    );
+    udp.tx_queue.lock().unwrap().flushing = true;
+    flush_conn_transmits(&mut srv_conn3, time::Instant::now(), &udp, &mut send_buf);
+    assert_eq!(udp.tx_queue.lock().unwrap().metas.len(), 1);
+    {
+        let mut q: MutexGuard<'_, H3TxQueueState> = udp.tx_queue.lock().unwrap();
+        while q.metas.len() < H3_TX_QUEUE_MAX_PACKETS {
+            q.metas.push(H3TxQueued {
+                transmit: Transmit {
+                    destination: rx_addr,
+                    ecn: None,
+                    size: 0,
+                    segment_size: None,
+                    src_ip: None,
+                },
+                offset: 0,
+            });
+        }
+    }
+    let (_, _, _, mut srv_conn4, _, _): (
+        Endpoint,
+        Endpoint,
+        ConnectionHandle,
+        Connection,
+        ConnectionHandle,
+        Connection,
+    ) = build_in_memory_proto_pair(4, 16_384);
+    srv_conn4.close(
+        time::Instant::now(),
+        VarInt::from_u32(0),
+        Bytes::from_static(b"bye3"),
+    );
+    flush_conn_transmits(&mut srv_conn4, time::Instant::now(), &udp, &mut send_buf);
+    drain_tx_queue(&udp);
 }
 
 #[tokio::test]
