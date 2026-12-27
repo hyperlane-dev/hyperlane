@@ -59,6 +59,9 @@ pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 /// Exact excluded path count threshold above which a `HashSetXxHash3_64` index is built.
 pub(crate) const EXCLUDE_HASH_THRESHOLD: usize = 8;
 
+/// Small-map capacity threshold avoiding SipHash on compact header and attribute maps.
+pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
+
 /// Preformatted external context attribute map key matching the pending HTTP/1.1 wire action slot.
 pub(crate) const PENDING_ACTION_MAP_KEY: &str = "External(\"hyperlane.robots.pending_action\")";
 

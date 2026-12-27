@@ -1,0 +1,19 @@
+[package]
+name = "hyperlane-plugin-ssrf-guard"
+autotests = false
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = """Zero-allocation OWASP SSRF and cloud metadata protection middleware plugin for Hyperlane with 16-byte NEON/SSE2 and 8-byte SWAR URL prefiltering, anti-obfuscation IPv4/IPv6/NAT64/IPv4-mapped address classification, cloud IMDS host blocking, userinfo/CRLF smuggling defense, standalone target URL validation, 256-bit prefix prefilters, per-path policy overrides, frozen HTTP/1.1 400/403 wire frames, optional X-SSRF-Guard response headers, keep-alive Context slot reuse, zero-future synchronous hooks, and 32-stripe atomic telemetry."""
+keywords = ["http", "security", "ssrf", "owasp", "hyperlane"]
+categories = ["network-programming", "web-programming"]
+exclude.workspace = true
+publish = true
+
+[dependencies]
+hyperlane = { workspace = true }
+
+lombok-macros = { workspace = true }

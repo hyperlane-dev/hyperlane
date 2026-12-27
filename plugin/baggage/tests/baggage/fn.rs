@@ -757,3 +757,57 @@ fn test_baggage_fast_paths_large_maps_and_slot_reuse_edges() {
         Some(Status::Continue)
     );
 }
+
+#[test]
+fn baggage_wave14_sse2_high_bit_and_large_map_coverage() {
+    let hi_first: [u8; 24] = [
+        b'a', b'b', b'c', b'd', b'e', b'f', b'g', 0x80, b'i', b'j', b'k', b'l', b'm', b'n', b'o',
+        b'p', b'q', b'r', b's', b't', b'u', b'v', b'w', b'x',
+    ];
+    let hi_tail: [u8; 24] = [
+        b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o',
+        b'p', b'q', b'r', b's', b't', b'u', b'v', b'w', 0x80,
+    ];
+    assert!(!is_valid_baggage_token(&hi_first));
+    assert!(!is_valid_baggage_token(&hi_tail));
+    assert!(!is_valid_baggage_token(b"0123456 89abcdef01234567"));
+    assert_eq!(scan_baggage_octets(&hi_first), None);
+    assert_eq!(scan_baggage_octets(&hi_tail), None);
+    assert_eq!(scan_baggage_octets(b"0123456,89abcdef01234567"), None);
+    assert_eq!(
+        scan_baggage_octets(b"0123456789%bcdef0123456789"),
+        Some(true)
+    );
+    let mut headers: RequestHeaders = RequestHeaders::default();
+    for i in 0..20usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("k{i}=v{i}"));
+        headers.insert(format!("x-h-{i}"), q);
+    }
+    let mut bag_q: VecDeque<String> = VecDeque::new();
+    bag_q.push_back("env=prod".to_owned());
+    headers.insert("baggage".to_owned(), bag_q);
+    assert!(find_request_header_values(&headers, "baggage").is_some());
+    assert!(find_request_header_values(&headers, "x-missing").is_none());
+
+    let mut ctx: Context = Context::default();
+    for i in 0..20usize {
+        ctx.get_mut_attributes()
+            .insert(format!("pad-{i}"), Arc::new(i));
+    }
+    assert!(find_baggage_ref(ctx.get_attributes()).is_none());
+    mutate_baggage_slot(&mut ctx, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(7);
+    });
+    assert_eq!(
+        find_baggage_ref(ctx.get_attributes()).map(BaggageContext::get_raw_bytes),
+        Some(7)
+    );
+    mutate_baggage_slot(&mut ctx, &mut |b: &mut BaggageContext| {
+        b.set_raw_bytes(11);
+    });
+    assert_eq!(
+        find_baggage_ref(ctx.get_attributes()).map(BaggageContext::get_raw_bytes),
+        Some(11)
+    );
+}

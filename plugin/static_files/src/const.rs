@@ -126,42 +126,6 @@ pub(crate) const BYTE_ZERO: u8 = b'0';
 /// Lowercase fast-path extension byte array for `js`.
 pub(crate) const EXT_JS: [u8; 2] = *b"js";
 
-/// Lowercase fast-path extension byte array for `css`.
-pub(crate) const EXT_CSS: [u8; 3] = *b"css";
-
-/// Lowercase fast-path extension byte array for `png`.
-pub(crate) const EXT_PNG: [u8; 3] = *b"png";
-
-/// Lowercase fast-path extension byte array for `jpg`.
-pub(crate) const EXT_JPG: [u8; 3] = *b"jpg";
-
-/// Lowercase fast-path extension byte array for `svg`.
-pub(crate) const EXT_SVG: [u8; 3] = *b"svg";
-
-/// Lowercase fast-path extension byte array for `gif`.
-pub(crate) const EXT_GIF: [u8; 3] = *b"gif";
-
-/// Lowercase fast-path extension byte array for `ico`.
-pub(crate) const EXT_ICO: [u8; 3] = *b"ico";
-
-/// Lowercase fast-path extension byte array for `htm`.
-pub(crate) const EXT_HTM: [u8; 3] = *b"htm";
-
-/// Lowercase fast-path extension byte array for `txt`.
-pub(crate) const EXT_TXT: [u8; 3] = *b"txt";
-
-/// Lowercase fast-path extension byte array for `xml`.
-pub(crate) const EXT_XML: [u8; 3] = *b"xml";
-
-/// Lowercase fast-path extension byte array for `pdf`.
-pub(crate) const EXT_PDF: [u8; 3] = *b"pdf";
-
-/// Lowercase fast-path extension byte array for `ttf`.
-pub(crate) const EXT_TTF: [u8; 3] = *b"ttf";
-
-/// Lowercase fast-path extension byte array for `otf`.
-pub(crate) const EXT_OTF: [u8; 3] = *b"otf";
-
 /// Lowercase fast-path extension byte array for `mp4`.
 pub(crate) const EXT_MP4: [u8; 3] = *b"mp4";
 
@@ -239,3 +203,63 @@ pub(crate) const BYTE_UPPER_W: u8 = b'W';
 
 /// Lowercase `content-length` header name checked for conflict before splicing prebuilt wire bytes.
 pub(crate) const CONTENT_LENGTH_LOWER: &str = "content-length";
+
+/// Small-map linear scan capacity threshold avoiding SipHash on compact HTTP header maps.
+pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
+
+/// SWAR broadcast constant with the lowest bit set in every byte lane.
+pub(crate) const SWAR_LO_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// SWAR broadcast constant with the highest bit set in every byte lane.
+pub(crate) const SWAR_HI_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// SWAR broadcast of `'/'` (`0x2F`) for 8-byte parallel delimiter detection.
+pub(crate) const SWAR_SLASH: u64 = 0x2F2F_2F2F_2F2F_2F2F;
+
+/// SWAR broadcast of `'\\'` (`0x5C`) for 8-byte parallel backslash detection.
+pub(crate) const SWAR_BACKSLASH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+/// SWAR broadcast of `'%'` (`0x25`) for 8-byte parallel percent detection.
+pub(crate) const SWAR_PERCENT: u64 = 0x2525_2525_2525_2525;
+
+/// Packed 3-byte lowercase extension key for `css`.
+pub(crate) const EXT_CSS_U32: u32 = u32::from_le_bytes([b'c', b's', b's', 0]);
+
+/// Packed 3-byte lowercase extension key for `png`.
+pub(crate) const EXT_PNG_U32: u32 = u32::from_le_bytes([b'p', b'n', b'g', 0]);
+
+/// Packed 3-byte lowercase extension key for `jpg`.
+pub(crate) const EXT_JPG_U32: u32 = u32::from_le_bytes([b'j', b'p', b'g', 0]);
+
+/// Packed 3-byte lowercase extension key for `svg`.
+pub(crate) const EXT_SVG_U32: u32 = u32::from_le_bytes([b's', b'v', b'g', 0]);
+
+/// Packed 3-byte lowercase extension key for `gif`.
+pub(crate) const EXT_GIF_U32: u32 = u32::from_le_bytes([b'g', b'i', b'f', 0]);
+
+/// Packed 3-byte lowercase extension key for `ico`.
+pub(crate) const EXT_ICO_U32: u32 = u32::from_le_bytes([b'i', b'c', b'o', 0]);
+
+/// Packed 3-byte lowercase extension key for `htm`.
+pub(crate) const EXT_HTM_U32: u32 = u32::from_le_bytes([b'h', b't', b'm', 0]);
+
+/// Packed 3-byte lowercase extension key for `txt`.
+pub(crate) const EXT_TXT_U32: u32 = u32::from_le_bytes([b't', b'x', b't', 0]);
+
+/// Packed 3-byte lowercase extension key for `xml`.
+pub(crate) const EXT_XML_U32: u32 = u32::from_le_bytes([b'x', b'm', b'l', 0]);
+
+/// Packed 3-byte lowercase extension key for `pdf`.
+pub(crate) const EXT_PDF_U32: u32 = u32::from_le_bytes([b'p', b'd', b'f', 0]);
+
+/// Packed 3-byte lowercase extension key for `ttf`.
+pub(crate) const EXT_TTF_U32: u32 = u32::from_le_bytes([b't', b't', b'f', 0]);
+
+/// Packed 3-byte lowercase extension key for `otf`.
+pub(crate) const EXT_OTF_U32: u32 = u32::from_le_bytes([b'o', b't', b'f', 0]);
+
+/// Packed 3-byte lowercase extension key for `mp4`.
+pub(crate) const EXT_MP4_U32: u32 = u32::from_le_bytes([b'm', b'p', b'4', 0]);
+
+/// Packed 3-byte lowercase extension key for `mp3`.
+pub(crate) const EXT_MP3_U32: u32 = u32::from_le_bytes([b'm', b'p', b'3', 0]);

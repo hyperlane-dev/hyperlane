@@ -1041,7 +1041,11 @@ impl StaticFilesPlugin {
         while i < len {
             let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
             if d < 10 {
-                start = start.checked_mul(10)?.checked_add(usize::from(d))?;
+                if i - start_begin < 18 {
+                    start = start * 10 + usize::from(d);
+                } else {
+                    start = start.checked_mul(10)?.checked_add(usize::from(d))?;
+                }
                 i += 1;
             } else {
                 break;
@@ -1063,7 +1067,11 @@ impl StaticFilesPlugin {
         while i < len {
             let d: u8 = bytes[i].wrapping_sub(BYTE_ZERO);
             if d < 10 {
-                end_val = end_val.checked_mul(10)?.checked_add(usize::from(d))?;
+                if i - end_begin < 18 {
+                    end_val = end_val * 10 + usize::from(d);
+                } else {
+                    end_val = end_val.checked_mul(10)?.checked_add(usize::from(d))?;
+                }
                 i += 1;
             } else {
                 return None;

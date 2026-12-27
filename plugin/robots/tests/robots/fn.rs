@@ -854,3 +854,97 @@ fn robots_teddy_short_agent_and_etag_branch_coverage() {
             .get_allowed()
     );
 }
+
+#[test]
+fn robots_wave14_large_maps_prefix_mask_and_host_policy_coverage() {
+    assert!(has_invalid_header_byte_simd(
+        b"0123456789abcde\x010123456789"
+    ));
+    let mut headers: RequestHeaders = RequestHeaders::default();
+    for i in 0..24usize {
+        let mut q: VecDeque<String> = VecDeque::new();
+        q.push_back(format!("v{i}"));
+        headers.insert(format!("x-pad-{i}"), q);
+    }
+    let mut host_q: VecDeque<String> = VecDeque::new();
+    host_q.push_back("api.example.com".to_owned());
+    headers.insert(HOST.to_owned(), host_q);
+    assert_eq!(request_header_back(&headers, HOST), Some("api.example.com"));
+    assert_eq!(request_header_back(&headers, "x-missing"), None);
+
+    let mut ctx_attrs: Context = Context::default();
+    assert!(find_attr_ref(&ctx_attrs, ROBOTS_DECISION_MAP_KEY).is_none());
+    for i in 0..24usize {
+        ctx_attrs
+            .get_mut_attributes()
+            .insert(format!("pad-{i}"), Arc::new(i));
+    }
+    assert!(find_attr_ref(&ctx_attrs, ROBOTS_DECISION_MAP_KEY).is_none());
+    ctx_attrs.get_mut_attributes().insert(
+        ROBOTS_DECISION_MAP_KEY.to_owned(),
+        Arc::new(RobotsDecision::Allowed),
+    );
+    assert!(find_attr_ref(&ctx_attrs, ROBOTS_DECISION_MAP_KEY).is_some());
+
+    let root_excl_eng: RobotsEngine =
+        RobotsEngine::compile(RobotsConfig::default().with_excluded_prefix("/")).unwrap();
+    let mut ctx_root: Context = make_ctx(Method::Get, "/anything/", HttpVersion::Http2, &[]);
+    assert!(matches!(
+        root_excl_eng.evaluate_request_internal(&mut ctx_root),
+        Ok(Status::Continue)
+    ));
+
+    let mut small_hdrs: RequestHeaders = RequestHeaders::default();
+    let mut other_hq: VecDeque<String> = VecDeque::new();
+    other_hq.push_back("v".to_owned());
+    small_hdrs.insert("x-other".to_owned(), other_hq);
+    assert_eq!(request_header_back(&small_hdrs, HOST), None);
+
+    let mut ctx_small_attr: Context = Context::default();
+    ctx_small_attr
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1usize));
+    assert!(find_attr_ref(&ctx_small_attr, ROBOTS_DECISION_MAP_KEY).is_none());
+
+    let multi_excl_eng: RobotsEngine = RobotsEngine::compile(
+        RobotsConfig::default()
+            .with_enforce_crawlers(true)
+            .with_excluded_prefix("/pub")
+            .with_excluded_prefix("/health/live")
+            .with_host_override(
+                RobotsHostPolicy::new("api.example.com")
+                    .with_group(RobotsGroup::new(["*"]).with_disallow("/secret")),
+            ),
+    )
+    .unwrap();
+    let mut ctx_short: Context = make_ctx(
+        Method::Get,
+        "/",
+        HttpVersion::Http2,
+        &[(HOST, "api.example.com"), (USER_AGENT, "TestBot")],
+    );
+    assert!(matches!(
+        multi_excl_eng.evaluate_request_internal(&mut ctx_short),
+        Ok(Status::Continue)
+    ));
+    let mut ctx_miss: Context = make_ctx(
+        Method::Get,
+        "/zzz/page/",
+        HttpVersion::Http2,
+        &[(HOST, "api.example.com"), (USER_AGENT, "TestBot")],
+    );
+    assert!(matches!(
+        multi_excl_eng.evaluate_request_internal(&mut ctx_miss),
+        Ok(Status::Continue)
+    ));
+    let mut ctx_hit: Context = make_ctx(
+        Method::Get,
+        "/pub/ok/",
+        HttpVersion::Http2,
+        &[(HOST, "api.example.com"), (USER_AGENT, "TestBot")],
+    );
+    assert!(matches!(
+        multi_excl_eng.evaluate_request_internal(&mut ctx_hit),
+        Ok(Status::Continue)
+    ));
+}

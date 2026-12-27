@@ -184,6 +184,12 @@ pub(crate) struct ApiVersionEngineInner {
     pub(crate) exempt_set: Option<HashSetXxHash3_64<String>>,
     /// Normalized segment-bounded exempt path prefixes.
     pub(crate) exempt_prefixes: Box<[String]>,
+    /// Minimum byte length across non-root `exempt_prefixes`.
+    pub(crate) min_exempt_prefix_len: usize,
+    /// 256-bit prefilter mask over byte index 1 of non-root `exempt_prefixes`.
+    pub(crate) exempt_prefix_byte1_mask: [u64; 4],
+    /// Whether any exempt prefix equals `"/"`.
+    pub(crate) has_root_exempt_prefix: bool,
     /// Active HTTP method bitmask.
     pub(crate) methods_mask: u16,
     /// 32 cache-line-aligned atomic telemetry stripes.

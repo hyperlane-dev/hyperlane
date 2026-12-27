@@ -37,6 +37,41 @@ pub(crate) const TELEMETRY_STRIPES: usize = 32;
 /// Threshold above which key-ring lookup switches from linear scan to `XxHash3_64` hash map.
 pub(crate) const KEY_MAP_THRESHOLD: usize = 8;
 
+/// Small-map capacity threshold avoiding SipHash on compact header and attribute maps.
+pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
+
+/// Preformatted `Context` attributes map key for [`ATTR_SIGNED_COOKIES_REPORT`].
+pub(crate) const ATTR_REPORT_MAP_KEY: &str = "External(\"hyperlane.signed_cookies.report\")";
+
+/// NEON shuffle indices loading 12 source bytes into 4 big-endian 24-bit lanes for Base64URL encoding.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64URL_ENC_SHUFFLE_NEON: [u8; 16] =
+    [2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255];
+
+/// NEON high-nibble class mask for exact RFC 6265 cookie-name (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const COOKIE_NAME_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON low-nibble class mask for exact RFC 6265 cookie-name (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const COOKIE_NAME_LO_LUT_NEON: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
+];
+
+/// NEON high-nibble class mask for exact RFC 6265 cookie-octet value validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const COOKIE_VAL_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON low-nibble class mask for exact RFC 6265 cookie-octet value validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const COOKIE_VAL_LO_LUT_NEON: [u8; 16] = [
+    0x1E, 0x1F, 0x1E, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1D, 0x16, 0x1F, 0x1F, 0x0F,
+];
+
 /// RFC 6265bis `__Host-` cookie name prefix requiring `Secure`, `Path=/`, and no `Domain`.
 pub(crate) const COOKIE_PREFIX_HOST: &str = "__Host-";
 

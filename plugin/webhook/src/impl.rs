@@ -1251,13 +1251,26 @@ impl WebhookVerifier {
     pub fn encode_base64_32(bytes: &[u8; 32]) -> String {
         let mut out: Vec<u8> = Vec::with_capacity(44);
         let ptr: *mut u8 = out.as_mut_ptr();
-        let mut src: usize = 0;
-        let mut dst: usize = 0;
         unsafe {
+            #[cfg(target_arch = "aarch64")]
+            let (mut src, mut dst): (usize, usize) = {
+                let alpha_ptr: *const u8 = BASE64_ALPHABET.as_ptr();
+                let alphabet: uint8x16x4_t = uint8x16x4_t(
+                    vld1q_u8(alpha_ptr),
+                    vld1q_u8(alpha_ptr.add(16)),
+                    vld1q_u8(alpha_ptr.add(32)),
+                    vld1q_u8(alpha_ptr.add(48)),
+                );
+                let shuffle: uint8x16_t = vld1q_u8(BASE64_ENC_SHUFFLE_NEON.as_ptr());
+                encode_base64_12_neon(bytes.as_ptr(), ptr, alphabet, shuffle);
+                encode_base64_12_neon(bytes.as_ptr().add(12), ptr.add(16), alphabet, shuffle);
+                (24, 32)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let (mut src, mut dst): (usize, usize) = (0, 0);
             while src < 30 {
                 let triple: u32 = ((bytes[src] as u32) << 16)
-                    | ((bytes[src + 1] as u32) << 8)
-                    | (bytes[src + 2] as u32);
+                    | (((bytes[src + 1] as u32) << 8) | (bytes[src + 2] as u32));
                 ptr.add(dst)
                     .write(BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize]);
                 ptr.add(dst + 1)
@@ -1396,6 +1409,21 @@ impl WebhookVerifier {
             })
             .collect();
         endpoints.sort_by_key(|ep: &CompiledEndpoint| Reverse(ep.prefix.len()));
+        let mut min_prefix_len: usize = usize::MAX;
+        let mut prefix_byte1_mask: [u64; 4] = [0u64; 4];
+        let mut has_root_prefix: bool = false;
+        for ep in &endpoints {
+            let pb: &[u8] = ep.prefix.as_bytes();
+            if pb.len() < 2 {
+                has_root_prefix = true;
+            } else {
+                if pb.len() < min_prefix_len {
+                    min_prefix_len = pb.len();
+                }
+                let b1: usize = usize::from(pb[1]);
+                prefix_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            }
+        }
         let replay_cache: ReplayNonceCache = ReplayNonceCache::new(config.get_replay_max_entries());
         let prebuilt_unauthorized_wire: Vec<u8> =
             build_reject_wire(HttpStatus::Unauthorized, BODY_UNAUTHORIZED);
@@ -1404,6 +1432,9 @@ impl WebhookVerifier {
             build_reject_wire(HttpStatus::PayloadTooLarge, BODY_TOO_LARGE);
         Self {
             endpoints: Arc::from(endpoints),
+            min_prefix_len,
+            prefix_byte1_mask,
+            has_root_prefix,
             replay_cache,
             prebuilt_unauthorized_wire,
             prebuilt_replay_wire,
@@ -1420,9 +1451,25 @@ impl WebhookVerifier {
     /// # Returns
     ///
     /// - `Option<&CompiledEndpoint>` - Matched endpoint configuration.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn match_endpoint(&self, path: &str) -> Option<&CompiledEndpoint> {
-        let Self { endpoints, .. } = self;
+        let Self {
+            endpoints,
+            min_prefix_len,
+            prefix_byte1_mask,
+            has_root_prefix,
+            ..
+        } = self;
+        if !*has_root_prefix {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() < *min_prefix_len {
+                return None;
+            }
+            let b1: usize = usize::from(pb[1]);
+            if (prefix_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
+                return None;
+            }
+        }
         if let [single] = endpoints.as_ref() {
             return if path_matches_prefix(path, &single.prefix) {
                 Some(single)

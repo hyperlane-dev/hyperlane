@@ -1237,3 +1237,204 @@ fn api_version_simd_and_slot_reuse_branch_coverage() {
         ApiVersionDecision::Allowed(_)
     ));
 }
+
+#[test]
+fn api_version_wave14_large_maps_prefix_mask_and_sync_hook_coverage() {
+    let mut ctx_big: Context = make_ctx(Method::Get, "/v1/items", HttpVersion::Http2);
+    for i in 0..24usize {
+        ctx_big
+            .get_mut_attributes()
+            .insert(format!("pad-{i}"), Arc::new(i));
+        add_req_header(&mut ctx_big, &format!("x-pad-{i}"), "1");
+        let mut rq: VecDeque<String> = VecDeque::new();
+        rq.push_back("1".to_owned());
+        ctx_big
+            .get_mut_response()
+            .get_mut_headers()
+            .insert(format!("x-rpad-{i}"), rq);
+    }
+    assert!(find_resolved_attr_ref(&ctx_big).is_none());
+    assert!(
+        find_request_header_values(ctx_big.get_request().get_headers(), "x-api-version").is_none()
+    );
+    set_request_header_reusing_slot(
+        ctx_big.get_mut_request().get_mut_headers(),
+        "x-api-version",
+        "v1",
+    );
+    set_request_header_reusing_slot(
+        ctx_big.get_mut_request().get_mut_headers(),
+        "x-api-version",
+        "v2",
+    );
+    assert!(
+        find_request_header_values(ctx_big.get_request().get_headers(), "x-api-version").is_some()
+    );
+    set_response_header(
+        ctx_big.get_mut_response().get_mut_headers(),
+        "x-api-version",
+        "v1",
+    );
+    set_response_header(
+        ctx_big.get_mut_response().get_mut_headers(),
+        "x-api-version",
+        "v2",
+    );
+    set_context_attr_reusing_slot(
+        &mut ctx_big,
+        ATTR_API_VERSION_MAP_KEY,
+        Arc::new(ResolvedApiVersion {
+            canonical_version: "v1".to_owned(),
+            matched_token: "v1".to_owned(),
+            source: VersionSource::Header,
+            is_deprecated: false,
+            is_sunset: false,
+            policy_index: 0,
+        }),
+    );
+    assert!(find_resolved_attr_ref(&ctx_big).is_some());
+    set_context_attr_reusing_slot(
+        &mut ctx_big,
+        ATTR_API_VERSION_MAP_KEY,
+        Arc::new(ResolvedApiVersion {
+            canonical_version: "v2".to_owned(),
+            matched_token: "v2".to_owned(),
+            source: VersionSource::Header,
+            is_deprecated: false,
+            is_sunset: false,
+            policy_index: 0,
+        }),
+    );
+
+    let root_ex_eng: ApiVersionEngine = ApiVersionEngine::compile(
+        ApiVersionConfig::default()
+            .with_exempt_prefix("/")
+            .with_policy(ApiVersionPolicy::new("v1", VersionLifecycle::Active)),
+    )
+    .unwrap();
+    let mut ctx_rx: Context = make_ctx(Method::Get, "/anything", HttpVersion::Http2);
+    assert_eq!(
+        root_ex_eng.inner.evaluate_hook_sync(&mut ctx_rx),
+        Some(Status::Continue)
+    );
+
+    let mut ctx_small_miss: Context = make_ctx(Method::Get, "/v1/items", HttpVersion::Http2);
+    ctx_small_miss
+        .get_mut_attributes()
+        .insert("other".to_owned(), Arc::new(1usize));
+    assert!(find_resolved_attr_ref(&ctx_small_miss).is_none());
+
+    let sync_eng: ApiVersionEngine = ApiVersionEngine::compile(
+        ApiVersionConfig::default()
+            .with_mode(ApiVersionMode::Enforce)
+            .with_strategies(vec![VersionSource::PathPrefix, VersionSource::Header])
+            .with_strip_version_prefix(true)
+            .with_resolved_request_header(Some("x-resolved-ver".to_owned()))
+            .with_methods_mask(METHOD_BIT_GET)
+            .with_exempt_prefix("/pub")
+            .with_exempt_prefix("/health/live")
+            .with_policy(ApiVersionPolicy::new("v1", VersionLifecycle::Active).with_alias("1"))
+            .with_policy(ApiVersionPolicy::new(
+                "v2",
+                VersionLifecycle::Deprecated {
+                    deprecation_ts: None,
+                    sunset_http_date: None,
+                    successor_link: None,
+                },
+            ))
+            .with_policy(
+                ApiVersionPolicy::new(
+                    "v0",
+                    VersionLifecycle::Sunset {
+                        sunset_http_date: None,
+                        successor_link: None,
+                    },
+                )
+                .with_alias("legacy"),
+            ),
+    )
+    .unwrap();
+
+    let mut ctx_meth: Context = make_ctx(Method::Post, "/v1/items", HttpVersion::Http2);
+    assert_eq!(
+        sync_eng.inner.evaluate_hook_sync(&mut ctx_meth),
+        Some(Status::Continue)
+    );
+    let mut ctx_short: Context = make_ctx(Method::Get, "/", HttpVersion::Http2);
+    assert_eq!(sync_eng.inner.evaluate_hook_sync(&mut ctx_short), None);
+    let mut ctx_ex_miss: Context = make_ctx(Method::Get, "/zzz", HttpVersion::Http2);
+    assert_eq!(sync_eng.inner.evaluate_hook_sync(&mut ctx_ex_miss), None);
+    let mut ctx_ex_hit: Context = make_ctx(Method::Get, "/pub/ok", HttpVersion::Http2);
+    assert_eq!(
+        sync_eng.inner.evaluate_hook_sync(&mut ctx_ex_hit),
+        Some(Status::Continue)
+    );
+    let mut ctx_canon: Context = make_ctx(Method::Get, "/v1/orders", HttpVersion::Http2);
+    assert_eq!(
+        sync_eng.inner.evaluate_hook_sync(&mut ctx_canon),
+        Some(Status::Continue)
+    );
+    assert_eq!(ctx_canon.get_request().get_path(), "/orders");
+    let mut ctx_alias: Context = make_ctx(Method::Get, "/1/orders", HttpVersion::Http2);
+    assert_eq!(
+        sync_eng.inner.evaluate_hook_sync(&mut ctx_alias),
+        Some(Status::Continue)
+    );
+    let mut ctx_dep: Context = make_ctx(Method::Get, "/v2/orders", HttpVersion::Http2);
+    assert_eq!(
+        sync_eng.inner.evaluate_hook_sync(&mut ctx_dep),
+        Some(Status::Continue)
+    );
+    let mut ctx_sun_c: Context = make_ctx(Method::Get, "/v0/orders", HttpVersion::Http2);
+    assert_eq!(sync_eng.inner.evaluate_hook_sync(&mut ctx_sun_c), None);
+    let mut ctx_sun_a: Context = make_ctx(Method::Get, "/legacy/orders", HttpVersion::Http2);
+    assert_eq!(sync_eng.inner.evaluate_hook_sync(&mut ctx_sun_a), None);
+    let mut ctx_unk: Context = make_ctx(Method::Get, "/items", HttpVersion::Http2);
+    add_req_header(&mut ctx_unk, "x-api-version", "v999");
+    assert_eq!(sync_eng.inner.evaluate_hook_sync(&mut ctx_unk), None);
+
+    let mon_eng: ApiVersionEngine = ApiVersionEngine::compile(
+        ApiVersionConfig::default()
+            .with_mode(ApiVersionMode::Monitor)
+            .with_strategies(vec![VersionSource::Header])
+            .with_policy(ApiVersionPolicy::new(
+                "v0",
+                VersionLifecycle::Sunset {
+                    sunset_http_date: None,
+                    successor_link: None,
+                },
+            )),
+    )
+    .unwrap();
+    let mut ctx_mon_miss: Context = make_ctx(Method::Get, "/items", HttpVersion::Http2);
+    assert_eq!(
+        mon_eng.inner.evaluate_hook_sync(&mut ctx_mon_miss),
+        Some(Status::Continue)
+    );
+    let mut ctx_mon_unk: Context = make_ctx(Method::Get, "/items", HttpVersion::Http2);
+    add_req_header(&mut ctx_mon_unk, "x-api-version", "v999");
+    assert_eq!(
+        mon_eng.inner.evaluate_hook_sync(&mut ctx_mon_unk),
+        Some(Status::Continue)
+    );
+    let mut ctx_mon_sun: Context = make_ctx(Method::Get, "/items", HttpVersion::Http2);
+    add_req_header(&mut ctx_mon_sun, "x-api-version", "v0");
+    assert_eq!(
+        mon_eng.inner.evaluate_hook_sync(&mut ctx_mon_sun),
+        Some(Status::Continue)
+    );
+
+    let def_eng: ApiVersionEngine = ApiVersionEngine::compile(
+        ApiVersionConfig::default()
+            .with_strategies(vec![VersionSource::Header])
+            .with_resolved_request_header(None)
+            .with_default_version("v1")
+            .with_policy(ApiVersionPolicy::new("v1", VersionLifecycle::Active)),
+    )
+    .unwrap();
+    let mut ctx_def: Context = make_ctx(Method::Get, "/items", HttpVersion::Http2);
+    assert_eq!(
+        def_eng.inner.evaluate_hook_sync(&mut ctx_def),
+        Some(Status::Continue)
+    );
+}

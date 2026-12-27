@@ -109,7 +109,17 @@ pub(crate) fn set_context_attr_reusing_slot(
     value: ArcAnySendSync,
 ) {
     let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
-    if let Some(slot) = attrs.get_mut(map_key) {
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == map_key)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(map_key)
+    };
+    if let Some(slot) = existing_slot {
         *slot = value;
     } else {
         let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
@@ -130,10 +140,22 @@ pub(crate) fn set_request_header_reusing_slot(
     name: &str,
     value: &str,
 ) {
-    if let Some(existing) = headers.get_mut(name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(existing) = existing_opt {
         if let Some(slot) = existing.front_mut() {
-            slot.clear();
-            slot.push_str(value);
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
             existing.truncate(1);
         } else {
             existing.push_back(value.to_owned());
@@ -187,89 +209,75 @@ pub(crate) fn is_valid_token(bytes: &[u8], max_len: usize) -> bool {
     }
     let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
-            unsafe {
-                let v_a: uint8x16_t = vdupq_n_u8(b'a');
-                let v_z: uint8x16_t = vdupq_n_u8(b'z');
-                let v_ca: uint8x16_t = vdupq_n_u8(b'A');
-                let v_cz: uint8x16_t = vdupq_n_u8(b'Z');
-                let v_0: uint8x16_t = vdupq_n_u8(b'0');
-                let v_9: uint8x16_t = vdupq_n_u8(b'9');
-                let v_dash: uint8x16_t = vdupq_n_u8(b'-');
-                let v_under: uint8x16_t = vdupq_n_u8(b'_');
-                let v_dot: uint8x16_t = vdupq_n_u8(b'.');
-                while i + 16 <= len {
-                    let chunk: uint8x16_t = vld1q_u8(ptr.add(i));
-                    let ok_lo: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_a), vcleq_u8(chunk, v_z));
-                    let ok_hi: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_ca), vcleq_u8(chunk, v_cz));
-                    let ok_dg: uint8x16_t = vandq_u8(vcgeq_u8(chunk, v_0), vcleq_u8(chunk, v_9));
-                    let ok_pn: uint8x16_t = vorrq_u8(
-                        vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_under)),
-                        vceqq_u8(chunk, v_dot),
-                    );
-                    let ok: uint8x16_t = vorrq_u8(vorrq_u8(ok_lo, ok_hi), vorrq_u8(ok_dg, ok_pn));
-                    if vminvq_u8(ok) == 0 {
-                        let mut k: usize = 0;
-                        while k < 16 {
-                            if !HTTP_TOKEN_LUT[bytes[i + k] as usize] {
-                                return false;
-                            }
-                            k += 1;
-                        }
-                    }
-                    i += 16;
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on aarch64 and every 16-byte load stays within `0..len`.
+        unsafe {
+            let hi_lut: uint8x16_t = vld1q_u8(HTTP_TOKEN_HI_LUT_NEON.as_ptr());
+            let lo_lut: uint8x16_t = vld1q_u8(HTTP_TOKEN_LO_LUT_NEON.as_ptr());
+            let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+            while i + 16 < len {
+                let c: uint8x16_t = vld1q_u8(ptr.add(i));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                    vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+                );
+                if vminvq_u8(ok) == 0 {
+                    return false;
                 }
+                i += 16;
             }
+            let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let ok: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+            );
+            return vminvq_u8(ok) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        if len >= 16 {
-            let ptr: *const u8 = bytes.as_ptr();
-            // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
-            unsafe {
-                let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
-                let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
-                let v_ca_m1: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
-                let v_cz_p1: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
-                let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
-                let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
-                let v_dash: __m128i = _mm_set1_epi8(b'-' as i8);
-                let v_under: __m128i = _mm_set1_epi8(b'_' as i8);
-                let v_dot: __m128i = _mm_set1_epi8(b'.' as i8);
-                while i + 16 <= len {
-                    let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
-                    let ok_lo: __m128i =
-                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v_a_m1), _mm_cmplt_epi8(chunk, v_z_p1));
-                    let ok_hi: __m128i = _mm_and_si128(
-                        _mm_cmpgt_epi8(chunk, v_ca_m1),
-                        _mm_cmplt_epi8(chunk, v_cz_p1),
-                    );
-                    let ok_dg: __m128i =
-                        _mm_and_si128(_mm_cmpgt_epi8(chunk, v_0_m1), _mm_cmplt_epi8(chunk, v_9_p1));
-                    let ok_pn: __m128i = _mm_or_si128(
-                        _mm_or_si128(
-                            _mm_cmpeq_epi8(chunk, v_dash),
-                            _mm_cmpeq_epi8(chunk, v_under),
-                        ),
-                        _mm_cmpeq_epi8(chunk, v_dot),
-                    );
-                    let ok: __m128i =
-                        _mm_or_si128(_mm_or_si128(ok_lo, ok_hi), _mm_or_si128(ok_dg, ok_pn));
-                    if _mm_movemask_epi8(ok) != 0xFFFF {
-                        let mut k: usize = 0;
-                        while k < 16 {
-                            if !HTTP_TOKEN_LUT[bytes[i + k] as usize] {
-                                return false;
-                            }
-                            k += 1;
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on x86_64 and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_a_m1: __m128i = _mm_set1_epi8((b'a' - 1) as i8);
+            let v_z_p1: __m128i = _mm_set1_epi8((b'z' + 1) as i8);
+            let v_ca_m1: __m128i = _mm_set1_epi8((b'A' - 1) as i8);
+            let v_cz_p1: __m128i = _mm_set1_epi8((b'Z' + 1) as i8);
+            let v_0_m1: __m128i = _mm_set1_epi8((b'0' - 1) as i8);
+            let v_9_p1: __m128i = _mm_set1_epi8((b'9' + 1) as i8);
+            let v_dash: __m128i = _mm_set1_epi8(b'-' as i8);
+            let v_under: __m128i = _mm_set1_epi8(b'_' as i8);
+            let v_dot: __m128i = _mm_set1_epi8(b'.' as i8);
+            while i + 16 <= len {
+                let chunk: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let ok_lo: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v_a_m1), _mm_cmplt_epi8(chunk, v_z_p1));
+                let ok_hi: __m128i = _mm_and_si128(
+                    _mm_cmpgt_epi8(chunk, v_ca_m1),
+                    _mm_cmplt_epi8(chunk, v_cz_p1),
+                );
+                let ok_dg: __m128i =
+                    _mm_and_si128(_mm_cmpgt_epi8(chunk, v_0_m1), _mm_cmplt_epi8(chunk, v_9_p1));
+                let ok_pn: __m128i = _mm_or_si128(
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(chunk, v_dash),
+                        _mm_cmpeq_epi8(chunk, v_under),
+                    ),
+                    _mm_cmpeq_epi8(chunk, v_dot),
+                );
+                let ok: __m128i =
+                    _mm_or_si128(_mm_or_si128(ok_lo, ok_hi), _mm_or_si128(ok_dg, ok_pn));
+                if _mm_movemask_epi8(ok) != 0xFFFF {
+                    let mut k: usize = 0;
+                    while k < 16 {
+                        if !HTTP_TOKEN_LUT[bytes[i + k] as usize] {
+                            return false;
                         }
+                        k += 1;
                     }
-                    i += 16;
                 }
+                i += 16;
             }
         }
     }
@@ -283,7 +291,7 @@ pub(crate) fn is_valid_token(bytes: &[u8], max_len: usize) -> bool {
 }
 
 /// Checks whether `bytes` contains forbidden HTTP header control bytes (`< 0x20` except HTAB, or `0x7F`)
-/// using 16-byte NEON/SSE2 SIMD chunks, an 8-byte SWAR fast path, and a scalar tail.
+/// using 16-byte NEON/SSE2 SIMD chunks with overlapping tail, an 8-byte SWAR fast path, and a scalar tail.
 ///
 /// # Arguments
 ///
@@ -297,46 +305,54 @@ pub(crate) fn has_invalid_header_bytes(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
     let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
-        if len >= 16 {
-            // SAFETY: NEON is mandatory on `aarch64` and `i + 16 <= len` is verified on every iteration.
-            unsafe {
-                let v_space: uint8x16_t = vdupq_n_u8(0x20);
-                let v_tab: uint8x16_t = vdupq_n_u8(b'\t');
-                let v_del: uint8x16_t = vdupq_n_u8(0x7F);
-                while i + 16 <= len {
-                    let v: uint8x16_t = vld1q_u8(bytes.as_ptr().add(i));
-                    let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(v, v_space), vceqq_u8(v, v_tab));
-                    let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(v, v_del));
-                    if vmaxvq_u8(bad) != 0 {
-                        return true;
-                    }
-                    i += 16;
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_space: uint8x16_t = vdupq_n_u8(0x20);
+            let v_tab: uint8x16_t = vdupq_n_u8(b'\t');
+            let v_del: uint8x16_t = vdupq_n_u8(0x7F);
+            while i + 16 < len {
+                let v: uint8x16_t = vld1q_u8(ptr.add(i));
+                let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(v, v_space), vceqq_u8(v, v_tab));
+                let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(v, v_del));
+                if vmaxvq_u8(bad) != 0 {
+                    return true;
                 }
+                i += 16;
             }
+            let v: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let low_ctl: uint8x16_t = vbicq_u8(vcltq_u8(v, v_space), vceqq_u8(v, v_tab));
+            let bad: uint8x16_t = vorrq_u8(low_ctl, vceqq_u8(v, v_del));
+            return vmaxvq_u8(bad) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
-        if len >= 16 {
-            // SAFETY: SSE2 is mandatory on `x86_64` and `i + 16 <= len` is verified on every iteration.
-            unsafe {
-                let v_neg1: __m128i = _mm_set1_epi8(-1);
-                let v_space: __m128i = _mm_set1_epi8(0x20);
-                let v_tab: __m128i = _mm_set1_epi8(b'\t' as i8);
-                let v_del: __m128i = _mm_set1_epi8(0x7F);
-                while i + 16 <= len {
-                    let v: __m128i = _mm_loadu_si128(bytes.as_ptr().add(i).cast::<__m128i>());
-                    let non_neg: __m128i = _mm_cmplt_epi8(v_neg1, v);
-                    let lt_space: __m128i = _mm_and_si128(non_neg, _mm_cmplt_epi8(v, v_space));
-                    let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(v, v_tab), lt_space);
-                    let bad: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(v, v_del));
-                    if _mm_movemask_epi8(bad) != 0 {
-                        return true;
-                    }
-                    i += 16;
+    if len >= 16 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let v_neg1: __m128i = _mm_set1_epi8(-1);
+            let v_space: __m128i = _mm_set1_epi8(0x20);
+            let v_tab: __m128i = _mm_set1_epi8(b'\t' as i8);
+            let v_del: __m128i = _mm_set1_epi8(0x7F);
+            while i + 16 < len {
+                let v: __m128i = _mm_loadu_si128(ptr.add(i).cast::<__m128i>());
+                let non_neg: __m128i = _mm_cmplt_epi8(v_neg1, v);
+                let lt_space: __m128i = _mm_and_si128(non_neg, _mm_cmplt_epi8(v, v_space));
+                let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(v, v_tab), lt_space);
+                let bad: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(v, v_del));
+                if _mm_movemask_epi8(bad) != 0 {
+                    return true;
                 }
+                i += 16;
             }
+            let v: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let non_neg: __m128i = _mm_cmplt_epi8(v_neg1, v);
+            let lt_space: __m128i = _mm_and_si128(non_neg, _mm_cmplt_epi8(v, v_space));
+            let low_ctl: __m128i = _mm_andnot_si128(_mm_cmpeq_epi8(v, v_tab), lt_space);
+            let bad: __m128i = _mm_or_si128(low_ctl, _mm_cmpeq_epi8(v, v_del));
+            return _mm_movemask_epi8(bad) != 0;
         }
     }
     while i + 8 <= len {
@@ -366,6 +382,63 @@ pub(crate) fn has_invalid_header_bytes(bytes: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+/// Borrows the values queue for lowercase `lower_name` from `headers`, avoiding SipHash on compact maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Borrowed header values when present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_values<'a>(
+    headers: &'a RequestHeaders,
+    lower_name: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k.as_str() == lower_name {
+                return Some(vals);
+            }
+        }
+        return None;
+    }
+    headers.get(lower_name)
+}
+
+/// Borrows the resolved [`ResolvedApiVersion`] from `ctx`, avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&ResolvedApiVersion>` - Borrowed resolved version metadata if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_resolved_attr_ref(ctx: &Context) -> Option<&ResolvedApiVersion> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_API_VERSION_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)?
+    } else {
+        attrs.get(ATTR_API_VERSION_MAP_KEY)?
+    };
+    slot.downcast_ref::<ResolvedApiVersion>()
 }
 
 /// Scans `bytes` for the first `;`, `,`, or invalid control byte (`< 0x20` except HTAB, or `0x7F`) in one SIMD pass.
@@ -692,10 +765,22 @@ pub(crate) fn extract_accept_version<'a>(
 /// - `&str` - Header value string.
 #[inline(always)]
 pub(crate) fn set_response_header(headers: &mut ResponseHeaders, name: &str, value: &str) {
-    if let Some(existing) = headers.get_mut(name) {
+    let existing_opt: Option<&mut VecDeque<String>> = if headers.is_empty() {
+        None
+    } else if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == name)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(name)
+    };
+    if let Some(existing) = existing_opt {
         if let Some(slot) = existing.front_mut() {
-            slot.clear();
-            slot.push_str(value);
+            if slot.as_str() != value {
+                slot.clear();
+                slot.push_str(value);
+            }
             existing.truncate(1);
         } else {
             existing.push_back(value.to_owned());

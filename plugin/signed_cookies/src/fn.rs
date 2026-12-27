@@ -482,13 +482,41 @@ pub(crate) fn base64url_encode_32_into<'a>(
     tag: &[u8; 32],
     out: &'a mut [MaybeUninit<u8>; HMAC_B64URL_LEN],
 ) -> &'a str {
-    let mut in_idx: usize = 0;
-    let mut out_idx: usize = 0;
+    let dst: *mut u8 = out.as_mut_ptr().cast::<u8>();
+    #[cfg(target_arch = "aarch64")]
+    let (mut in_idx, mut out_idx): (usize, usize) = unsafe {
+        let alpha_ptr: *const u8 = BASE64URL_ALPHABET.as_ptr();
+        let alphabet: uint8x16x4_t = uint8x16x4_t(
+            vld1q_u8(alpha_ptr),
+            vld1q_u8(alpha_ptr.add(16)),
+            vld1q_u8(alpha_ptr.add(32)),
+            vld1q_u8(alpha_ptr.add(48)),
+        );
+        let shuffle: uint8x16_t = vld1q_u8(BASE64URL_ENC_SHUFFLE_NEON.as_ptr());
+        let mask6: uint32x4_t = vdupq_n_u32(0x3F);
+        let src: *const u8 = tag.as_ptr();
+        let mut chunk: usize = 0;
+        while chunk < 2 {
+            let raw: uint8x16_t = vld1q_u8(src.add(chunk * 12));
+            let triples: uint32x4_t = vreinterpretq_u32_u8(vqtbl1q_u8(raw, shuffle));
+            let i0: uint32x4_t = vandq_u32(vshrq_n_u32::<18>(triples), mask6);
+            let i1: uint32x4_t = vshlq_n_u32::<8>(vandq_u32(vshrq_n_u32::<12>(triples), mask6));
+            let i2: uint32x4_t = vshlq_n_u32::<16>(vandq_u32(vshrq_n_u32::<6>(triples), mask6));
+            let i3: uint32x4_t = vshlq_n_u32::<24>(vandq_u32(triples, mask6));
+            let indices: uint8x16_t =
+                vreinterpretq_u8_u32(vorrq_u32(vorrq_u32(i0, i1), vorrq_u32(i2, i3)));
+            vst1q_u8(dst.add(chunk * 16), vqtbl4q_u8(alphabet, indices));
+            chunk += 1;
+        }
+        (24, 32)
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (mut in_idx, mut out_idx): (usize, usize) = (0, 0);
     while in_idx < 30 {
         let b0: u32 = u32::from(tag[in_idx]);
         let b1: u32 = u32::from(tag[in_idx + 1]);
         let b2: u32 = u32::from(tag[in_idx + 2]);
-        let triple: u32 = (b0 << 16) | (b1 << 8) | b2;
+        let triple: u32 = (b0 << 16) | ((b1 << 8) | b2);
         out[out_idx].write(BASE64URL_ALPHABET[((triple >> 18) & 0x3f) as usize]);
         out[out_idx + 1].write(BASE64URL_ALPHABET[((triple >> 12) & 0x3f) as usize]);
         out[out_idx + 2].write(BASE64URL_ALPHABET[((triple >> 6) & 0x3f) as usize]);
@@ -503,12 +531,7 @@ pub(crate) fn base64url_encode_32_into<'a>(
     out[41].write(BASE64URL_ALPHABET[((pair >> 12) & 0x3f) as usize]);
     out[42].write(BASE64URL_ALPHABET[((pair >> 6) & 0x3f) as usize]);
     // SAFETY: All 43 bytes were written with ASCII bytes from `BASE64URL_ALPHABET`.
-    unsafe {
-        from_utf8_unchecked(slice::from_raw_parts(
-            out.as_ptr().cast::<u8>(),
-            HMAC_B64URL_LEN,
-        ))
-    }
+    unsafe { from_utf8_unchecked(slice::from_raw_parts(dst.cast_const(), HMAC_B64URL_LEN)) }
 }
 
 /// Compares two byte slices in constant time with respect to their contents.
@@ -523,8 +546,51 @@ pub(crate) fn base64url_encode_32_into<'a>(
 /// - `bool` - `true` iff both slices have identical length and identical bytes.
 #[inline(always)]
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
+    let len: usize = left.len();
+    if len != right.len() {
         return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 {
+        let lp: *const u8 = left.as_ptr();
+        let rp: *const u8 = right.as_ptr();
+        // SAFETY: NEON is mandatory on `aarch64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let mut acc: uint8x16_t = vdupq_n_u8(0);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let va: uint8x16_t = vld1q_u8(lp.add(idx));
+                let vb: uint8x16_t = vld1q_u8(rp.add(idx));
+                acc = vorrq_u8(acc, veorq_u8(va, vb));
+                idx += 16;
+            }
+            let tail: usize = len - 16;
+            let va: uint8x16_t = vld1q_u8(lp.add(tail));
+            let vb: uint8x16_t = vld1q_u8(rp.add(tail));
+            acc = vorrq_u8(acc, veorq_u8(va, vb));
+            return vmaxvq_u8(acc) == 0;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 {
+        let lp: *const u8 = left.as_ptr();
+        let rp: *const u8 = right.as_ptr();
+        // SAFETY: SSE2 is mandatory on `x86_64` and every 16-byte load stays within `0..len`.
+        unsafe {
+            let mut acc: __m128i = _mm_set1_epi8(0);
+            let mut idx: usize = 0;
+            while idx + 16 < len {
+                let va: __m128i = _mm_loadu_si128(lp.add(idx).cast::<__m128i>());
+                let vb: __m128i = _mm_loadu_si128(rp.add(idx).cast::<__m128i>());
+                acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+                idx += 16;
+            }
+            let tail: usize = len - 16;
+            let va: __m128i = _mm_loadu_si128(lp.add(tail).cast::<__m128i>());
+            let vb: __m128i = _mm_loadu_si128(rp.add(tail).cast::<__m128i>());
+            acc = _mm_or_si128(acc, _mm_xor_si128(va, vb));
+            return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_set1_epi8(0))) == 0xFFFF;
+        }
     }
     let (l_chunks, l_rem): (&[[u8; 8]], &[u8]) = left.as_chunks::<8>();
     let (r_chunks, r_rem): (&[[u8; 8]], &[u8]) = right.as_chunks::<8>();
@@ -811,39 +877,34 @@ pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
     }
     let mut pos: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let vla: uint8x16_t = vdupq_n_u8(b'a');
-            let vlz: uint8x16_t = vdupq_n_u8(b'z');
-            let vua: uint8x16_t = vdupq_n_u8(b'A');
-            let vuz: uint8x16_t = vdupq_n_u8(b'Z');
-            let v0: uint8x16_t = vdupq_n_u8(b'0');
-            let v9: uint8x16_t = vdupq_n_u8(b'9');
-            let vdash: uint8x16_t = vdupq_n_u8(b'-');
-            let vunder: uint8x16_t = vdupq_n_u8(b'_');
-            while pos + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
-                let ok: uint8x16_t = vorrq_u8(
-                    vorrq_u8(
-                        vandq_u8(vcgeq_u8(chunk, vla), vcleq_u8(chunk, vlz)),
-                        vandq_u8(vcgeq_u8(chunk, vua), vcleq_u8(chunk, vuz)),
-                    ),
-                    vorrq_u8(
-                        vandq_u8(vcgeq_u8(chunk, v0), vcleq_u8(chunk, v9)),
-                        vorrq_u8(vceqq_u8(chunk, vdash), vceqq_u8(chunk, vunder)),
-                    ),
+            let hi_lut: uint8x16_t = vld1q_u8(COOKIE_NAME_HI_LUT_NEON.as_ptr());
+            let lo_lut: uint8x16_t = vld1q_u8(COOKIE_NAME_LO_LUT_NEON.as_ptr());
+            let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+            while pos + 16 < len {
+                let c: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                    vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
                 );
                 if vminvq_u8(ok) == 0 {
-                    break;
+                    return false;
                 }
                 pos += 16;
             }
+            let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let ok: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+            );
+            return vminvq_u8(ok) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -898,34 +959,34 @@ pub(crate) fn is_valid_cookie_value(value: &str) -> bool {
     let len: usize = bytes.len();
     let mut pos: usize = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
         unsafe {
-            let vmin: uint8x16_t = vdupq_n_u8(0x21);
-            let vdel: uint8x16_t = vdupq_n_u8(0x7f);
-            let vquote: uint8x16_t = vdupq_n_u8(b'"');
-            let vcomma: uint8x16_t = vdupq_n_u8(b',');
-            let vsemi: uint8x16_t = vdupq_n_u8(b';');
-            let vbslash: uint8x16_t = vdupq_n_u8(b'\\');
-            while pos + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(pos));
-                let bad: uint8x16_t = vorrq_u8(
-                    vorrq_u8(vcltq_u8(chunk, vmin), vcgeq_u8(chunk, vdel)),
-                    vorrq_u8(
-                        vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vcomma)),
-                        vorrq_u8(vceqq_u8(chunk, vsemi), vceqq_u8(chunk, vbslash)),
-                    ),
+            let hi_lut: uint8x16_t = vld1q_u8(COOKIE_VAL_HI_LUT_NEON.as_ptr());
+            let lo_lut: uint8x16_t = vld1q_u8(COOKIE_VAL_LO_LUT_NEON.as_ptr());
+            let mask_lo: uint8x16_t = vdupq_n_u8(0x0F);
+            while pos + 16 < len {
+                let c: uint8x16_t = vld1q_u8(ptr.add(pos));
+                let ok: uint8x16_t = vandq_u8(
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                    vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
                 );
-                if vmaxvq_u8(bad) != 0 {
+                if vminvq_u8(ok) == 0 {
                     return false;
                 }
                 pos += 16;
             }
+            let c: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+            let ok: uint8x16_t = vandq_u8(
+                vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(c)),
+                vqtbl1q_u8(lo_lut, vandq_u8(c, mask_lo)),
+            );
+            return vminvq_u8(ok) != 0;
         }
     }
     #[cfg(target_arch = "x86_64")]
-    {
+    if len >= 16 {
         let ptr: *const u8 = bytes.as_ptr();
         // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
         unsafe {
@@ -935,7 +996,7 @@ pub(crate) fn is_valid_cookie_value(value: &str) -> bool {
             let vcomma: __m128i = _mm_set1_epi8(b',' as i8);
             let vsemi: __m128i = _mm_set1_epi8(b';' as i8);
             let vbslash: __m128i = _mm_set1_epi8(b'\\' as i8);
-            while pos + 16 <= len {
+            while pos + 16 < len {
                 let chunk: __m128i = _mm_loadu_si128(ptr.add(pos).cast::<__m128i>());
                 let in_range: __m128i =
                     _mm_and_si128(_mm_cmpgt_epi8(chunk, vspace), _mm_cmplt_epi8(chunk, vdel));
@@ -949,6 +1010,15 @@ pub(crate) fn is_valid_cookie_value(value: &str) -> bool {
                 }
                 pos += 16;
             }
+            let chunk: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+            let in_range: __m128i =
+                _mm_and_si128(_mm_cmpgt_epi8(chunk, vspace), _mm_cmplt_epi8(chunk, vdel));
+            let bad_sep: __m128i = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vquote), _mm_cmpeq_epi8(chunk, vcomma)),
+                _mm_or_si128(_mm_cmpeq_epi8(chunk, vsemi), _mm_cmpeq_epi8(chunk, vbslash)),
+            );
+            let ok: __m128i = _mm_andnot_si128(bad_sep, in_range);
+            return _mm_movemask_epi8(ok) == 0xFFFF;
         }
     }
     while pos < len {
@@ -1044,25 +1114,50 @@ pub(crate) fn parse_signed_envelope(raw: &str) -> Option<(&str, &str, u64, &str,
     Some((kid, ts_str, ts_u64, plain_value, sig_b64url))
 }
 
-/// Hardens RFC 6265bis `__Host-` and `__Secure-` attributes on a `Set-Cookie` tail infallibly.
+/// Hardens RFC 6265bis `__Host-` and `__Secure-` attributes on a `Set-Cookie` tail without allocating when already compliant.
 ///
 /// # Arguments
 ///
 /// - `&str` - Cookie name.
-/// - `&str` - Raw attribute tail (everything starting at the first `;`, or `""`).
+/// - `&'a str` - Raw attribute tail (everything starting at the first `;`, or `""`).
 ///
 /// # Returns
 ///
-/// - `String` - Hardened attribute tail conforming to RFC 6265bis prefix invariants.
-pub(crate) fn harden_prefix_attrs(name: &str, attrs_tail: &str) -> String {
+/// - `Cow<'a, str>` - Borrowed tail when already compliant, or hardened attribute tail.
+pub(crate) fn harden_prefix_attrs<'a>(name: &str, attrs_tail: &'a str) -> Cow<'a, str> {
     let is_host: bool = name.starts_with(COOKIE_PREFIX_HOST);
     let is_secure: bool = is_host || name.starts_with(COOKIE_PREFIX_SECURE);
     if !is_secure {
-        return attrs_tail.to_owned();
+        return Cow::Borrowed(attrs_tail);
     }
     let mut has_secure: bool = false;
     let mut has_root_path: bool = false;
-    let mut kept_attrs: Vec<&str> = Vec::new();
+    let mut needs_rewrite: bool = false;
+    for segment in attrs_tail.split(';') {
+        let trimmed: &str = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((attr_key, attr_val)) = trimmed.split_once('=') {
+            let key_trimmed: &str = attr_key.trim();
+            let val_trimmed: &str = attr_val.trim();
+            if is_host && key_trimmed.eq_ignore_ascii_case(ATTR_DOMAIN_LOWER) {
+                needs_rewrite = true;
+            } else if key_trimmed.eq_ignore_ascii_case(ATTR_PATH_LOWER) {
+                if val_trimmed == ROOT_PATH_STR {
+                    has_root_path = true;
+                } else if is_host {
+                    needs_rewrite = true;
+                }
+            }
+        } else if trimmed.eq_ignore_ascii_case(ATTR_SECURE_LOWER) {
+            has_secure = true;
+        }
+    }
+    if !needs_rewrite && has_secure && (!is_host || has_root_path) {
+        return Cow::Borrowed(attrs_tail);
+    }
+    let mut rebuilt: String = String::with_capacity(attrs_tail.len() + 24);
     for segment in attrs_tail.split(';') {
         let trimmed: &str = segment.trim();
         if trimmed.is_empty() {
@@ -1074,22 +1169,15 @@ pub(crate) fn harden_prefix_attrs(name: &str, attrs_tail: &str) -> String {
             if is_host && key_trimmed.eq_ignore_ascii_case(ATTR_DOMAIN_LOWER) {
                 continue;
             }
-            if key_trimmed.eq_ignore_ascii_case(ATTR_PATH_LOWER) {
-                if val_trimmed == ROOT_PATH_STR {
-                    has_root_path = true;
-                } else if is_host {
-                    continue;
-                }
+            if is_host
+                && key_trimmed.eq_ignore_ascii_case(ATTR_PATH_LOWER)
+                && val_trimmed != ROOT_PATH_STR
+            {
+                continue;
             }
-        } else if trimmed.eq_ignore_ascii_case(ATTR_SECURE_LOWER) {
-            has_secure = true;
         }
-        kept_attrs.push(trimmed);
-    }
-    let mut rebuilt: String = String::with_capacity(attrs_tail.len() + 24);
-    for attr in kept_attrs {
         rebuilt.push_str(COOKIE_PAIR_SEP);
-        rebuilt.push_str(attr);
+        rebuilt.push_str(trimmed);
     }
     if !has_secure {
         rebuilt.push_str(ATTR_SECURE_CANONICAL);
@@ -1097,7 +1185,7 @@ pub(crate) fn harden_prefix_attrs(name: &str, attrs_tail: &str) -> String {
     if is_host && !has_root_path {
         rebuilt.push_str(ATTR_PATH_ROOT_CANONICAL);
     }
-    rebuilt
+    Cow::Owned(rebuilt)
 }
 
 /// Validates or hardens RFC 6265bis `__Host-` and `__Secure-` prefix invariants on a `Set-Cookie` attribute tail.
@@ -1105,19 +1193,19 @@ pub(crate) fn harden_prefix_attrs(name: &str, attrs_tail: &str) -> String {
 /// # Arguments
 ///
 /// - `&str` - Cookie name.
-/// - `&str` - Raw attribute tail (everything starting at the first `;`, or `""`).
+/// - `&'a str` - Raw attribute tail (everything starting at the first `;`, or `""`).
 /// - `PrefixEnforcement` - Configured enforcement policy.
 ///
 /// # Returns
 ///
-/// - `Result<String, SignedCookiesError>` - Final validated or hardened attribute tail.
-pub(crate) fn enforce_prefix_invariants(
+/// - `Result<Cow<'a, str>, SignedCookiesError>` - Borrowed or hardened attribute tail.
+pub(crate) fn enforce_prefix_invariants<'a>(
     name: &str,
-    attrs_tail: &str,
+    attrs_tail: &'a str,
     policy: PrefixEnforcement,
-) -> Result<String, SignedCookiesError> {
+) -> Result<Cow<'a, str>, SignedCookiesError> {
     if policy == PrefixEnforcement::Disabled {
-        return Ok(attrs_tail.to_owned());
+        return Ok(Cow::Borrowed(attrs_tail));
     }
     if policy == PrefixEnforcement::AutoHarden {
         return Ok(harden_prefix_attrs(name, attrs_tail));
@@ -1125,7 +1213,7 @@ pub(crate) fn enforce_prefix_invariants(
     let is_host: bool = name.starts_with(COOKIE_PREFIX_HOST);
     let is_secure: bool = is_host || name.starts_with(COOKIE_PREFIX_SECURE);
     if !is_secure {
-        return Ok(attrs_tail.to_owned());
+        return Ok(Cow::Borrowed(attrs_tail));
     }
     let mut has_secure: bool = false;
     let mut has_domain: bool = false;
@@ -1154,5 +1242,95 @@ pub(crate) fn enforce_prefix_invariants(
             name.to_owned(),
         ));
     }
-    Ok(attrs_tail.to_owned())
+    Ok(Cow::Borrowed(attrs_tail))
+}
+
+/// Borrows the values queue for lowercase `header_name`, avoiding SipHash on compact header maps.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request headers map.
+/// - `&str` - Lowercase header name.
+///
+/// # Returns
+///
+/// - `Option<&'a VecDeque<String>>` - Matching values queue if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_request_header_values<'a>(
+    headers: &'a RequestHeaders,
+    header_name: &str,
+) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, v) in headers.iter() {
+            if k.as_str() == header_name {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    headers.get(header_name)
+}
+
+/// Borrows the [`SignedCookiesReport`] from `ctx` avoiding SipHash on compact attribute maps.
+///
+/// # Arguments
+///
+/// - `&Context` - Active Hyperlane request context.
+///
+/// # Returns
+///
+/// - `Option<&SignedCookiesReport>` - Borrowed verification report if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_report_ref(ctx: &Context) -> Option<&SignedCookiesReport> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.is_empty() {
+        return None;
+    }
+    let slot: &ArcAnySendSync = if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        attrs
+            .iter()
+            .find(|(k, _): &(&String, &ArcAnySendSync)| k.as_str() == ATTR_REPORT_MAP_KEY)
+            .map(|(_, v): (&String, &ArcAnySendSync)| v)?
+    } else {
+        attrs.get(ATTR_REPORT_MAP_KEY)?
+    };
+    slot.downcast_ref::<SignedCookiesReport>()
+}
+
+/// Stores `report` in `ctx` reusing existing keep-alive attribute slot storage and avoiding `format!`.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active Hyperlane request context.
+/// - `SignedCookiesReport` - Newly computed verification report.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn store_report_reusing_slot(ctx: &mut Context, report: SignedCookiesReport) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    let existing_slot: Option<&mut ArcAnySendSync> = if attrs.is_empty() {
+        None
+    } else if attrs.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        attrs
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut ArcAnySendSync)| k.as_str() == ATTR_REPORT_MAP_KEY)
+            .map(|(_, v): (&String, &mut ArcAnySendSync)| v)
+    } else {
+        attrs.get_mut(ATTR_REPORT_MAP_KEY)
+    };
+    if let Some(slot) = existing_slot {
+        if let Some(any_mut) = Arc::get_mut(slot)
+            && let Some(existing) = any_mut.downcast_mut::<SignedCookiesReport>()
+        {
+            *existing = report;
+            return;
+        }
+        *slot = Arc::new(report);
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(ATTR_REPORT_MAP_KEY.to_owned(), Arc::new(report));
 }

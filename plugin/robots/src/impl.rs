@@ -667,6 +667,9 @@ impl RobotsEngineInner {
             excluded_paths_small,
             excluded_paths_set,
             excluded_prefixes,
+            min_excluded_prefix_len,
+            excluded_prefix_byte1_mask,
+            has_root_excluded_prefix,
             ..
         } = self;
         if !*has_exclusions {
@@ -675,7 +678,7 @@ impl RobotsEngineInner {
         if (*excluded_methods_mask & method_to_bit(method)) != 0 {
             return true;
         }
-        let normalized: &str = if path.len() > 1 {
+        let normalized: &str = if path.len() > 1 && path.as_bytes()[path.len() - 1] == BYTE_SLASH {
             path.trim_end_matches('/')
         } else {
             path
@@ -684,11 +687,25 @@ impl RobotsEngineInner {
             if set.contains(normalized) {
                 return true;
             }
-        } else if excluded_paths_small
-            .iter()
-            .any(|p: &String| p.as_str() == normalized)
+        } else if !excluded_paths_small.is_empty()
+            && excluded_paths_small
+                .iter()
+                .any(|p: &String| p.as_str() == normalized)
         {
             return true;
+        }
+        if excluded_prefixes.is_empty() {
+            return false;
+        }
+        if !*has_root_excluded_prefix {
+            let nb: &[u8] = normalized.as_bytes();
+            if nb.len() < *min_excluded_prefix_len {
+                return false;
+            }
+            let b1: usize = usize::from(nb[1]);
+            if (excluded_prefix_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
+                return false;
+            }
         }
         excluded_prefixes
             .iter()
@@ -877,8 +894,22 @@ impl RobotsEngine {
         };
         let mut excluded_prefixes: Vec<String> =
             Vec::with_capacity(config.get_excluded_prefixes().len());
+        let mut min_excluded_prefix_len: usize = usize::MAX;
+        let mut excluded_prefix_byte1_mask: [u64; 4] = [0u64; 4];
+        let mut has_root_excluded_prefix: bool = false;
         for prefix in config.get_excluded_prefixes() {
-            excluded_prefixes.push(normalize_path(prefix)?);
+            let norm: String = normalize_path(prefix)?;
+            let pb: &[u8] = norm.as_bytes();
+            if norm == ROOT_PATH {
+                has_root_excluded_prefix = true;
+            } else {
+                if pb.len() < min_excluded_prefix_len {
+                    min_excluded_prefix_len = pb.len();
+                }
+                let b1: usize = usize::from(pb[1]);
+                excluded_prefix_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            }
+            excluded_prefixes.push(norm);
         }
         let has_exclusions: bool = excluded_methods_mask != 0
             || !excluded_paths_small.is_empty()
@@ -909,6 +940,9 @@ impl RobotsEngine {
                 excluded_paths_small,
                 excluded_paths_set,
                 excluded_prefixes: excluded_prefixes.into_boxed_slice(),
+                min_excluded_prefix_len,
+                excluded_prefix_byte1_mask,
+                has_root_excluded_prefix,
                 has_exclusions,
                 blocked_body,
                 wire_403,
@@ -997,8 +1031,12 @@ impl RobotsEngine {
         let is_get: bool = method.is_get();
         let is_head: bool = method.is_head();
         let is_http11: bool = ctx.get_request().get_version().is_http1_1();
-        let host_idx: Option<usize> = inner
-            .resolve_host_policy_idx(request_header_back(ctx.get_request().get_headers(), HOST));
+        let host_idx: Option<usize> = if inner.host_index.is_empty() {
+            None
+        } else {
+            inner
+                .resolve_host_policy_idx(request_header_back(ctx.get_request().get_headers(), HOST))
+        };
         if inner.serve_robots_txt && (is_get || is_head) && path == inner.robots_path {
             let policy: &CompiledPolicyDoc = inner.policy_by_idx(host_idx);
             let is_not_modified: bool = inner.emit_etag
@@ -1080,8 +1118,7 @@ impl RobotsEngine {
     /// - `RobotsDecision` - Classification outcome recorded on `ctx`.
     pub fn evaluate_request(&self, ctx: &mut Context) -> RobotsDecision {
         let _: Result<Status, PendingWireAction> = self.evaluate_request_internal(ctx);
-        ctx.get_attributes()
-            .get(ROBOTS_DECISION_MAP_KEY)
+        find_attr_ref(ctx, ROBOTS_DECISION_MAP_KEY)
             .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RobotsDecision>())
             .copied()
             .unwrap_or(RobotsDecision::Allowed)
@@ -1239,7 +1276,9 @@ impl RobotsPlugin {
     /// - `Option<RobotsDecision>` - Recorded decision when present.
     #[inline]
     pub fn decision(ctx: &Context) -> Option<RobotsDecision> {
-        ctx.try_get_attribute::<RobotsDecision, _>(ROBOTS_DECISION_ATTR_KEY)
+        find_attr_ref(ctx, ROBOTS_DECISION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RobotsDecision>())
+            .copied()
     }
 
     /// Reads the [`RobotsEvaluation`] attached to `ctx` when crawler rules were evaluated.
@@ -1253,7 +1292,9 @@ impl RobotsPlugin {
     /// - `Option<RobotsEvaluation>` - Recorded crawler evaluation when present.
     #[inline]
     pub fn evaluation(ctx: &Context) -> Option<RobotsEvaluation> {
-        ctx.try_get_attribute::<RobotsEvaluation, _>(ROBOTS_EVALUATION_ATTR_KEY)
+        find_attr_ref(ctx, ROBOTS_EVALUATION_MAP_KEY)
+            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<RobotsEvaluation>())
+            .cloned()
     }
 
     /// Returns aggregated global telemetry, or zeroed defaults when uninitialized.

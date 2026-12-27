@@ -177,6 +177,12 @@ pub struct ReplayNonceCache {
 pub struct WebhookVerifier {
     /// Precompiled endpoints sorted longest-prefix first.
     pub(crate) endpoints: Arc<[CompiledEndpoint]>,
+    /// Minimum normalized prefix length across all non-root endpoints.
+    pub(crate) min_prefix_len: usize,
+    /// 256-bit prefilter mask over byte index 1 of configured non-root endpoint prefixes.
+    pub(crate) prefix_byte1_mask: [u64; 4],
+    /// Whether any configured endpoint matches `"/"`.
+    pub(crate) has_root_prefix: bool,
     /// 64-shard bounded replay-nonce cache.
     pub(crate) replay_cache: ReplayNonceCache,
     /// Prebuilt `401 Unauthorized` wire bytes.

@@ -412,14 +412,30 @@ impl ApiVersionEngineInner {
             exempt_small,
             exempt_set,
             exempt_prefixes,
+            min_exempt_prefix_len,
+            exempt_prefix_byte1_mask,
+            has_root_exempt_prefix,
             ..
         } = self;
         if let Some(set) = exempt_set.as_ref() {
             if set.contains(path) {
                 return true;
             }
-        } else if exempt_small.iter().any(|p: &String| p == path) {
+        } else if !exempt_small.is_empty() && exempt_small.iter().any(|p: &String| p == path) {
             return true;
+        }
+        if exempt_prefixes.is_empty() {
+            return false;
+        }
+        if !*has_root_exempt_prefix {
+            let pb: &[u8] = path.as_bytes();
+            if pb.len() < *min_exempt_prefix_len {
+                return false;
+            }
+            let b1: usize = usize::from(pb[1]);
+            if (exempt_prefix_byte1_mask[b1 >> 6] & (1u64 << (b1 & 63))) == 0 {
+                return false;
+            }
         }
         exempt_prefixes
             .iter()
@@ -496,7 +512,7 @@ impl ApiVersionEngineInner {
                 VersionSource::Header => {
                     let headers: &RequestHeaders = req.get_headers();
                     for name in header_names.iter() {
-                        if let Some(vals) = headers.get(name)
+                        if let Some(vals) = find_request_header_values(headers, name)
                             && let Some(first) = vals.front()
                         {
                             let trimmed: &'a str = first.trim();
@@ -507,7 +523,7 @@ impl ApiVersionEngineInner {
                     }
                 }
                 VersionSource::AcceptMediaType => {
-                    if let Some(vals) = req.get_headers().get(ACCEPT) {
+                    if let Some(vals) = find_request_header_values(req.get_headers(), ACCEPT) {
                         for val in vals.iter() {
                             if let Some(token) = extract_accept_version(
                                 val,
@@ -641,6 +657,130 @@ impl ApiVersionEngineInner {
         ApiVersionDecision::Allowed(resolved)
     }
 
+    /// Zero-allocation synchronous request evaluation for [`ApiVersionRequestHook::try_handle_sync`].
+    ///
+    /// Avoids cloning `canonical_version` and `matched_token` whenever the request resolves to a
+    /// canonical active/deprecated version token, reusing pre-allocated `canonical_attrs` slots.
+    ///
+    /// # Arguments
+    ///
+    /// - `&mut Context` - Active request/response context.
+    ///
+    /// # Returns
+    ///
+    /// - `Option<Status>` - `Some(Status::Continue)` when handled synchronously, or `None` to reject asynchronously.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
+    pub(crate) fn evaluate_hook_sync(&self, ctx: &mut Context) -> Option<Status> {
+        let Self {
+            mode,
+            policies,
+            default_policy_index,
+            path_prefix_base,
+            resolved_request_header,
+            methods_mask,
+            telemetry,
+            ..
+        } = self;
+        let stripe: &ApiVersionTelemetryStripe = &telemetry[current_stripe_index()];
+        let method_bit: u16 = method_to_bit(ctx.get_request().get_method());
+        if (*methods_mask & method_bit) == 0 || self.is_exempt_path(ctx.get_request().get_path()) {
+            stripe.skipped.fetch_add(1, Ordering::Relaxed);
+            return Some(Status::Continue);
+        }
+        let (policy_index, is_canonical, alias_token, source, stripped_path): (
+            usize,
+            bool,
+            Option<String>,
+            VersionSource,
+            Option<String>,
+        ) = match self.extract_candidate(ctx.get_request()) {
+            Some((token, src, tail_opt)) => match self.lookup_policy(token) {
+                Some(idx) => {
+                    let stripped: Option<String> =
+                        tail_opt.map(|tail: &str| build_stripped_path(path_prefix_base, tail));
+                    let canonical_hit: bool = token == policies[idx].canonical_version.as_str();
+                    let alias: Option<String> = if canonical_hit {
+                        None
+                    } else {
+                        Some(token.to_owned())
+                    };
+                    (idx, canonical_hit, alias, src, stripped)
+                }
+                None => {
+                    stripe.unsupported_rejected.fetch_add(1, Ordering::Relaxed);
+                    if *mode == ApiVersionMode::Monitor {
+                        return Some(Status::Continue);
+                    }
+                    return None;
+                }
+            },
+            None => match *default_policy_index {
+                Some(idx) => {
+                    stripe.defaulted.fetch_add(1, Ordering::Relaxed);
+                    (idx, true, None, VersionSource::DefaultFallback, None)
+                }
+                None => {
+                    stripe.unsupported_rejected.fetch_add(1, Ordering::Relaxed);
+                    if *mode == ApiVersionMode::Monitor {
+                        return Some(Status::Continue);
+                    }
+                    return None;
+                }
+            },
+        };
+        let policy: &CompiledPolicy = &policies[policy_index];
+        let is_deprecated: bool = policy.kind == CompiledLifecycleKind::Deprecated;
+        let is_sunset: bool = policy.kind == CompiledLifecycleKind::Sunset;
+        if is_sunset {
+            stripe.sunset_rejected.fetch_add(1, Ordering::Relaxed);
+            if *mode == ApiVersionMode::Enforce {
+                let slot: ArcAnySendSync = if is_canonical {
+                    Arc::clone(&policy.canonical_attrs[version_source_slot(source)])
+                } else {
+                    Arc::new(ResolvedApiVersion {
+                        canonical_version: policy.canonical_version.clone(),
+                        matched_token: alias_token.unwrap_or_default(),
+                        source,
+                        is_deprecated,
+                        is_sunset,
+                        policy_index,
+                    })
+                };
+                set_context_attr_reusing_slot(ctx, ATTR_API_VERSION_MAP_KEY, slot);
+                return None;
+            }
+        }
+        stripe.resolved.fetch_add(1, Ordering::Relaxed);
+        if is_deprecated {
+            stripe.deprecated_served.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(new_path) = stripped_path {
+            ctx.get_mut_request().set_path(new_path);
+        }
+        if let Some(req_hdr) = resolved_request_header.as_deref() {
+            set_request_header_reusing_slot(
+                ctx.get_mut_request().get_mut_headers(),
+                req_hdr,
+                &policy.canonical_version,
+            );
+        }
+        let attr_val: ArcAnySendSync = if is_canonical {
+            Arc::clone(&policy.canonical_attrs[version_source_slot(source)])
+        } else {
+            Arc::new(ResolvedApiVersion {
+                canonical_version: policy.canonical_version.clone(),
+                matched_token: alias_token.unwrap_or_default(),
+                source,
+                is_deprecated,
+                is_sunset,
+                policy_index,
+            })
+        };
+        set_context_attr_reusing_slot(ctx, ATTR_API_VERSION_MAP_KEY, attr_val);
+        Some(Status::Continue)
+    }
+
     /// Applies pre-formatted RFC 8594 `Deprecation`, `Sunset`, `Link`, `X-API-Version`, and
     /// `Vary` headers to the outgoing response in `ctx`.
     ///
@@ -659,11 +799,8 @@ impl ApiVersionEngineInner {
             vary_joined,
             ..
         } = self;
-        let Some(policy_index) = ctx
-            .get_attributes()
-            .get(ATTR_API_VERSION_MAP_KEY)
-            .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<ResolvedApiVersion>())
-            .map(|resolved: &ResolvedApiVersion| resolved.policy_index)
+        let Some(policy_index) =
+            find_resolved_attr_ref(ctx).map(|resolved: &ResolvedApiVersion| resolved.policy_index)
         else {
             return false;
         };
@@ -973,8 +1110,22 @@ impl ApiVersionEngine {
             };
         let mut exempt_prefixes: Vec<String> =
             Vec::with_capacity(config.get_exempt_prefixes().len());
+        let mut min_exempt_prefix_len: usize = usize::MAX;
+        let mut exempt_prefix_byte1_mask: [u64; 4] = [0u64; 4];
+        let mut has_root_exempt_prefix: bool = false;
         for prefix in config.get_exempt_prefixes() {
-            exempt_prefixes.push(normalize_path(prefix)?);
+            let norm: String = normalize_path(prefix)?;
+            let pb: &[u8] = norm.as_bytes();
+            if norm == ROOT_PATH {
+                has_root_exempt_prefix = true;
+            } else {
+                if pb.len() < min_exempt_prefix_len {
+                    min_exempt_prefix_len = pb.len();
+                }
+                let b1: usize = usize::from(pb[1]);
+                exempt_prefix_byte1_mask[b1 >> 6] |= 1u64 << (b1 & 63);
+            }
+            exempt_prefixes.push(norm);
         }
         let mut policy_lookup_small: Box<[(Box<str>, usize)]> = Box::new([]);
         let mut policy_lookup_opt: Option<HashMapXxHash3_64<String, usize>> = None;
@@ -1013,6 +1164,9 @@ impl ApiVersionEngine {
                 exempt_small,
                 exempt_set,
                 exempt_prefixes: exempt_prefixes.into_boxed_slice(),
+                min_exempt_prefix_len,
+                exempt_prefix_byte1_mask,
+                has_root_exempt_prefix,
                 methods_mask: config.get_methods_mask(),
                 telemetry,
             }),
@@ -1136,7 +1290,7 @@ impl ApiVersionPlugin {
     /// - `Option<ResolvedApiVersion>` - Resolved version metadata when available.
     #[inline(always)]
     pub fn resolved(ctx: &Context) -> Option<ResolvedApiVersion> {
-        ctx.try_get_attribute::<ResolvedApiVersion, _>(API_VERSION_CONTEXT_ATTR)
+        find_resolved_attr_ref(ctx).cloned()
     }
 
     /// Returns aggregated telemetry counters from the global engine, or default zeroes when uninitialized.
@@ -1187,14 +1341,8 @@ impl ServerHook for ApiVersionRequestHook {
         let Some(engine) = GLOBAL_API_VERSION_ENGINE.get() else {
             return Some(Status::Continue);
         };
-        match engine.evaluate_request(ctx) {
-            ApiVersionDecision::Skipped | ApiVersionDecision::Allowed(_) => Some(Status::Continue),
-            ApiVersionDecision::RejectSunset(resolved) => {
-                ctx.set_attribute(API_VERSION_CONTEXT_ATTR, resolved);
-                None
-            }
-            ApiVersionDecision::RejectUnsupported(_) => None,
-        }
+        let ApiVersionEngine { inner } = engine;
+        inner.evaluate_hook_sync(ctx)
     }
 
     /// Writes the deferred `410 Gone` or `400`/`406` rejection frame onto `stream`.

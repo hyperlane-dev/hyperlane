@@ -39,7 +39,7 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
@@ -54,8 +54,8 @@ use std::{
 use {
     hyperlane::{
         ACCEPT, ArcAnySendSync, Context, HashMapXxHash3_64, HashMapXxHash3_64Factory, HttpVersion,
-        Method, Request, ResponseError, ServerHook, Status, Stream, USER_AGENT, request_middleware,
-        response_middleware,
+        Method, Request, RequestHeaders, ResponseError, ServerHook, Status, Stream, USER_AGENT,
+        request_middleware, response_middleware,
     },
     lombok_macros::*,
 };

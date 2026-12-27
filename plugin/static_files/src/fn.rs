@@ -33,25 +33,24 @@ pub(crate) fn fast_web_mime(bytes: &[u8]) -> Option<&'static str> {
             None
         }
         3 => {
-            let b0: u8 = bytes[0] | 0x20;
-            let b1: u8 = bytes[1] | 0x20;
-            let b2: u8 = bytes[2] | 0x20;
-            let lower: [u8; 3] = [b0, b1, b2];
-            match lower {
-                EXT_CSS => Some(TEXT_CSS),
-                EXT_PNG => Some(IMAGE_PNG),
-                EXT_JPG => Some(IMAGE_JPEG),
-                EXT_SVG => Some(IMAGE_SVG_XML),
-                EXT_GIF => Some(IMAGE_GIF),
-                EXT_ICO => Some(IMAGE_X_ICON),
-                EXT_HTM => Some(TEXT_HTML),
-                EXT_TXT => Some(TEXT_PLAIN),
-                EXT_XML => Some(APPLICATION_XML),
-                EXT_PDF => Some(APPLICATION_PDF),
-                EXT_TTF => Some(FONT_TTF),
-                EXT_OTF => Some(FONT_OTF),
-                EXT_MP4 if bytes[2] == EXT_MP4[2] => Some(VIDEO_MP4),
-                EXT_MP3 if bytes[2] == EXT_MP3[2] => Some(AUDIO_MPEG),
+            let mut packed: u32 = u32::from(bytes[0]) | 0x0020_2020;
+            packed |= u32::from(bytes[1]) << 8;
+            packed |= u32::from(bytes[2]) << 16;
+            match packed {
+                EXT_CSS_U32 => Some(TEXT_CSS),
+                EXT_PNG_U32 => Some(IMAGE_PNG),
+                EXT_JPG_U32 => Some(IMAGE_JPEG),
+                EXT_SVG_U32 => Some(IMAGE_SVG_XML),
+                EXT_GIF_U32 => Some(IMAGE_GIF),
+                EXT_ICO_U32 => Some(IMAGE_X_ICON),
+                EXT_HTM_U32 => Some(TEXT_HTML),
+                EXT_TXT_U32 => Some(TEXT_PLAIN),
+                EXT_XML_U32 => Some(APPLICATION_XML),
+                EXT_PDF_U32 => Some(APPLICATION_PDF),
+                EXT_TTF_U32 => Some(FONT_TTF),
+                EXT_OTF_U32 => Some(FONT_OTF),
+                EXT_MP4_U32 if bytes[2] == EXT_MP4[2] => Some(VIDEO_MP4),
+                EXT_MP3_U32 if bytes[2] == EXT_MP3[2] => Some(AUDIO_MPEG),
                 _ => None,
             }
         }
@@ -188,6 +187,24 @@ pub(crate) fn find_byte_simd(bytes: &[u8], needle: u8) -> Option<usize> {
                 return None;
             }
         }
+    }
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        let spread: u64 = SWAR_LO_ONES * u64::from(needle);
+        // SAFETY: `len >= 8` guarantees both overlapping 8-byte unaligned loads stay within `0..len`.
+        let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() }) ^ spread;
+        let h0: u64 = w0.wrapping_sub(SWAR_LO_ONES) & !w0 & SWAR_HI_BITS;
+        if h0 != 0 {
+            return Some((h0.trailing_zeros() as usize) >> 3);
+        }
+        let tail_start: usize = len - 8;
+        let w1: u64 =
+            u64::from_le(unsafe { ptr.add(tail_start).cast::<u64>().read_unaligned() }) ^ spread;
+        let h1: u64 = w1.wrapping_sub(SWAR_LO_ONES) & !w1 & SWAR_HI_BITS;
+        if h1 != 0 {
+            return Some(tail_start + ((h1.trailing_zeros() as usize) >> 3));
+        }
+        return None;
     }
     let mut i: usize = 0;
     while i < len {
@@ -474,6 +491,36 @@ pub(crate) fn find_path_special_simd(bytes: &[u8]) -> Option<usize> {
                 return None;
             }
         }
+    }
+    if len >= 8 {
+        let ptr: *const u8 = bytes.as_ptr();
+        // SAFETY: `len >= 8` guarantees both overlapping 8-byte unaligned loads stay within `0..len`.
+        let w0: u64 = u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() });
+        let z0: u64 = w0.wrapping_sub(SWAR_LO_ONES) & !w0 & SWAR_HI_BITS;
+        let xbs0: u64 = w0 ^ SWAR_BACKSLASH;
+        let hbs0: u64 = xbs0.wrapping_sub(SWAR_LO_ONES) & !xbs0 & SWAR_HI_BITS;
+        let xpct0: u64 = w0 ^ SWAR_PERCENT;
+        let hpct0: u64 = xpct0.wrapping_sub(SWAR_LO_ONES) & !xpct0 & SWAR_HI_BITS;
+        let xsl0: u64 = w0 ^ SWAR_SLASH;
+        let hsl0: u64 = xsl0.wrapping_sub(SWAR_LO_ONES) & !xsl0 & SWAR_HI_BITS;
+        let hit0: u64 = (z0 | hbs0) | (hpct0 | hsl0);
+        if hit0 != 0 {
+            return Some((hit0.trailing_zeros() as usize) >> 3);
+        }
+        let tail_start: usize = len - 8;
+        let w1: u64 = u64::from_le(unsafe { ptr.add(tail_start).cast::<u64>().read_unaligned() });
+        let z1: u64 = w1.wrapping_sub(SWAR_LO_ONES) & !w1 & SWAR_HI_BITS;
+        let xbs1: u64 = w1 ^ SWAR_BACKSLASH;
+        let hbs1: u64 = xbs1.wrapping_sub(SWAR_LO_ONES) & !xbs1 & SWAR_HI_BITS;
+        let xpct1: u64 = w1 ^ SWAR_PERCENT;
+        let hpct1: u64 = xpct1.wrapping_sub(SWAR_LO_ONES) & !xpct1 & SWAR_HI_BITS;
+        let xsl1: u64 = w1 ^ SWAR_SLASH;
+        let hsl1: u64 = xsl1.wrapping_sub(SWAR_LO_ONES) & !xsl1 & SWAR_HI_BITS;
+        let hit1: u64 = (z1 | hbs1) | (hpct1 | hsl1);
+        if hit1 != 0 {
+            return Some(tail_start + ((hit1.trailing_zeros() as usize) >> 3));
+        }
+        return None;
     }
     let mut idx: usize = 0;
     while idx < len {
@@ -825,8 +872,19 @@ pub(crate) fn accept_encoding_mask(accept_encoding: &str) -> u8 {
 /// - `Option<&'a str>` - Borrowed last header value, if present.
 #[inline]
 pub(crate) fn get_request_header_back_ref<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .get_headers()
+    let headers: &'a RequestHeaders = request.get_headers();
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAPACITY_LIMIT {
+        for (k, values) in headers.iter() {
+            if k.as_str() == name {
+                return values.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
         .get(name)
         .and_then(|values: &VecDeque<String>| values.back())
         .map(String::as_str)

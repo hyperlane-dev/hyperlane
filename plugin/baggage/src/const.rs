@@ -27,7 +27,31 @@ pub(crate) const ATTR_BAGGAGE_REJECT_MAP_KEY: &str =
     "External(\"hyperlane_baggage_reject_marker\")";
 
 /// Small-map linear scan threshold avoiding SipHash probing on compact header and attribute maps.
-pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 4;
+pub(crate) const SMALL_MAP_SCAN_LIMIT: usize = 16;
+
+/// NEON high-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TCHAR_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON low-nibble class mask for exact RFC 7230 HTTP token (`tchar`) validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const TCHAR_LO_LUT_NEON: [u8; 16] = [
+    0x3A, 0x3F, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3E, 0x3E, 0x3D, 0x15, 0x34, 0x15, 0x3D, 0x1C,
+];
+
+/// NEON high-nibble class mask for exact W3C `baggage-octet` validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BAGGAGE_OCTET_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x01, 0x02, 0x04, 0x08, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON low-nibble class mask for exact W3C `baggage-octet` validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BAGGAGE_OCTET_LO_LUT_NEON: [u8; 16] = [
+    0x1E, 0x1F, 0x1E, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1D, 0x16, 0x1F, 0x1F, 0x0F,
+];
 
 /// Stack serialization buffer capacity (512 bytes) covering standard baggage headers without heap spills.
 pub(crate) const STACK_SERIALIZE_CAP: usize = 512;
@@ -101,9 +125,11 @@ pub(crate) const ASCII_SPACE_BYTE: u8 = b' ';
 pub(crate) const ASCII_TAB_BYTE: u8 = b'\t';
 
 /// ASCII DEL control byte (`0x7F`).
+#[cfg(not(target_arch = "aarch64"))]
 pub(crate) const ASCII_DEL_BYTE: u8 = 0x7F;
 
 /// ASCII double-quote byte (`"`), forbidden inside `baggage-octet`.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_QUOTE_BYTE: u8 = b'"';
 
 /// ASCII comma byte (`,`), separating baggage list members.
@@ -113,6 +139,7 @@ pub(crate) const ASCII_COMMA_BYTE: u8 = b',';
 pub(crate) const ASCII_SEMI_BYTE: u8 = b';';
 
 /// ASCII backslash byte (`\`), forbidden inside `baggage-octet`.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const ASCII_BACKSLASH_BYTE: u8 = b'\\';
 
 /// ASCII percent byte (`%`), introducing `%HH` percent-encoded octets.

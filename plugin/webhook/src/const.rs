@@ -142,6 +142,31 @@ pub(crate) const BASE64_ALPHABET: &[u8; 64] =
 pub(crate) const BASE64_DEC_COMPACT_NEON: [u8; 16] =
     [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0];
 
+/// NEON nibble-LUT high-nibble class mask for exact RFC 4648 standard Base64 validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64_DEC_HI_LUT_NEON: [u8; 16] = [
+    0x00, 0x00, 0x03, 0x04, 0x08, 0x10, 0x08, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// NEON nibble-LUT low-nibble class mask for exact RFC 4648 standard Base64 validation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64_DEC_LO_LUT_NEON: [u8; 16] = [
+    0x14, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x1C, 0x18, 0x09, 0x08, 0x08, 0x08, 0x0A,
+];
+
+/// NEON high-nibble additive offset table mapping Base64 ASCII bytes to 6-bit values (mod 256).
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64_DEC_OFF_LUT_NEON: [u8; 16] =
+    [0, 0, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// NEON shuffle indices loading 12 source bytes into 4 big-endian 24-bit lanes for Base64 encoding.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const BASE64_ENC_SHUFFLE_NEON: [u8; 16] =
+    [2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255];
+
+/// Small-map linear scan capacity threshold avoiding SipHash on compact HTTP header/attribute maps.
+pub(crate) const SMALL_MAP_CAPACITY_LIMIT: usize = 16;
+
 /// Default `Content-Type` header emitted on webhook rejection responses.
 pub(crate) const REJECT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
