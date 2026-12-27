@@ -37,12 +37,13 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
-    cell::{Cell, RefCell, RefMut},
-    collections::VecDeque,
+    cell::{RefCell, RefMut},
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Debug, Display, Formatter},
     mem::MaybeUninit,
     process,
+    ptr::copy_nonoverlapping,
     slice::from_raw_parts,
     str::from_utf8_unchecked,
     sync::{

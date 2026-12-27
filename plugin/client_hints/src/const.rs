@@ -67,6 +67,9 @@ pub const ATTR_CLIENT_HINTS_SNAPSHOT: &str = "hyperlane_plugin_client_hints_snap
 /// Default `Accept-CH-Lifetime` duration in seconds (24 hours) when explicitly requested.
 pub const DEFAULT_ACCEPT_CH_LIFETIME_SECS: u64 = 86_400;
 
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Lowercase request header name for `Sec-CH-UA`.
 pub(crate) const REQ_SEC_CH_UA: &str = "sec-ch-ua";
 

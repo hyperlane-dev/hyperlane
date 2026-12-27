@@ -10,51 +10,64 @@ use super::*;
 /// # Returns
 ///
 /// - `bool` - `true` when any unsafe control or whitespace byte is present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn has_control_or_whitespace_bytes(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
-            let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
-            while idx + 16 <= len {
-                let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
-                let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
-                if vmaxvq_u8(bad) != 0 {
-                    return true;
+        if len >= 16 {
+            // SAFETY: NEON is mandatory on `aarch64`; every 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: uint8x16_t = vdupq_n_u8(ASCII_SPACE_BYTE);
+                let vdel: uint8x16_t = vdupq_n_u8(ASCII_DEL_BYTE);
+                let mut idx: usize = 0;
+                while idx + 16 <= len {
+                    let chunk: uint8x16_t = vld1q_u8(ptr.add(idx));
+                    let bad: uint8x16_t = vorrq_u8(vcleq_u8(chunk, vspace), vceqq_u8(chunk, vdel));
+                    if vmaxvq_u8(bad) != 0 {
+                        return true;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail_chunk: uint8x16_t = vld1q_u8(ptr.add(len - 16));
+                let tail_bad: uint8x16_t =
+                    vorrq_u8(vcleq_u8(tail_chunk, vspace), vceqq_u8(tail_chunk, vdel));
+                return vmaxvq_u8(tail_bad) != 0;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut idx: usize = 0;
         let len: usize = bytes.len();
         let ptr: *const u8 = bytes.as_ptr();
-        // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
-        unsafe {
-            let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
-            let vzero: __m128i = _mm_setzero_si128();
-            let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
-            while idx + 16 <= len {
-                let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
-                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
-                let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
-                if _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0 {
-                    return true;
+        if len >= 16 {
+            // SAFETY: SSE2 is mandatory on `x86_64`; every unaligned 16-byte load stays within `0..len`.
+            unsafe {
+                let vspace: __m128i = _mm_set1_epi8(ASCII_SPACE_BYTE as i8);
+                let vzero: __m128i = _mm_setzero_si128();
+                let vdel: __m128i = _mm_set1_epi8(ASCII_DEL_BYTE as i8);
+                let mut idx: usize = 0;
+                while idx + 16 <= len {
+                    let chunk: __m128i = _mm_loadu_si128(ptr.add(idx).cast::<__m128i>());
+                    let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(chunk, vspace), vzero);
+                    let is_del: __m128i = _mm_cmpeq_epi8(chunk, vdel);
+                    if _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0 {
+                        return true;
+                    }
+                    idx += 16;
                 }
-                idx += 16;
+                let tail_chunk: __m128i = _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>());
+                let le_space: __m128i = _mm_cmpeq_epi8(_mm_subs_epu8(tail_chunk, vspace), vzero);
+                let is_del: __m128i = _mm_cmpeq_epi8(tail_chunk, vdel);
+                return _mm_movemask_epi8(_mm_or_si128(le_space, is_del)) != 0;
             }
         }
-        bytes[idx..]
+        bytes
             .iter()
             .any(|&b: &u8| b <= ASCII_SPACE_BYTE || b == ASCII_DEL_BYTE)
     }
@@ -328,6 +341,94 @@ pub(crate) fn compile_host_matcher(
     }))
 }
 
+/// Borrows a [`Context`] attribute by preformatted map key avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted external attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Inserts or updates a [`Context`] attribute in place, reusing the existing key allocation on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key.
+/// - `ArcAnySendSync` - Attribute value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k == map_key {
+                *v = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+}
+
+/// Borrows the last value of a lowercased HTTP request header without heap allocation or small-map SipHash.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming HTTP request header map.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn request_header_back<'a>(
+    headers: &'a RequestHeaders,
+    lower_key: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_key)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
+
 /// Checks whether a request header value matches `"https"` via HTTP/3, TLS context attribute,
 /// or (when `trust_proxy_headers` is enabled) `X-Forwarded-Proto` / RFC 7239 `Forwarded`.
 ///
@@ -339,13 +440,15 @@ pub(crate) fn compile_host_matcher(
 /// # Returns
 ///
 /// - `bool` - `true` when the request arrived over HTTPS.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_request_https(ctx: &Context, trust_proxy_headers: bool) -> bool {
     if ctx.get_request().get_version().is_http3() {
         return true;
     }
-    if ctx
-        .try_get_attribute::<bool, _>(HSTS_TLS_CONTEXT_ATTR)
+    if find_attr_ref(ctx.get_attributes(), HSTS_TLS_ATTR_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<bool>())
+        .copied()
         .unwrap_or(false)
     {
         return true;
@@ -353,14 +456,12 @@ pub(crate) fn is_request_https(ctx: &Context, trust_proxy_headers: bool) -> bool
     if !trust_proxy_headers {
         return false;
     }
-    if let Some(proto) = ctx
-        .get_request()
-        .try_get_header_back(X_FORWARDED_PROTO_HEADER)
-    {
-        let first: &str = proto.split(',').next().unwrap_or(proto.as_str()).trim();
+    let headers: &RequestHeaders = ctx.get_request().get_headers();
+    if let Some(proto) = request_header_back(headers, X_FORWARDED_PROTO_HEADER) {
+        let first: &str = proto.split(',').next().unwrap_or(proto).trim();
         return first.eq_ignore_ascii_case(SCHEME_HTTPS);
     }
-    if let Some(forwarded) = ctx.get_request().try_get_header_back(FORWARDED_HEADER) {
+    if let Some(forwarded) = request_header_back(headers, FORWARDED_HEADER) {
         for element in forwarded.split(',') {
             for param in element.split(';') {
                 let trimmed: &str = param.trim();
@@ -390,26 +491,37 @@ pub(crate) fn is_request_https(ctx: &Context, trust_proxy_headers: bool) -> bool
 /// # Returns
 ///
 /// - `Option<String>` - Formatted `https://...` redirect URL, or `None` if it exceeds [`MAX_REDIRECT_LOCATION_LEN`].
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn build_redirect_location(
     host_no_port: &str,
     https_port: u16,
     target: &str,
 ) -> Option<String> {
-    let port_buf: String = if https_port == DEFAULT_HTTPS_PORT {
-        String::new()
+    let mut port_stack: [u8; 6] = [0u8; 6];
+    let port_slice: &str = if https_port == DEFAULT_HTTPS_PORT {
+        ""
     } else {
-        format!(":{https_port}")
+        let mut p: u16 = https_port;
+        let mut idx: usize = port_stack.len();
+        while p > 0 {
+            idx -= 1;
+            port_stack[idx] = b'0' + ((p % 10) as u8);
+            p /= 10;
+        }
+        idx -= 1;
+        port_stack[idx] = b':';
+        unsafe { from_utf8_unchecked(&port_stack[idx..]) }
     };
     let total_len: usize =
-        HTTPS_URL_PREFIX.len() + host_no_port.len() + port_buf.len() + target.len();
+        HTTPS_URL_PREFIX.len() + host_no_port.len() + port_slice.len() + target.len();
     if total_len > MAX_REDIRECT_LOCATION_LEN {
         return None;
     }
     let mut url: String = String::with_capacity(total_len);
     url.push_str(HTTPS_URL_PREFIX);
     url.push_str(host_no_port);
-    url.push_str(&port_buf);
+    url.push_str(port_slice);
     url.push_str(target);
     Some(url)
 }
@@ -424,11 +536,24 @@ pub(crate) fn build_redirect_location(
 /// # Returns
 ///
 /// - `bool` - `true` when already present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn response_has_header_ci(headers: &ResponseHeaders, name: &str) -> bool {
+    let name_len: usize = name.len();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for existing in headers.keys() {
+            if existing.len() == name_len && existing.eq_ignore_ascii_case(name) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if headers.contains_key(name) {
+        return true;
+    }
     headers
         .keys()
-        .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+        .any(|existing: &String| existing.len() == name_len && existing.eq_ignore_ascii_case(name))
 }
 
 /// Returns the calling thread's telemetry stripe index (`0..TELEMETRY_STRIPE_COUNT`).
@@ -465,13 +590,22 @@ pub(crate) async fn send_redirect_response(
         let loc_bytes: &[u8] = location.as_bytes();
         let total: usize = prefix.len() + loc_bytes.len() + WIRE_H1_REDIRECT_SUFFIX.len();
         if total <= STACK_WIRE_CAP {
-            let mut stack_buf: [u8; STACK_WIRE_CAP] = [0u8; STACK_WIRE_CAP];
+            let mut stack_buf: [MaybeUninit<u8>; STACK_WIRE_CAP] =
+                [MaybeUninit::uninit(); STACK_WIRE_CAP];
+            let base: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
             let p_len: usize = prefix.len();
             let l_end: usize = p_len + loc_bytes.len();
-            stack_buf[..p_len].copy_from_slice(prefix);
-            stack_buf[p_len..l_end].copy_from_slice(loc_bytes);
-            stack_buf[l_end..total].copy_from_slice(WIRE_H1_REDIRECT_SUFFIX);
-            let _: Result<(), ResponseError> = stream.try_send(&stack_buf[..total]).await;
+            let wire: &[u8] = unsafe {
+                copy_nonoverlapping(prefix.as_ptr(), base, p_len);
+                copy_nonoverlapping(loc_bytes.as_ptr(), base.add(p_len), loc_bytes.len());
+                copy_nonoverlapping(
+                    WIRE_H1_REDIRECT_SUFFIX.as_ptr(),
+                    base.add(l_end),
+                    WIRE_H1_REDIRECT_SUFFIX.len(),
+                );
+                from_raw_parts(base, total)
+            };
+            let _: Result<(), ResponseError> = stream.try_send(wire).await;
             return;
         }
         let mut heap_buf: Vec<u8> = Vec::with_capacity(total);

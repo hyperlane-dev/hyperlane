@@ -5,18 +5,10 @@ use super::*;
 /// # Returns
 ///
 /// - `usize` - Cache-line-isolated stripe index.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn current_telemetry_stripe() -> usize {
-    THREAD_STRIPE_INDEX.with(|slot: &Cell<usize>| {
-        let idx: usize = slot.get();
-        if idx != usize::MAX {
-            return idx;
-        }
-        let assigned: usize =
-            NEXT_STRIPE_ID.fetch_add(1, Ordering::Relaxed) & (TELEMETRY_STRIPE_COUNT - 1);
-        slot.set(assigned);
-        assigned
-    })
+    THREAD_STRIPE_INDEX.with(|idx: &usize| *idx)
 }
 
 /// Applies one SplitMix64 avalanche step to `x`.
@@ -175,68 +167,99 @@ pub(crate) fn prefix_matches_segment(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `bool` - `true` iff every byte is an ASCII alphanumeric, `.`, `_`, or `-`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn is_valid_request_id_bytes(bytes: &[u8]) -> bool {
     let len: usize = bytes.len();
-    let mut i: usize = 0;
     #[cfg(target_arch = "aarch64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_20: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
-        let v_a: uint8x16_t = unsafe { vdupq_n_u8(b'a') };
-        let v_26: uint8x16_t = unsafe { vdupq_n_u8(26) };
-        let v_0: uint8x16_t = unsafe { vdupq_n_u8(b'0') };
-        let v_10: uint8x16_t = unsafe { vdupq_n_u8(10) };
-        let v_dash: uint8x16_t = unsafe { vdupq_n_u8(BYTE_DASH) };
-        let v_dot: uint8x16_t = unsafe { vdupq_n_u8(BYTE_DOT) };
-        let v_under: uint8x16_t = unsafe { vdupq_n_u8(BYTE_UNDERSCORE) };
-        while i + 16 <= len {
-            let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
-            let folded: uint8x16_t = unsafe { vorrq_u8(chunk, v_20) };
-            let is_alpha: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(folded, v_a), v_26) };
-            let is_digit: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(chunk, v_0), v_10) };
-            let is_p0: uint8x16_t =
-                unsafe { vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_dot)) };
-            let is_punct: uint8x16_t = unsafe { vorrq_u8(is_p0, vceqq_u8(chunk, v_under)) };
-            let valid: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(is_alpha, is_digit), is_punct) };
-            if unsafe { vminvq_u8(valid) } == 0 {
-                return false;
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let v_20: uint8x16_t = unsafe { vdupq_n_u8(0x20) };
+            let v_a: uint8x16_t = unsafe { vdupq_n_u8(b'a') };
+            let v_26: uint8x16_t = unsafe { vdupq_n_u8(26) };
+            let v_0: uint8x16_t = unsafe { vdupq_n_u8(b'0') };
+            let v_10: uint8x16_t = unsafe { vdupq_n_u8(10) };
+            let v_dash: uint8x16_t = unsafe { vdupq_n_u8(BYTE_DASH) };
+            let v_dot: uint8x16_t = unsafe { vdupq_n_u8(BYTE_DOT) };
+            let v_under: uint8x16_t = unsafe { vdupq_n_u8(BYTE_UNDERSCORE) };
+            let mut i: usize = 0;
+            while i + 16 <= len {
+                let chunk: uint8x16_t = unsafe { vld1q_u8(ptr.add(i)) };
+                let folded: uint8x16_t = unsafe { vorrq_u8(chunk, v_20) };
+                let is_alpha: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(folded, v_a), v_26) };
+                let is_digit: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(chunk, v_0), v_10) };
+                let is_p0: uint8x16_t =
+                    unsafe { vorrq_u8(vceqq_u8(chunk, v_dash), vceqq_u8(chunk, v_dot)) };
+                let is_punct: uint8x16_t = unsafe { vorrq_u8(is_p0, vceqq_u8(chunk, v_under)) };
+                let valid: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(is_alpha, is_digit), is_punct) };
+                if unsafe { vminvq_u8(valid) } == 0 {
+                    return false;
+                }
+                i += 16;
             }
-            i += 16;
+            let tail: uint8x16_t = unsafe { vld1q_u8(ptr.add(len - 16)) };
+            let folded: uint8x16_t = unsafe { vorrq_u8(tail, v_20) };
+            let is_alpha: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(folded, v_a), v_26) };
+            let is_digit: uint8x16_t = unsafe { vcltq_u8(vsubq_u8(tail, v_0), v_10) };
+            let is_p0: uint8x16_t =
+                unsafe { vorrq_u8(vceqq_u8(tail, v_dash), vceqq_u8(tail, v_dot)) };
+            let is_punct: uint8x16_t = unsafe { vorrq_u8(is_p0, vceqq_u8(tail, v_under)) };
+            let valid: uint8x16_t = unsafe { vorrq_u8(vorrq_u8(is_alpha, is_digit), is_punct) };
+            return unsafe { vminvq_u8(valid) } != 0;
         }
+        bytes.iter().all(|&b: &u8| VALID_ID_BYTE_LUT[b as usize])
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let ptr: *const u8 = bytes.as_ptr();
-        let v_20: __m128i = unsafe { _mm_set1_epi8(0x20) };
-        let v_alpha_bias: __m128i = unsafe { _mm_set1_epi8(31) };
-        let v_alpha_lim: __m128i = unsafe { _mm_set1_epi8(-102) };
-        let v_digit_bias: __m128i = unsafe { _mm_set1_epi8(80) };
-        let v_digit_lim: __m128i = unsafe { _mm_set1_epi8(-118) };
-        let v_dash: __m128i = unsafe { _mm_set1_epi8(BYTE_DASH as i8) };
-        let v_dot: __m128i = unsafe { _mm_set1_epi8(BYTE_DOT as i8) };
-        let v_under: __m128i = unsafe { _mm_set1_epi8(BYTE_UNDERSCORE as i8) };
-        while i + 16 <= len {
-            let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
-            let folded: __m128i = unsafe { _mm_or_si128(chunk, v_20) };
+        if len >= 16 {
+            let ptr: *const u8 = bytes.as_ptr();
+            let v_20: __m128i = unsafe { _mm_set1_epi8(0x20) };
+            let v_alpha_bias: __m128i = unsafe { _mm_set1_epi8(31) };
+            let v_alpha_lim: __m128i = unsafe { _mm_set1_epi8(-102) };
+            let v_digit_bias: __m128i = unsafe { _mm_set1_epi8(80) };
+            let v_digit_lim: __m128i = unsafe { _mm_set1_epi8(-118) };
+            let v_dash: __m128i = unsafe { _mm_set1_epi8(BYTE_DASH as i8) };
+            let v_dot: __m128i = unsafe { _mm_set1_epi8(BYTE_DOT as i8) };
+            let v_under: __m128i = unsafe { _mm_set1_epi8(BYTE_UNDERSCORE as i8) };
+            let mut i: usize = 0;
+            while i + 16 <= len {
+                let chunk: __m128i = unsafe { _mm_loadu_si128(ptr.add(i).cast::<__m128i>()) };
+                let folded: __m128i = unsafe { _mm_or_si128(chunk, v_20) };
+                let is_alpha: __m128i =
+                    unsafe { _mm_cmplt_epi8(_mm_add_epi8(folded, v_alpha_bias), v_alpha_lim) };
+                let is_digit: __m128i =
+                    unsafe { _mm_cmplt_epi8(_mm_add_epi8(chunk, v_digit_bias), v_digit_lim) };
+                let is_p0: __m128i = unsafe {
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, v_dash), _mm_cmpeq_epi8(chunk, v_dot))
+                };
+                let is_punct: __m128i =
+                    unsafe { _mm_or_si128(is_p0, _mm_cmpeq_epi8(chunk, v_under)) };
+                let valid: __m128i =
+                    unsafe { _mm_or_si128(_mm_or_si128(is_alpha, is_digit), is_punct) };
+                if unsafe { _mm_movemask_epi8(valid) } != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+            let tail: __m128i = unsafe { _mm_loadu_si128(ptr.add(len - 16).cast::<__m128i>()) };
+            let folded: __m128i = unsafe { _mm_or_si128(tail, v_20) };
             let is_alpha: __m128i =
                 unsafe { _mm_cmplt_epi8(_mm_add_epi8(folded, v_alpha_bias), v_alpha_lim) };
             let is_digit: __m128i =
-                unsafe { _mm_cmplt_epi8(_mm_add_epi8(chunk, v_digit_bias), v_digit_lim) };
-            let is_p0: __m128i = unsafe {
-                _mm_or_si128(_mm_cmpeq_epi8(chunk, v_dash), _mm_cmpeq_epi8(chunk, v_dot))
-            };
-            let is_punct: __m128i = unsafe { _mm_or_si128(is_p0, _mm_cmpeq_epi8(chunk, v_under)) };
+                unsafe { _mm_cmplt_epi8(_mm_add_epi8(tail, v_digit_bias), v_digit_lim) };
+            let is_p0: __m128i =
+                unsafe { _mm_or_si128(_mm_cmpeq_epi8(tail, v_dash), _mm_cmpeq_epi8(tail, v_dot)) };
+            let is_punct: __m128i = unsafe { _mm_or_si128(is_p0, _mm_cmpeq_epi8(tail, v_under)) };
             let valid: __m128i =
                 unsafe { _mm_or_si128(_mm_or_si128(is_alpha, is_digit), is_punct) };
-            if unsafe { _mm_movemask_epi8(valid) } != 0xFFFF {
-                return false;
-            }
-            i += 16;
+            return unsafe { _mm_movemask_epi8(valid) } == 0xFFFF;
         }
+        bytes.iter().all(|&b: &u8| VALID_ID_BYTE_LUT[b as usize])
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
+        let mut i: usize = 0;
         while i + 8 <= len {
             let chunk: &[u8] = &bytes[i..i + 8];
             let mut ok: bool = true;
@@ -248,14 +271,14 @@ pub(crate) fn is_valid_request_id_bytes(bytes: &[u8]) -> bool {
             }
             i += 8;
         }
-    }
-    while i < len {
-        if !VALID_ID_BYTE_LUT[bytes[i] as usize] {
-            return false;
+        while i < len {
+            if !VALID_ID_BYTE_LUT[bytes[i] as usize] {
+                return false;
+            }
+            i += 1;
         }
-        i += 1;
+        true
     }
-    true
 }
 
 /// Validates an incoming candidate request ID against length bounds and strict safe ASCII characters.
@@ -579,18 +602,99 @@ pub(crate) fn static_decision_marker(decision: RequestIdDecision) -> ArcAnySendS
     Arc::clone(slot.get_or_init(|| Arc::new(decision)))
 }
 
-/// Records `decision` into `ctx` attributes using a static marker without per-request `Arc::new`.
+/// Borrows a [`Context`] attribute by preformatted map key avoiding SipHash on small maps.
+///
+/// # Arguments
+///
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted external attribute map key.
+///
+/// # Returns
+///
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Inserts or updates a [`Context`] attribute slot in place, reusing the existing key on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key.
+/// - `ArcAnySendSync` - Attribute value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter_mut() {
+            if k == map_key {
+                *v = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+}
+
+/// Writes or updates a single-value request header in place, reusing existing key and `VecDeque` capacity.
+///
+/// # Arguments
+///
+/// - `&mut RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercased header key name.
+/// - `&str` - Header value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_req_header_reuse(headers: &mut RequestHeaders, lower_key: &str, value: &str) {
+    let existing: Option<&mut VecDeque<String>> = if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        headers
+            .iter_mut()
+            .find(|(k, _): &(&String, &mut VecDeque<String>)| k.as_str() == lower_key)
+            .map(|(_, v): (&String, &mut VecDeque<String>)| v)
+    } else {
+        headers.get_mut(lower_key)
+    };
+    if let Some(vals) = existing {
+        vals.clear();
+        vals.push_back(value.to_owned());
+        return;
+    }
+    let mut vals: VecDeque<String> = VecDeque::with_capacity(1);
+    vals.push_back(value.to_owned());
+    let _: Option<VecDeque<String>> = headers.insert(lower_key.to_owned(), vals);
+}
+
+/// Records `decision` into `ctx` attributes using a static marker with keep-alive slot reuse.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `RequestIdDecision` - Outcome recorded for this request.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_decision(ctx: &mut Context, decision: RequestIdDecision) {
-    let marker: ArcAnySendSync = static_decision_marker(decision);
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(DECISION_ATTR_MAP_KEY.to_owned(), marker);
+    set_attr_reuse(ctx, DECISION_ATTR_MAP_KEY, static_decision_marker(decision));
 }
 
 /// Stashes a pending `400 Bad Request` rejection marker in `ctx` across `try_handle_sync -> handle`.
@@ -598,12 +702,11 @@ pub(crate) fn store_decision(ctx: &mut Context, decision: RequestIdDecision) {
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_pending_reject(ctx: &mut Context) {
     let marker: ArcAnySendSync = Arc::clone(PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(PENDING_REJECT_MAP_KEY.to_owned(), marker);
+    set_attr_reuse(ctx, PENDING_REJECT_MAP_KEY, marker);
 }
 
 /// Consumes any staged `400 Bad Request` rejection marker from `ctx`.
@@ -615,14 +718,18 @@ pub(crate) fn stash_pending_reject(ctx: &mut Context) {
 /// # Returns
 ///
 /// - `bool` - `true` when `try_handle_sync` staged a `400 Bad Request` rejection.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_pending_reject(ctx: &mut Context) -> bool {
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
     ctx.get_mut_attributes()
         .remove(PENDING_REJECT_MAP_KEY)
         .is_some()
 }
 
-/// Borrows the last value of lowercased header `key` from `headers` without heap allocation.
+/// Borrows the last value of lowercased header `key` from `headers` without heap allocation or small-map SipHash.
 ///
 /// # Arguments
 ///
@@ -632,9 +739,18 @@ pub(crate) fn take_pending_reject(ctx: &mut Context) -> bool {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_header_back<'a>(headers: &'a RequestHeaders, key: &str) -> Option<&'a str> {
     if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == key {
+                return vals.back().map(String::as_str);
+            }
+        }
         return None;
     }
     headers

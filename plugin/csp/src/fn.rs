@@ -453,36 +453,148 @@ pub(crate) fn compile_csp_policy(policy: &CspPolicy) -> Result<CompiledCspPolicy
     })
 }
 
-/// Renders a [`CompiledCspPolicy`] into a CSP header string in a single exact-capacity allocation
-/// when nonces are present, or clones the precompiled static string otherwise.
+/// Borrows a [`Context`] attribute by preformatted map key avoiding SipHash on small maps.
 ///
 /// # Arguments
 ///
-/// - `&CompiledCspPolicy` - Precompiled policy template.
-/// - `Option<CspNonce>` - Per-request nonce (required when `compiled.requires_nonce` is `true`).
+/// - `&'a HashMap<String, ArcAnySendSync>` - Context attribute map.
+/// - `&str` - Preformatted external attribute map key.
 ///
 /// # Returns
 ///
-/// - `String` - Complete serialized CSP header value.
-#[inline(always)]
-pub(crate) fn render_compiled_policy(
+/// - `Option<&'a ArcAnySendSync>` - Matching attribute value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn find_attr_ref<'a>(
+    attrs: &'a HashMap<String, ArcAnySendSync>,
+    map_key: &str,
+) -> Option<&'a ArcAnySendSync> {
+    if attrs.is_empty() {
+        return None;
+    }
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, v) in attrs.iter() {
+            if k == map_key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    attrs.get(map_key)
+}
+
+/// Inserts or updates a [`Context`] attribute in place, reusing the existing key on keep-alive connections.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted external attribute map key.
+/// - `ArcAnySendSync` - Attribute value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k == map_key {
+                *slot = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+}
+
+/// Borrows the last value of a lowercased request header without heap allocation or small-map SipHash.
+///
+/// # Arguments
+///
+/// - `&'a RequestHeaders` - Incoming request header map.
+/// - `&str` - Lowercased header key name.
+///
+/// # Returns
+///
+/// - `Option<&'a str>` - Borrowed last header value, if present.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn request_header_back<'a>(
+    headers: &'a RequestHeaders,
+    lower_key: &str,
+) -> Option<&'a str> {
+    if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
+        return None;
+    }
+    headers
+        .get(lower_key)
+        .and_then(|vals: &VecDeque<String>| vals.back())
+        .map(String::as_str)
+}
+
+/// Stamps a [`CompiledCspPolicy`] onto `response` without intermediate heap allocation for static or stack-sized nonce policies.
+///
+/// # Arguments
+///
+/// - `&mut Response` - Outgoing HTTP response.
+/// - `&str` - Target CSP response header name.
+/// - `&CompiledCspPolicy` - Precompiled policy template.
+/// - `Option<CspNonce>` - Per-request nonce (generated on demand if absent).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_compiled_policy_header(
+    response: &mut Response,
+    header_name: &str,
     compiled: &CompiledCspPolicy,
     nonce: Option<CspNonce>,
-) -> String {
+) {
     if !compiled.requires_nonce {
-        return compiled.segments[0].clone();
+        response.set_header(header_name, compiled.segments[0].as_str());
+        return;
     }
     let nonce_val: CspNonce = nonce.unwrap_or_else(CspNonce::generate);
     let nonce_str: &str = nonce_val.as_str();
-    let mut out: String = String::with_capacity(compiled.exact_capacity);
     let last_idx: usize = compiled.segments.len() - 1;
+    if compiled.exact_capacity <= CSP_RENDER_STACK_CAP {
+        let nonce_bytes: &[u8] = nonce_str.as_bytes();
+        let mut stack_buf: [MaybeUninit<u8>; CSP_RENDER_STACK_CAP] =
+            [MaybeUninit::uninit(); CSP_RENDER_STACK_CAP];
+        let base: *mut u8 = stack_buf.as_mut_ptr().cast::<u8>();
+        let mut pos: usize = 0;
+        for (idx, seg) in compiled.segments.iter().enumerate() {
+            let seg_bytes: &[u8] = seg.as_bytes();
+            unsafe {
+                copy_nonoverlapping(seg_bytes.as_ptr(), base.add(pos), seg_bytes.len());
+            }
+            pos += seg_bytes.len();
+            if idx < last_idx {
+                unsafe {
+                    copy_nonoverlapping(nonce_bytes.as_ptr(), base.add(pos), nonce_bytes.len());
+                }
+                pos += nonce_bytes.len();
+            }
+        }
+        let header_val: &str = unsafe { from_utf8_unchecked(from_raw_parts(base, pos)) };
+        response.set_header(header_name, header_val);
+        return;
+    }
+    let mut out: String = String::with_capacity(compiled.exact_capacity);
     for (idx, seg) in compiled.segments.iter().enumerate() {
         out.push_str(seg);
         if idx < last_idx {
             out.push_str(nonce_str);
         }
     }
-    out
+    response.set_header(header_name, out);
 }
 
 /// Checks whether a response's `Content-Type` header matches `filter`.
@@ -533,15 +645,27 @@ pub(crate) fn matches_content_type(
 /// # Returns
 ///
 /// - `Option<&'a VecDeque<String>>` - Matching header values, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn find_header_ignore_ascii_case<'a>(
     headers: &'a ResponseHeaders,
     target_lower: &str,
 ) -> Option<&'a VecDeque<String>> {
+    if headers.is_empty() {
+        return None;
+    }
+    let target_len: usize = target_lower.len();
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (name, values) in headers {
+            if name.len() == target_len && name.eq_ignore_ascii_case(target_lower) {
+                return Some(values);
+            }
+        }
+        return None;
+    }
     if let Some(exact) = headers.get(target_lower) {
         return Some(exact);
     }
-    let target_len: usize = target_lower.len();
     for (name, values) in headers {
         if name.len() == target_len && name.eq_ignore_ascii_case(target_lower) {
             return Some(values);

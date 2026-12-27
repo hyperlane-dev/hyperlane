@@ -706,3 +706,33 @@ async fn test_request_id_plugin_hooks_and_400_wire_responses() {
     );
     assert!(RequestIdPlugin::snapshot().get_invalid_rejected() >= 3u64);
 }
+
+#[test]
+fn test_large_maps_and_long_id_response_echo_coverage() {
+    let mut cfg: RequestIdConfig = RequestIdConfig::default();
+    cfg.set_max_length(256)
+        .set_strategy(RequestIdStrategy::PrefixedHex {
+            prefix: "req_".to_owned(),
+            random_len: 140,
+        });
+    let engine: RequestIdEngine = RequestIdEngine::try_new(cfg).unwrap();
+    let mut ctx: Context = Context::default();
+    for i in 0..20usize {
+        set_req_header(ctx.get_mut_request(), &format!("x-extra-{i}"), "v");
+        ctx.set_attribute(format!("attr-{i}"), i);
+    }
+    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
+    assert!(engine.get_request_id(&ctx).is_none());
+    assert_eq!(engine.handle_request_sync(&mut ctx), Some(Status::Continue));
+    assert!(engine.get_request_id(&ctx).is_some());
+    assert_eq!(engine.handle_request_sync(&mut ctx), Some(Status::Continue));
+    engine.handle_response_sync(&mut ctx);
+    let echoed: String = ctx
+        .get_response()
+        .try_get_header_back(DEFAULT_RESPONSE_ID_HEADER)
+        .unwrap();
+    assert_eq!(echoed.len(), 144);
+    assert!(
+        request_header_back(ctx.get_request().get_headers(), DEFAULT_REQUEST_ID_HEADER).is_some()
+    );
+}

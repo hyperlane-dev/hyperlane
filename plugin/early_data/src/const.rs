@@ -40,8 +40,8 @@ pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 /// Exact path rule count threshold switching from linear scan to `XxHash3_64` map lookup.
 pub(crate) const EXACT_RULE_HASH_THRESHOLD: usize = 8;
 
-/// Stack buffer capacity for zero-allocation `Vary` header merging.
-pub(crate) const VARY_MERGE_STACK_CAP: usize = 256;
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
 /// Preformatted internal context attribute map key for [`crate::EarlyDataDecision`].
 pub(crate) const ATTR_DECISION_MAP_KEY: &str = "External(\"hyperlane_plugin_early_data_decision\")";

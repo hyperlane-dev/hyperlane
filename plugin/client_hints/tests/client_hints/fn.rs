@@ -690,3 +690,113 @@ async fn test_plugin_singleton_and_hooks_sync_and_async() {
     assert_eq!(m.get_hints_parsed(), 2);
     assert_eq!(m.get_accept_ch_injected(), 2);
 }
+
+#[test]
+fn test_client_hints_large_maps_and_non_empty_response_coverage() {
+    let mut ctx: Context = Context::default();
+    for i in 0..20usize {
+        let _: Option<VecDeque<String>> = ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-req-{i}"), VecDeque::from(["v".to_owned()]));
+        ctx.set_attribute(format!("attr-{i}"), i);
+        ctx.get_mut_response()
+            .set_header(format!("x-resp-{i}"), "v");
+    }
+    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
+    let _: Option<VecDeque<String>> = ctx.get_mut_request().get_mut_headers().insert(
+        "x-forwarded-proto".to_owned(),
+        VecDeque::from(["https".to_owned()]),
+    );
+    assert_eq!(
+        request_header_back(ctx.get_request().get_headers(), "x-forwarded-proto"),
+        Some("https")
+    );
+    assert!(get_snapshot_attr(&ctx).is_none());
+    put_snapshot_attr(&mut ctx, ClientHintsSnapshot::default());
+    put_snapshot_attr(&mut ctx, ClientHintsSnapshot::default());
+    assert!(get_snapshot_attr(&ctx).is_some());
+
+    assert!(merge_vary_tokens(
+        ctx.get_mut_response(),
+        "DPR",
+        &[Box::from("DPR")]
+    ));
+    assert!(!merge_vary_tokens(
+        ctx.get_mut_response(),
+        "DPR",
+        &[Box::from("DPR")]
+    ));
+
+    let full_engine: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::default()
+            .with_only_on_https(false)
+            .with_critical_ch(vec![ClientHint::Dpr])
+            .with_lifetime_secs(Some(3600))
+            .with_merge_vary(true),
+    )
+    .unwrap();
+    let mut non_empty_ctx: Context = Context::default();
+    non_empty_ctx.get_mut_request().set_path("/page".to_owned());
+    non_empty_ctx
+        .get_mut_response()
+        .set_header("content-type", "text/html");
+    full_engine.apply_response(&mut non_empty_ctx);
+    assert!(non_empty_ctx.get_response().has_header(HEADER_ACCEPT_CH));
+    assert!(non_empty_ctx.get_response().has_header(HEADER_CRITICAL_CH));
+    assert!(
+        non_empty_ctx
+            .get_response()
+            .has_header(HEADER_ACCEPT_CH_LIFETIME)
+    );
+    assert!(non_empty_ctx.get_response().has_header(VARY));
+
+    let mut already_vary_ctx: Context = Context::default();
+    already_vary_ctx
+        .get_mut_request()
+        .set_path("/page".to_owned());
+    already_vary_ctx.get_mut_response().set_header(VARY, "*");
+    full_engine.apply_response(&mut already_vary_ctx);
+    assert_eq!(
+        already_vary_ctx
+            .get_response()
+            .try_get_header_back(VARY)
+            .as_deref(),
+        Some("*")
+    );
+
+    let no_vary_engine: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::from_preset(ClientHintsPreset::Minimal)
+            .with_only_on_https(false)
+            .with_merge_vary(false)
+            .with_accept_ch(Vec::new()),
+    )
+    .unwrap();
+    let mut empty_policy_ctx: Context = Context::default();
+    empty_policy_ctx
+        .get_mut_request()
+        .set_path("/empty".to_owned());
+    no_vary_engine.apply_response(&mut empty_policy_ctx);
+    assert!(!empty_policy_ctx.get_response().has_header(HEADER_ACCEPT_CH));
+    empty_policy_ctx.get_mut_response().set_header("x-pre", "1");
+    no_vary_engine.apply_response(&mut empty_policy_ctx);
+    assert!(!empty_policy_ctx.get_response().has_header(HEADER_ACCEPT_CH));
+
+    let mut small_missing: Context = Context::default();
+    small_missing.set_attribute("other", 1u8);
+    assert!(get_snapshot_attr(&small_missing).is_none());
+
+    let overwrite_engine: ClientHintsEngine = ClientHintsEngine::compile(
+        ClientHintsConfig::default()
+            .with_only_on_https(false)
+            .with_skip_if_present(false)
+            .with_accept_ch(Vec::new())
+            .with_merge_vary(true),
+    )
+    .unwrap();
+    let mut overwrite_ctx: Context = Context::default();
+    overwrite_ctx.get_mut_request().set_path("/ow".to_owned());
+    overwrite_ctx.get_mut_response().set_header("x-pre", "1");
+    overwrite_engine.apply_response(&mut overwrite_ctx);
+    assert!(!overwrite_ctx.get_response().has_header(HEADER_ACCEPT_CH));
+}

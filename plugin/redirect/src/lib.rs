@@ -39,7 +39,7 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
     mem::MaybeUninit,
@@ -49,13 +49,15 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    thread_local,
 };
 
 use {
     hyperlane::{
-        Context, FORWARDED, HOST, HashMapXxHash3_64, HashMapXxHash3_64Factory, HashSetXxHash3_64,
-        HashSetXxHash3_64Factory, LOCATION, Method, Request, RequestHeaders, RequestQuerys,
-        Response, ResponseError, ServerHook, Status, Stream, X_FORWARDED_PROTO, request_middleware,
+        ArcAnySendSync, Context, FORWARDED, HOST, HashMapXxHash3_64, HashMapXxHash3_64Factory,
+        HashSetXxHash3_64, HashSetXxHash3_64Factory, LOCATION, Method, Request, RequestHeaders,
+        RequestQuerys, Response, ResponseError, ServerHook, Status, Stream, X_FORWARDED_PROTO,
+        request_middleware,
     },
     lombok_macros::*,
 };

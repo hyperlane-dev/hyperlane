@@ -557,6 +557,7 @@ jobs:
             "hyperlane-plugin-rpc"
             "hyperlane-plugin-scheduler"
             "hyperlane-plugin-security"
+            "hyperlane-plugin-server-timing"
             "hyperlane-plugin-session"
             "hyperlane-plugin-shadow"
             "hyperlane-plugin-shutdown"

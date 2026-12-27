@@ -40,6 +40,9 @@ pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;
 /// Path count threshold above which exact exclusions switch from linear scan to `XxHash3_64` lookup.
 pub(crate) const EXCLUDE_HASH_THRESHOLD: usize = 8;
 
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
+
 /// Preformatted internal context attribute map key for [`crate::PermissionsPolicyDecision`].
 pub(crate) const ATTR_DECISION_MAP_KEY: &str =
     "External(\"hyperlane_plugin_permissions_policy_decision\")";

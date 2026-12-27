@@ -1330,3 +1330,61 @@ fn test_multithreaded_telemetry_stripes() {
         (threads * per_thread) as u64
     );
 }
+
+#[test]
+fn test_redirect_large_maps_and_hop_parser_coverage() {
+    let mut ctx: Context = Context::default();
+    assert!(RedirectPlugin::get_decision(&ctx).is_none());
+    for i in 0..20usize {
+        ctx.set_attribute(format!("attr-{i}"), i);
+        let _: Option<VecDeque<String>> = ctx
+            .get_mut_request()
+            .get_mut_headers()
+            .insert(format!("x-hdr-{i}"), VecDeque::from(["v".to_owned()]));
+    }
+    assert!(header_back_ref(ctx.get_request().get_headers(), "x-missing").is_none());
+    let _: Option<VecDeque<String>> = ctx
+        .get_mut_request()
+        .get_mut_headers()
+        .insert(HOST.to_owned(), VecDeque::from(["example.com".to_owned()]));
+    assert_eq!(
+        header_back_ref(ctx.get_request().get_headers(), HOST),
+        Some("example.com")
+    );
+    assert!(RedirectPlugin::get_decision(&ctx).is_none());
+    store_decision_attr(&mut ctx, RedirectDecision::default());
+    store_decision_attr(
+        &mut ctx,
+        RedirectDecision {
+            reason: RedirectReason::Skipped,
+            status: None,
+            location: None,
+            enforced: false,
+        },
+    );
+    assert_eq!(
+        RedirectPlugin::get_decision(&ctx).unwrap().get_reason(),
+        RedirectReason::Skipped
+    );
+
+    let req_empty_hops: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[(HEADER_REDIRECT_HOPS, "   ")],
+        &[],
+    );
+    assert_eq!(parse_redirect_hops(req_empty_hops.get_headers()), 0);
+    let req_overflow_hops: Request = make_request(
+        Method::Get,
+        HttpVersion::Http1_1,
+        "/",
+        &[(HEADER_REDIRECT_HOPS, "99999999999999999999999999999999")],
+        &[],
+    );
+    assert_eq!(parse_redirect_hops(req_overflow_hops.get_headers()), 0);
+
+    let mut small_other: Context = Context::default();
+    small_other.set_attribute("other", 1u8);
+    assert!(RedirectPlugin::get_decision(&small_other).is_none());
+}

@@ -29,7 +29,18 @@ pub const DEFAULT_ALT_SVC_MAX_AGE_SECS: u64 = 86_400;
 pub const DEFAULT_HTTPS_PORT: u16 = 443;
 
 /// Internal `Context` attribute key storing a validated redirect `Location` URL for the async hook.
+#[cfg(test)]
 pub(crate) const HSTS_REDIRECT_TARGET_ATTR: &str = "hyperlane.hsts.redirect_target";
+
+/// Preformatted `Context` attribute map key for [`HSTS_TLS_CONTEXT_ATTR`].
+pub(crate) const HSTS_TLS_ATTR_MAP_KEY: &str = "External(\"hsts_is_tls\")";
+
+/// Preformatted `Context` attribute map key for [`HSTS_REDIRECT_TARGET_ATTR`].
+pub(crate) const HSTS_REDIRECT_TARGET_MAP_KEY: &str =
+    "External(\"hyperlane.hsts.redirect_target\")";
+
+/// Maximum bucket capacity for capacity-bounded linear scan avoiding SipHash.
+pub(crate) const SMALL_MAP_CAP_LIMIT: usize = 16;
 
 /// Number of cache-line-aligned atomic telemetry stripes.
 pub(crate) const TELEMETRY_STRIPE_COUNT: usize = 32;

@@ -627,3 +627,91 @@ async fn global_plugin_hooks_and_end_to_end_server_full_coverage() {
     control.shutdown().await;
     control.wait().await;
 }
+
+#[test]
+fn large_map_paths_and_non_empty_response_hsts_coverage() {
+    let mut ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/v1/orders");
+    for i in 0..20usize {
+        set_req_header(&mut ctx, &format!("x-hdr-{i}"), "v");
+        ctx.set_attribute(format!("attr-{i}"), i);
+        ctx.get_mut_response()
+            .set_header(format!("x-resp-{i}"), "v");
+    }
+    assert!(request_header_back(ctx.get_request().get_headers(), "x-missing").is_none());
+    set_req_header(&mut ctx, X_FORWARDED_PROTO_HEADER, "https");
+    assert_eq!(
+        request_header_back(ctx.get_request().get_headers(), X_FORWARDED_PROTO_HEADER),
+        Some("https")
+    );
+    assert!(find_attr_ref(ctx.get_attributes(), HSTS_TLS_ATTR_MAP_KEY).is_none());
+    set_attr_reuse(&mut ctx, HSTS_TLS_ATTR_MAP_KEY, Arc::new(true));
+    set_attr_reuse(&mut ctx, HSTS_TLS_ATTR_MAP_KEY, Arc::new(false));
+    assert!(find_attr_ref(ctx.get_attributes(), HSTS_TLS_ATTR_MAP_KEY).is_some());
+
+    assert!(!response_has_header_ci(
+        ctx.get_response().get_headers(),
+        HSTS_HEADER
+    ));
+    ctx.get_mut_response()
+        .set_header("Strict-Transport-Security", "max-age=60");
+    assert!(response_has_header_ci(
+        ctx.get_response().get_headers(),
+        HSTS_HEADER
+    ));
+    ctx.get_mut_response()
+        .set_header(ALT_SVC_HEADER, "h3=\":443\"; ma=60");
+    assert!(response_has_header_ci(
+        ctx.get_response().get_headers(),
+        ALT_SVC_HEADER
+    ));
+
+    let engine: HstsEngine = HstsEngine::compile(
+        HstsConfig::default()
+            .with_only_on_https(false)
+            .with_alt_svc("h3=\":443\"; ma=3600".to_owned()),
+    )
+    .unwrap();
+    let mut non_empty_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/");
+    non_empty_ctx.get_mut_response().set_header("x-pre", "1");
+    assert!(engine.apply_response(&mut non_empty_ctx));
+    assert!(non_empty_ctx.get_response().has_header(HSTS_HEADER));
+    assert!(non_empty_ctx.get_response().has_header(ALT_SVC_HEADER));
+
+    let mut existing_alt_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/");
+    existing_alt_ctx
+        .get_mut_response()
+        .set_header(ALT_SVC_HEADER, "h3=\":8443\"");
+    assert!(engine.apply_response(&mut existing_alt_ctx));
+    assert_eq!(
+        existing_alt_ctx
+            .get_response()
+            .try_get_header_back(ALT_SVC_HEADER)
+            .as_deref(),
+        Some("h3=\":8443\"")
+    );
+
+    let mut small_attr_ctx: Context = make_ctx(HttpVersion::Http1_1, "api.example.com", "/");
+    small_attr_ctx.set_attribute("other", 1u8);
+    set_attr_reuse(
+        &mut small_attr_ctx,
+        HSTS_REDIRECT_TARGET_MAP_KEY,
+        Arc::new("a".to_owned()),
+    );
+    set_attr_reuse(
+        &mut small_attr_ctx,
+        HSTS_REDIRECT_TARGET_MAP_KEY,
+        Arc::new("b".to_owned()),
+    );
+    assert!(find_attr_ref(small_attr_ctx.get_attributes(), HSTS_TLS_ATTR_MAP_KEY).is_none());
+    small_attr_ctx
+        .get_mut_response()
+        .set_header("x-01234567890123456789012", "1");
+    assert!(!response_has_header_ci(
+        small_attr_ctx.get_response().get_headers(),
+        HSTS_HEADER
+    ));
+    let no_alt_engine: HstsEngine =
+        HstsEngine::compile(HstsConfig::default().with_only_on_https(false)).unwrap();
+    assert!(no_alt_engine.apply_response(&mut small_attr_ctx));
+    assert!(small_attr_ctx.get_response().has_header(HSTS_HEADER));
+}

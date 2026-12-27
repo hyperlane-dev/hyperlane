@@ -248,7 +248,7 @@ pub(crate) fn prefix_matches_segment(path: &str, prefix: &str) -> bool {
     rest.is_empty() || rest.as_bytes()[0] == BYTE_SLASH
 }
 
-/// Borrows the last value of a lowercased HTTP request header without heap allocation.
+/// Borrows the last value of a lowercased HTTP request header without heap allocation or small-map SipHash.
 ///
 /// # Arguments
 ///
@@ -258,12 +258,21 @@ pub(crate) fn prefix_matches_segment(path: &str, prefix: &str) -> bool {
 /// # Returns
 ///
 /// - `Option<&'a str>` - Borrowed last header value, if present.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn request_header_back<'a>(
     headers: &'a RequestHeaders,
     lower_key: &str,
 ) -> Option<&'a str> {
     if headers.is_empty() {
+        return None;
+    }
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == lower_key {
+                return vals.back().map(String::as_str);
+            }
+        }
         return None;
     }
     headers
@@ -282,9 +291,15 @@ pub(crate) fn request_header_back<'a>(
 /// # Returns
 ///
 /// - `bool` - `true` when `lower_key` is already set on the response.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn response_has_header(headers: &ResponseHeaders, lower_key: &str) -> bool {
-    if headers.is_empty() {
+    if headers.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, vals) in headers.iter() {
+            if k == lower_key {
+                return !vals.is_empty();
+            }
+        }
         return false;
     }
     headers
@@ -325,18 +340,68 @@ pub(crate) fn shared_decision_arc(decision: PermissionsPolicyDecision) -> ArcAny
     }
 }
 
-/// Records `decision` in `ctx` under [`ATTR_DECISION_MAP_KEY`] without heap allocation.
+/// Inserts or updates a [`Context`] attribute slot in place, avoiding small-map SipHash and key reallocation.
+///
+/// # Arguments
+///
+/// - `&mut Context` - Active request context.
+/// - `&str` - Preformatted attribute map key.
+/// - `ArcAnySendSync` - Attribute value to store.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn set_attr_reuse(ctx: &mut Context, map_key: &str, value: ArcAnySendSync) {
+    let attrs: &mut HashMap<String, ArcAnySendSync> = ctx.get_mut_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, slot) in attrs.iter_mut() {
+            if k == map_key {
+                *slot = value;
+                return;
+            }
+        }
+    } else if let Some(slot) = attrs.get_mut(map_key) {
+        *slot = value;
+        return;
+    }
+    let _: Option<ArcAnySendSync> = attrs.insert(map_key.to_owned(), value);
+}
+
+/// Records `decision` in `ctx` under [`ATTR_DECISION_MAP_KEY`] with keep-alive slot reuse.
 ///
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
 /// - `PermissionsPolicyDecision` - Decision to record.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn store_decision(ctx: &mut Context, decision: PermissionsPolicyDecision) {
-    let _: Option<ArcAnySendSync> = ctx.get_mut_attributes().insert(
-        ATTR_DECISION_MAP_KEY.to_owned(),
-        shared_decision_arc(decision),
-    );
+    set_attr_reuse(ctx, ATTR_DECISION_MAP_KEY, shared_decision_arc(decision));
+}
+
+/// Reads the stored [`PermissionsPolicyDecision`] from `ctx` avoiding small-map SipHash.
+///
+/// # Arguments
+///
+/// - `&Context` - Active request context.
+///
+/// # Returns
+///
+/// - `Option<PermissionsPolicyDecision>` - Recorded policy decision.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+pub(crate) fn read_decision(ctx: &Context) -> Option<PermissionsPolicyDecision> {
+    let attrs: &HashMap<String, ArcAnySendSync> = ctx.get_attributes();
+    if attrs.capacity() <= SMALL_MAP_CAP_LIMIT {
+        for (k, arc) in attrs.iter() {
+            if k == ATTR_DECISION_MAP_KEY {
+                return arc.downcast_ref::<PermissionsPolicyDecision>().copied();
+            }
+        }
+        return None;
+    }
+    attrs
+        .get(ATTR_DECISION_MAP_KEY)
+        .and_then(|arc: &ArcAnySendSync| arc.downcast_ref::<PermissionsPolicyDecision>())
+        .copied()
 }
 
 /// Stashes the deferred `403 Forbidden` marker in `ctx` when `try_handle_sync` escalates to async send.
@@ -344,12 +409,11 @@ pub(crate) fn store_decision(ctx: &mut Context, decision: PermissionsPolicyDecis
 /// # Arguments
 ///
 /// - `&mut Context` - Active request context.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn stash_pending_reject(ctx: &mut Context) {
     let marker: ArcAnySendSync = Arc::clone(PENDING_REJECT_MARKER.get_or_init(|| Arc::new(true)));
-    let _: Option<ArcAnySendSync> = ctx
-        .get_mut_attributes()
-        .insert(ATTR_PENDING_REJECT_MAP_KEY.to_owned(), marker);
+    set_attr_reuse(ctx, ATTR_PENDING_REJECT_MAP_KEY, marker);
 }
 
 /// Removes and returns whether a deferred `403 Forbidden` rejection marker was stashed in `ctx`.
@@ -361,8 +425,12 @@ pub(crate) fn stash_pending_reject(ctx: &mut Context) {
 /// # Returns
 ///
 /// - `bool` - `true` when `try_handle_sync` requested a `403` send.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 pub(crate) fn take_pending_reject(ctx: &mut Context) -> bool {
+    if ctx.get_attributes().is_empty() {
+        return false;
+    }
     ctx.get_mut_attributes()
         .remove(ATTR_PENDING_REJECT_MAP_KEY)
         .is_some()

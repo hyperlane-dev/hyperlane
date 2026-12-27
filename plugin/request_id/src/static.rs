@@ -29,7 +29,8 @@ pub(crate) static PENDING_REJECT_MARKER: OnceLock<ArcAnySendSync> = OnceLock::ne
 
 thread_local! {
     /// Cached per-thread telemetry stripe index (`0..TELEMETRY_STRIPE_COUNT`).
-    pub(crate) static THREAD_STRIPE_INDEX: Cell<usize> = const { Cell::new(usize::MAX) };
+    pub(crate) static THREAD_STRIPE_INDEX: usize =
+        NEXT_STRIPE_ID.fetch_add(1, Ordering::Relaxed) & (TELEMETRY_STRIPE_COUNT - 1);
     /// Per-thread monotonic `xoroshiro128++` PRNG and UUIDv7/ULID state.
     pub(crate) static THREAD_RNG_STATE: RefCell<RequestIdRngState> = RefCell::new(RequestIdRngState::seeded());
 }

@@ -36,11 +36,9 @@ use std::arch::x86_64::{
 
 use std::{
     array::from_fn,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt::{self, Display, Formatter},
-    mem::MaybeUninit,
-    slice::from_raw_parts,
-    str::from_utf8_unchecked,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -51,8 +49,9 @@ use std::{
 use {
     hyperlane::{
         ArcAnySendSync, CACHE_CONTROL, CONTENT_TYPE, Context, HashMapXxHash3_64,
-        HashMapXxHash3_64Factory, HttpStatus, Method, RETRY_AFTER, Request, Response,
-        ResponseError, ServerHook, Status, Stream, VARY, request_middleware, response_middleware,
+        HashMapXxHash3_64Factory, HttpStatus, Method, RETRY_AFTER, Request, RequestHeaders,
+        Response, ResponseError, ResponseHeaders, ServerHook, Status, Stream, VARY,
+        request_middleware, response_middleware,
     },
     lombok_macros::*,
 };
